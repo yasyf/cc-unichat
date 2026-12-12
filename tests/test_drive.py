@@ -1097,10 +1097,17 @@ def test_property_compiled_drive_lifecycle_never_stalls_or_dangles(seed: int) ->
         for t in story.state.live(Task):
             if t.role != "parent" and t.wait.deadline is None:
                 moves.append(("task.stopped", t.id, {"why": "stop"}))
-        if step_i == 10:
-            rev = {"kinds": {"work": {"criteria": [{"text": "Revised criterion"}]}}}
-            if drive.revise_rule(story.state.subjects, "lane-a", {"revise": rev}) is None:
-                moves.append(("drive.revised", "lane-a", {"revise": rev}))
+        if step_i in (6, 12, 18):
+            rev = rng.choice(
+                [
+                    {"kinds": {"work": {"criteria": [{"text": "Revised criterion"}]}}},
+                    {"kinds": {"work": {"checks": [{"id": "chk2", "command": "echo v2"}]}}},
+                    {"kinds": {"work": {"checks": [], "criteria": [{"text": "Review only"}]}}},
+                    {"kinds": {"work": {"checks": [{"id": "chk", "command": "echo ok"}]}}},
+                ]
+            )
+            if drive.revise_rule(story.state.subjects, ask_id, {"revise": rev}) is None:
+                moves.append(("drive.revised", ask_id, {"revise": rev}))
         if not moves:
             break
         k, s, d = rng.choice(moves)
@@ -2149,3 +2156,603 @@ async def test_review_118032_malformed_kind_list_readable_refusal_and_invalid_la
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def test_simultaneous_drives_isolate_kinds_across_revisions_and_closed_drives_with_replay(tmp_path: Path) -> None:
+    db = tmp_path / "sim_drives.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> tuple[State, list[Effect]]:
+        nonlocal state
+        state, out = log.append(state, at, kind, subject, data)
+        return state, [e for _, e in out]
+
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    step(3.0, "lane.asked", "lane-a", {"text": "Drive 1 ask"})
+    ask1 = f"ask-{state.seq}"
+    step(3.5, "run.ended", state["lane-a"].run, {"outcome": "ok"})
+    step(4.0, "lane.asked", "lane-a", {"text": "Drive 2 ask"})
+    ask2 = f"ask-{state.seq}"
+    step(4.5, "run.ended", state["lane-a"].run, {"outcome": "ok"})
+
+    # No pre-drive kind editing on lane or ask without a drive.
+    assert "has no active drive" in (
+        drive.revise_rule(state.subjects, "lane-a", {"revise": {"kinds": {"k": {"worker": "builder"}}}}) or ""
+    )
+    assert "has no drive" in (
+        drive.revise_rule(state.subjects, ask1, {"revise": {"kinds": {"k": {"worker": "builder"}}}}) or ""
+    )
+
+    d1 = {
+        "deliverable": "Drive 1",
+        "kinds": {
+            "shared": {
+                "worker": "builder",
+                "criteria": [{"text": "D1 check", "check": "c1"}],
+                "checks": [{"id": "c1", "command": "echo d1-v1"}],
+            }
+        },
+        "items": [
+            {"id": "a1", "kind": "shared", "brief": "D1 running"},
+            {"id": "u1", "kind": "shared", "brief": "D1 unstarted", "after": ["a1"]},
+        ],
+    }
+    step(5.0, "drive.started", ask1, {"drive": d1})
+    s1 = state.seq
+    a1, a1_c1, u1 = f"task-{s1}.a1", f"task-{s1}.a1.check.c1", f"task-{s1}.u1"
+    assert state[ask1].kinds == {
+        "shared": {
+            "worker": "builder",
+            "criteria": [{"text": "D1 check", "check": "c1"}],
+            "checks": [{"id": "c1", "command": "echo d1-v1"}],
+        }
+    }
+
+    # Drive 2 cannot inherit Drive 1's kind, and CAN define its own kind with the same name and different shape.
+    assert "unknown kind 'shared'" in (
+        drive.drive_rule(
+            state.subjects,
+            ask2,
+            {"drive": {"deliverable": "No inherit", "items": [{"id": "x", "kind": "shared", "brief": "X"}]}},
+        )
+        or ""
+    )
+    d2 = {
+        "deliverable": "Drive 2",
+        "kinds": {
+            "shared": {"worker": "research", "criteria": [{"text": "D2 V1"}]},
+            "extra": {"worker": "find"},
+        },
+        "items": [
+            {"id": "a2", "kind": "shared", "brief": "D2 running"},
+            {"id": "u2", "kind": "shared", "brief": "D2 unstarted", "after": ["a2"]},
+        ],
+    }
+    step(6.0, "drive.started", ask2, {"drive": d2})
+    s2 = state.seq
+    a2, u2 = f"task-{s2}.a2", f"task-{s2}.u2"
+
+    # Lane-targeted kind edit is refused when multiple drives are active.
+    assert "multiple active drives" in (
+        drive.revise_rule(
+            state.subjects, "lane-a", {"revise": {"kinds": {"shared": {"criteria": [{"text": "Ambig"}]}}}}
+        )
+        or ""
+    )
+
+    # Revising Drive 2's kinds (edit 'shared' + delete 'extra') never touches Drive 1.
+    step(
+        7.0,
+        "drive.revised",
+        ask2,
+        {"revise": {"kinds": {"shared": {"criteria": [{"text": "D2 V2"}]}, "extra": None}}},
+    )
+    assert state[ask2].kinds == {"shared": {"worker": "research", "criteria": [{"text": "D2 V2"}]}}
+    assert state[ask1].kinds["shared"]["checks"] == [{"id": "c1", "command": "echo d1-v1"}]
+    assert state[a1_c1].needs["command"] == "echo d1-v1" and state[f"{u1}.check.c1"].needs["command"] == "echo d1-v1"
+    assert state[f"{a2}.review"].needs["criteria"] == [{"id": "c1", "text": "D2 V2"}]
+    assert state[f"{u2}.review"].needs["criteria"] == [{"id": "c1", "text": "D2 V2"}]
+
+    # Revising Drive 1's kind while a1's check is running never touches Drive 2.
+    step(8.0, "run.ended", live_run(state, a1), {"outcome": "ok", "result": "d1 built"})
+    a1_c1_run = live_run(state, a1_c1)
+    _, eff_d1 = step(
+        9.0,
+        "drive.revised",
+        ask1,
+        {"revise": {"kinds": {"shared": {"checks": [{"id": "c1", "command": "echo d1-v2"}]}}}},
+    )
+    assert not any(e.kind == "run.stop" for e in eff_d1)
+    assert state[a1_c1_run].open and state[a1_c1].needs["command"] == "echo d1-v1"
+    assert state[f"{u1}.check.c1"].needs["command"] == "echo d1-v2"
+    assert state[ask2].kinds == {"shared": {"worker": "research", "criteria": [{"text": "D2 V2"}]}}
+
+    # Complete Drive 1 so ask1 closes, then confirm a new Drive 3 on lane-a cannot inherit ask1's kinds.
+    step(10.0, "run.ended", a1_c1_run, {"outcome": "ok", "result": "d1-v1 ok"})
+    step(11.0, "run.ended", live_run(state, u1), {"outcome": "ok", "result": "u1 built"})
+    step(12.0, "run.ended", live_run(state, f"{u1}.check.c1"), {"outcome": "ok", "result": "d1-v2 ok"})
+    step(13.0, "lane.asked", "lane-a", {"text": "Drive 3 ask"})
+    ask3 = f"ask-{state.seq}"
+    assert "unknown kind 'shared'" in (
+        drive.drive_rule(
+            state.subjects,
+            ask3,
+            {"drive": {"deliverable": "D3", "items": [{"id": "z", "kind": "shared", "brief": "Z"}]}},
+        )
+        or ""
+    )
+    assert dangling(state) == [] and stalled(state) == []
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+
+def test_frozen_running_round_passing_removal_prepend_review_multi_check_and_queued_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    db = tmp_path / "frozen_rounds.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> tuple[State, list[Effect]]:
+        nonlocal state
+        state, out = log.append(state, at, kind, subject, data)
+        return state, [e for _, e in out]
+
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    defn = {
+        "deliverable": "Frozen round transitions across checks and reviews",
+        "items": [
+            {
+                "id": "pass_item",
+                "worker": "builder",
+                "brief": "Passes on frozen round despite removal",
+                "checks": [{"id": "c1", "command": "echo pass-v1"}],
+            },
+            {"id": "after_pass", "worker": "find", "brief": "After pass_item", "after": ["pass_item"]},
+            {
+                "id": "rm_item",
+                "worker": "builder",
+                "brief": "Removes all checks while c1 runs then reworks",
+                "checks": [{"id": "c1", "command": "echo rm-v1"}],
+                "max_rework": 2,
+            },
+            {"id": "after_rm", "worker": "find", "brief": "After rm_item", "after": ["rm_item"]},
+            {
+                "id": "prep_item",
+                "worker": "builder",
+                "brief": "Prepends check and adds review while c1 runs",
+                "checks": [{"id": "c1", "command": "echo p-v1"}],
+                "max_rework": 2,
+            },
+            {"id": "after_prep", "worker": "find", "brief": "After prep_item", "after": ["prep_item"]},
+            {
+                "id": "multi",
+                "worker": "builder",
+                "brief": "Multi-check rework realigns c1 and handles removal + restore",
+                "checks": [{"id": "c1", "command": "echo m1"}, {"id": "c2", "command": "echo m2"}],
+                "verify": True,
+                "max_rework": 3,
+            },
+            {"id": "after_multi", "worker": "find", "brief": "After multi", "after": ["multi"]},
+            {
+                "id": "rev_rm",
+                "worker": "builder",
+                "brief": "Removes review while review is running",
+                "checks": [{"id": "c1", "command": "echo rv"}],
+                "verify": True,
+                "max_rework": 2,
+            },
+            {"id": "after_rev_rm", "worker": "find", "brief": "After rev_rm", "after": ["rev_rm"]},
+        ],
+    }
+    step(3.0, "drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    pi, pi_c1, after_pass = f"task-{s}.pass_item", f"task-{s}.pass_item.check.c1", f"task-{s}.after_pass"
+    rm, rm_c1, after_rm = f"task-{s}.rm_item", f"task-{s}.rm_item.check.c1", f"task-{s}.after_rm"
+    pr, pr_c1, after_prep = f"task-{s}.prep_item", f"task-{s}.prep_item.check.c1", f"task-{s}.after_prep"
+    mu, mu_c1, mu_c2, mu_rv = (
+        f"task-{s}.multi",
+        f"task-{s}.multi.check.c1",
+        f"task-{s}.multi.check.c2",
+        f"task-{s}.multi.review",
+    )
+    rr, rr_c1, rr_rv, after_rr = (
+        f"task-{s}.rev_rm",
+        f"task-{s}.rev_rm.check.c1",
+        f"task-{s}.rev_rm.review",
+        f"task-{s}.after_rev_rm",
+    )
+
+    # 1. pass_item: remove check while c1 is running -> NO premature gate, c1 passes -> after_pass launches!
+    step(4.0, "run.ended", live_run(state, pi), {"outcome": "ok", "result": "pi r0"})
+    pi_c1_run = live_run(state, pi_c1)
+    _, eff_pi = step(
+        5.0,
+        "drive.revised",
+        "lane-a",
+        {
+            "revise": {
+                "items": [
+                    {"id": "pass_item", "checks": []},
+                    {
+                        "id": "late_pass",
+                        "worker": "find",
+                        "brief": "Added after frozen pass_item",
+                        "after": ["pass_item"],
+                    },
+                ]
+            }
+        },
+    )
+    late_pass = f"task-{s}.late_pass"
+    assert not any(e.kind == "run.stop" for e in eff_pi)
+    assert not any(e.kind == "run.start" and e.data["about"] in (after_pass, late_pass) for e in eff_pi)
+    assert state[pi_c1_run].open and state[after_pass].after == (pi_c1,) and state[late_pass].after == (pi_c1,)
+    _, eff_pi_ok = step(6.0, "run.ended", pi_c1_run, {"outcome": "ok", "result": "frozen ok"})
+    assert {after_pass, late_pass} <= {e.data["about"] for e in eff_pi_ok if e.kind == "run.start"}
+
+    # 2. rm_item: remove all checks while c1 runs -> NO premature gate -> c1 fails -> round 1 has no checks, gate=rm!
+    step(7.0, "run.ended", live_run(state, rm), {"outcome": "ok", "result": "rm r0"})
+    rm_c1_run = live_run(state, rm_c1)
+    _, eff_rm = step(8.0, "drive.revised", "lane-a", {"revise": {"items": [{"id": "rm_item", "checks": []}]}})
+    assert not any(e.kind == "run.stop" for e in eff_rm)
+    assert not any(e.kind == "run.start" and e.data["about"] == after_rm for e in eff_rm)
+    assert state[after_rm].after == (rm_c1,)
+    _, eff_rm_rw = step(9.0, "run.ended", rm_c1_run, {"outcome": "failed", "result": "rm c1 failed"})
+    assert [e.data["about"] for e in eff_rm_rw if e.kind == "run.start"] == [rm]
+    assert state[rm].open and state[rm_c1].outcome == "superseded" and "children" not in state[rm].needs
+    assert state[after_rm].after == (rm,) and state[after_rm].wait == until(rm)
+    _, eff_rm_ok = step(10.0, "run.ended", live_run(state, rm), {"outcome": "ok", "result": "rm r1"})
+    assert [e.data["about"] for e in eff_rm_ok if e.kind == "run.start"] == [after_rm]
+
+    # 3. prep_item: prepend c0 + add review while c1 runs -> round 0 frozen -> c1 fails -> round 1 runs c0 -> c1 -> rev!
+    step(11.0, "run.ended", live_run(state, pr), {"outcome": "ok", "result": "pr r0"})
+    pr_c1_run = live_run(state, pr_c1)
+    _, eff_pr = step(
+        12.0,
+        "drive.revised",
+        "lane-a",
+        {
+            "revise": {
+                "items": [
+                    {
+                        "id": "prep_item",
+                        "criteria": [{"text": "Strict quality"}],
+                        "checks": [{"id": "c0", "command": "echo pre"}, {"id": "c1", "command": "echo p-v2"}],
+                    }
+                ]
+            }
+        },
+    )
+    assert not any(e.kind == "run.stop" for e in eff_pr) and state[pr_c1_run].open
+    assert f"{pr}.check.c0" not in state.subjects and f"{pr}.review" not in state.subjects
+    step(13.0, "run.ended", pr_c1_run, {"outcome": "failed", "result": "p-v1 failed"})
+    pr_c0, pr_rv = f"{pr}.check.c0", f"{pr}.review"
+    assert state[pr].needs["children"] == [pr_c0, pr_c1, pr_rv]
+    assert state[after_prep].after == (pr_rv,) and state[pr_c1].needs["command"] == "echo p-v2"
+    step(14.0, "run.ended", live_run(state, pr), {"outcome": "ok", "result": "pr r1"})
+    step(15.0, "run.ended", live_run(state, pr_c0), {"outcome": "ok", "result": "pre ok"})
+    step(16.0, "run.ended", live_run(state, pr_c1), {"outcome": "ok", "result": "p-v2 ok"})
+    vin_pr = drive.verifier_input(state, state[pr_rv])
+    assert [(c["id"], c["result"]) for c in vin_pr["checks"]] == [("c0", "pre ok"), ("c1", "p-v2 ok")]
+    assert vin_pr["criteria"] == [{"id": "c1", "text": "Strict quality"}]
+    ok_v = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "strict quality verified"}}}
+    _, eff_pr_done = step(17.0, "run.ended", live_run(state, pr_rv), {"outcome": "ok", "verdict": ok_v})
+    assert [e.data["about"] for e in eff_pr_done if e.kind == "run.start"] == [after_prep]
+
+    # 4. multi: round 0 c1 passes, c2 fails -> BOTH c1 and c2 reopen (round alignment!);
+    #    then in round 1 c1 passes, while c2 runs we remove c1 -> c2 fails -> round 2 supersedes c1;
+    #    then while c2 runs in round 2 we restore c1 -> c2 fails -> round 3 restores superseded c1!
+    step(18.0, "run.ended", live_run(state, mu), {"outcome": "ok", "result": "m-art-r0"})
+    step(19.0, "run.ended", live_run(state, mu_c1), {"outcome": "ok", "result": "m1-r0"})
+    step(20.0, "run.ended", live_run(state, mu_c2), {"outcome": "failed", "result": "m2-r0 fail"})
+    assert all(state[i].open for i in (mu, mu_c1, mu_c2, mu_rv))
+    assert (state[mu_c1].wait, state[mu_c2].wait, state[mu_rv].wait) == (until(mu), until(mu_c1), until(mu_c2))
+    step(21.0, "run.ended", live_run(state, mu), {"outcome": "ok", "result": "m-art-r1"})
+    step(22.0, "run.ended", live_run(state, mu_c1), {"outcome": "ok", "result": "m1-r1"})
+    mu_c2_r1 = live_run(state, mu_c2)
+    step(
+        23.0,
+        "drive.revised",
+        "lane-a",
+        {"revise": {"items": [{"id": "multi", "checks": [{"id": "c2", "command": "echo m2"}]}]}},
+    )
+    assert state[mu_c2_r1].open and state[mu].needs["children"] == [mu_c1, mu_c2, mu_rv]
+    step(24.0, "run.ended", mu_c2_r1, {"outcome": "failed", "result": "m2-r1 fail"})
+    assert state[mu_c1].outcome == "superseded" and state[mu].needs["children"] == [mu_c2, mu_rv]
+    assert state[mu_c2].after == (mu,)
+    step(25.0, "run.ended", live_run(state, mu), {"outcome": "ok", "result": "m-art-r2"})
+    mu_c2_r2 = live_run(state, mu_c2)
+    step(
+        26.0,
+        "drive.revised",
+        "lane-a",
+        {
+            "revise": {
+                "items": [
+                    {
+                        "id": "multi",
+                        "checks": [
+                            {"id": "c1", "command": "echo m1-restored"},
+                            {"id": "c2", "command": "echo m2"},
+                        ],
+                    }
+                ]
+            }
+        },
+    )
+    assert state[mu_c2_r2].open and state[mu_c1].outcome == "superseded"
+    step(27.0, "run.ended", mu_c2_r2, {"outcome": "failed", "result": "m2-r2 fail"})
+    assert state[mu_c1].open and state[mu_c1].outcome is None and state[mu_c1].needs["command"] == "echo m1-restored"
+    assert state[mu].needs["children"] == [mu_c1, mu_c2, mu_rv]
+    step(28.0, "run.ended", live_run(state, mu), {"outcome": "ok", "result": "m-art-r3"})
+    step(29.0, "run.ended", live_run(state, mu_c1), {"outcome": "ok", "result": "m1-r3"})
+    step(30.0, "run.ended", live_run(state, mu_c2), {"outcome": "ok", "result": "m2-r3"})
+    vin_mu = drive.verifier_input(state, state[mu_rv])
+    assert vin_mu["artifact"] == "m-art-r3"
+    assert [(c["id"], c["result"]) for c in vin_mu["checks"]] == [("c1", "m1-r3"), ("c2", "m2-r3")]
+
+    # 5. rev_rm: remove review while running -> reworkable rejection supersedes review and repoints gate to c1.
+    step(31.0, "run.ended", live_run(state, rr), {"outcome": "ok", "result": "rr r0"})
+    step(32.0, "run.ended", live_run(state, rr_c1), {"outcome": "ok", "result": "rv ok"})
+    rr_rv_run = live_run(state, rr_rv)
+    step(33.0, "drive.revised", "lane-a", {"revise": {"items": [{"id": "rev_rm", "verify": None}]}})
+    assert state[rr_rv_run].open and state[after_rr].after == (rr_rv,)
+    bad_v = {"passed": False, "summary": "needs rework"}
+    step(34.0, "run.ended", rr_rv_run, {"outcome": "ok", "verdict": bad_v})
+    assert state[rr].open and state[rr_rv].outcome == "superseded" and state[rr].needs["children"] == [rr_c1]
+    assert state[after_rr].after == (rr_c1,) and state[after_rr].wait == until(rr_c1)
+    assert all("stale_upstreams" not in t.needs for t in state.of(Task))
+    assert dangling(state) == [] and stalled(state) == []
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+
+def test_revise_never_restarts_cleanup_reopens_stopped_or_failed_items_and_preserves_undo_fencing(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "safety.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> tuple[State, list[Effect]]:
+        nonlocal state
+        state, out = log.append(state, at, kind, subject, data)
+        return state, [e for _, e in out]
+
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    step(3.0, "lane.asked", "lane-a", {"text": "Decision gated drive"})
+    ask_id = f"ask-{state.seq}"
+    step(3.5, "run.ended", state["lane-a"].run, {"outcome": "ok"})
+    step(4.0, "decide", ask_id, {"doc": ASKED})
+    dec_id = f"dec-{state.seq}"
+
+    defn = {
+        "deliverable": "Cleanup, failed/stopped safety, and Decision Undo fencing",
+        "kinds": {
+            "exp": {
+                "worker": "builder",
+                "criteria": [{"text": "Bench ok", "check": "c1"}],
+                "checks": [{"id": "c1", "command": "echo bench-v1"}],
+                "max_rework": 0,
+            }
+        },
+        "items": [
+            {"id": "exp_done", "kind": "exp", "brief": "Done owner", "resources": ["vm1"], "teardown": "td_done"},
+            {"id": "td_done", "worker": "operator", "brief": "Cleanup done", "after": ["exp_done"]},
+            {
+                "id": "exp_rej",
+                "kind": "exp",
+                "brief": "Rejected check owner",
+                "resources": ["vm2"],
+                "teardown": "td_rej",
+            },
+            {"id": "td_rej", "worker": "operator", "brief": "Cleanup rej", "after": ["exp_rej"]},
+            {"id": "exp_stop", "kind": "exp", "brief": "Stopped check owner"},
+            {"id": "exp_fail", "kind": "exp", "brief": "Failed work owner"},
+            {"id": "exp_wait", "kind": "exp", "brief": "Unstarted item", "after": [dec_id]},
+            {"id": "u_after_dec", "worker": "find", "brief": "After exp_wait", "after": ["exp_wait"]},
+            {"id": "drop_me", "worker": "find", "brief": "To drop", "after": [dec_id]},
+        ],
+    }
+    step(5.0, "drive.started", ask_id, {"drive": defn})
+    s = state.seq
+    ed, td_done = f"task-{s}.exp_done", f"task-{s}.td_done"
+    er, er_c1, td_rej = f"task-{s}.exp_rej", f"task-{s}.exp_rej.check.c1", f"task-{s}.td_rej"
+    es, es_c1 = f"task-{s}.exp_stop", f"task-{s}.exp_stop.check.c1"
+    ef = f"task-{s}.exp_fail"
+    ew, ew_c1, u_dec = f"task-{s}.exp_wait", f"task-{s}.exp_wait.check.c1", f"task-{s}.u_after_dec"
+    drop_me = f"task-{s}.drop_me"
+
+    # Drop drop_me so Undo must never resurrect it.
+    step(6.0, "drive.revised", ask_id, {"revise": {"drop": ["drop_me"]}})
+    assert state[drop_me].needs.get("dropped") is True
+
+    # Finish exp_done + its cleanup td_done; fail exp_rej's check (max_rework=0 -> rejected) with td_rej running;
+    # stop exp_stop's check; fail exp_fail directly.
+    step(7.0, "run.ended", live_run(state, ed), {"outcome": "ok", "result": "ed ok"})
+    step(8.0, "run.ended", live_run(state, f"{ed}.check.c1"), {"outcome": "ok", "result": "c1 ok"})
+    step(9.0, "run.ended", live_run(state, td_done), {"outcome": "ok", "result": "vm1 destroyed"})
+    step(10.0, "run.ended", live_run(state, er), {"outcome": "ok", "result": "er ok"})
+    step(11.0, "run.ended", live_run(state, er_c1), {"outcome": "failed", "result": "bench failed"})
+    td_rej_run = live_run(state, td_rej)
+    step(12.0, "run.ended", live_run(state, es), {"outcome": "ok", "result": "es ok"})
+    step(13.0, "task.stopped", es_c1, {"why": "paused"})
+    step(14.0, "run.ended", live_run(state, ef), {"outcome": "failed", "result": "crashed"})
+
+    # Amend kind 'exp' -> unstarted exp_wait gets c2; finished/running cleanup and failed/stopped items untouched.
+    _, eff_kind = step(
+        15.0,
+        "drive.revised",
+        ask_id,
+        {
+            "revise": {
+                "kinds": {
+                    "exp": {
+                        "criteria": [{"text": "Bench v2", "check": "c2"}],
+                        "checks": [{"id": "c2", "command": "echo bench-v2"}],
+                    }
+                }
+            }
+        },
+    )
+    assert not any(e.kind == "run.stop" for e in eff_kind)
+    assert not state[td_done].open and state[td_done].outcome == "ok"
+    assert state[td_rej_run].open and not hosts.run_fenced(state, state[td_rej_run])
+    assert not state[er_c1].open and state[er_c1].outcome == "rejected"
+    assert not state[es_c1].open and state[es_c1].outcome == "stopped"
+    assert not state[ef].open and state[ef].outcome == "failed"
+    assert f"{ed}.check.c2" not in state.subjects and f"{er}.check.c2" not in state.subjects
+    ew_c2 = f"{ew}.check.c2"
+    assert state[ew].needs["children"] == [ew_c2] and state[ew_c1].outcome == "superseded"
+    assert state[u_dec].after == (ew_c2,)
+
+    # Answer decision -> exp_wait, c2, AND u_after_dec ALL complete; then amend kind to c3; then UNDO decision!
+    # Undo must reopen exp_wait + u_after_dec, NEVER reopen superseded c1 or dropped drop_me,
+    # sync exp_wait to c3, and repoint u_after_dec from c2 to c3!
+    step(16.0, "decision.answered", dec_id, {"answer": "Merge"})
+    step(17.0, "run.ended", live_run(state, ew), {"outcome": "ok", "result": "ew-r0"})
+    step(18.0, "run.ended", live_run(state, ew_c2), {"outcome": "ok", "result": "c2-ok"})
+    step(19.0, "run.ended", live_run(state, u_dec), {"outcome": "ok", "result": "u-r0"})
+    step(
+        20.0,
+        "drive.revised",
+        ask_id,
+        {
+            "revise": {
+                "kinds": {
+                    "exp": {
+                        "criteria": [{"text": "Bench v3", "check": "c3"}],
+                        "checks": [{"id": "c3", "command": "echo bench-v3"}],
+                    }
+                }
+            }
+        },
+    )
+    ew_c3 = f"{ew}.check.c3"
+    assert ew_c3 not in state.subjects and not state[u_dec].open
+    step(21.0, "decision.undone", dec_id, {})
+    assert state[ew].open and state[ew].wait == until(dec_id)
+    assert state[ew_c1].outcome == "superseded" and state[ew_c2].outcome == "superseded"
+    assert state[drop_me].outcome == "stopped" and not state[drop_me].open
+    assert state[ew].needs["children"] == [ew_c3] and state[ew_c3].open and state[ew_c3].wait == until(ew)
+    assert state[u_dec].open and state[u_dec].after == (ew_c3,) and state[u_dec].wait == until(ew_c3)
+
+    # Re-answer -> runs exp_wait -> c3 -> u_after_dec; undo mid-running c3 emits run.stop ONCE!
+    step(22.0, "decision.answered", dec_id, {"answer": "Hold"})
+    step(23.0, "run.ended", live_run(state, ew), {"outcome": "ok", "result": "ew-r1"})
+    c3_run = live_run(state, ew_c3)
+    _, eff_undo2 = step(24.0, "decision.undone", dec_id, {})
+    assert [e for e in eff_undo2 if e.kind == "run.stop"] == [Effect("run.stop", {"run": c3_run})]
+    assert dangling(state) == [] and stalled(state) == []
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+
+def test_worker_prompt_effective_overrides_dedup_repo_deliverable_fallback_and_literal_braces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat import changes
+    from cc_unichat.changes import Repo
+
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setitem(changes.REPOS, "o/r", Repo("o/r", {"deliverables": {"lane-a": "Repo fallback goal"}}))
+    db = tmp_path / "prompt_dedup.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> State:
+        nonlocal state
+        state, _ = log.append(state, at, kind, subject, data)
+        return state
+
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    find_cmd = "find . -name '*.py' -exec grep -l '{item}' {} +"
+    awk_cmd = 'awk \'{print $1, "{{literal}}", "{item}"}\' metrics.tsv'
+    defn = {
+        "deliverable": "Ask-owned deliverable",
+        "kinds": {
+            "exp": {
+                "worker": "builder",
+                "repo": "yasyf/cc-unichat",
+                "criteria": [{"text": "Kind base criterion", "check": "bench"}],
+                "checks": [{"id": "bench", "command": find_cmd}],
+                "resources": ["cloud-vm"],
+                "teardown": "cleanup",
+            }
+        },
+        "items": [
+            {"id": "e_inh", "kind": "exp", "brief": "Inherited benchmark"},
+            {
+                "id": "e_over",
+                "kind": "exp",
+                "brief": "Overridden benchmark",
+                "criteria": [{"text": "Custom p99 target", "check": "bench"}],
+                "teardown": "cleanup_over",
+            },
+            {
+                "id": "kless",
+                "worker": "job",
+                "brief": "Kindless job with ref",
+                "command": "pytest -q",
+                "repo": "yasyf/cc-unichat",
+                "ref": "main",
+                "criteria": [{"text": "Kindless criterion", "check": "awk_chk"}],
+                "checks": [{"id": "awk_chk", "command": awk_cmd}],
+                "resources": ["gpu-box"],
+                "teardown": "cleanup",
+            },
+            {"id": "cleanup", "worker": "operator", "brief": "Cleanup main", "after": ["e_inh", "kless"]},
+            {"id": "cleanup_over", "worker": "operator", "brief": "Cleanup over", "after": ["e_over"]},
+        ],
+    }
+    step(3.0, "drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    ask_id = f"ask-{s}"
+    e_inh, e_over, kless = f"task-{s}.e_inh", f"task-{s}.e_over", f"task-{s}.kless"
+
+    def proj(tid: str) -> dict[str, Any]:
+        return json.loads(
+            run.prompt(state, {"run": live_run(state, tid), "about": tid, "role": state[tid].role}).decode()
+        )["projection"]
+
+    p_inh, p_over, p_kless = proj(e_inh), proj(e_over), proj(kless)
+    for p in (p_inh, p_over, p_kless):
+        assert "deliverable" not in p
+        assert next(x["deliverable"] for x in p["lineage"] if x["id"] == ask_id) == "Ask-owned deliverable"
+        assert "kinds" not in next(x for x in p["lineage"] if x["id"] == ask_id)
+        assert not ({"spec", "criteria", "resources", "teardown"} & set(p["subject"]["needs"]))
+
+    assert p_inh["criteria"] == [{"id": "c1", "text": "Kind base criterion", "check": "bench"}]
+    assert p_inh["checks"] == [{"id": "bench", "command": find_cmd, "host": "box"}]
+    assert p_inh["resources"] == ["cloud-vm"] and p_inh["teardown"] == "cleanup"
+
+    assert p_over["criteria"] == [{"id": "c1", "text": "Custom p99 target", "check": "bench"}]
+    assert p_over["checks"] == [{"id": "bench", "command": find_cmd, "host": "box"}]
+    assert p_over["resources"] == ["cloud-vm"] and p_over["teardown"] == "cleanup_over"
+    raw_over = json.dumps(p_over)
+    assert raw_over.count("Custom p99 target") == 1 and "Kind base criterion" not in raw_over
+
+    assert p_kless["checks"] == [{"id": "awk_chk", "command": awk_cmd, "host": "box", "ref": "main"}]
+    assert p_kless["resources"] == ["gpu-box"] and p_kless["teardown"] == "cleanup"
+
+    # Ask projection retains subject.kinds when not in lineage.
+    assert "exp" in run.projection(state, ask_id)["subject"]["kinds"]
+
+    # Renaming a kind check still referenced by an item's overridden criterion refuses atomically.
+    bad_rename = drive.revise_rule(
+        state.subjects,
+        ask_id,
+        {"revise": {"kinds": {"exp": {"criteria": None, "checks": [{"id": "bench2", "command": awk_cmd}]}}}},
+    )
+    assert bad_rename and "e_over" in bad_rename and "bench" in bad_rename
+
+    # Clearing ask.deliverable activates repo deliverable fallback without duplicating when set.
+    step(4.0, "ask.deliverable", ask_id, {"deliverable": ""})
+    p_fb = proj(e_inh)
+    assert next(x["deliverable"] for x in p_fb["lineage"] if x["id"] == ask_id) == ""
+    assert p_fb["deliverable"] == "Repo fallback goal"
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
