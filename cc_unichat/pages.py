@@ -266,7 +266,9 @@ def ask_summaries(
 
 
 def ask_status(ask: Ask, summaries: Mapping[str, AskSummary]) -> tuple[str, str | None]:
-    return (summaries[ask.id].status, summaries[ask.id].reason) if ask.open else ("done", None)
+    if not ask.open:
+        return ("stopped", ask.stopped) if ask.stopped is not None else ("done", None)
+    return summaries[ask.id].status, summaries[ask.id].reason
 
 
 def task_counts(state: State, kept: Iterable[str]) -> dict[str, int]:
@@ -647,7 +649,7 @@ def deliverable_items(state: State, lane_id: str) -> list[dict[str, Any]]:
             *(f"{t.id}: {label(t)}" for t in ts if not t.open and t.outcome in OK),
             *(f"{d.id}: {d.doc.get('title') or d.title or d.id} -> {answer_label(d)}" for d in ds if d.answer),
             *(f"{c.id}: {c.title or c.id} (merged)" for c in cs if c.status == "merged"),
-            *(f"{k.id}: {goal_of(k)}" for k in ks if not k.open),
+            *(f"{k.id}: {goal_of(k)}" for k in ks if not k.open and k.stopped is None),
         ]
         left = [
             *(f"{d.id} (decision): {d.doc.get('title') or d.title or d.id}" for d in ds if d.open),
@@ -856,7 +858,12 @@ def ask_activity(
 
 def idle_entries(state: State, at: float = 0.0) -> list[tuple[Ask, str, list[str], list[str]]]:
     live = [
-        a for a in state.live(Ask) if not a.deleted and a.lane in state.subjects and answered_card(state, a) is None
+        a
+        for a in state.live(Ask)
+        if not a.deleted
+        and a.lane in state.subjects
+        and not reduce.lane_stopped(state, a.lane)
+        and answered_card(state, a) is None
     ]
     goals, recs = {a.id: context.deliverable_of(a) for a in live}, open_records(state)
     has_goal = {a.lane for a in live if goals[a.id]}

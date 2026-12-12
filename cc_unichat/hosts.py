@@ -125,8 +125,9 @@ def runnable(state: State, task: Task) -> bool:
 
 def queued(state: State) -> list[Task]:
     busy = {r.about for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)}
+    stopped = {ln.id for ln in state.of(Lane) if ln.stopped is not None}
     gens = generations(state)
-    waiting = [t for t in state.live(Task) if t.id not in busy and runnable(state, t)]
+    waiting = [t for t in state.live(Task) if t.id not in busy and t.lane not in stopped and runnable(state, t)]
     return sorted(
         waiting,
         key=lambda t: (t.rank, t.lane == META, -gens[t.id], -t.priority, seq(t.id), t.needs.get("order", 0), t.id),
