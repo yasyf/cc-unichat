@@ -493,11 +493,14 @@ def retried(state: State, event: Event, run: Run) -> State:
     return state
 
 
-def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
-    data = event.data
+def claimed_ws(run: Run, data: Mapping[str, Any]) -> tuple[str, str] | None:
     stream, ws = data.get("stream"), data.get("workspace")
     ok = run.stream is None and host(run) in ("remote", BOX)
-    claimed = (stream, ws) if ok and isinstance(stream, str) and stream and isinstance(ws, str) and ws else None
+    return (stream, ws) if ok and isinstance(stream, str) and isinstance(ws, str) and ws else None
+
+
+def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
+    data, claimed = event.data, claimed_ws(run, event.data)
     if not run.open:
         if not claimed:
             return state, []
@@ -533,10 +536,14 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     state, effects = settle(deliver(state, t.lane, event, t.ask, wake=not rest), t.lane, event)
             state, more = schedule(state, event)
             busy = state[t.id].open or any(r.about == t.id and r.role != "judge" for r in state.live(Run))
-            r = run if run.stream and holds(run) and not kept else None if busy else retained(state, t.id)
-            rel_ws = claimed[1] if r is run and claimed else r.workspace if r else None
-            state, rel = release(state, event, r.id, r.stream, ws=rel_ws) if r else (state, [])
-            return state, [*effects, *more, *rel]
+            rel_ws = claimed[1] if claimed else run.workspace
+            targets = [(run, rel_ws)] if run.stream is not None and holds(run) and not kept else []
+            if not busy and (ret := retained(state, t.id)) and ret.id != run.id and ret.workspace != rel_ws:
+                targets.append((ret, ret.workspace))
+            for x, xws in targets:
+                state, rel = release(state, event, x.id, x.stream, ws=xws)
+                effects += rel
+            return state, [*effects, *more]
 
 
 @on("owner.said")
