@@ -2808,3 +2808,63 @@ def test_overlapping_release_claims_deduplicate_in_either_order_and_preserve_new
     assert releases(st("run.ended", r_new.id, outcome="ok")) == [
         Effect("host.release", {"release": f"release-{r_new.id}", "stream": "/s/new.jsonl"})
     ]
+
+
+def test_ambiguous_claim_retains_owner_release_surfaces_once_and_restart_preserves_remote_launch_lease() -> None:
+    from cc_unichat.sim.grade import dangling, stalled
+
+    s = routed()
+    s("task", "ask-1", brief="ambiguous open")
+    effs = s(
+        "run.ended",
+        "run-3",
+        outcome="unstarted",
+        stream="",
+        workspace="ccu-3-0",
+        ambiguous="cannot prove ownership of ccu-3-0 (pre-claim status unavailable)",
+    )
+    assert [e for e in effs if e.kind == "host.release"] == []
+    tells = [e for e in effs if e.kind == "operator.tell"]
+    assert len(tells) == 1 and tells[0].data["about"] == "release-run-3" and "ccu-3-0" in tells[0].data["text"]
+    rel = s.state["release-run-3"]
+    assert rel.open and rel.wait == OWNER and rel.workspace == "ccu-3-0" and "cannot prove" in (rel.title or "")
+    assert s.state.defects["host.unreleased"] == 1
+    assert stalled(s.state) == [] and dangling(s.state) == []
+
+    # Duplicate event for same run/workspace and daemon.started never re-surface or emit host.release.
+    dup_effs = s("run.ended", "run-3", outcome="unstarted", stream="", workspace="ccu-3-0", ambiguous="again")
+    assert [e for e in dup_effs if e.kind in ("host.release", "operator.tell")] == []
+    assert s.state.defects["host.unreleased"] == 1
+    ds_effs = s("daemon.started", "daemon", following=[])
+    assert [e for e in ds_effs if e.kind in ("host.release", "operator.tell")] == []
+    assert s.state["release-run-3"].wait == OWNER and s.state.defects["host.unreleased"] == 1
+
+    # Ambiguous handoff on an already-closed run preserves outcome, retains Release(OWNER), and surfaces once.
+    sc = routed()
+    sc("task", "ask-1", brief="ambiguous closed")
+    sc("task.stopped", "task-3", why="cancelled")
+    sc("run.ended", "run-3", outcome="stopped", result="stopped: cancelled")
+    late = sc("run.ended", "run-3", outcome="unstarted", stream="", workspace="ccu-3-0", ambiguous="corrupt claim")
+    assert sc.state["run-3"].outcome == "stopped" and sc.state["run-3"].result == "stopped: cancelled"
+    assert [e for e in late if e.kind == "host.release"] == []
+    assert len([e for e in late if e.kind == "operator.tell"]) == 1
+    assert sc.state["release-run-3"].wait == OWNER and sc.state["release-run-3"].workspace == "ccu-3-0"
+    assert sc.state.defects["host.unreleased"] == 1
+
+    # daemon.started preserves original launch deadline for unstarted remote/box runs, never extending past RUN_LEASE.
+    sr = routed()
+    sr.at = 1000.0
+    sr("task", "ask-1", brief="remote worker")
+    r_rem = next(r.id for r in sr.state.live(Run) if r.role == "builder")
+    sr("task", "ask-1", brief="box job", role="job", needs={"command": "echo hi"})
+    r_job = next(r.id for r in sr.state.live(Run) if r.role == "job")
+    sr("task", "ask-1", brief="local op", role="operator")
+    r_loc = next(r.id for r in sr.state.live(Run) if r.role == "operator")
+    assert sr.state[r_rem].wait == Wait(deadline=1000.0 + RUN_LEASE)
+    assert sr.state[r_job].wait == Wait(deadline=1000.0 + RUN_LEASE)
+
+    sr.at = 1400.0
+    sr("daemon.started", "daemon", following=[])
+    assert sr.state[r_rem].wait == Wait(deadline=1000.0 + RUN_LEASE)
+    assert sr.state[r_job].wait == Wait(deadline=1000.0 + RUN_LEASE)
+    assert sr.state[r_loc].wait == Wait(deadline=1400.0 + RUN_LEASE)

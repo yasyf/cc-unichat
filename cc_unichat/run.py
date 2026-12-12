@@ -541,9 +541,9 @@ def claim_deadline(run: Run, now: float) -> float:
 
 
 def clear_claim(id: str) -> None:
-    base = HOME / "runs" / f"{id}.jsonl"
-    for suffix in (".claim", ".cpid"):
-        base.with_suffix(suffix).unlink(missing_ok=True)
+    runs = HOME / "runs"
+    for p in (runs / f"{id}.claim", *runs.glob(f"{id}.cpid*")):
+        p.unlink(missing_ok=True)
 
 
 def abort_claim(run_id: str) -> asyncio.subprocess.Process | None:

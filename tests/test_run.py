@@ -14,7 +14,7 @@ import sys
 import time
 import tomllib
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -3077,6 +3077,715 @@ async def test_release_execution_guards_stale_retries_overlapping_claims_new_lif
         if dl_server.timer:
             dl_server.timer.cancel()
         dl_server.log.db.close()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+@pytest.mark.parametrize(
+    ("role", "task_extra"),
+    [
+        pytest.param("builder", {}, id="worker"),
+        pytest.param("job", {"needs": {"command": "echo hi"}}, id="box-job"),
+    ],
+)
+async def test_interrupted_pool_claim_with_and_without_allocation_reconciles_across_restart_retry_and_failed_teardown(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, role: str, task_extra: dict[str, Any]
+) -> None:
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+
+    async def stub_judge(id: str, effect: Effect, state: State) -> Outcome:
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"], "lane": "lane-a"}
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    async def stub_start(id: str, effect: Effect, state: State) -> Outcome | None:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    execs = {
+        **EXECUTORS,
+        "run.start": stub_start,
+        "judge": stub_judge,
+        "react": noop,
+        "publish": noop,
+        "title": noop,
+        "operator.tell": noop,
+    }
+
+    for allocated in (True, False):
+        sub = tmp_path / f"alloc-{allocated}"
+        sub.mkdir()
+        home = sub / "state"
+        home.mkdir()
+        (home / "config.toml").write_text((run.HOME / "config.toml").read_text())
+        monkeypatch.setattr(run, "HOME", home)
+        (fakes / "cc-remote").write_text("")
+        clock = [1000.0]
+
+        wrap_cc_remote(
+            fakes,
+            """  "pool claim")
+    ws="$3"
+    echo "{\\"workspace\\": \\"$ws\\", \\"machine\\": \\"m-1\\", \\"allocation\\": \\"warm\\"}"
+    ;;
+  destroy*)
+    if [ -n "${FAKE_DESTROY_FAIL:-}" ] && [ "$2" = "$FAKE_DESTROY_FAIL" ]; then
+      echo "provider 503" >&2
+      exit 1
+    fi
+    ;;""",
+        )
+
+        db_path = home / "log.db"
+        lg = Log(db_path)
+        st, _ = lg.append(State(), clock[0], "owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+        st, _ = lg.append(
+            st, clock[0], "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}
+        )
+        st, out = lg.append(
+            st, clock[0], "task", "ask-1", {"brief": f"interrupted {allocated}", "role": role, **task_extra}
+        )
+        start_id, start_eff = next((eid, eff) for eid, eff in out if eff.kind == "run.start")
+        r1_id, t_id = start_eff.data["run"], start_eff.data["about"]
+        step1 = "ccu-" + start_id.replace(".", "-")
+        for eid, _ in lg.pending():
+            if eid != start_id:
+                lg.drop(eid)
+        lg.db.close()
+
+        # Simulate restart killing in-flight pool claim after writing durable .claim (no .jsonl header).
+        (home / "runs").mkdir(parents=True, exist_ok=True)
+        rec = {"workspace": step1, "run": r1_id, "at": clock[0], "deadline": clock[0] + 480.0, "proven": True}
+        (home / "runs" / f"{start_id}.claim").write_text(json.dumps(rec) + "\n")
+        monkeypatch.setenv("FAKE_RECORDED", json.dumps([{"name": step1}]) if allocated else "[]")
+        if allocated:
+            monkeypatch.setenv("FAKE_DESTROY_FAIL", step1)
+        else:
+            monkeypatch.delenv("FAKE_DESTROY_FAIL", raising=False)
+        monkeypatch.delenv("FAKE_STATUS_FAIL", raising=False)
+
+        clock[0] = 1050.0
+        restarted = Daemon(Log(db_path), execs, now=lambda: clock[0])
+        try:
+            restarted.started()
+            restarted.resume()
+            await settle(restarted)
+
+            calls = (fakes / "cc-remote").read_text().splitlines()
+            # Never replays pool claim with the interrupted step name!
+            assert f"pool claim {step1} --config c.yaml" not in calls
+            runs = sorted(
+                (r for r in restarted.state.of(Run) if r.about == t_id and r.role != "judge"),
+                key=lambda r: run.seq(r.id),
+            )
+            assert len(runs) == 2 and runs[0].id == r1_id and runs[0].outcome == "unstarted"
+            assert runs[1].outcome == "ok" and runs[1].workspace != step1
+            assert not (home / "runs" / f"{start_id}.claim").exists()
+            rel_id = f"release-{r1_id}"
+
+            if not allocated:
+                assert rel_id not in restarted.state.subjects
+                assert not any(c.startswith(f"destroy {step1}") for c in calls)
+                assert restarted.log.replay(rebuild=True) == restarted.state
+            else:
+                assert restarted.state[rel_id].open and restarted.state[rel_id].workspace == step1
+                assert restarted.state[rel_id].stream == ""
+                assert calls.count(f"destroy {step1} --config c.yaml") == 1
+                assert restarted.log.replay(rebuild=True)[rel_id].workspace == step1
+
+                # Failed teardown across retries (with status failing) retains Release and tallies host.unreleased.
+                monkeypatch.setenv("FAKE_STATUS_FAIL", "1")
+                for n in range(1, reduce.RELEASE_TRIES + 1):
+                    clock[0] = restarted.state[rel_id].wait.deadline
+                    restarted.drain()
+                    await settle(restarted)
+                    assert restarted.state[rel_id].open and restarted.state[rel_id].tries == n
+                assert restarted.state.defects["host.unreleased"] == 1
+
+                # Once provider confirms step1 gone, durable Release completes cleanly without reclaiming step1.
+                monkeypatch.delenv("FAKE_STATUS_FAIL", raising=False)
+                monkeypatch.setenv("FAKE_RECORDED", "[]")
+                clock[0] = restarted.state[rel_id].wait.deadline
+                restarted.drain()
+                await settle(restarted)
+                assert rel_id not in restarted.state.subjects
+                all_calls = (fakes / "cc-remote").read_text().splitlines()
+                assert f"pool claim {step1} --config c.yaml" not in all_calls
+                assert restarted.log.replay(rebuild=True) == restarted.state
+        finally:
+            if restarted.timer:
+                restarted.timer.cancel()
+            restarted.log.db.close()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_hung_pool_claim_is_bounded_below_run_lease_including_across_restart_and_kills_process_group(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(run, "CLAIM_TIMEOUT", 0.25)
+    child_pid_file = fakes / "grandchild.pid"
+    state_ws = fakes / "provider_ws"
+    wrap_cc_remote(
+        fakes,
+        f"""  "pool claim")
+    ws="$3"
+    echo "$ws" > "{state_ws}"
+    sleep 30 &
+    echo $! > "{child_pid_file}"
+    wait
+    ;;
+  status*)
+    if [ -f "{state_ws}" ]; then
+      ws=$(cat "{state_ws}")
+      echo '{{"workspaces": [{{"name": "'"$ws"'"}}]}}'
+    else
+      echo '{{"workspaces": []}}'
+    fi
+    ;;
+  destroy*)
+    rm -f "{state_ws}"
+    ;;""",
+    )
+
+    async def stub_judge(id: str, effect: Effect, state: State) -> Outcome:
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"], "lane": "lane-a"}
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    async def stub_start(id: str, effect: Effect, state: State) -> Outcome | None:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    execs = {**EXECUTORS, "run.start": stub_start, "judge": stub_judge, "react": noop, "publish": noop, "title": noop}
+    clock = [1000.0]
+    server = Daemon(Log(run.HOME / "log.db"), execs, now=lambda: clock[0])
+    try:
+        server.submit("owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+        await settle(server)
+        t0 = time.monotonic()
+        tid = f"task-{server.submit('task', 'ask-1', {'brief': 'hung claim', 'role': 'builder'}).seq}"
+        await settle(server)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 5.0
+
+        runs = sorted(
+            (r for r in server.state.of(Run) if r.about == tid and r.role != "judge"), key=lambda r: run.seq(r.id)
+        )
+        assert len(runs) == 2 and all(r.outcome == "unstarted" for r in runs)
+        assert all("TimeoutError" in (r.result or "") for r in runs)
+        assert child_pid_file.is_file()
+        gpid = int(child_pid_file.read_text().strip())
+        await until_true(lambda: not run.living(gpid))
+        # Both timed-out attempts allocated their step workspaces and released them cleanly.
+        calls = (fakes / "cc-remote").read_text().splitlines()
+        destroys = [c for c in calls if c.startswith("destroy ccu-")]
+        assert len(destroys) == 2 and not list(server.state.of(Release))
+    finally:
+        if server.timer:
+            server.timer.cancel()
+        server.log.db.close()
+
+    # Part B: Across restart, daemon.started preserves original launch lease and expired budget refuses fresh claim.
+    monkeypatch.setattr(run, "CLAIM_TIMEOUT", 480.0)
+    wrap_cc_remote(fakes, "")
+    monkeypatch.setenv("FAKE_REFUSE", "1")
+    monkeypatch.setenv("FAKE_RECORDED", "[]")
+    db2 = tmp_path / "restart-bound.db"
+    home2 = tmp_path / "home2"
+    home2.mkdir()
+    (home2 / "config.toml").write_text((run.HOME / "config.toml").read_text())
+    monkeypatch.setattr(run, "HOME", home2)
+    (fakes / "cc-remote").write_text("")
+    lg2 = Log(db2)
+    st, _ = lg2.append(State(), 1000.0, "owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+    st, _ = lg2.append(st, 1000.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    st, out = lg2.append(st, 1000.0, "task", "ask-1", {"brief": "restart budget", "role": "builder"})
+    start_id, start_eff = next((eid, eff) for eid, eff in out if eff.kind == "run.start")
+    rid = start_eff.data["run"]
+    for eid, _ in lg2.pending():
+        if eid != start_id:
+            lg2.drop(eid)
+    lg2.db.close()
+
+    now2 = [1500.0]  # 500s elapsed (> CLAIM_TIMEOUT=480s, < RUN_LEASE=600s)
+    d2 = Daemon(Log(db2), execs, now=lambda: now2[0])
+    try:
+        d2.started()
+        assert d2.state[rid].wait == Wait(deadline=1600.0)
+        d2.resume()
+        await settle(d2)
+        assert d2.state[rid].outcome == "unstarted" and "TimeoutError" in (d2.state[rid].result or "")
+        # First run never spawned pool claim because its budget from t=1000 was already exhausted at t=1500.
+        assert (
+            f"pool claim ccu-{start_id.replace('.', '-')} --config c.yaml"
+            not in (fakes / "cc-remote").read_text().splitlines()
+        )
+    finally:
+        if d2.timer:
+            d2.timer.cancel()
+        d2.log.db.close()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_surviving_claim_is_fenced_and_killed_before_replay_late_allocation_or_destroy(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    late_marker = fakes / "late_allocated"
+    step_name = "ccu-3-0"
+    surviving_script = tmp_path / "surviving-claim.sh"
+    surviving_script.write_text(
+        f"""#!/bin/sh
+# {step_name}
+sleep 0.4
+echo "late" > "{late_marker}"
+"""
+    )
+    surviving_script.chmod(0o755)
+
+    wrap_cc_remote(
+        fakes,
+        """  "pool claim")
+    ws="$3"
+    echo "{\\"workspace\\": \\"$ws\\", \\"machine\\": \\"m-1\\", \\"allocation\\": \\"warm\\"}"
+    ;;""",
+    )
+
+    async def stub_judge(id: str, effect: Effect, state: State) -> Outcome:
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"], "lane": "lane-a"}
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    async def stub_start(id: str, effect: Effect, state: State) -> Outcome | None:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    execs = {**EXECUTORS, "run.start": stub_start, "judge": stub_judge, "react": noop, "publish": noop, "title": noop}
+    db_path = run.HOME / "log.db"
+    lg = Log(db_path)
+    st, _ = lg.append(State(), 1000.0, "owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+    st, _ = lg.append(st, 1000.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    st, out = lg.append(st, 1000.0, "task", "ask-1", {"brief": "surviving claim", "role": "builder"})
+    start_id, start_eff = next((eid, eff) for eid, eff in out if eff.kind == "run.start")
+    rid = start_eff.data["run"]
+    step1 = "ccu-" + start_id.replace(".", "-")
+    for eid, _ in lg.pending():
+        if eid != start_id:
+            lg.drop(eid)
+    lg.db.close()
+
+    # Spawn a real surviving process group whose command line contains step1 and would allocate late if not killed.
+    surviving_script.write_text(
+        f"""#!/bin/sh
+sleep 0.5
+echo "late" > "{late_marker}"
+"""
+    )
+    (run.HOME / "runs").mkdir(parents=True, exist_ok=True)
+    rec = {"workspace": step1, "run": rid, "at": 1000.0, "deadline": 1480.0, "proven": True}
+    (run.HOME / "runs" / f"{start_id}.claim").write_text(json.dumps(rec) + "\n")
+    proc = subprocess.Popen([str(surviving_script), step1], start_new_session=True)
+    (run.HOME / "runs" / f"{start_id}.cpid").write_text(f"{proc.pid}\n")
+    monkeypatch.setenv("FAKE_RECORDED", json.dumps([{"name": step1}]))
+
+    d = Daemon(Log(db_path), execs, now=lambda: 1010.0)
+    try:
+        d.started()
+        d.resume()
+        await settle(d)
+        assert not run.living(proc.pid)
+        await asyncio.sleep(0.55)
+        assert not late_marker.exists()
+        calls = (fakes / "cc-remote").read_text().splitlines()
+        assert f"pool claim {step1} --config c.yaml" not in calls
+        assert calls.count(f"destroy {step1} --config c.yaml") == 1
+        assert not list(d.state.of(Release))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+    # Part B: Pre-PID atomic fence prevents a tardy CLAIM_SH wrapper from exec'ing cc-remote.
+    fence_pid = tmp_path / "fenced.cpid"
+    assert await run.kill_claim(fence_pid, "ccu-99-0") is True
+    assert fence_pid.read_text().strip() == "0"
+    tardy_marker = tmp_path / "tardy_ran"
+    res = subprocess.run(
+        ["sh", "-c", run.CLAIM_SH, str(fence_pid), "sh", "-c", f'echo ran > "{tardy_marker}"'],
+        capture_output=True,
+    )
+    assert res.returncode == 97 and not tardy_marker.exists()
+
+    # Part C: Concurrent duplicate in-process run.start calls for the same outbox id execute pool claim only once.
+    (fakes / "cc-remote").write_text("")
+    wrap_cc_remote(
+        fakes,
+        """  "pool claim")
+    sleep 0.1
+    echo '{"workspace": "w-1", "machine": "m-1", "allocation": "warm"}'
+    ;;""",
+    )
+    monkeypatch.setenv("FAKE_RECORDED", "[]")
+    s_dup = routed()
+    s_dup("task", "ask-1", brief="dup replay")
+    eff_dup = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    res_a, res_b = await asyncio.gather(
+        run.start("55.0", eff_dup, s_dup.state),
+        run.start("55.0", eff_dup, s_dup.state),
+    )
+    assert res_a is not None and res_b is not None and res_a[0] == "run.started" and res_b[0] == "run.started"
+    assert res_a[2]["pid"] == res_b[2]["pid"]
+    dup_calls = (fakes / "cc-remote").read_text().splitlines()
+    assert [c for c in dup_calls if c.startswith("pool claim")] == ["pool claim ccu-55-0 --config c.yaml"]
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_concurrent_stop_late_claim_success_and_spend_hold_preserve_ownership_without_leak(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    claim_entered = fakes / "claim_entered"
+    claim_gate = fakes / "claim_gate"
+    provider_ws = fakes / "provider_ws"
+    wrap_cc_remote(
+        fakes,
+        f"""  "pool claim")
+    ws="$3"
+    echo "$ws" > "{provider_ws}"
+    : > "{claim_entered}"
+    while [ ! -e "{claim_gate}" ]; do sleep 0.02; done
+    echo '{{"workspace": "'"$ws"'", "machine": "m-1", "allocation": "warm"}}'
+    ;;
+  status*)
+    if [ -f "{provider_ws}" ]; then
+      ws=$(cat "{provider_ws}")
+      echo '{{"workspaces": [{{"name": "'"$ws"'"}}]}}'
+    else
+      echo '{{"workspaces": []}}'
+    fi
+    ;;
+  destroy*)
+    rm -f "{provider_ws}"
+    ;;""",
+    )
+
+    async def stub_judge(id: str, effect: Effect, state: State) -> Outcome:
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"], "lane": "lane-a"}
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    async def stub_start(id: str, effect: Effect, state: State) -> Outcome | None:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    execs = {**EXECUTORS, "run.start": stub_start, "judge": stub_judge, "react": noop, "publish": noop, "title": noop}
+
+    # Part A: task.stopped during pool claim aborts claim, keeps stopped outcome, and destroys workspace.
+    d1 = Daemon(Log(run.HOME / "log.db"), execs, now=lambda: 1000.0)
+    try:
+        d1.submit("owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+        await settle(d1)
+        tid = f"task-{d1.submit('task', 'ask-1', {'brief': 'stop mid-claim', 'role': 'builder'}).seq}"
+        rid = next(r.id for r in d1.state.live(Run) if r.about == tid)
+        await until_true(claim_entered.exists)
+        claimed_name = provider_ws.read_text().strip()
+        d1.submit("task.stopped", tid, {"why": "user cancelled"})
+        await settle(d1)
+        assert d1.state[rid].outcome == "stopped" and d1.state[rid].result == "stopped: user cancelled"
+        calls = (fakes / "cc-remote").read_text().splitlines()
+        assert calls.count(f"destroy {claimed_name} --config c.yaml") == 1
+        assert not any(c.startswith(("keys push", "step")) for c in calls)
+        assert not list(d1.state.of(Release))
+    finally:
+        if d1.timer:
+            d1.timer.cancel()
+        d1.log.db.close()
+
+    # Part B: Late pool claim JSON success right as stop aborts hands returned workspace to Release without launching.
+    (fakes / "cc-remote").write_text("")
+    s_late = routed()
+    s_late("task", "ask-1", brief="late json")
+    orig_output = run.output
+    entered_late, release_late = asyncio.Event(), asyncio.Event()
+
+    async def late_output(*argv: str) -> bytes:
+        if argv[1:3] == ("pool", "claim"):
+            entered_late.set()
+            await release_late.wait()
+            return json.dumps({"workspace": "w-late", "machine": "m-1"}).encode()
+        return await orig_output(*argv)
+
+    monkeypatch.setattr(run, "output", late_output)
+    eff_late = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    task_late = asyncio.create_task(run.start("77.0", eff_late, s_late.state))
+    await asyncio.wait_for(entered_late.wait(), 5.0)
+    run.abort_claim("run-3")
+    release_late.set()
+    k_late, sub_late, d_late = await asyncio.wait_for(task_late, 5.0)
+    monkeypatch.setattr(run, "output", orig_output)
+    assert (k_late, sub_late, d_late["outcome"], d_late["stream"], d_late["workspace"]) == (
+        "run.ended",
+        "run-3",
+        "unstarted",
+        "",
+        "w-late",
+    )
+    assert not any(c.startswith(("keys push", "step")) for c in (fakes / "cc-remote").read_text().splitlines())
+
+    # Part C: Restart after task.stopped closed run with pending run.start (with and without .claim).
+    for had_claim in (True, False):
+        sub_c = tmp_path / f"stopped-restart-{had_claim}"
+        sub_c.mkdir()
+        home_c = sub_c / "state"
+        home_c.mkdir()
+        (home_c / "config.toml").write_text((run.HOME / "config.toml").read_text())
+        monkeypatch.setattr(run, "HOME", home_c)
+        (fakes / "cc-remote").write_text("")
+        db_c = home_c / "log.db"
+        lg = Log(db_c)
+        st, _ = lg.append(State(), 1000.0, "owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+        st, _ = lg.append(
+            st, 1000.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}
+        )
+        st, out = lg.append(st, 1000.0, "task", "ask-1", {"brief": "stopped before restart", "role": "builder"})
+        sid, seff = next((eid, eff) for eid, eff in out if eff.kind == "run.start")
+        rid_c, tid_c = seff.data["run"], seff.data["about"]
+        step_c = "ccu-" + sid.replace(".", "-")
+        st, _ = lg.append(st, 1005.0, "task.stopped", tid_c, {"why": "no longer needed"})
+        st, _ = lg.append(st, 1005.0, "run.ended", rid_c, {"outcome": "stopped", "result": "stopped: no longer needed"})
+        for eid, _ in lg.pending():
+            if eid != sid:
+                lg.drop(eid)
+        lg.db.close()
+
+        if had_claim:
+            (home_c / "runs").mkdir(parents=True, exist_ok=True)
+            rec = {"workspace": step_c, "run": rid_c, "at": 1000.0, "deadline": 1480.0, "proven": True}
+            (home_c / "runs" / f"{sid}.claim").write_text(json.dumps(rec) + "\n")
+            provider_ws.write_text(step_c)
+        else:
+            provider_ws.unlink(missing_ok=True)
+
+        dc = Daemon(Log(db_c), execs, now=lambda: 1010.0)
+        try:
+            dc.started()
+            dc.resume()
+            await settle(dc)
+            assert dc.state[rid_c].outcome == "stopped" and dc.state[rid_c].result == "stopped: no longer needed"
+            calls = (fakes / "cc-remote").read_text().splitlines()
+            assert not any(c.startswith("pool claim") for c in calls)
+            assert calls.count(f"destroy {step_c} --config c.yaml") == (1 if had_claim else 0)
+            assert not list(dc.state.of(Release))
+        finally:
+            if dc.timer:
+                dc.timer.cancel()
+            dc.log.db.close()
+
+    # Part D: Interrupted .claim + spend ceiling reached on restart holds run AND destroys allocated workspace.
+    now_d = [time.time()]
+    sub_d = tmp_path / "spend-claim"
+    sub_d.mkdir()
+    home_d = sub_d / "state"
+    home_d.mkdir()
+    (home_d / "config.toml").write_text((run.HOME / "config.toml").read_text())
+    monkeypatch.setattr(run, "HOME", home_d)
+    (fakes / "cc-remote").write_text("")
+    db_d = home_d / "log.db"
+    lg = Log(db_d)
+    st, _ = lg.append(
+        State(),
+        now_d[0],
+        "budget.configured",
+        spend.BUDGET,
+        {"ceilings": {"0": 3.0, "1": 2.0, "2": 1.0}, "meta": 0.15, "zone": spend.DEFAULT["zone"]},
+    )
+    st, _ = lg.append(st, now_d[0], "owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+    st, _ = lg.append(st, now_d[0], "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    st, out = lg.append(st, now_d[0], "task", "ask-2", {"brief": "spend mid-claim", "role": "builder"})
+    sid_d, seff_d = next((eid, eff) for eid, eff in out if eff.kind == "run.start")
+    rid_d = seff_d.data["run"]
+    step_d = "ccu-" + sid_d.replace(".", "-")
+    st, _ = lg.append(st, now_d[0], "run.ended", "run-3", {"outcome": "ok", "dollars": 1.0})
+    for eid, _ in lg.pending():
+        if eid != sid_d:
+            lg.drop(eid)
+    lg.db.close()
+
+    (home_d / "runs").mkdir(parents=True, exist_ok=True)
+    rec = {"workspace": step_d, "run": rid_d, "at": now_d[0], "deadline": now_d[0] + 480.0, "proven": True}
+    (home_d / "runs" / f"{sid_d}.claim").write_text(json.dumps(rec) + "\n")
+    provider_ws.write_text(step_d)
+
+    dd = Daemon(Log(db_d), execs, now=lambda: now_d[0])
+    try:
+        dd.started()
+        dd.resume()
+        await settle(dd)
+        assert dd.state[rid_d].open and dd.state[rid_d].held == dict(seff_d.data)
+        assert dd.state[rid_d].wait == until(spend.BUDGET)
+        calls = (fakes / "cc-remote").read_text().splitlines()
+        assert not any(c.startswith("pool claim") for c in calls)
+        assert calls.count(f"destroy {step_d} --config c.yaml") == 1
+        assert not list(dd.state.of(Release))
+    finally:
+        if dd.timer:
+            dd.timer.cancel()
+        dd.log.db.close()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_never_destroys_foreign_retained_or_ambiguous_workspace_and_surfaces_ambiguity_once(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from cc_unichat.daemon import release_match
+    from cc_unichat.effects import Refused
+
+    wrap_cc_remote(fakes, "")
+
+    # Part A: Foreign workspace already present in provider status before claim -> refuses claim and never destroys.
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "ccu-3-0"}]')
+    s_foreign = routed()
+    s_foreign("task", "ask-1", brief="foreign collision")
+    eff_f = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    kf, subf, df = await run.start("3.0", eff_f, s_foreign.state)
+    assert (kf, subf, df["outcome"]) == ("run.ended", "run-3", "unstarted")
+    assert "already exists" in df["result"] and "workspace" not in df
+    calls_f = (fakes / "cc-remote").read_text().splitlines()
+    assert not any(c.startswith(("pool claim", "destroy")) for c in calls_f)
+
+    # Part B & C: Ambiguous interrupted claim (proven=False from pre-claim status failure, or corrupt .claim)
+    # never destroys, retains durable Release(wait=OWNER) across restart & rebuild, and surfaces operator.tell ONCE.
+    for mode in ("unproven", "corrupt"):
+        sub = tmp_path / mode
+        sub.mkdir()
+        home = sub / "state"
+        home.mkdir()
+        (home / "config.toml").write_text((run.HOME / "config.toml").read_text())
+        monkeypatch.setattr(run, "HOME", home)
+        (fakes / "cc-remote").write_text("")
+        told: list[dict[str, Any]] = []
+
+        async def stub_judge(id: str, effect: Effect, state: State) -> Outcome:
+            return "judge.answered", effect.data["about"], {"question": effect.data["question"], "lane": "lane-a"}
+
+        async def noop(id: str, effect: Effect, state: State) -> None:
+            return None
+
+        async def record_tell(id: str, effect: Effect, state: State) -> Outcome:
+            told.append(dict(effect.data))
+            return "operator.told", effect.data["about"], {}
+
+        async def stub_start(id: str, effect: Effect, state: State) -> Outcome | None:
+            if effect.data["role"] == "owner":
+                return "run.ended", effect.data["run"], {"outcome": "ok", "result": "owner"}
+            return await EXECUTORS["run.start"](id, effect, state)
+
+        execs = {
+            **EXECUTORS,
+            "run.start": stub_start,
+            "judge": stub_judge,
+            "react": noop,
+            "publish": noop,
+            "title": noop,
+            "operator.tell": record_tell,
+        }
+
+        db = home / "log.db"
+        lg = Log(db)
+        st, _ = lg.append(State(), 1000.0, "owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+        st, _ = lg.append(
+            st, 1000.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}
+        )
+        st, out = lg.append(st, 1000.0, "task", "ask-1", {"brief": f"ambiguous {mode}", "role": "builder"})
+        sid, seff = next((eid, eff) for eid, eff in out if eff.kind == "run.start")
+        rid = seff.data["run"]
+        step = "ccu-" + sid.replace(".", "-")
+        for eid, _ in lg.pending():
+            if eid != sid:
+                lg.drop(eid)
+        lg.db.close()
+
+        (home / "runs").mkdir(parents=True, exist_ok=True)
+        body = (
+            json.dumps({"workspace": step, "run": rid, "at": 1000.0, "deadline": 1480.0, "proven": False}) + "\n"
+            if mode == "unproven"
+            else "{not-json\n"
+        )
+        (home / "runs" / f"{sid}.claim").write_text(body)
+        monkeypatch.setenv("FAKE_RECORDED", json.dumps([{"name": step}]))
+        # Make retry's pool claim fail cleanly without allocation so only r1's ambiguous obligation is checked.
+        monkeypatch.setenv("FAKE_REFUSE", "1")
+
+        d = Daemon(Log(db), execs, now=lambda: 1010.0)
+        try:
+            d.started()
+            d.resume()
+            await settle(d)
+            rel_id = f"release-{rid}"
+            rel = d.state[rel_id]
+            assert rel.open and rel.wait == OWNER and rel.workspace == step
+            assert d.state.defects["host.unreleased"] == 1
+            assert len(told) == 1 and step in told[0]["text"]
+            assert not any(c.startswith("destroy") for c in (fakes / "cc-remote").read_text().splitlines())
+            # Both release_match and run.release refuse to execute destroy on an OWNER-held ambiguous Release.
+            rel_eff = Effect("host.release", {"release": rel_id, "stream": ""})
+            assert release_match(d.state, "99.0", rel_eff, current=False) is None
+            with pytest.raises(Refused, match="ambiguous"):
+                await run.release("99.0", rel_eff, d.state)
+            assert not any(c.startswith("destroy") for c in (fakes / "cc-remote").read_text().splitlines())
+            # Restart + rebuild preserve ambiguous Release without re-surfacing or destroying.
+            assert d.log.replay(rebuild=True) == d.state
+            d.log.db.close()
+            d_again = Daemon(Log(db), execs, now=lambda: 1200.0)
+            try:
+                d_again.started()
+                d_again.resume()
+                await settle(d_again)
+                assert d_again.state[rel_id].open and d_again.state[rel_id].wait == OWNER
+                assert d_again.state.defects["host.unreleased"] == 1 and len(told) == 1
+            finally:
+                if d_again.timer:
+                    d_again.timer.cancel()
+                d_again.log.db.close()
+        finally:
+            if d.timer:
+                d.timer.cancel()
+            with suppress(Exception):
+                d.log.db.close()
+        monkeypatch.delenv("FAKE_REFUSE", raising=False)
+
+    # Part D: Retained workspace named step held by another open task is never clobbered or destroyed.
+    (fakes / "cc-remote").write_text("")
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "ccu-88-0"}]')
+    s_ret = routed()
+    s_ret("task", "ask-1", brief="owner of retained")
+    prior_s = spool(tmp_path, {"type": "ccu.start", "host": "m-1", "workspace": "ccu-88-0", "step": "ccu-3-0"}, b"")
+    s_ret("run.started", "run-3", host="m-1", workspace="ccu-88-0", stream=str(prior_s), pid=7)
+    s_ret.at = 10.0
+    s_ret("run.ended", "run-3", outcome="lost")
+    s_ret("task", "ask-1", brief="second task")
+    r_other = next(r for r in s_ret.state.live(Run) if r.about == f"task-{s_ret.state.seq}")
+    eff_ret = Effect("run.start", {"run": r_other.id, "role": "builder", "about": r_other.about, "lane": "lane-a"})
+    k_ret, _, d_ret = await run.start("88.0", eff_ret, s_ret.state)
+    assert k_ret == "run.ended" and "already owned" in d_ret["result"] and "workspace" not in d_ret
+    # Even if a synthetic .claim exists for a retained workspace, reconcile_claim spares it completely.
+    (run.HOME / "runs").mkdir(parents=True, exist_ok=True)
+    ret_stream = run.HOME / "runs" / "88.0.jsonl"
+    ret_stream.with_suffix(".claim").write_text(
+        json.dumps({"workspace": "ccu-88-0", "run": r_other.id, "at": 10.0, "deadline": 490.0, "proven": True}) + "\n"
+    )
+    assert await run.reconcile_claim(ret_stream, "ccu-88-0", s_ret.state, r_other) == (None, "")
+    assert not any(c.startswith(("pool claim", "destroy")) for c in (fakes / "cc-remote").read_text().splitlines())
 
 
 async def test_the_follower_reads_only_what_was_appended_each_time_it_is_woken(tmp_path: Path) -> None:
