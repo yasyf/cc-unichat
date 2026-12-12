@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from click.testing import CliRunner
+from jsonschema import Draft202012Validator
 
 from cc_unichat import cli, pages, run, slack, web
 from cc_unichat.changes import Approval, Change
@@ -1873,3 +1874,98 @@ def test_pages_check_reports_field_and_exact_bounds_under_at_and_over_limits() -
     with pytest.raises(DocError) as exc:
         pages.check({"title": "Widget", "blocks": [{"kind": "custom", "html": "<div/>", "code": "x", "height": 2401}]})
     assert str(exc.value) == "page['blocks'][0]['height']: 2401 is greater than the maximum of 2400"
+
+
+def test_shared_base_fields_in_kinds_schema_preserve_external_validation_and_exact_errors() -> None:
+    Draft202012Validator.check_schema(pages.KINDS)
+    validator = pages.schema_for(pages.MODULES / "cc-ui/dist/page.schema.json")
+    Draft202012Validator.check_schema(validator.schema)
+    allowed_kinds = set(validator.schema["$defs"]["block"]["properties"]["kind"]["enum"])
+    assert {"scope", "base", "ids"}.isdisjoint(allowed_kinds)
+    for helper in ("scope", "base", "ids"):
+        with pytest.raises(DocError, match="is not one of"):
+            pages.check({"title": "Helper", "blocks": [{"kind": helper}]})
+
+    base_fields = {"id": "b1", "title": "Heading", "text": "Summary", "fold": True, "group": "grp-1"}
+    specs: dict[str, tuple[dict[str, Any], list[str], str | None]] = {
+        "staging": (
+            {"scope": "all"},
+            ["fold", "group", "id", "items", "kind", "prs", "scope", "text", "title"],
+            "needs one of ['scope', 'items', 'prs']",
+        ),
+        "stack": (
+            {"items": ["o/r#1"]},
+            ["fold", "group", "id", "items", "kind", "prs", "scope", "text", "title"],
+            "needs one of ['scope', 'items', 'prs']",
+        ),
+        "approve": (
+            {"prs": ["o/r#1"]},
+            ["fold", "group", "id", "items", "kind", "prs", "scope", "text", "title"],
+            "needs one of ['scope', 'items', 'prs']",
+        ),
+        "waits": (
+            {"questions": ["dec-1"]},
+            ["fold", "group", "id", "items", "kind", "prs", "questions", "scope", "text", "title"],
+            "needs one of ['scope', 'items', 'questions', 'prs']",
+        ),
+        "cost": (
+            {},
+            ["fold", "group", "id", "kind", "scope", "text", "title"],
+            None,
+        ),
+        "metrics": (
+            {"scope": "lane:lane-a"},
+            ["fold", "group", "id", "items", "kind", "scope", "text", "title"],
+            "needs one of ['scope', 'items']",
+        ),
+        "visual": (
+            {"visual": "mermaid", "source": "flowchart LR\nA-->B", "caption": "Flow"},
+            ["caption", "fold", "group", "id", "kind", "source", "text", "title", "visual"],
+            "'visual' is a required property",
+        ),
+    }
+
+    for kind, (required, takes, bare_error) in specs.items():
+        standalone = Draft202012Validator(pages.KINDS | {"$ref": f"#/$defs/{kind}"})
+        valid = {"kind": kind, **base_fields, **required}
+        assert standalone.is_valid(valid)
+        pages.check({"title": f"Valid {kind}", "blocks": [valid]})
+
+        assert not standalone.is_valid({**valid, "extra": 1})
+        with pytest.raises(DocError) as exc:
+            pages.check({"title": f"Extra {kind}", "blocks": [{**valid, "extra": 1}]})
+        assert str(exc.value) == f"page['blocks'][0]: unexpected field 'extra'; takes {takes}"
+
+        assert not standalone.is_valid({**valid, "id": ""})
+        with pytest.raises(DocError) as exc:
+            pages.check({"title": f"Empty id {kind}", "blocks": [{**valid, "id": ""}]})
+        assert str(exc.value) == "page['blocks'][0]['id']: 0 characters is below min 1 character"
+
+        assert not standalone.is_valid({**valid, "fold": "yes"})
+        with pytest.raises(DocError) as exc:
+            pages.check({"title": f"Bad fold {kind}", "blocks": [{**valid, "fold": "yes"}]})
+        assert str(exc.value) == "page['blocks'][0]['fold']: 'yes' is not of type 'boolean'"
+
+        if bare_error is None:
+            assert standalone.is_valid({"kind": kind})
+            pages.check({"title": f"Bare {kind}", "blocks": [{"kind": kind}]})
+        else:
+            assert not standalone.is_valid({"kind": kind})
+            with pytest.raises(DocError) as exc:
+                pages.check({"title": f"Bare {kind}", "blocks": [{"kind": kind}]})
+            assert str(exc.value) == f"page['blocks'][0]: {bare_error}"
+
+    with pytest.raises(DocError) as exc:
+        pages.check({"title": "Empty items", "blocks": [{"kind": "staging", "items": []}]})
+    assert str(exc.value) == "page['blocks'][0]['items']: 0 items is below min 1 item"
+
+    with pytest.raises(DocError) as exc:
+        pages.check({"title": "Blank pr", "blocks": [{"kind": "waits", "prs": [""]}]})
+    assert str(exc.value) == "page['blocks'][0]['prs'][0]: 0 characters is below min 1 character"
+
+    with pytest.raises(DocError) as exc:
+        pages.check({"title": "Visual extra before required", "blocks": [{"kind": "visual", "scope": "all"}]})
+    assert str(exc.value) == (
+        "page['blocks'][0]: unexpected field 'scope'; "
+        "takes ['caption', 'fold', 'group', 'id', 'kind', 'source', 'text', 'title', 'visual']"
+    )

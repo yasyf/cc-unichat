@@ -327,11 +327,17 @@ async def install() -> None:
 @functools.cache
 def schema_for(path: Path) -> Draft202012Validator:
     ui, mine = json.loads(path.read_text()), KINDS["$defs"]
-    kinds = {b["properties"]["kind"]["const"]: b for b in ui["$defs"]["block"]["oneOf"]} | mine
+    base, drop = {"type": "object", "additionalProperties": False} | mine["base"], {"$ref", "unevaluatedProperties"}
+    own = {
+        k: base | {f: v for f, v in b.items() if f not in drop} | {"properties": base["properties"] | b["properties"]}
+        for k, b in mine.items()
+        if b.get("$ref") == "#/$defs/base"
+    }
+    kinds = {b["properties"]["kind"]["const"]: b for b in ui["$defs"]["block"]["oneOf"]} | own
     kinds["options"]["properties"]["reason"] = {"type": "string", "minLength": 1}
-    then = [{"if": {"properties": {"kind": {"const": k}}}, "then": b} for k, b in kinds.items() if k != "scope"]
-    block = {"type": "object", "required": ["kind"], "properties": {"kind": {"enum": sorted(kinds.keys() - {"scope"})}}}
-    return Draft202012Validator(ui | {"$defs": ui["$defs"] | mine | {"block": block | {"allOf": then}}})
+    then = [{"if": {"properties": {"kind": {"const": k}}}, "then": b} for k, b in kinds.items()]
+    block = {"type": "object", "required": ["kind"], "properties": {"kind": {"enum": sorted(kinds)}}, "allOf": then}
+    return Draft202012Validator(ui | {"$defs": ui["$defs"] | mine | own | {"block": block}})
 
 
 def check(raw: Mapping[str, Any]) -> None:
