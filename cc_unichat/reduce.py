@@ -499,8 +499,13 @@ def fence_task(
     close: str | None = None,
     why: str | None = None,
     needs: Mapping[str, Any] = (),
+    live_runs: Collection[Run] | None = None,
 ) -> Result:
-    live = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
+    live = (
+        list(live_runs)
+        if live_runs is not None
+        else [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
+    )
     held, active = [r.id for r in live if r.held is not None], [r for r in live if r.held is None]
     stopped = [replace(r, lapses=max(r.lapses, 1), wait=Wait(deadline=event.at + CHECK_LEASE)) for r in active]
     kw = (
@@ -516,26 +521,20 @@ def fence_task(
 
 
 def fence_dependents(state: State, event: Event, roots: Collection[str], *, reopen: bool = True) -> Result:
-    by_dep: dict[str, list[str]] = defaultdict(list)
-    for t in state.of(Task):
-        always = set(t.needs.get("always_after") or ())
-        for d in deps(t):
-            by_dep[d].append(t.id)
-            s = state.subjects.get(d)
-            if (
-                d not in always
-                and isinstance(s, Task)
-                and s.needs.get("node") == "card"
-                and (did := s.needs.get("decision"))
-            ):
-                by_dep[did].append(t.id)
+    by_dep = hosts.dep_graph(state.subjects)
+    targets = sorted(reachable(roots, lambda u: by_dep.get(u, ())) - set(roots), key=lambda i: (seq(i), i))
+    live_by: dict[str, list[Run]] = defaultdict(list)
+    if targets:
+        for r in state.live(Run):
+            if r.role != "judge":
+                live_by[r.about].append(r)
     effects: list[Effect] = []
-    for tid in sorted(reachable(roots, by_dep.__getitem__) - set(roots), key=lambda i: (seq(i), i)):
+    for tid in targets:
         cur = state[tid]
         if cur.needs.get("dropped") or (not cur.open and lane_stopped(state, cur.lane)):
             continue
         if reopen or cur.open:
-            state, more = fence_task(state, event, cur)
+            state, more = fence_task(state, event, cur, live_runs=live_by.get(tid, ()))
             effects += more
         else:
             stale = dict(cur.needs.get("stale_upstreams") or {}) | dict.fromkeys(roots, event.seq)
@@ -621,10 +620,18 @@ def finish_task_run(
 
 
 def sync_waits(state: State) -> tuple[State, list[Task]]:
-    updates, blocked = [], []
-    for t in (t for t in state.live(Task) if deps(t) and t.wait.deadline is None and t.role != "parent"):
-        live = [r for r in state.live(Run) if r.about == t.id and r.role != "judge" and not run_fenced(state, r)]
-        waiting, failed = blockers(state, t)
+    live_by: dict[str, list[Run]] = defaultdict(list)
+    for r in state.live(Run):
+        if r.role != "judge" and not run_fenced(state, r):
+            live_by[r.about].append(r)
+    cards, updates, blocked = None, [], []
+    for t in state.live(Task):
+        if not deps(t) or t.wait.deadline is not None or t.role == "parent":
+            continue
+        if cards is None:
+            cards = hosts.decision_cards(state.subjects)
+        live = live_by.get(t.id, ())
+        waiting, failed = blockers(state, t, cards=cards)
         if waiting or failed:
             if not any(r.held is None for r in live) and t.wait != (want := OWNER if failed else until(*waiting)):
                 updates.append(nt := replace(t, wait=want))
@@ -1027,19 +1034,35 @@ def has_cycle(
     node: str,
     start_deps: Collection[str],
     extra: Mapping[str, Collection[str]] | None = None,
+    *,
+    cards: hosts.CardMap | None = None,
 ) -> bool:
     def adj(u: str) -> Collection[str]:
+        nonlocal cards
         if extra and u in extra:
             return extra[u]
-        return deps(n) if isinstance(n := subjects.get(u), Task) else ()
+        if isinstance(n := subjects.get(u), Task):
+            return deps(n)
+        if isinstance(n, Decision):
+            if cards is None:
+                cards = hosts.decision_cards(subjects)
+            return (c.id,) if (c := cards.get(u)) else ()
+        return ()
 
     return node in reachable(start_deps, adj)
 
 
-def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, self_id: str | None = None) -> str | None:
+def valid_deps(
+    subjects: Mapping[str, Subject],
+    lane: str | None,
+    after: Any,
+    self_id: str | None = None,
+    *,
+    cards: hosts.CardMap | None = None,
+) -> str | None:
     if not isinstance(after, list | tuple) or not all(isinstance(d, str) and d for d in after):
         return "--after expects task or decision ids"
-    ids = tuple(dict.fromkeys(after))
+    ids, st = tuple(dict.fromkeys(after)), State(subjects=subjects)
     for d in ids:
         if not isinstance(t := subjects.get(d), Task | Decision):
             return f"{'unknown ' if t is None else ''}dependency {d} is not a task or decision"
@@ -1054,12 +1077,14 @@ def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, se
             if isinstance(work, Task) and (kids := work.needs.get("children")) and kids[-1] != t.id:
                 return f"dependency {d} is gated by {kids[-1]}; depend on {kids[-1]}"
         card_closed = isinstance(t, Task) and t.needs.get("node") == "card" and not t.open
-        if (isinstance(t, Decision) or card_closed) and hosts.dep_state(State(subjects=subjects), d) not in (
-            "waiting",
-            "ready",
-        ):
-            return f"dependency {d} is already closed without an answer"
-    return f"cyclic dependency involving {self_id}" if self_id and has_cycle(subjects, self_id, ids) else None
+        if isinstance(t, Decision) or card_closed:
+            if cards is None:
+                cards = hosts.decision_cards(subjects)
+            if hosts.dep_state(st, d, cards=cards) not in ("waiting", "ready"):
+                return f"dependency {d} is already closed without an answer"
+    return (
+        f"cyclic dependency involving {self_id}" if self_id and has_cycle(subjects, self_id, ids, cards=cards) else None
+    )
 
 
 def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
@@ -1116,11 +1141,12 @@ def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mappi
         busy = any(
             r.about == t.id and r.held is None and r.role != "judge" and not run_fenced(st, r) for r in st.live(Run)
         )
-        if busy or hosts.card_status(t):
+        if busy:
             return f"cannot change dependencies of {subject} once a run exists"
-        if why := valid_deps(subjects, t.lane, data["after"], t.id):
+        cards = hosts.decision_cards(subjects)
+        if why := valid_deps(subjects, t.lane, data["after"], t.id, cards=cards):
             return why
-        if req := hosts.required_waits(subjects, t) - set(data["after"]):
+        if req := hosts.required_waits(subjects, t, cards=cards) - set(data["after"]):
             return f"cannot drop required wait(s) {', '.join(sorted(req))} from {subject}"
     return None
 

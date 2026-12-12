@@ -809,7 +809,7 @@ def ask_activity(
         for i in (s.approval, s.bypass):
             if isinstance(c := state.subjects.get(i or ""), Decision) and c.open:
                 raw[c.id] = c
-    decs, checks, exts, od, op, ot = [], [], [], [], [], []
+    decs, checks, exts, od, op, ot, cards = [], [], [], [], [], [], None
     for s in raw.values():
         match s:
             case Run() if s.role != "judge":
@@ -830,17 +830,20 @@ def ask_activity(
                         exts.append(f"{s.id} (renderer fault: {short(str(s.needs['host_error']), 80)})")
                     else:
                         active = True
-                elif blk := blocked_by(state, s):
-                    if failed_ancestor(state, s):
-                        exts.append(f"{s.id} (blocked by {', '.join(f'{k}: {v}' for k, v in blk.items())})")
-                    else:
-                        decs += [
-                            f"{d} ({card_title(state, dec, 48) or d})"
-                            for d in blk
-                            if d not in raw and isinstance(dec := state.subjects.get(d), Decision) and dec.open
-                        ]
                 else:
-                    queued_w = True
+                    if cards is None:
+                        cards = hosts.decision_cards(state.subjects)
+                    if blk := blocked_by(state, s, cards=cards):
+                        if failed_ancestor(state, s, cards=cards):
+                            exts.append(f"{s.id} (blocked by {', '.join(f'{k}: {v}' for k, v in blk.items())})")
+                        else:
+                            decs += [
+                                f"{d} ({card_title(state, dec, 48) or d})"
+                                for d in blk
+                                if d not in raw and isinstance(dec := state.subjects.get(d), Decision) and dec.open
+                            ]
+                    else:
+                        queued_w = True
             case Decision() if not rejected(state, s, posts):
                 decs.append(f"{s.id} ({card_title(state, s, 48) or s.id})")
                 od += [] if type(s) is Approval else [s.id]

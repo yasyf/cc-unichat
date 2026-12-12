@@ -99,33 +99,65 @@ def latest_run(state: State, task_id: str) -> Run | None:
     return max((r for r in runs if seq(r.id) >= fence), key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
 
 
-def dep_target(state: State, dep_id: str) -> str:
+CardMap = Mapping[str, Task]
+
+
+def decision_cards(subjects: Mapping[str, Any]) -> dict[str, Task]:
+    cards: dict[str, Task] = {}
+    for s in subjects.values():
+        if isinstance(s, Task) and s.needs.get("node") == "card" and s.outcome != "superseded":
+            for did in (s.needs.get("decision"), *(s.needs.get("decisions") or ())):
+                if did:
+                    cards.setdefault(did, s)
+    return cards
+
+
+def card_map(subjects: Mapping[str, Any], cards: CardMap | None = None) -> CardMap:
+    return decision_cards(subjects) if cards is None else cards
+
+
+def dec_state(s: Any) -> str:
+    if not isinstance(s, Decision):
+        return "missing"
+    return "waiting" if s.open else "ready" if s.answer is not None and s.closed is None else "withdrawn"
+
+
+def dep_target(state: State, dep_id: str, *, cards: CardMap | None = None) -> str:
     s = state.subjects.get(dep_id)
+    if isinstance(s, Decision) and (c := card_map(state.subjects, cards).get(dep_id)) is not None:
+        s, dep_id = c, c.id
     ok = isinstance(s, Task) and s.needs.get("node") == "card" and not s.open and s.outcome == "ok"
     return did if ok and (did := s.needs.get("decision")) else dep_id
 
 
-def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
+def dep_state(state: State, dep_id: str, *, always: bool = False, cards: CardMap | None = None) -> str:
     match state.subjects.get(dep_id):
         case Task(role="parent"):
             return "invalid"
         case Task() as t:
             if always:
-                return "ready" if not t.open or failed_ancestor(state, t) else "waiting"
+                return "ready" if not t.open or failed_ancestor(state, t, cards=cards) else "waiting"
             if not t.open and t.outcome == "ok" and t.needs.get("node") == "card":
-                return dep_state(state, did) if (did := t.needs.get("decision")) else "failed"
+                return dec_state(state.subjects.get(did)) if (did := t.needs.get("decision")) else "failed"
             return "waiting" if t.open else "ready" if t.outcome == "ok" else (t.outcome or "failed")
         case Decision() as d:
-            return "waiting" if d.open else "ready" if d.answer is not None and d.closed is None else "withdrawn"
+            if not always and (c := card_map(state.subjects, cards).get(d.id)) is not None:
+                return dep_state(state, c.id, cards=cards)
+            return dec_state(d)
         case _:
             return "missing"
 
 
-def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
+def blockers(state: State, task: Task, *, cards: CardMap | None = None) -> tuple[list[str], list[str]]:
+    ds = deps(task)
+    if not ds:
+        return [], []
+    if cards is None and any(isinstance(state.subjects.get(d), Decision) for d in ds):
+        cards = decision_cards(state.subjects)
     w, f, always = [], [], set(task.needs.get("always_after") or ())
-    for d in deps(task):
-        if (st := dep_state(state, d, always=d in always)) != "ready":
-            (w if st == "waiting" else f).append(d if d in always else dep_target(state, d))
+    for d in ds:
+        if (st := dep_state(state, d, always=d in always, cards=cards)) != "ready":
+            (w if st == "waiting" else f).append(d if d in always else dep_target(state, d, cards=cards))
     return w, f
 
 
@@ -141,68 +173,113 @@ def is_checkback(task: Task) -> bool:
     return task.open and task.wait.deadline is not None and not task.wait.until and task.needs.get("node") != "card"
 
 
-def blocked_by(state: State, task: Task) -> dict[str, str]:
-    w, f = blockers(state, task)
+def blocked_by(
+    state: State, task: Task, *, cards: CardMap | None = None, live: Collection[str] | None = None
+) -> dict[str, str]:
+    ds = deps(task)
+    if not ds:
+        return {}
+    cards = card_map(state.subjects, cards)
+    w, f = blockers(state, task, cards=cards)
     if not (w or f):
         return {}
-    live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}
+    if live is None:
+        live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}
     always, out = set(task.needs.get("always_after") or ()), {}
-    for raw in deps(task):
-        d = raw if raw in always else dep_target(state, raw)
+    for raw in ds:
+        d = raw if raw in always else dep_target(state, raw, cards=cards)
         if d in f:
-            out[d] = dep_state(state, d)
+            out[d] = dep_state(state, d, cards=cards)
         elif d in w:
             if isinstance(s := state.subjects[d], Decision):
                 out[d] = "open"
             elif cs := card_status(s):
                 out[d] = cs
             else:
-                out[d] = "running" if d in live else "blocked" if any(blockers(state, s)) else "queued"
+                out[d] = "running" if d in live else "blocked" if any(blockers(state, s, cards=cards)) else "queued"
     return out
 
 
-def failed_ancestor(state: State, task: Task) -> bool:
+def failed_ancestor(state: State, task: Task, *, cards: CardMap | None = None) -> bool:
+    cards = card_map(state.subjects, cards)
+
     def adj(u: str) -> list[str]:
-        return blockers(state, t)[0] if isinstance(t := state.subjects.get(u), Task) else []
+        return blockers(state, t, cards=cards)[0] if isinstance(t := state.subjects.get(u), Task) else []
 
-    nodes = {task.id} | reachable(blockers(state, task)[0], adj)
-    return any(blockers(state, s)[1] for i in nodes if isinstance(s := state.subjects.get(i), Task))
+    nodes = {task.id} | reachable(blockers(state, task, cards=cards)[0], adj)
+    return any(blockers(state, s, cards=cards)[1] for i in nodes if isinstance(s := state.subjects.get(i), Task))
 
 
-def runnable(state: State, task: Task) -> bool:
+def runnable(state: State, task: Task, *, cards: CardMap | None = None) -> bool:
     ok = task.open and task.wait.deadline is None and task.role != "parent"
-    return ok and not card_status(task) and not any(blockers(state, task))
+    return ok and not card_status(task) and not any(blockers(state, task, cards=cards))
 
 
 def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]:
     return (-gens.get(task.id, 0), -task.priority, seq(task.id), task.needs.get("order", 0))
 
 
-def queued(state: State) -> list[Task]:
+def queued(state: State, *, cards: CardMap | None = None) -> list[Task]:
     busy = {r.about for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)}
     stopped, gens = {ln.id for ln in state.of(Lane) if ln.stopped is not None}, generations(state)
-    waiting = [t for t in state.live(Task) if t.id not in busy and t.lane not in stopped and runnable(state, t)]
+    cands = [t for t in state.live(Task) if t.id not in busy and t.lane not in stopped]
+    cards = card_map(state.subjects, cards) if cands else {}
+    waiting = [t for t in cands if runnable(state, t, cards=cards)]
     return sorted(waiting, key=lambda t: (t.rank, t.lane == META, *task_order(gens, t), t.id))
 
 
-def required_waits(subjects: Mapping[str, Any], task: Task) -> set[str]:
+def dep_graph(subjects: Mapping[str, Any], *, cards: CardMap | None = None) -> dict[str, list[str]]:
+    by_dep, cards = {}, card_map(subjects, cards)
+    for t in subjects.values():
+        if not isinstance(t, Task) or not (ds := deps(t)):
+            continue
+        always = set(t.needs.get("always_after") or ())
+        for d in ds:
+            by_dep.setdefault(d, []).append(t.id)
+            if d in always:
+                continue
+            s = subjects.get(d)
+            c = (
+                s
+                if isinstance(s, Task) and s.needs.get("node") == "card"
+                else cards.get(d)
+                if isinstance(s, Decision)
+                else None
+            )
+            if c is not None:
+                for extra in (c.id, c.needs.get("decision")):
+                    if extra and extra != d:
+                        by_dep.setdefault(extra, []).append(t.id)
+    return by_dep
+
+
+def required_waits(subjects: Mapping[str, Any], task: Task, *, cards: CardMap | None = None) -> set[str]:
     if task.needs.get("node") in ("check", "review", "card"):
         return set(deps(task))
-    st, req = State(subjects=subjects), set(task.needs.get("always_after") or ()) & set(deps(task))
-    for d in deps(task):
+    ds = deps(task)
+    if not ds:
+        return set()
+    st, cards = State(subjects=subjects), card_map(subjects, cards)
+    req = set(task.needs.get("always_after") or ()) & set(ds)
+    for d in ds:
         s = subjects.get(d)
         card = isinstance(s, Decision) or (isinstance(s, Task) and s.needs.get("node") == "card")
-        if (card and dep_state(st, d) in ("waiting", "ready")) or (
+        if (card and dep_state(st, d, cards=cards) in ("waiting", "ready")) or (
             isinstance(s, Task) and s.open and s.needs.get("for") == task.id
         ):
             req.add(d)
     return req
 
 
-def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
+def dep_evidence(state: State, task: Task, *, cards: CardMap | None = None) -> list[dict[str, Any]]:
+    ds = deps(task)
+    if not ds:
+        return []
+    if cards is None and any(isinstance(state.subjects.get(d), Decision) for d in ds):
+        cards = decision_cards(state.subjects)
     rows: list[dict[str, Any]] = []
-    for d in deps(task):
-        match state.subjects.get(dep_target(state, d)):
+    for d in ds:
+        match state.subjects.get(dep_target(state, d, cards=cards)):
             case Task(wait=None) as dep:
                 last = latest_run(state, dep.id)
                 row = {"id": dep.id, "kind": "task", "role": dep.role, "title": dep.title or dep.brief[:160]}

@@ -15,6 +15,7 @@ from .hosts import (
     PROFILES,
     blocked_by,
     capped,
+    decision_cards,
     generations,
     holds,
     local,
@@ -200,13 +201,13 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
             effects = [e for e in effects if e is not effect]
     if not (held := [r for r in state.live(Run) if r.held is not None]):
         return state, effects
-    stopping, released, gens = set(), [], generations(state)
+    stopping, released, gens, cmap = set(), [], generations(state), decision_cards(state.subjects)
     for run in sorted(held, key=lambda r: run_order(state, gens, r)):
         if reduce.lane_stopped(state, lid := reduce.lane_of_run(state, run)):
             done = replace(run, wait=None, held=None, outcome="stopped", result=f"stopped: {state[lid].stopped}")
             state, stopping = state.put(replace(done, finished=event.at)), stopping | {run.id}
             continue
-        if isinstance(t := state.subjects.get(run.about), Task) and not runnable(state, t):
+        if isinstance(t := state.subjects.get(run.about), Task) and not runnable(state, t, cards=cmap):
             state, stopping = reduce.sync_waits(state.drop(run.id))[0], stopping | {run.id}
             continue
         if (why := stopped(state, run, event.at)) is None:
@@ -352,10 +353,11 @@ def live(state: State, at: float) -> str:
         box = f"{r.host} ({r.workspace})" if r.host and r.workspace and r.workspace != r.host else r.host or r.workspace
         tail = f"  {box}" if box else ""
         runs.append(f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}{tail}")
-    gens = generations(state)
+    gens, cmap = generations(state), decision_cards(state.subjects)
+    live_runs = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}
     queue = [
         f"  {t.id}  {t.role}  {t.lane}  {(t.title or t.brief.strip().split('\n', 1)[0] or t.id)[:60]}"
-        for t in queued(state)
+        for t in queued(state, cards=cmap)
     ] + [
         f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  "
         f"held ({'spend' if r.wait and BUDGET in r.wait.until else 'slot'}, {r.about})"
@@ -364,7 +366,7 @@ def live(state: State, at: float) -> str:
     blocked = [
         f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
         for t in sorted(state.live(Task), key=lambda t: seq(t.id))
-        if (blk := blocked_by(state, t))
+        if (blk := blocked_by(state, t, cards=cmap, live=live_runs))
     ]
     cards = []
     for d in sorted(state.live(Decision), key=lambda d: (d.lane, d.id)):

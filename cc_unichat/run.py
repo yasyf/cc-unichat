@@ -67,9 +67,9 @@ def warm(state: State, about: str, now: float, *, cursor: bool = False, since: f
     return r.session if (r := warm_run(state, about, now, cursor=cursor, since=since)) else None
 
 
-def task_row(state: State, t: Task) -> dict[str, Any]:
+def task_row(state: State, t: Task, *, cards: hosts.CardMap | None = None) -> dict[str, Any]:
     r = next((r for r in reversed(list(state.live(Run))) if r.about == t.id and r.role != "judge"), None)
-    blk = hosts.blocked_by(state, t) if r is None else {}
+    blk = hosts.blocked_by(state, t, cards=cards) if r is None else {}
     idle = hosts.card_status(t) or ("blocked" if blk else "queued")
     st = ("held" if r.held is not None else "running") if r is not None else idle
     row: dict[str, Any] = {"task": t.id, "role": t.role, "title": t.title or t.brief[:160], "status": st}
@@ -84,11 +84,12 @@ def ask_facts(state: State, ask: object) -> dict[str, Any]:
     if not (isinstance(ask, Ask) and (ask.source == ask.id or ask.source not in state.subjects)):
         return {}
     live = sorted(reduce.live_tasks(state, ask), key=lambda t: seq(t.id))
+    cards = hosts.decision_cards(state.subjects) if live else {}
     last: dict[str, Any] | None = None
     if pub := [p for p in reduce.updates_for(state, ask) if p.ref]:
         last = {"post": (p := pub[-1]).id, "at": spend.clock(state, p.at), "summary": flat(p.doc)[:200]}
         last |= {"lands": spend.clock(state, p.lands)} if p.lands is not None else {}
-    return {"running": [task_row(state, t) for t in live], "last_told": last}
+    return {"running": [task_row(state, t, cards=cards) for t in live], "last_told": last}
 
 
 def short_row(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -176,13 +177,13 @@ def projection(state: State, about: str) -> dict[str, Any]:
     out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
     is_lane, summaries = isinstance(subject, Lane), ask_summaries(state, runs_by(state))
     rows = [open_row(state, s, is_lane, summaries) for s in work if s.id not in seen and not isinstance(s, Task | Run)]
-    gens = hosts.generations(state)
+    gens, cards = hosts.generations(state), hosts.decision_cards(state.subjects)
     told = [
         {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
         | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
         | ({"after": list(t.after), "gen": gens[t.id]} if t.after else {})
         | ({"priority": t.priority} if t.priority else {})
-        | ({"blocked_by": blk} if t.open and (blk := hosts.blocked_by(state, t)) else {})
+        | ({"blocked_by": blk} if t.open and (blk := hosts.blocked_by(state, t, cards=cards)) else {})
         | ({"wakes": spend.clock(state, t.wait.deadline)} if t.open and t.wait.deadline else {})
         for t in tasks
     ]
@@ -191,7 +192,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     out |= {"open": rows, "tasks": told, "runs": slim} | ({"caps": lane_caps(state, subject)} if is_lane else {})
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None and isinstance(subject, Task)]
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
-    ev = hosts.dep_evidence(state, subject) if isinstance(subject, Task) else []
+    ev = hosts.dep_evidence(state, subject, cards=cards) if isinstance(subject, Task) else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
     if isinstance(subject, Task) and subject.needs.get("node") == "work":
         if subject.needs.get("card"):

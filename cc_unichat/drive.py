@@ -345,6 +345,7 @@ def compile_drive(
     live_wids = {w.id: i for i, w in (ctx.get("live") or {}).items()}
     entries = parse_items(raw.get("items"), chk) if "items" in raw else []
     seen_ids, own_prefix = {i for i, _ in entries}, f"task-{base_seq}." if base_seq else ""
+    cards_map = hosts.decision_cards(subjects) if subjects else {}
     prereqs, ext_deps = ({i: [] for i, _ in entries} for _ in range(2))
     for iid, e in entries:
         if (af := e.get("after")) is None:
@@ -361,7 +362,7 @@ def compile_drive(
                 elif own_prefix and d.startswith(own_prefix):
                     chk(False, iid, f"use item id, not {d!r}", "unknown_endpoint")
                 elif subjects is not None and d in subjects:
-                    why = reduce.valid_deps(subjects, lane, [d])
+                    why = reduce.valid_deps(subjects, lane, [d], cards=cards_map)
                     if chk(why is None, iid, why or "", "unknown_endpoint") and d not in ext_deps[iid]:
                         ext_deps[iid].append(d)
                 else:
@@ -498,7 +499,7 @@ def compile_drive(
         has_up = bool(prereqs[iid]) or bool(subjects and any(isinstance(subjects.get(d), Task) for d in ext_deps[iid]))
         chk(has_up, iid, f"card {iid!r} requires an upstream item", "unsupported_card")
     for sp in specs:
-        if reduce.has_cycle(subjects or {}, sp["work_id"], sp["deps"], extra):
+        if reduce.has_cycle(subjects or {}, sp["work_id"], sp["deps"], extra, cards=cards_map):
             chk(False, sp["id"], f"cycle {sp['id']!r}", "cycle")
     if issues:
         raise DriveError(issues)
@@ -677,11 +678,8 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
         and r.held is None
         and not (isinstance(t := subjects.get(r.about), Task) and seq(r.id) < t.needs.get("fence_seq", 0))
     }
-    by_dep: dict[str, list[str]] = {}
-    for t in subjects.values():
-        if isinstance(t, Task):
-            for d in hosts.deps(t):
-                by_dep.setdefault(d, []).append(t.id)
+    by_dep = hosts.dep_graph(subjects)
+    st_view = State(subjects=subjects)
     drive_ids = list(dict.fromkeys([*([target_ask.id] if target_ask else ()), *(active if "kinds" in raw else ())]))
     plans: list[dict[str, Any]] = []
     for aid in drive_ids:
@@ -778,6 +776,8 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
             if (iid := sp["id"]) not in kept_live:
                 continue
             work = kept_live[iid]
+            if card_withdrawn(st_view, subjects.get(f"{work.id}.card")):
+                continue
             old_kids, old_g = work_kids(work), work_gate(work)
             steps, removed, dirty, new_g = plan_children(subjects, work, sp, compiled["limits"], old_kids)
             affected = [
@@ -849,14 +849,67 @@ def card_decide_rule(subjects: Mapping[str, Subject], subject: str, data: Mappin
 reduce.RULES["decide"] = card_decide_rule
 
 
+def card_withdrawn(state: State, card: Subject | None) -> bool:
+    did = card.needs.get("decision") if isinstance(card, Task) and card.needs.get("node") == "card" else None
+    return isinstance(dec := state.subjects.get(did or ""), Decision) and dec.closed is not None
+
+
+def card_evidence(state: State, work: Task, *, cards: hosts.CardMap | None = None) -> list[Any]:
+    cards = hosts.card_map(state.subjects, cards)
+
+    def up(uid: str) -> list[str]:
+        match state.subjects.get(uid):
+            case Task() as t:
+                did = t.needs.get("decision") if t.needs.get("node") == "card" else None
+                return [*hosts.deps(t), *([did] if did else ())]
+            case Decision() as d if (c := cards.get(d.id)) is not None:
+                return [c.id, *([did] if (did := c.needs.get("decision")) else ())]
+            case _:
+                return []
+
+    rows: list[Any] = []
+    for aid in sorted(hosts.reachable(hosts.deps(work), up) - {work.id}):
+        match state.subjects.get(aid):
+            case Task() as t if t.needs.get("node") == "card":
+                rows.append(("card", aid, t.outcome, t.needs.get("decision")))
+            case Task() as t if t.needs.get("node") == "review":
+                rows.append(("review", aid, t.outcome, t.needs.get("advised")))
+            case Task() as t:
+                last = latest_run(state, aid)
+                rows.append(("task", aid, t.outcome, last.result if last else t.why, t.needs.get("advised")))
+            case Decision() as d:
+                rows.append(("decision", aid, d.answer, d.closed, d.doc))
+            case _:
+                rows.append(("missing", aid))
+    return rows
+
+
+def card_digest(
+    state: State, work: Subject | None, raw: Mapping[str, Any], *, cards: hosts.CardMap | None = None
+) -> str:
+    return digest({"doc": raw, "evidence": card_evidence(state, work, cards=cards) if isinstance(work, Task) else []})
+
+
+def clear_card(card: Task) -> dict[str, Any]:
+    return {k: v for k, v in card.needs.items() if k not in reduce.CARD_TRANSIENT}
+
+
+def settle_card(state: State, event: Event, lane: str, effects: Sequence[Effect]) -> reduce.Result:
+    state, sched = reduce.schedule(state, event)
+    state, woken = reduce.settle(state, lane, event)
+    return state, [*effects, *sched, *woken]
+
+
 def maybe_post_card(state: State, event: Event, card: Task) -> reduce.Result:
-    cn = {k: v for k, v in card.needs.items() if k not in reduce.CARD_TRANSIENT}
+    cn = clear_card(card)
+    if card_withdrawn(state, card):
+        return state.put(replace(card, wait=None, outcome="ok", why=None, needs=cn)), []
     work = state.subjects.get(card.needs.get("work") or "")
     if not isinstance(work, Task) or not isinstance(raw := work.needs.get("card_doc"), Mapping):
         return state.put(replace(card, wait=None, outcome="failed", why="missing card document", needs=cn)), []
-    dec = state.subjects.get(card.needs.get("decision") or "")
-    changed = digest(raw) != card.needs.get("posted_digest")
-    if isinstance(dec, Decision) and dec.closed is None and not changed:
+    dec, cur_dig = state.subjects.get(card.needs.get("decision") or ""), card_digest(state, work, raw)
+    changed = cur_dig != card.needs.get("posted_digest")
+    if isinstance(dec, Decision) and not changed:
         return state.put(replace(card, wait=None, outcome="ok", why=None, needs=cn)), []
     replaces = dec.id if isinstance(dec, Decision) and dec.open and changed else None
     updated = replace(card, wait=OWNER, outcome=None, why=None, needs={**card.needs, "attempt": event.seq})
@@ -878,12 +931,11 @@ def card_host_fault(state: State, event: Event) -> reduce.Result:
         meta = {"host_error": err, "host_faults": faults, "host_reported": reported + int(tell)}
         cn = {k: v for k, v in card.needs.items() if k != "attempt"} | meta
         return state.put(replace(card, wait=Wait(deadline=event.at + delay), needs=cn)), eff
-    cn = {k: v for k, v in card.needs.items() if k not in reduce.CARD_TRANSIENT}
     why = f"card renderer unavailable after {faults} attempts: {err}"
-    state, done = reduce.complete_task(state, event, replace(card, needs=cn), "failed", why=why, wake=True)
-    state, sched = reduce.schedule(state, event)
-    state, woken = reduce.settle(state, card.lane, event)
-    return state, [*eff, *done, *sched, *woken]
+    state, done = reduce.complete_task(
+        state, event, replace(card, needs=clear_card(card)), "failed", why=why, wake=True
+    )
+    return settle_card(state, event, card.lane, [*eff, *done])
 
 
 @reduce.on("card.failed")
@@ -893,9 +945,7 @@ def card_failed(state: State, event: Event) -> reduce.Result:
     err = str(event.data.get("error") or "card check failed")
     fails = [{"id": "card", "kind": "card", "status": "failed", "detail": err}]
     state, effects = reduce.rework_or_fail(state, event, card, err, fails, reworkable=True)
-    state, sched = reduce.schedule(state, event)
-    state, woken = reduce.settle(state, card.lane, event)
-    return state, [*effects, *sched, *woken]
+    return settle_card(state, event, card.lane, effects)
 
 
 @reduce.on("decide")
@@ -904,12 +954,14 @@ def card_decide(state: State, event: Event) -> reduce.Result:
         return core_decide(state, event)
     if (card := card_live(state.subjects, card_id, event.data.get("attempt"))) is None:
         return state, []
-    cn = {k: v for k, v in card.needs.items() if k not in reduce.CARD_TRANSIENT}
-    old_did, ev, rep = card.needs.get("decision"), event, event.data.get("replaces")
-    doc_dig, old, effects, fenced = digest(event.data["doc"]), state.subjects.get(rep) if rep else None, [], []
-    answered = isinstance(old, Decision) and not old.open
-    if (rep is None or (isinstance(old, Decision) and old.closed is None)) and not (
-        answered and doc_dig == card.needs.get("posted_digest")
+    cn, old_did, ev, rep = clear_card(card), card.needs.get("decision"), event, event.data.get("replaces")
+    work = state.subjects.get(card.needs.get("work") or "")
+    cur_dig, old = card_digest(state, work, event.data["doc"]), state.subjects.get(rep) if rep else None
+    effects, fenced, answered = [], [], isinstance(old, Decision) and not old.open
+    if (
+        not card_withdrawn(state, card)
+        and (rep is None or (isinstance(old, Decision) and old.closed is None))
+        and not (answered and cur_dig == card.needs.get("posted_digest"))
     ):
         if answered:
             rep, ev = None, replace(event, data={k: v for k, v in event.data.items() if k != "replaces"})
@@ -918,11 +970,9 @@ def card_decide(state: State, event: Event) -> reduce.Result:
         if old_did and old_did != dec_id:
             state, fenced = reduce.fence_dependents(state, event, (old_did,), reopen=True)
         hist = list(dict.fromkeys([*(card.needs.get("decisions") or ()), dec_id]))
-        cn |= {"decision": dec_id, "decisions": hist, "posted_digest": doc_dig}
+        cn |= {"decision": dec_id, "decisions": hist, "posted_digest": cur_dig}
     state = state.put(replace(card, wait=None, outcome="ok", why=None, needs=cn))
-    state, sched = reduce.schedule(state, event)
-    state, woken = reduce.settle(state, card.lane, event)
-    return state, [*effects, *fenced, *sched, *woken]
+    return settle_card(state, event, card.lane, [*effects, *fenced])
 
 
 @executor("card.post")
@@ -933,10 +983,10 @@ async def post_card(id: str, effect: Effect, state: State) -> Outcome | None:
     card_id, attempt, raw = data["card"], data["attempt"], data["doc"]
     if (card := card_live(state.subjects, card_id, attempt)) is None:
         return None
+    if card_withdrawn(state, card):
+        return "decide", card.ask, {"doc": raw, "card": card_id, "attempt": attempt}
     replaces = data.get("replaces")
     if replaces and isinstance(old := state.subjects.get(replaces), Decision) and not old.open:
-        if old.closed is not None:
-            return "decide", card.ask, {"doc": raw, "replaces": replaces, "card": card_id, "attempt": attempt}
         replaces = None
     decide_data = {"doc": raw, **({"replaces": replaces} if replaces else {})}
     if why := core_decide_rule(state.subjects, card.ask, decide_data):
@@ -968,6 +1018,8 @@ def apply_plans(state: State, event: Event, doc: Mapping[str, Any], *, fencing: 
                     effects += e1
         for sp in compiled["items"]:
             iid, wid = sp["id"], sp["work_id"]
+            if iid in live and card_withdrawn(state, state.subjects.get(f"{wid}.card")):
+                continue
             new_n = dict(sp["task"]["needs"])
             w = until(*sp["deps"]) if sp["deps"] else OWNER
             if iid not in live:
