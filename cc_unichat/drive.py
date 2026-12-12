@@ -558,42 +558,34 @@ def check_summary(state: State, subject: str, data: Mapping[str, Any], *, local:
 
 
 def dead_item(
-    subjects: Mapping[str, Subject], w: Task, kept_ids: set[str], lane: str, dead: Mapping[str, Task]
+    subjects: Mapping[str, Subject], w: Task, kept: Mapping[str, Task], lane: str, dead: Mapping[str, Task]
 ) -> dict[str, Any]:
-    item: dict[str, Any] = {"id": w.needs["item"], "worker": w.role, "brief": w.brief}
-    item |= {k: v for k, v in (("repo", w.repo), ("effort", w.effort)) if v is not None}
-    keys = ("command", "host", "ref") + (("resources", "teardown") if w.needs.get("teardown") not in dead else ())
-    item |= {k: v for k in keys if (v := w.needs.get(k)) is not None}
     kids = [t for cid in work_kids(w) if isinstance(t := subjects.get(cid), Task)]
-    if checks := [
+    checks = [
         {"id": c.needs["check_id"], "command": c.needs["command"], "host": c.needs["host"]}
         for c in kids
         if c.needs.get("node") == "check"
-    ]:
-        item["checks"] = checks
-    if rev := next((c for c in kids if c.needs.get("node") == "review"), None):
-        item["verify"] = rev.role
-    if af := [
+    ]
+    rev = next((c.role for c in kids if c.needs.get("node") == "review"), None)
+    keys = ("command", "host", "ref") + (("resources", "teardown") if w.needs.get("teardown") not in dead else ())
+    af = [
         d
         for raw_d in ((w.needs.get("spec") or {}).get("after") or ())
-        if (d := raw_d.strip()) in kept_ids or (d in subjects and reduce.valid_deps(subjects, lane, [d]) is None)
-    ]:
-        item["after"] = af
-    return item
+        if (d := raw_d.strip()) in kept or (d in subjects and reduce.valid_deps(subjects, lane, [d]) is None)
+    ]
+    opt = {"repo": w.repo, "effort": w.effort, "checks": checks or None, "verify": rev, "after": af or None}
+    opt |= {k: w.needs.get(k) for k in keys}
+    return {"id": w.needs["item"], "worker": w.role, "brief": w.brief} | {k: v for k, v in opt.items() if v is not None}
 
 
 def locked_view(src: Task | Mapping[str, Any]) -> dict[str, Any]:
-    get = src.get if isinstance(src, Mapping) else lambda k: getattr(src, k)
-    needs = get("needs")
-    return walk(
-        {
-            "worker": get("role"),
-            "after": (needs.get("spec") or {}).get("after"),
-            "needs": {k: v for k, v in needs.items() if k not in RESERVED_NEEDS},
-            **{k: get(k) for k in ("brief", "repo", "effort", "group", "advances", "pick")},
-            **{k: needs.get(k) for k in LOCKED_NEEDS},
-        }
-    )
+    g = src.get if isinstance(src, Mapping) else lambda k: getattr(src, k)
+    n = g("needs")
+    out = {
+        "worker" if k == "role" else k: g(k) for k in ("role", "brief", "repo", "effort", "group", "advances", "pick")
+    }
+    out |= {k: n.get(k) for k in LOCKED_NEEDS} | {"after": (n.get("spec") or {}).get("after")}
+    return walk(out | {"needs": {k: v for k, v in n.items() if k not in RESERVED_NEEDS}})
 
 
 def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, local: bool = True) -> dict[str, Any]:
@@ -633,6 +625,8 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
     by_dep: dict[str, list[str]] = {}
     for t in subjects.values():
         if isinstance(t, Task):
+            if not t.open and t.outcome == "ok":
+                consumed.add(t.id)
             for d in hosts.deps(t):
                 by_dep.setdefault(d, []).append(t.id)
     drive_ids = list(dict.fromkeys([*([target_ask.id] if target_ask else ()), *(active if "kinds" in raw else ())]))
@@ -641,7 +635,7 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
         a_obj, works = subjects[aid], ask_works(subjects, aid)
         assert isinstance(a_obj, Ask)
         base_seq = seq(works[0].id)
-        dropped_w = {w.needs["item"]: w for w in works if w.needs.get("dropped")}
+        dropped_ids = {w.needs["item"] for w in works if w.needs.get("dropped")}
         dead = {w.needs["item"]: w for w in works if not w.needs.get("dropped") and w.outcome in DEAD}
         live = {w.needs["item"]: w for w in works if not w.needs.get("dropped") and w.outcome not in DEAD}
         started = {i for i, w in live.items() if not w.open or bool({w.id, *work_kids(w)} & started_about)}
@@ -656,8 +650,8 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
             and chk(isinstance(rd := raw["drop"], list) and all(text(x) for x in rd), "drop", "drop must be list")
         ):
             for iid in dict.fromkeys(x.strip() for x in rd):
-                if iid in dropped_w or iid in dead or iid in started:
-                    why = "dropped" if iid in dropped_w else "closed" if iid in dead else "started"
+                if iid in dropped_ids or iid in dead or iid in started:
+                    why = "dropped" if iid in dropped_ids else "closed" if iid in dead else "started"
                     chk(False, iid, f"cannot drop {why} item {iid!r}", "started")
                 elif chk(iid in live, iid, f"unknown item {iid!r}", "unknown_endpoint"):
                     drop_ids.append(iid)
@@ -671,7 +665,7 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
             for iid, p in parse_items(raw["items"], chk, allow_empty=True):
                 if not chk(iid not in drop_set, iid, f"item {iid!r} cannot be both dropped and edited"):
                     continue
-                if iid in dropped_w:
+                if iid in dropped_ids:
                     chk(False, iid, f"cannot edit dropped item {iid!r}", "started")
                 elif iid in dead:
                     chk(False, iid, f"cannot edit closed item {iid!r} ({dead[iid].outcome})", "started")
@@ -681,14 +675,14 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
                     added.append(p)
 
         kept_live = {i: w for i, w in live.items() if i not in drop_set}
-        kept_ids = set(kept_live) | set(dead)
+        kept = kept_live | dead
         merged_items: list[dict[str, Any]] = []
         for w in works:
             iid = w.needs["item"]
-            if iid in dropped_w or iid in drop_set:
+            if iid in dropped_ids or iid in drop_set:
                 continue
             if iid in dead:
-                merged_items.append(dead_item(subjects, w, kept_ids, lane.id, dead))
+                merged_items.append(dead_item(subjects, w, kept, lane.id, dead))
                 continue
             item = {"id": iid, "brief": w.brief, "priority": w.priority} | dict(w.needs.get("spec") or {})
             item |= {k: v for k, v in (("group", w.group), ("advances", w.advances), ("pick", w.pick)) if v}
@@ -713,8 +707,7 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
         cand: dict[str, Any] = dict(deliverable=deliv, items=merged_items)
         if new_lim or (primary and "limits" in raw and rl is not None and not isinstance(rl, Mapping)):
             cand["limits"] = new_lim
-        kept_wids = {w.id: i for i, w in (kept_live | dead).items()}
-        ctx = dict(kinds=new_kinds, dropped=frozenset(dropped_w) | drop_set, kept=kept_wids)
+        ctx = dict(kinds=new_kinds, dropped=dropped_ids | drop_set, kept={w.id: i for i, w in kept.items()})
         compiled = compile_drive(cand, local=local, subjects=subjects, lane=lane.id, base_seq=base_seq, ctx=ctx)
         compiled["items"] = [sp for sp in compiled["items"] if sp["id"] not in dead]
 
@@ -738,26 +731,17 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
                     lbl = f"check {cur.needs.get('check_id', cur.id)!r} ({cur.id})" if is_chk else f"review ({cur.id})"
                     chk(False, iid, f"cannot {verb} running {lbl} on item {iid!r}", "running")
             if dirty or new_g != old_g:
-                desc = hosts.reachable((old_g,), lambda u: by_dep.get(u, ())) - {old_g, *old_kids}
-                done = [
-                    tid
-                    for tid in sorted(desc)
-                    if tid not in running
-                    and (
-                        tid in consumed
-                        or (isinstance(st := subjects.get(tid), Task) and not st.open and st.outcome == "ok")
-                    )
-                ]
+                desc = sorted(hosts.reachable((old_g,), lambda u: by_dep.get(u, ())) - {old_g, *old_kids})
                 for code, kind_lbl, hit in (
-                    ("running", "running", sorted(tid for tid in desc if tid in running)),
-                    ("started", "completed or started", done),
+                    ("running", "running", [t for t in desc if t in running]),
+                    ("started", "completed or started", [t for t in desc if t not in running and t in consumed]),
                 ):
                     if hit:
                         names = [
-                            f"{st.needs['item']} ({tid})"
-                            if isinstance(st := subjects.get(tid), Task) and st.needs.get("item")
-                            else tid
-                            for tid in hit
+                            f"{st.needs['item']} ({t})"
+                            if isinstance(st := subjects.get(t), Task) and st.needs.get("item")
+                            else t
+                            for t in hit
                         ]
                         msg = f"cannot edit item {iid!r}: affects {kind_lbl} successor(s) {', '.join(names)}"
                         chk(False, iid, msg, code)
