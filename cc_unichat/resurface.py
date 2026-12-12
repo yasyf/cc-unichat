@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from . import reduce
 from .hosts import PROFILES
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Wait
-from .reduce import AFTER, WAKE, Result, is_card, is_root, owning, post_key, publish, root_card
+from .reduce import AFTER, WAKE, Result, is_card, is_root, owning, post_key, publish
 from .spend import clock
 from .web import blocking, holders, rank
 
@@ -29,7 +30,7 @@ def armed(before: State, after: State, event: Event, effects: list[Effect]) -> R
 def resurface(state: State, event: Event, decision: Decision) -> Result:
     state = state.put(due(state, event, decision))
     posts = [p for p in state.of(Post) if p.about == decision.id and not p.draft and is_card(p, decision)]
-    shown = [p for p in posts if p.ref and not p.where.startswith(WEB)]
+    shown = [p for p in posts if p.ref and reduce.post_channel(p) != WEB]
     if not (live := [p for p in shown if not p.gone]):
         return state, []
     asked = clock(state, min(p.at for p in shown), "%a %-I:%M %p")
@@ -37,10 +38,9 @@ def resurface(state: State, event: Event, decision: Decision) -> Result:
     line = f"Still waiting on you, first asked {asked}" + (f". It holds up {held}." if held else ".")
     doc = {**decision.doc, "blocks": [*decision.doc["blocks"], {"kind": "status", "state": "waiting", "text": line}]}
     last = max(live, key=lambda p: (not p.folded, p.at, post_key(p)))
-    ch = state[decision.lane].channel if decision.lane in state.subjects else ""
-    ch = ch if ch and not ch.startswith(WEB) else last.channel
-    keep = root_card(state.subjects, decision, ch) or root_card(state.subjects, decision, last.channel)
-    keep = keep or (last if last.folded and is_root(last) and last.channel == ch else None)
+    ch = reduce.post_channel(last) if (ch := reduce.decision_channel(state.subjects, decision)) == WEB else ch
+    keep = reduce.root_card(state.subjects, decision, ch)
+    keep = keep or (last if last.folded and is_root(last) and reduce.post_channel(last) == ch else None)
     if keep is not None:
         return publish(state, event, replace(keep, doc=doc, folded=False, cover=None, tries=1, returned=()))
     nid = f"post-{event.seq}.{decision.id}"
