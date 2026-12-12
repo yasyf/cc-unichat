@@ -444,8 +444,7 @@ def compile_drive(
                         f"kind {name!r} already defined on {lane}; use a new name or revise explicitly",
                         "kind_conflict",
                     )
-                else:
-                    kinds[name] = clean
+                kinds[name] = clean
     elif "kinds" in raw:
         chk(False, "kinds", "kinds must be an object")
 

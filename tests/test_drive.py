@@ -1302,6 +1302,10 @@ async def test_second_drive_same_lane_refuses_conflicting_kind_redefinition_atom
             assert pw["checks"] == [{"id": "bench", "command": "pytest -q tests/shared_v2", "host": "box"}]
             assert pw["resources"] == [{"kind": "cloud-vm", "name": "vm-shared"}]
             assert pw["teardown"] == {"owner": "ops-shared"}
+        # Re-submitting the pre-revision v1 spec on a later drive also refuses rather than clobbering v2.
+        stale = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": drive2_identical}})
+        assert "refused" in stale and "[kinds.exp] (kind_conflict)" in stale["refused"]
+        assert daemon.state["lane-a"].kinds["exp"]["revision"] == 2
         assert dangling(daemon.state) == [] and stalled(daemon.state) == []
         assert Log(tmp_path / "log.db").replay(rebuild=True) == daemon.state
     finally:
@@ -1440,6 +1444,19 @@ async def test_kind_defined_validates_combined_effective_fields_for_every_affect
         assert daemon.state["lane-a"].kinds["exp"]["revision"] == 1
         assert daemon.state[f"{over_crit}.check.bench"].needs["command"] == "pytest -q tests/v1"
         assert f"{over_crit}.check.bench2" not in daemon.state.subjects
+        # Even calling define_kind directly never silently drops validation errors.
+        from cc_unichat.model import Event
+
+        bad_ev = Event(
+            daemon.state.seq + 1,
+            200.0,
+            "kind.defined",
+            "lane-a",
+            {"name": "exp", "checks": [{"id": "bench2", "command": "pytest -q tests/v2"}]},
+        )
+        with pytest.raises(drive.DriveError) as direct_exc:
+            drive.define_kind(daemon.state, bad_ev)
+        assert f"[{over_crit}] (unverified_criteria)" in str(direct_exc.value) and "'bench'" in str(direct_exc.value)
         assert dangling(daemon.state) == [] and stalled(daemon.state) == []
         assert Log(tmp_path / "log.db").replay(rebuild=True) == daemon.state
     finally:
