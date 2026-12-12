@@ -267,7 +267,6 @@ def test_a_judge_note_holds_writing_advice_for_future_turns_and_delivers_task_ad
     assert story.state[dec_id].open and story.state[card_id].returned == ()
     assert dec_note in story.state["lane-a"].held and dec_note not in story.state["run-2"].inbox
 
-    # 4. Task: constraint feedback stays timely in the live coordinator's inbox (as on main).
     task_eff = story("task", "ask-1", brief="Bypass CN057 in worker", role="research")
     task_id = f"task-{story.state.seq}"
     assert "run.start" in story.kinds(task_eff)
@@ -277,7 +276,6 @@ def test_a_judge_note_holds_writing_advice_for_future_turns_and_delivers_task_ad
     assert story.state[task_id].open and task_note in story.state["run-2"].inbox
     assert task_note not in story.state["lane-a"].held
 
-    # 5. Check-back task note also reaches a live coordinator immediately.
     cb_eff = story("task", "ask-1", brief="Check PR #4", at=900.0)
     cb_id = f"task-{story.state.seq}"
     assert Effect("judge", {"question": "checkback_note", "about": cb_id}) in cb_eff
@@ -846,7 +844,6 @@ def test_failed_gemini_edit_on_already_sent_post_or_non_card_reply_never_wakes_o
 
 
 def test_idle_advice_and_budget_held_lane_keep_writing_forward_only_and_task_notes_timely() -> None:
-    # 1. Idle lane holds all advice (post, page, card, task, checkback) without waking, then drains once on next wake.
     idle = routed()
     idle("budget.configured", BUDGET, **DEFAULT)
     idle.state = idle.state.put(replace(idle.state["lane-a"], context="o/docs:context/store-v2"))
@@ -880,8 +877,6 @@ def test_idle_advice_and_budget_held_lane_keep_writing_forward_only_and_task_not
     ]
     assert idle.state["lane-a"].held == ()
 
-    # 2. Lane whose active run is held on budget keeps writing advice in lane.held, delivers task advice to run.inbox,
-    # and queues publish failures in lane.pending without spawning a second run.
     held = routed()
     held("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 0.01}, meta=0.15, zone="UTC")
     held.state = held.state.put(replace(held.state["lane-a"], context="o/docs:context/store-v2"))
@@ -893,7 +888,6 @@ def test_idle_advice_and_budget_held_lane_keep_writing_forward_only_and_task_not
     held("run.ended", "run-2", outcome="ok", dollars=0.05)
     assert held.state["lane-a"].run is None
 
-    # Next wake is held on budget.
     held("lane.asked", "lane-a", text="follow up")
     held_run = held.state["lane-a"].run
     assert held_run is not None and held.state[held_run].held is not None
@@ -906,7 +900,6 @@ def test_idle_advice_and_budget_held_lane_keep_writing_forward_only_and_task_not
     task_note = held.state.seq
     assert task_note in held.state[held_run].inbox and task_note not in held.state["lane-a"].held
 
-    # An unsent post failure while the lane run is held queues into pending without starting a duplicate run.
     held("say", "ask-1", doc=said("Never delivered."))
     bad_id = f"post-{held.state.seq}"
     cant = {"kind": "publish", "error": "SlackRefused('channel_not_found')", "refused": {"post": bad_id}}
@@ -914,7 +907,6 @@ def test_idle_advice_and_budget_held_lane_keep_writing_forward_only_and_task_not
     fail_seq = held.state.seq
     assert held.state["lane-a"].run == held_run and held.state["lane-a"].pending == (fail_seq,)
 
-    # Raising the ceiling releases the held run (carrying task_note in inbox); ending it drains writing_note + fail_seq.
     released = held("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 10.0}, meta=0.15, zone="UTC")
     assert any(e.kind == "run.start" and e.data["run"] == held_run for e in released)
     assert task_note in held.state[held_run].inbox
@@ -930,7 +922,6 @@ def test_async_gemini_edit_success_failure_unsent_recovery_and_decision_card_sta
     orig, shorter = said("Long original update."), said("Short update.")
     ref1 = "https://acme.slack.com/archives/C1/p1700000000000400"
 
-    # 1. Async Gemini edit succeeds in place without waking the lane.
     ok = routed()
     ok("say", "ask-1", doc=orig)
     pid = f"post-{ok.state.seq}"
@@ -940,7 +931,6 @@ def test_async_gemini_edit_success_failure_unsent_recovery_and_decision_card_sta
     assert ok("post.published", pid, ref=ref1) == []
     assert ok.state[pid].doc == shorter and not ok.state[pid].open and ok.state["lane-a"].run is None
 
-    # 2. Failed async Gemini edit on an already-sent --done post never reopens the closed ask or wakes the lane.
     done = routed()
     done("say", "ask-1", doc=orig, done=True)
     done_pid = f"post-{done.state.seq}"
@@ -952,7 +942,6 @@ def test_async_gemini_edit_success_failure_unsent_recovery_and_decision_card_sta
     assert done("effect.failed", "9.0", **cant) == []
     assert not done.state["ask-1"].open and done.state["lane-a"].run is None and done.state[done_pid].returned == ()
 
-    # 3. Unsent recovery (ref=None) wakes the lane and marks returned for say, decision card, and decision reply.
     for kind in ("say", "decide", "decision_reply"):
         for fail_mode in ("refused", "timed_out"):
             s = routed()
@@ -977,7 +966,6 @@ def test_async_gemini_edit_success_failure_unsent_recovery_and_decision_card_sta
             assert [e.kind for e in woke] == ["run.start"]
             assert s.state[p_id].ref is None and not s.state[p_id].open and s.state[p_id].returned
 
-    # 4. Failed redraw on an already-answered or closed/withdrawn decision card never wakes the lane.
     for close_mode in ("answered", "closed"):
         for fail_mode in ("refused", "timed_out"):
             s = routed()
@@ -1011,7 +999,6 @@ def test_late_publish_successes_duplicate_failures_and_replay_with_canvas_histor
     ref2 = "https://acme.slack.com/archives/C1/p1700000000000501"
     orig, shorter = said("Long original update."), said("Short update.")
 
-    # 1. Duplicate effect.failed, late effect.failed after post.published, and stale deadline.fired never re-wake.
     story = routed()
     story("say", "ask-1", doc=orig)
     unsent_id = f"post-{story.state.seq}"
@@ -1020,12 +1007,10 @@ def test_late_publish_successes_duplicate_failures_and_replay_with_canvas_histor
     first = story("effect.failed", "9.0", **bad)
     assert [e.kind for e in first] == ["run.start"]
     story("run.ended", first[0].data["run"], outcome="ok")
-    # Duplicate refusal on already-closed unsent post records defect only, never waking lane-a a second time.
     dup = story("effect.failed", "9.0", **bad)
     assert not any(e.kind == "run.start" and e.data.get("lane") == "lane-a" for e in dup)
     assert story.state["lane-a"].run is None and story.state["lane-a"].pending == ()
     assert story.state.defects["effect.failed:publish"] == 2
-    # Late post.published clears returned and sets ref; subsequent stale effect.failed never wakes lane-a.
     assert story("post.published", unsent_id, ref=ref1) == []
     assert story.state[unsent_id].ref == ref1 and story.state[unsent_id].returned == ()
     late_fail = story("effect.failed", "9.1", **bad)
@@ -1035,11 +1020,9 @@ def test_late_publish_successes_duplicate_failures_and_replay_with_canvas_histor
         and story.state[unsent_id].ref == ref1
         and story.state[unsent_id].returned == ()
     )
-    # Stale deadline.fired after post.published is a no-op.
     assert story("deadline.fired", unsent_id, deadline=30.0) == []
     assert story.state["lane-a"].run is None and "post.lost" not in story.state.defects
 
-    # 2. Replay (tail fold and full rebuild) preserves #186 canvas no-ops, advice routing, and publish paths.
     db_path = tmp_path / "replay.db"
     log, state = Log(db_path), State()
     head_events = [
@@ -1065,7 +1048,6 @@ def test_late_publish_successes_duplicate_failures_and_replay_with_canvas_histor
     for at, kind, subject, data in head_events:
         state, _ = log.append(state, at, kind, subject, data)
 
-    # Append tail events directly to SQLite to exercise incremental saved-state tail replay.
     tail_events = [
         (13.0, "run.ended", "run-3", {"outcome": "ok"}),
         (14.0, "decide", "ask-2", {"doc": ASKED}),

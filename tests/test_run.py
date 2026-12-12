@@ -2326,7 +2326,6 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
     assert "returned" not in by_seq[advice_seq] and "doc" not in by_seq[advice_seq]
     assert by_seq[state.seq]["doc"] == unsent and "invalid_blocks" in by_seq[state.seq]["returned"][0]
 
-    # Failed in-place updates on an open decision card remain visible with reason and doc in the lane prompt.
     state, _ = log.append(state, 1.3, "run.ended", again["run"], {"outcome": "ok"})
     card_doc = {"title": "Ship?", "blocks": [{"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]}]}
     state, _ = log.append(state, 1.4, "decide", "ask-1", {"doc": card_doc})
@@ -2346,12 +2345,10 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
         "doc": revised,
     }
 
-    # A late post.published after a failed open card update suppresses stale returned annotations in the prompt.
     state, _ = log.append(state, 1.8, "post.published", card_id, {"ref": "https://s/archives/C1/p9"})
     [after_late_pub] = json.loads(run.prompt(state, dec_turn))["events"]
     assert after_late_pub["seq"] == fail_seq and "returned" not in after_late_pub and "doc" not in after_late_pub
 
-    # Answering the decision also suppresses stale failed-update annotations even without a newer post.published.
     state, _ = log.append(state, 1.9, "decide", "ask-1", {"doc": {**card_doc, "title": "Ship v3?"}, "replaces": dec_id})
     state, _ = log.append(state, 2.0, "effect.failed", "11.0", bad_edit)
     fail2_seq = state.seq
@@ -2363,7 +2360,6 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
     by_seq2 = {e["seq"]: e for e in json.loads(run.prompt(state, post_answer_turn))["events"]}
     assert "returned" not in by_seq2[fail2_seq] and "doc" not in by_seq2[fail2_seq]
 
-    # A late post.published after an unsent decision card refusal never misreports it as a failed update.
     state, _ = log.append(state, 2.4, "decide", "ask-1", {"doc": card_doc})
     unsent_dec, unsent_card = f"dec-{state.seq}", f"post-{state.seq}"
     unsent_fail = {"kind": "publish", "error": "SlackRefused('invalid_blocks')", "refused": {"post": unsent_card}}
@@ -2377,7 +2373,6 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
         state[unsent_dec].open and "returned" not in by_seq3[unsent_fail_seq] and "doc" not in by_seq3[unsent_fail_seq]
     )
 
-    # Failed edit on an ordinary reply under an open decision is never marked returned.
     state, _ = log.append(state, 2.8, "say", unsent_dec, {"doc": sent})
     reply_id = f"post-{state.seq}"
     state, _ = log.append(state, 2.9, "post.published", reply_id, {"ref": "https://s/archives/C1/p11"})
@@ -2391,10 +2386,13 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
     assert "ccu decide <ask> DOC --replace <decision>" in owner_rules
     assert "--replaces" not in owner_rules
     assert "never open a duplicate card or replace an answered or closed decision" in owner_rules
-    assert "forward guidance for later writing only" in owner_rules
+    assert (
+        "Treat an advisory `judge.answered` `note` on a post or page as forward guidance for later writing only, "
+        "never rewriting or following up on an already-sent post"
+    ) in owner_rules
+    assert "act on an advisory task-conflict `note` only if you agree the conflict is real" in owner_rules
     assert "follow up on an advisory `judge.answered` `note` only if you agree" not in owner_rules
 
-    # Verify CLI supports --replace (not --replaces) on `ccu decide`.
     from click.testing import CliRunner
 
     from cc_unichat import cli

@@ -267,7 +267,6 @@ def test_resurface_handles_unpublished_cards_and_failed_edit_delivery_without_lo
     assert story("deadline.fired", "dec-3", deadline=due2) == [Effect("publish", {"post": "post-3"})]
     assert story.state["post-3"].tries == 1 and story.state["post-3"].open
 
-    # 3. Refused edit keeps the live card ref intact and unfolded while waking the lane; next resurface retries it.
     refusal = {"kind": "publish", "error": "SlackRefused('invalid_blocks')", "refused": {"post": "post-3"}}
     assert [e.kind for e in story("effect.failed", "9.0", **refusal)] == ["run.start"]
     assert story.state["post-3"].ref == root and not story.state["post-3"].folded and not story.state["post-3"].returned
