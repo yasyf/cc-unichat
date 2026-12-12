@@ -1053,9 +1053,9 @@ def host_released(state: State, event: Event) -> Result:
         if isinstance(ws, str) and ws and (not primary or (r.workspace is None and not is_cur)):
             claims[ws] = ok
         other = any(x.id != event.subject and hosts.release_run(state, x.id) == r for x in state.live(model.Release))
-        if primary and (not r.workspace or not ws or r.workspace == ws):
+        if primary and (is_cur or (r.workspace is not None and (not ws or r.workspace == ws))):
             released: bool | None = ok
-        elif not primary and not r.open and r.workspace is None and not is_cur and not other:
+        elif not r.open and r.workspace is None and not is_cur and not other:
             released = all(claims.values()) if claims else ok
         else:
             released = r.released
