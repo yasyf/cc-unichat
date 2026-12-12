@@ -703,7 +703,7 @@ def test_shared_eligibility_deferred_judge_charges_and_reused_opening_accounting
             initial_highest_single_run_usd=30.0,
         )
 
-    # Duplicate judge_charges against already-judged group_actuals rejected
+    # Duplicate judge_charges against already-judged group_actuals or scored_runs rejected
     with pytest.raises(ValueError, match="duplicate judge charges"):
         evaluate_staged_pilot_budget(
             staged,
@@ -711,6 +711,43 @@ def test_shared_eligibility_deferred_judge_charges_and_reused_opening_accounting
             group_actuals={g_r1.group_id: ActualSpend(runs_usd=100.0, judges_usd=10.0)},
             judge_charges={g_r1.group_id: {"judges_usd": 10.0}},
         )
+    with pytest.raises(ValueError, match="duplicate judge charges"):
+        evaluate_staged_pilot_budget(
+            staged,
+            smoke_runs=smoke_runs,
+            scored_runs=[
+                (g.group_id, arm, [RunAttemptOutcome(run_usd=10.0, judges_usd=1.0)])
+                for g in groups
+                for arm in FOUR_ARMS
+            ],
+            judge_charges=[{"group_id": g_r1.group_id, "arm": "astra:medium", "judges_usd": 1.0}],
+        )
+
+    # Full unjudged scored_runs + separate judge_charges table: a high judge charge on case0 updates
+    # highest_single_run_usd immediately after g4 completes and blocks g5; unreached cases get 0 judge calls!
+    unjudged_scored = [(g.group_id, arm, [RunAttemptOutcome(run_usd=10.0)]) for g in groups for arm in FOUR_ARMS]
+    separate_judges = [
+        {
+            "group_id": g.group_id,
+            "arm": arm,
+            "judges_usd": 450.0 if (g.group_id == g_r2.group_id and arm == "fable:high") else 2.0,
+        }
+        for g in groups
+        for arm in FOUR_ARMS
+    ]
+    res_sep = evaluate_staged_pilot_budget(
+        staged, smoke_runs=smoke_runs, scored_runs=unjudged_scored, judge_charges=separate_judges
+    )
+    assert res_sep["status"] == "incomplete"
+    assert res_sep["eligible_cases"] == [g_r1.case_id]
+    assert res_sep["scored_groups"] == [g_r1.group_id, g_r2.group_id]
+    assert res_sep["completed_groups"] == [g.group_id for g in groups[:5]]
+    assert res_sep["settled_judge_calls"] == 16  # ONLY case0 judged; g1, g2, g3 had 0 judge calls!
+    assert res_sep["highest_single_run_usd"] == 460.0  # $10 run + $450 judge
+    # Spent = $20 smoke + 20*$10 runs + (7*$2 + $450) judges = $684; next launch needs 2*$460 = $920 -> $1604 > $1250!
+    assert res_sep["spent_usd"] == 684.0
+    assert "budget_ceiling_exceeded" in res_sep["incomplete_reasons"]
+    assert res_sep["pending_judge_groups"] == []
 
     # 5. Shared eligibility agrees identically between budget gate and blind bundle
     cases_by_id = {c.id: c for c in cases}

@@ -1622,6 +1622,33 @@ def evaluate_staged_pilot_budget(
                 gid in explicit_group_judges or any(g == gid for g, _ in explicit_run_judges)
             ):
                 raise ValueError(f"duplicate judge charges for group {gid!r} already judged in group_actuals")
+    for (gid, arm), attempts in scored_outcomes.items():
+        if any(o.succeeded and o.judges_usd is not None for o in attempts) and (
+            gid in explicit_group_judges or (gid, arm) in explicit_run_judges
+        ):
+            raise ValueError(f"duplicate judge charges for ({gid!r}, {arm!r})")
+
+    present_cells: list[tuple[str, str, int, str]] = []
+    for gid in group_actuals or ():
+        g = group_by_id[gid]
+        present_cells.extend((g.case_id, g.order_id, g.repeat, arm) for arm in staged.match_plan.arm_keys)
+    for gid, arm in scored_outcomes:
+        g = group_by_id[gid]
+        present_cells.append((g.case_id, g.order_id, g.repeat, arm))
+    potential_scored = frozenset(
+        evaluate_matched_eligibility(
+            present_cells,
+            expected_members=staged.match_plan.arm_keys,
+            group_order=[g.group_id for g in matched_groups],
+        ).scored_groups
+    )
+    if invalid_judge_groups := sorted(
+        {gid for gid in (*explicit_group_judges, *(g for g, _ in explicit_run_judges)) if gid not in potential_scored}
+    ):
+        raise ValueError(
+            f"cannot record judge charges for partial or ineligible groups: {invalid_judge_groups} "
+            "(requires both repeats and all required arms/orders)"
+        )
 
     gate = PilotBudgetGate(
         staged.match_plan.arm_keys,
@@ -1671,12 +1698,6 @@ def evaluate_staged_pilot_budget(
 
     def finalize() -> dict[str, Any]:
         settle_newly_eligible_judges()
-        unapplied = sorted({*explicit_group_judges, *(gid for gid, _ in explicit_run_judges)})
-        if unapplied:
-            raise ValueError(
-                f"cannot record judge charges for partial or ineligible groups: {unapplied} "
-                "(requires both repeats and all required arms/orders)"
-            )
         return gate.report() | {"decisions": decisions}
 
     # Phase 1: Record settled actuals and existing commitments once before any refusal.
