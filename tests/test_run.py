@@ -1854,15 +1854,186 @@ def test_a_late_start_of_a_remote_run_whose_lease_already_lapsed_stops_it_and_re
     story.at = RUN_LEASE
     story("deadline.fired", "run-3", deadline=RUN_LEASE)
     assert story.state["run-3"].outcome == "lost"
-    effects = story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="m-1")
-    assert effects == [Effect("run.stop", {"run": "run-3"})]
-    # The host is released only after the stop has had its lease, never alongside it.
-    story.at = story.state["release-run-3"].wait.deadline
-    released = story("deadline.fired", "release-run-3", deadline=story.at)
-    assert released == [Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})]
+    effects = story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="m-1", workspace="w-1")
+    release = Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
+    assert effects == [Effect("run.stop", {"run": "run-3"}), release]
+    assert story.state["release-run-3"].open
     assert not story.state["run-3"].open and story.state["run-3"].outcome == "lost"
-    assert (story.state["run-3"].stream, story.state["run-3"].pid) == ("/s/3.jsonl", 7)
-    assert story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="m-1") == []
+    assert (story.state["run-3"].stream, story.state["run-3"].pid, story.state["run-3"].workspace) == (
+        "/s/3.jsonl",
+        7,
+        None,
+    )
+    assert story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="m-1", workspace="w-1") == []
+
+    # Box jobs also get immediate stop + release on a late start, never a 120s delay.
+    story("task", "ask-1", brief="run spike", role="job", needs={"command": "echo hi"})
+    jid = f"run-{story.state.seq}"
+    story.at += RUN_LEASE
+    story("deadline.fired", jid, deadline=story.at)
+    job_effects = story("run.started", jid, stream="/s/job.jsonl", pid=8, host="m-2", workspace="w-2")
+    assert job_effects == [
+        Effect("run.stop", {"run": jid}),
+        Effect("host.release", {"release": f"release-{jid}", "stream": "/s/job.jsonl"}),
+    ]
+    assert story.state[f"release-{jid}"].open
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_a_late_box_start_after_stop_releases_immediately_kills_attach_and_spares_another_owners_workspace(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    gate = asyncio.Event()
+    started_box = asyncio.Event()
+    late_info: dict[str, Any] = {}
+    clock = [1000.0]
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    monkeypatch.setenv("FAKE_PAUSE", "30")
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+
+    async def gated_start(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "builder":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        outcome = await EXECUTORS["run.start"](id, effect, state)
+        late_info.update(outcome[2])
+        started_box.set()
+        await gate.wait()
+        return outcome
+
+    executors = {
+        **EXECUTORS,
+        "run.start": gated_start,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "rewrite": rewrite,
+        "title": title,
+    }
+    server = Daemon(Log(run.HOME / "log.db"), executors, now=lambda: clock[0])
+    server.submit("owner.said", "C1/1.0", {"text": "build it", "channel": "C1"})
+    await settle(server)
+    tid = f"task-{server.submit('task', 'ask-1', {'brief': 'build it', 'role': 'builder'}).seq}"
+    rid = next(r.id for r in server.state.live(Run) if r.about == tid)
+    await asyncio.wait_for(started_box.wait(), 5.0)
+    for _ in range(50):
+        if await run.ours(late_info["pid"], Path(late_info["stream"])):
+            break
+        await asyncio.sleep(0.01)
+    assert await run.ours(late_info["pid"], Path(late_info["stream"]))
+
+    server.submit("task.stopped", tid, {"why": "not needed"})
+    await until_true(lambda: not server.state[rid].open)
+    assert [e.data["outcome"] for e in kinds(server, "run.ended", rid)] == ["stopped"]
+    assert not any(c.startswith("destroy ") for c in (fakes / "cc-remote").read_text().splitlines())
+
+    gate.set()
+    await settle(server)
+
+    calls = (fakes / "cc-remote").read_text().splitlines()
+    # Box release ran immediately at t=1000.0 without advancing the clock by RELEASE_LEASE (120s).
+    assert calls.count("destroy w-1 --config c.yaml") == 1
+    assert f"release-{rid}" not in server.state.subjects
+    assert [e.data["outcome"] for e in kinds(server, "run.ended", rid)] == ["stopped"]
+    assert server.state[rid].result == "stopped: not needed"
+    assert not any(k.startswith(("effect.failed", "host.")) for k in server.state.defects)
+    for _ in range(50):
+        if not await run.ours(server.state[rid].pid, Path(server.state[rid].stream)):
+            break
+        await asyncio.sleep(0.01)
+    assert not await run.ours(server.state[rid].pid, Path(server.state[rid].stream))
+
+    # Immediate Box release never destroys a workspace currently owned by another live run.
+    (fakes / "cc-remote").write_text("")
+    other_stream = spool(
+        tmp_path, {"type": "ccu.start", "host": "m-shared", "workspace": "w-shared", "step": "s-1"}, b""
+    )
+    live_owner = Run(
+        id="run-owner",
+        wait=Wait(deadline=2000.0),
+        role="builder",
+        about="task-other",
+        lane="lane-a",
+        host="m-shared",
+        workspace="w-shared",
+        stream=str(other_stream),
+    )
+    closed_late = Run(
+        id="run-late-other",
+        wait=None,
+        role="builder",
+        about=tid,
+        lane="lane-a",
+        outcome="stopped",
+    )
+    server.state = server.state.put(live_owner, closed_late)
+    server.submit(
+        "run.started",
+        "run-late-other",
+        {"host": "m-shared", "workspace": "w-shared", "stream": str(other_stream), "pid": None},
+    )
+    await settle(server)
+    assert "release-run-late-other" not in server.state.subjects
+    assert (fakes / "cc-remote").read_text().splitlines() == []
+    assert kinds(server, "run.ended", "run-late-other") == []
+
+
+async def test_kept_returns_a_lost_run_and_skips_a_late_started_workspace_on_retry(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    stream_x = spool(tmp_path, {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-3-0"}, b"")
+
+    # Positive control: a genuinely kept lost run with a recorded workspace is returned.
+    run_x = Run(
+        id="run-3",
+        wait=None,
+        role="builder",
+        about="task-3",
+        lane="lane-a",
+        host="m-1",
+        workspace="w-1",
+        outcome="lost",
+        stream=str(stream_x),
+        finished=600.0,
+    )
+    run_y = Run(
+        id="run-4",
+        wait=None,
+        role="builder",
+        about="task-3",
+        lane="lane-a",
+        outcome="unstarted",
+        finished=605.0,
+    )
+    run_z = Run(id="run-5", wait=Wait(deadline=1200.0), role="builder", about="task-3", lane="lane-a")
+    found = await run.kept(State().put(run_x, run_y, run_z), "task-3")
+    assert found == {"host": "m-1", "workspace": "w-1", "step": "ccu-3-0", "session": None}
+
+    # Full reducer + fake-provider interleaving: loss X -> late start X -> Y unstarted -> Z claims fresh w-2.
+    wrap_cc_remote(
+        fakes,
+        """  "pool claim") echo '{"workspace": "w-2", "machine": "m-2", "allocation": "warm"}' ;;""",
+    )
+    story = routed()
+    story("task", "ask-1", brief="build it", role="builder")
+    story.at = RUN_LEASE
+    story("deadline.fired", "run-3", deadline=RUN_LEASE)
+    [run_y_id] = [r.id for r in story.state.live(Run) if r.about == "task-3"]
+    late_effects = story("run.started", "run-3", host="m-1", workspace="w-1", stream=str(stream_x), pid=7)
+    assert Effect("host.release", {"release": "release-run-3", "stream": str(stream_x)}) in late_effects
+    assert story.state["run-3"].workspace is None and story.state["release-run-3"].open
+    # Suppose release-run-3 has not finished yet (w-1 still listed by fake provider), Y ends unstarted, Z retries.
+    story.at += 5.0
+    retry_effects = story("run.ended", run_y_id, outcome="unstarted", result="unstarted: transient")
+    start_z = next(e for e in retry_effects if e.kind == "run.start" and e.data["about"] == "task-3")
+    assert await run.kept(story.state, "task-3") is None
+    (fakes / "cc-remote").write_text("")
+    kind, subject, data = await run.start("9.0", start_z, story.state)
+    assert (kind, subject, data["host"], data["workspace"]) == ("run.started", start_z.data["run"], "m-2", "w-2")
+    calls = (fakes / "cc-remote").read_text().splitlines()
+    assert any(c.startswith("pool claim ") for c in calls)
+    assert not any("ccu-3-0" in c for c in calls)
+    assert not run.header(Path(data["stream"]))[0].get("kept")
 
 
 def test_a_late_start_of_a_local_run_stops_its_process_without_a_release() -> None:
