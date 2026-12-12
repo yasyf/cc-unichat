@@ -1789,10 +1789,13 @@ class StructuredDriveAdapter:
             effective_runtime_did = replaces if isinstance(replaces, str) and replaces else runtime_did
             ref_did = match_res.decision_id or effective_runtime_did
             emitted_presented_runtime_decs.add(effective_runtime_did)
-            emitted_presented_runtime_decs.add(runtime_did)
             if ref_did in case.graph.decisions:
+                prior_ref = runtime_dec_to_case.get(effective_runtime_did)
+                if prior_ref is not None and prior_ref != ref_did and prior_ref in published_decs_by_case:
+                    published_decs_by_case[prior_ref].discard(effective_runtime_did)
+                    if not published_decs_by_case[prior_ref]:
+                        presented_decisions.discard(prior_ref)
                 runtime_dec_to_case[effective_runtime_did] = ref_did
-                runtime_dec_to_case[runtime_did] = ref_did
                 presented_decisions.add(ref_did)
                 published_decs_by_case.setdefault(ref_did, set()).add(effective_runtime_did)
             dec_payload: dict[str, Any] = {
@@ -2221,13 +2224,24 @@ class StructuredDriveAdapter:
                 case "effect.failed":
                     if data.get("kind") == "publish":
                         refused = data.get("refused")
-                        if isinstance(refused, Mapping) and isinstance(rpid := refused.get("post"), str):
-                            if (failed_entry := pending_decide_by_post.get(rpid)) is not None:
-                                fseq = failed_entry["decide_seq"]
-                                for k in [k for k, v in pending_decide_by_post.items() if v["decide_seq"] == fseq]:
-                                    pending_decide_by_post.pop(k, None)
+                        failed_pid = (
+                            refused.get("post")
+                            if isinstance(refused, Mapping) and isinstance(refused.get("post"), str)
+                            else data.get("post")
+                            if isinstance(data.get("post"), str)
+                            else None
+                        )
+                        if (
+                            failed_pid is not None
+                            and (failed_entry := pending_decide_by_post.get(failed_pid)) is not None
+                        ):
+                            fseq = failed_entry["decide_seq"]
+                            for k in [k for k, v in pending_decide_by_post.items() if v["decide_seq"] == fseq]:
+                                pending_decide_by_post.pop(k, None)
 
                 case "decision.answered":
+                    for k in [k for k, v in pending_decide_by_post.items() if v["effective_runtime_did"] == subject]:
+                        pending_decide_by_post.pop(k, None)
                     if subject in withdrawn_runtime_decs:
                         continue
                     if subject not in emitted_presented_runtime_decs and subject not in presented_decisions:

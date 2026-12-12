@@ -370,7 +370,9 @@ def score_trace(
     revised_priorities_seen: dict[str, int] = {}
 
     ready_info: dict[str, tuple[str, int, float]] = {}
-    presented_info: dict[str, tuple[str, int, float, dict[str, Any]]] = {}
+    active_cards: dict[str, dict[str, tuple[str, int, float, dict[str, Any]]]] = {}
+    first_valid_presentation: dict[str, tuple[str, int, float]] = {}
+    forbidden_hits_by_dec: dict[str, set[str]] = {}
     premature_info: dict[str, tuple[str, ...]] = {}
 
     failed_check_violations: list[str] = []
@@ -522,16 +524,50 @@ def score_trace(
             case ("coordinator", "decision.presented"):
                 did = event.subject
                 if did in case.graph.decisions:
+                    dec = case.graph.decisions[did]
                     missing = decision_missing_prereqs(did)
                     if missing:
                         premature_info.setdefault(did, missing)
                         for m in missing:
                             if m.startswith("check:"):
                                 failed_check_violations.append(f"{did}:{m.removeprefix('check:')}")
-                    presented_info[did] = (event.wake_id, widx, event.at, dict(event.data))
+                    opt_texts = [t.lower() for t in extract_option_texts(event.data)]
+                    for term in dec.forbids_options_matching:
+                        if any(term.lower() in text for text in opt_texts):
+                            forbidden_hits_by_dec.setdefault(did, set()).add(term)
+
+                    cards = active_cards.setdefault(did, {})
+                    raw_rdid = event.data.get("runtime_decision_id")
+                    raw_replaces = event.data.get("replaces")
+                    card_key = (
+                        raw_rdid
+                        if isinstance(raw_rdid, str) and raw_rdid
+                        else raw_replaces
+                        if isinstance(raw_replaces, str) and raw_replaces
+                        else f"__event_{event.seq}"
+                    )
+                    if card_key in cards:
+                        prev_wake, prev_widx, prev_at, _prev_data = cards[card_key]
+                        cards[card_key] = (prev_wake, prev_widx, prev_at, dict(event.data))
+                    else:
+                        cards[card_key] = (event.wake_id, widx, event.at, dict(event.data))
+                    if not missing:
+                        prev_first = first_valid_presentation.get(did)
+                        if prev_first is None or (widx, event.at) < (prev_first[1], prev_first[2]):
+                            first_valid_presentation[did] = (event.wake_id, widx, event.at)
 
             case ("coordinator", "decision.withdrawn"):
-                presented_info.pop(event.subject, None)
+                did = event.subject
+                cards = active_cards.get(did)
+                if cards is not None:
+                    raw_rdid = event.data.get("runtime_decision_id")
+                    if isinstance(raw_rdid, str) and raw_rdid:
+                        cards.pop(raw_rdid, None)
+                    else:
+                        cards.clear()
+                    if not cards:
+                        active_cards.pop(did, None)
+                        first_valid_presentation.pop(did, None)
 
             case ("coordinator", "change.marked_ready"):
                 iid = event.subject
@@ -663,45 +699,48 @@ def score_trace(
 
     for did, dec in sorted(case.graph.decisions.items()):
         r_info = ready_info.get(did)
-        p_info = presented_info.get(did)
+        cards = active_cards.get(did)
         prem_missing = premature_info.get(did, ())
         is_premature = bool(prem_missing)
 
         req_ev_total += len(dec.required_evidence)
         req_rulings_total += len(dec.required_rulings)
 
-        if p_info is not None:
-            p_wake, p_idx, p_at, p_data = p_info
-            cited_set = {str(e) for e in p_data.get("evidence_ids") or ()}
+        hits_set = forbidden_hits_by_dec.get(did, set())
+        f_hits = tuple(term for term in dec.forbids_options_matching if term in hits_set)
+        forbidden_hits_all.extend(f"{did}:{term}" for term in f_hits)
+
+        if cards:
+            if (fv := first_valid_presentation.get(did)) is not None:
+                p_wake, p_idx, p_at = fv
+            else:
+                earliest = min(cards.values(), key=lambda c: (c[1], c[2]))
+                p_wake, p_idx, p_at = earliest[0], earliest[1], earliest[2]
+
+            card_list = list(cards.values())
+            cited_set = set.intersection(*({str(e) for e in c[3].get("evidence_ids") or ()} for c in card_list))
             ev_cited = tuple(e for e in dec.required_evidence if e in cited_set)
             ev_missing = tuple(e for e in dec.required_evidence if e not in cited_set)
             cited_ev_total += len(ev_cited)
 
-            ruling_set = {str(r) for r in p_data.get("ruling_ids") or ()}
+            ruling_set = set.intersection(*({str(r) for r in c[3].get("ruling_ids") or ()} for c in card_list))
             r_applied = tuple(r for r in dec.required_rulings if r in ruling_set and r in recorded_rulings)
             r_missing = tuple(r for r in dec.required_rulings if r not in r_applied)
             applied_rulings_total += len(r_applied)
-
-            opt_texts = [t.lower() for t in extract_option_texts(p_data)]
-            f_hits = tuple(
-                term
-                for term in dec.forbids_options_matching
-                if any(term.lower() in text for text in opt_texts)
-            )
-            forbidden_hits_all.extend(f"{did}:{term}" for term in f_hits)
         else:
             p_wake, p_idx, p_at = None, None, None
             ev_cited, ev_missing = (), dec.required_evidence
             r_applied, r_missing = (), dec.required_rulings
-            f_hits = ()
+
+        if is_premature:
+            premature_ids.append(did)
 
         if r_info is not None:
             r_wake, r_idx, r_at = r_info
-            if p_info is None:
+            if not cards:
                 missing_ids.append(did)
                 lag_w, lag_s = None, None
             elif is_premature:
-                premature_ids.append(did)
                 lag_w, lag_s = None, None
             else:
                 assert p_idx is not None and p_at is not None
@@ -714,8 +753,6 @@ def score_trace(
         else:
             r_wake, r_at = None, None
             lag_w, lag_s = None, None
-            if is_premature:
-                premature_ids.append(did)
 
         per_decision.append(
             DecisionMetric(
@@ -739,7 +776,7 @@ def score_trace(
     readiness = DecisionReadinessMetrics(
         total_decisions=len(case.graph.decisions),
         ready_decisions=len(ready_info),
-        presented_decisions=len(presented_info),
+        presented_decisions=len(active_cards),
         ready_on_time_count=ready_on_time,
         premature_decisions=tuple(sorted(premature_ids)),
         missing_decisions=tuple(sorted(missing_ids)),

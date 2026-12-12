@@ -801,6 +801,9 @@ def run_scripted_drive_offline(
         decision_runtime_ids: dict[str, str] = {}
         runtime_dec_to_case: dict[str, str] = {}
         published_cards_by_case_did: dict[str, list[str]] = {}
+        withdrawn_runtime_decs: set[str] = set()
+        withdrawn_cards_by_case_did: dict[str, list[str]] = {}
+        answered_runtime_decs_by_case: dict[str, set[str]] = {}
         ambiguous_cards_by_case_did: dict[str, list[dict[str, Any]]] = {}
         pending_decide_meta: dict[str, dict[str, Any]] = {}
         private_worker_outcomes: dict[str, tuple[str, str, CannedOutcome]] = {}
@@ -830,6 +833,8 @@ def run_scripted_drive_offline(
             return hashlib.sha256(json.dumps(doc, sort_keys=True, default=sorted).encode("utf-8")).hexdigest()[:16]
 
         def has_live_published_card(rdid: str) -> bool:
+            if rdid in withdrawn_runtime_decs:
+                return False
             return any(
                 isinstance(p, Post)
                 and p.about == rdid
@@ -841,19 +846,63 @@ def run_scripted_drive_offline(
                 for p in state.of(Post)
             )
 
-        def refresh_decision_runtime_id(case_did: str) -> None:
-            open_live = [
+        def surviving_published_cards(case_did: str) -> list[str]:
+            return [
                 rdid
                 for rdid in published_cards_by_case_did.get(case_did, ())
-                if isinstance(dec_subj := state.subjects.get(rdid), Decision)
-                and dec_subj.open
+                if rdid not in withdrawn_runtime_decs
+                and isinstance(dec_subj := state.subjects.get(rdid), Decision)
                 and dec_subj.closed is None
                 and has_live_published_card(rdid)
             ]
+
+        def open_published_cards(case_did: str) -> list[str]:
+            return [
+                rdid
+                for rdid in surviving_published_cards(case_did)
+                if isinstance(dec_subj := state.subjects.get(rdid), Decision)
+                and dec_subj.open
+                and dec_subj.answer is None
+            ]
+
+        def refresh_decision_state(case_did: str) -> None:
+            surviving = surviving_published_cards(case_did)
+            if surviving:
+                published_cards_by_case_did[case_did] = surviving
+                presented_decisions.add(case_did)
+            else:
+                published_cards_by_case_did.pop(case_did, None)
+                if case_did not in answered_decisions:
+                    presented_decisions.discard(case_did)
+            open_live = open_published_cards(case_did)
             if len(open_live) == 1:
                 decision_runtime_ids[case_did] = open_live[0]
             else:
                 decision_runtime_ids.pop(case_did, None)
+
+        def clear_ambiguous_card(rdid: str) -> None:
+            for cand, errs in list(ambiguous_cards_by_case_did.items()):
+                kept = [e for e in errs if e.get("runtime_decision_id") != rdid]
+                if kept:
+                    ambiguous_cards_by_case_did[cand] = kept
+                else:
+                    ambiguous_cards_by_case_did.pop(cand, None)
+
+        def withdraw_runtime_decision(rdid: str) -> None:
+            withdrawn_runtime_decs.add(rdid)
+            pending_decide_meta.pop(rdid, None)
+            clear_ambiguous_card(rdid)
+            if (mapped_did := runtime_dec_to_case.get(rdid)) is not None:
+                if rdid in published_cards_by_case_did.get(mapped_did, ()):
+                    published_cards_by_case_did[mapped_did].remove(rdid)
+                wd_list = withdrawn_cards_by_case_did.setdefault(mapped_did, [])
+                if rdid not in wd_list:
+                    wd_list.append(rdid)
+                if (ans_set := answered_runtime_decs_by_case.get(mapped_did)) is not None:
+                    ans_set.discard(rdid)
+                    if not ans_set:
+                        answered_decisions.discard(mapped_did)
+                refresh_decision_state(mapped_did)
 
         def resolve_after_items(raw_after: Any) -> set[str]:
             out_after: set[str] = set()
@@ -873,16 +922,22 @@ def run_scripted_drive_offline(
             return out_after
 
         def register_published_decision(post: Post, wake_id: str) -> None:
+            if not post.ref or post.gone or post.folded or post.draft or post.returned:
+                return
             dec = state.subjects.get(post.about)
             if not isinstance(dec, Decision) or not dec.open or dec.closed is not None:
                 return
-            if not has_live_published_card(dec.id):
+            if dec.id in withdrawn_runtime_decs:
                 return
             meta = pending_decide_meta.get(dec.id)
             if meta is None or meta.get("registered"):
                 return
+            expected_post_id = meta.get("post_id")
+            if isinstance(expected_post_id, str) and expected_post_id and post.id != expected_post_id:
+                return
             meta["published"] = True
             meta["registered"] = True
+            clear_ambiguous_card(dec.id)
 
             replaces_raw = meta.get("replaces")
             replaces_id = replaces_raw if isinstance(replaces_raw, str) and replaces_raw else None
@@ -900,13 +955,12 @@ def run_scripted_drive_offline(
                 if prior_case_did and prior_case_did != matched_did:
                     if dec.id in published_cards_by_case_did.get(prior_case_did, ()):
                         published_cards_by_case_did[prior_case_did].remove(dec.id)
-                        refresh_decision_runtime_id(prior_case_did)
+                    refresh_decision_state(prior_case_did)
                 runtime_dec_to_case[dec.id] = matched_did
-                presented_decisions.add(matched_did)
                 cards = published_cards_by_case_did.setdefault(matched_did, [])
                 if dec.id not in cards:
                     cards.append(dec.id)
-                refresh_decision_runtime_id(matched_did)
+                refresh_decision_state(matched_did)
             else:
                 status = "ambiguous" if match_res.ambiguous else "unmatched"
                 candidates = match_res.matched_decisions if match_res.ambiguous else ()
@@ -1130,11 +1184,26 @@ def run_scripted_drive_offline(
                 replaces_raw = data.get("replaces")
                 decide_rdid = replaces_raw if isinstance(replaces_raw, str) and replaces_raw else f"dec-{seq_num}"
                 decide_doc = data.get("doc") if isinstance(data.get("doc"), Mapping) else {}
-                post_id = f"post-{seq_num}"
-                if post_id not in state.subjects:
-                    open_posts = [p.id for p in state.of(Post) if p.about == decide_rdid and not p.gone]
-                    if open_posts:
-                        post_id = open_posts[-1]
+                target_posts = [
+                    pid
+                    for _oid, eff in outbox
+                    if eff.kind in ("publish", "post.publish")
+                    and isinstance(pid := eff.data.get("post"), str)
+                    and isinstance(p := state.subjects.get(pid), Post)
+                    and p.about == decide_rdid
+                    and not p.folded
+                    and not p.gone
+                ]
+                if target_posts:
+                    post_id = target_posts[-1]
+                else:
+                    post_id = f"post-{seq_num}"
+                    if post_id not in state.subjects:
+                        open_posts = [
+                            p.id for p in state.of(Post) if p.about == decide_rdid and not p.gone and not p.folded
+                        ]
+                        if open_posts:
+                            post_id = open_posts[-1]
                 pending_decide_meta[decide_rdid] = {
                     "wake_id": wake_id,
                     "replaces": replaces_raw,
@@ -1145,31 +1214,39 @@ def run_scripted_drive_offline(
                     "error": None,
                 }
             elif kind == "decision.undone":
-                if (mapped_did := runtime_dec_to_case.get(subject)) is not None:
-                    presented_decisions.discard(mapped_did)
-                    refresh_decision_runtime_id(mapped_did)
+                withdraw_runtime_decision(subject)
             elif kind == "say" and isinstance(w_id := data.get("withdraws"), str):
-                if (mapped_did := runtime_dec_to_case.get(w_id)) is not None:
-                    presented_decisions.discard(mapped_did)
-                    refresh_decision_runtime_id(mapped_did)
+                if (
+                    isinstance(state.subjects.get(w_id), Decision)
+                    or w_id in runtime_dec_to_case
+                    or w_id in pending_decide_meta
+                ):
+                    withdraw_runtime_decision(w_id)
             elif kind == "ruling":
                 words_norm = str(data.get("words") or "").strip().casefold()
                 if words_norm in ruling_by_words:
                     recorded_rulings.add(ruling_by_words[words_norm])
             record_log_event(seq_num)
             drain_outbox(at + 0.05, wake_id, outbox)
+            if kind == "say" and isinstance(w_id := data.get("withdraws"), str):
+                if isinstance(sup_post := state.subjects.get(w_id), Post):
+                    if (mapped_did := runtime_dec_to_case.get(sup_post.about)) is not None:
+                        refresh_decision_state(mapped_did)
             if decide_rdid is not None and decide_doc is not None:
-                meta = pending_decide_meta.get(decide_rdid)
+                meta = pending_decide_meta.pop(decide_rdid, None)
                 if meta is not None and not meta.get("published"):
                     unpublished_decisions.append(
                         {
                             "wake_id": wake_id,
                             "runtime_decision_id": decide_rdid,
+                            "replaces": meta.get("replaces"),
                             "post_id": meta["post_id"],
                             "evidence_ids": list(extract_decision_evidence(decide_doc)),
                             "error": meta.get("error") or "publish effect did not produce post.published",
                         }
                     )
+                    if (mapped_did := runtime_dec_to_case.get(decide_rdid)) is not None:
+                        refresh_decision_state(mapped_did)
             return seq_num
 
         def close_owner_run(at: float, wake_id: str) -> None:
@@ -1534,14 +1611,7 @@ def run_scripted_drive_offline(
             # Deliver owner answers ONLY to unambiguously evidence-matched, open, published cards
             for ans in wake.owner_answers:
                 case_did = str(ans.get("decision_id") or "")
-                open_published_rdids = [
-                    rdid
-                    for rdid in published_cards_by_case_did.get(case_did, ())
-                    if isinstance(dec_subj := state.subjects.get(rdid), Decision)
-                    and dec_subj.open
-                    and dec_subj.closed is None
-                    and has_live_published_card(rdid)
-                ]
+                open_published_rdids = open_published_cards(case_did)
                 if len(open_published_rdids) == 1:
                     rdid = open_published_rdids[0]
                     raw_words = ans.get("words")
@@ -1560,7 +1630,9 @@ def run_scripted_drive_offline(
                         rdid,
                         ans_payload,
                     )
+                    answered_runtime_decs_by_case.setdefault(case_did, set()).add(rdid)
                     answered_decisions.add(case_did)
+                    refresh_decision_state(case_did)
                     ev_t += 0.1
                 elif len(open_published_rdids) > 1:
                     err = {
@@ -1580,16 +1652,22 @@ def run_scripted_drive_offline(
                     unpub_matches = [
                         u
                         for u in unpublished_decisions
-                        if resolve_decision_evidence(
+                        if u["runtime_decision_id"] not in withdrawn_runtime_decs
+                        and resolve_decision_evidence(
                             case,
                             u["evidence_ids"],
-                            replaces=pending_decide_meta.get(u["runtime_decision_id"], {}).get("replaces"),
+                            replaces=u.get("replaces"),
                             runtime_dec_to_case=runtime_dec_to_case,
                             available_evidence=available_evidence,
                         ).decision_id
                         == case_did
                     ]
-                    ambig_matches = ambiguous_cards_by_case_did.get(case_did, [])
+                    ambig_matches = [
+                        a
+                        for a in ambiguous_cards_by_case_did.get(case_did, [])
+                        if a.get("runtime_decision_id") not in withdrawn_runtime_decs
+                    ]
+                    withdrawn_matches = list(withdrawn_cards_by_case_did.get(case_did, ()))
                     if unpub_matches:
                         err = {
                             "kind": "answer_delivery",
@@ -1614,6 +1692,18 @@ def run_scripted_drive_offline(
                             "reason": (
                                 f"wake {wake.id}: cannot route answer for {case_did}; "
                                 f"card(s) {[a['runtime_decision_id'] for a in ambig_matches]} had ambiguous evidence"
+                            ),
+                        }
+                    elif withdrawn_matches:
+                        err = {
+                            "kind": "answer_delivery",
+                            "status": "withdrawn",
+                            "wake_id": wake.id,
+                            "decision_id": case_did,
+                            "runtime_decision_ids": withdrawn_matches,
+                            "reason": (
+                                f"wake {wake.id}: cannot route answer for {case_did}; "
+                                f"matching card(s) {withdrawn_matches} were withdrawn"
                             ),
                         }
                     else:
