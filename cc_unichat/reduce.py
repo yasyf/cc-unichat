@@ -8,7 +8,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import CURSOR, JOB, capped, holds, host, queued, running, seq
+from .hosts import BOX, CURSOR, JOB, capped, holds, host, queued, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -479,7 +479,16 @@ def retried(state: State, event: Event, run: Run) -> State:
     return state
 
 
-def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
+def claimed_ws(run: Run, data: Mapping[str, Any]) -> tuple[str, str] | None:
+    stream, ws = data.get("stream"), data.get("workspace")
+    ok = run.stream is None and host(run) in ("remote", BOX)
+    return (stream, ws) if ok and isinstance(stream, str) and stream and isinstance(ws, str) and ws else None
+
+
+def ended(state: State, event: Event, run: Run, outcome: str = "", reason: str | None = None) -> Result:
+    if not run.open:
+        c = claimed_ws(run, event.data)
+        return release(state.put(replace(run, stream=c[0])), event, run.id, c[0]) if c else (state, [])
     data = event.data
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
@@ -655,7 +664,8 @@ def alive(state: State, event: Event) -> Result:
 
 
 HANDLERS["box.ran"] = lambda s, e: (s.defect("box.failed") if e.data["exit"] is None else s, [])
-HANDLERS["run.ended"] = lambda s, e: ended(s, e, r, e.data["outcome"]) if (r := s[e.subject]).open else (s, [])
+HANDLERS["run.ended"] = lambda s, e: ended(s, e, s[e.subject], e.data["outcome"])
+HANDLERS["run.usage"] = lambda s, e: (s, []) if (r := s[e.subject]).open else ended(s, e, r)
 
 
 def label(state: State, doc: Mapping[str, Any]) -> str:

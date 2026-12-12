@@ -228,12 +228,18 @@ class Daemon:
         except Exception as error:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
-        if outcome is None or (outcome[0] == "run.ended" and not self.state[outcome[1]].open):
+        if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
+            paid = {k: outcome[2][k] for k in spend.USAGE_FIELDS if outcome[2].get(k) is not None}
+            data = paid if spend.usage_update(self.state, run, paid, self.state.seq + 1, late=True) is not None else {}
+            data |= {"stream": c[0], "workspace": c[1]} if (c := reduce.claimed_ws(run, outcome[2])) else {}
+            outcome = ("run.usage", run.id, data) if data else None
+        if outcome is None:
             self.log.drop(id)
             return
         kind, subject, data = outcome
-        if kind == "run.ended":
-            data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+        if kind in ("run.alive", "run.ended"):
+            data = {**data, **(reduce.stopped_outcome(self.state, self.state[subject]) if kind == "run.ended" else {})}
+            data |= {"usage_v": spend.USAGE_V} if data.keys() & {"dollars", "tokens", "usage_key"} else {}
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 
     def arm(self) -> None:
