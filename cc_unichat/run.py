@@ -414,7 +414,17 @@ def returned(state: State, event: Event) -> dict[str, Any]:
         log = Path(r.stream).with_suffix(".log") if r.stream and r.outcome != "ok" and not r.result else None
         lines = log.read_text().strip().splitlines() if not task.why and log and log.is_file() else ()
         why = {"why": task.why or lines[-1]} if task.why or lines else {}
-        return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why
+        wid = task.needs.get("work") if task.needs.get("node") in ("check", "review") else None
+        work = w if isinstance(w := state.subjects.get(wid or ""), Task) else None
+        kids = tuple(work.needs.get("children") or ()) if work else ()
+        glast = hosts.latest_run(state, task.id) if kids and kids[-1] == task.id and task.outcome == "ok" else None
+        wrun = hosts.latest_run(state, work.id) if work and glast and glast.id == r.id else None
+        art = (
+            {"work": {"task": work.id, "run": wrun.id, "result": wrun.result}}
+            if wrun and wrun.result is not None
+            else {}
+        )
+        return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why | art
     return {}
 
 
