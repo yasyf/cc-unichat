@@ -1,20 +1,25 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$comment": "The drive's own block kinds, drawn by kinds.js inside cc-ui's custom block. pages.py checks them beside cc-ui's kinds.",
   "$defs": {
     "scope": {
       "type": "string",
       "pattern": "^((ask|lane|priority):[A-Za-z0-9._:/-]+|all)$"
     },
-    "staging": {
+    "ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1
+    },
+    "base": {
       "type": "object",
-      "additionalProperties": false,
       "required": [
         "kind"
       ],
       "properties": {
-        "kind": {
-          "const": "staging"
-        },
         "id": {
           "type": "string",
           "minLength": 1
@@ -31,25 +36,25 @@
         "group": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "staging": {
+      "type": "object",
+      "$ref": "#/$defs/base",
+      "unevaluatedProperties": false,
+      "properties": {
+        "kind": {
+          "const": "staging"
         },
         "scope": {
           "$ref": "#/$defs/scope"
         },
         "items": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "minItems": 1
+          "$ref": "#/$defs/ids"
         },
         "prs": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "minItems": 1
+          "$ref": "#/$defs/ids"
         }
       },
       "anyOf": [
@@ -72,49 +77,20 @@
     },
     "stack": {
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "kind"
-      ],
+      "$ref": "#/$defs/base",
+      "unevaluatedProperties": false,
       "properties": {
         "kind": {
           "const": "stack"
-        },
-        "id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "title": {
-          "type": "string"
-        },
-        "text": {
-          "type": "string"
-        },
-        "fold": {
-          "type": "boolean"
-        },
-        "group": {
-          "type": "string",
-          "minLength": 1
         },
         "scope": {
           "$ref": "#/$defs/scope"
         },
         "items": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "minItems": 1
+          "$ref": "#/$defs/ids"
         },
         "prs": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "minItems": 1
+          "$ref": "#/$defs/ids"
         }
       },
       "anyOf": [
@@ -137,49 +113,20 @@
     },
     "approve": {
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "kind"
-      ],
+      "$ref": "#/$defs/base",
+      "unevaluatedProperties": false,
       "properties": {
         "kind": {
           "const": "approve"
-        },
-        "id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "title": {
-          "type": "string"
-        },
-        "text": {
-          "type": "string"
-        },
-        "fold": {
-          "type": "boolean"
-        },
-        "group": {
-          "type": "string",
-          "minLength": 1
         },
         "scope": {
           "$ref": "#/$defs/scope"
         },
         "items": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "minItems": 1
+          "$ref": "#/$defs/ids"
         },
         "prs": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "minItems": 1
+          "$ref": "#/$defs/ids"
         }
       },
       "anyOf": [
@@ -202,57 +149,23 @@
     },
     "waits": {
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "kind"
-      ],
+      "$ref": "#/$defs/base",
+      "unevaluatedProperties": false,
       "properties": {
         "kind": {
           "const": "waits"
-        },
-        "id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "title": {
-          "type": "string"
-        },
-        "text": {
-          "type": "string"
-        },
-        "fold": {
-          "type": "boolean"
-        },
-        "group": {
-          "type": "string",
-          "minLength": 1
         },
         "scope": {
           "$ref": "#/$defs/scope"
         },
         "items": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "minItems": 1
+          "$ref": "#/$defs/ids"
         },
         "questions": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "minItems": 1
+          "$ref": "#/$defs/ids"
         },
         "prs": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "minItems": 1
+          "$ref": "#/$defs/ids"
         }
       },
       "anyOf": [
@@ -280,30 +193,11 @@
     },
     "cost": {
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "kind"
-      ],
+      "$ref": "#/$defs/base",
+      "unevaluatedProperties": false,
       "properties": {
         "kind": {
           "const": "cost"
-        },
-        "id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "title": {
-          "type": "string"
-        },
-        "text": {
-          "type": "string"
-        },
-        "fold": {
-          "type": "boolean"
-        },
-        "group": {
-          "type": "string",
-          "minLength": 1
         },
         "scope": {
           "$ref": "#/$defs/scope"
@@ -312,41 +206,17 @@
     },
     "metrics": {
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "kind"
-      ],
+      "$ref": "#/$defs/base",
+      "unevaluatedProperties": false,
       "properties": {
         "kind": {
           "const": "metrics"
-        },
-        "id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "title": {
-          "type": "string"
-        },
-        "text": {
-          "type": "string"
-        },
-        "fold": {
-          "type": "boolean"
-        },
-        "group": {
-          "type": "string",
-          "minLength": 1
         },
         "scope": {
           "$ref": "#/$defs/scope"
         },
         "items": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "minItems": 1
+          "$ref": "#/$defs/ids"
         }
       },
       "anyOf": [
@@ -364,7 +234,8 @@
     },
     "visual": {
       "type": "object",
-      "additionalProperties": false,
+      "$ref": "#/$defs/base",
+      "unevaluatedProperties": false,
       "required": [
         "kind",
         "visual",
@@ -373,23 +244,6 @@
       "properties": {
         "kind": {
           "const": "visual"
-        },
-        "id": {
-          "type": "string",
-          "minLength": 1
-        },
-        "title": {
-          "type": "string"
-        },
-        "text": {
-          "type": "string"
-        },
-        "fold": {
-          "type": "boolean"
-        },
-        "group": {
-          "type": "string",
-          "minLength": 1
         },
         "visual": {
           "type": "string",
