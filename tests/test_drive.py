@@ -786,3 +786,68 @@ def test_property_compiled_drive_lifecycle_never_stalls_or_dangles(seed: int) ->
         story(k, s, **d)
         assert dangling(story.state) == [], (seed, step_i, k, s)
         assert stalled(story.state) == [], (seed, step_i, k, s)
+
+
+@pytest.mark.anyio
+async def test_disposable_offline_store_cli_check_start_revise_and_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    monkeypatch.delenv("CCU_RUN", raising=False)
+
+    starter = tmp_path / "starter.json"
+    starter.write_text(json.dumps(valid_drive()))
+    rev_file = tmp_path / "revise.json"
+    rev_file.write_text(json.dumps({"name": "research", "criteria": ["Cite p95 and p99 latency"]}))
+
+    # 1. Offline ccu drive check (no daemon running).
+    chk = CliRunner().invoke(cli.main, ["drive", "check", str(starter)])
+    assert chk.exit_code == 0, chk.output
+    assert json.loads(chk.output)["ok"] is True
+
+    # 2. Disposable offline daemon store -> drive start, drive revise, drive stop, replay parity.
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: 100.0)
+    daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    daemon.submit("lane.configured", "lane-drive", {"channel": "C1"})
+    daemon.submit("lane.configured", "lane-ops", {"channel": "C2"})
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            st = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["drive", "start", "lane-drive", str(starter), "--ledger", "started"]
+            )
+            assert st.exit_code == 0, st.output
+            started_out = json.loads(st.output)
+            assert set(started_out["tasks"]) == {"r1", "r2", "exp1", "j1", "cleanup", "pick", "impl1"}
+
+            rv = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "revise", "lane-drive", str(rev_file)])
+            assert rv.exit_code == 0, rv.output
+            assert json.loads(rv.output)["revision"] == 2
+
+            sp = await asyncio.to_thread(
+                CliRunner().invoke,
+                cli.main,
+                ["drive", "stop", "lane-drive", "operator halted starter", "--owner", "lane-ops"],
+            )
+            assert sp.exit_code == 0, sp.output
+            stopped_out = json.loads(sp.output)
+            assert stopped_out["lane"] == "lane-drive"
+            assert stopped_out["cleanup"]["task"] == "task-cleanup-lane-drive.lane-ops"
+            assert stopped_out["confirmed_absence"]["external_cloud_resources"] is False
+            assert stopped_out["unknown_coverage"]["external_cloud_launches"] == "unknown"
+
+        assert Log(tmp_path / "log.db").replay(rebuild=True) == daemon.state
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()

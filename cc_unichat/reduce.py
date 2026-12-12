@@ -488,22 +488,20 @@ def fence_task(
 ) -> Result:
     live = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
     held, active = [r.id for r in live if r.held is not None], [r for r in live if r.held is None]
-    lease = Wait(deadline=event.at + CHECK_LEASE)
-    stopped = [replace(r, lapses=max(r.lapses, 1), wait=lease) for r in active]
+    stopped = [replace(r, lapses=max(r.lapses, 1), wait=Wait(deadline=event.at + CHECK_LEASE)) for r in active]
     needs = {**task.needs, "fence_seq": event.seq}
-    if close is not None:
-        nt = replace(task, wait=None, outcome=close, why=close, needs=needs)
-    else:
-        nt = replace(
-            task, wait=OWNER, outcome=None, why=None, after=task.after if after is None else after, needs=needs
-        )
+    kw = (
+        dict(wait=None, outcome=close, why=close)
+        if close is not None
+        else dict(wait=OWNER, outcome=None, why=None, after=task.after if after is None else after)
+    )
+    nt = replace(task, needs=needs, **kw)
     state = state.drop(*held).put(nt, *stopped) if held else state.put(nt, *stopped)
     return state, [Effect("run.stop", {"run": r.id}) for r in active]
 
 
 def fence_dependents(state: State, event: Event, roots: Collection[str], *, reopen: bool = True) -> Result:
-    seen, frontier, effects = set(roots), set(roots), []
-    ordered: list[Task] = []
+    seen, frontier, ordered, effects = set(roots), set(roots), [], []
     while frontier:
         nxt = [t for t in state.of(Task) if t.id not in seen and any(d in frontier for d in deps(t))]
         frontier = {t.id for t in nxt}
@@ -515,16 +513,14 @@ def fence_dependents(state: State, event: Event, roots: Collection[str], *, reop
             state, more = fence_task(state, event, cur)
             effects += more
         else:
-            stale = dict(cur.needs.get("stale_upstreams") or {}) | {r: event.seq for r in roots}
+            stale = dict(cur.needs.get("stale_upstreams") or {}) | dict.fromkeys(roots, event.seq)
             state = state.put(replace(cur, needs={**cur.needs, "stale_upstreams": stale}))
-    state, _ = sync_waits(state)
-    return state, effects
+    return sync_waits(state)[0], effects
 
 
 def item_nodes(state: State, work: Task, after_id: str | None = None) -> list[Task]:
     ids = [*(work.needs.get("checks") or ()), *([r] if (r := work.needs.get("review")) else ())]
-    if after_id in ids:
-        ids = ids[ids.index(after_id) + 1 :]
+    ids = ids[ids.index(after_id) + 1 :] if after_id in ids else ids
     return [t for i in ids if isinstance(t := state.subjects.get(i), Task)]
 
 
@@ -532,41 +528,81 @@ def close_item_nodes(
     state: State, event: Event, work: Task, outcome: str, why: str, *, after_id: str | None = None
 ) -> Result:
     effects: list[Effect] = []
-    for node in item_nodes(state, work, after_id):
-        if node.open:
-            state, more = fence_task(state, event, node, close=outcome)
-            state = state.put(replace(state[node.id], why=why))
-            effects += more
+    for node in [n for n in item_nodes(state, work, after_id) if n.open]:
+        state, more = fence_task(state, event, node, close=outcome)
+        state, effects = state.put(replace(state[node.id], why=why)), effects + more
     return state, effects
 
 
 def rework_or_fail(
     state: State, event: Event, node: Task, reason: str, failures: list[dict[str, Any]], *, reworkable: bool
 ) -> Result:
-    work = state.subjects.get(node.needs.get("work") or "")
-    if not isinstance(work, Task):
+    if not isinstance(work := state.subjects.get(node.needs.get("work") or ""), Task):
         return complete_task(state, event, node, "rejected", why=reason)
-    reworks, cap = int(work.needs.get("reworks", 0)), int(work.needs.get("max_rework", 2))
-    hist = [
-        *(work.needs.get("history") or ()),
-        {"round": work.needs.get("round", 0), "node": node.id, "failures": failures},
-    ]
+    reworks, cap, rnd = (
+        int(work.needs.get("reworks", 0)),
+        int(work.needs.get("max_rework", 2)),
+        int(work.needs.get("round", 0)),
+    )
+    hist = [*(work.needs.get("history") or ()), {"round": rnd, "node": node.id, "failures": failures}]
     if reworkable and reworks < cap:
-        nr = int(work.needs.get("round", 0)) + 1
-        wneeds = {**work.needs, "round": nr, "reworks": reworks + 1, "failures": failures, "history": hist}
-        state = state.put(replace(work, wait=OWNER, outcome=None, why=None, needs=wneeds))
-        effects: list[Effect] = []
+        wn = {**work.needs, "round": rnd + 1, "reworks": reworks + 1, "failures": failures, "history": hist}
+        state, effects = state.put(replace(work, wait=OWNER, outcome=None, why=None, needs=wn)), []
         for child in [node, *item_nodes(state, work, node.id)]:
             state, more = fence_task(state, event, state[child.id])
-            state = state.put(replace(state[child.id], needs={**state[child.id].needs, "round": nr}))
-            effects += more
-        state, _ = sync_waits(state)
-        return state, effects
+            state, effects = (
+                state.put(replace(state[child.id], needs={**state[child.id].needs, "round": rnd + 1})),
+                effects + more,
+            )
+        return sync_waits(state)[0], effects
     if not work.needs.get("block_successors", True):
         return complete_task(state, event, replace(node, needs={**node.needs, "advised": failures}), "ok")
-    state, closed_eff = close_item_nodes(state, event, work, "rejected", reason, after_id=node.id)
-    state, comp_eff = complete_task(state, event, node, "rejected", why=reason, wake=True)
-    return state, [*closed_eff, *comp_eff]
+    state, ce = close_item_nodes(state, event, work, "rejected", reason, after_id=node.id)
+    state, more = complete_task(state, event, node, "rejected", why=reason, wake=True)
+    return state, [*ce, *more]
+
+
+def finish_task_run(
+    state: State, event: Event, task: Task, run: Run, outcome: str, text: str | None, data: Mapping[str, Any]
+) -> Result:
+    node = task.needs.get("node")
+    if outcome == "stopped":
+        work = task if node == "work" else state.subjects.get(task.needs.get("work") or "")
+        ce: list[Effect] = []
+        if isinstance(work, Task):
+            state, ce = close_item_nodes(
+                state, event, work, "stopped", text or "stopped", after_id=None if node == "work" else task.id
+            )
+        state, more = complete_task(state, event, task, "stopped", why=text)
+        return state, [*ce, *more]
+    if node == "check":
+        if outcome == "ok":
+            return complete_task(state, event, task, "ok")
+        cid = task.needs.get("check_id", task.id)
+        fail = [{"id": cid, "kind": "check", "status": outcome, "detail": text or outcome}]
+        return rework_or_fail(state, event, task, text or f"check {cid} {outcome}", fail, reworkable=True)
+    if node == "review":
+        if run.role != task.role or outcome != "ok":
+            detail = text or f"reviewer {run.id} ended {outcome}"
+            return rework_or_fail(
+                state,
+                event,
+                task,
+                detail,
+                [{"id": "review", "kind": "review", "status": "error", "detail": detail}],
+                reworkable=False,
+            )
+        from . import drive
+
+        ok, reworkable, summary, fails = drive.evaluate_verdict(task, data, text)
+        if ok:
+            return complete_task(state, event, replace(task, needs={**task.needs, "verdict": summary}), "ok")
+        return rework_or_fail(state, event, task, summary, fails, reworkable=reworkable)
+    ce = []
+    if node == "work" and outcome != "ok":
+        state, ce = close_item_nodes(state, event, task, outcome, text or f"work {task.id} {outcome}")
+    state, more = complete_task(state, event, task, outcome)
+    return state, [*ce, *more]
 
 
 def sync_waits(state: State) -> tuple[State, list[Task]]:
@@ -685,53 +721,10 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     lost = outcome == "lost"
                     kept = lost and host(run) == "remote"
                     state = state.defect(f"host.lost:{host(run)}") if lost else state
-                    node = task.needs.get("node")
                     if tried == 1 and (outcome == "unstarted" or lost):
                         state = state.put(replace(task, wait=OWNER))
-                    elif outcome == "stopped":
-                        work = task if node == "work" else state.subjects.get(task.needs.get("work") or "")
-                        after_id = None if node == "work" else task.id
-                        if isinstance(work, Task):
-                            state, ce = close_item_nodes(
-                                state, event, work, "stopped", text or "stopped", after_id=after_id
-                            )
-                            effects += ce
-                        state, more_c = complete_task(state, event, task, "stopped", why=text)
-                        effects += more_c
-                    elif node == "check":
-                        if outcome == "ok":
-                            state, effects = complete_task(state, event, task, "ok")
-                        else:
-                            cid = task.needs.get("check_id", task.id)
-                            fail = [{"id": cid, "kind": "check", "status": outcome, "detail": text or outcome}]
-                            state, effects = rework_or_fail(
-                                state, event, task, text or f"check {cid} {outcome}", fail, reworkable=True
-                            )
-                    elif node == "review":
-                        if run.role != task.role or outcome != "ok":
-                            detail = text or f"reviewer {run.id} ended {outcome}"
-                            fail = [{"id": "review", "kind": "review", "status": "error", "detail": detail}]
-                            state, effects = rework_or_fail(state, event, task, detail, fail, reworkable=False)
-                        else:
-                            from . import drive
-
-                            ok, reworkable, summary, fails = drive.evaluate_verdict(task, data, text)
-                            if ok:
-                                state, effects = complete_task(
-                                    state, event, replace(task, needs={**task.needs, "verdict": summary}), "ok"
-                                )
-                            else:
-                                state, effects = rework_or_fail(
-                                    state, event, task, summary, fails, reworkable=reworkable
-                                )
                     else:
-                        if node == "work" and outcome != "ok":
-                            state, ce = close_item_nodes(
-                                state, event, task, outcome, text or f"work {task.id} {outcome}"
-                            )
-                            effects += ce
-                        state, more_c = complete_task(state, event, task, outcome)
-                        effects += more_c
+                        state, effects = finish_task_run(state, event, task, run, outcome, text, data)
             state, more = schedule(state, event)
             lid = lane_of_run(state, run)
             if (
@@ -740,13 +733,12 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 and host(run) == "local"
                 and "stop did not finish" in (text or "")
             ):
-                note = f"Local run {run.id} in stopped {lid} did not confirm stop; verify process pid={run.pid}."
+                note = f"Local run {run.id} in stopped {lid} did not confirm stop; verify pid={run.pid}."
                 state, told = notify_cleanup(state, event, lid, state[lid].cleanup_owner, note)
                 effects += told
-            if run.stream is None or not holds(run) or (kept and not lane_stopped(state, lid)):
-                if (kept and not lane_stopped(state, lid)) or (
-                    run.stream is None and holds(run) and (run.workspace or run.host)
-                ):
+            keep_ws = kept and not lane_stopped(state, lid)
+            if run.stream is None or not holds(run) or keep_ws:
+                if keep_ws or (run.stream is None and holds(run) and (run.workspace or run.host)):
                     state = state.put(replace(state[run.id], released=False))
                 return state, [*effects, *more]
             state, released = release(state, event, run.id, run.stream)
@@ -1067,11 +1059,8 @@ def yield_target(subjects: Mapping[str, Subject], run_id: str | None) -> Task | 
 
 
 def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
-    if (
-        isinstance(ask := subjects.get(subject), Ask)
-        and isinstance(ln := subjects.get(ask.lane or ""), Lane)
-        and ln.stopped is not None
-    ):
+    ask = subjects.get(subject)
+    if isinstance(ask, Ask) and isinstance(ln := subjects.get(ask.lane or ""), Lane) and ln.stopped is not None:
         return f"{ask.lane} is stopped: {ln.stopped}"
     needs = data.get("needs") if isinstance(data.get("needs"), Mapping) else {}
     raw_after = data.get("after") if "after" in data else needs.get("after")
@@ -1080,31 +1069,37 @@ def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, 
             return "check-back and parent tasks cannot use --after or --priority"
         if "priority" in data and (why := valid_priority(data["priority"])):
             return why
-        lane = ask.lane if isinstance(ask := subjects.get(subject), Ask) else None
-        if raw_after is not None and (why := valid_deps(subjects, lane, raw_after)):
+        if raw_after is not None and (
+            why := valid_deps(subjects, ask.lane if isinstance(ask, Ask) else None, raw_after)
+        ):
             return why
     if needs.get("yield") or needs.get("for"):
         if data.get("role") != JOB or "at" in data:
-            return (
-                "--at and --yield cannot be combined"
-                if "at" in data
-                else "only a computational job can satisfy a worker yield"
-            )
-        if not isinstance(ask := subjects.get(subject), Ask) or not ask.lane:
+            return "--at and --yield cannot be combined" if "at" in data else "only a job can satisfy a worker yield"
+        if not isinstance(ask, Ask) or not ask.lane:
             return f"{subject} is not an ask"
-        if needs.get("yield"):
-            if (caller := yield_target(subjects, data.get("run"))) is None:
-                return "--yield requires an open worker task run"
-            if "for" in needs and needs["for"] != caller.id:
-                return f"--yield target {needs['for']} does not match run's task {caller.id}"
-        else:
-            caller = subjects.get(raw_for) if isinstance(raw_for := needs["for"], str) else None
-            if not (isinstance(caller, Task) and caller.open and caller.role not in (JOB, "parent")):
-                return f"{raw_for!r} is not an open worker task"
-            if (rid := data.get("run")) and not (
-                isinstance(r := subjects.get(rid), Run) and r.open and r.about == caller.id
-            ):
-                return f"run {rid} does not own {caller.id}"
+        rid, raw_for = data.get("run"), needs.get("for")
+        caller = (
+            yield_target(subjects, rid)
+            if needs.get("yield")
+            else subjects.get(raw_for)
+            if isinstance(raw_for, str)
+            else None
+        )
+        if not (isinstance(caller, Task) and caller.open and caller.role not in (JOB, "parent")):
+            return (
+                "--yield requires an open worker task run"
+                if needs.get("yield")
+                else f"{raw_for!r} is not an open worker task"
+            )
+        if raw_for is not None and raw_for != caller.id:
+            return f"--yield target {raw_for} does not match run's task {caller.id}"
+        if (
+            not needs.get("yield")
+            and rid
+            and not (isinstance(r := subjects.get(rid), Run) and r.open and r.about == caller.id)
+        ):
+            return f"run {rid} does not own {caller.id}"
         if caller.lane != ask.lane:
             return f"{caller.id} is outside {ask.lane}"
         if has_cycle(subjects, caller.id, ("__yield__",), {"__yield__": raw_after or ()}):
@@ -1407,14 +1402,10 @@ RULES["lane.stopped"] = lane_stop_rule
 
 
 def notify_cleanup(state: State, event: Event, lane_id: str, owner: str | None, text: str) -> Result:
-    target = state.subjects.get(owner or "")
-    if isinstance(target, Lane) and target.id != lane_id and target.stopped is None:
-        return settle(deliver(state, target.id, event), target.id, event)
-    if isinstance(target, Run | Task | Ask) and target.open and target.lane and target.lane != lane_id:
-        if not lane_stopped(state, target.lane):
-            return settle(
-                deliver(state, target.lane, event, target.id if isinstance(target, Ask) else None), target.lane, event
-            )
+    t = state.subjects.get(owner or "")
+    lid = t.id if isinstance(t, Lane) else t.lane if isinstance(t, Run | Task | Ask) and t.open else None
+    if lid and lid != lane_id and not lane_stopped(state, lid):
+        return settle(deliver(state, lid, event, t.id if isinstance(t, Ask) else None), lid, event)
     extra = {"to": owner} if owner and owner != "operator" else {}
     return state, [Effect("operator.tell", {"about": lane_id, "lane": lane_id, "text": text, **extra})]
 
@@ -1425,121 +1416,92 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
     runs = sorted(
         (r for r in state.of(Run) if r.role != "judge" and lane_of_run(state, r) == lane_id), key=lambda r: seq(r.id)
     )
-    rel_by_run = {rel.id.removeprefix("release-"): rel for rel in state.live(model.Release)}
+    rels = {rel.id.removeprefix("release-") for rel in state.live(model.Release)}
     live_all = [r for r in state.live(Run) if r.role != "judge"]
-    by_ws, by_cur, resources, unresolved, retained = defaultdict(list), defaultdict(list), [], [], []
+    groups: dict[tuple[str, str], list[Run]] = defaultdict(list)
     for r in runs:
-        if (hk := host(r)) in ("remote", "box") and (r.workspace or r.host):
-            by_ws[r.workspace or r.host or r.id].append(r)
+        hk = host(r)
+        if hk in ("remote", "box") and (r.workspace or r.host):
+            groups[("workspace", r.workspace or r.host or r.id)].append(r)
         elif hk == "cursor" and (r.host or "").startswith("cursor:"):
-            by_cur[r.host.removeprefix("cursor:")].append(r)
+            groups[("cursor", r.host.removeprefix("cursor:"))].append(r)
+        elif r.open and r.stream is None and r.held is None:
+            groups[("pending_launch", r.id)].append(r)
+        elif hk == "local" and (r.open or r.stream is not None or r.pid is not None):
+            groups[("local", r.id)].append(r)
 
-    def add(kind: str, rid: str, grp: list[Run], others: list[Run], extra: dict[str, Any]) -> None:
-        lh, orel, last = [r.id for r in grp if r.open], [r for r in grp if r.id in rel_by_run], grp[-1]
-        rec_rel = last.released is True or (last.released is None and f"release-{last.id}" in released_ids)
-        st, absent, unres, ret = (
-            ("stopping", False, True, False)
-            if lh
-            else ("releasing", False, True, False)
-            if orel
-            else ("shared_elsewhere", False, False, False)
-            if others
-            else ("released_recorded", True, False, False)
-            if rec_rel
-            else ("retained", False, True, True)
-            if last.released is False or (last.outcome == "lost" and host(last) == "remote")
-            else ("unstarted", False, False, False)
-            if last.outcome == "unstarted"
-            else ("released_unconfirmed", False, False, False)
-            if last.released is None and last.outcome == "ok"
-            else ("stopped_unverified", False, True, True)
+    resources, unresolved, retained = [], [], []
+    for (kind, rid), grp in sorted(groups.items()):
+        lh, last = [r.id for r in grp if r.open], grp[-1]
+        others = (
+            [r for r in live_all if (r.workspace or r.host) == rid and lane_of_run(state, r) != lane_id]
+            if kind == "workspace"
+            else [r for r in live_all if r.host == f"cursor:{rid}" and lane_of_run(state, r) != lane_id]
+            if kind == "cursor"
+            else []
         )
+        if kind == "pending_launch":
+            st, absent, unres, ret = "launch_in_flight", False, True, False
+        elif kind == "local":
+            unconf = not last.open and last.outcome == "lost" and "stop did not finish" in (last.result or "")
+            st, absent, unres, ret = (
+                ("stopping", False, True, False)
+                if last.open
+                else ("stop_unconfirmed", False, True, True)
+                if unconf
+                else ("local_stopped", False, False, False)
+            )
+        else:
+            rec_rel = last.released is True or (last.released is None and f"release-{last.id}" in released_ids)
+            st, absent, unres, ret = (
+                ("stopping", False, True, False)
+                if lh
+                else ("releasing", False, True, False)
+                if any(r.id in rels for r in grp)
+                else ("shared_elsewhere", False, False, False)
+                if others
+                else ("released_recorded", True, False, False)
+                if rec_rel
+                else ("retained", False, True, True)
+                if last.released is False or (last.outcome == "lost" and host(last) == "remote")
+                else ("unstarted", False, False, False)
+                if last.outcome == "unstarted"
+                else ("released_unconfirmed", False, False, False)
+                if last.released is None and last.outcome == "ok"
+                else ("stopped_unverified", False, True, True)
+            )
         ol = lane_of_run(state, others[0]) if others and not lh else lane_id
         own = {
             "lane": ol,
             "cleanup_owner": ol if others and not lh else (owner or ("daemon" if unres else None)),
             "held_by": [*lh, *(r.id for r in others)],
         }
+        ex = (
+            {"workspace": last.workspace}
+            if kind == "workspace"
+            else {"agent_id": rid}
+            if kind == "cursor"
+            else {"pid": last.pid}
+            if kind == "local"
+            else {}
+        )
+        row = {"id": rid, "kind": kind, "host": "local" if kind == "local" else last.host, **ex}
         resources.append(
-            {
-                "id": rid,
-                "kind": kind,
-                "host": last.host,
-                **extra,
-                "runs": [r.id for r in grp],
-                "recorded_state": st,
-                "verified_absent": absent,
-                "ownership": own,
-            }
+            row | {"runs": [r.id for r in grp], "recorded_state": st, "verified_absent": absent, "ownership": own}
         )
         unresolved.extend([rid] if unres else ())
         retained.extend([rid] if ret else ())
 
-    for ws, grp in sorted(by_ws.items()):
-        add(
-            "workspace",
-            ws,
-            grp,
-            [r for r in live_all if (r.workspace or r.host) == ws and lane_of_run(state, r) != lane_id],
-            {"workspace": grp[-1].workspace},
-        )
-    for aid, grp in sorted(by_cur.items()):
-        add(
-            "cursor",
-            aid,
-            grp,
-            [r for r in live_all if r.host == f"cursor:{aid}" and lane_of_run(state, r) != lane_id],
-            {"agent_id": aid},
-        )
-    for r in runs:
-        if r.open and r.stream is None and r.held is None:
-            unresolved.append(r.id)
-            own = {"lane": lane_id, "cleanup_owner": owner or "daemon", "held_by": [r.id]}
-            resources.append(
-                {
-                    "id": r.id,
-                    "kind": "pending_launch",
-                    "host": r.host,
-                    "runs": [r.id],
-                    "recorded_state": "launch_in_flight",
-                    "verified_absent": False,
-                    "ownership": own,
-                }
-            )
-        elif host(r) == "local" and (r.open or r.stream is not None or r.pid is not None):
-            unconf = not r.open and r.outcome == "lost" and "stop did not finish" in (r.result or "")
-            st, unres = (
-                ("stopping", True) if r.open else ("stop_unconfirmed", True) if unconf else ("local_stopped", False)
-            )
-            unresolved.extend([r.id] if unres else ())
-            retained.extend([r.id] if unconf else ())
-            own = {
-                "lane": lane_id,
-                "cleanup_owner": owner or ("daemon" if unres else None),
-                "held_by": [r.id] if r.open else [],
-            }
-            resources.append(
-                {
-                    "id": r.id,
-                    "kind": "local",
-                    "host": "local",
-                    "pid": r.pid,
-                    "runs": [r.id],
-                    "recorded_state": st,
-                    "verified_absent": False,
-                    "ownership": own,
-                }
-            )
-    live_tasks = [t for t in state.live(Task) if t.lane == lane_id]
+    lt = [t for t in state.live(Task) if t.lane == lane_id]
     rel_ok = not any(
         x["kind"] in ("workspace", "cursor", "pending_launch")
         and not x["verified_absent"]
         and x["recorded_state"] not in ("shared_elsewhere", "unstarted")
         for x in resources
     )
-    confirmed = {
-        "queued_work": not any(t.wait.deadline is None for t in live_tasks),
-        "checkbacks": not any(t.wait.deadline is not None for t in live_tasks),
+    conf = {
+        "queued_work": not any(t.wait.deadline is None for t in lt),
+        "checkbacks": not any(t.wait.deadline is not None for t in lt),
         "open_cards": not any(d.lane == lane_id for d in state.live(Decision)),
         "active_lane_runs": not any(r.open for r in runs),
         "harness_resources_released": rel_ok,
@@ -1547,10 +1509,7 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
     }
     unk = {
         "external_cloud_launches": "unknown",
-        "reason": (
-            "External AWS/cloud launches outside ccu's harness are not verified; "
-            "harness release never confirms external teardown."
-        ),
+        "reason": "External cloud launches outside ccu's harness are unverified; harness release is not teardown.",
         "untracked_execution_runs": [
             r.id for r in runs if (r.open or r.stream) and r.role not in ("owner", "side", "judge")
         ],
@@ -1559,7 +1518,7 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
         "resources": resources,
         "unresolved": sorted(dict.fromkeys(unresolved)),
         "retained": sorted(dict.fromkeys(retained)),
-        "confirmed_absence": confirmed,
+        "confirmed_absence": conf,
         "unknown_coverage": unk,
     }
 
@@ -1585,8 +1544,7 @@ def assign_cleanup(state: State, event: Event, lane_id: str, why: str, owner: st
         ask = state.subjects.get(aid) or Ask(
             id=aid, wait=OWNER, words=f"Verify cleanup for {lane_id}", source=aid, lane=owner
         )
-        if not ask.open:
-            ask = replace(ask, wait=OWNER, stopped=None)
+        ask = replace(ask, wait=OWNER, stopped=None) if not ask.open else ask
         needs = {"cleanup_for": lane_id, "unresolved": info["unresolved"], "external_cloud": "unknown"}
         cur = state.subjects.get(tid)
         task = (
@@ -1594,17 +1552,13 @@ def assign_cleanup(state: State, event: Event, lane_id: str, why: str, owner: st
             if isinstance(cur, Task) and cur.open
             else Task(id=tid, wait=OWNER, ask=aid, lane=owner, rank=ln.rank, role="operator", brief=note, needs=needs)
         )
-        state = state.put(ask, task)
-        state, sched = schedule(state, event)
+        state, sched = schedule(state.put(ask, task), event)
         state, woken = settle(deliver(state, owner, event, aid), owner, event)
         return state, [*effects, *sched, *woken]
     if owner:
         state, told = notify_cleanup(state, event, lane_id, owner, note)
         return state, [*effects, *told]
-    alert = (
-        f"Stopped {lane_id} ({why}) has unresolved={info['unresolved']} and unknown external AWS resources "
-        f"with no cleanup owner; run ccu stop-lane {lane_id} WHY --owner OWNER."
-    )
+    alert = f"Stopped {lane_id} ({why}): unresolved={info['unresolved']}, external AWS unknown; pass --owner."
     return state, [*effects, Effect("operator.tell", {"about": lane_id, "lane": lane_id, "text": alert})]
 
 
@@ -1613,8 +1567,7 @@ def stop_lane(state: State, event: Event) -> Result:
     from . import changes
 
     lane_id, why = event.subject, event.data["why"].strip()
-    raw_owner = event.data.get("owner")
-    owner = raw_owner.strip() if isinstance(raw_owner, str) and raw_owner.strip() else None
+    owner = raw.strip() if isinstance(raw := event.data.get("owner"), str) and raw.strip() else None
     lane: Lane = state[lane_id]
     eff_owner = owner or surviving_owner(state, lane_id, lane.cleanup_owner)
     lane = replace(
@@ -1629,36 +1582,31 @@ def stop_lane(state: State, event: Event) -> Result:
     updates: list[Subject] = [lane]
     effects: list[Effect] = []
     updates += [replace(t, wait=None, outcome="stopped", why=why) for t in state.live(Task) if t.lane == lane_id]
-    if isinstance(cur := state.subjects.get(f"curate-{lane_id}"), Subject) and cur.open:
-        updates.append(replace(cur, wait=None))
     updates += [
         replace(s, wait=None)
         for s in state.subjects.values()
-        if s.open and type(s).__name__ == "Idle" and getattr(s, "lane", None) == lane_id
+        if s.open and type(s).__name__ in ("Curation", "Idle") and getattr(s, "lane", None) == lane_id
     ]
     updates += [replace(a, wait=None, front=None, stopped=why) for a in state.live(Ask) if a.lane == lane_id]
-    undo_decs: list[str] = []
-    for u in list(state.live(model.Undo)):
-        if isinstance(d := state.subjects.get(u.decision), Decision) and d.lane == lane_id:
-            updates.append(replace(u, wait=None))
-            undo_decs.append(d.id)
+    undo_decs = [
+        d.id
+        for u in state.live(model.Undo)
+        if isinstance(d := state.subjects.get(u.decision), Decision) and d.lane == lane_id
+    ]
+    updates += [replace(state[f"undo-{did}"], wait=None) for did in undo_decs]
     for c in [
         s
         for s in state.subjects.values()
         if s.open and type(s).__name__ == "Change" and getattr(s, "lane", None) == lane_id
     ]:
-        if c.queued:
-            effects.append(changes.read(c))
-        else:
-            updates.append(replace(c, wait=None))
+        effects.append(changes.read(c)) if c.queued else updates.append(replace(c, wait=None))
     lease = Wait(deadline=event.at + CHECK_LEASE)
     for r in (r for r in state.live(Run) if lane_of_run(state, r) == lane_id):
         if r.role == "judge" or (r.held is not None and r.stream is None):
             updates.append(
                 replace(r, wait=None, held=None, outcome="stopped", result=f"stopped: {why}", finished=event.at)
             )
-            if r.id == lane.run:
-                lane = updates[0] = replace(lane, run=None)
+            lane = updates[0] = replace(lane, run=None) if r.id == lane.run else lane
         else:
             updates.append(replace(r, held=None, lapses=max(r.lapses, 1), wait=lease))
             effects.extend([Effect("run.stop", {"run": r.id})] if r.stream is not None else ())

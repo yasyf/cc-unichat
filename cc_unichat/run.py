@@ -193,12 +193,13 @@ def projection(state: State, about: str) -> dict[str, Any]:
     ev = hosts.dep_evidence(state, subject) if isinstance(subject, Task) else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
     if isinstance(subject, Task) and (subject.needs.get("failures") or subject.needs.get("history")):
+        n = subject.needs
         out["rework"] = {
-            "round": subject.needs.get("round", 0),
-            "reworks": subject.needs.get("reworks", 0),
-            "max_rework": subject.needs.get("max_rework", 2),
-            "failures": list(subject.needs.get("failures") or ()),
-            "history": list(subject.needs.get("history") or ()),
+            "round": n.get("round", 0),
+            "reworks": n.get("reworks", 0),
+            "max_rework": n.get("max_rework", 2),
+            "failures": list(n.get("failures") or ()),
+            "history": list(n.get("history") or ()),
         }
     out |= {"rulings": [asdict(r) for r in applying]}
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
