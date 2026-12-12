@@ -909,14 +909,13 @@ def published(state: State, event: Event) -> Result:
         covered = [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]
         state, effects = sync_posts(state, event, covered)
     if is_dec and is_card(post, about) and is_root(post) and not (post.draft or post.folded or post.gone):
-        pc, ch = post_channel(post), decision_channel(state.subjects, about)
+        pc, ch, k = post_channel(post), decision_channel(state.subjects, about), post_key(post)
         cards = [p for p in decision_cards(state.subjects, about) if p.id != post.id]
         live = [p for p in cards if (post_channel(p) == WEB) == (pc == WEB)]
-        roots = [p for p in live if is_root(p) and p.ref and post_channel(p) == ch]
-        if newer := [p for p in roots if post_key(p) > post_key(post)]:
+        if newer := [p for p in live if is_root(p) and p.ref and post_channel(p) == ch and post_key(p) > k]:
             state, more = fold_posts(state, event, [post], max(newer, key=post_key).id)
             return state, [*effects, *more]
-        if pc == ch and (dupes := [p for p in live if not is_root(p) or post_key(p) < post_key(post)]):
+        if pc == ch and (dupes := [p for p in live if post_channel(p) != ch or not is_root(p) or post_key(p) < k]):
             state, more = fold_posts(state, event, dupes, post.id)
             effects += more
     if post.gone or stale or (not was.ref and (post.folded or withdrawn or (is_dec and about.answer is not None))):

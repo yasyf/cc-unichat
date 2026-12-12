@@ -721,3 +721,407 @@ def test_root_card_recovery_across_ref_promotion_resurface_replace_restart_and_c
     rebuilt = log.replay(rebuild=True)
     assert rebuilt == unfired(st, dl + 1.0 - 60.0) and rebuilt.defects == {}
     assert rebuilt["post-3"] == st["post-3"] and rebuilt["dec-3"] == st["dec-3"]
+
+
+def test_cross_lane_mentions_promote_only_to_decision_lanes_current_slack_root_and_elsewhere_cannot_fold_c1() -> None:
+    from cc_unichat import reduce
+
+    def has_buttons(post: Post, state: reduce.State) -> bool:
+        drawn = asyncio.run(slack.Slack(unused, Path()).draw(post, state))
+        return any(b["type"] == "actions" for b in drawn.blocks)
+
+    thread_c1 = "https://acme.slack.com/archives/C1/p1700000000000100"
+    legacy_c1 = f"{thread_c1[:-3]}200?thread_ts=1700000000.000100&cid=C1"
+
+    for with_dashboard in (False, True):
+        story = Story()
+        story("owner.said", thread_c1, text="ship it", channel="C1")
+        story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+        story("decide", "ask-1", doc=ASKED)
+        story.state = story.state.put(replace(story.state["post-3"], to=thread_c1, broadcast=True))
+        if with_dashboard:
+            story.state = story.state.put(
+                Post(
+                    id="post-web",
+                    wait=None,
+                    about="dec-3",
+                    channel="web/lane-a",
+                    doc=ASKED,
+                    at=0.0,
+                    ref="web/lane-a",
+                )
+            )
+        story("post.published", "post-3", ref=legacy_c1)
+        assert has_buttons(story.state["post-3"], story.state)
+
+        # Another lane mentions dec-3 in C2: promotes only to C1 (decision lane's current Slack root), never C2.
+        story("owner.said", "https://acme.slack.com/archives/C2/p1700000000000300", text="lane b", channel="C2")
+        ask_b = f"ask-{story.state.seq}"
+        story("judge.answered", ask_b, question="route", lane="lane-b", channel="C2")
+        story("say", ask_b, doc={"blocks": [{"kind": "text", "text": "Waiting on {dec-3|which one}."}]})
+        mention_c2 = f"post-{story.state.seq}"
+        promoted = story("post.published", mention_c2, ref="https://acme.slack.com/archives/C2/p1700000000000310")
+        promo_id = f"{mention_c2}.dec-3"
+        assert promoted == [Effect("publish", {"post": promo_id})]
+        assert story.state[promo_id].channel == "C1" and story.state[promo_id].to is None
+        assert not story.state["post-3"].folded and has_buttons(story.state["post-3"], story.state)
+        if with_dashboard:
+            assert not story.state["post-web"].folded
+
+        # A third lane mentioning dec-3 in C3 while C1 promotion is pending does not duplicate into C3 or C1.
+        story("owner.said", "https://acme.slack.com/archives/C3/p1700000000000400", text="lane c", channel="C3")
+        ask_c = f"ask-{story.state.seq}"
+        story("judge.answered", ask_c, question="route", lane="lane-c", channel="C3")
+        story("say", ask_c, doc={"blocks": [{"kind": "text", "text": "Blocked on {dec-3|which one}."}]})
+        mention_c3 = f"post-{story.state.seq}"
+        assert story("post.published", mention_c3, ref="https://acme.slack.com/archives/C3/p1700000000000410") == []
+        assert f"{mention_c3}.dec-3" not in story.state.subjects
+
+        # Receipts from elsewhere (C2, C3, or mismatched permalink on a C1 post) cannot fold C1 or web.
+        rogue_c2 = Post(id="post-800", wait=OWNER, about="dec-3", channel="C2", doc=ASKED, at=5.0)
+        rogue_c3 = Post(id="post-801", wait=OWNER, about="dec-3", channel="C3", doc=ASKED, at=6.0)
+        mismatched = Post(id="post-802", wait=OWNER, about="dec-3", channel="C1", doc=ASKED, at=7.0)
+        story.state = story.state.put(rogue_c2, rogue_c3, mismatched)
+        assert story("post.published", rogue_c2.id, ref="https://acme.slack.com/archives/C2/p1700000000000800") == []
+        assert story("post.published", rogue_c3.id, ref="https://acme.slack.com/archives/C3/p1700000000000801") == []
+        assert story("post.published", mismatched.id, ref="https://acme.slack.com/archives/C2/p1700000000000802") == []
+        assert not story.state["post-3"].folded and has_buttons(story.state["post-3"], story.state)
+        assert reduce.valid_cover(story.state, story.state["post-3"], rogue_c2.id) is None
+        assert reduce.valid_cover(story.state, story.state["post-3"], rogue_c3.id) is None
+        assert reduce.valid_cover(story.state, story.state["post-3"], mismatched.id) is None
+        assert reduce.active_card(story.state.subjects, story.state["dec-3"]) == story.state["post-3"]
+        if with_dashboard:
+            assert not story.state["post-web"].folded
+
+        # Confirming the C1 promotion retires C1 thread (and stray cards) while preserving dashboard isolation.
+        c1_root = "https://acme.slack.com/archives/C1/p1700000000000900"
+        confirm_effs = story("post.published", promo_id, ref=c1_root)
+        assert {e.data["post"] for e in confirm_effs if e.kind == "publish"} == {
+            "post-3",
+            mention_c2,
+            rogue_c2.id,
+            rogue_c3.id,
+            mismatched.id,
+        }
+        assert story.state["post-3"].folded is True and story.state["post-3"].cover == promo_id
+        assert all(story.state[pid].folded is True for pid in (rogue_c2.id, rogue_c3.id, mismatched.id))
+        assert not has_buttons(story.state["post-3"], story.state)
+        assert has_buttons(story.state[promo_id], story.state)
+        assert reduce.active_card(story.state.subjects, story.state["dec-3"]) == story.state[promo_id]
+        if with_dashboard:
+            assert not story.state["post-web"].folded and story.state["post-web"].cover is None
+
+    # A dashboard-channel lane never promotes a Slack card into a mentioning lane's Slack channel.
+    dash_only = Story()
+    dash_only("owner.said", "web/1", text="dashboard ask")
+    dash_only("judge.answered", "ask-1", question="route", lane="lane-a")
+    dash_only("decide", "ask-1", doc=ASKED)
+    dash_only("post.published", "post-3", ref="web/1", drawn="w1")
+    dash_only("owner.said", "https://acme.slack.com/archives/C2/p1700000000000500", text="other", channel="C2")
+    ask_other = f"ask-{dash_only.state.seq}"
+    dash_only("judge.answered", ask_other, question="route", lane="lane-b", channel="C2")
+    dash_only("say", ask_other, doc={"blocks": [{"kind": "text", "text": "See {dec-3|which one}."}]})
+    other_post = f"post-{dash_only.state.seq}"
+    assert dash_only("post.published", other_post, ref="https://acme.slack.com/archives/C2/p1700000000000510") == []
+    assert f"{other_post}.dec-3" not in dash_only.state.subjects and not dash_only.state["post-3"].folded
+
+
+def test_c1_c2_c1_late_c2_confirmation_cannot_retire_delivered_c1_while_fresh_c1_is_pending() -> None:
+    from cc_unichat import reduce
+
+    def has_buttons(post: Post, state: reduce.State) -> bool:
+        drawn = asyncio.run(slack.Slack(unused, Path()).draw(post, state))
+        return any(b["type"] == "actions" for b in drawn.blocks)
+
+    thread_c1 = "https://acme.slack.com/archives/C1/p1700000000000100"
+    for threaded in (False, True):
+        story = Story()
+        story("owner.said", thread_c1, text="ship it", channel="C1")
+        story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+        story("decide", "ask-1", doc=ASKED)
+        if threaded:
+            story.state = story.state.put(replace(story.state["post-3"], to=thread_c1, broadcast=True))
+            c1_ref = f"{thread_c1[:-3]}200?thread_ts=1700000000.000100&cid=C1"
+        else:
+            c1_ref = "https://acme.slack.com/archives/C1/p1700000000000200"
+        story("post.published", "post-3", ref=c1_ref, drawn="c1-v0")
+
+        # Move C1 -> C2 -> C1 while both move posts are still in flight.
+        m_c2 = story("lane.configured", "lane-a", channel="C2")
+        c2_id = next(e.data["post"] for e in m_c2 if e.kind == "publish")
+        m_c1 = story("lane.configured", "lane-a", channel="C1")
+        c1_fresh = next(e.data["post"] for e in m_c1 if e.kind == "publish")
+        assert story.state[c2_id].channel == "C2" and story.state[c1_fresh].channel == "C1"
+
+        # Late C2 confirmation arrives after lane returned to C1: cannot retire delivered C1 or fresh pending C1.
+        c2_ref = "https://acme.slack.com/archives/C2/p1700000000000500"
+        assert story("post.published", c2_id, ref=c2_ref, drawn="c2-late") == []
+        assert not story.state["post-3"].folded and has_buttons(story.state["post-3"], story.state)
+        assert story.state[c1_fresh].open and not story.state[c1_fresh].folded
+        assert reduce.valid_cover(story.state, story.state["post-3"], c2_id) is None
+        assert reduce.active_card(story.state.subjects, story.state["dec-3"]) == story.state["post-3"]
+
+        # Once fresh C1 confirms, it retires both delivered C1 and late C2 with valid covers to fresh C1.
+        c1_new_ref = "https://acme.slack.com/archives/C1/p1700000000000600"
+        final_effs = story("post.published", c1_fresh, ref=c1_new_ref, drawn="c1-fresh")
+        assert {e.data["post"] for e in final_effs if e.kind == "publish"} == {"post-3", c2_id}
+        assert story.state["post-3"].folded is True and story.state["post-3"].cover == c1_fresh
+        assert story.state[c2_id].folded is True and story.state[c2_id].cover == c1_fresh
+        assert not story.state[c1_fresh].folded and has_buttons(story.state[c1_fresh], story.state)
+        assert reduce.valid_cover(story.state, story.state["post-3"], c1_fresh) == c1_fresh
+        assert reduce.valid_cover(story.state, story.state[c2_id], c1_fresh) == c1_fresh
+        assert reduce.active_card(story.state.subjects, story.state["dec-3"]) == story.state[c1_fresh]
+
+    # If fresh C1 confirms first, a subsequent late C2 receipt immediately redraws C2 as folded without buttons.
+    first_c1 = routed()
+    first_c1("decide", "ask-1", doc=ASKED)
+    first_c1("post.published", "post-3", ref="https://acme.slack.com/archives/C1/p1700000000000200")
+    c2_id = next(e.data["post"] for e in first_c1("lane.configured", "lane-a", channel="C2") if e.kind == "publish")
+    c1_fresh = next(e.data["post"] for e in first_c1("lane.configured", "lane-a", channel="C1") if e.kind == "publish")
+    first_c1("post.published", c1_fresh, ref="https://acme.slack.com/archives/C1/p1700000000000600")
+    assert first_c1.state[c2_id].folded is True and first_c1.state[c2_id].cover is None
+    assert first_c1("post.published", c2_id, ref="https://acme.slack.com/archives/C2/p1700000000000500") == [
+        Effect("publish", {"post": c2_id})
+    ]
+    assert first_c1.state[c2_id].folded is True and not has_buttons(first_c1.state[c2_id], first_c1.state)
+    assert not first_c1.state[c1_fresh].folded and has_buttons(first_c1.state[c1_fresh], first_c1.state)
+
+
+def test_only_confirmed_visible_relevant_current_channel_replacements_retire_prior_cards_after_move() -> None:
+    from cc_unichat import reduce
+
+    def has_buttons(post: Post, state: reduce.State) -> bool:
+        drawn = asyncio.run(slack.Slack(unused, Path()).draw(post, state))
+        return any(b["type"] == "actions" for b in drawn.blocks)
+
+    story = routed()
+    story("decide", "ask-1", doc=ASKED)
+    c1_ref = "https://acme.slack.com/archives/C1/p1700000000000100"
+    story("post.published", "post-3", ref=c1_ref)
+
+    # Intentional move C1 -> C2.
+    moved = story("lane.configured", "lane-a", channel="C2")
+    c2_id = next(e.data["post"] for e in moved if e.kind == "publish")
+    assert not story.state["post-3"].folded and reduce.valid_cover(story.state, story.state["post-3"], c2_id) is None
+
+    # Non-qualifying candidates after the move: folded, gone, draft, note (non-card), other decision,
+    # threaded card in C2, wrong-channel C3 root, and dashboard card.
+    story("decide", "ask-1", doc={**ASKED, "title": "Other decision?"})
+    other_dec, other_post = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story("post.published", other_post, ref="https://acme.slack.com/archives/C2/p1700000000000201")
+    assert other_dec != "dec-3" and not story.state["post-3"].folded
+
+    story("say", "dec-3", doc={"blocks": [{"kind": "text", "text": "Context note without options."}]})
+    note_id = f"post-{story.state.seq}"
+    story("post.published", note_id, ref="https://acme.slack.com/archives/C2/p1700000000000202")
+
+    c2_thread = "https://acme.slack.com/archives/C2/p1700000000000205"
+    p_folded = Post(id="post-901", wait=OWNER, about="dec-3", channel="C2", doc=ASKED, at=2.0, folded=True)
+    p_gone = Post(id="post-902", wait=OWNER, about="dec-3", channel="C2", doc=ASKED, at=2.0, gone=True)
+    p_draft = Post(id="post-903", wait=OWNER, about="dec-3", channel="C2", doc=ASKED, at=2.0, draft=True)
+    p_thread = Post(id="post-904", wait=OWNER, about="dec-3", channel="C2", doc=ASKED, at=2.0, to=c2_thread)
+    p_c3 = Post(id="post-905", wait=OWNER, about="dec-3", channel="C3", doc=ASKED, at=2.0)
+    p_web = Post(id="post-906", wait=OWNER, about="dec-3", channel="web/lane-a", doc=ASKED, at=2.0)
+    story.state = story.state.put(p_folded, p_gone, p_draft, p_thread, p_c3, p_web)
+
+    story("post.published", p_folded.id, ref="https://acme.slack.com/archives/C2/p1700000000000901")
+    story("post.published", p_gone.id, ref="https://acme.slack.com/archives/C2/p1700000000000902")
+    story("post.published", p_draft.id, ref="https://acme.slack.com/archives/C2/p1700000000000903")
+    story("post.published", p_thread.id, ref=f"{c2_thread[:-3]}904?thread_ts=1700000000.000205&cid=C2")
+    story("post.published", p_c3.id, ref="https://acme.slack.com/archives/C3/p1700000000000905")
+    story("post.published", p_web.id, ref="web/lane-a")
+
+    assert not story.state["post-3"].folded and has_buttons(story.state["post-3"], story.state)
+    for bad in (other_post, note_id, p_folded.id, p_gone.id, p_draft.id, p_thread.id, p_c3.id, p_web.id):
+        assert reduce.valid_cover(story.state, story.state["post-3"], bad) is None
+
+    # Only confirmed, visible, relevant current-channel (C2) root retires prior Slack cards (not web).
+    c2_ref = "https://acme.slack.com/archives/C2/p1700000000000950"
+    retired = story("post.published", c2_id, ref=c2_ref)
+    assert Effect("publish", {"post": "post-3"}) in retired
+    assert story.state["post-3"].folded is True and story.state["post-3"].cover == c2_id
+    assert reduce.valid_cover(story.state, story.state["post-3"], c2_id) == c2_id
+    assert not has_buttons(story.state["post-3"], story.state)
+    assert has_buttons(story.state[c2_id], story.state)
+    assert not story.state[p_web.id].folded
+
+
+def test_late_c1_receipt_after_c2_replacement_refusal_never_restores_obsolete_options(tmp_path: Path) -> None:
+    from cc_unichat.log import Log, unfired
+    from cc_unichat.model import State
+
+    old_doc = {
+        "title": "Old choice?",
+        "blocks": [{"kind": "options", "options": [{"label": "Old A"}, {"label": "Old B"}]}],
+    }
+    new_doc = {
+        "title": "New choice?",
+        "blocks": [{"kind": "options", "options": [{"label": "New X"}, {"label": "New Y"}]}],
+    }
+
+    story = routed()
+    story("decide", "ask-1", doc=old_doc)
+    assert story.state["post-3"].channel == "C1" and story.state["post-3"].ref is None
+
+    # Move C1 -> C2 before C1 confirms, then replace options on C2 (cancelling unpublished C1).
+    c2_id = next(e.data["post"] for e in story("lane.configured", "lane-a", channel="C2") if e.kind == "publish")
+    assert story("decide", "ask-1", doc=new_doc, replaces="dec-3") == [Effect("publish", {"post": c2_id})]
+    assert story.state["post-3"].folded is True and story.state["post-3"].cover is None
+
+    # Refusal of C2 replacement must NOT unfold cancelled C1.
+    story("effect.failed", "f1", kind="publish", error="SlackRefused('invalid_blocks')", refused={"post": c2_id})
+    assert story.state[c2_id].returned and story.state["post-3"].folded is True
+
+    # Late C1 delivery receipt immediately redraws C1 as folded and never restores obsolete options.
+    c1_ref = "https://acme.slack.com/archives/C1/p1700000000000100"
+    assert story("post.published", "post-3", ref=c1_ref) == [Effect("publish", {"post": "post-3"})]
+    assert story.state["post-3"].folded is True and story.state["post-3"].cover is None
+    drawn_c1 = asyncio.run(slack.Slack(unused, Path()).draw(story.state["post-3"], story.state))
+    assert not any(b["type"] == "actions" for b in drawn_c1.blocks)
+    assert "Old A" not in str(drawn_c1.blocks) and "Old B" not in str(drawn_c1.blocks)
+
+    # Second retry + refusal on C2 still never unfolds C1 even now that C1 has a ref.
+    new_doc2 = {**new_doc, "title": "New choice v2?"}
+    assert story("decide", "ask-1", doc=new_doc2, replaces="dec-3") == [Effect("publish", {"post": c2_id})]
+    story("effect.failed", "f2", kind="publish", error="SlackRefused('invalid_blocks')", refused={"post": c2_id})
+    assert story.state["post-3"].folded is True
+
+    # Resurface retries C2 with current options and leaves obsolete C1 folded.
+    due = story.state["dec-3"].wait.deadline
+    story.at = due
+    assert story("deadline.fired", "dec-3", deadline=due) == [Effect("publish", {"post": c2_id})]
+    assert story.state["post-3"].folded is True and story.state[c2_id].doc["title"] == "New choice v2?"
+
+    # Confirmed C2 holds the new options while C1 stays folded with no controls.
+    c2_ref = "https://acme.slack.com/archives/C2/p1700000000000500"
+    assert story("post.published", c2_id, ref=c2_ref) == []
+    drawn_c2 = asyncio.run(slack.Slack(unused, Path()).draw(story.state[c2_id], story.state))
+    assert any(b["type"] == "actions" for b in drawn_c2.blocks) and "New X" in str(drawn_c2.blocks)
+    assert story.state["post-3"].folded is True
+
+    # Replay round-trip keeps zero defects and identical folded state.
+    log = Log(tmp_path / "late-c1.db")
+    st = State()
+    for at, kind, subject, data in (
+        (0.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        (1.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (2.0, "decide", "ask-1", {"doc": old_doc}),
+        (3.0, "lane.configured", "lane-a", {"channel": "C2"}),
+        (4.0, "decide", "ask-1", {"doc": new_doc, "replaces": "dec-3"}),
+        (
+            5.0,
+            "effect.failed",
+            "f1",
+            {"kind": "publish", "error": "SlackRefused('invalid_blocks')", "refused": {"post": "post-4.dec-3"}},
+        ),
+        (6.0, "post.published", "post-3", {"ref": c1_ref}),
+    ):
+        st, _ = log.append(st, at, kind, subject, data)
+    assert log.replay() == st
+    rebuilt = log.replay(rebuild=True)
+    assert rebuilt == unfired(st, 6.0 - 60.0) and rebuilt.defects == {"effect.failed:publish": 1}
+    assert rebuilt["post-3"].folded is True and rebuilt["post-3"].cover is None
+
+
+def test_dashboard_to_slack_first_delivery_failure_allows_recovery_without_losing_dashboard_buttons(
+    tmp_path: Path,
+) -> None:
+    from cc_unichat import pages, reduce, web
+    from cc_unichat.log import Log, unfired
+    from cc_unichat.model import State
+
+    def dashboard_has_buttons(state: State, dec_id: str = "dec-3") -> bool:
+        proj = web.project(state, 10.0)
+        row = proj["decisions"].get(dec_id)
+        return (
+            row is not None
+            and row["open"] is True
+            and bool(row["options"])
+            and not pages.rejected(state, state[dec_id])
+            and not state["post-3"].folded
+        )
+
+    # 1. Permanent refusal on first Slack delivery: dashboard keeps buttons; replace reuses and recovers Slack.
+    story = Story()
+    story("owner.said", "web/1", text="start on web")
+    story("judge.answered", "ask-1", question="route", lane="lane-a")
+    story("decide", "ask-1", doc=ASKED)
+    story("post.published", "post-3", ref="web/1", drawn="w1")
+    s_id = next(e.data["post"] for e in story("lane.configured", "lane-a", channel="C1") if e.kind == "publish")
+    story("effect.failed", "f1", kind="publish", error="SlackRefused('channel_not_found')", refused={"post": s_id})
+    assert story.state[s_id].ref is None and story.state[s_id].returned
+    assert dashboard_has_buttons(story.state)
+
+    v1 = {**ASKED, "title": "Recovered on Slack?"}
+    rec = story("decide", "ask-1", doc=v1, replaces="dec-3")
+    assert [e for e in rec if e.kind == "publish"] == [Effect("publish", {"post": s_id})]
+    assert story.state[s_id].open and story.state[s_id].tries == 1 and story.state[s_id].returned == ()
+    assert dashboard_has_buttons(story.state)
+    c1_ref = "https://acme.slack.com/archives/C1/p1700000000000300"
+    assert story("post.published", s_id, ref=c1_ref) == []
+    assert dashboard_has_buttons(story.state) and not story.state[s_id].folded
+
+    # 2. Retry exhaustion (post.lost) on first Slack delivery: dashboard keeps buttons; replace recovers.
+    lost = Story()
+    lost("owner.said", "web/1", text="start on web")
+    lost("judge.answered", "ask-1", question="route", lane="lane-a")
+    lost("decide", "ask-1", doc=ASKED)
+    lost("post.published", "post-3", ref="web/1", drawn="w1")
+    lost_id = next(e.data["post"] for e in lost("lane.configured", "lane-a", channel="C1") if e.kind == "publish")
+    for _ in range(reduce.PUBLISH_TRIES):
+        lost("deadline.fired", lost_id, deadline=lost.state[lost_id].wait.deadline)
+    assert lost.state[lost_id].ref is None and not lost.state[lost_id].open and lost.state.defects.get("post.lost") == 1
+    assert dashboard_has_buttons(lost.state)
+    lost_rec = lost("decide", "ask-1", doc=v1, replaces="dec-3")
+    assert [e for e in lost_rec if e.kind == "publish"] == [Effect("publish", {"post": lost_id})]
+    assert lost("post.published", lost_id, ref=c1_ref) == []
+    assert dashboard_has_buttons(lost.state) and not lost.state[lost_id].folded
+
+    # 3. Restart (unfired) before first Slack delivery: dashboard keeps buttons; C2 mention promotes to C1 (never C2).
+    restarted = Story()
+    restarted("owner.said", "web/1", text="start on web")
+    restarted("judge.answered", "ask-1", question="route", lane="lane-a")
+    restarted("decide", "ask-1", doc=ASKED)
+    restarted("post.published", "post-3", ref="web/1", drawn="w1")
+    unfired_id = next(
+        e.data["post"] for e in restarted("lane.configured", "lane-a", channel="C1") if e.kind == "publish"
+    )
+    restarted.state = unfired(restarted.state, 1000.0)
+    restarted("daemon.started", "daemon")
+    assert restarted.state[unfired_id].ref is None and not restarted.state[unfired_id].open
+    assert dashboard_has_buttons(restarted.state)
+    restarted("owner.said", "https://acme.slack.com/archives/C2/p1700000000000400", text="other", channel="C2")
+    ask_c2 = f"ask-{restarted.state.seq}"
+    restarted("judge.answered", ask_c2, question="route", lane="lane-b", channel="C2")
+    restarted("say", ask_c2, doc={"blocks": [{"kind": "text", "text": "Needs {dec-3|which one}."}]})
+    m_c2 = f"post-{restarted.state.seq}"
+    promo = restarted("post.published", m_c2, ref="https://acme.slack.com/archives/C2/p1700000000000410")
+    promo_id = f"{m_c2}.dec-3"
+    assert promo == [Effect("publish", {"post": promo_id})] and restarted.state[promo_id].channel == "C1"
+    assert restarted("post.published", promo_id, ref=c1_ref) == [Effect("publish", {"post": m_c2})]
+    assert restarted.state[unfired_id].folded is True and not restarted.state[promo_id].folded
+    assert dashboard_has_buttons(restarted.state)
+
+    # 4. Log replay across dashboard-to-Slack failure + recovery keeps dashboard buttons and zero unexpected defects.
+    log = Log(tmp_path / "dash-slack.db")
+    st = State()
+    for at, kind, subject, data in (
+        (0.0, "owner.said", "web/1", {"text": "start on web"}),
+        (1.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"}),
+        (2.0, "decide", "ask-1", {"doc": ASKED}),
+        (3.0, "post.published", "post-3", {"ref": "web/1", "drawn": "w1"}),
+        (4.0, "lane.configured", "lane-a", {"channel": "C1"}),
+        (
+            5.0,
+            "effect.failed",
+            "f1",
+            {"kind": "publish", "error": "SlackRefused('channel_not_found')", "refused": {"post": "post-5.dec-3"}},
+        ),
+        (6.0, "decide", "ask-1", {"doc": v1, "replaces": "dec-3"}),
+        (7.0, "post.published", "post-5.dec-3", {"ref": c1_ref}),
+    ):
+        st, _ = log.append(st, at, kind, subject, data)
+    assert log.replay() == st
+    rebuilt = log.replay(rebuild=True)
+    assert rebuilt == st and rebuilt.defects == {"effect.failed:publish": 1}
+    assert dashboard_has_buttons(rebuilt) and not rebuilt["post-5.dec-3"].folded
