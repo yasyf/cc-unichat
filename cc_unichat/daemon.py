@@ -384,62 +384,61 @@ class Daemon:
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
         if kind == "drive.started":
             ask_id = subject if isinstance(state.subjects.get(subject), Ask) else f"ask-{state.seq}"
-            prefix = f"task-{state.seq}."
+            p = f"task-{state.seq}."
             tasks = {
-                t.needs["item"]: t.id
-                for t in state.of(Task)
-                if t.id.startswith(prefix) and t.needs.get("node") == "work"
+                t.needs["item"]: t.id for t in state.of(Task) if t.id.startswith(p) and t.needs.get("node") == "work"
             }
             return {"seq": state.seq, "ask": ask_id, "tasks": tasks}
         if kind == "kind.defined":
-            rec = state[subject].kinds.get(data["name"], {})
-            return {"seq": state.seq, "kind": data["name"], "revision": rec.get("revision", 0)}
+            return {
+                "seq": state.seq,
+                "kind": data["name"],
+                "revision": state[subject].kinds.get(data["name"], {}).get("revision", 0),
+            }
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     def stop_report(self, before: State, state: State, lane_id: str) -> dict[str, Any]:
-        ln: Lane = state[lane_id]
+        ln, lor = state[lane_id], reduce.lane_of_run
         hist = [
             f"release-{r.id}"
             for r in state.of(Run)
-            if r.role != "judge" and r.released is None and hosts.holds(r) and reduce.lane_of_run(state, r) == lane_id
+            if r.role != "judge" and r.released is None and hosts.holds(r) and lor(state, r) == lane_id
         ]
         info = reduce.lane_resources(state, lane_id, self.log.last_at("host.released", hist))
         eff_owner = reduce.surviving_owner(state, lane_id, ln.cleanup_owner)
         ctask = next((t.id for t in state.live(Task) if t.needs.get("cleanup_for") == lane_id), None)
         tasks = [t for t in before.live(Task) if t.lane == lane_id and not state[t.id].open]
-        held = [
-            r.id
-            for r in before.live(Run)
-            if reduce.lane_of_run(before, r) == lane_id and r.held is not None and not state[r.id].open
-        ]
         cur_id = f"curate-{lane_id}"
         cancelled = {
             "tasks": sorted(t.id for t in tasks if t.wait.deadline is None),
             "checkbacks": sorted(t.id for t in tasks if t.wait.deadline is not None),
             "asks": sorted(a.id for a in before.live(Ask) if a.lane == lane_id and not state[a.id].open),
             "curations": [cur_id] if (c := before.subjects.get(cur_id)) and c.open and not state[cur_id].open else [],
-            "held_runs": sorted(held),
+            "held_runs": sorted(
+                r.id
+                for r in before.live(Run)
+                if lor(before, r) == lane_id and r.held is not None and not state[r.id].open
+            ),
         }
-        stopping = sorted(
-            r.id for r in state.live(Run) if reduce.lane_of_run(state, r) == lane_id and r.role != "judge"
-        )
-        withdrawn = sorted(d.id for d in before.live(Decision) if d.lane == lane_id and not state[d.id].open)
-        reconciling = sorted(c.id for c in state.live(Change) if c.lane == lane_id and c.queued)
-        c_status = "assigned" if ctask else "handed_off" if eff_owner else "owner_required"
-        cleanup = {"task": ctask, "status": c_status, "owner": eff_owner, "unresolved": info["unresolved"]}
+        cleanup = {
+            "task": ctask,
+            "status": "assigned" if ctask else "handed_off" if eff_owner else "owner_required",
+            "owner": eff_owner,
+            "unresolved": info["unresolved"],
+        }
         return {
             "seq": state.seq,
             "lane": lane_id,
             "stopped": ln.stopped,
             "stopped_at": ln.stopped_at,
             "cancelled": cancelled,
-            "stopping_runs": stopping,
-            "withdrawn_cards": withdrawn,
-            "reconciling_changes": reconciling,
+            "stopping_runs": sorted(r.id for r in state.live(Run) if lor(state, r) == lane_id and r.role != "judge"),
+            "withdrawn_cards": sorted(
+                d.id for d in before.live(Decision) if d.lane == lane_id and not state[d.id].open
+            ),
+            "reconciling_changes": sorted(c.id for c in state.live(Change) if c.lane == lane_id and c.queued),
             "cleanup": cleanup,
-            "resources": info["resources"],
-            "confirmed_absence": info["confirmed_absence"],
-            "unknown_coverage": info["unknown_coverage"],
+            **{k: info[k] for k in ("resources", "confirmed_absence", "unknown_coverage")},
         }
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
