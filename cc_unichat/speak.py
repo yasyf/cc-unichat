@@ -117,8 +117,10 @@ def say(state: State, event: Event) -> Result:
     state, more = (publish if ch else released)(state, event, post)
     more += [] if ch else [Effect("judge", {"question": "advice", "about": post.id})]
     more += [] if ch or "task" in d else [Effect("rewrite", {"post": post.id, "doc": d})]
-    state, woken = settle(state, lane, event) if operator else (state, [])
-    return state, [*effects, *more, *woken]
+    if operator:
+        state, woken = settle(state, lane, event)
+        more = [*more, *woken]
+    return state, [*effects, *more]
 
 
 core_published = HANDLERS["post.published"]
@@ -178,9 +180,6 @@ def checked(state: State, event: Event) -> Result:
         state, effects = released(state, event, post)
         return advise(state, event), [*effects, Effect("judge", {"question": "advice", "about": post.id})]
     return advise(state, event), []
-
-
-on("judge:advice")(lambda state, event: (advise(state, event), []))
 
 
 def released(state: State, event: Event, post: Post) -> Result:

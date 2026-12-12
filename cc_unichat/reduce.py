@@ -304,15 +304,14 @@ def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str,
 
 
 def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
-    t = state.subjects.get(s.about, s) if type(s := state[post.about]).__name__ == "Page" else s
-    live = bool(t.run or lane_work(state)[2].get(t.id, set()) - {post.id}) if isinstance(t, Lane) else t.open
+    ask, lane = owning(state, post.about), lane_of(state, post.about)
+    live = bool(lane in state.subjects and (state[lane].run or lane_work(state)[2].get(lane, set()) - {post.id}))
     if post.folded or post.gone or (post.ref and not live):
         return state.put(replace(post, wait=None)), []
     state = state.put(replace(post, wait=None, returned=tuple(why) if not post.ref else post.returned))
-    if (ask := owning(state, t.id)) and ask.lane in state.subjects and (ask.open or (post.done and not post.ref)):
+    if ask and ask.lane in state.subjects and (ask.open or (post.done and not post.ref)):
         return reopen(state, event, ask)
-    wake = (live or (isinstance(t, Lane) and not post.ref)) and (lane := lane_of(state, post.about)) in state.subjects
-    return settle(deliver(state, lane, event), lane, event) if wake else (state, [])
+    return settle(deliver(state, lane, event), lane, event) if lane and lane in state.subjects else (state, [])
 
 
 def reopen(state: State, event: Event, ask: Ask) -> Result:
@@ -469,7 +468,7 @@ def retried(state: State, event: Event, run: Run) -> State:
         active[aid] = state[aid].wait.deadline is not None or any(not isinstance(s, Ask) or active[s.id] for s in own)
     for id in run.asks or {None}:
         lost = isinstance(ask := state.subjects.get(id), Ask) and unheard(state, ask, heard) and not active[ask.id]
-        if (isinstance(ask, Ask) and not ask.open) or (run.outcome == "ok" and not lost):
+        if run.outcome == "ok" and not lost:
             continue
         missed = [(id in r.asks if id else not r.asks) and (lost or r.outcome != "ok") for r in turns]
         if not (missed + [False]).index(False) % 2:
@@ -966,13 +965,15 @@ def lane_work(state: State) -> tuple[list[Lane], dict[str, set[str]], dict[str, 
 def closed_child(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
     already = {e.data["post"] for e in effects if e.kind == "publish"}
     for old in (a for a in before.live(Ask) if (cur := state.subjects.get(a.id)) and not cur.open):
-        if old.parent and isinstance(p := state.subjects.get(old.parent), Ask) and p.open and p.lane in state.subjects:
+        if old.parent and isinstance(p := state.subjects.get(old.parent), Ask) and p.lane and p.lane in state.subjects:
             state, more = settle(deliver(state, p.lane, event, p.id), p.lane, event)
             effects = [*effects, *more]
         for post in state.of(Post):
             if not post.ref or post.draft or post.gone or post.id in already:
                 continue
-            owner = owning(state, s.about if type(s := state.subjects.get(a := post.about)).__name__ == "Page" else a)
+            sub = state.subjects.get(post.about)
+            under = None if sub is None or isinstance(sub, Ask | Post | Run) else getattr(sub, "about", None)
+            owner = owning(state, post.about) or (owning(state, under) if under else None)
             if owner and owner.id == old.id and any(b.get("kind") == "status" for b in post.doc.get("blocks", ())):
                 state, more = publish(state, event, post)
                 effects, _ = [*effects, *more], already.add(post.id)
