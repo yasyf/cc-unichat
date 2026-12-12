@@ -10,7 +10,20 @@ from zoneinfo import ZoneInfo
 
 from . import reduce
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import META, PROFILES, blocked_by, capped, generations, holds, local, queued, runnable, running, seq
+from .hosts import (
+    META,
+    PROFILES,
+    blocked_by,
+    capped,
+    generations,
+    holds,
+    local,
+    queued,
+    runnable,
+    running,
+    seq,
+    task_order,
+)
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
@@ -132,9 +145,9 @@ def stopped(state: State, run: Run, at: float) -> tuple[str, Wait] | None:
     if local(run) and len(locals) >= PROFILES["hosts"]["local"] and not answers_owner(state, run):
         return "local", until(*locals)
     if capped(run.role) and isinstance(task := state.subjects.get(run.about), Task):
-        held, cap = running(state, task)
-        if len(hosts := [id for id in held if id != run.id]) >= cap:
-            return "host", until(*hosts)
+        held, cap = running(state, task, exclude=run.id)
+        if len(held) >= cap:
+            return "host", until(*held)
     return None
 
 
@@ -166,10 +179,10 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
     return state, effects
 
 
-def run_order(state: State, gens: Mapping[str, int], r: Run) -> tuple[str, bool, int, int, int, str]:
+def run_order(state: State, gens: Mapping[str, int], r: Run) -> tuple[str, bool, int, int, int, int, str]:
     t = state.subjects.get(r.about)
-    g, p, s = (gens.get(t.id, 0), t.priority, seq(t.id)) if isinstance(t, Task) else (0, 0, seq(r.id))
-    return (rank(state, r), lane_of(state, r.id) == META, -g, -p, s, r.id)
+    order = task_order(gens, t) if isinstance(t, Task) else (0, 0, seq(r.id), 0)
+    return (rank(state, r), lane_of(state, r.id) == META, *order, r.id)
 
 
 def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
