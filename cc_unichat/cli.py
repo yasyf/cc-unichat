@@ -21,9 +21,8 @@ from typing import IO, Any
 import click
 import httpx
 
-from . import cci, changes, config, context, drive, hosts, intake, pages, spend, web, webhook
+from . import cci, changes, config, context, doc, drive, hosts, intake, pages, spend, web, webhook
 from .daemon import Daemon
-from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
 from .hosts import PROFILES
 from .judge import judge
@@ -51,14 +50,9 @@ def check_doc(kind: str, value: str, *, reasons: bool = False) -> Any:
             asyncio.run(pages.install())
             pages.check(raw)
             return raw
-        doc, _ = Doc.of(raw), (Doc.of(raw["thread"]), check_options(raw["thread"])) if "thread" in raw else None
-        check_options(raw, reasons=reasons)
+        doc.check_doc(raw, decide=kind == "decide", reasons=reasons)
     except ValueError as error:
         raise click.BadParameter(str(error), param_hint="DOC") from None
-    if (kind == "decide") != bool(doc.options):
-        msg = "a decision carries one options block: the buttons the owner taps"
-        other = "options go through ccu decide, which binds their buttons to a Decision"
-        raise click.BadParameter(msg if kind == "decide" else other, param_hint="DOC")
     return raw
 
 

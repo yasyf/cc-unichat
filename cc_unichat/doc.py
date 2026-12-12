@@ -243,3 +243,19 @@ def check_options(raw: Mapping[str, Any], reasons: bool = False) -> None:
                 raise DocError(f"an option takes only label, detail, cost and quiet, not {bad}: {o!r}")
         if reasons and b.get("recommended") is not None and not str(b.get("reason") or "").strip():
             raise DocError("a recommended option needs a reason explaining why")
+
+
+def check_doc(raw: Mapping[str, Any], *, decide: bool = False, reasons: bool = False) -> Doc:
+    """Validate a say or decision document with the shared CLI and daemon rules."""
+    parsed = Doc.of(raw)
+    if "thread" in raw:
+        if not isinstance(th := raw["thread"], Mapping):
+            raise DocError('thread must be {"title": ..., "blocks": [...]}')
+        Doc.of(th)
+        check_options(th)
+    check_options(raw, reasons=reasons)
+    if decide != bool(parsed.options):
+        msg = "a decision carries one options block: the buttons the owner taps"
+        other = "options go through ccu decide, which binds their buttons to a Decision"
+        raise DocError(msg if decide else other)
+    return parsed

@@ -95,9 +95,9 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
             return f"unknown role {role}: expected one of {', '.join(hosts.PROFILES['role'])}"
         elif role == "implement" and not data.get("repo"):
             return "--role implement needs --repo"
-    if kind == "decide" and isinstance(data.get("doc"), dict):
+    if kind == "decide" and isinstance(data.get("doc"), Mapping):
         try:
-            doc.check_options(doc.Doc.of(data["doc"]) and data["doc"], reasons=True)
+            doc.check_doc(data["doc"], decide=True, reasons=True)
         except doc.DocError as error:
             return str(error)
     if kind == "change.reported":
@@ -113,7 +113,7 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
     return rule(subjects, subject, data) if (rule := reduce.RULES.get(kind)) else None
 
 
-async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:
+async def draw_visuals(raw: Mapping[str, Any], *, raise_host: bool = False) -> list[str]:
     parts: list[tuple[str, Mapping[str, Any]]] = [("", raw)]
     if isinstance(thread := raw.get("thread"), Mapping):
         parts.append(("thread.", thread))
@@ -130,6 +130,8 @@ async def draw_visuals(raw: Mapping[str, Any]) -> list[str]:
                 try:
                     await picture.draw(block.visual, block.source, picture.PICTURES)
                 except picture.PictureError as error:
+                    if raise_host and picture.is_host_error(error):
+                        raise
                     name = f"{block.visual}, {block.caption!r}" if block.caption else block.visual
                     found.append(f"{prefix}blocks[{i}] ({name}): {error}")
     return found
