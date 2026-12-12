@@ -85,24 +85,15 @@ def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) ->
         if (role := data.get("role", "builder")) == "parent":
             if not (lane and getattr(subjects.get(lane), "parent", None)):
                 return "only a child lane may message its parent"
-        elif role == hosts.JOB:
+        else:
             needs = data.get("needs") or {}
-            if not isinstance(needs.get("command"), str) or not needs["command"].strip():
-                return "a job needs a command"
-            if (kind_h := needs.get("host", hosts.BOX)) not in (hosts.BOX, "local"):
-                return f"unknown job host {kind_h}: expected box or local"
-            if kind_h == "local" and not local:
-                return "a remote run may schedule only box jobs"
-            if (repo := data.get("repo")) and not hosts.VALID_REPO.fullmatch(repo):
-                return f"invalid --repo {repo!r}: expected owner/repo"
-            if (ref := needs.get("ref")) is not None and (
-                not isinstance(ref, str) or not hosts.VALID_REF.fullmatch(ref)
-            ):
-                return f"invalid --ref {ref!r}"
-        elif role not in hosts.PROFILES["role"]:
-            return f"unknown role {role}: expected one of {', '.join(hosts.PROFILES['role'])}"
-        elif role == "implement" and not data.get("repo"):
-            return "--role implement needs --repo"
+            jkw = (
+                dict(command=needs.get("command"), host_kind=needs.get("host"), ref=needs.get("ref"))
+                if role == hosts.JOB
+                else {}
+            )
+            if errs := hosts.valid_work(role, repo=data.get("repo"), effort=data.get("effort"), local=local, **jkw):
+                return errs[0]
     if kind == "decide" and isinstance(data.get("doc"), dict):
         try:
             doc.check_options(doc.Doc.of(data["doc"]) and data["doc"], reasons=True)

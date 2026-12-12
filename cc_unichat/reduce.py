@@ -1044,6 +1044,10 @@ def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, se
             target.role == "parent" or (target.open and target.wait.deadline is not None) or target.outcome == "due"
         ):
             return f"dependency {d} is not schedulable work"
+        if isinstance(target, Task) and target.needs.get("node") in ("work", "check"):
+            work = target if target.needs.get("node") == "work" else subjects.get(target.needs.get("work") or "")
+            if isinstance(work, Task) and (gate := work.needs.get("gate")) and gate != target.id:
+                return f"dependency {d} is gated by {gate}; depend on {gate}"
         if isinstance(target, Decision) and not target.open and (target.answer is None or target.closed is not None):
             return f"dependency {d} is already closed without an answer"
     if self_id and has_cycle(subjects, self_id, ids):
@@ -1119,6 +1123,8 @@ def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mappi
     if "priority" in data and (why := valid_priority(data["priority"])):
         return why
     if "after" in data:
+        if target.needs.get("node") in ("work", "check", "review"):
+            return f"cannot edit dependencies of drive node {subject} via schedule; use ccu drive revise"
         if any(
             isinstance(r, Run) and r.open and r.held is None and r.about == target.id and r.role != "judge"
             for r in subjects.values()
