@@ -687,6 +687,7 @@ def resolve_decision_doc(
     decision_handle: Any = None,
     replaces: str | None = None,
     runtime_dec_to_case: Mapping[str, str] | None = None,
+    anchored_runtime_dec_to_case: Mapping[str, str] | None = None,
     available_handles: Collection[str] | None = None,
     available_evidence: Collection[str] | None = None,
 ) -> DecisionHandleMatch:
@@ -706,6 +707,17 @@ def resolve_decision_doc(
         if cand_did in case.graph.decisions:
             prior_did = cand_did
             prior_handle = case.decision_handle(cand_did)
+    anchor_handle: str | None = prior_handle
+    if (
+        anchor_handle is None
+        and isinstance(replaces, str)
+        and replaces
+        and anchored_runtime_dec_to_case
+        and replaces in anchored_runtime_dec_to_case
+    ):
+        cand_anchor = anchored_runtime_dec_to_case[replaces]
+        if cand_anchor in case.graph.decisions:
+            anchor_handle = case.decision_handle(cand_anchor)
 
     unique_handles, invalid_raw, has_conflict = extract_explicit_decision_handles(
         doc,
@@ -735,14 +747,14 @@ def resolve_decision_doc(
 
     if len(unique_handles) == 1:
         h = unique_handles[0]
-        if prior_handle is not None and h != prior_handle:
+        if anchor_handle is not None and h != anchor_handle:
             return DecisionHandleMatch(
                 decision_id=None,
                 handle=None,
                 status="conflicting_handle",
-                handles_seen=(prior_handle, h),
+                handles_seen=(anchor_handle, h),
                 evidence_ids=(),
-                reason=f"replacement handle {h!r} conflicts with replaced decision handle {prior_handle!r}",
+                reason=f"replacement handle {h!r} conflicts with replaced decision handle {anchor_handle!r}",
             )
         did = case.decision_id_for_handle(h)
         if did is None:
@@ -1260,6 +1272,7 @@ class StructuredDriveAdapter:
         lane_kinds: dict[str, dict[str, Any]] = {}
         dispatched_run_ids: set[str] = set()
         runtime_dec_to_case: dict[str, str] = {}
+        anchored_runtime_dec_to_case: dict[str, str] = {}
         runtime_dec_to_handle: dict[str, str] = {}
         conflicted_runtime_decs: set[str] = set()
         emitted_presented_runtime_decs: set[str] = set()
@@ -1875,32 +1888,46 @@ class StructuredDriveAdapter:
                 event_data=event_data,
                 replaces=replaces,
                 runtime_dec_to_case=runtime_dec_to_case,
+                anchored_runtime_dec_to_case=anchored_runtime_dec_to_case,
                 available_evidence=emitted_evidence,
             )
             if match_res.matched:
                 assert match_res.decision_id is not None and match_res.handle is not None
                 ref_did = match_res.decision_id
                 conflicted_runtime_decs.discard(effective_runtime_did)
-                conflicted_runtime_decs.discard(runtime_did)
+                prior_ref = runtime_dec_to_case.get(effective_runtime_did)
+                if prior_ref is not None and prior_ref != ref_did and prior_ref in published_decs_by_case:
+                    published_decs_by_case[prior_ref].discard(effective_runtime_did)
+                    if not published_decs_by_case[prior_ref]:
+                        presented_decisions.discard(prior_ref)
                 emitted_presented_runtime_decs.add(effective_runtime_did)
-                emitted_presented_runtime_decs.add(runtime_did)
                 runtime_dec_to_case[effective_runtime_did] = ref_did
-                runtime_dec_to_case[runtime_did] = ref_did
+                anchored_runtime_dec_to_case.setdefault(effective_runtime_did, ref_did)
                 runtime_dec_to_handle[effective_runtime_did] = match_res.handle
-                runtime_dec_to_handle[runtime_did] = match_res.handle
                 presented_decisions.add(ref_did)
                 published_decs_by_case.setdefault(ref_did, set()).add(effective_runtime_did)
                 cited_arrived = [e for e in extract_decision_evidence(doc) if e in emitted_evidence]
                 ev_ids = sorted(set(match_res.evidence_ids) | set(cited_arrived))
             else:
                 ref_did = effective_runtime_did
-                if replaces and effective_runtime_did in runtime_dec_to_case:
+                if replaces and (
+                    effective_runtime_did in runtime_dec_to_case
+                    or effective_runtime_did in anchored_runtime_dec_to_case
+                ):
                     old_did = runtime_dec_to_case.pop(effective_runtime_did, None)
                     runtime_dec_to_handle.pop(effective_runtime_did, None)
+                    was_presented = effective_runtime_did in emitted_presented_runtime_decs
                     emitted_presented_runtime_decs.discard(effective_runtime_did)
                     conflicted_runtime_decs.add(effective_runtime_did)
                     if old_did is not None and old_did in published_decs_by_case:
                         published_decs_by_case[old_did].discard(effective_runtime_did)
+                        if not published_decs_by_case[old_did]:
+                            presented_decisions.discard(old_did)
+                    if was_presented and old_did is not None:
+                        wd_data: dict[str, Any] = {"reason": match_res.status}
+                        if include_runtime_id:
+                            wd_data["runtime_decision_id"] = effective_runtime_did
+                        emit(at_ts, wid, "coordinator", "decision.withdrawn", old_did, wd_data)
                 ev_ids = []
             dec_payload: dict[str, Any] = {
                 "evidence_ids": ev_ids,
@@ -1927,9 +1954,13 @@ class StructuredDriveAdapter:
             for k in [k for k, v in pending_decide_by_post.items() if v["effective_runtime_did"] == runtime_did]:
                 pending_decide_by_post.pop(k, None)
             if runtime_did not in emitted_presented_runtime_decs:
+                runtime_dec_to_case.pop(runtime_did, None)
+                runtime_dec_to_handle.pop(runtime_did, None)
                 return None
             emitted_presented_runtime_decs.discard(runtime_did)
             ref_did = resolve_decision_ref(runtime_did)
+            runtime_dec_to_case.pop(runtime_did, None)
+            runtime_dec_to_handle.pop(runtime_did, None)
             if ref_did in published_decs_by_case:
                 published_decs_by_case[ref_did].discard(runtime_did)
                 if not published_decs_by_case[ref_did]:
@@ -2298,6 +2329,12 @@ class StructuredDriveAdapter:
                         "replaces": replaces_id,
                         "decide_seq": seq_num,
                     }
+                    for k in [
+                        k
+                        for k, v in pending_decide_by_post.items()
+                        if v["effective_runtime_did"] == effective_runtime_did
+                    ]:
+                        pending_decide_by_post.pop(k, None)
                     candidate_posts = {f"post-{seq_num}"}
                     if replaces_id is not None:
                         candidate_posts.add(f"post-{seq_num}.{effective_runtime_did}")
@@ -2333,13 +2370,24 @@ class StructuredDriveAdapter:
                 case "effect.failed":
                     if data.get("kind") == "publish":
                         refused = data.get("refused")
-                        if isinstance(refused, Mapping) and isinstance(rpid := refused.get("post"), str):
-                            if (failed_entry := pending_decide_by_post.get(rpid)) is not None:
-                                fseq = failed_entry["decide_seq"]
-                                for k in [k for k, v in pending_decide_by_post.items() if v["decide_seq"] == fseq]:
-                                    pending_decide_by_post.pop(k, None)
+                        failed_pid = (
+                            refused.get("post")
+                            if isinstance(refused, Mapping) and isinstance(refused.get("post"), str)
+                            else data.get("post")
+                            if isinstance(data.get("post"), str)
+                            else None
+                        )
+                        if (
+                            failed_pid is not None
+                            and (failed_entry := pending_decide_by_post.get(failed_pid)) is not None
+                        ):
+                            fseq = failed_entry["decide_seq"]
+                            for k in [k for k, v in pending_decide_by_post.items() if v["decide_seq"] == fseq]:
+                                pending_decide_by_post.pop(k, None)
 
                 case "decision.answered":
+                    for k in [k for k, v in pending_decide_by_post.items() if v["effective_runtime_did"] == subject]:
+                        pending_decide_by_post.pop(k, None)
                     if subject in withdrawn_runtime_decs or subject in conflicted_runtime_decs:
                         continue
                     if subject not in emitted_presented_runtime_decs:

@@ -4530,7 +4530,10 @@ def test_combined_single_evidence_resolver_routing_and_scoring_parity(tmp_path: 
     assert set(dec_subjects[2:]) == {"dec-download-zip", "dec-revocation", "dec-watermark"}
     assert "dec-analytics" in sr_res.metrics.judgment.readiness.missing_decisions
     assert sr_res.metrics.judgment.readiness.presented_decisions == 4
-    assert sr_res.metrics.judgment.readiness.ready_on_time_count == 3
+    assert sr_res.metrics.judgment.readiness.ready_on_time_count == 4
+    sr_by_dec = {d.decision_id: d for d in sr_res.metrics.judgment.readiness.per_decision}
+    assert sr_by_dec["dec-shared-ruling"].presented_wake == "w2-early-probes"
+    assert sr_by_dec["dec-shared-ruling"].lag_wakes == 0
 
     # 2. failed-check-scoped-hold: ancestor-only prose (ev-dedupe-pr) without handle fails BOTH routing & scoring
     fc = load_drive_cases(["failed-check-scoped-hold"])[0]
