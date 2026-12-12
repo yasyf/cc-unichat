@@ -67,7 +67,6 @@ class Lane(Subject):
     briefed: int = 0
     curated: float = 0.0
     parent: str | None = None
-    kinds: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     stopped: str | None = None
     stopped_at: float | None = None
     cleanup_owner: str | None = None
@@ -88,6 +87,7 @@ class Ask(Subject):
     brief: str | None = None
     deliverable: str = ""
     doing: str = ""
+    kinds: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     stopped: str | None = None
 
 
