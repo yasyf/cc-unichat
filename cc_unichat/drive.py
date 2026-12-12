@@ -4,14 +4,13 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import replace
 from typing import Any
 
 from . import doc, reduce
 from .changes import Change
-from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, deps, latest_run, seq
-from .model import OWNER, Ask, Event, Lane, State, Subject, Task, until
+from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, deps, latest_run, parse_json, seq
+from .model import OWNER, Ask, Event, Lane, Run, State, Subject, Task, until
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 TASK_ROLES = frozenset(r for r in PROFILES["role"] if r not in ("owner", "side"))
@@ -33,15 +32,9 @@ CARD_WORDS, DEFAULT_REWORK, MAX_REWORK = frozenset(("card", "decision", "decisio
 VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n```", re.S)
 CODE_ROLES = frozenset(("implement", "builder", "rote"))
 FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
-REV_LINE_RE = re.compile(
-    r"^\s*(?:[-*]\s+)?(?:\*\*)?(repo|branch|head(?:[_ ]sha)?|sha)"
-    r"(?:\s*:\s*\*\*|\*\*\s*:\s*|\s*:\s*)`?([^\s`]+)`?\s*$",
-    re.I,
-)
-ARTIFACT_KEYS = frozenset(
-    "path ref uri digest content text data files format produces media_type "
-    "repo branch head sha head_sha commit revision".split()
-)
+REV_LINE_RE = re.compile(r"^\s*(repo|branch|head)\s*:\s*(\S+)\s*$", re.I)
+PIN_KEYS = frozenset(("repo", "ref", "branch", "rev_error"))
+ARTIFACT_KEYS = frozenset("path ref uri digest content text data files format produces media_type".split())
 FORBIDDEN_VERIFIER = frozenset(
     "thought_trail reasoning chain_of_thought scratchpad transcript stream earlier_runs progress result session "
     "brief ledger editorial instructions coordinator_notes notes events projection rulings lineage open tasks runs "
@@ -86,56 +79,118 @@ def scrub(v: Any) -> Any:
     return [scrub(x) for x in v] if isinstance(v, list | tuple) else v
 
 
-def parse_revision(raw: Any) -> dict[str, str]:
-    data: Mapping[str, Any] | None = raw if isinstance(raw, Mapping) else None
-    if isinstance(raw, str):
-        with suppress(ValueError):
-            data = p if isinstance(p := json.loads(raw), Mapping) else None
+def validate_revision(
+    rp: str | None, raw_sha: str | None, br: str | None, work_id: str
+) -> tuple[dict[str, str] | None, str | None]:
+    if not raw_sha:
+        return None, f"missing pushed work revision (40-char head sha) for {work_id}"
+    if not FULL_SHA.fullmatch(raw_sha):
+        return None, f"invalid pushed work head sha {raw_sha!r} (expected 40-char hex)"
+    if not rp or not VALID_REPO.fullmatch(rp):
+        return None, f"missing or invalid pushed work repo {rp!r} for {work_id}"
+    if br is not None and (not VALID_REF.fullmatch(br) or ".." in br):
+        return None, f"invalid pushed work branch {br!r} for {work_id}"
+    return {"repo": rp, "sha": raw_sha.lower()} | ({"branch": br} if br else {}), None
+
+
+def parse_revision(raw: Any) -> tuple[dict[str, str], str | None]:
+    if not isinstance(raw, str):
+        return {}, None
     found: dict[str, str] = {}
-    if data is not None:
-        src = r if isinstance(r := data.get("revision"), Mapping) else data
-        for dst, keys in (("repo", ("repo",)), ("branch", ("branch",)), ("sha", ("head_sha", "head", "sha", "commit"))):
-            if (val := next((v for k in keys if (v := text(src.get(k)))), None)) is not None:
-                found[dst] = val
-    elif isinstance(raw, str):
-        for line in raw.splitlines():
-            if m := REV_LINE_RE.match(line):
-                k = m.group(1).lower()
-                found["repo" if k == "repo" else "branch" if k == "branch" else "sha"] = m.group(2).strip("`*,;")
-    return found
+    for line in raw.splitlines():
+        if m := REV_LINE_RE.match(line):
+            k, val = m.group(1).lower(), m.group(2)
+            if (prev := found.get(k)) is not None and (prev.lower() != val.lower() if k != "branch" else prev != val):
+                return found, f"ambiguous pushed work {k}: {prev!r} vs {val!r}"
+            found[k] = val
+    return found, None
+
+
+def change_evidence(state: State, work: Task, work_run: Run) -> tuple[dict[str, Any] | None, str | None]:
+    rec = work.needs.get("reported")
+    if not (isinstance(rec, Mapping) and rec.get("run") == work_run.id and (raw := rec.get("changes"))):
+        return None, None
+    rows: list[tuple[str, dict[str, str]]] = []
+    for cid, info in sorted(raw.items()):
+        rh, rp, rb = str(info.get("head") or ""), str(info.get("repo") or ""), text(info.get("branch"))
+        if isinstance(chg := state.subjects.get(cid), Change) and chg.head.lower() == rh.lower():
+            rp, rb = chg.home or rp, rb or chg.branch
+        rev, err = validate_revision(rp, rh, rb, work.id)
+        if err or rev is None:
+            return None, err
+        rows.append((cid, rev))
+    if len({(r["repo"].lower(), r["sha"]) for _, r in rows}) > 1:
+        prs = ", ".join(c for c, _ in rows)
+        return None, f"ambiguous pushed work revision for {work.id}: multiple PRs ({prs})"
+    branches = {r["branch"] for _, r in rows if "branch" in r}
+    return {"repo": rows[0][1]["repo"], "sha": rows[0][1]["sha"], "branches": branches}, None
+
+
+def work_check_repos(state: State, work: Task) -> set[str]:
+    return {t.repo for t in reduce.item_nodes(state, work) if t.needs.get("node") == "check" and t.repo}
+
+
+def resolve_revision(state: State, work: Task, work_run: Run) -> tuple[bool, dict[str, str] | None, str | None]:
+    if work.role not in CODE_ROLES:
+        return False, None, None
+    check_repos = work_check_repos(state, work)
+    required = work.role == "implement" or bool(work.repo or check_repos)
+    found, err = parse_revision(work_run.result)
+    chg, chg_err = change_evidence(state, work, work_run) if not err else (None, None)
+    if err := err or chg_err:
+        return True, None, err
+    if not found and chg is None:
+        msg = f"missing pushed work revision (40-char head sha) for {work.id} ({work_run.id})"
+        return (True, None, msg) if required else (False, None, None)
+    if chg is not None:
+        if "head" in found and found["head"].lower() != chg["sha"]:
+            return True, None, f"mismatched pushed work head for {work.id}: {found['head'].lower()} != {chg['sha']}"
+        if "repo" in found and found["repo"].lower() != chg["repo"].lower():
+            return True, None, f"mismatched pushed work repo for {work.id}: {found['repo']} != {chg['repo']}"
+        if "branch" in found and chg["branches"] and found["branch"] not in chg["branches"]:
+            return True, None, f"mismatched pushed work branch for {work.id}: {found['branch']}"
+    default_repo = work.repo or (next(iter(check_repos)) if len(check_repos) == 1 else None)
+    rp = found.get("repo") or (chg["repo"] if chg else None) or default_repo
+    br = found.get("branch") or (next(iter(chg["branches"])) if chg and len(chg["branches"]) == 1 else None)
+    return True, *validate_revision(rp, found.get("head") or (chg["sha"] if chg else None), br, work.id)
+
+
+def apply_pin(task: Task, pin: Mapping[str, Any]) -> Task:
+    return replace(task, needs={k: v for k, v in task.needs.items() if k not in PIN_KEYS} | dict(pin))
+
+
+def freeze_revision(state: State, work: Task, work_run: Run) -> State:
+    """Freeze a completed work attempt's exact repo and 40-hex SHA onto its check and review children."""
+    req, rev, err = resolve_revision(state, work, work_run)
+    if not req:
+        return state
+    pin: dict[str, str] = (
+        {"rev_error": err or f"missing pushed work revision for {work.id}"}
+        if err or rev is None
+        else {"repo": rev["repo"], "ref": rev["sha"]} | ({"branch": rev["branch"]} if "branch" in rev else {})
+    )
+    wn = {k: v for k, v in work.needs.items() if k != "reported"} | {"pinned": pin}
+    return state.put(replace(work, needs=wn), *(apply_pin(c, pin) for c in reduce.item_nodes(state, work)))
 
 
 def work_revision(state: State, task: Task) -> tuple[bool, dict[str, str] | None, str | None]:
-    """Resolve the current attempt's exact pushed revision and repo for a check or review task."""
+    """Return the frozen revision pinned onto a check or review task on work completion."""
     if task.needs.get("node") not in ("check", "review"):
         return False, None, None
     work = state.subjects.get(task.needs.get("work") or "")
     if not isinstance(work, Task) or work.role not in CODE_ROLES:
         return False, None, None
-    required = work.role == "implement" or bool(work.repo or (task.needs.get("node") == "check" and task.repo))
-    work_run = latest_run(state, work.id)
-    if work.open or work_run is None or work_run.outcome != "ok":
+    required = work.role == "implement" or bool(work.repo or work_check_repos(state, work))
+    if work.open or work.outcome != "ok":
         return (required, None, f"missing completed work run for {work.id}") if required else (False, None, None)
-    found = parse_revision(work_run.result)
-    chg = max(
-        (c for c in state.of(Change) if c.run == work_run.id), key=lambda c: (c.head_seq, seq(c.id)), default=None
-    )
-    raw_sha = found.get("sha") or (chg.head if chg is not None else None)
-    if raw_sha is None:
-        if required or found:
-            return True, None, f"missing pushed work revision (40-char head sha) for {work.id} ({work_run.id})"
-        return False, None, None
-    if not FULL_SHA.fullmatch(raw_sha):
-        return True, None, f"invalid pushed work head sha {raw_sha!r} (expected 40-char hex)"
-    sha = raw_sha.lower()
-    same = chg if chg and chg.head.lower() == sha else None
-    br = found.get("branch") or (same.branch if same else None)
-    rp = found.get("repo") or ((same.home or same.repo) if same else None) or work.repo
-    if not rp or not VALID_REPO.fullmatch(rp):
-        return True, None, f"missing or invalid pushed work repo {rp!r} for {work.id}"
-    if br is not None and (not VALID_REF.fullmatch(br) or ".." in br):
-        return True, None, f"invalid pushed work branch {br!r} for {work.id}"
-    return True, {"repo": rp, "sha": sha} | ({"branch": br} if br else {}), None
+    if err := text(task.needs.get("rev_error")):
+        return True, None, err
+    raw_sha, rp, br = text(task.needs.get("ref")), text(task.needs.get("repo")), text(task.needs.get("branch"))
+    if rp is not None and raw_sha is not None:
+        return True, *validate_revision(rp, raw_sha, br, work.id)
+    if required or rp is not None or br is not None:
+        return True, None, f"missing pushed work revision (40-char head sha) for {work.id}"
+    return False, None, None
 
 
 def verifier_input(state: State, review_task: Task, *, revision: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -146,21 +201,18 @@ def verifier_input(state: State, review_task: Task, *, revision: Mapping[str, An
         raise RevisionError(err or f"missing pushed work revision for {wid}")
     work, last = state.subjects.get(wid), latest_run(state, wid)
     raw = last.result if last else None
-    if isinstance(raw, str):
-        try:
-            raw = p if isinstance(p := json.loads(raw), Mapping) else raw
-        except ValueError:
-            pass
+    if isinstance(raw, str) and (parsed := parse_json(raw)):
+        raw = parsed
     kept = {str(k): scrub(v) for k, v in raw.items() if str(k) in ARTIFACT_KEYS} if isinstance(raw, Mapping) else None
     art = (kept or scrub(raw)) if isinstance(raw, Mapping) else raw
     chks = [
         {
             "id": c.needs.get("check_id", c.id),
             "outcome": c.outcome,
-            "result": r.result if (r := latest_run(state, i)) else c.why,
+            "result": r.result if (r := latest_run(state, c.id)) else c.why,
         }
-        for i in ((work.needs.get("checks") or ()) if isinstance(work, Task) else ())
-        if isinstance(c := state.subjects.get(i), Task)
+        for c in (reduce.item_nodes(state, work) if isinstance(work, Task) else ())
+        if c.needs.get("node") == "check"
     ]
     fmt = {"passed": True, "criteria": {"<id>": {"passed": True, "evidence": "<concrete evidence>"}}}
     crit = scrub(canonical(review_task.needs.get("criteria") or []))
@@ -182,11 +234,8 @@ def evaluate_verdict(
 
     v = data.get("verdict") if isinstance(data.get("verdict"), Mapping) else None
     if v is None and body:
-        try:
-            p = json.loads(m.group(1).strip() if (m := VERDICT_RE.search(body)) else body.strip())
-            v = p if isinstance(p, Mapping) and (isinstance(p.get("criteria"), Mapping) or "passed" in p) else None
-        except ValueError:
-            pass
+        p = parse_json(m.group(1).strip() if (m := VERDICT_RE.search(body)) else body.strip())
+        v = p if isinstance(p.get("criteria"), Mapping) or "passed" in p else None
     criteria = review_task.needs.get("criteria") or ()
     if not isinstance(v, Mapping):
         msg = f"missing verdict for {', '.join(c['id'] for c in criteria) or 'review'}"
@@ -643,6 +692,7 @@ def sync_nodes(
         rx = {"node": "review", "criteria": [dict(c) for c in rev["criteria"]], "fp": rev["fp"], "isolated": True}
         desired.append((f"{work.id}.review", rev["role"], f"Review {item} against criteria", None, rx | fx | wlim))
     wanted = {nid for nid, *_ in desired}
+    pin = work.needs.get("pinned") if not work.open and work.outcome == "ok" else None
     for nid, role, brief, repo, ex in desired:
         cur = state.subjects.get(nid)
         if not (isinstance(cur, Task) and cur.needs.get("fp") == ex["fp"] and cur.after == (prev,) and not dirty):
@@ -666,12 +716,12 @@ def sync_nodes(
                         **kw,
                     )
                 )
+            if pin is not None:
+                state = state.put(apply_pin(state[nid], pin))
         prev = nid
-    old_ids = [*(work.needs.get("checks") or ()), *([r] if (r := work.needs.get("review")) else ())]
-    for dead in [i for i in old_ids if i not in wanted]:
-        if isinstance(dt := state.subjects.get(dead), Task):
-            state, e1 = reduce.fence_task(state, event, dt, close="superseded")
-            effects, dirty = effects + e1, True
+    for dt in (t for t in reduce.item_nodes(state, work) if t.id not in wanted):
+        state, e1 = reduce.fence_task(state, event, dt, close="superseded")
+        effects, dirty = effects + e1, True
     return state, effects, dirty, prev
 
 

@@ -15,7 +15,7 @@ from typing import Any
 
 from . import doc, reduce
 from .effects import executor
-from .hosts import PROFILES
+from .hosts import PROFILES, run_fenced
 from .model import OWNER, Decision, Effect, Event, Post, Run, State, Subject, Task, Undo, Wait
 from .reduce import HANDLERS, RULES, WAKE, Result, addressed, deliver, fold_posts, on, publish, redraw, settle, withdraw
 from .speak import unaddressed
@@ -227,7 +227,7 @@ class Repo:
 
 
 def repo(name: str) -> Repo:
-    return REPOS.get(name) or Repo(name, {})
+    return REPOS.get(name) or next((r for k, r in REPOS.items() if k.lower() == name.lower()), Repo(name, {}))
 
 
 def setting(name: str, key: str, default: bool) -> bool:
@@ -573,8 +573,20 @@ def apply_report(
     seq, before = event.seq if at_seq is None else at_seq, before or change.head
     if at_seq is None and data.get("head", change.head) != change.head:
         change, judged = moved(change, data["head"], event)
-        who = r if (r := data.get("run")) and task_of(state.subjects, r) else change.run
-        change, effects = replace(change, head_seq=seq, run=who), [*judged, read(change)]
+        change, effects = replace(change, head_seq=seq), [*judged, read(change)]
+    if (
+        isinstance(raw_head := data.get("head"), str)
+        and (work := task_of(state.subjects, rid := data.get("run"))) is not None
+        and work.open
+        and work.needs.get("node") == "work"
+        and (run := state[rid]).open
+        and not run_fenced(state, run)
+    ):
+        prev = work.needs.get("reported")
+        by_pr = dict(prev["changes"]) if isinstance(prev, Mapping) and prev.get("run") == rid else {}
+        entry = {"repo": change.home or change.repo, "head": raw_head.strip()}
+        by_pr[change.id] = entry | ({"branch": change.branch} if change.branch else {})
+        state = state.put(replace(work, needs={**work.needs, "reported": {"run": rid, "changes": by_pr}}))
     bound = data.get("head", change.head) == change.head
     new = [k for k in ("lead", "staging", "stored") if k in data and (seq >= change.head_seq or not getattr(change, k))]
     extra: dict[str, Any] = {k: tuple(data[k]) if k == "stored" else data[k] for k in new}
@@ -945,7 +957,7 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
 
 @executor("change.grade")
 async def grading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
-    c, plug = (s := state[effect.data["change"]]), REPOS.get(s.repo) or repo(s.repo)
+    c, plug = (s := state[effect.data["change"]]), repo(s.repo)
     kind = plug.classify(c) or ("no approval" if not setting(c.repo, "approval", True) else None)
     return "change.graded", c.id, {"head": c.head, "read": c.read, "kind": kind, "verdict": plug.gate(c)}
 
@@ -988,7 +1000,7 @@ def patch(title: str, side: Mapping[str, Any]) -> dict[str, Any] | None:
 async def enqueuing(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
     c, head, land = state[effect.data["change"]], effect.data["head"], effect.kind == "enqueue"
     kind = "change.landing" if land else "change.withdrawn"
-    plug = REPOS.get(c.repo) or repo(c.repo)
+    plug = repo(c.repo)
     if land and not (c.open and c.head == c.queued == head and c.fresh and c.verdict == "green" and landable(state, c)):
         return kind, c.id, {"head": head, "stale": True}
     try:

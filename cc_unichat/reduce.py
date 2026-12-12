@@ -486,10 +486,20 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
 def fence_task(
     state: State, event: Event, task: Task, *, after: tuple[str, ...] | None = None, close: str | None = None
 ) -> Result:
+    from . import drive
+
     live = [r for r in state.live(Run) if r.about == task.id and r.role != "judge"]
     held, active = [r.id for r in live if r.held is not None], [r for r in live if r.held is None]
     stopped = [replace(r, lapses=max(r.lapses, 1), wait=Wait(deadline=event.at + CHECK_LEASE)) for r in active]
-    needs = {**task.needs, "fence_seq": event.seq}
+    node = task.needs.get("node")
+    skip: Collection[str] = (
+        ("pinned", "reported")
+        if close is None and node == "work"
+        else drive.PIN_KEYS
+        if close is None and node in ("check", "review") and ("repo" in task.needs or "rev_error" in task.needs)
+        else ()
+    )
+    needs = {k: v for k, v in task.needs.items() if k not in skip} | {"fence_seq": event.seq}
     kw = (
         dict(wait=None, outcome=close, why=close)
         if close is not None
@@ -546,9 +556,15 @@ def rework_or_fail(
     )
     hist = [*(work.needs.get("history") or ()), {"round": rnd, "node": node.id, "failures": failures}]
     if reworkable and reworks < cap:
-        wn = {**work.needs, "round": rnd + 1, "reworks": reworks + 1, "failures": failures, "history": hist}
+        wn = {k: v for k, v in work.needs.items() if k not in ("pinned", "reported")} | {
+            "round": rnd + 1,
+            "reworks": reworks + 1,
+            "failures": failures,
+            "history": hist,
+        }
         state, effects = state.put(replace(work, wait=OWNER, outcome=None, why=None, needs=wn)), []
-        for child in [node, *item_nodes(state, work, node.id)]:
+        nodes = item_nodes(state, work)
+        for child in nodes if any(c.id == node.id for c in nodes) else [*nodes, node]:
             state, more = fence_task(state, event, state[child.id])
             state, effects = (
                 state.put(replace(state[child.id], needs={**state[child.id].needs, "round": rnd + 1})),
@@ -565,6 +581,8 @@ def rework_or_fail(
 def finish_task_run(
     state: State, event: Event, task: Task, run: Run, outcome: str, text: str | None, data: Mapping[str, Any]
 ) -> Result:
+    from . import drive
+
     node = task.needs.get("node")
     if outcome == "stopped":
         work = task if node == "work" else state.subjects.get(task.needs.get("work") or "")
@@ -592,15 +610,17 @@ def finish_task_run(
                 [{"id": "review", "kind": "review", "status": "error", "detail": detail}],
                 reworkable=False,
             )
-        from . import drive
-
         ok, reworkable, summary, fails = drive.evaluate_verdict(task, data, text)
         if ok:
             return complete_task(state, event, replace(task, needs={**task.needs, "verdict": summary}), "ok")
         return rework_or_fail(state, event, task, summary, fails, reworkable=reworkable)
     ce = []
-    if node == "work" and outcome != "ok":
-        state, ce = close_item_nodes(state, event, task, outcome, text or f"work {task.id} {outcome}")
+    if node == "work":
+        if outcome == "ok":
+            state = drive.freeze_revision(state, task, run)
+            task = state[task.id]
+        else:
+            state, ce = close_item_nodes(state, event, task, outcome, text or f"work {task.id} {outcome}")
     state, more = complete_task(state, event, task, outcome)
     return state, [*ce, *more]
 
