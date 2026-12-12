@@ -305,33 +305,63 @@ def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str,
     return sync_posts(state, event, folded)
 
 
-def has_work(state: State, sub: Subject | None, ignore: str | None = None, seen: frozenset[str] = frozenset()) -> bool:
-    if sub is None or sub.id == ignore or sub.id in seen or isinstance(sub, Post):
+def has_work(state: State, sub: Subject | None, ignore: str | None = None, seen: Collection[str] = ()) -> bool:
+    if sub is None:
         return False
-    seen = seen | {sub.id}
-    if isinstance(sub, Lane):
-        return any(has_work(state, state[i], ignore, seen) for i in lane_work(state)[2].get(sub.id, ()))
-    if not sub.open:
-        return False
-    if isinstance(sub, Ask):
-        if sub.wait.deadline is not None:
+    visited = {*seen, *((ignore,) if ignore else ())}
+    stack: list[Subject] = [sub]
+    indexed: tuple[dict[str, list[Subject]], dict[str, list[Subject]]] | None = None
+
+    def links(kind: int, key: str) -> list[Subject]:
+        nonlocal indexed
+        if indexed is None:
+            lanes, kids = defaultdict(list), defaultdict(list)
+            for s in state.subjects.values():
+                if s.wait is None or isinstance(s, Post):
+                    continue
+                if (p := child_of(s)) is not None:
+                    kids[p].append(s)
+                if not (isinstance(s, Run) and s.role == "judge") and (
+                    isinstance(s, Ask | Task | Decision | Run) or getattr(s, "ask", None) is not None
+                ):
+                    if lid := getattr(s, "lane", None):
+                        lanes[lid].append(s)
+            indexed = lanes, kids
+        return indexed[kind].get(key, [])
+
+    while stack:
+        cur = stack.pop()
+        if cur.id in visited or isinstance(cur, Post):
+            continue
+        visited.add(cur.id)
+        if isinstance(cur, Lane):
+            stack.extend(s for s in links(0, cur.id) if s.id not in visited)
+        elif not cur.open or (isinstance(cur, Run) and cur.role == "judge"):
+            continue
+        elif isinstance(cur, Run) or (isinstance(cur, Task) and cur.wait.deadline is None):
             return True
-        kids = (s for s in state.subjects.values() if s.open and child_of(s) == sub.id)
-        waits = (s for i in (*sub.wait.until, sub.front or "") if (s := state.subjects.get(i)))
-        return any(has_work(state, s, ignore, seen) for s in (*kids, *waits))
-    if isinstance(sub, Task | Run):
-        return not (isinstance(sub, Run) and sub.role == "judge")
-    if sub.wait.until:
-        return any(has_work(state, state.subjects.get(i), ignore, seen) for i in sub.wait.until)
-    return not sub.wait.owner
+        elif isinstance(cur, Ask):
+            stack.extend(s for s in links(1, cur.id) if s.id not in visited)
+            stack.extend(
+                s for i in (*cur.wait.until, cur.front or "") if i not in visited and (s := state.subjects.get(i))
+            )
+        elif cur.wait.until:
+            stack.extend(s for i in cur.wait.until if i not in visited and (s := state.subjects.get(i)))
+        elif not isinstance(cur, Task) and not cur.wait.owner:
+            return True
+    return False
 
 
-def notify(state: State, lane: str | None, event: Event, ask: str | None = None, *, wake: bool = True) -> Result:
+def notify(
+    state: State, lane: str | None, event: Event, ask: str | None = None, *, wake: bool = True, hold: bool = True
+) -> Result:
     if lane not in state.subjects:
         return state, []
     if wake:
         return settle(deliver(state, lane, event, ask), lane, event)
-    return (deliver(state, lane, event, wake=False, live=True), []) if state[lane].run else (state, [])
+    if not hold and not ((run := state.subjects.get(state[lane].run or "")) and run.open):
+        return state, []
+    return deliver(state, lane, event, wake=False, live=True), []
 
 
 def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
@@ -583,6 +613,8 @@ def fired(state: State, event: Event) -> Result:
     if not subject.open or subject.wait.deadline != event.data["deadline"]:
         return state, []
     match subject:
+        case Ask() if subject.lane in state.subjects:
+            return reopen(state, event, subject)
         case Ask():
             card = state.subjects.get(subject.about or "")
             return route(state, event, subject, card.lane if isinstance(card, Decision) else MAIN)

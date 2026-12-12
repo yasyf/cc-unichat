@@ -241,7 +241,7 @@ def test_published_lane_level_redraw_stays_quiet_with_only_owner_waiting_asks_an
             assert [e for e in eff if e.kind == "run.start"] == []
             assert not story.state["post-lane-status"].open and story.state["post-lane-status"].returned == ()
             assert story.state["lane-drive"].run is None
-            assert story.state["lane-drive"].pending == () and story.state["lane-drive"].held == ()
+            assert story.state["lane-drive"].pending == () and story.state["lane-drive"].held == (story.state.seq,)
             # General readiness is NOT weakened: the lane stays open for its owner-waiting asks.
             assert story.state["lane-drive"].open
             if mode == "timeout":
@@ -276,7 +276,7 @@ def test_published_lane_level_redraw_stays_quiet_with_only_owner_waiting_asks_an
             )
             assert [e for e in quiet_direct if e.kind == "run.start"] == []
             assert not direct.state["post-direct"].open and direct.state["lane-drive"].run is None
-            assert direct.state["lane-drive"].pending == () and direct.state["lane-drive"].held == ()
+            assert direct.state["lane-drive"].pending == () and direct.state["lane-drive"].held == (direct.state.seq,)
 
         active_ask = routed()
         active_ask("task", "ask-1", brief="active work", role="builder")
@@ -372,7 +372,7 @@ def test_published_lane_level_redraw_stays_quiet_with_only_owner_waiting_asks_an
             )
             assert [e for e in eff if e.kind == "run.start"] == []
             assert quiet_own.state["lane-a"].run is None and quiet_own.state["lane-a"].pending == ()
-            assert quiet_own.state["lane-a"].held == () and quiet_own.state["lane-a"].open
+            assert quiet_own.state["lane-a"].held == (quiet_own.state.seq,) and quiet_own.state["lane-a"].open
 
     # Live coordinator controls: while lane.run is active (even with an open Ask), failed/timed-out
     # lane-level status redraw delivers to run.inbox live without cold follow-up when the turn ends.
@@ -422,8 +422,9 @@ def test_answered_redraw_during_undo_window_stays_quiet_and_preserves_undo() -> 
         eff = expire_publish(story, card_post) if mode == "timeout" else refuse_publish(story, card_post, f"400.{mode}")
         assert [e for e in eff if e.kind == "run.start"] == []
         assert not story.state[card_post].open and story.state[card_post].returned == ()
+        fail_seq = story.state.seq
         assert story.state["lane-a"].run is None
-        assert story.state["lane-a"].pending == () and story.state["lane-a"].held == (ans_seq,)
+        assert story.state["lane-a"].pending == () and story.state["lane-a"].held == (ans_seq, fail_seq)
         # Undo subject and window remain intact.
         assert story.state[undo_id].open and undo_until(story.state, dec_id) is not None
 
@@ -832,7 +833,7 @@ def test_stale_redraws_gated_by_own_subject_not_lane_work_and_deliver_to_live_tu
                 assert [e for e in eff if e.kind == "run.start"] == []
             assert not story.state["post-closed-ask"].open and story.state["post-closed-ask"].returned == ()
             assert story.state["lane-a"].run is None
-            assert story.state["lane-a"].pending == () and story.state["lane-a"].held == ()
+            assert story.state["lane-a"].pending == () and story.state["lane-a"].held == (story.state.seq,)
 
     # 2. Synthetic stopped-drive shape with unrelated owner-waiting asks and no running coordinator:
     #    stale refused AND timed-out redraws about closed ask, closed decision, or page of closed ask stay quiet.
@@ -869,7 +870,7 @@ def test_stale_redraws_gated_by_own_subject_not_lane_work_and_deliver_to_live_tu
         assert [e for e in eff if e.kind == "run.start" and e.data["lane"] == "lane-drive"] == []
         assert not stopped.state[pid].open and stopped.state[pid].returned == ()
         assert stopped.state["lane-drive"].run is None
-        assert stopped.state["lane-drive"].pending == () and stopped.state["lane-drive"].held == ()
+        assert stopped.state["lane-drive"].pending == () and stopped.state.seq in stopped.state["lane-drive"].held
     assert stopped.state.defects.get("post.lost") == 3
 
     # 3. Existing live turn delivery: stale refused AND timed-out redraws about a closed ask, closed decision, or
@@ -1326,11 +1327,11 @@ def test_overlapping_stale_redraws_and_failed_unpublished_corrections_in_both_or
     assert [e for e in ended2 if e.kind == "run.start"] == []
     assert mixed2.state["lane-a"].run is None and mixed2.state["lane-a"].pending == ()
 
-    # Second stale redraw fails AFTER live_turn ended -> stays completely quiet.
+    # Second stale redraw fails AFTER live_turn ended -> retained in held without waking.
     stale_after = expire_publish(mixed2, "post-stale-2b")
     assert [e for e in stale_after if e.kind == "run.start"] == []
     assert mixed2.state["lane-a"].run is None
-    assert mixed2.state["lane-a"].pending == () and mixed2.state["lane-a"].held == ()
+    assert mixed2.state["lane-a"].pending == () and mixed2.state["lane-a"].held == (mixed2.state.seq,)
 
 
 def test_overlapping_operator_status_posts_do_not_wake_finished_lane_while_real_work_still_does() -> None:
@@ -1949,7 +1950,7 @@ def test_owner_only_decisions_and_changes_redraws_idle_and_running_and_preserve_
                 )
                 assert [e for e in eff if e.kind == "run.start"] == []
                 assert not story.state["post-own-rd"].open and story.state["lane-a"].run is None
-                assert story.state["lane-a"].pending == () and story.state["lane-a"].held == ()
+                assert story.state["lane-a"].pending == () and story.state["lane-a"].held == (story.state.seq,)
                 assert story.state["lane-a"].open
                 if mode == "timeout":
                     assert story.state.defects == {"post.lost": 1}
@@ -2027,7 +2028,7 @@ def test_operator_say_and_repo_wide_context_failures_with_owner_waits_and_runnin
             eff = idle("say", target, run=None, doc=SAID, done=(mode == "done"))
             assert [e for e in eff if e.kind == "run.start"] == []
             assert idle.state["lane-a"].run is None and idle.state["lane-a"].pending == ()
-            assert idle.state["lane-a"].held == () and idle.state["lane-a"].open
+            assert idle.state["lane-a"].held == (idle.state.seq,) and idle.state["lane-a"].open
 
             for read_inbox in (True, False):
                 live, ask_id_l, _ = owner_wait_story(kind, running=True)

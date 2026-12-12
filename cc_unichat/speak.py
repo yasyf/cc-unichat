@@ -114,8 +114,7 @@ def say(state: State, event: Event) -> Result:
         state, woken = settle(state, state[withdrawn].lane, event)
         effects = [*closed, *woken]
     lane = reduce.lane_of(state, event.subject) if ("run", None) in data.items() else None
-    skip = frozenset({event.subject}) if kw["done"] and event.subject != lane else frozenset()
-    wake = reduce.has_work(state, ln := state.subjects.get(lane or ""), getattr(ln, "run", None), skip)
+    wake = reduce.has_work(state, ln := state.subjects.get(lane or ""), getattr(ln, "run", None))
     d, ch = {k: post.doc[k] for k in post.doc if k != "thread"}, any(type(b) is Change for b in Doc.of(post.doc).blocks)
     state, more = (publish if ch else released)(state, event, post)
     more += [] if ch else [Effect("judge", {"question": "advice", "about": post.id})]

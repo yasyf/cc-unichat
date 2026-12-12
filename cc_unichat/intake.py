@@ -252,4 +252,4 @@ def deleted(state: State, event: Event) -> Result:
 
 @on("decision.explain")
 def explain(state: State, event: Event) -> Result:
-    return notify(state, (d := state[event.subject]).lane, event, d.ask, wake=d.open)
+    return notify(state, (d := state[event.subject]).lane, event, d.ask, wake=d.open, hold=False)
