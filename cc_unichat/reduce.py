@@ -1070,10 +1070,9 @@ def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mappi
         return f"{subject} is not a task"
     if t.role == "parent" or (t.open and t.wait.deadline is not None):
         return f"{subject} is not schedulable work"
-    if not t.open and not (
-        t.outcome == "ok" and set(data) - {"run", "ledger"} == {"priority"} and open_children(subjects, t)
-    ):
-        return f"{subject} is already closed"
+    if not t.open:
+        if not (t.outcome == "ok" and set(data) - {"run", "ledger"} == {"priority"} and open_children(subjects, t)):
+            return f"{subject} is already closed"
     if "priority" not in data and "after" not in data:
         return "pass --priority, --after, or --clear-after"
     if "priority" in data and type(data["priority"]) is not int:

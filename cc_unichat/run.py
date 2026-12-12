@@ -464,14 +464,11 @@ Read = dict[str, tuple[int, list[str], int | None]]
 
 
 def box_runs(state: State, task: str) -> list[Run]:
-    runs = sorted(
-        (r for r in state.of(Run) if r.about == task and r.role != "judge" and not hosts.run_fenced(state, r)),
-        key=lambda r: seq(r.id),
-    )
+    runs = [r for r in state.of(Run) if r.about == task and r.role != "judge" and not hosts.run_fenced(state, r)]
+    runs.sort(key=lambda r: seq(r.id))
     done = [i + 1 for i, r in enumerate(runs) if not r.open and r.outcome in ("ok", "failed")]
     opened = isinstance(t := state.subjects.get(task), Task) and t.open
-    cut = done[-1] if done and opened else next((n for n in reversed(done) if n < len(runs)), 0)
-    return runs[cut:]
+    return runs[done[-1] if done and opened else next((n for n in reversed(done) if n < len(runs)), 0) :]
 
 
 def box_lines(state: State, task: str, seen: Read) -> tuple[list[str], int | None]:

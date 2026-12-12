@@ -375,15 +375,9 @@ def compile_drive(
         gid = gates[iid] = f"{wid}.review" if rev else (cids[-1] if cids else wid)
         spec = {k: walk(e[k]) for k in e if k in SPEC_KEYS and (kname is not None or e[k] is not None)}
         meta = dict(item=iid, node="work", order=idx, reworks=0, max_rework=kf["mr"], block_successors=kf["bs"])
-        opt = dict(
-            criteria=kf["crit"] or None,
-            limits=dict(limits) or None,
-            resources=kf["resources"] or None,
-            teardown=td if isinstance(td := eff.get("teardown"), str) else None,
-            kind=kname if isinstance(kname, str) else None,
-            spec=spec or None,
-        )
-        needs = user_needs | meta | {k: v for k, v in opt.items() if v is not None}
+        opt = dict(criteria=kf["crit"], limits=dict(limits), resources=kf["resources"], spec=spec)
+        opt |= {k: v for k, v in (("teardown", eff.get("teardown")), ("kind", kname)) if isinstance(v, str)}
+        needs = user_needs | meta | {k: v for k, v in opt.items() if v}
         if role == JOB and (cmd := text(eff.get("command"))):
             needs |= {"command": cmd, "host": eff.get("host") or BOX} | ({"ref": r} if (r := eff.get("ref")) else {})
         tf = dict(brief=brief, needs=needs, role=role or "", priority=prio)
@@ -451,7 +445,7 @@ def compile_drive(
 
 
 def plan_children(
-    subjects: Mapping[str, Subject], work: Task, sp: Mapping[str, Any], old_kids: Sequence[str]
+    subjects: Mapping[str, Subject], work: Task, sp: Mapping[str, Any], old_kids: Sequence[str] | None = None
 ) -> tuple[list[tuple[bool, str, str, str, str | None, dict[str, Any]]], list[Task], bool, str]:
     item = work.needs["item"]
     desired: list[tuple[str, str, str, str | None, dict[str, Any]]] = []
@@ -470,25 +464,19 @@ def plan_children(
         dirty |= not keep
         steps.append((keep, nid, role, brief, repo, ex))
         prev = nid
-    removed = [dt for i in old_kids if i not in wanted and isinstance(dt := subjects.get(i), Task)]
+    kids = work_kids(work) if old_kids is None else old_kids
+    removed = [dt for i in kids if i not in wanted and isinstance(dt := subjects.get(i), Task)]
     dirty |= any(dt.open or dt.outcome == "ok" for dt in removed)
     return steps, removed, dirty, prev
 
 
 def sync_nodes(
-    state: State,
-    event: Event,
-    work: Task,
-    sp: Mapping[str, Any],
-    *,
-    fencing: bool = False,
-    old_kids: Sequence[str] | None = None,
+    state: State, event: Event, work: Task, sp: Mapping[str, Any], *, fencing: bool = False, old_kids: Any = None
 ) -> tuple[State, list[Any], bool, str]:
     effects, item, prev = [], work.needs["item"], work.id
     base = {"item": item, "order": work.needs.get("order", 0), "work": work.id}
     base_kw = dict(ask=work.ask, lane=work.lane, rank=work.rank, priority=work.priority)
-    kids = work_kids(work) if old_kids is None else old_kids
-    steps, removed, dirty, new_g = plan_children(state.subjects, work, sp, kids)
+    steps, removed, dirty, new_g = plan_children(state.subjects, work, sp, old_kids)
     children = [nid for _, nid, *_ in steps]
     for keep, nid, role, brief, repo, raw_ex in steps:
         ex = raw_ex | ({"fence_seq": event.seq} if fencing else {})

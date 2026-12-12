@@ -742,8 +742,7 @@ class Web:
             writer.write(response(403, json.dumps(ans).encode()))
             return await writer.drain()
         writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nccu box: following {task}\n".encode())
-        t = self.daemon.state.subjects.get(task)
-        fence = t.needs.get("fence_seq", 0) if isinstance(t, Task) else 0
+        fence = t.needs.get("fence_seq", 0) if isinstance(t := self.daemon.state.subjects.get(task), Task) else 0
         moved, sent, seen = asyncio.Event(), int(body.get("lines") or 0), {}
         self.followers[moved] = task
         try:
