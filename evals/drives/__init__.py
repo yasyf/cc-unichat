@@ -1,6 +1,19 @@
 """Runtime-independent offline harness for multi-wake structured drive evaluations."""
 
-from evals.drives.adapter import REMAINING_SEAMS, AdapterSeam, RuntimeAdapter
+from evals.drives.adapter import (
+    INTEGRATION_GAPS,
+    REMAINING_SEAMS,
+    AdapterSeam,
+    IntegrationGap,
+    RuntimeAdapter,
+    RuntimeCapabilities,
+    StructuredDriveAdapter,
+    case_to_runtime_priority,
+    detect_runtime_capabilities,
+    runtime_pool_for_role,
+    runtime_role_for_item,
+    runtime_to_case_priority,
+)
 from evals.drives.blind import (
     DEFAULT_JUDGE_SLOTS,
     DRIVE_JUDGE_SYSTEM_PROMPT,
