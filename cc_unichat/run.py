@@ -383,15 +383,16 @@ async def environment(run: str, role: str, *, verify: bool = False) -> dict[str,
     return await inherited_env(session["env"] | profile.get("env", {}) | hooks | extra, verify=verify)
 
 
-def returned(state: State, event: Event) -> dict[str, Any]:
+def returned(state: State, event: Event, log: Log | None = None) -> dict[str, Any]:
     pid = f"post-{event.seq}" if event.kind == "say" else reduce.post_id(event)
     if isinstance(p := state.subjects.get(pid or ""), Post):
         if p.returned and not p.ref:
             return {"returned": list(p.returned), "doc": p.doc}
-        card = p.ref and isinstance(a := state.subjects.get(p.about), Decision) and reduce.is_card(p, a)
+        card = p.ref and isinstance(a := state.subjects.get(p.about), Decision) and a.open and reduce.is_card(p, a)
         if not (p.open or p.folded or p.gone) and card and event.kind in ("deadline.fired", "effect.failed"):
-            why = f" after {p.tries} tries" if event.kind == "deadline.fired" else f": {event.data['error']}"
-            return {"returned": [f"it could not be updated{why}"], "doc": p.doc}
+            if not (log and log.page("kind='post.published' and subject=?", event.seq, state.seq + 1, 1, (p.id,))):
+                why = f" after {p.tries} tries" if event.kind == "deadline.fired" else f": {event.data['error']}"
+                return {"returned": [f"it could not be updated{why}"], "doc": p.doc}
     if event.kind == "effect.failed":
         op = state.subjects.get(f"ctx-op-{event.subject.partition('.')[0]}")
         if isinstance(op, context.Pending):
@@ -443,9 +444,9 @@ def prompt(
     log, run = Log(HOME / "log.db"), state[data["run"]]
     inbox = [s for s in run.inbox[run.read :] if s not in data.get("events", [])]
     evs = log.events([*data.get("events", []), *inbox])
-    log.db.close()
     clean = [{k: v for k, v in e.data.items() if k not in DROP} if e.kind == "run.ended" else e.data for e in evs]
-    events = [asdict(e) | {"data": d} | returned(state, e) for e, d in zip(evs, clean)]
+    events = [asdict(e) | {"data": d} | returned(state, e, log) for e, d in zip(evs, clean)]
+    log.db.close()
     about, ended = data["about"], [r for r in state.of(Run) if r.about == data["about"] and r.finished]
     ctx = max(ended, key=lambda r: r.finished).context if ended else 0
     resumed_body = ({"changed": changed} if changed else {}) | {"session": {"context": ctx}}
