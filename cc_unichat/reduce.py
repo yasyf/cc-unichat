@@ -635,7 +635,7 @@ def complete_task(
     yield_for = state.subjects.get(task.needs.get("for") or "")
     if (caller := state.subjects.get(task.needs.get("follow") or "")) and caller.open:
         return state, []
-    if not (isinstance(yield_for, Task) and yield_for.open and outcome == "ok"):
+    if not (isinstance(yield_for, Task) and yield_for.open and task.id in deps(yield_for) and outcome == "ok"):
         state = deliver(state, task.lane, event, task.ask, wake=(not has_down) if wake is None else wake)
     return settle(state, task.lane, event)
 
@@ -1024,22 +1024,15 @@ def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, 
             why := valid_deps(subjects, ask.lane if isinstance(ask, Ask) else None, raw_after)
         ):
             return why
-    if needs.get("yield") or needs.get("for"):
+    if needs.get("yield"):
         if data.get("role") != JOB or "at" in data:
             return "--at and --yield cannot be combined" if "at" in data else "only a job can satisfy a worker yield"
         if not isinstance(ask, Ask) or not ask.lane:
             return f"{subject} is not an ask"
-        rid, raw_for, yld = data.get("run"), needs.get("for"), bool(needs.get("yield"))
-        run = subjects.get(rid) if isinstance(rid, str) else None
-        ok_run = isinstance(run, Run) and run.open
-        cid = run.about if yld and ok_run else raw_for if not yld and isinstance(raw_for, str) else ""
-        caller = subjects.get(cid)
+        run = subjects.get(rid) if isinstance(rid := data.get("run"), str) else None
+        caller = subjects.get(run.about) if isinstance(run, Run) and run.open else None
         if not (isinstance(caller, Task) and caller.open and caller.role not in (JOB, "parent")):
-            return "--yield requires an open worker task run" if yld else f"{raw_for!r} is not an open worker task"
-        if raw_for is not None and raw_for != caller.id:
-            return f"--yield target {raw_for} does not match run's task {caller.id}"
-        if not yld and rid and not (ok_run and run.about == caller.id):
-            return f"run {rid} does not own {caller.id}"
+            return "--yield requires an open worker task run"
         if caller.lane != ask.lane:
             return f"{caller.id} is outside {ask.lane}"
         if has_cycle(subjects, caller.id, raw_after or ()):
@@ -1073,9 +1066,9 @@ def task(state: State, event: Event) -> Result:
     ask, data = state[event.subject], event.data
     needs, id, caller = dict(data.get("needs") or {}), f"task-{event.seq}", None
     raw_after = tuple(dict.fromkeys([*(data.get("after") or ()), *(needs.pop("after", ()) or ())]))
-    if needs.get("yield") or needs.get("for"):
-        caller = state[state[data["run"]].about] if needs.get("yield") else state[needs["for"]]
-        needs = {k: v for k, v in needs.items() if k != "yield"} | {"for": caller.id}
+    if needs.pop("yield", None):
+        caller = state[state[data["run"]].about]
+        needs["for"] = caller.id
     fields = dict(ask=ask.id, lane=ask.lane, brief=data["brief"], needs=needs, group=data.get("group"))
     fields |= dict(
         rank=state[ask.lane].rank, role=data.get("role", "builder"), repo=data.get("repo"), effort=data.get("effort")
@@ -1094,10 +1087,7 @@ def task(state: State, event: Event) -> Result:
         return state.put(Task(id=id, wait=Wait(deadline=data["at"]), **fields)), [asked]
     state = state.put(Task(id=id, wait=OWNER, **fields))
     if caller is not None:
-        rid = data.get("run") or next(
-            (r.id for r in state.live(Run) if r.about == caller.id and r.role != "judge"), None
-        )
-        c_needs = dict(caller.needs) | ({"yielded_run": rid} if rid is not None else {})
+        c_needs = dict(caller.needs) | {"yielded_run": data["run"]}
         state = state.put(replace(caller, after=tuple(dict.fromkeys((*deps(caller), id))), needs=c_needs))
     state, effects = schedule(state, event)
     judged = state[ask.lane].context and fields["role"] != JOB
