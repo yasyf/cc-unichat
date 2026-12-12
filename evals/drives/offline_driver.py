@@ -22,7 +22,7 @@ import tempfile
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +34,18 @@ from evals.drives.adapter import (
     detect_runtime_capabilities,
     runtime_pool_for_role,
     runtime_role_for_item,
+)
+from evals.drives.dedup import (
+    HistoryStep,
+    TraceProvenance,
+    WakeDeduplicator,
+    WakeProvenance,
+    actions_digest,
+    build_trace_provenance,
+    config_isolation_key,
+    history_digest,
+    wake_dedup_key,
+    wake_input_digest,
 )
 from evals.drives.metrics import DriveMetrics, score_trace
 from evals.drives.schema import (
@@ -98,6 +110,7 @@ class OfflineRunResult:
     input_digest: str = ""
     wave_mode: str = "order_policy"
     order_selection_mode: str = "fixed_waves"
+    provenance: TraceProvenance | None = None
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
@@ -121,6 +134,7 @@ class OfflineRunResult:
             "stop_check": self.stop_check.to_dict() if self.stop_check is not None else None,
             "live_execution_authorized": False,
             "notes": list(self.notes),
+            "provenance": self.provenance.to_dict() if self.provenance is not None else None,
             "metrics": self.metrics.to_dict(),
         }
 
@@ -719,6 +733,8 @@ def run_scripted_drive_offline(
     store_path: Path | None = None,
     wave_mode: str = "order_policy",
     wake_streams: Mapping[str, eval_run.StreamMetrics] | None = None,
+    deduplicator: WakeDeduplicator | None = None,
+    system_prompt: str | None = None,
 ) -> OfflineRunResult:
     """Execute one scripted multi-wake drive against the real ``cc_unichat`` runtime in a disposable SQLite store.
 
@@ -1177,6 +1193,10 @@ def run_scripted_drive_offline(
         wakes_executed = 0
         last_stop = check_run_stop(case, wake_count=0, wall_seconds=0.0)
         carry_seq_for_next_wake: int | None = None
+        planned_trace_id = f"offline-{case.id}-{order.id}-{config.name}-rep{repeat}"
+        cfg_key = config_isolation_key(config, system_prompt=system_prompt)
+        history: list[HistoryStep] = []
+        wake_provenances: list[WakeProvenance] = []
 
         for wake in case.wakes:
             last_stop = check_run_stop(case, wake_count=wakes_executed, wall_seconds=elapsed_wall)
@@ -1301,7 +1321,83 @@ def run_scripted_drive_offline(
                 active_holds=active_holds,
                 default_repo=active_adapter.default_repo,
             )
-            actions = coord_fn(wake, wake_input, view)
+            in_dig = wake_input_digest(wake_input)
+            hist_dig = history_digest(history)
+            dkey = wake_dedup_key(
+                case_id=case.id,
+                config=config,
+                wake_input=wake_input,
+                history=history,
+                system_prompt=system_prompt,
+            )
+            hit = (
+                deduplicator.lookup(
+                    case_id=case.id,
+                    config=config,
+                    wake_input=wake_input,
+                    history=history,
+                    repeat=repeat,
+                    order_id=order_id,
+                    system_prompt=system_prompt,
+                )
+                if deduplicator is not None
+                else None
+            )
+            if hit is not None:
+                actions: list[RuntimeAction] = hit.cloned_actions()
+                wake_reused = True
+                wake_provenances.append(
+                    WakeProvenance(
+                        wake_id=wake.id,
+                        wake_index=wake.index,
+                        dedup_key=dkey,
+                        wake_input_digest=in_dig,
+                        history_digest=hist_dig,
+                        reused=True,
+                        source_order_id=hit.source_order_id,
+                        source_repeat=hit.source_repeat,
+                        source_trace_id=hit.source_trace_id,
+                        source_wake_id=hit.source_wake_id,
+                        reason=(
+                            f"reused exact model-visible input and ordered history from "
+                            f"{hit.source_order_id} ({hit.source_wake_id})"
+                        ),
+                    )
+                )
+            else:
+                actions = list(coord_fn(wake, wake_input, view))
+                wake_reused = False
+                if deduplicator is not None:
+                    deduplicator.record(
+                        case_id=case.id,
+                        config=config,
+                        wake_input=wake_input,
+                        history=history,
+                        repeat=repeat,
+                        order_id=order_id,
+                        trace_id=planned_trace_id,
+                        wake_id=wake.id,
+                        actions=actions,
+                        system_prompt=system_prompt,
+                    )
+                wake_provenances.append(
+                    WakeProvenance(
+                        wake_id=wake.id,
+                        wake_index=wake.index,
+                        dedup_key=dkey,
+                        wake_input_digest=in_dig,
+                        history_digest=hist_dig,
+                        reused=False,
+                        reason="dispatched independently",
+                    )
+                )
+            history.append(
+                HistoryStep(
+                    wake_id=wake.id,
+                    wake_input_digest=in_dig,
+                    actions_digest=actions_digest(actions),
+                )
+            )
             act_t = t + 5.0
             for act_kind, act_subj, act_data in actions:
                 act_t += 0.2
@@ -1321,9 +1417,26 @@ def run_scripted_drive_offline(
 
             close_owner_run(act_t + 0.3, wake.id)
 
-            wall_s = 10.0
-            elapsed_wall += wall_s
-            record_marker(act_t + 2.0, "eval.wake.ended", wake.id, {"wake_id": wake.id, "wall_seconds": wall_s})
+            if wake_reused:
+                assert hit is not None
+                record_marker(
+                    act_t + 2.0,
+                    "eval.wake.ended",
+                    wake.id,
+                    {
+                        "wake_id": wake.id,
+                        "dedup_reused": True,
+                        "dedup_key": dkey,
+                        "source_order_id": hit.source_order_id,
+                        "source_repeat": hit.source_repeat,
+                        "source_trace_id": hit.source_trace_id,
+                        "source_wake_id": hit.source_wake_id,
+                    },
+                )
+            else:
+                wall_s = 10.0
+                elapsed_wall += wall_s
+                record_marker(act_t + 2.0, "eval.wake.ended", wake.id, {"wake_id": wake.id, "wall_seconds": wall_s})
 
             # If the case explicitly declares a wake-1 wave (e.g. failed-check-scoped-hold), run it
             # AFTER wake 1 ends as a frozen inter-wake transition before wake 2 starts (no same-wake
@@ -1344,14 +1457,18 @@ def run_scripted_drive_offline(
 
         # Sort combined events deterministically by (at, seq) before translating to canonical DriveTrace
         combined_events.sort(key=lambda e: (e["at"], e["seq"]))
-        trace = active_adapter.translate_runtime_events(
-            case,
-            order,
-            config,
-            repeat,
-            combined_events,
-            (),
-            wake_streams or {},
+        provenance = build_trace_provenance(config_key=cfg_key, wakes=wake_provenances)
+        trace = replace(
+            active_adapter.translate_runtime_events(
+                case,
+                order,
+                config,
+                repeat,
+                combined_events,
+                (),
+                wake_streams or {},
+            ),
+            provenance=provenance.to_dict(),
         )
         metrics = score_trace(case, trace)
         final_stop = check_run_stop(case, wake_count=wakes_executed, wall_seconds=elapsed_wall)
@@ -1403,6 +1520,7 @@ def run_scripted_drive_offline(
             input_digest=trace.input_digest,
             wave_mode=wave_mode,
             order_selection_mode=order.selection_mode,
+            provenance=provenance,
         )
     finally:
         stack.close()

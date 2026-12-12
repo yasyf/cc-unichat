@@ -2673,16 +2673,29 @@ def cmd_drives_check_gold(args: argparse.Namespace) -> int:
     cases = drives.load_drive_cases(selected)
     resolved = drives.resolve_target_configs((drives.TARGET_CONFIGS[0],))
     cfg = resolved[0].config
+    orders_to_run = list(drives.REQUIRED_ORDERS) if args.order == "both" else [args.order]
+    deduplicator = drives.WakeDeduplicator() if args.order == "both" else None
     results = []
-    for case in cases:
-        res = drives.run_scripted_drive_offline(
-            case,
-            args.order,
-            cfg,
-            repeat=1 if args.order == "order-a" else 2,
-            wave_mode=args.wave_mode,
-        )
-        results.append(res.to_summary_dict())
+    traces = []
+    for oid in orders_to_run:
+        rep = 1 if oid == "order-a" else 2
+        for case in cases:
+            res = drives.run_scripted_drive_offline(
+                case,
+                oid,
+                cfg,
+                repeat=rep,
+                wave_mode=args.wave_mode,
+                deduplicator=deduplicator,
+            )
+            results.append(res.to_summary_dict())
+            traces.append(res.trace)
+    order_report = drives.summarize_order_execution(
+        traces,
+        planned_orders=orders_to_run,
+        cases=[c.id for c in cases],
+        configs=[cfg.name],
+    )
     payload = {
         "ok": all(
             r["replay_state_matches"]
@@ -2696,6 +2709,7 @@ def cmd_drives_check_gold(args: argparse.Namespace) -> int:
         "order": args.order,
         "wave_mode": args.wave_mode,
         "live_execution_authorized": False,
+        "order_report": order_report,
         "runs": results,
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -2782,7 +2796,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run scripted gold checks against the candidate runtime in disposable offline SQLite stores.",
     )
     dgold_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
-    dgold_p.add_argument("--order", default="order-a", choices=["order-a", "order-b"], help="Completion order.")
+    dgold_p.add_argument(
+        "--order",
+        default="order-a",
+        choices=["order-a", "order-b", "both"],
+        help="Completion order (use 'both' to run order-a then order-b with pre-dispatch deduplication).",
+    )
     dgold_p.add_argument(
         "--wave-mode",
         default="order_policy",

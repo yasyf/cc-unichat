@@ -208,10 +208,14 @@ class TimeCostMetrics:
     max_wall_seconds: float = PER_RUN_MAX_WALL_SECONDS
     stop_limit_reached: bool = False
     stop_reasons: tuple[str, ...] = ()
+    independent_wake_count: int = 0
+    reused_wake_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "wake_count": self.wake_count,
+            "independent_wake_count": self.independent_wake_count,
+            "reused_wake_count": self.reused_wake_count,
             "total_wall_seconds": self.total_wall_seconds,
             "median_wake_seconds": self.median_wake_seconds,
             "event_span_seconds": self.event_span_seconds,
@@ -341,6 +345,9 @@ def score_trace(
     dispatches_by_pool: dict[str, int] = {}
 
     wake_walls: list[float] = []
+    wake_ended_count = 0
+    independent_wake_count = 0
+    reused_wake_count = 0
     input_tokens = 0
     cached_tokens = 0
     cache_write_tokens = 0
@@ -523,31 +530,44 @@ def score_trace(
                 dep_order_violations += 1
 
             case ("environment", "wake.ended"):
-                if isinstance(wall := event.data.get("wall_seconds"), int | float):
-                    wake_walls.append(float(wall))
+                wake_ended_count += 1
+                is_reused = event.data.get("dedup_reused") is True
                 in_tok = int(event.data.get("input_tokens") or 0)
                 cache_tok = int(event.data.get("cached_input_tokens") or 0)
                 cw_tok = int(event.data.get("cache_write_tokens") or 0)
                 out_tok = int(event.data.get("output_tokens") or 0)
-                first_tok = (
-                    int(event.data["first_call_input_tokens"])
-                    if event.data.get("first_call_input_tokens") is not None
-                    else None
-                )
-                input_tokens += in_tok
-                cached_tokens += cache_tok
-                cache_write_tokens += cw_tok
-                output_tokens += out_tok
-                if isinstance(d := event.data.get("dollars"), int | float):
-                    wake_dollars.append(float(d))
-                elif in_tok or out_tok:
-                    computed = eval_run.compute_dollars(
-                        trace.model, price_map, in_tok, cache_tok, cw_tok, out_tok, first_tok
+                raw_dollars = event.data.get("dollars")
+                if is_reused:
+                    reused_wake_count += 1
+                    has_invented_dollars = isinstance(raw_dollars, int | float) and raw_dollars
+                    if in_tok or cache_tok or cw_tok or out_tok or has_invented_dollars:
+                        raise ValueError(
+                            f"trace {trace.trace_id!r} wake {event.wake_id!r}: reused wake must not carry "
+                            "invented tokens or dollars"
+                        )
+                else:
+                    independent_wake_count += 1
+                    if isinstance(wall := event.data.get("wall_seconds"), int | float):
+                        wake_walls.append(float(wall))
+                    first_tok = (
+                        int(event.data["first_call_input_tokens"])
+                        if event.data.get("first_call_input_tokens") is not None
+                        else None
                     )
-                    if computed is not None:
-                        wake_dollars.append(computed)
-                    else:
-                        missing_dollars = True
+                    input_tokens += in_tok
+                    cached_tokens += cache_tok
+                    cache_write_tokens += cw_tok
+                    output_tokens += out_tok
+                    if isinstance(raw_dollars, int | float):
+                        wake_dollars.append(float(raw_dollars))
+                    elif in_tok or out_tok:
+                        computed = eval_run.compute_dollars(
+                            trace.model, price_map, in_tok, cache_tok, cw_tok, out_tok, first_tok
+                        )
+                        if computed is not None:
+                            wake_dollars.append(computed)
+                        else:
+                            missing_dollars = True
 
                 eligible = [item for item in case.graph.items.values() if item_is_eligible(item, widx)]
                 coord_unqueued = sorted(
@@ -748,7 +768,9 @@ def score_trace(
 
     total_dollars = round(sum(wake_dollars), 6) if wake_dollars and not missing_dollars else None
     event_span = round(trace.events[-1].at - trace.events[0].at, 3) if len(trace.events) >= 2 else 0.0
-    wake_count = len(wake_walls) or len({e.wake_id for e in trace.events})
+    wake_count = wake_ended_count or len({e.wake_id for e in trace.events})
+    if wake_ended_count == 0:
+        independent_wake_count = wake_count
     total_wall = round(sum(wake_walls), 3)
     stop_check = check_run_stop(case, wake_count=wake_count, wall_seconds=total_wall)
     cost_time = TimeCostMetrics(
@@ -766,12 +788,18 @@ def score_trace(
             if total_dollars is not None and readiness.presented_decisions > 0
             else None
         ),
-        dollars_per_wake=round(total_dollars / wake_count, 6) if total_dollars is not None and wake_count > 0 else None,
+        dollars_per_wake=(
+            round(total_dollars / independent_wake_count, 6)
+            if total_dollars is not None and independent_wake_count > 0
+            else None
+        ),
         gold_wake_count=stop_check.gold_wake_count,
         max_wakes=stop_check.max_wakes,
         max_wall_seconds=stop_check.max_wall_seconds,
         stop_limit_reached=stop_check.should_stop,
         stop_reasons=stop_check.reasons,
+        independent_wake_count=independent_wake_count,
+        reused_wake_count=reused_wake_count,
     )
 
     return DriveMetrics(

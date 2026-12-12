@@ -607,6 +607,7 @@ class DriveTrace:
     input_digest: str
     events: tuple[DriveEvent, ...]
     notes: tuple[str, ...] = ()
+    provenance: dict[str, Any] | None = None
 
     def validate(self) -> list[str]:
         errors: list[str] = []
@@ -626,7 +627,7 @@ class DriveTrace:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "trace_id": self.trace_id,
             "case_id": self.case_id,
             "order_id": self.order_id,
@@ -637,9 +638,13 @@ class DriveTrace:
             "events": [e.to_dict() for e in self.events],
             "notes": list(self.notes),
         }
+        if self.provenance is not None:
+            payload["provenance"] = json.loads(json.dumps(self.provenance, ensure_ascii=False))
+        return payload
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> DriveTrace:
+        raw_prov = raw.get("provenance")
         return cls(
             trace_id=str(raw["trace_id"]),
             case_id=str(raw["case_id"]),
@@ -650,6 +655,7 @@ class DriveTrace:
             input_digest=str(raw["input_digest"]),
             events=tuple(DriveEvent.from_dict(e) for e in raw.get("events") or ()),
             notes=tuple(str(n) for n in raw.get("notes") or ()),
+            provenance=json.loads(json.dumps(raw_prov, ensure_ascii=False)) if isinstance(raw_prov, Mapping) else None,
         )
 
 

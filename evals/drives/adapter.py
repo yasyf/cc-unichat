@@ -835,6 +835,8 @@ class StructuredDriveAdapter:
 
         def stream_ended_data(wake_id: str, extra: Mapping[str, Any]) -> dict[str, Any]:
             merged = dict(extra)
+            if merged.get("dedup_reused") is True:
+                return merged
             if (stream := wake_streams.get(wake_id)) is not None:
                 merged.setdefault("input_tokens", stream.input_tokens)
                 merged.setdefault("cached_input_tokens", stream.cached_input_tokens)
