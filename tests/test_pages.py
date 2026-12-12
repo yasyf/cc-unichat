@@ -24,6 +24,7 @@ from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 from cc_unichat.reduce import MAIN, PUBLISH_LEASE, PUBLISH_TRIES, reduce
 from cc_unichat.spend import BUDGET, DEFAULT, summary
+from tests import schema
 from tests.cases import QUESTION
 from tests.test_reduce import Story, routed
 
@@ -488,7 +489,8 @@ def test_a_saved_page_whose_subject_is_gone_still_draws_from_its_blocks() -> Non
 
 
 def test_units_groups_tasks_in_one_pass_and_scales_linearly(monkeypatch: pytest.MonkeyPatch) -> None:
-    real_short, real_seq, real_of = pages.short, pages.seq, State.of
+    before = schema.current()
+    real_short, real_seq, real_of, real_attr = pages.short, pages.seq, State.of, Task.__getattribute__
     counts: dict[str, int] = {"short": 0, "seq": 0, "reads": 0, "attr": 0}
 
     def counted_short(*args: object, **kwargs: object) -> str:
@@ -503,15 +505,15 @@ def test_units_groups_tasks_in_one_pass_and_scales_linearly(monkeypatch: pytest.
         counts["reads"] += len(self.subjects)
         return real_of(self, cls)
 
-    class Seen(Task):
-        def __getattribute__(self, name: str) -> object:
-            if name in ("group", "outcome"):
-                counts["attr"] += 1
-            return super().__getattribute__(name)
+    def counted_attr(self: Task, name: str) -> object:
+        if name in ("group", "outcome"):
+            counts["attr"] += 1
+        return real_attr(self, name)
 
     monkeypatch.setattr(pages, "short", counted_short)
     monkeypatch.setattr(pages, "seq", counted_seq)
     monkeypatch.setattr(State, "of", counted_of)
+    monkeypatch.setattr(Task, "__getattribute__", counted_attr)
 
     def run_ok(n: int) -> tuple[int, int, int]:
         counts.update(short=0, seq=0, reads=0, attr=0)
@@ -534,11 +536,11 @@ def test_units_groups_tasks_in_one_pass_and_scales_linearly(monkeypatch: pytest.
             ids.extend((f_id, ok_id))
             subjects.extend(
                 (
-                    Seen(id=f_id, wait=None, brief=f"build alpha{i} beta{i}", ask="ask-1", lane=MAIN, outcome="failed"),
+                    Task(id=f_id, wait=None, brief=f"build alpha{i} beta{i}", ask="ask-1", lane=MAIN, outcome="failed"),
                     Run(
                         id=f"run-{2 * i + 1}", wait=None, role="implement", about=f_id, outcome="failed", result="boom"
                     ),
-                    Seen(id=ok_id, wait=None, brief=f"retry alpha{i} beta{i}", ask="ask-1", lane=MAIN, outcome="ok"),
+                    Task(id=ok_id, wait=None, brief=f"retry alpha{i} beta{i}", ask="ask-1", lane=MAIN, outcome="ok"),
                 )
             )
         kept, absorbed = pages.units(State().put(*subjects), ids)
@@ -556,8 +558,8 @@ def test_units_groups_tasks_in_one_pass_and_scales_linearly(monkeypatch: pytest.
             subjects.extend(
                 (
                     Ask(id=aid, wait=OWNER, words=f"batch {i}", source=f"web/{i}", lane=MAIN),
-                    Seen(id=t1, wait=None, brief=f"alpha{i} topic{i}", ask=aid, lane=MAIN, outcome="failed"),
-                    Seen(id=t2, wait=None, brief=f"omega{i} other{i}", ask=aid, lane=MAIN, outcome="failed"),
+                    Task(id=t1, wait=None, brief=f"alpha{i} topic{i}", ask=aid, lane=MAIN, outcome="failed"),
+                    Task(id=t2, wait=None, brief=f"omega{i} other{i}", ask=aid, lane=MAIN, outcome="failed"),
                 )
             )
         kept, absorbed = pages.units(State().put(*subjects), ids)
@@ -567,6 +569,7 @@ def test_units_groups_tasks_in_one_pass_and_scales_linearly(monkeypatch: pytest.
     assert run_ok(1) == (0, 1, 0) and run_ok(200) == (0, 200, 0)
     assert run_retried(200) <= 250 * run_retried(1)
     assert run_unmatched(200) <= 250 * run_unmatched(1)
+    assert schema.current() == before
 
 
 def test_timer_task_and_its_ask_show_looks_again_time_in_the_budgets_zone_not_working(
