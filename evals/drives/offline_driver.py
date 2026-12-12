@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import importlib.resources
+import inspect
 import os
 import re
 import sys
@@ -29,6 +30,7 @@ from typing import Any
 from evals import run as eval_run
 from evals.drives.adapter import (
     PR_REF_RE,
+    RuntimeAdapter,
     StructuredDriveAdapter,
     case_to_runtime_priority,
     detect_runtime_capabilities,
@@ -708,6 +710,26 @@ def _isolated_runtime_settings(scratch_dir: Path) -> Iterator[dict[str, Any]]:
                 os.environ[k] = v
 
 
+def _validate_adapter_visibility_support(adapter: Any) -> None:
+    translate = getattr(adapter, "translate_wake_input", None)
+    if not callable(translate):
+        raise TypeError(f"adapter {type(adapter).__name__} must define a callable translate_wake_input")
+    sig = inspect.signature(translate)
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    required_kw = ("state", "lane_id", "wake_events", "completed_items")
+    missing = [
+        name
+        for name in required_kw
+        if not has_var_kw
+        and ((param := sig.parameters.get(name)) is None or param.kind is inspect.Parameter.POSITIONAL_ONLY)
+    ]
+    if missing:
+        raise TypeError(
+            f"adapter {type(adapter).__name__}.translate_wake_input does not accept required keyword "
+            f"parameter(s) {', '.join(repr(m) for m in missing)} needed for completed_items visibility gating"
+        )
+
+
 def run_scripted_drive_offline(
     case: DriveCase,
     order_id: str,
@@ -715,7 +737,7 @@ def run_scripted_drive_offline(
     *,
     repeat: int = 1,
     coordinator: ScriptedCoordinator | None = None,
-    adapter: StructuredDriveAdapter | None = None,
+    adapter: RuntimeAdapter | None = None,
     store_path: Path | None = None,
     wave_mode: str = "order_policy",
     wake_streams: Mapping[str, eval_run.StreamMetrics] | None = None,
@@ -726,6 +748,9 @@ def run_scripted_drive_offline(
     """
     if wave_mode not in VALID_WAVE_MODES:
         raise ValueError(f"invalid wave_mode {wave_mode!r}; expected one of {sorted(VALID_WAVE_MODES)}")
+
+    active_adapter: Any = adapter if adapter is not None else StructuredDriveAdapter()
+    _validate_adapter_visibility_support(active_adapter)
 
     stack = ExitStack()
     try:
@@ -754,7 +779,6 @@ def run_scripted_drive_offline(
             if wave_mode == "strict"
             else "running_first"
         )
-        active_adapter = adapter or StructuredDriveAdapter()
         coord_fn = coordinator or make_scripted_gold_coordinator()
 
         if store_path is None:
@@ -1260,28 +1284,24 @@ def run_scripted_drive_offline(
                 for ev in log.events(after=seq_before_wake)
                 if not (ev.subject in owner_run_ids and ev.kind in ("run.started", "run.ended", "inbox.read"))
             ]
-            wake_input = (
-                active_adapter.translate_wake_input(
-                    case,
-                    order,
-                    wake,
-                    completed_this_wake,
-                    state=state,
-                    lane_id=case.lane,
-                    wake_events=wake_log_events,
-                    completed_items=completed_items,
-                )
-                if isinstance(active_adapter, StructuredDriveAdapter)
-                else active_adapter.translate_wake_input(
-                    case,
-                    order,
-                    wake,
-                    completed_this_wake,
-                    state=state,
-                    lane_id=case.lane,
-                    wake_events=wake_log_events,
-                )
+            wake_input = active_adapter.translate_wake_input(
+                case,
+                order,
+                wake,
+                completed_this_wake,
+                state=state,
+                lane_id=case.lane,
+                wake_events=wake_log_events,
+                completed_items=frozenset(completed_items),
             )
+            expected_handles = list(case.visible_item_handles(wake.id, completed_items=completed_items))
+            actual_handles = wake_input.get("visible_item_handles") if isinstance(wake_input, Mapping) else None
+            if actual_handles != expected_handles:
+                raise ValueError(
+                    f"adapter {type(active_adapter).__name__} violated completed_items visibility gating "
+                    f"for {case.id}/{wake.id}: got visible_item_handles={actual_handles!r}, "
+                    f"expected {expected_handles!r} (completed_items={sorted(completed_items)})"
+                )
             wake_inputs.append(wake_input)
 
             view = OfflineSessionView(
@@ -1299,7 +1319,7 @@ def run_scripted_drive_offline(
                 answered_decisions=answered_decisions,
                 recorded_rulings=recorded_rulings,
                 active_holds=active_holds,
-                default_repo=active_adapter.default_repo,
+                default_repo=str(getattr(active_adapter, "default_repo", "acme/harbor")),
             )
             actions = coord_fn(wake, wake_input, view)
             act_t = t + 5.0

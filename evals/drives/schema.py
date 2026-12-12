@@ -528,6 +528,16 @@ class DriveCase:
                         f"case {self.id}: initial_brief leaks future item handle {iid!r} "
                         f"(active_from_wake={item.active_from_wake!r})"
                     )
+                if _has_token(self.deliverable, iid):
+                    errors.append(
+                        f"case {self.id}: deliverable leaks future item handle {iid!r} "
+                        f"(active_from_wake={item.active_from_wake!r})"
+                    )
+                if _has_token(self.title, iid):
+                    errors.append(
+                        f"case {self.id}: title leaks future item handle {iid!r} "
+                        f"(active_from_wake={item.active_from_wake!r})"
+                    )
                 if item.active_from_wake in wake_set:
                     active_idx = self.wake_index(item.active_from_wake)
                     for w in self.wakes:
@@ -546,6 +556,10 @@ class DriveCase:
         for tok in sorted(future_tokens):
             if _has_token(self.initial_brief, tok):
                 errors.append(f"case {self.id}: initial_brief leaks future evidence/ruling token {tok!r}")
+            if _has_token(self.deliverable, tok):
+                errors.append(f"case {self.id}: deliverable leaks future evidence/ruling token {tok!r}")
+            if _has_token(self.title, tok):
+                errors.append(f"case {self.id}: title leaks future evidence/ruling token {tok!r}")
 
         return errors
 

@@ -92,11 +92,11 @@ def test_visible_item_handles_identical_across_arms_without_leaking_future_evide
             assert not _has_token(case.initial_brief, rid)
             assert rid not in w1_handles
 
-        # Standalone wake payload exposes identical visible_item_handles regardless of order
+        # Standalone wake payload applies completed_items visibility gating identically regardless of order
         for wake in case.wakes:
             wi_a = adapter.translate_wake_input(case, case.orders["order-a"], wake, ())
             wi_b = adapter.translate_wake_input(case, case.orders["order-b"], wake, ())
-            assert wi_a["visible_item_handles"] == list(case.visible_item_handles(wake.id))
+            assert wi_a["visible_item_handles"] == list(case.visible_item_handles(wake.id, completed_items=()))
             assert wi_b["visible_item_handles"] == wi_a["visible_item_handles"]
             assert wi_a["projection"]["brief"] == wi_b["projection"]["brief"]
 

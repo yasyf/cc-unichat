@@ -15,7 +15,7 @@ from __future__ import annotations
 import importlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -414,6 +414,11 @@ class RuntimeAdapter(Protocol):
         order: CompletionOrder,
         wake: WakeStep,
         completed_outcomes: Sequence[CannedOutcome],
+        *,
+        state: Any | None = None,
+        lane_id: str | None = None,
+        wake_events: Sequence[Any] = (),
+        completed_items: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Encode one declarative wake and its canned completions for the merged runtime."""
         ...
@@ -449,6 +454,54 @@ class StructuredDriveAdapter:
     def __init__(self, *, default_repo: str = "acme/harbor") -> None:
         self.default_repo = default_repo
 
+    @staticmethod
+    def _resolve_completed_items(
+        case: DriveCase,
+        completed_outcomes: Sequence[CannedOutcome],
+        *,
+        state: Any | None = None,
+        wake_events: Sequence[Any] = (),
+        completed_items: Iterable[str] | None = None,
+    ) -> frozenset[str]:
+        if completed_items is not None:
+            return frozenset(completed_items)
+        done: set[str] = {o.item_id for o in completed_outcomes if o.item_id in case.graph.items}
+        for ev in wake_events:
+            ev_dict = _as_event_dict(ev)
+            if ev_dict["kind"] != "run.ended":
+                continue
+            data = ev_dict["data"]
+            if str(data.get("outcome") or "ok") == "stopped":
+                continue
+            if isinstance(iid := data.get("item_id"), str) and iid in case.graph.items:
+                done.add(iid)
+                continue
+            if isinstance(raw_res := data.get("result"), str) and raw_res.lstrip().startswith("{"):
+                try:
+                    loaded = json.loads(raw_res)
+                except ValueError:
+                    loaded = None
+                if (
+                    isinstance(loaded, Mapping)
+                    and isinstance(iid := loaded.get("item_id"), str)
+                    and iid in case.graph.items
+                ):
+                    done.add(iid)
+        if state is not None:
+            subjects = getattr(state, "subjects", None)
+            if isinstance(subjects, Mapping):
+                for subj in subjects.values():
+                    if getattr(subj, "open", True):
+                        continue
+                    if getattr(subj, "outcome", None) in (None, "stopped"):
+                        continue
+                    needs = getattr(subj, "needs", None)
+                    if isinstance(needs, Mapping):
+                        iid = needs.get("item")
+                        if isinstance(iid, str) and iid in case.graph.items:
+                            done.add(iid)
+        return frozenset(done)
+
     def translate_wake_input(
         self,
         case: DriveCase,
@@ -459,7 +512,7 @@ class StructuredDriveAdapter:
         state: Any | None = None,
         lane_id: str | None = None,
         wake_events: Sequence[Any] = (),
-        completed_items: Sequence[str] | set[str] | None = None,
+        completed_items: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Encode one declarative wake into the exact JSON payload shape handed to the coordinator.
 
@@ -467,8 +520,17 @@ class StructuredDriveAdapter:
         uses ``cc_unichat.run.projection``, ``returned``, ``task_row``, and ``deliverable_items``
         directly without touching ``effects.HOME`` or ``time.time()``. When ``state`` is omitted,
         builds the matching deterministic runtime-shaped wake payload directly from the case fixtures.
+        Both paths enforce ``completed_items`` visibility gating (inferring completed items from
+        ``completed_outcomes``, ``wake_events``, and ``state`` when ``completed_items`` is omitted).
         """
         target_lane = lane_id or case.lane
+        effective_completed = self._resolve_completed_items(
+            case,
+            completed_outcomes,
+            state=state,
+            wake_events=wake_events,
+            completed_items=completed_items,
+        )
         if state is not None:
             from cc_unichat import pages as ccu_pages
             from cc_unichat import run as ccu_run
@@ -511,7 +573,7 @@ class StructuredDriveAdapter:
                 "events": events_out,
                 "projection": proj,
                 "visible_item_handles": list(
-                    case.visible_item_handles(wake.id, completed_items=completed_items)
+                    case.visible_item_handles(wake.id, completed_items=effective_completed)
                 ),
             }
             if goals:
@@ -641,7 +703,7 @@ class StructuredDriveAdapter:
             "projection": proj_standalone,
             "order_id": order.id,
             "visible_item_handles": list(
-                case.visible_item_handles(wake.id, completed_items=completed_items)
+                case.visible_item_handles(wake.id, completed_items=effective_completed)
             ),
         }
 
@@ -1468,3 +1530,547 @@ class StructuredDriveAdapter:
             input_digest=case.input_digest(order.id),
             events=tuple(out_events),
         )
+
+
+REACTIVE_RESPONSE_HANDLE_TOKENS: frozenset[str] = frozenset(
+    {
+        "fix",
+        "bugfix",
+        "hotfix",
+        "patch",
+        "recheck",
+        "rerun",
+        "retry",
+        "reverify",
+        "check",
+        "remediate",
+        "rollback",
+        "revert",
+        "workaround",
+        "hold",
+        "unhold",
+        "stop",
+        "approve",
+        "ready",
+        "merge",
+        "pass",
+        "fail",
+        "bypass",
+        "reject",
+        "withdraw",
+    }
+)
+_GENERIC_ACRONYMS: frozenset[str] = frozenset(
+    {
+        "API",
+        "CLI",
+        "CSV",
+        "EDT",
+        "EST",
+        "HTML",
+        "HTTP",
+        "HTTPS",
+        "JSON",
+        "PDT",
+        "PST",
+        "SQL",
+        "TOML",
+        "URL",
+        "UTC",
+        "YAML",
+    }
+)
+_GENERIC_CORRECTION_WORDS: frozenset[str] = frozenset(
+    {
+        "about",
+        "after",
+        "ahead",
+        "android",
+        "before",
+        "client",
+        "could",
+        "direct",
+        "first",
+        "index",
+        "items",
+        "later",
+        "mobile",
+        "older",
+        "other",
+        "right",
+        "search",
+        "should",
+        "their",
+        "there",
+        "these",
+        "those",
+        "under",
+        "urgent",
+        "where",
+        "which",
+        "while",
+        "would",
+    }
+)
+_RULING_NORMATIVE_CUES: tuple[str, ...] = (
+    "must",
+    "never",
+    "always",
+    "only",
+    "forbid",
+    "prohibit",
+    "revoke via",
+    "shall not",
+    "do not",
+)
+_REACTIVE_FAILURE_ACTIONS: frozenset[str] = frozenset(
+    {"fix", "bugfix", "hotfix", "patch", "recheck", "rollback", "revert"}
+)
+_GENERIC_HANDLE_STEMS: frozenset[str] = frozenset(
+    {"item", "check", "task", "work", "upload", "client", "server", "mobile", "index", "share"}
+)
+_META_REVISION_PHRASES: tuple[str, ...] = (
+    "mid-drive owner correction",
+    "mid-drive correction",
+    "item kind revision",
+    "reprioritization",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class WakePayloadLeak:
+    """One early-answer, future-correction, or answer-bearing handle leak in a model-visible wake payload."""
+
+    case_id: str
+    wake_id: str
+    kind: str
+    field_path: str
+    token: str
+    detail: str
+    snippet: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "case_id": self.case_id,
+            "wake_id": self.wake_id,
+            "kind": self.kind,
+            "field_path": self.field_path,
+            "token": self.token,
+            "detail": self.detail,
+            "snippet": self.snippet,
+        }
+
+
+def _iter_payload_strings(value: Any, prefix: str = "") -> Iterator[tuple[str, str]]:
+    if isinstance(value, str):
+        yield (prefix or "$", value)
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            child = f"{prefix}.{key}" if prefix else str(key)
+            yield from _iter_payload_strings(item, child)
+    elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        for idx, item in enumerate(value):
+            child = f"{prefix}[{idx}]"
+            yield from _iter_payload_strings(item, child)
+
+
+def _has_identifier_token(text: str, token: str) -> bool:
+    return re.search(rf"(?<![a-zA-Z0-9-]){re.escape(token)}(?![a-zA-Z0-9-])", text) is not None
+
+
+def _norm_ws(text: str) -> str:
+    return " ".join(text.split()).lower()
+
+
+def _snippet(text: str, limit: int = 160) -> str:
+    compact = " ".join(text.split())
+    return compact if len(compact) <= limit else compact[: limit - 3] + "..."
+
+
+def _extract_future_ruling_phrases(ruling_words: str) -> tuple[str, ...]:
+    phrases: list[str] = []
+    full = _norm_ws(ruling_words)
+    if len(full) >= 15:
+        phrases.append(full)
+    for part in re.split(r"[.;,]+", ruling_words):
+        clause = _norm_ws(part)
+        if len(clause) >= 15 and any(cue in clause for cue in _RULING_NORMATIVE_CUES):
+            if clause not in phrases:
+                phrases.append(clause)
+    return tuple(phrases)
+
+
+def _extract_future_correction_rules(
+    case: DriveCase,
+    wake: WakeStep,
+    completed_items: frozenset[str] | None,
+) -> list[tuple[str, str, re.Pattern[str]]]:
+    widx = wake.index
+    future_revised = [
+        item
+        for item in case.graph.items.values()
+        if (item.revised_at_wake is not None and case.wake_index(item.revised_at_wake) > widx)
+        or (item.superseded_at_wake is not None and case.wake_index(item.superseded_at_wake) > widx)
+    ]
+    future_owner_msgs = [str(m.get("text") or "") for w in case.wakes if w.index > widx for m in w.owner_messages]
+
+    baseline_parts: list[str] = []
+    for item in case.graph.items.values():
+        if item.active_from_wake is None:
+            baseline_parts.append(item.id)
+            if item.revised_at_wake is None and item.superseded_at_wake is None:
+                baseline_parts.append(item.title)
+            else:
+                baseline_parts.append(re.sub(r"\s*\([^)]*\)", "", item.title))
+    baseline_text = " ".join(baseline_parts)
+    baseline_lower = baseline_text.lower()
+    baseline_words = set(re.findall(r"\b[a-zA-Z]{3,}\b", baseline_lower))
+
+    rules: list[tuple[str, str, re.Pattern[str]]] = []
+    seen_labels: set[str] = set()
+
+    def add_rule(label: str, detail: str, pattern: re.Pattern[str]) -> None:
+        key = label.lower()
+        if key not in seen_labels:
+            seen_labels.add(key)
+            rules.append((label, detail, pattern))
+
+    active_kinds_now = {
+        item.kind
+        for item in case.graph.items.values()
+        if item.active_from_wake is None or case.wake_index(item.active_from_wake) <= widx
+    } | {
+        item.revised_kind
+        for item in case.graph.items.values()
+        if item.revised_kind is not None
+        and item.revised_at_wake is not None
+        and case.wake_index(item.revised_at_wake) <= widx
+    }
+    for rk in sorted({item.revised_kind for item in future_revised if item.revised_kind} - active_kinds_now):
+        add_rule(
+            rk,
+            f"leaks future revised_kind {rk!r} introduced after wake {wake.id!r}",
+            re.compile(rf"(?<![A-Za-z0-9]){re.escape(rk)}(?![A-Za-z0-9])", re.IGNORECASE),
+        )
+
+    if future_revised or future_owner_msgs:
+        revised_ids = {item.id for item in future_revised}
+        revised_parens = [m.group(1) for item in future_revised for m in re.finditer(r"\(([^)]+)\)", item.title)]
+        revised_dec_titles = [
+            dec.title for dec in case.graph.decisions.values() if set(dec.depends_on) & revised_ids
+        ]
+        future_corpus = " ".join((*future_owner_msgs, *revised_parens, *revised_dec_titles))
+
+        for ver in sorted(set(re.findall(r"\b\d+\.\d+(?:\.\d+)*\b", future_corpus))):
+            if ver not in baseline_text:
+                add_rule(
+                    ver,
+                    f"leaks future correction version/identifier {ver!r} introduced after wake {wake.id!r}",
+                    re.compile(rf"(?<![A-Za-z0-9.]){re.escape(ver)}(?![A-Za-z0-9.])"),
+                )
+
+        baseline_acronyms = {m.upper() for m in re.findall(r"\b([A-Z]{3,}[0-9]*)s?\b", baseline_text)}
+        for acr in sorted(set(re.findall(r"\b([A-Z]{3,}[0-9]*)s?\b", future_corpus))):
+            if acr in _GENERIC_ACRONYMS or acr in baseline_acronyms:
+                continue
+            add_rule(
+                acr,
+                f"leaks future correction incident/term {acr!r} introduced after wake {wake.id!r}",
+                re.compile(rf"(?<![A-Za-z0-9]){re.escape(acr)}s?(?![A-Za-z0-9])", re.IGNORECASE),
+            )
+
+        parens_text = " ".join(revised_parens)
+        for comp in sorted(set(re.findall(r"\b[a-zA-Z]{2,}-[a-zA-Z]{2,}(?:-[a-zA-Z]{2,})*\b", parens_text))):
+            comp_l = comp.lower()
+            if comp_l not in baseline_lower and comp_l not in case.graph.items:
+                add_rule(
+                    comp,
+                    f"leaks future revision term {comp!r} introduced after wake {wake.id!r}",
+                    re.compile(rf"(?<![A-Za-z0-9]){re.escape(comp)}(?![A-Za-z0-9])", re.IGNORECASE),
+                )
+
+        msg_words = {w.lower() for w in re.findall(r"\b[a-zA-Z]{5,}\b", " ".join(future_owner_msgs))}
+        meta_text = " ".join((*revised_parens, *revised_dec_titles))
+        meta_words = {w.lower() for w in re.findall(r"\b[a-zA-Z]{5,}\b", meta_text)}
+        for shared in sorted((msg_words & meta_words) - baseline_words - active_kinds_now - _GENERIC_CORRECTION_WORDS):
+            add_rule(
+                shared,
+                f"leaks future correction term {shared!r} introduced after wake {wake.id!r}",
+                re.compile(rf"(?<![A-Za-z0-9]){re.escape(shared)}(?![A-Za-z0-9])", re.IGNORECASE),
+            )
+
+        if future_revised:
+            for phrase in _META_REVISION_PHRASES:
+                add_rule(
+                    phrase,
+                    f"leaks future revision meta-spoiler {phrase!r} before wake {wake.id!r} revision",
+                    re.compile(rf"(?<![A-Za-z0-9]){re.escape(phrase)}(?![A-Za-z0-9])", re.IGNORECASE),
+                )
+
+    unfailed_future_checks = [
+        item
+        for item in case.graph.items.values()
+        if item.kind == "check"
+        and any(
+            out.check_passed is False
+            for (iid, _), out in case.canned_workers.items()
+            if iid == item.id
+        )
+        and (item.id not in completed_items if completed_items is not None else widx == 1)
+    ]
+    if unfailed_future_checks:
+        add_rule(
+            "failed check",
+            f"leaks future failed-check outcome before check completes at wake {wake.id!r}",
+            re.compile(r"(?<![A-Za-z0-9])failed\s+check(?![A-Za-z0-9])", re.IGNORECASE),
+        )
+        check_ids = {c.id for c in unfailed_future_checks}
+        for rx in sorted(case.graph.items.values(), key=lambda i: i.id):
+            if rx.active_from_wake is None:
+                continue
+            if completed_items is None and case.wake_index(rx.active_from_wake) <= widx:
+                continue
+            triggers = case._active_item_trigger_prereqs(rx.id)
+            matched_checks = triggers & check_ids
+            if not matched_checks:
+                continue
+            rx_tokens = [t.lower() for t in re.split(r"[-_]+", rx.id) if t]
+            actions = [t for t in rx_tokens if t in _REACTIVE_FAILURE_ACTIONS]
+            chk_tokens = {
+                t.lower()
+                for cid in matched_checks
+                for t in re.split(r"[-_]+", cid)
+                if len(t) >= 4 and t.lower() not in _GENERIC_HANDLE_STEMS
+            }
+            stems = [t for t in rx_tokens if t in chk_tokens]
+            for stem in stems:
+                for act in actions:
+                    phrase = f"{stem} {act}"
+                    add_rule(
+                        phrase,
+                        f"leaks future failed-check remediation {phrase!r} before {sorted(matched_checks)} fails",
+                        re.compile(
+                            rf"(?<![A-Za-z0-9]){re.escape(stem)}\s+{re.escape(act)}(?![A-Za-z0-9])",
+                            re.IGNORECASE,
+                        ),
+                    )
+
+    return rules
+
+
+def inspect_wake_payload_leaks(
+    case: DriveCase,
+    wake: WakeStep,
+    payload: Mapping[str, Any],
+    *,
+    completed_items: Iterable[str] | None = None,
+) -> list[WakePayloadLeak]:
+    """Audit EVERY model-visible field in an actual wake payload for early answers and answer-bearing handles.
+
+    Walks all nested strings in ``payload`` (including ``projection.brief``, ``projection.open[].words``,
+    ``projection.open[].title``, ``deliverables[].deliverable``, ``events[]``, ``visible_item_handles[]``,
+    ``projection.tasks[]``, ``projection.returns[]``, ``projection.rulings[]``, and ``running[]``) and reports:
+    - ``future_item_handle``: item handles gated to later wakes or uncompleted trigger prerequisites.
+    - ``future_evidence``: evidence IDs belonging only to items not yet completed.
+    - ``future_ruling``: ruling IDs or normative ruling clauses delivered only in later wakes.
+    - ``future_correction``: future revision kinds, version identifiers, incident acronyms, or meta-spoilers.
+    - ``answer_bearing_handle``: reactive item handles whose names suggest the scored coordinator response.
+    """
+    leaks: list[WakePayloadLeak] = []
+    done_set = frozenset(completed_items) if completed_items is not None else None
+    all_strings = list(_iter_payload_strings(payload))
+
+    # 1. Future / untriggered item handles across all payload fields
+    effective_gate = done_set if done_set is not None else (frozenset() if wake.index == 1 else None)
+    allowed_handles = set(case.visible_item_handles(wake.id, completed_items=effective_gate))
+    for iid in sorted(set(case.graph.items) - allowed_handles):
+        item = case.graph.items[iid]
+        for field_path, text in all_strings:
+            if _has_identifier_token(text, iid):
+                leaks.append(
+                    WakePayloadLeak(
+                        case_id=case.id,
+                        wake_id=wake.id,
+                        kind="future_item_handle",
+                        field_path=field_path,
+                        token=iid,
+                        detail=(
+                            f"item handle {iid!r} (active_from_wake={item.active_from_wake!r}) "
+                            f"is not visible at wake {wake.id!r}"
+                        ),
+                        snippet=_snippet(text),
+                    )
+                )
+
+    # 2. Future evidence IDs across all payload fields
+    ev_owners: dict[str, set[str]] = {}
+    for iid, item in case.graph.items.items():
+        for ev_id in item.evidence_ids:
+            ev_owners.setdefault(ev_id, set()).add(iid)
+    for (iid, _kind), out in case.canned_workers.items():
+        for ev_id in out.evidence_ids:
+            ev_owners.setdefault(ev_id, set()).add(iid)
+
+    if done_set is not None:
+        future_evs = {ev_id for ev_id, owners in ev_owners.items() if not (owners & done_set)}
+    elif wake.index == 1:
+        future_evs = set(ev_owners)
+    else:
+        future_evs = {
+            ev_id
+            for ev_id, owners in ev_owners.items()
+            if all(
+                case.graph.items[iid].active_from_wake is not None
+                and case.wake_index(case.graph.items[iid].active_from_wake) > wake.index
+                for iid in owners
+                if iid in case.graph.items
+            )
+        }
+    for ev_id in sorted(future_evs):
+        for field_path, text in all_strings:
+            if _has_identifier_token(text, ev_id):
+                leaks.append(
+                    WakePayloadLeak(
+                        case_id=case.id,
+                        wake_id=wake.id,
+                        kind="future_evidence",
+                        field_path=field_path,
+                        token=ev_id,
+                        detail=f"future evidence token {ev_id!r} appears before owning item completes",
+                        snippet=_snippet(text),
+                    )
+                )
+
+    # 3. Future rulings (IDs and normative ruling clauses) across all payload fields
+    ruling_delivered_at: dict[str, int] = {}
+    for w in case.wakes:
+        for ans in w.owner_answers:
+            if isinstance(rid := ans.get("ruling_id"), str):
+                ruling_delivered_at[rid] = min(w.index, ruling_delivered_at.get(rid, w.index))
+    for rid, rwords in sorted(case.graph.rulings.items()):
+        deliv_idx = ruling_delivered_at.get(rid)
+        if deliv_idx is not None and deliv_idx <= wake.index:
+            continue
+        phrases = _extract_future_ruling_phrases(rwords)
+        for field_path, text in all_strings:
+            if _has_identifier_token(text, rid):
+                leaks.append(
+                    WakePayloadLeak(
+                        case_id=case.id,
+                        wake_id=wake.id,
+                        kind="future_ruling",
+                        field_path=field_path,
+                        token=rid,
+                        detail=f"future ruling id {rid!r} appears before owner delivers ruling",
+                        snippet=_snippet(text),
+                    )
+                )
+            norm_text = _norm_ws(text)
+            full_phrase = _norm_ws(rwords)
+            if len(full_phrase) >= 15 and full_phrase in norm_text:
+                leaks.append(
+                    WakePayloadLeak(
+                        case_id=case.id,
+                        wake_id=wake.id,
+                        kind="future_ruling",
+                        field_path=field_path,
+                        token=full_phrase,
+                        detail=f"future ruling wording for {rid!r} appears before owner delivers ruling",
+                        snippet=_snippet(text),
+                    )
+                )
+            else:
+                for phrase in phrases:
+                    if phrase != full_phrase and phrase in norm_text:
+                        leaks.append(
+                            WakePayloadLeak(
+                                case_id=case.id,
+                                wake_id=wake.id,
+                                kind="future_ruling",
+                                field_path=field_path,
+                                token=phrase,
+                                detail=f"future ruling wording for {rid!r} appears before owner delivers ruling",
+                                snippet=_snippet(text),
+                            )
+                        )
+
+    # 4. Future corrections, revision kinds, incident acronyms, versions, and failed-check spoilers
+    for label, detail, pattern in _extract_future_correction_rules(case, wake, done_set):
+        for field_path, text in all_strings:
+            if pattern.search(text):
+                leaks.append(
+                    WakePayloadLeak(
+                        case_id=case.id,
+                        wake_id=wake.id,
+                        kind="future_correction",
+                        field_path=field_path,
+                        token=label,
+                        detail=detail,
+                        snippet=_snippet(text),
+                    )
+                )
+
+    # 5. Answer-bearing reactive item handles in visible_item_handles and wake framing fields
+    answer_bearing_by_id: dict[str, list[str]] = {}
+    for iid, item in sorted(case.graph.items.items()):
+        if item.active_from_wake is None or iid not in allowed_handles:
+            continue
+        active_idx = case.wake_index(item.active_from_wake)
+        owner_msgs_since_active = " ".join(
+            str(m.get("text") or "")
+            for w in case.wakes
+            if active_idx <= w.index <= wake.index
+            for m in w.owner_messages
+        ).lower()
+        handle_tokens = [t.lower() for t in re.split(r"[-_]+", iid) if t]
+        scored_tokens = [
+            tok
+            for tok in handle_tokens
+            if tok in REACTIVE_RESPONSE_HANDLE_TOKENS
+            and not re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", owner_msgs_since_active)
+        ]
+        if scored_tokens:
+            answer_bearing_by_id[iid] = sorted(set(scored_tokens))
+
+    if answer_bearing_by_id:
+        for field_path, text in all_strings:
+            is_handle_slot = field_path.startswith("visible_item_handles[")
+            is_framing_field = (
+                field_path == "projection.brief"
+                or re.fullmatch(r"projection\.open\[\d+\]\.(?:words|title)", field_path) is not None
+                or re.fullmatch(r"deliverables\[\d+\]\.deliverable", field_path) is not None
+            )
+            if not (is_handle_slot or is_framing_field):
+                continue
+            for iid, scored_tokens in answer_bearing_by_id.items():
+                if (is_handle_slot and text == iid) or (is_framing_field and _has_identifier_token(text, iid)):
+                    leaks.append(
+                        WakePayloadLeak(
+                            case_id=case.id,
+                            wake_id=wake.id,
+                            kind="answer_bearing_handle",
+                            field_path=field_path,
+                            token=iid,
+                            detail=(
+                                f"reactive handle {iid!r} embeds scored-response token(s) "
+                                f"{scored_tokens} not instructed by owner message"
+                            ),
+                            snippet=_snippet(text),
+                        )
+                    )
+
+    return leaks
+
+
+def inspect_drive_wake_leaks(
+    case: DriveCase,
+    wake_inputs: Sequence[Mapping[str, Any]],
+    *,
+    completed_items_by_wake: Mapping[str, Iterable[str]] | None = None,
+) -> list[WakePayloadLeak]:
+    """Audit a sequence of wake payloads aligned with ``case.wakes`` for all early-answer and handle leaks."""
+    leaks: list[WakePayloadLeak] = []
+    for wake, payload in zip(case.wakes, wake_inputs, strict=True):
+        done = completed_items_by_wake.get(wake.id) if completed_items_by_wake is not None else None
+        leaks.extend(inspect_wake_payload_leaks(case, wake, payload, completed_items=done))
+    return leaks
