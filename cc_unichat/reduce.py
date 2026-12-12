@@ -8,7 +8,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, run_fenced, running, seq
+from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, reachable, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -608,9 +608,7 @@ def finish_task_run(
 
 
 def sync_waits(state: State) -> tuple[State, list[Task]]:
-    updates: list[Subject] = []
-    drop_held: list[str] = []
-    newly_blocked: list[Task] = []
+    updates, drop_held, blocked = [], [], []
     for t in (t for t in state.live(Task) if deps(t) and t.wait.deadline is None and t.role != "parent"):
         live = [r for r in state.live(Run) if r.about == t.id and r.role != "judge" and not run_fenced(state, r)]
         waiting, failed = blockers(state, t)
@@ -618,13 +616,10 @@ def sync_waits(state: State) -> tuple[State, list[Task]]:
             drop_held.extend(r.id for r in live if r.held is not None)
             if not any(r.held is None for r in live) and t.wait != (want := OWNER if failed else until(*waiting)):
                 updates.append(nt := replace(t, wait=want))
-                if failed:
-                    newly_blocked.append(nt)
+                blocked.extend([nt] if failed else ())
         elif not live and any(not isinstance(s := state.subjects.get(i), Run) or not s.open for i in t.wait.until):
             updates.append(replace(t, wait=OWNER))
-    if drop_held or updates:
-        state = state.drop(*drop_held).put(*updates) if drop_held else state.put(*updates)
-    return state, newly_blocked
+    return (state.drop(*drop_held).put(*updates) if drop_held else state.put(*updates) if updates else state), blocked
 
 
 def schedule(state: State, event: Event) -> Result:
@@ -1011,21 +1006,8 @@ def picks(state: State, event: Event) -> Result:
     return redraw(updated, event, decision.id) if picked != decision.picked else (updated, [])
 
 
-def valid_priority(value: Any) -> str | None:
-    return None if type(value) is int else "priority must be an integer"
-
-
-def has_cycle(
-    subjects: Mapping[str, Subject], node: str, start_deps: Collection[str], extra: Mapping[str, Collection[str]] = {}
-) -> bool:
-    seen, stack = set(), list(start_deps)
-    while stack:
-        if (cur := stack.pop()) == node:
-            return True
-        if cur not in seen:
-            seen.add(cur)
-            stack.extend(extra[cur] if cur in extra else deps(n) if isinstance(n := subjects.get(cur), Task) else ())
-    return False
+def has_cycle(subjects: Mapping[str, Subject], node: str, start_deps: Collection[str]) -> bool:
+    return node in reachable(start_deps, lambda u: deps(n) if isinstance(n := subjects.get(u), Task) else ())
 
 
 def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, self_id: str | None = None) -> str | None:
@@ -1035,30 +1017,17 @@ def valid_deps(subjects: Mapping[str, Subject], lane: str | None, after: Any, se
     for d in ids:
         if self_id and d == self_id:
             return f"cyclic dependency: {self_id} cannot depend on itself"
-        if not isinstance(target := subjects.get(d), Task | Decision):
-            return (
-                f"unknown dependency {d}: not a task or decision"
-                if target is None
-                else f"dependency {d} is not a task or decision"
-            )
-        if lane and target.lane != lane:
+        if not isinstance(t := subjects.get(d), Task | Decision):
+            return f"{'unknown ' if t is None else ''}dependency {d} is not a task or decision"
+        if lane and t.lane != lane:
             return f"dependency {d} is outside {lane}"
-        if isinstance(target, Task) and (
-            target.role == "parent" or (target.open and target.wait.deadline is not None) or target.outcome == "due"
+        if isinstance(t, Task) and (
+            t.role == "parent" or (t.open and t.wait.deadline is not None) or t.outcome == "due"
         ):
             return f"dependency {d} is not schedulable work"
-        if isinstance(target, Decision) and not target.open and (target.answer is None or target.closed is not None):
+        if isinstance(t, Decision) and not t.open and (t.answer is None or t.closed is not None):
             return f"dependency {d} is already closed without an answer"
-    if self_id and has_cycle(subjects, self_id, ids):
-        return f"cyclic dependency involving {self_id}"
-    return None
-
-
-def yield_target(subjects: Mapping[str, Subject], run_id: str | None) -> Task | None:
-    if not (isinstance(r := subjects.get(run_id or ""), Run) and r.open):
-        return None
-    t = subjects.get(r.about)
-    return t if isinstance(t, Task) and t.open and t.role not in (JOB, "parent") else None
+    return f"cyclic dependency involving {self_id}" if self_id and has_cycle(subjects, self_id, ids) else None
 
 
 def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
@@ -1070,8 +1039,8 @@ def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, 
     if "priority" in data or raw_after is not None:
         if "at" in data or data.get("role") == "parent":
             return "check-back and parent tasks cannot use --after or --priority"
-        if "priority" in data and (why := valid_priority(data["priority"])):
-            return why
+        if "priority" in data and type(data["priority"]) is not int:
+            return "priority must be an integer"
         if raw_after is not None and (
             why := valid_deps(subjects, ask.lane if isinstance(ask, Ask) else None, raw_after)
         ):
@@ -1081,53 +1050,43 @@ def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, 
             return "--at and --yield cannot be combined" if "at" in data else "only a job can satisfy a worker yield"
         if not isinstance(ask, Ask) or not ask.lane:
             return f"{subject} is not an ask"
-        rid, raw_for = data.get("run"), needs.get("for")
+        rid, raw_for, yld = data.get("run"), needs.get("for"), bool(needs.get("yield"))
+        run = subjects.get(rid) if isinstance(rid, str) else None
+        ok_run = isinstance(run, Run) and run.open
         caller = (
-            yield_target(subjects, rid)
-            if needs.get("yield")
+            subjects.get(run.about)
+            if yld and ok_run
             else subjects.get(raw_for)
-            if isinstance(raw_for, str)
+            if not yld and isinstance(raw_for, str)
             else None
         )
         if not (isinstance(caller, Task) and caller.open and caller.role not in (JOB, "parent")):
-            return (
-                "--yield requires an open worker task run"
-                if needs.get("yield")
-                else f"{raw_for!r} is not an open worker task"
-            )
+            return "--yield requires an open worker task run" if yld else f"{raw_for!r} is not an open worker task"
         if raw_for is not None and raw_for != caller.id:
             return f"--yield target {raw_for} does not match run's task {caller.id}"
-        if (
-            not needs.get("yield")
-            and rid
-            and not (isinstance(r := subjects.get(rid), Run) and r.open and r.about == caller.id)
-        ):
+        if not yld and rid and not (ok_run and run.about == caller.id):
             return f"run {rid} does not own {caller.id}"
         if caller.lane != ask.lane:
             return f"{caller.id} is outside {ask.lane}"
-        if has_cycle(subjects, caller.id, ("__yield__",), {"__yield__": raw_after or ()}):
+        if has_cycle(subjects, caller.id, raw_after or ()):
             return f"cyclic dependency: {caller.id} cannot yield to a job that depends on it"
     return None
 
 
 def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
-    if not isinstance(target := subjects.get(subject), Task):
+    if not isinstance(t := subjects.get(subject), Task):
         return f"{subject} is not a task"
-    if not target.open:
-        return f"{subject} is already closed"
-    if target.role == "parent" or target.wait.deadline is not None:
-        return f"{subject} is not schedulable work"
+    if not t.open or t.role == "parent" or t.wait.deadline is not None:
+        return f"{subject} is already closed" if not t.open else f"{subject} is not schedulable work"
     if "priority" not in data and "after" not in data:
         return "pass --priority, --after, or --clear-after"
-    if "priority" in data and (why := valid_priority(data["priority"])):
-        return why
+    if "priority" in data and type(data["priority"]) is not int:
+        return "priority must be an integer"
     if "after" in data:
-        if any(
-            isinstance(r, Run) and r.open and r.held is None and r.about == target.id and r.role != "judge"
-            for r in subjects.values()
-        ):
+        live = (r for r in subjects.values() if isinstance(r, Run) and r.open and r.held is None and r.role != "judge")
+        if any(r.about == t.id for r in live):
             return f"cannot change dependencies of {subject} once a run exists"
-        return valid_deps(subjects, target.lane, data["after"], target.id)
+        return valid_deps(subjects, t.lane, data["after"], t.id)
     return None
 
 
@@ -1141,15 +1100,15 @@ def task(state: State, event: Event) -> Result:
     needs, id, caller = dict(data.get("needs") or {}), f"task-{event.seq}", None
     raw_after = tuple(dict.fromkeys([*(data.get("after") or ()), *(needs.pop("after", ()) or ())]))
     if needs.get("yield") or needs.get("for"):
-        caller = yield_target(state.subjects, data.get("run")) if needs.get("yield") else state[needs["for"]]
+        caller = state[state[data["run"]].about] if needs.get("yield") else state[needs["for"]]
         needs = {k: v for k, v in needs.items() if k != "yield"} | {"for": caller.id}
     fields = dict(ask=ask.id, lane=ask.lane, brief=data["brief"], needs=needs, group=data.get("group"))
-    fields |= dict(rank=state[ask.lane].rank, role=data.get("role", "builder"), repo=data.get("repo"))
-    fields |= dict(effort=data.get("effort")) | {k: data[k] for k in ("advances", "pick") if k in data}
-    if raw_after:
-        fields["after"] = raw_after
-    if "priority" in data:
-        fields["priority"] = data["priority"]
+    fields |= dict(
+        rank=state[ask.lane].rank, role=data.get("role", "builder"), repo=data.get("repo"), effort=data.get("effort")
+    )
+    fields |= {k: data[k] for k in ("advances", "pick", "priority") if k in data} | (
+        {"after": raw_after} if raw_after else {}
+    )
     if fields["role"] == "parent":
         pa, n = ask.parent, fields["needs"]
         up, fyi, done = state[pa].lane if pa else state[ask.lane].parent, bool(n.get("fyi")), bool(n.get("done"))
@@ -1173,13 +1132,10 @@ def task(state: State, event: Event) -> Result:
 
 @on("task.updated")
 def update_task(state: State, event: Event) -> Result:
-    task, data = state[event.subject], event.data
-    fields: dict[str, Any] = {}
-    if "priority" in data:
-        fields["priority"] = data["priority"]
-    if "after" in data:
-        fields["after"] = tuple(dict.fromkeys(data["after"]))
-    return schedule(state.put(replace(task, **fields)), event)
+    data = event.data
+    fields = {k: data[k] for k in ("priority",) if k in data}
+    fields |= {"after": tuple(dict.fromkeys(data["after"]))} if "after" in data else {}
+    return schedule(state.put(replace(state[event.subject], **fields)), event)
 
 
 @on("task.stopped")
