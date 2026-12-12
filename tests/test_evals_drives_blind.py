@@ -603,7 +603,7 @@ def test_evals_run_drives_offline_cli_subcommands(tmp_path: Path) -> None:
     assert planned_3cases["judge_limit"]["compatible"] is True
     assert planned_3cases["live_execution_authorized"] is False
 
-    # Full 4-case plan --repeat 2 and --staged must refuse rather than silently expanding 48 judge calls -> 64
+    # Full 4-case plan --repeat 2 and --staged must emit clean nonzero JSON refusals (never silently expand 48 -> 64)
     for extra_args in (["plan", "--repeat", "2"], ["plan", "--staged"]):
         incompat_proc = subprocess.run(
             [sys.executable, str(run_py), "drives", *extra_args],
@@ -613,9 +613,15 @@ def test_evals_run_drives_offline_cli_subcommands(tmp_path: Path) -> None:
             timeout=30,
             check=False,
         )
-        assert incompat_proc.returncode != 0
-        assert "judge limit incompatibility" in incompat_proc.stderr
-        assert "MAX_MATCHED_JUDGE_CALLS=48" in incompat_proc.stderr
+        assert incompat_proc.returncode == 1
+        assert incompat_proc.stderr == ""
+        incompat_payload = json.loads(incompat_proc.stdout)
+        assert incompat_payload["ok"] is False
+        assert incompat_payload["judge_limit"]["compatible"] is False
+        assert any(
+            "judge limit incompatibility" in err and "MAX_MATCHED_JUDGE_CALLS=48" in err
+            for err in incompat_payload["errors"]
+        )
 
     # CLI validate MUST fail cleanly when fable-high is missing (no synthetic fallback)
     missing_fable = tmp_path / "missing-fable.toml"
@@ -682,8 +688,11 @@ def test_evals_run_drives_offline_cli_subcommands(tmp_path: Path) -> None:
         timeout=30,
         check=False,
     )
-    assert bad_efforts.returncode != 0
-    assert "expected priced effort" in bad_efforts.stderr
+    assert bad_efforts.returncode == 1
+    assert bad_efforts.stderr == ""
+    bad_efforts_payload = json.loads(bad_efforts.stdout)
+    assert bad_efforts_payload["ok"] is False
+    assert any("expected priced effort" in err for err in bad_efforts_payload["errors"])
 
     widened = subprocess.run(
         [sys.executable, str(run_py), "drives", "plan", "--repeat", "3"],
@@ -693,8 +702,11 @@ def test_evals_run_drives_offline_cli_subcommands(tmp_path: Path) -> None:
         timeout=30,
         check=False,
     )
-    assert widened.returncode != 0
-    assert "pilot widened" in widened.stderr
+    assert widened.returncode == 1
+    assert widened.stderr == ""
+    widened_payload = json.loads(widened.stdout)
+    assert widened_payload["ok"] is False
+    assert any("pilot widened" in err for err in widened_payload["errors"])
 
     _, seams = run_cli("seams")
     assert len(seams) == 4

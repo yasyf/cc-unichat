@@ -2507,9 +2507,10 @@ def load_drives_module() -> Any:
     return drives
 
 
-def cmd_drives_validate(args: argparse.Namespace) -> int:
-    """Validate offline multi-wake drive fixtures, reference graphs, completion orders, and real provider configs."""
-    drives = load_drives_module()
+def _parse_drive_cli_args(
+    args: argparse.Namespace,
+    drives: Any,
+) -> tuple[list[str] | None, tuple[str, ...], Path, Path]:
     selected = [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
     configs = (
         tuple(c.strip() for c in args.configs.split(",") if c.strip())
@@ -2518,51 +2519,54 @@ def cmd_drives_validate(args: argparse.Namespace) -> int:
     )
     models_file = Path(args.models) if args.models else MODELS_FILE
     profiles_file = Path(args.profiles) if args.profiles else drives.PROFILES_FILE
-    cases = drives.load_drive_cases(selected)
-    errors = [err for case in cases for err in case.validate()]
+    return selected, configs, models_file, profiles_file
+
+
+def _staged_summary_dict(staged: Any, drives: Any) -> dict[str, Any]:
+    judge_report = staged.judge_limit_report()
+    return {
+        "scripted_gold_checks": staged.scripted_gold_checks,
+        "smoke_runs": staged.smoke_runs,
+        "extra_smoke_runs": staged.extra_smoke_runs,
+        "matched_pilot_runs": len(staged.match_plan.runs),
+        "scored_matched_runs": staged.scored_matched_runs,
+        "total_model_runs": staged.total_model_runs,
+        "total_planned_runs": staged.total_planned_runs,
+        "total_runs_including_scripted": staged.total_runs_including_scripted,
+        "dual_judge_calls_max": staged.dual_judge_calls_max,
+        "max_matched_judge_calls": drives.MAX_MATCHED_JUDGE_CALLS,
+        "judge_limit_compatible": judge_report.compatible,
+        "judge_limit": judge_report.to_dict(),
+        "stages": {
+            s.id: {"scripted_checks": len(s.scripted_checks), "runs": len(s.runs)} for s in staged.stages
+        },
+    }
+
+
+def cmd_drives_validate(args: argparse.Namespace) -> int:
+    """Validate offline multi-wake drive fixtures, reference graphs, completion orders, and real provider configs."""
+    drives = load_drives_module()
+    selected, configs, models_file, profiles_file = _parse_drive_cli_args(args, drives)
     plan = None
-    staged_summary: dict[str, Any] | None = None
+    staged = None
+    cases: list[Any] = []
     try:
-        plan = drives.build_match_plan(
+        cases = drives.load_drive_cases(selected)
+    except (ValueError, KeyError, OSError) as exc:
+        unique_errors = [str(exc)]
+    else:
+        full_pilot = selected is None and args.repeat == drives.PRICED_PILOT_REPEATS
+        plan, staged, unique_errors = drives.validate_drive_plan(
             cases,
             configs=configs,
             repeats=args.repeat,
+            staged=False,
+            require_full_pilot=full_pilot,
             models_file=models_file,
             profiles_file=profiles_file,
         )
-    except (ValueError, KeyError) as exc:
-        errors.append(str(exc))
 
-    if plan is not None:
-        full_pilot = selected is None and args.repeat == drives.PRICED_PILOT_REPEATS
-        errors.extend(plan.verify_priced_protocol(require_full_pilot=full_pilot))
-        if full_pilot:
-            staged = drives.build_staged_pilot_plan(
-                cases,
-                configs=configs,
-                repeats=args.repeat,
-                models_file=models_file,
-                profiles_file=profiles_file,
-            )
-            errors.extend(staged.verify_staged_plan())
-            staged_summary = {
-                "scripted_gold_checks": staged.scripted_gold_checks,
-                "smoke_runs": staged.smoke_runs,
-                "extra_smoke_runs": staged.extra_smoke_runs,
-                "matched_pilot_runs": len(staged.match_plan.runs),
-                "scored_matched_runs": staged.scored_matched_runs,
-                "total_model_runs": staged.total_model_runs,
-                "total_planned_runs": staged.total_planned_runs,
-                "total_runs_including_scripted": staged.total_runs_including_scripted,
-                "dual_judge_calls_max": staged.dual_judge_calls_max,
-                "max_matched_judge_calls": drives.MAX_MATCHED_JUDGE_CALLS,
-                "judge_limit_compatible": staged.judge_limit_report().compatible,
-                "stages": {
-                    s.id: {"scripted_checks": len(s.scripted_checks), "runs": len(s.runs)} for s in staged.stages
-                },
-            }
-
-    unique_errors = list(dict.fromkeys(errors))
+    staged_summary = _staged_summary_dict(staged, drives) if staged is not None else None
     payload = {
         "ok": not unique_errors,
         "cases": [c.id for c in cases],
@@ -2587,69 +2591,128 @@ def cmd_drives_validate(args: argparse.Namespace) -> int:
 def cmd_drives_plan(args: argparse.Namespace) -> int:
     """Print the matched offline drive comparison plan without executing any model or judge calls."""
     drives = load_drives_module()
-    selected = [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
-    configs = (
-        tuple(c.strip() for c in args.configs.split(",") if c.strip())
-        if args.configs
-        else drives.TARGET_CONFIGS
-    )
-    models_file = Path(args.models) if args.models else MODELS_FILE
-    profiles_file = Path(args.profiles) if args.profiles else drives.PROFILES_FILE
-    cases = drives.load_drive_cases(selected)
-    if args.staged:
-        staged = drives.build_staged_pilot_plan(
+    selected, configs, models_file, profiles_file = _parse_drive_cli_args(args, drives)
+    plan = None
+    staged = None
+    cases: list[Any] = []
+    try:
+        cases = drives.load_drive_cases(selected)
+    except (ValueError, KeyError, OSError) as exc:
+        unique_errors = [str(exc)]
+    else:
+        full_pilot = selected is None and args.repeat == drives.PRICED_PILOT_REPEATS
+        plan, staged, unique_errors = drives.validate_drive_plan(
             cases,
             configs=configs,
             repeats=args.repeat,
+            staged=args.staged,
+            require_full_pilot=full_pilot,
             models_file=models_file,
             profiles_file=profiles_file,
         )
-        if errors := staged.verify_staged_plan():
-            raise ValueError("; ".join(errors))
-        print(json.dumps(staged.to_dict(), indent=2, ensure_ascii=False))
-        return 0
-    plan = drives.build_match_plan(
-        cases,
-        configs=configs,
-        repeats=args.repeat,
-        models_file=models_file,
-        profiles_file=profiles_file,
-    )
-    full_pilot = selected is None and args.repeat == drives.PRICED_PILOT_REPEATS
-    if errors := plan.verify_priced_protocol(require_full_pilot=full_pilot):
-        raise ValueError("; ".join(errors))
-    print(json.dumps(plan.to_dict(), indent=2, ensure_ascii=False))
+
+    target = staged if args.staged else plan
+    if unique_errors or target is None:
+        if target is not None:
+            payload = target.to_dict() | {"ok": False, "errors": unique_errors}
+        else:
+            payload = {
+                "ok": False,
+                "cases": [c.id for c in cases],
+                "configs": list(configs),
+                "repeats": args.repeat,
+                "max_matched_judge_calls": drives.MAX_MATCHED_JUDGE_CALLS,
+                "judge_limit": plan.judge_limit_report().to_dict() if plan is not None else None,
+                "budget_ceiling_usd": drives.PILOT_BUDGET_CEILING_USD,
+                "live_execution_authorized": False,
+                "errors": unique_errors,
+            }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 1
+    print(json.dumps(target.to_dict(), indent=2, ensure_ascii=False))
     return 0
 
 
 def cmd_drives_budget(args: argparse.Namespace) -> int:
     """Validate offline matched-group budget admission under the $1,250 ceiling and existing judge limits."""
     drives = load_drives_module()
-    selected = [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
-    configs = (
-        tuple(c.strip() for c in args.configs.split(",") if c.strip())
-        if args.configs
-        else drives.TARGET_CONFIGS
-    )
-    models_file = Path(args.models) if args.models else MODELS_FILE
-    profiles_file = Path(args.profiles) if args.profiles else drives.PROFILES_FILE
-    cases = drives.load_drive_cases(selected)
-    staged = drives.build_staged_pilot_plan(
+    selected, configs, models_file, profiles_file = _parse_drive_cli_args(args, drives)
+
+    def emit_refusal(
+        errors: list[str],
+        *,
+        staged_plan: Any = None,
+        reasons: list[str] | None = None,
+        requested_ceiling: float | None = None,
+    ) -> int:
+        judge_report = staged_plan.judge_limit_report() if staged_plan is not None else None
+        inc_reasons = list(reasons or [])
+        if judge_report is not None and not judge_report.compatible and "judge_limit_exceeded" not in inc_reasons:
+            inc_reasons.append("judge_limit_exceeded")
+        if not inc_reasons:
+            inc_reasons.append("invalid_budget_input")
+        payload: dict[str, Any] = {
+            "ok": False,
+            "status": "incomplete",
+            "complete": False,
+            "incomplete": True,
+            "incomplete_reasons": inc_reasons,
+            "ceiling_usd": drives.PILOT_BUDGET_CEILING_USD,
+            "max_judge_calls": drives.MAX_MATCHED_JUDGE_CALLS,
+            "judge_limit_compatible": judge_report.compatible if judge_report is not None else False,
+            "judge_limit": judge_report.to_dict() if judge_report is not None else None,
+            "admitted_groups": [],
+            "arms_dropped": [],
+            "live_execution_authorized": False,
+            "errors": list(dict.fromkeys(errors)),
+        }
+        if requested_ceiling is not None:
+            payload["requested_ceiling_usd"] = requested_ceiling
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 1
+
+    try:
+        cases = drives.load_drive_cases(selected)
+    except (ValueError, KeyError, OSError) as exc:
+        return emit_refusal([str(exc)])
+
+    full_pilot = selected is None
+    _plan, staged, unique_errors = drives.validate_drive_plan(
         cases,
         configs=configs,
         repeats=drives.PRICED_PILOT_REPEATS,
+        staged=True,
+        require_full_pilot=full_pilot,
         models_file=models_file,
         profiles_file=profiles_file,
     )
-    if plan_errors := staged.match_plan.verify_matched_inputs() + staged.match_plan.verify_priced_contestants():
-        raise ValueError("; ".join(plan_errors))
-    raw_estimates = json.loads(Path(args.estimates).read_text(encoding="utf-8")) if args.estimates else {}
-    parsed = drives.parse_budget_estimates_payload(raw_estimates)
-    result = drives.evaluate_staged_pilot_budget(
-        staged,
-        ceiling_usd=args.ceiling,
-        **parsed,
-    )
+    if staged is None:
+        return emit_refusal(unique_errors, reasons=["invalid_plan"])
+
+    judge_incompat = staged.judge_limit_report().incompatibility
+    non_judge_errors = [err for err in unique_errors if err != judge_incompat]
+    if non_judge_errors:
+        return emit_refusal(unique_errors, staged_plan=staged, reasons=["invalid_plan"])
+
+    try:
+        drives.PilotBudgetGate(staged.match_plan.arm_keys, ceiling_usd=args.ceiling)
+        raw_estimates = json.loads(Path(args.estimates).read_text(encoding="utf-8")) if args.estimates else {}
+        parsed = drives.parse_budget_estimates_payload(raw_estimates)
+        result = drives.evaluate_staged_pilot_budget(
+            staged,
+            ceiling_usd=args.ceiling,
+            **parsed,
+        )
+    except (ValueError, KeyError, OSError, json.JSONDecodeError) as exc:
+        msg = str(exc)
+        is_ceiling = "exceeds hard pilot ceiling" in msg
+        return emit_refusal(
+            [msg],
+            staged_plan=staged,
+            reasons=["budget_ceiling_exceeded"] if is_ceiling else ["invalid_budget_input"],
+            requested_ceiling=args.ceiling if is_ceiling else None,
+        )
+
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0 if result["complete"] else 1
 

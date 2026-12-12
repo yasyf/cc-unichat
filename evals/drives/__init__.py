@@ -111,4 +111,5 @@ from evals.drives.schema import (
     order_for_repeat,
     resolve_target_config,
     resolve_target_configs,
+    validate_drive_plan,
 )

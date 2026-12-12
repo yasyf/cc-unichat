@@ -1066,25 +1066,62 @@ def build_judge_limit_report(
     arm_count: int,
     max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
     judge_slots: int = 2,
+    extra_judge_calls: int = 0,
+    observed_judge_calls: int = 0,
 ) -> JudgeLimitReport:
     """Check whether ``scored_runs`` fits existing ``max_judge_calls`` without expanding it."""
-    required = scored_runs * judge_slots
+    if isinstance(judge_slots, bool) or not isinstance(judge_slots, int) or judge_slots != 2:
+        raise ValueError(
+            f"dual-judge scoring requires exactly 2 judges per scored run, got judge_slots={judge_slots!r}"
+        )
+    if isinstance(max_judge_calls, bool) or not isinstance(max_judge_calls, int) or max_judge_calls < 0:
+        raise ValueError(f"max_judge_calls must be an int >= 0, got {max_judge_calls!r}")
+    if max_judge_calls > MAX_MATCHED_JUDGE_CALLS:
+        raise ValueError(
+            f"max_judge_calls {max_judge_calls} exceeds existing MAX_MATCHED_JUDGE_CALLS={MAX_MATCHED_JUDGE_CALLS} "
+            "(never silently expand existing judge limits)"
+        )
+    for label, val in (
+        ("scored_runs", scored_runs),
+        ("arm_count", arm_count),
+        ("extra_judge_calls", extra_judge_calls),
+        ("observed_judge_calls", observed_judge_calls),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"{label} must be an int >= 0, got {val!r}")
+
+    planned_required = scored_runs * judge_slots + extra_judge_calls
+    required = max(planned_required, observed_judge_calls)
     excess = max(0, required - max_judge_calls)
     compatible = required <= max_judge_calls
-    max_runs = max_judge_calls // judge_slots if judge_slots > 0 else 0
+    available_for_runs = max(0, max_judge_calls - extra_judge_calls)
+    max_runs = available_for_runs // judge_slots
     calls_per_group = arm_count * judge_slots
-    max_groups = max_judge_calls // calls_per_group if calls_per_group > 0 else 0
-    incompatibility = (
-        None
-        if compatible
-        else (
+    max_groups = available_for_runs // calls_per_group if calls_per_group > 0 else 0
+    if compatible:
+        incompatibility = None
+    elif observed_judge_calls > max_judge_calls and observed_judge_calls > planned_required:
+        incompatibility = (
+            f"judge limit incompatibility: settled/committed {observed_judge_calls} dual-judge calls "
+            f"exceed existing MAX_MATCHED_JUDGE_CALLS={max_judge_calls} by {excess} calls "
+            "(not silently expanded)"
+        )
+    elif extra_judge_calls > 0:
+        incompatibility = (
+            f"judge limit incompatibility: planned {scored_runs} scored runs ({scored_runs * judge_slots} calls) "
+            f"+ {extra_judge_calls} reserved retry judge calls require {required} dual-judge calls "
+            f"({judge_slots} judges/run), exceeding existing MAX_MATCHED_JUDGE_CALLS={max_judge_calls} "
+            f"by {excess} calls (remaining capacity fits at most {max_runs} scored runs / "
+            f"{max_groups} matched {arm_count}-arm groups; not silently expanded)"
+        )
+    else:
+        incompatibility = (
             f"judge limit incompatibility: planned {scored_runs} scored runs require "
             f"{required} dual-judge calls ({judge_slots} judges/run), exceeding existing "
             f"MAX_MATCHED_JUDGE_CALLS={max_judge_calls} by {excess} calls "
             f"(existing limit fits at most {max_runs} scored runs / "
             f"{max_groups} matched {arm_count}-arm groups; not silently expanded)"
         )
-    )
     return JudgeLimitReport(
         required_judge_calls=required,
         max_judge_calls=max_judge_calls,
@@ -1587,6 +1624,8 @@ class StagedPilotPlan:
         *,
         max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
         judge_slots: int = 2,
+        extra_judge_calls: int = 0,
+        observed_judge_calls: int = 0,
     ) -> JudgeLimitReport:
         """Report whether staged scored runs fit existing judge limits without expanding them."""
         return build_judge_limit_report(
@@ -1594,6 +1633,8 @@ class StagedPilotPlan:
             arm_count=len(self.match_plan.configs),
             max_judge_calls=max_judge_calls,
             judge_slots=judge_slots,
+            extra_judge_calls=extra_judge_calls,
+            observed_judge_calls=observed_judge_calls,
         )
 
     def smoke_group(self) -> MatchedGroup | None:
@@ -1628,9 +1669,17 @@ class StagedPilotPlan:
             for (cid, oid, rep), specs in grouped.items()
         )
 
-    def verify_staged_plan(self, *, max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS) -> list[str]:
+    def verify_staged_plan(
+        self,
+        *,
+        require_full_pilot: bool = True,
+        max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
+    ) -> list[str]:
         """Verify protocol compliance, stage boundaries, judge limits, and zero smoke reuse or double counting."""
-        errors = self.match_plan.verify_priced_protocol(require_full_pilot=True, max_judge_calls=max_judge_calls)
+        errors = self.match_plan.verify_priced_protocol(
+            require_full_pilot=require_full_pilot,
+            max_judge_calls=max_judge_calls,
+        )
         if self.reuse_smoke_in_repeat_1:
             errors.append(
                 "smoke reuse is forbidden: smoke runs must remain unscored (repeat=0) and never enter repeat 1"
@@ -1649,6 +1698,7 @@ class StagedPilotPlan:
         offline_stage: PilotStage | None = None
         smoke_stage: PilotStage | None = None
         repeat_stages: list[PilotStage] = []
+        expected_scripted = PRICED_SCRIPTED_CHECKS if require_full_pilot else len(self.match_plan.cases)
 
         for stage in self.stages:
             if stage.kind == "offline":
@@ -1657,11 +1707,11 @@ class StagedPilotPlan:
                     errors.append(f"offline stage {stage.id!r} must have 0 model runs, got {len(stage.runs)}")
                 if stage.counts_toward_matched_scores:
                     errors.append(f"offline stage {stage.id!r} must not count toward matched scores")
-                if len(stage.scripted_checks) != PRICED_SCRIPTED_CHECKS or set(stage.scripted_checks) != set(
+                if len(stage.scripted_checks) != expected_scripted or set(stage.scripted_checks) != set(
                     self.match_plan.cases
                 ):
                     errors.append(
-                        f"offline stage {stage.id!r} expected {PRICED_SCRIPTED_CHECKS} scripted gold checks "
+                        f"offline stage {stage.id!r} expected {expected_scripted} scripted gold checks "
                         f"matching cases {list(self.match_plan.cases)}, got {list(stage.scripted_checks)}"
                     )
             elif stage.kind == "smoke":
@@ -1749,8 +1799,9 @@ class StagedPilotPlan:
         if extra := sorted(scored_set - expected_matched):
             errors.append(f"staged plan has extra matched-score cells outside match_plan: {extra[:5]}")
 
-        if self.scored_matched_runs != PRICED_SCORED_RUNS:
-            errors.append(f"scored matched runs {self.scored_matched_runs} != priced {PRICED_SCORED_RUNS}")
+        expected_scored = PRICED_SCORED_RUNS if require_full_pilot else len(self.match_plan.runs)
+        if self.scored_matched_runs != expected_scored:
+            errors.append(f"scored matched runs {self.scored_matched_runs} != expected {expected_scored}")
         judge_report = self.judge_limit_report(max_judge_calls=max_judge_calls)
         if judge_report.incompatibility is not None and judge_report.incompatibility not in errors:
             errors.append(judge_report.incompatibility)
@@ -1959,6 +2010,8 @@ def build_match_plan(
     if repeats < 1:
         raise ValueError(f"repeats must be >= 1, got {repeats}")
     case_list = tuple(cases)
+    if not case_list:
+        raise ValueError("at least one drive case is required")
     case_ids = tuple(c.id for c in case_list)
     if len(set(case_ids)) != len(case_ids):
         raise ValueError(f"duplicate drive cases in match plan: {list(case_ids)}")
@@ -1971,6 +2024,8 @@ def build_match_plan(
             "(no extra repeat/order cross-product or automatic third repeat)"
         )
     config_list = tuple(configs)
+    if not config_list:
+        raise ValueError("at least one config is required")
     if len(set(config_list)) != len(config_list):
         raise ValueError(f"duplicate configs in match plan: {list(config_list)}")
 
@@ -2056,42 +2111,67 @@ def build_staged_pilot_plan(
     if repeats != PRICED_PILOT_REPEATS:
         raise ValueError(f"incomplete pilot: staged pilot requires {PRICED_PILOT_REPEATS} repeats, got {repeats}")
 
+    case_list = tuple(cases)
     plan = build_match_plan(
-        cases,
+        case_list,
         configs=configs,
         orders=orders,
         repeats=repeats,
         models_file=models_file,
         profiles_file=profiles_file,
     )
-    if smoke_case not in plan.cases:
-        raise ValueError(f"smoke_case {smoke_case!r} is not in planned cases {list(plan.cases)}")
     if smoke_order not in plan.orders:
         raise ValueError(f"smoke_order {smoke_order!r} is not in planned orders {list(plan.orders)}")
 
     repeat_1_runs = tuple(r for r in plan.runs if r.repeat == 1)
     repeat_2_runs = tuple(r for r in plan.runs if r.repeat == 2)
     smoke_source = tuple(r for r in repeat_1_runs if r.case_id == smoke_case and r.order_id == smoke_order)
-    smoke_runs = tuple(
-        MatchRunSpec(
-            case_id=r.case_id,
-            order_id=r.order_id,
-            config=r.config,
-            model=r.model,
-            cli=r.cli,
-            effort=r.effort,
-            repeat=0,
-            input_digest=r.input_digest,
-            family=r.family,
-            source_config=r.source_config,
-            effort_binding=r.effort_binding,
-            gold_wake_count=r.gold_wake_count,
-            max_wakes=r.max_wakes,
-            max_wall_seconds=r.max_wall_seconds,
-            arm=r.arm,
+    if smoke_source:
+        smoke_runs = tuple(
+            MatchRunSpec(
+                case_id=r.case_id,
+                order_id=r.order_id,
+                config=r.config,
+                model=r.model,
+                cli=r.cli,
+                effort=r.effort,
+                repeat=0,
+                input_digest=r.input_digest,
+                family=r.family,
+                source_config=r.source_config,
+                effort_binding=r.effort_binding,
+                gold_wake_count=r.gold_wake_count,
+                max_wakes=r.max_wakes,
+                max_wall_seconds=r.max_wall_seconds,
+                arm=r.arm,
+            )
+            for r in smoke_source
         )
-        for r in smoke_source
-    )
+    else:
+        smoke_drive = load_drive_cases([smoke_case])[0]
+        if smoke_order not in smoke_drive.orders:
+            raise ValueError(f"smoke_case {smoke_case!r} has no completion order {smoke_order!r}")
+        smoke_digest = smoke_drive.input_digest(smoke_order)
+        smoke_runs = tuple(
+            MatchRunSpec(
+                case_id=smoke_drive.id,
+                order_id=smoke_order,
+                config=resolved.config.name,
+                model=resolved.config.model,
+                cli=resolved.config.cli,
+                effort=resolved.config.effort,
+                repeat=0,
+                input_digest=smoke_digest,
+                family=resolved.family,
+                source_config=resolved.source_config,
+                effort_binding=resolved.effort_binding,
+                gold_wake_count=smoke_drive.gold_wake_count,
+                max_wakes=smoke_drive.max_wakes,
+                max_wall_seconds=PER_RUN_MAX_WALL_SECONDS,
+                arm=resolved.arm,
+            )
+            for resolved in plan.resolved_targets
+        )
     extra_smoke_runs = len(smoke_runs)
     arm_count = len(plan.configs)
     judge_report = plan.judge_limit_report()
@@ -2184,3 +2264,55 @@ def build_staged_pilot_plan(
         extra_smoke_runs=extra_smoke_runs,
         accounting_notes=tuple(notes_list),
     )
+
+
+def validate_drive_plan(
+    cases: Iterable[DriveCase],
+    *,
+    configs: Iterable[str] = TARGET_CONFIGS,
+    repeats: int = PRICED_PILOT_REPEATS,
+    staged: bool = False,
+    require_full_pilot: bool = True,
+    models_file: Path = eval_run.MODELS_FILE,
+    profiles_file: Path = PROFILES_FILE,
+    max_judge_calls: int = MAX_MATCHED_JUDGE_CALLS,
+) -> tuple[MatchPlan | None, StagedPilotPlan | None, list[str]]:
+    """Shared offline validation for ``validate``, ``plan``, ``plan --staged``, and ``budget``."""
+    case_list = tuple(cases)
+    errors = [err for case in case_list for err in case.validate()]
+    plan: MatchPlan | None = None
+    staged_plan: StagedPilotPlan | None = None
+
+    try:
+        plan = build_match_plan(
+            case_list,
+            configs=configs,
+            repeats=repeats,
+            models_file=models_file,
+            profiles_file=profiles_file,
+        )
+    except (ValueError, KeyError) as exc:
+        errors.append(str(exc))
+        return None, None, list(dict.fromkeys(errors))
+
+    errors.extend(plan.verify_priced_protocol(require_full_pilot=require_full_pilot, max_judge_calls=max_judge_calls))
+    if staged or repeats == PRICED_PILOT_REPEATS:
+        try:
+            staged_plan = build_staged_pilot_plan(
+                case_list,
+                configs=configs,
+                repeats=repeats,
+                models_file=models_file,
+                profiles_file=profiles_file,
+            )
+        except (ValueError, KeyError) as exc:
+            errors.append(str(exc))
+        else:
+            errors.extend(
+                staged_plan.verify_staged_plan(
+                    require_full_pilot=require_full_pilot,
+                    max_judge_calls=max_judge_calls,
+                )
+            )
+    return plan, staged_plan, list(dict.fromkeys(errors))
+

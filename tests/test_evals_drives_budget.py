@@ -264,7 +264,7 @@ def test_budget_gate_respects_existing_judge_limits_and_never_silently_expands()
     with pytest.raises(ValueError, match="MAX_MATCHED_JUDGE_CALLS=48"):
         PilotBudgetGate(staged.match_plan.arm_keys, max_judge_calls=64)
 
-    # Even with tiny dollar costs ($10/arm -> well under $1,250), group 7/8 is refused on judge_limit_exceeded (56 > 48)
+    # On the unscoreable 4-case plan (64 judge calls > 48 max), refuse BEFORE ANY SPEND with shortfall (no greedy 6/8)
     cheap_smoke = uniform_estimates(run_usd=5.0, judge_usd=0.0, retry_usd=1.0)
     cheap_group = uniform_estimates(run_usd=10.0, judge_usd=2.0, retry_usd=2.0)
     result = evaluate_staged_pilot_budget(
@@ -279,16 +279,28 @@ def test_budget_gate_respects_existing_judge_limits_and_never_silently_expands()
     assert result["status"] == "incomplete"
     assert result["complete"] is False
     assert result["judge_limit_compatible"] is False
-    assert result["committed_judge_calls"] == 48
+    assert result["judge_limit"]["compatible"] is False
+    assert result["committed_judge_calls"] == 0
     assert result["max_judge_calls"] == 48
-    assert len(result["admitted_groups"]) == 6
+    assert result["spent_usd"] == 0.0
+    assert result["committed_usd"] == 0.0
+    assert result["admitted_groups"] == []
     assert len(result["refused_groups"]) == 1
     assert result["refused_groups"][0]["reasons"] == ["judge_limit_exceeded"]
+    assert result["shortfall"] == {
+        "judge_calls": 16,
+        "scored_runs": 8,
+        "matched_groups": 2,
+        "planned_matched_groups": 8,
+        "max_compatible_matched_groups": 6,
+        "required_judge_calls": 64,
+        "max_judge_calls": 48,
+        "extra_reserved_judge_calls": 0,
+    }
     assert result["arms_dropped"] == []
-    assert result["spent_usd"] < 1250.0
     assert result["live_execution_authorized"] is False
 
-    # And a 3-case 4-arm 2-repeat cohort (6 matched groups = 24 runs = 48 judge calls) CAN complete cleanly under $1,250
+    # And a compatible explicit 3-case 4-arm 2-repeat cohort (6 matched groups = 24 runs = 48 judge calls) completes
     staged_3 = build_staged_pilot_plan(cases[:3])
     result_3 = evaluate_staged_pilot_budget(
         staged_3,
@@ -302,6 +314,8 @@ def test_budget_gate_respects_existing_judge_limits_and_never_silently_expands()
     assert result_3["status"] == "complete"
     assert result_3["complete"] is True
     assert result_3["judge_limit_compatible"] is True
+    assert result_3["judge_limit"]["compatible"] is True
+    assert result_3["shortfall"] is None
     assert result_3["committed_judge_calls"] == 48
     assert len(result_3["admitted_groups"]) == 6
     assert result_3["refused_groups"] == []
@@ -357,9 +371,11 @@ def test_smoke_refusals_duplicate_groups_and_in_flight_reservations() -> None:
     assert "duplicate_group" in dup_dec.reasons
 
     # evaluate_staged_pilot_budget with in_flight_groups + extra_reservations holds worst-case reservations
-    g0, g1 = groups[0].group_id, groups[1].group_id
+    staged_3 = build_staged_pilot_plan(cases[:3])
+    groups_3 = staged_3.matched_groups()
+    g0, g1 = groups_3[0].group_id, groups_3[1].group_id
     inflight_res = evaluate_staged_pilot_budget(
-        staged,
+        staged_3,
         smoke_estimates=uniform_estimates(20.0, None, 5.0),
         group_estimates=uniform_estimates(80.0, 10.0, 10.0),  # $400/group
         smoke_actual=ActualSpend(smoke_usd=80.0, retries_usd=0.0),
@@ -375,9 +391,9 @@ def test_smoke_refusals_duplicate_groups_and_in_flight_reservations() -> None:
     assert "budget_ceiling_exceeded" in inflight_res["incomplete_reasons"]
     assert "outstanding_reservations" in inflight_res["incomplete_reasons"]
 
-    # Refused extra retry reservation stops admission before admitting any matched groups
+    # Refused extra retry reservation stops admission before admitting smoke or any matched groups
     bad_retry_res = evaluate_staged_pilot_budget(
-        staged,
+        staged_3,
         smoke_estimates=uniform_estimates(10.0, None, 2.0),
         group_estimates=uniform_estimates(20.0, 5.0, 5.0),
         smoke_actual=ActualSpend(smoke_usd=40.0),
@@ -385,6 +401,7 @@ def test_smoke_refusals_duplicate_groups_and_in_flight_reservations() -> None:
     )
     assert bad_retry_res["status"] == "incomplete"
     assert bad_retry_res["admitted_groups"] == []
+    assert bad_retry_res["spent_usd"] == 0.0
     assert "unknown_worst_case" in bad_retry_res["incomplete_reasons"]
 
 
@@ -392,7 +409,7 @@ def test_evals_run_drives_budget_cli_subcommand(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parent.parent
     run_py = repo_root / "evals" / "run.py"
 
-    def run_budget(*args: str) -> tuple[int, dict[str, Any]]:
+    def run_budget(*args: str) -> tuple[int, dict[str, Any], str]:
         proc = subprocess.run(
             [sys.executable, str(run_py), "drives", "budget", *args],
             cwd=repo_root,
@@ -401,16 +418,33 @@ def test_evals_run_drives_budget_cli_subcommand(tmp_path: Path) -> None:
             timeout=30,
             check=False,
         )
-        return proc.returncode, json.loads(proc.stdout)
+        return proc.returncode, json.loads(proc.stdout), proc.stderr
 
-    # Missing estimates -> refuses smoke as unknown_worst_case and reports incomplete (exit 1)
-    rc_empty, empty_payload = run_budget()
+    # Default 4-case plan (64 > 48 judge calls) refuses BEFORE ANY SPEND and reports shortfall
+    rc_default, default_payload, err_default = run_budget()
+    assert rc_default == 1
+    assert err_default == ""
+    assert default_payload["status"] == "incomplete"
+    assert default_payload["judge_limit_compatible"] is False
+    assert default_payload["judge_limit"]["compatible"] is False
+    assert default_payload["spent_usd"] == 0.0
+    assert default_payload["admitted_groups"] == []
+    assert "judge_limit_exceeded" in default_payload["incomplete_reasons"]
+    assert default_payload["shortfall"]["judge_calls"] == 16
+    assert default_payload["live_execution_authorized"] is False
+
+    # Compatible 3-case subset with missing estimates -> refuses smoke as unknown_worst_case (exit 1)
+    fit_cases = "failed-check-scoped-hold,mid-drive-correction,shared-ruling"
+    rc_empty, empty_payload, err_empty = run_budget("--cases", fit_cases)
     assert rc_empty == 1
+    assert err_empty == ""
     assert empty_payload["status"] == "incomplete"
+    assert empty_payload["judge_limit_compatible"] is True
+    assert empty_payload["judge_limit"]["compatible"] is True
     assert "unknown_worst_case" in empty_payload["incomplete_reasons"]
     assert empty_payload["live_execution_authorized"] is False
 
-    # Estimates that hit the $1,250 ceiling before judge limit -> refuses cleanly and reports incomplete
+    # Estimates on a compatible 3-case subset that hit the $1,250 ceiling -> refuses cleanly and reports incomplete
     est_path = tmp_path / "estimates.json"
     est_path.write_text(
         json.dumps(
@@ -429,8 +463,9 @@ def test_evals_run_drives_budget_cli_subcommand(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    rc_cap, cap_payload = run_budget("--estimates", str(est_path))
+    rc_cap, cap_payload, err_cap = run_budget("--cases", fit_cases, "--estimates", str(est_path))
     assert rc_cap == 1
+    assert err_cap == ""
     assert cap_payload["status"] == "incomplete"
     assert "budget_ceiling_exceeded" in cap_payload["incomplete_reasons"]
     assert len(cap_payload["admitted_groups"]) == 2  # $100 smoke + 2 x $405 = $910; 3rd = $1315 > $1250
@@ -439,7 +474,6 @@ def test_evals_run_drives_budget_cli_subcommand(tmp_path: Path) -> None:
 
     # Compatible 3-case cohort fitting both $1,250 and 48 judge calls exits 0 (complete)
     fit_path = tmp_path / "fit-3cases.json"
-    fit_cases = "failed-check-scoped-hold,mid-drive-correction,shared-ruling"
     fit_groups = [
         f"{cid}@{oid}:r{rep}"
         for rep, oid in ((1, "order-a"), (2, "order-b"))
@@ -458,39 +492,32 @@ def test_evals_run_drives_budget_cli_subcommand(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    rc_fit, fit_payload = run_budget("--cases", fit_cases, "--estimates", str(fit_path))
+    rc_fit, fit_payload, err_fit = run_budget("--cases", fit_cases, "--estimates", str(fit_path))
     assert rc_fit == 0
+    assert err_fit == ""
     assert fit_payload["status"] == "complete"
+    assert fit_payload["judge_limit_compatible"] is True
+    assert fit_payload["judge_limit"]["compatible"] is True
     assert fit_payload["committed_judge_calls"] == 48
     assert fit_payload["spent_usd"] == 640.0
     assert fit_payload["live_execution_authorized"] is False
 
-    # CLI drives budget rejects xhigh arm substitution and ceiling expansion above $1,250
-    bad_arm = subprocess.run(
-        [
-            sys.executable,
-            str(run_py),
-            "drives",
-            "budget",
-            "--configs",
-            "astra-medium,astra-xhigh,carbon-xhigh,fable-high",
-        ],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert bad_arm.returncode != 0
-    assert "expected priced effort" in bad_arm.stderr
+    # CLI drives budget rejects xhigh arm substitution and ceiling expansion with clean nonzero JSON (no traceback)
+    rc_arm, arm_payload, err_arm = run_budget("--configs", "astra-medium,astra-xhigh,carbon-xhigh,fable-high")
+    assert rc_arm == 1
+    assert err_arm == ""
+    assert arm_payload["ok"] is False
+    assert arm_payload["status"] == "incomplete"
+    assert any("expected priced effort" in e for e in arm_payload["errors"])
 
-    bad_ceiling = subprocess.run(
-        [sys.executable, str(run_py), "drives", "budget", "--ceiling", "1500"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert bad_ceiling.returncode != 0
-    assert "exceeds hard pilot ceiling" in bad_ceiling.stderr
+    rc_ceil, ceil_payload, err_ceil = run_budget("--ceiling", "2000")
+    assert rc_ceil == 1
+    assert err_ceil == ""
+    assert ceil_payload["ok"] is False
+    assert ceil_payload["status"] == "incomplete"
+    assert ceil_payload["complete"] is False
+    assert ceil_payload["ceiling_usd"] == 1250.0
+    assert ceil_payload["requested_ceiling_usd"] == 2000.0
+    assert ceil_payload["judge_limit_compatible"] is False
+    assert ceil_payload["judge_limit"]["compatible"] is False
+    assert any("exceeds hard pilot ceiling" in e for e in ceil_payload["errors"])
