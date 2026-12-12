@@ -551,13 +551,13 @@ def close_children(state: State, event: Event, task: Task, outcome: str, why: st
 def rework_or_fail(
     state: State, event: Event, node: Task, reason: str, failures: list[dict[str, Any]], *, reworkable: bool
 ) -> Result:
+    from . import drive
+
     if not isinstance(work := state.subjects.get(node.needs.get("work") or ""), Task):
         return complete_task(state, event, node, "rejected", why=reason)
     reworks, cap = int(work.needs.get("reworks", 0)), int(work.needs.get("max_rework", 2))
     hist = [*(work.needs.get("history") or ()), {"round": reworks, "node": node.id, "failures": failures}]
     if reworkable and reworks < cap:
-        from . import drive
-
         wn = {**work.needs, "reworks": reworks + 1, "failures": failures, "history": hist}
         state, effects = fence_task(state, event, work, needs=wn)
         state, more = drive.sync_work(state, event, state[work.id])

@@ -562,11 +562,21 @@ def sync_nodes(
     return (state.put(replace(state[work.id], needs=wn)) if wn != state[work.id].needs else state), effects, prev
 
 
+def sync_ask(state: State, aid: str) -> State:
+    if not isinstance(ask := state.subjects.get(aid), Ask) or not ask.open or ask.front is not None:
+        return state
+    run = state[ask.lane].run if ask.lane and ask.lane in state.subjects else None
+    on = reduce.waiting(state, ask) | ({run} if run else set())
+    return state.put(replace(ask, wait=until(*on) if on else OWNER))
+
+
 def sync_work(state: State, event: Event, work: Task) -> reduce.Result:
     kf = validate_fields(effective_fields(state, work), work.id, lambda *_: True)
     old_g = work_gate(work)
     state, effects, new_g = sync_nodes(state, event, work, kf, work.needs.get("limits"), fencing=True, force=True)
-    return (repoint_gate(state, work.id, old_g, new_g) if new_g != old_g else state), effects
+    if new_g != old_g:
+        state = repoint_gate(state, work.id, old_g, new_g)
+    return sync_ask(state, work.ask), effects
 
 
 def drive_asks(subjects: Mapping[str, Subject], lane_id: str) -> list[str]:
@@ -785,10 +795,7 @@ def apply_plan(state: State, event: Event, doc: Mapping[str, Any], *, fencing: b
     for old_g, (wid, new_g) in gate_changes.items():
         state = repoint_gate(state, wid, old_g, new_g)
     state, more = reduce.schedule(state, event)
-    if state[aid].open:
-        on_wait = reduce.waiting(state, state[aid]) | ({state[lane.id].run} if state[lane.id].run else set())
-        state = state.put(replace(state[aid], wait=until(*on_wait) if on_wait else OWNER))
-    return state, [*effects, *more]
+    return sync_ask(state, aid), [*effects, *more]
 
 
 @reduce.on("drive.started")
