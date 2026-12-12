@@ -2214,7 +2214,7 @@ async def test_release_rejects_mismatched_or_missing_stream_header_preserves_unk
     assert await run.release("9.2", eff, State().put(good_run, other_task, other_lost)) == (
         "host.released",
         "release-run-6",
-        {"host": "m-1", "workspace": "w-1"},
+        {"host": "m-1", "workspace": "w-1", "shared": True},
     )
     assert not (fakes / "cc-remote").exists()
 
