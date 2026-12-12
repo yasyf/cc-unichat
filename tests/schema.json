@@ -1176,6 +1176,10 @@
       "default": true,
       "type": "float | None"
     },
+    "handed": {
+      "default": true,
+      "type": "frozenset[str]"
+    },
     "held": {
       "default": true,
       "type": "Mapping[str, Any] | None"
@@ -1219,10 +1223,6 @@
     "read": {
       "default": true,
       "type": "int"
-    },
-    "released": {
-      "default": true,
-      "type": "frozenset[str]"
     },
     "result": {
       "default": true,
