@@ -17,9 +17,11 @@ from evals.drives import (
     ArmWorstCaseEstimate,
     MatchedGroup,
     PilotBudgetGate,
+    build_judge_limit_report,
     build_staged_pilot_plan,
     evaluate_staged_pilot_budget,
     load_drive_cases,
+    parse_budget_estimates_payload,
 )
 
 FOUR_ARMS: tuple[str, ...] = ("astra:medium", "astra:high", "carbon:high", "fable:high")
@@ -521,3 +523,599 @@ def test_evals_run_drives_budget_cli_subcommand(tmp_path: Path) -> None:
     assert ceil_payload["judge_limit_compatible"] is False
     assert ceil_payload["judge_limit"]["compatible"] is False
     assert any("exceeds hard pilot ceiling" in e for e in ceil_payload["errors"])
+
+
+def _run_drives_cli(*args: str) -> tuple[int, dict[str, Any], str]:
+    repo_root = Path(__file__).resolve().parent.parent
+    run_py = repo_root / "evals" / "run.py"
+    proc = subprocess.run(
+        [sys.executable, str(run_py), "drives", *args],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    return proc.returncode, json.loads(proc.stdout), proc.stderr
+
+
+def test_regression_1_rejects_empty_and_incomplete_actuals(tmp_path: Path) -> None:
+    cases = load_drive_cases()
+    staged_3 = build_staged_pilot_plan(cases[:3])
+    smoke = staged_3.smoke_group()
+    assert smoke is not None
+    groups = staged_3.matched_groups()
+
+    with pytest.raises(ValueError, match="non-empty mapping"):
+        ActualSpend.from_dict({})
+    with pytest.raises(ValueError, match="dollar field"):
+        ActualSpend.from_dict({"judge_calls": 8})
+    with pytest.raises(ValueError, match="unknown"):
+        ActualSpend.from_dict({"runs_usd": None, "judges_usd": 10.0})
+    with pytest.raises(ValueError, match="unknown fields"):
+        ActualSpend.from_dict({"runs_usd": 10.0, "bogus_usd": 5.0})
+
+    gate = PilotBudgetGate(
+        staged_3.match_plan.arm_keys,
+        planned_group_ids=[g.group_id for g in groups],
+        smoke_group_id=smoke.group_id,
+    )
+    assert gate.admit_smoke(smoke, uniform_estimates(10.0, None, 2.0)).admitted is True
+    with pytest.raises(ValueError, match="empty"):
+        gate.settle(smoke.group_id)
+    with pytest.raises(ValueError, match="incomplete smoke actual"):
+        gate.settle(smoke.group_id, retries_usd=2.0)
+    assert gate.reserved_usd == 48.0  # Reservation stays intact; never freed on invalid actual
+
+    gate.settle(smoke.group_id, smoke_usd=36.0, retries_usd=4.0)
+    assert gate.admit_group(groups[0], uniform_estimates(25.0, 5.0, 5.0)).admitted is True
+    with pytest.raises(ValueError, match="empty"):
+        gate.settle(groups[0].group_id)
+    with pytest.raises(ValueError, match="missing judges_usd"):
+        gate.settle(groups[0].group_id, runs_usd=80.0)
+    with pytest.raises(ValueError, match="missing runs_usd"):
+        gate.settle(groups[0].group_id, judges_usd=16.0)
+    assert gate.reserved_usd == 140.0
+    assert gate.committed_judge_calls == 8
+
+    assert gate.reserve_retry("retry-1", 30.0).admitted is True
+    with pytest.raises(ValueError, match="empty"):
+        gate.settle("retry-1")
+    with pytest.raises(ValueError, match="incomplete retry actual"):
+        gate.settle("retry-1", runs_usd=10.0)
+    assert gate.reserved_usd == 170.0
+
+    # evaluate_staged_pilot_budget rejects empty/incomplete/unknown actuals
+    cheap_smoke = uniform_estimates(10.0, None, 2.0)
+    cheap_group = uniform_estimates(25.0, 5.0, 5.0)
+    with pytest.raises(ValueError, match="empty"):
+        evaluate_staged_pilot_budget(
+            staged_3,
+            smoke_estimates=cheap_smoke,
+            group_estimates=cheap_group,
+            smoke_actual=ActualSpend(),
+        )
+    with pytest.raises(ValueError, match="missing judges_usd"):
+        evaluate_staged_pilot_budget(
+            staged_3,
+            smoke_estimates=cheap_smoke,
+            group_estimates=cheap_group,
+            smoke_actual=ActualSpend(smoke_usd=36.0, retries_usd=4.0),
+            group_actuals={groups[0].group_id: ActualSpend(runs_usd=80.0)},
+        )
+    with pytest.raises(ValueError, match="unknown group_actuals"):
+        evaluate_staged_pilot_budget(
+            staged_3,
+            smoke_estimates=cheap_smoke,
+            group_estimates=cheap_group,
+            smoke_actual=ActualSpend(smoke_usd=36.0, retries_usd=4.0),
+            group_actuals={"no-such-group@order-a:r1": ActualSpend(runs_usd=80.0, judges_usd=16.0)},
+        )
+
+    # CLI drives budget emits clean nonzero JSON refusal on empty or incomplete actuals
+    fit_cases = "failed-check-scoped-hold,mid-drive-correction,shared-ruling"
+    for bad_payload, expected_err in (
+        (
+            {
+                "smoke": {arm: {"run_usd": 10.0, "judge_usd": 0.0, "retry_usd": 2.0} for arm in FOUR_ARMS},
+                "smoke_actual": {},
+            },
+            "non-empty mapping",
+        ),
+        (
+            {
+                "smoke": {arm: {"run_usd": 10.0, "judge_usd": 0.0, "retry_usd": 2.0} for arm in FOUR_ARMS},
+                "smoke_actual": {"smoke_usd": 36.0, "retries_usd": 4.0},
+                "default_group": {arm: {"run_usd": 25.0, "judge_usd": 5.0, "retry_usd": 5.0} for arm in FOUR_ARMS},
+                "group_actuals": {groups[0].group_id: {"runs_usd": 80.0}},
+            },
+            "missing judges_usd",
+        ),
+    ):
+        p = tmp_path / f"bad-{expected_err.replace(' ', '_')}.json"
+        p.write_text(json.dumps(bad_payload), encoding="utf-8")
+        rc, out, stderr = _run_drives_cli("budget", "--cases", fit_cases, "--estimates", str(p))
+        assert rc == 1
+        assert stderr == ""
+        assert out["ok"] is False
+        assert out["status"] == "incomplete"
+        assert any(expected_err in e for e in out["errors"])
+
+
+def test_regression_2_rejects_duplicate_ids_across_all_reservations_incl_retry_vs_future_group() -> None:
+    cases = load_drive_cases()
+    staged_3 = build_staged_pilot_plan(cases[:3])
+    smoke = staged_3.smoke_group()
+    assert smoke is not None
+    groups = staged_3.matched_groups()
+    future_gid = groups[-1].group_id
+
+    # Retry colliding with a future planned group is refused BEFORE any spend
+    res_future = evaluate_staged_pilot_budget(
+        staged_3,
+        smoke_estimates=uniform_estimates(10.0, None, 2.0),
+        group_estimates=uniform_estimates(25.0, 5.0, 5.0),
+        smoke_actual=ActualSpend(smoke_usd=36.0, retries_usd=4.0),
+        extra_reservations=[(future_gid, 50.0, 0)],
+    )
+    assert res_future["status"] == "incomplete"
+    assert res_future["spent_usd"] == 0.0
+    assert res_future["admitted_groups"] == []
+    assert "duplicate_reservation" in res_future["incomplete_reasons"]
+
+    # Retry colliding with smoke group id or duplicate retry ids is also refused
+    for extras in ([(smoke.group_id, 50.0, 0)], [("retry-dup", 50.0, 0), ("retry-dup", 50.0, 0)]):
+        res_dup = evaluate_staged_pilot_budget(
+            staged_3,
+            smoke_estimates=uniform_estimates(10.0, None, 2.0),
+            group_estimates=uniform_estimates(25.0, 5.0, 5.0),
+            extra_reservations=extras,
+        )
+        assert res_dup["status"] == "incomplete"
+        assert res_dup["admitted_groups"] == []
+        assert "duplicate_reservation" in res_dup["incomplete_reasons"]
+
+    # Even without planned_group_ids, PilotBudgetGate never allows admit_group to overwrite an active retry
+    gate = PilotBudgetGate(staged_3.match_plan.arm_keys)
+    assert gate.reserve_retry(groups[0].group_id, 75.0, judge_calls=2).admitted is True
+    collide_dec = gate.admit_group(groups[0], uniform_estimates(25.0, 5.0, 5.0))
+    assert collide_dec.admitted is False
+    assert "duplicate_reservation" in collide_dec.reasons
+    assert gate.reserved_usd == 75.0
+    assert gate.committed_judge_calls == 2
+
+    # Settled retry id or settled group id cannot be reused
+    gate.settle(groups[0].group_id, retries_usd=60.0)
+    reuse_retry = gate.reserve_retry(groups[0].group_id, 20.0)
+    assert reuse_retry.admitted is False
+    assert "duplicate_reservation" in reuse_retry.reasons
+
+
+def test_regression_3_rejects_unknown_and_duplicate_in_flight_groups(tmp_path: Path) -> None:
+    cases = load_drive_cases()
+    staged_3 = build_staged_pilot_plan(cases[:3])
+    g0 = staged_3.matched_groups()[0].group_id
+
+    with pytest.raises(ValueError, match="unknown in_flight_groups"):
+        evaluate_staged_pilot_budget(
+            staged_3,
+            smoke_estimates=uniform_estimates(10.0, None, 2.0),
+            group_estimates=uniform_estimates(25.0, 5.0, 5.0),
+            in_flight_groups=["nonexistent-case@order-a:r1"],
+        )
+    with pytest.raises(ValueError, match="duplicate entries in in_flight_groups"):
+        evaluate_staged_pilot_budget(
+            staged_3,
+            smoke_estimates=uniform_estimates(10.0, None, 2.0),
+            group_estimates=uniform_estimates(25.0, 5.0, 5.0),
+            in_flight_groups=[g0, g0],
+        )
+    with pytest.raises(ValueError, match="list of group ids"):
+        parse_budget_estimates_payload({"in_flight_groups": g0})
+
+    p = tmp_path / "unknown-inflight.json"
+    p.write_text(
+        json.dumps(
+            {
+                "smoke": {arm: {"run_usd": 10.0, "judge_usd": 0.0, "retry_usd": 2.0} for arm in FOUR_ARMS},
+                "default_group": {arm: {"run_usd": 25.0, "judge_usd": 5.0, "retry_usd": 5.0} for arm in FOUR_ARMS},
+                "in_flight_groups": ["typo-group@order-a:r1"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    fit_cases = "failed-check-scoped-hold,mid-drive-correction,shared-ruling"
+    rc, out, stderr = _run_drives_cli("budget", "--cases", fit_cases, "--estimates", str(p))
+    assert rc == 1
+    assert stderr == ""
+    assert out["ok"] is False
+    assert out["status"] == "incomplete"
+    assert any("unknown in_flight_groups" in e for e in out["errors"])
+
+
+def test_regression_4_rejects_missing_or_empty_reservation_ids(tmp_path: Path) -> None:
+    cases = load_drive_cases()
+    staged_3 = build_staged_pilot_plan(cases[:3])
+
+    for bad_extras in (
+        [{"worst_case_usd": 900.0, "judge_calls": 0}],
+        [{"reservation_id": "", "worst_case_usd": 900.0, "judge_calls": 0}],
+        [{"reservation_id": "   ", "worst_case_usd": 900.0, "judge_calls": 0}],
+        [{"reservation_id": " padded ", "worst_case_usd": 900.0, "judge_calls": 0}],
+        [{"reservation_id": None, "worst_case_usd": 900.0, "judge_calls": 0}],
+        ["not-an-object"],
+    ):
+        with pytest.raises(ValueError):
+            parse_budget_estimates_payload({"extra_reservations": bad_extras})
+
+    gate = PilotBudgetGate(staged_3.match_plan.arm_keys)
+    with pytest.raises(ValueError, match="non-empty trimmed string"):
+        gate.reserve_retry("", 100.0)
+    with pytest.raises(ValueError, match="non-empty trimmed string"):
+        evaluate_staged_pilot_budget(
+            staged_3,
+            smoke_estimates=uniform_estimates(10.0, None, 2.0),
+            group_estimates=uniform_estimates(25.0, 5.0, 5.0),
+            extra_reservations=[("", 900.0, 0)],
+        )
+
+    p = tmp_path / "missing-res-id.json"
+    p.write_text(
+        json.dumps(
+            {
+                "smoke": {arm: {"run_usd": 10.0, "judge_usd": 0.0, "retry_usd": 2.0} for arm in FOUR_ARMS},
+                "default_group": {arm: {"run_usd": 25.0, "judge_usd": 5.0, "retry_usd": 5.0} for arm in FOUR_ARMS},
+                "extra_reservations": [{"worst_case_usd": 900.0, "judge_calls": 0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    fit_cases = "failed-check-scoped-hold,mid-drive-correction,shared-ruling"
+    rc, out, stderr = _run_drives_cli("budget", "--cases", fit_cases, "--estimates", str(p))
+    assert rc == 1
+    assert stderr == ""
+    assert out["ok"] is False
+    assert any("reservation_id" in e for e in out["errors"])
+
+
+def test_regression_5_counts_all_existing_obligations_before_admission_including_later_groups() -> None:
+    cases = load_drive_cases()
+    staged_3 = build_staged_pilot_plan(cases[:3])
+    groups = staged_3.matched_groups()
+    g0, g1, g_last = groups[0].group_id, groups[1].group_id, groups[-1].group_id
+
+    # Last group (g_last, $400) is ALREADY in-flight + $100 retry = $500 existing obligation BEFORE smoke/g0/g1
+    res_later = evaluate_staged_pilot_budget(
+        staged_3,
+        smoke_estimates=uniform_estimates(20.0, None, 5.0),  # $100
+        group_estimates=uniform_estimates(80.0, 10.0, 10.0),  # $400/group
+        smoke_actual=ActualSpend(smoke_usd=80.0, retries_usd=0.0),
+        in_flight_groups=[g_last],
+        extra_reservations=[("retry-existing", 100.0, 0)],
+    )
+    # Existing $100 retry + $400 g_last = $500; smoke settles $80 -> $580; g0 ($400) -> $980; g1 ($400) -> $1380 REFUSED
+    assert res_later["status"] == "incomplete"
+    assert res_later["admitted_groups"] == [g_last, g0]
+    assert g1 not in res_later["admitted_groups"]
+    assert res_later["committed_usd"] == 980.0
+    assert res_later["reserved_usd"] == 900.0
+    assert {r["reservation_id"] for r in res_later["outstanding_reservations"]} == {
+        "retry-existing",
+        g_last,
+        g0,
+    }
+    assert "budget_ceiling_exceeded" in res_later["incomplete_reasons"]
+
+    # Large existing obligations ($300 retry + $900 later in-flight group = $1200) refuse even smoke ($100 -> $1300)
+    res_block_smoke = evaluate_staged_pilot_budget(
+        staged_3,
+        smoke_estimates=uniform_estimates(20.0, None, 5.0),  # $100
+        group_estimates=uniform_estimates(200.0, 15.0, 10.0),  # $900/group
+        in_flight_groups=[g_last],
+        extra_reservations=[("retry-big", 300.0, 0)],
+    )
+    assert res_block_smoke["status"] == "incomplete"
+    assert res_block_smoke["spent_usd"] == 0.0
+    assert res_block_smoke["reserved_usd"] == 1200.0
+    assert res_block_smoke["admitted_groups"] == [g_last]
+    assert "budget_ceiling_exceeded" in res_block_smoke["incomplete_reasons"]
+
+    # Out-of-order settled later group ($1000 actual) is counted before admitting unsettled g0 ($400)
+    res_out_of_order = evaluate_staged_pilot_budget(
+        staged_3,
+        smoke_estimates=uniform_estimates(20.0, None, 5.0),
+        group_estimates=uniform_estimates(80.0, 10.0, 10.0),
+        smoke_actual=ActualSpend(smoke_usd=80.0, retries_usd=0.0),
+        group_actuals={g_last: ActualSpend(runs_usd=900.0, judges_usd=100.0, retries_usd=0.0)},
+    )
+    assert res_out_of_order["status"] == "incomplete"
+    assert res_out_of_order["spent_usd"] == 1080.0
+    assert res_out_of_order["admitted_groups"] == [g_last]
+    assert g0 not in res_out_of_order["admitted_groups"]
+    assert "budget_ceiling_exceeded" in res_out_of_order["incomplete_reasons"]
+
+
+def test_regression_6_never_frees_missing_judge_calls_and_requires_two_judges_per_scored_run(
+    tmp_path: Path,
+) -> None:
+    cases = load_drive_cases()
+    staged_3 = build_staged_pilot_plan(cases[:3])
+    groups = staged_3.matched_groups()
+
+    # Cannot weaken dual-judge scoring to 1 judge per scored run
+    with pytest.raises(ValueError, match="2 judges per scored run"):
+        PilotBudgetGate(staged_3.match_plan.arm_keys, judge_slots=1)
+    with pytest.raises(ValueError, match="2 judges per scored run"):
+        build_judge_limit_report(scored_runs=24, arm_count=4, judge_slots=1)
+
+    # Settling a 4-arm scored group with < 8 judge calls is rejected and NEVER frees missing judge calls as savings
+    gate = PilotBudgetGate(staged_3.match_plan.arm_keys, planned_group_ids=[g.group_id for g in groups])
+    assert gate.admit_group(groups[0], uniform_estimates(25.0, 5.0, 5.0)).admitted is True
+    assert gate.committed_judge_calls == 8
+    for bad_calls in (0, 4, 7):
+        with pytest.raises(ValueError, match="never freed as savings"):
+            gate.settle(groups[0].group_id, runs_usd=80.0, judges_usd=16.0, retries_usd=4.0, judge_calls=bad_calls)
+        assert gate.committed_judge_calls == 8
+        assert groups[0].group_id not in gate.settled_groups
+        assert gate.report()["status"] == "incomplete"
+
+    # evaluate_staged_pilot_budget and CLI drives budget also reject under-judged actuals
+    with pytest.raises(ValueError, match="never freed as savings"):
+        evaluate_staged_pilot_budget(
+            staged_3,
+            smoke_estimates=uniform_estimates(10.0, None, 2.0),
+            group_estimates=uniform_estimates(25.0, 5.0, 5.0),
+            smoke_actual=ActualSpend(smoke_usd=36.0, retries_usd=4.0),
+            group_actuals={
+                g.group_id: ActualSpend(runs_usd=80.0, judges_usd=16.0, retries_usd=4.0, judge_calls=4)
+                for g in groups
+            },
+        )
+
+    p = tmp_path / "under-judged.json"
+    p.write_text(
+        json.dumps(
+            {
+                "smoke": {arm: {"run_usd": 10.0, "judge_usd": 0.0, "retry_usd": 2.0} for arm in FOUR_ARMS},
+                "smoke_actual": {"smoke_usd": 36.0, "retries_usd": 4.0},
+                "default_group": {arm: {"run_usd": 25.0, "judge_usd": 5.0, "retry_usd": 5.0} for arm in FOUR_ARMS},
+                "group_actuals": {
+                    groups[0].group_id: {"runs_usd": 80.0, "judges_usd": 16.0, "retries_usd": 4.0, "judge_calls": 0}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    fit_cases = "failed-check-scoped-hold,mid-drive-correction,shared-ruling"
+    rc, out, stderr = _run_drives_cli("budget", "--cases", fit_cases, "--estimates", str(p))
+    assert rc == 1
+    assert stderr == ""
+    assert out["ok"] is False
+    assert any("never freed as savings" in e for e in out["errors"])
+
+
+def test_regression_7_rechecks_1250_and_48_calls_at_settlement_including_final_overages() -> None:
+    cases = load_drive_cases()
+    staged_3 = build_staged_pilot_plan(cases[:3])
+    groups = staged_3.matched_groups()
+
+    # Final group dollar overage ($50 smoke + 5 x $200 + final $350 = $1400 > $1250): retains true overage, incomplete
+    final_usd_actuals = {
+        g.group_id: ActualSpend(runs_usd=160.0, judges_usd=30.0, retries_usd=10.0) for g in groups[:-1]
+    }
+    final_usd_actuals[groups[-1].group_id] = ActualSpend(runs_usd=280.0, judges_usd=50.0, retries_usd=20.0)
+    res_usd_over = evaluate_staged_pilot_budget(
+        staged_3,
+        smoke_estimates=uniform_estimates(10.0, None, 2.5),  # $50
+        group_estimates=uniform_estimates(35.0, 10.0, 5.0),  # $200/group -> fits $1050 + $200 = $1250 on final group
+        smoke_actual=ActualSpend(smoke_usd=45.0, retries_usd=5.0),
+        group_actuals=final_usd_actuals,
+    )
+    assert res_usd_over["status"] == "incomplete"
+    assert res_usd_over["complete"] is False
+    assert res_usd_over["spent_usd"] == 1400.0
+    assert res_usd_over["committed_usd"] == 1400.0
+    assert res_usd_over["remaining_usd"] == -150.0
+    assert "budget_ceiling_exceeded" in res_usd_over["incomplete_reasons"]
+    assert res_usd_over["judge_limit_compatible"] is True
+    assert res_usd_over["judge_limit"]["compatible"] is True
+
+    # Final group judge-call overage (5 x 8 + final 12 = 52 > 48): retains 52 calls, reports incomplete & nested False
+    final_judge_actuals = {
+        g.group_id: ActualSpend(runs_usd=80.0, judges_usd=16.0, retries_usd=4.0, judge_calls=8) for g in groups[:-1]
+    }
+    final_judge_actuals[groups[-1].group_id] = ActualSpend(
+        runs_usd=80.0, judges_usd=24.0, retries_usd=4.0, judge_calls=12
+    )
+    res_judge_over = evaluate_staged_pilot_budget(
+        staged_3,
+        smoke_estimates=uniform_estimates(10.0, None, 2.0),
+        group_estimates=uniform_estimates(25.0, 5.0, 5.0),
+        smoke_actual=ActualSpend(smoke_usd=36.0, retries_usd=4.0),
+        group_actuals=final_judge_actuals,
+    )
+    assert res_judge_over["status"] == "incomplete"
+    assert res_judge_over["complete"] is False
+    assert res_judge_over["settled_judge_calls"] == 52
+    assert res_judge_over["committed_judge_calls"] == 52
+    assert "judge_limit_exceeded" in res_judge_over["incomplete_reasons"]
+    assert res_judge_over["judge_limit_compatible"] is False
+    assert res_judge_over["judge_limit"]["compatible"] is False
+    assert res_judge_over["judge_limit"]["required_judge_calls"] == 52
+    assert res_judge_over["judge_limit"]["excess_judge_calls"] == 4
+    assert res_judge_over["shortfall"]["judge_calls"] == 4
+
+    # Mid-run settlement overage stops admitting remaining groups and blocks even $0 / 0-call follow-up reservations
+    gate = PilotBudgetGate(staged_3.match_plan.arm_keys, planned_group_ids=[g.group_id for g in groups])
+    assert gate.admit_group(groups[0], uniform_estimates(25.0, 5.0, 5.0)).admitted is True
+    gate.settle(groups[0].group_id, runs_usd=1000.0, judges_usd=300.0, retries_usd=0.0, judge_calls=50)
+    assert gate.spent_usd == 1300.0
+    assert gate.committed_judge_calls == 50
+    zero_retry = gate.reserve_retry("retry-zero", 0.0, judge_calls=0)
+    assert zero_retry.admitted is False
+    assert "budget_ceiling_exceeded" in zero_retry.reasons
+    assert "judge_limit_exceeded" in zero_retry.reasons
+    rep = gate.report()
+    assert rep["status"] == "incomplete"
+    assert rep["judge_limit_compatible"] is False
+
+
+def test_regression_8_cli_plan_staged_budget_and_validate_agree_with_clean_json_refusals(tmp_path: Path) -> None:
+    # 1. Default 4-case cohort: validate, plan, plan --staged, and budget ALL refuse cleanly with compatible=False
+    for args in (["validate"], ["plan"], ["plan", "--staged"], ["budget"]):
+        rc, payload, stderr = _run_drives_cli(*args)
+        assert rc == 1, f"{args} should exit 1"
+        assert stderr == "", f"{args} should emit clean JSON without stderr traceback"
+        assert payload["judge_limit"]["compatible"] is False
+        assert payload["live_execution_authorized"] is False
+        if args == ["budget"]:
+            assert payload["judge_limit_compatible"] is False
+
+    # 2. Compatible explicit 3-case subsets (BOTH with and without shared-ruling): ALL FOUR commands agree & exit 0
+    for subset in (
+        "failed-check-scoped-hold,mid-drive-correction,shared-ruling",
+        "failed-check-scoped-hold,mid-drive-correction,twelve-questions",
+    ):
+        subset_groups = [
+            f"{cid}@{oid}:r{rep}"
+            for rep, oid in ((1, "order-a"), (2, "order-b"))
+            for cid in subset.split(",")
+        ]
+        fit_file = tmp_path / f"fit-{len(subset_groups)}-{subset.split(',')[2]}.json"
+        fit_file.write_text(
+            json.dumps(
+                {
+                    "smoke": {arm: {"run_usd": 10.0, "judge_usd": 0.0, "retry_usd": 2.0} for arm in FOUR_ARMS},
+                    "smoke_actual": {"smoke_usd": 36.0, "retries_usd": 4.0},
+                    "default_group": {arm: {"run_usd": 25.0, "judge_usd": 5.0, "retry_usd": 5.0} for arm in FOUR_ARMS},
+                    "group_actuals": {
+                        gid: {"runs_usd": 80.0, "judges_usd": 16.0, "retries_usd": 4.0} for gid in subset_groups
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        for args in (
+            ["validate", "--cases", subset],
+            ["plan", "--cases", subset],
+            ["plan", "--staged", "--cases", subset],
+            ["budget", "--cases", subset, "--estimates", str(fit_file)],
+        ):
+            rc, payload, stderr = _run_drives_cli(*args)
+            assert rc == 0, f"{args} failed: {payload}"
+            assert stderr == ""
+            assert payload["judge_limit"]["compatible"] is True
+            assert payload["live_execution_authorized"] is False
+            if args[0] == "validate":
+                assert payload["ok"] is True
+                assert payload["staged_summary"]["judge_limit_compatible"] is True
+                assert payload["staged_summary"]["judge_limit"]["compatible"] is True
+            if args[0] == "budget":
+                assert payload["status"] == "complete"
+                assert payload["judge_limit_compatible"] is True
+
+    # 3. Clean nonzero JSON refusals for --ceiling 2000 (and 0 / -1 / nan), bad configs, and unknown cases
+    for bad_args in (
+        ["budget", "--ceiling", "2000"],
+        ["budget", "--cases", "failed-check-scoped-hold,mid-drive-correction,shared-ruling", "--ceiling", "2000"],
+        ["budget", "--ceiling", "0"],
+        ["budget", "--ceiling", "-5"],
+        ["budget", "--ceiling", "nan"],
+        ["validate", "--cases", "does-not-exist"],
+        ["plan", "--cases", "does-not-exist"],
+        ["plan", "--staged", "--cases", "does-not-exist"],
+        ["budget", "--cases", "does-not-exist"],
+        ["plan", "--staged", "--repeat", "1"],
+    ):
+        rc, payload, stderr = _run_drives_cli(*bad_args)
+        assert rc == 1, f"{bad_args} should exit 1"
+        assert stderr == "", f"{bad_args} emitted stderr: {stderr}"
+        assert payload["ok"] is False
+        assert payload["live_execution_authorized"] is False
+        assert payload["errors"]
+        if bad_args[0] == "budget" and payload["judge_limit"] is not None:
+            assert payload["judge_limit_compatible"] == payload["judge_limit"]["compatible"]
+
+    # 4. Budget with extra retry judge calls (48 + 4 = 52 > 48): top-level and nested judge_limit.compatible both False
+    retry_judge_file = tmp_path / "retry-judge-over.json"
+    retry_judge_file.write_text(
+        json.dumps(
+            {
+                "smoke": {arm: {"run_usd": 10.0, "judge_usd": 0.0, "retry_usd": 2.0} for arm in FOUR_ARMS},
+                "default_group": {arm: {"run_usd": 25.0, "judge_usd": 5.0, "retry_usd": 5.0} for arm in FOUR_ARMS},
+                "extra_reservations": [{"reservation_id": "retry-j1", "worst_case_usd": 20.0, "judge_calls": 4}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_rj, rj_payload, err_rj = _run_drives_cli(
+        "budget",
+        "--cases",
+        "failed-check-scoped-hold,mid-drive-correction,shared-ruling",
+        "--estimates",
+        str(retry_judge_file),
+    )
+    assert rc_rj == 1
+    assert err_rj == ""
+    assert rj_payload["status"] == "incomplete"
+    assert rj_payload["spent_usd"] == 0.0
+    assert rj_payload["admitted_groups"] == []
+    assert rj_payload["judge_limit_compatible"] is False
+    assert rj_payload["judge_limit"]["compatible"] is False
+    assert rj_payload["judge_limit"]["required_judge_calls"] == 52
+    assert rj_payload["shortfall"]["judge_calls"] == 4
+
+
+def test_regression_9_no_greedy_six_of_eight_admission_refuses_before_spend_with_shortfall() -> None:
+    cases = load_drive_cases()
+    staged_4 = build_staged_pilot_plan(cases)
+    cheap_smoke = uniform_estimates(run_usd=5.0, judge_usd=0.0, retry_usd=1.0)
+    cheap_group = uniform_estimates(run_usd=10.0, judge_usd=2.0, retry_usd=2.0)
+
+    # Full 4-case cohort needs 64 judge calls > 48 max: refuse BEFORE any spend, report shortfall, never drop cases
+    res_4 = evaluate_staged_pilot_budget(
+        staged_4,
+        smoke_estimates=cheap_smoke,
+        group_estimates=cheap_group,
+        smoke_actual=ActualSpend(smoke_usd=18.0, retries_usd=2.0),
+        group_actuals={
+            g.group_id: ActualSpend(runs_usd=32.0, judges_usd=8.0, retries_usd=0.0) for g in staged_4.matched_groups()
+        },
+    )
+    assert res_4["status"] == "incomplete"
+    assert res_4["complete"] is False
+    assert res_4["spent_usd"] == 0.0
+    assert res_4["reserved_usd"] == 0.0
+    assert res_4["committed_usd"] == 0.0
+    assert res_4["committed_judge_calls"] == 0
+    assert res_4["admitted_groups"] == []
+    assert len(res_4["unadmitted_planned_groups"]) == 8
+    assert res_4["judge_limit_compatible"] is False
+    assert res_4["judge_limit"]["compatible"] is False
+    assert res_4["shortfall"]["judge_calls"] == 16
+    assert res_4["shortfall"]["matched_groups"] == 2
+    assert res_4["shortfall"]["max_compatible_matched_groups"] == 6
+    assert res_4["arms_dropped"] == []
+    assert res_4["live_execution_authorized"] is False
+
+    # Compatible explicit 1-case, 2-case, and 3-case subsets remain preserved and complete cleanly
+    for subset_size in (1, 2, 3):
+        staged_sub = build_staged_pilot_plan(cases[:subset_size])
+        res_sub = evaluate_staged_pilot_budget(
+            staged_sub,
+            smoke_estimates=cheap_smoke,
+            group_estimates=cheap_group,
+            smoke_actual=ActualSpend(smoke_usd=18.0, retries_usd=2.0),
+            group_actuals={
+                g.group_id: ActualSpend(runs_usd=32.0, judges_usd=8.0, retries_usd=0.0)
+                for g in staged_sub.matched_groups()
+            },
+        )
+        assert res_sub["status"] == "complete"
+        assert res_sub["complete"] is True
+        assert res_sub["judge_limit_compatible"] is True
+        assert res_sub["judge_limit"]["compatible"] is True
+        assert res_sub["shortfall"] is None
+        assert len(res_sub["admitted_groups"]) == subset_size * 2
+        assert res_sub["committed_judge_calls"] == subset_size * 16
+

@@ -59,8 +59,8 @@ def _require_non_neg_int(value: Any, label: str) -> int:
 
 
 def _require_reservation_id(value: Any, label: str = "reservation_id") -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{label} must be a non-empty string, got {value!r}")
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        raise ValueError(f"{label} must be a non-empty trimmed string, got {value!r}")
     return value
 
 
