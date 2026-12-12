@@ -1247,3 +1247,60 @@ async def test_a_non_refusal_publish_failure_in_daemon_wakes_only_the_originatin
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+async def test_daemon_cancel_handles_direct_execute_unstarted_tasks_and_external_cancellation(tmp_path: Path) -> None:
+    started: list[str] = []
+    entered = asyncio.Event()
+    blocked = asyncio.Event()
+
+    async def direct_title(id: str, effect: Effect, state: State) -> Outcome:
+        started.append(f"title:{id}")
+        return "title.off", "daemon", {}
+
+    async def wait_follow(id: str, effect: Effect, state: State) -> Outcome:
+        started.append(f"follow:{id}")
+        entered.set()
+        await blocked.wait()
+        return "run.alive", effect.data["run"], {"offset": 0}
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {"title": direct_title, "run.follow": wait_follow})
+    try:
+        # 1. Direct daemon.execute with no outbox row still executes and logs its outcome.
+        await daemon.execute("1.0", Effect("title", {"about": "ask-1", "text": "Fix parser"}))
+        assert started == ["title:1.0"]
+        assert [ev.kind for ev in daemon.log.events()] == ["title.off"]
+
+        # 2. Cancelling an unstarted spawned task skips execution cleanly without breaking settle().
+        daemon.log.db.execute("insert into outbox values(?,?,?)", ("2.0", "run.follow", json.dumps({"run": "run-1"})))
+        daemon.log.db.commit()
+        daemon.spawn("2.0", Effect("run.follow", {"run": "run-1"}))
+        daemon.cancel({"2.0"})
+        await settle(daemon)
+        assert started == ["title:1.0"]
+        assert daemon.log.pending() == [] and daemon.cancelled == set()
+
+        # 3. Cancelling a suspended task aborts it immediately without breaking settle().
+        daemon.log.db.execute("insert into outbox values(?,?,?)", ("3.0", "run.follow", json.dumps({"run": "run-1"})))
+        daemon.log.db.commit()
+        daemon.spawn("3.0", Effect("run.follow", {"run": "run-1"}))
+        await asyncio.wait_for(entered.wait(), 1.0)
+        daemon.cancel({"3.0"})
+        await asyncio.wait_for(settle(daemon), 1.0)
+        assert started == ["title:1.0", "follow:3.0"]
+        assert daemon.log.pending() == [] and daemon.cancelled == set()
+
+        # 4. External cancellation of a non-cancelled task still propagates CancelledError.
+        entered.clear()
+        daemon.log.db.execute("insert into outbox values(?,?,?)", ("4.0", "run.follow", json.dumps({"run": "run-1"})))
+        daemon.log.db.commit()
+        daemon.spawn("4.0", Effect("run.follow", {"run": "run-1"}))
+        await asyncio.wait_for(entered.wait(), 1.0)
+        task = next(t for t in daemon.running if t.get_name() == "4.0")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
