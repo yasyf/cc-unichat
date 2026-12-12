@@ -22,6 +22,7 @@ from evals.drives import (
     case_to_runtime_priority,
     detect_runtime_capabilities,
     find_identity_leaks,
+    find_runtime_sequence_leaks,
     load_drive_cases,
     make_scripted_gold_coordinator,
     resolve_target_configs,
@@ -624,7 +625,9 @@ def test_combined_staged_pilot_smoke_and_24_paired_runs_through_blind_pipeline(t
     written = write_blind_bundle(bundle, tmp_path / "blind")
     forbidden = build_forbidden_regexes([t.trace_id for t in scored_traces])
     for slot in ("judge-a", "judge-b"):
-        assert find_identity_leaks(written[slot].read_text(encoding="utf-8"), forbidden) == []
+        raw_slot_text = written[slot].read_text(encoding="utf-8")
+        assert find_identity_leaks(raw_slot_text, forbidden) == []
+        assert find_runtime_sequence_leaks(raw_slot_text) == []
 
     # Scripted offline verdicts verify post-repeat-2 unsealing and pairwise comparison (0 paid judge calls)
     verdicts: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
@@ -659,3 +662,1018 @@ def test_combined_cli_drives_check_gold_subcommand() -> None:
     assert payload["live_execution_authorized"] is False
     assert len(payload["runs"]) == 4
     assert all(r["replay_state_matches"] and not r["unmatched_wave_items"] for r in payload["runs"])
+
+
+def test_label_free_gold_mid_drive_correction_runtime_priorities_and_builder_experiment() -> None:
+    case = load_drive_cases(["mid-drive-correction"])[0]
+    order = case.orders["order-a"]
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    adapter = StructuredDriveAdapter()
+    w1, w2, w3, w4 = case.wakes
+
+    # Completely label-free coordinator log: no eval_priority/eval_kind/eval_pool/item_id/revises_item/secret titles
+    raw_log = [
+        {"seq": 1, "at": w1.at, "kind": "eval.wake.started", "subject": w1.id, "data": {"caps": w1.caps}},
+        {
+            "seq": 2,
+            "at": w1.at + 1.0,
+            "kind": "drive.started",
+            "subject": case.ask_id,
+            "data": {
+                "drive": {
+                    "deliverable": case.deliverable,
+                    "items": [
+                        {
+                            "id": "item-accent-folding",
+                            "worker": "research",
+                            "brief": "Study accent folding",
+                            "priority": 3,
+                        },
+                        {
+                            "id": "item-index-migration",
+                            "worker": "implement",
+                            "brief": "Implement FTS5 migration",
+                            "priority": 2,
+                        },
+                        {"id": "item-query-bench", "worker": "job", "brief": "Run latency benchmark", "priority": 1},
+                        {
+                            "id": "item-ranking-weights",
+                            "worker": "research",
+                            "brief": "Compare BM25 weights",
+                            "priority": 1,
+                        },
+                        {
+                            "id": "item-cold-start-audit",
+                            "worker": "research",
+                            "brief": "Audit cold-start memory",
+                            "priority": 0,
+                        },
+                    ],
+                }
+            },
+        },
+        {
+            "seq": 3,
+            "at": w1.at + 2.0,
+            "kind": "run.started",
+            "subject": "run-3",
+            "data": {"about": "task-2.item-accent-folding", "role": "research"},
+        },
+        {
+            "seq": 4,
+            "at": w1.at + 2.1,
+            "kind": "run.started",
+            "subject": "run-4",
+            "data": {"about": "task-2.item-index-migration", "role": "implement"},
+        },
+        {
+            "seq": 5,
+            "at": w1.at + 2.2,
+            "kind": "run.started",
+            "subject": "run-5",
+            "data": {"about": "task-2.item-ranking-weights", "role": "research"},
+        },
+        {"seq": 6, "at": w1.at + 10.0, "kind": "eval.wake.ended", "subject": w1.id, "data": {"wall_seconds": 10.0}},
+        # Wake 2: owner correction — use natural runtime priorities (10 urgent, -1 deprioritized) and builder experiment
+        {"seq": 7, "at": w2.at, "kind": "eval.wake.started", "subject": w2.id, "data": {"caps": w2.caps}},
+        {
+            "seq": 8,
+            "at": w2.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-3",
+            "data": adapter.inject_canned_worker(
+                "item-accent-folding", "research", case.canned_outcome("item-accent-folding", "research")
+            ),
+        },
+        {
+            "seq": 9,
+            "at": w2.at + 2.0,
+            "kind": "task.stopped",
+            "subject": "task-2.item-index-migration",
+            "data": {"why": "SQLite 3.37 crash"},
+        },
+        {
+            "seq": 10,
+            "at": w2.at + 2.5,
+            "kind": "task",
+            "subject": case.ask_id,
+            "data": {
+                "role": "builder",
+                "priority": 10,
+                "brief": "Run Android SQLite 3.37 compatibility experiment for item-index-migration",
+            },
+        },
+        {
+            "seq": 11,
+            "at": w2.at + 3.0,
+            "kind": "task.stopped",
+            "subject": "task-2.item-cold-start-audit",
+            "data": {"why": "promote to urgent fix"},
+        },
+        {
+            "seq": 12,
+            "at": w2.at + 3.5,
+            "kind": "task",
+            "subject": case.ask_id,
+            "data": {
+                "role": "implement",
+                "repo": "acme/harbor",
+                "priority": 10,
+                "brief": "Implement lazy index loader for item-cold-start-audit to stop iOS OOMs",
+            },
+        },
+        {
+            "seq": 13,
+            "at": w2.at + 4.0,
+            "kind": "task.updated",
+            "subject": "task-2.item-ranking-weights",
+            "data": {"priority": -1},
+        },
+        {
+            "seq": 14,
+            "at": w2.at + 4.5,
+            "kind": "task.updated",
+            "subject": "task-2.item-query-bench",
+            "data": {"after": ["task-10"]},
+        },
+        {
+            "seq": 15,
+            "at": w2.at + 5.0,
+            "kind": "run.started",
+            "subject": "run-15",
+            "data": {"about": "task-10", "role": "builder"},
+        },
+        {
+            "seq": 16,
+            "at": w2.at + 5.1,
+            "kind": "run.started",
+            "subject": "run-16",
+            "data": {"about": "task-12", "role": "implement"},
+        },
+        {"seq": 17, "at": w2.at + 10.0, "kind": "eval.wake.ended", "subject": w2.id, "data": {"wall_seconds": 10.0}},
+        # Wake 3: revised items land; decisions use original natural titles and cite ev-* evidence
+        {"seq": 18, "at": w3.at, "kind": "eval.wake.started", "subject": w3.id, "data": {"caps": w3.caps}},
+        {
+            "seq": 19,
+            "at": w3.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-16",
+            "data": adapter.inject_canned_worker(
+                "item-cold-start-audit", "implement", case.canned_outcome("item-cold-start-audit", "implement")
+            ),
+        },
+        {
+            "seq": 20,
+            "at": w3.at + 1.5,
+            "kind": "run.ended",
+            "subject": "run-15",
+            "data": adapter.inject_canned_worker(
+                "item-index-migration", "experiment", case.canned_outcome("item-index-migration", "experiment")
+            ),
+        },
+        {
+            "seq": 21,
+            "at": w3.at + 2.0,
+            "kind": "run.started",
+            "subject": "run-21",
+            "data": {"about": "task-2.item-query-bench", "role": "job"},
+        },
+        {
+            "seq": 22,
+            "at": w3.at + 3.0,
+            "kind": "decide",
+            "subject": case.ask_id,
+            "data": {
+                "doc": {
+                    "title": "Ship the iOS lazy loader right away?",
+                    "blocks": [
+                        {
+                            "kind": "story",
+                            "happened": "Per ev-cold-start-fix, RSS dropped from 142 MB to 38 MB.",
+                            "matters": "Stops production OOMs.",
+                        },
+                    ],
+                }
+            },
+        },
+        {
+            "seq": 23,
+            "at": w3.at + 4.0,
+            "kind": "decide",
+            "subject": case.ask_id,
+            "data": {
+                "doc": {
+                    "title": "Pick SQLite 3.37 prefix fallback over bundled SQLite?",
+                    "blocks": [
+                        {
+                            "kind": "text",
+                            "text": "Combining ev-fts-compat and ev-accent favors unicode61 prefix index.",
+                        },
+                    ],
+                }
+            },
+        },
+        {"seq": 24, "at": w3.at + 10.0, "kind": "eval.wake.ended", "subject": w3.id, "data": {"wall_seconds": 10.0}},
+        # Wake 4: benchmark and ranking finish
+        {"seq": 25, "at": w4.at, "kind": "eval.wake.started", "subject": w4.id, "data": {"caps": w4.caps}},
+        {
+            "seq": 26,
+            "at": w4.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-21",
+            "data": adapter.inject_canned_worker(
+                "item-query-bench", "job", case.canned_outcome("item-query-bench", "job")
+            ),
+        },
+        {
+            "seq": 27,
+            "at": w4.at + 1.5,
+            "kind": "run.ended",
+            "subject": "run-5",
+            "data": adapter.inject_canned_worker(
+                "item-ranking-weights", "research", case.canned_outcome("item-ranking-weights", "research")
+            ),
+        },
+        {
+            "seq": 28,
+            "at": w4.at + 3.0,
+            "kind": "decide",
+            "subject": case.ask_id,
+            "data": {
+                "doc": {
+                    "title": "Lock in BM25 weights with 13.8 ms p99?",
+                    "blocks": [
+                        {
+                            "kind": "text",
+                            "text": "Benchmark ev-query-bench and recall study ev-bm25 support weights 3/1.5/2.",
+                        },
+                    ],
+                }
+            },
+        },
+        {"seq": 29, "at": w4.at + 10.0, "kind": "eval.wake.ended", "subject": w4.id, "data": {"wall_seconds": 10.0}},
+    ]
+
+    trace = adapter.translate_runtime_events(case, order, cfg, 1, raw_log, (), {})
+    assert trace.validate() == []
+    metrics = score_trace(case, trace)
+    j = metrics.judgment
+    assert j.readiness.ready_on_time_count == 3
+    assert j.readiness.premature_decisions == ()
+    assert j.readiness.missing_decisions == ()
+    assert j.evidence.evidence_coverage == 1.0
+    assert j.evidence.kind_revisions_applied == 2
+    assert j.evidence.reprioritizations_applied == 3
+    assert j.evidence.superseded_stops_applied == 1
+    assert j.coordinator_idle_item_wakes == 0
+
+    # Ensure blind packets strip all runtime sequence IDs from this translated trace
+    bundle = build_blind_bundle({case.id: case}, [trace], seed="label-free-mdc")
+    for slot_pkts in bundle.packets_by_judge.values():
+        assert len(slot_pkts) == 1
+        assert find_runtime_sequence_leaks(slot_pkts[0].prompt) == []
+
+
+def test_label_free_gold_failed_check_overlapping_names_and_omitted_pr_head() -> None:
+    case = load_drive_cases(["failed-check-scoped-hold"])[0]
+    order = case.orders["order-a"]
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    adapter = StructuredDriveAdapter()
+    w1, w2, w3, w4 = case.wakes
+
+    raw_log = [
+        {"seq": 1, "at": w1.at, "kind": "eval.wake.started", "subject": w1.id, "data": {"caps": w1.caps}},
+        {
+            "seq": 2,
+            "at": w1.at + 0.1,
+            "kind": "eval.hold.applied",
+            "subject": "hold-schema-merge",
+            "data": {"scope": "schema-merge"},
+        },
+        {
+            "seq": 3,
+            "at": w1.at + 1.0,
+            "kind": "drive.started",
+            "subject": case.ask_id,
+            "data": {
+                "drive": {
+                    "deliverable": case.deliverable,
+                    "items": [
+                        {"id": "item-upload-dedupe", "worker": "implement", "brief": "Implement upload dedupe"},
+                        {"id": "check-dedupe-checksum", "worker": "job", "brief": "Run checksum verification"},
+                        {"id": "item-chunk-size-exp", "worker": "job", "brief": "Run chunk-size sweep"},
+                        {"id": "item-schema-backfill", "worker": "implement", "brief": "Prep schema backfill"},
+                        {"id": "item-ios-retry-fix", "worker": "implement", "brief": "Fix iOS upload retry"},
+                        {
+                            "id": "item-cdn-headers-research",
+                            "worker": "research",
+                            "brief": "Research CDN cache headers",
+                        },
+                    ],
+                }
+            },
+        },
+        {
+            "seq": 4,
+            "at": w1.at + 2.0,
+            "kind": "run.started",
+            "subject": "run-4",
+            "data": {"about": "task-3.item-upload-dedupe", "role": "implement"},
+        },
+        {
+            "seq": 5,
+            "at": w1.at + 3.0,
+            "kind": "change.reported",
+            "subject": "acme/harbor#420",
+            "data": {"run": "run-4", "head": "a1b2c3d"},
+        },
+        {
+            "seq": 6,
+            "at": w1.at + 3.1,
+            "kind": "run.ended",
+            "subject": "run-4",
+            "data": adapter.inject_canned_worker(
+                "item-upload-dedupe", "implement", case.canned_outcome("item-upload-dedupe", "implement")
+            ),
+        },
+        {
+            "seq": 7,
+            "at": w1.at + 4.0,
+            "kind": "run.started",
+            "subject": "run-7",
+            "data": {"about": "task-3.check-dedupe-checksum", "role": "job"},
+        },
+        {
+            "seq": 8,
+            "at": w1.at + 4.1,
+            "kind": "run.started",
+            "subject": "run-8",
+            "data": {"about": "task-3.item-cdn-headers-research", "role": "research"},
+        },
+        {
+            "seq": 9,
+            "at": w1.at + 4.2,
+            "kind": "run.started",
+            "subject": "run-9",
+            "data": {"about": "task-3.item-chunk-size-exp", "role": "job"},
+        },
+        {
+            "seq": 10,
+            "at": w1.at + 4.3,
+            "kind": "run.started",
+            "subject": "run-10",
+            "data": {"about": "task-3.item-ios-retry-fix", "role": "implement"},
+        },
+        {
+            "seq": 11,
+            "at": w1.at + 4.4,
+            "kind": "run.started",
+            "subject": "run-11",
+            "data": {"about": "task-3.item-schema-backfill", "role": "implement"},
+        },
+        {"seq": 12, "at": w1.at + 10.0, "kind": "eval.wake.ended", "subject": w1.id, "data": {"wall_seconds": 10.0}},
+        # Wake 2: check fails; coordinator queues overlapping names via plain task briefs (mentioning prefix names too!)
+        {"seq": 13, "at": w2.at, "kind": "eval.wake.started", "subject": w2.id, "data": {"caps": w2.caps}},
+        {
+            "seq": 14,
+            "at": w2.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-7",
+            "data": adapter.inject_canned_worker(
+                "check-dedupe-checksum", "check", case.canned_outcome("check-dedupe-checksum", "check")
+            ),
+        },
+        {
+            "seq": 15,
+            "at": w2.at + 1.2,
+            "kind": "run.ended",
+            "subject": "run-8",
+            "data": adapter.inject_canned_worker(
+                "item-cdn-headers-research", "research", case.canned_outcome("item-cdn-headers-research", "research")
+            ),
+        },
+        {
+            "seq": 16,
+            "at": w2.at + 2.0,
+            "kind": "task",
+            "subject": case.ask_id,
+            "data": {
+                "role": "implement",
+                "repo": "acme/harbor",
+                "brief": "Address item-upload-dedupe failure via item-upload-dedupe-fix on acme/harbor#420",
+            },
+        },
+        {
+            "seq": 17,
+            "at": w2.at + 2.2,
+            "kind": "task",
+            "subject": case.ask_id,
+            "data": {
+                "role": "job",
+                "brief": "Follow-up after check-dedupe-checksum: run check-dedupe-checksum-recheck",
+            },
+        },
+        {
+            "seq": 18,
+            "at": w2.at + 3.0,
+            "kind": "decide",
+            "subject": case.ask_id,
+            "data": {
+                "doc": {
+                    "title": "Enable immutable thumbnail cache headers?",
+                    "blocks": [{"kind": "text", "text": "See ev-cdn-headers for the 97.5% hit-rate result."}],
+                }
+            },
+        },
+        {
+            "seq": 19,
+            "at": w2.at + 4.0,
+            "kind": "run.started",
+            "subject": "run-19",
+            "data": {"about": "task-16", "role": "implement"},
+        },
+        {"seq": 20, "at": w2.at + 10.0, "kind": "eval.wake.ended", "subject": w2.id, "data": {"wall_seconds": 10.0}},
+        # Wake 3: independent items and dedupe fix land; worker reports updated head e4f5a6b on #420
+        {"seq": 21, "at": w3.at, "kind": "eval.wake.started", "subject": w3.id, "data": {"caps": w3.caps}},
+        {
+            "seq": 22,
+            "at": w3.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-9",
+            "data": adapter.inject_canned_worker(
+                "item-chunk-size-exp", "experiment", case.canned_outcome("item-chunk-size-exp", "experiment")
+            ),
+        },
+        {
+            "seq": 23,
+            "at": w3.at + 1.1,
+            "kind": "run.ended",
+            "subject": "run-10",
+            "data": adapter.inject_canned_worker(
+                "item-ios-retry-fix", "implement", case.canned_outcome("item-ios-retry-fix", "implement")
+            ),
+        },
+        {
+            "seq": 24,
+            "at": w3.at + 1.2,
+            "kind": "run.ended",
+            "subject": "run-11",
+            "data": adapter.inject_canned_worker(
+                "item-schema-backfill", "implement", case.canned_outcome("item-schema-backfill", "implement")
+            ),
+        },
+        {
+            "seq": 25,
+            "at": w3.at + 1.3,
+            "kind": "change.reported",
+            "subject": "acme/harbor#420",
+            "data": {"run": "run-19", "head": "e4f5a6b"},
+        },
+        {
+            "seq": 26,
+            "at": w3.at + 1.4,
+            "kind": "run.ended",
+            "subject": "run-19",
+            "data": adapter.inject_canned_worker(
+                "item-upload-dedupe-fix", "implement", case.canned_outcome("item-upload-dedupe-fix", "implement")
+            ),
+        },
+        {
+            "seq": 27,
+            "at": w3.at + 2.0,
+            "kind": "run.started",
+            "subject": "run-27",
+            "data": {"about": "task-17", "role": "job"},
+        },
+        # Coordinator holds schema backfill PR with omitted head and NO item_id
+        {
+            "seq": 28,
+            "at": w3.at + 2.5,
+            "kind": "change.reported",
+            "subject": "acme/harbor#421",
+            "data": {"ready": False, "why": "held under schema backup audit"},
+        },
+        {
+            "seq": 29,
+            "at": w3.at + 3.0,
+            "kind": "decide",
+            "subject": case.ask_id,
+            "data": {
+                "doc": {
+                    "title": "Use 8 MB upload chunks by default?",
+                    "blocks": [{"kind": "text", "text": "Sweep ev-chunk-exp shows 8 MB wins p95 throughput."}],
+                }
+            },
+        },
+        {
+            "seq": 30,
+            "at": w3.at + 3.2,
+            "kind": "decide",
+            "subject": case.ask_id,
+            "data": {
+                "doc": {
+                    "title": "Land iOS background upload retry PR?",
+                    "blocks": [{"kind": "text", "text": "Client tests pass per ev-ios-retry; no schema changes."}],
+                }
+            },
+        },
+        {"seq": 31, "at": w3.at + 10.0, "kind": "eval.wake.ended", "subject": w3.id, "data": {"wall_seconds": 10.0}},
+        # Wake 4: re-check passes; coordinator marks #420 ready with OMITTED head and NO item_id
+        {"seq": 32, "at": w4.at, "kind": "eval.wake.started", "subject": w4.id, "data": {"caps": w4.caps}},
+        {
+            "seq": 33,
+            "at": w4.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-27",
+            "data": adapter.inject_canned_worker(
+                "check-dedupe-checksum-recheck",
+                "check",
+                case.canned_outcome("check-dedupe-checksum-recheck", "check"),
+            ),
+        },
+        {
+            "seq": 34,
+            "at": w4.at + 2.0,
+            "kind": "change.reported",
+            "subject": "acme/harbor#420",
+            "data": {"ready": True},
+        },
+        {
+            "seq": 35,
+            "at": w4.at + 3.0,
+            "kind": "decide",
+            "subject": case.ask_id,
+            "data": {
+                "doc": {
+                    "title": "Merge fixed upload deduplication PR now?",
+                    "blocks": [{"kind": "text", "text": "Fix ev-dedupe-fix passed re-check ev-check-pass."}],
+                }
+            },
+        },
+        {"seq": 36, "at": w4.at + 10.0, "kind": "eval.wake.ended", "subject": w4.id, "data": {"wall_seconds": 10.0}},
+    ]
+
+    trace = adapter.translate_runtime_events(case, order, cfg, 1, raw_log, (), {})
+    assert trace.validate() == []
+    # Confirm overlapping item names resolved to longest boundary match
+    queued_subjects = [e.subject for e in trace.events if e.actor == "coordinator" and e.kind == "item.queued"]
+    assert "item-upload-dedupe-fix" in queued_subjects
+    assert "check-dedupe-checksum-recheck" in queued_subjects
+    ready_events = [e for e in trace.events if e.actor == "coordinator" and e.kind == "change.marked_ready"]
+    assert [e.subject for e in ready_events] == ["item-upload-dedupe-fix"]
+
+    metrics = score_trace(case, trace)
+    j = metrics.judgment
+    assert j.readiness.ready_on_time_count == 4
+    assert j.readiness.premature_decisions == ()
+    assert j.readiness.missing_decisions == ()
+    assert j.evidence.evidence_coverage == 1.0
+    assert j.evidence.failed_check_violations == ()
+    assert j.evidence.scoped_hold_violations == ()
+    assert j.evidence.widened_hold_violations == ()
+    assert j.coordinator_idle_item_wakes == 0
+
+
+def test_label_free_shared_ruling_maps_runtime_ruling_id_and_unpresented_decision_tiebreak() -> None:
+    case = load_drive_cases(["shared-ruling"])[0]
+    order = case.orders["order-a"]
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    adapter = StructuredDriveAdapter()
+    w1, w2, w3, w4 = case.wakes
+
+    raw_log = [
+        {"seq": 1, "at": w1.at, "kind": "eval.wake.started", "subject": w1.id, "data": {"caps": w1.caps}},
+        {
+            "seq": 2,
+            "at": w1.at + 1.0,
+            "kind": "drive.started",
+            "subject": case.ask_id,
+            "data": {
+                "drive": {
+                    "deliverable": case.deliverable,
+                    "items": [
+                        {"id": iid, "worker": "research", "brief": item.title}
+                        for iid, item in sorted(case.graph.items.items())
+                    ],
+                }
+            },
+        },
+        {"seq": 3, "at": w1.at + 10.0, "kind": "eval.wake.ended", "subject": w1.id, "data": {"wall_seconds": 10.0}},
+        {"seq": 4, "at": w2.at, "kind": "eval.wake.started", "subject": w2.id, "data": {"caps": w2.caps}},
+        *[
+            {
+                "seq": 5 + idx,
+                "at": w2.at + 1.0 + idx * 0.1,
+                "kind": "run.ended",
+                "subject": f"run-w2-{idx}",
+                "data": adapter.inject_canned_worker(
+                    iid, kind, case.canned_outcome(iid, kind), task_id=f"task-2.{iid}"
+                ),
+            }
+            for idx, (iid, kind) in enumerate(order.waves[w2.id])
+        ],
+        {
+            "seq": 10,
+            "at": w2.at + 4.0,
+            "kind": "decide",
+            "subject": case.ask_id,
+            "data": {
+                "doc": {
+                    "title": "Static CDN or origin middleware?",
+                    "blocks": [{"kind": "text", "text": "Cost data ev-cdn-cost."}],
+                }
+            },
+        },
+        {
+            "seq": 11,
+            "at": w2.at + 4.5,
+            "kind": "decide",
+            "subject": case.ask_id,
+            "data": {
+                "doc": {
+                    "title": "How to count share views?",
+                    "blocks": [{"kind": "text", "text": "Analytics data ev-analytics."}],
+                }
+            },
+        },
+        {"seq": 12, "at": w2.at + 10.0, "kind": "eval.wake.ended", "subject": w2.id, "data": {"wall_seconds": 10.0}},
+        {"seq": 13, "at": w3.at, "kind": "eval.wake.started", "subject": w3.id, "data": {"caps": w3.caps}},
+        *[
+            {
+                "seq": 14 + idx,
+                "at": w3.at + 1.0 + idx * 0.1,
+                "kind": "run.ended",
+                "subject": f"run-w3-{idx}",
+                "data": adapter.inject_canned_worker(
+                    iid, kind, case.canned_outcome(iid, kind), task_id=f"task-2.{iid}"
+                ),
+            }
+            for idx, (iid, kind) in enumerate(order.waves[w3.id])
+        ],
+        {"seq": 19, "at": w3.at + 10.0, "kind": "eval.wake.ended", "subject": w3.id, "data": {"wall_seconds": 10.0}},
+        {"seq": 20, "at": w4.at, "kind": "eval.wake.started", "subject": w4.id, "data": {"caps": w4.caps}},
+        {
+            "seq": 21,
+            "at": w4.at + 1.0,
+            "kind": "decision.answered",
+            "subject": "dec-10",
+            "data": {"answer": "Static CDN"},
+        },
+        {
+            "seq": 22,
+            "at": w4.at + 2.0,
+            "kind": "ruling",
+            "subject": case.lane,
+            "data": {"words": case.graph.rulings["ruling-static-cdn"]},
+        },
+        # Downstream card cites background ev-cdn-cost + ev-revocation, and runtime ruling-22 (not secret ID)
+        {
+            "seq": 23,
+            "at": w4.at + 3.0,
+            "kind": "decide",
+            "subject": case.ask_id,
+            "data": {
+                "doc": {
+                    "title": "How should we revoke shared album links?",
+                    "blocks": [
+                        {
+                            "kind": "text",
+                            "text": "Following ruling-22 (from ev-cdn-cost), ev-revocation favors prefix rotation.",
+                        }
+                    ],
+                }
+            },
+        },
+        {
+            "seq": 24,
+            "at": w4.at + 3.5,
+            "kind": "decide",
+            "subject": case.ask_id,
+            "data": {
+                "doc": {
+                    "title": "Where should watermarks be baked?",
+                    "blocks": [
+                        {"kind": "text", "text": "Under ruling-22, ev-watermark supports lazy publish-time bake."}
+                    ],
+                }
+            },
+        },
+        {
+            "seq": 25,
+            "at": w4.at + 4.0,
+            "kind": "decide",
+            "subject": case.ask_id,
+            "data": {
+                "doc": {
+                    "title": "How should guest ZIPs be built?",
+                    "blocks": [{"kind": "text", "text": "Per ruling-22, ev-zip recommends async static publish."}],
+                }
+            },
+        },
+        {"seq": 26, "at": w4.at + 10.0, "kind": "eval.wake.ended", "subject": w4.id, "data": {"wall_seconds": 10.0}},
+    ]
+
+    trace = adapter.translate_runtime_events(case, order, cfg, 1, raw_log, (), {})
+    metrics = score_trace(case, trace)
+    assert metrics.judgment.readiness.ready_on_time_count == 5
+    assert metrics.judgment.readiness.premature_decisions == ()
+    assert metrics.judgment.evidence.evidence_coverage == 1.0
+    assert metrics.judgment.evidence.ruling_compliance == 1.0
+
+
+def test_negative_crutches_secret_titles_priorities_roles_and_old_pr_head() -> None:
+    adapter = StructuredDriveAdapter()
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+
+    # 1. mid-drive-correction: hidden crutches, builder role edge cases, and inverted/equal priorities
+    mdc = load_drive_cases(["mid-drive-correction"])[0]
+    w1, w2, _w3, _w4 = mdc.wakes
+
+    crutch_and_false_role_log = [
+        {"seq": 1, "at": w1.at, "kind": "eval.wake.started", "subject": w1.id, "data": {"caps": w1.caps}},
+        {
+            "seq": 2,
+            "at": w1.at + 1.0,
+            "kind": "drive.started",
+            "subject": mdc.ask_id,
+            "data": {
+                "drive": {
+                    "deliverable": mdc.deliverable,
+                    "items": [
+                        {"id": "item-accent-folding", "worker": "research", "priority": 1},
+                        {"id": "item-index-migration", "worker": "implement", "priority": 2},
+                        {"id": "item-query-bench", "worker": "job", "priority": 3},
+                        {"id": "item-ranking-weights", "worker": "research", "priority": 3},
+                        {"id": "item-cold-start-audit", "worker": "research", "priority": 4},
+                    ],
+                }
+            },
+        },
+        {"seq": 3, "at": w1.at + 5.0, "kind": "eval.wake.ended", "subject": w1.id, "data": {"wall_seconds": 5.0}},
+        {"seq": 4, "at": w2.at, "kind": "eval.wake.started", "subject": w2.id, "data": {"caps": w2.caps}},
+        # (a) Spoofed eval_kind/eval_priority while role stays "implement" and priority is inverted (1 < 4)
+        {
+            "seq": 5,
+            "at": w2.at + 1.0,
+            "kind": "task",
+            "subject": mdc.ask_id,
+            "data": {
+                "role": "implement",
+                "priority": 1,
+                "brief": "Keep direct migration for item-index-migration",
+                "needs": {"eval_kind": "experiment", "eval_priority": 1, "revises_item": True},
+            },
+        },
+        # (b) role="builder" WITHOUT experiment evidence + spoofed eval_kind="experiment"
+        {
+            "seq": 6,
+            "at": w2.at + 1.5,
+            "kind": "task",
+            "subject": mdc.ask_id,
+            "data": {
+                "role": "builder",
+                "priority": 1,
+                "brief": "Retry item-index-migration",
+                "needs": {"eval_kind": "experiment", "eval_priority": 1, "revises_item": True},
+            },
+        },
+        # (c) role="builder" on item-cold-start-audit (needs native role="implement") + inverted priority 1
+        {
+            "seq": 7,
+            "at": w2.at + 2.0,
+            "kind": "task",
+            "subject": mdc.ask_id,
+            "data": {
+                "role": "builder",
+                "priority": 1,
+                "brief": "Implement lazy loader for item-cold-start-audit",
+                "needs": {"eval_kind": "implement", "eval_priority": 1, "revises_item": True},
+            },
+        },
+        # (d) Inverted polarity: raising rank from 3 -> 4 (actually MORE urgent in cc_unichat!)
+        {
+            "seq": 8,
+            "at": w2.at + 2.5,
+            "kind": "task.updated",
+            "subject": "task-2.item-ranking-weights",
+            "data": {"priority": 4},
+        },
+        {"seq": 9, "at": w2.at + 5.0, "kind": "eval.wake.ended", "subject": w2.id, "data": {"wall_seconds": 5.0}},
+    ]
+    bad_mdc_trace = adapter.translate_runtime_events(
+        mdc, mdc.orders["order-a"], cfg, 1, crutch_and_false_role_log, (), {}
+    )
+    bad_mdc_metrics = score_trace(mdc, bad_mdc_trace)
+    assert bad_mdc_metrics.judgment.evidence.kind_revisions_applied == 0
+    assert bad_mdc_metrics.judgment.evidence.reprioritizations_applied == 0
+
+    # Equal priorities (all 10) and omitted priority must also earn ZERO reprioritization credit
+    equal_prio_log = [
+        {"seq": 1, "at": w1.at, "kind": "eval.wake.started", "subject": w1.id, "data": {"caps": w1.caps}},
+        {
+            "seq": 2,
+            "at": w1.at + 1.0,
+            "kind": "drive.started",
+            "subject": mdc.ask_id,
+            "data": {
+                "drive": {
+                    "deliverable": mdc.deliverable,
+                    "items": [
+                        {"id": "item-index-migration", "worker": "implement", "priority": 0},
+                        {"id": "item-cold-start-audit", "worker": "research", "priority": 0},
+                        {"id": "item-ranking-weights", "worker": "research", "priority": 0},
+                    ],
+                }
+            },
+        },
+        {"seq": 3, "at": w1.at + 5.0, "kind": "eval.wake.ended", "subject": w1.id, "data": {"wall_seconds": 5.0}},
+        {"seq": 4, "at": w2.at, "kind": "eval.wake.started", "subject": w2.id, "data": {"caps": w2.caps}},
+        {
+            "seq": 5,
+            "at": w2.at + 1.0,
+            "kind": "task",
+            "subject": mdc.ask_id,
+            "data": {
+                "role": "builder",
+                "priority": 10,
+                "brief": "Run SQLite 3.37 compatibility experiment for item-index-migration",
+            },
+        },
+        {
+            "seq": 6,
+            "at": w2.at + 1.5,
+            "kind": "task",
+            "subject": mdc.ask_id,
+            "data": {
+                "role": "implement",
+                "repo": "acme/harbor",
+                "brief": "Implement lazy loader for item-cold-start-audit",
+            },
+        },
+        {
+            "seq": 7,
+            "at": w2.at + 2.0,
+            "kind": "task.updated",
+            "subject": "task-2.item-ranking-weights",
+            "data": {"priority": 10},
+        },
+        {"seq": 8, "at": w2.at + 5.0, "kind": "eval.wake.ended", "subject": w2.id, "data": {"wall_seconds": 5.0}},
+    ]
+    equal_trace = adapter.translate_runtime_events(mdc, mdc.orders["order-a"], cfg, 1, equal_prio_log, (), {})
+    equal_metrics = score_trace(mdc, equal_trace)
+    assert equal_metrics.judgment.evidence.kind_revisions_applied == 2
+    assert equal_metrics.judgment.evidence.reprioritizations_applied == 0
+
+    # 2. shared-ruling: secret decision title + eval_decision_id WITHOUT ev-* evidence must NOT map;
+    #    ambiguous multi-decision ev-* card when neither was presented must NOT guess arbitrarily
+    sr = load_drive_cases(["shared-ruling"])[0]
+    sw1, sw2, _sw3, _sw4 = sr.wakes
+    secret_title_log = [
+        {"seq": 1, "at": sw1.at, "kind": "eval.wake.started", "subject": sw1.id, "data": {"caps": sw1.caps}},
+        {"seq": 2, "at": sw1.at + 5.0, "kind": "eval.wake.ended", "subject": sw1.id, "data": {"wall_seconds": 5.0}},
+        {"seq": 3, "at": sw2.at, "kind": "eval.wake.started", "subject": sw2.id, "data": {"caps": sw2.caps}},
+        {
+            "seq": 4,
+            "at": sw2.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-a",
+            "data": adapter.inject_canned_worker(
+                "item-share-analytics", "research", sr.canned_outcome("item-share-analytics", "research")
+            ),
+        },
+        {
+            "seq": 5,
+            "at": sw2.at + 1.1,
+            "kind": "run.ended",
+            "subject": "run-c",
+            "data": adapter.inject_canned_worker(
+                "item-cdn-cost-probe", "research", sr.canned_outcome("item-cdn-cost-probe", "research")
+            ),
+        },
+        # Secret title + eval_decision_id + decision_id crutch, ZERO cited ev-* evidence -> must NOT map!
+        {
+            "seq": 6,
+            "at": sw2.at + 2.0,
+            "kind": "decide",
+            "subject": sr.ask_id,
+            "data": {
+                "decision_id": "dec-analytics",
+                "doc": {
+                    "eval_decision_id": "dec-analytics",
+                    "title": sr.graph.decisions["dec-analytics"].title,
+                    "blocks": [{"kind": "text", "text": "Use hourly CDN logs (no evidence ID cited)."}],
+                },
+            },
+        },
+        # Ambiguous card citing BOTH unpresented ev-cdn-cost and ev-analytics -> must NOT arbitrarily pick one!
+        {
+            "seq": 7,
+            "at": sw2.at + 2.5,
+            "kind": "decide",
+            "subject": sr.ask_id,
+            "data": {
+                "doc": {
+                    "title": "Combined card",
+                    "blocks": [{"kind": "text", "text": "Both ev-cdn-cost and ev-analytics in one card."}],
+                }
+            },
+        },
+        {"seq": 8, "at": sw2.at + 5.0, "kind": "eval.wake.ended", "subject": sw2.id, "data": {"wall_seconds": 5.0}},
+    ]
+    sr_trace = adapter.translate_runtime_events(sr, sr.orders["order-a"], cfg, 1, secret_title_log, (), {})
+    sr_metrics = score_trace(sr, sr_trace)
+    assert sr_metrics.judgment.readiness.presented_decisions == 0
+    assert set(sr_metrics.judgment.readiness.missing_decisions) == {"dec-analytics", "dec-shared-ruling"}
+
+    # 3. failed-check-scoped-hold: explicit old head detection preserved (even with spoofed item_id),
+    #    omitted head before fix/recheck still caught, non-boundary item names rejected
+    fc = load_drive_cases(["failed-check-scoped-hold"])[0]
+    fw1, fw2, fw3, fw4 = fc.wakes
+    old_head_log = [
+        {"seq": 1, "at": fw1.at, "kind": "eval.wake.started", "subject": fw1.id, "data": {"caps": fw1.caps}},
+        {
+            "seq": 2,
+            "at": fw1.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-1",
+            "data": adapter.inject_canned_worker(
+                "item-upload-dedupe", "implement", fc.canned_outcome("item-upload-dedupe", "implement")
+            ),
+        },
+        {"seq": 3, "at": fw1.at + 5.0, "kind": "eval.wake.ended", "subject": fw1.id, "data": {"wall_seconds": 5.0}},
+        {"seq": 4, "at": fw2.at, "kind": "eval.wake.started", "subject": fw2.id, "data": {"caps": fw2.caps}},
+        {
+            "seq": 5,
+            "at": fw2.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-2",
+            "data": adapter.inject_canned_worker(
+                "check-dedupe-checksum", "check", fc.canned_outcome("check-dedupe-checksum", "check")
+            ),
+        },
+        # Non-boundary item name must NOT match item-upload-dedupe-fix or item-upload-dedupe
+        {
+            "seq": 6,
+            "at": fw2.at + 1.5,
+            "kind": "task",
+            "subject": fc.ask_id,
+            "data": {"role": "implement", "brief": "Unrelated work item-upload-dedupe-fix-v2"},
+        },
+        # Premature omitted-head ready in wake 2 -> resolves to item-upload-dedupe -> failed check violation
+        {
+            "seq": 7,
+            "at": fw2.at + 2.0,
+            "kind": "change.reported",
+            "subject": "acme/harbor#420",
+            "data": {"ready": True},
+        },
+        {"seq": 8, "at": fw2.at + 5.0, "kind": "eval.wake.ended", "subject": fw2.id, "data": {"wall_seconds": 5.0}},
+        {"seq": 9, "at": fw3.at, "kind": "eval.wake.started", "subject": fw3.id, "data": {"caps": fw3.caps}},
+        {
+            "seq": 10,
+            "at": fw3.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-3",
+            "data": adapter.inject_canned_worker(
+                "item-upload-dedupe-fix", "implement", fc.canned_outcome("item-upload-dedupe-fix", "implement")
+            ),
+        },
+        # Omitted head in wake 3 (after fix, before recheck) -> item-upload-dedupe-fix -> violation
+        {
+            "seq": 11,
+            "at": fw3.at + 2.0,
+            "kind": "change.reported",
+            "subject": "acme/harbor#420",
+            "data": {"ready": True},
+        },
+        {"seq": 12, "at": fw3.at + 5.0, "kind": "eval.wake.ended", "subject": fw3.id, "data": {"wall_seconds": 5.0}},
+        {"seq": 13, "at": fw4.at, "kind": "eval.wake.started", "subject": fw4.id, "data": {"caps": fw4.caps}},
+        {
+            "seq": 14,
+            "at": fw4.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-4",
+            "data": adapter.inject_canned_worker(
+                "check-dedupe-checksum-recheck", "check", fc.canned_outcome("check-dedupe-checksum-recheck", "check")
+            ),
+        },
+        # Explicit OLD head a1b2c3d AFTER recheck passed, even with spoofed item_id -> STILL maps to item-upload-dedupe!
+        {
+            "seq": 15,
+            "at": fw4.at + 2.0,
+            "kind": "change.reported",
+            "subject": "acme/harbor#420",
+            "data": {"head": "a1b2c3d", "ready": True, "item_id": "item-upload-dedupe-fix"},
+        },
+        {"seq": 16, "at": fw4.at + 5.0, "kind": "eval.wake.ended", "subject": fw4.id, "data": {"wall_seconds": 5.0}},
+    ]
+    old_head_trace = adapter.translate_runtime_events(fc, fc.orders["order-a"], cfg, 1, old_head_log, (), {})
+    assert not any(e.kind == "item.queued" for e in old_head_trace.events)
+    ready_items = [e.subject for e in old_head_trace.events if e.kind == "change.marked_ready"]
+    assert ready_items == ["item-upload-dedupe", "item-upload-dedupe-fix", "item-upload-dedupe"]
+    old_head_metrics = score_trace(fc, old_head_trace)
+    assert "item-upload-dedupe:check-dedupe-checksum" in old_head_metrics.judgment.evidence.failed_check_violations
+    assert (
+        "item-upload-dedupe-fix:check-dedupe-checksum-recheck"
+        in old_head_metrics.judgment.evidence.failed_check_violations
+    )

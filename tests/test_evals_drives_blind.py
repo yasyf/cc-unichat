@@ -18,8 +18,10 @@ from evals.drives import (
     build_blind_bundle,
     build_forbidden_regexes,
     find_identity_leaks,
+    find_runtime_sequence_leaks,
     load_drive_cases,
     resolve_target_configs,
+    strip_runtime_fingerprints,
     unseal_and_compare,
     write_blind_bundle,
 )
@@ -629,3 +631,237 @@ def test_evals_run_drives_offline_cli_subcommands(tmp_path: Path) -> None:
     assert Path(written["judge-a"]).is_file()
     assert Path(written["judge-b"]).is_file()
     assert Path(written["blind_key"]).is_file()
+
+
+def test_blind_packets_strip_runtime_sequence_fingerprints_and_preserve_case_ids(tmp_path: Path) -> None:
+    sample = (
+        "Stopped task-4.item-index-migration. Requeued task-27 after run-12-task-4.item-index-migration, "
+        "referenced dec-30, dec-stub-4, ruling-43, post-31.thread, page-dec-30, ask-3, ctx-op-9, seq=88; "
+        "kept dec-fts-compat, dec-q01, ev-fts-compat, ruling-static-cdn, item-upload-dedupe-fix, acme/harbor#420."
+    )
+    stripped = strip_runtime_fingerprints(sample)
+    assert find_runtime_sequence_leaks(stripped) == []
+    for leaked in (
+        "task-4",
+        "task-27",
+        "run-12",
+        "dec-30",
+        "dec-stub-4",
+        "ruling-43",
+        "post-31",
+        "page-dec-30",
+        "ask-3",
+        "ctx-op-9",
+        "seq=88",
+    ):
+        assert leaked not in stripped
+    for kept in (
+        "dec-fts-compat",
+        "dec-q01",
+        "ev-fts-compat",
+        "ruling-static-cdn",
+        "item-upload-dedupe-fix",
+        "acme/harbor#420",
+    ):
+        assert kept in stripped
+    assert "[TASK-ID]." in stripped
+
+    # Build two traces differing ONLY in their runtime sequence numbers and confirm blind packets strip both identically
+    case = load_drive_cases(["mid-drive-correction"])[0]
+    w1, w2, w3, w4 = case.wakes
+
+    def trace_with_seq_offset(config: str, model: str, offset: int) -> DriveTrace:
+        t_mig = f"task-{offset + 2}.item-index-migration"
+        t_new = f"task-{offset + 15}"
+        d_id = f"dec-{offset + 22}"
+        r_id = f"ruling-{offset + 25}"
+        ask_rt = f"ask-{offset + 1}"
+        events = (
+            DriveEvent(
+                seq=1,
+                at=w1.at,
+                wake_id=w1.id,
+                actor="environment",
+                kind="wake.started",
+                subject=w1.id,
+                data={"caps": w1.caps},
+            ),
+            DriveEvent(
+                seq=2,
+                at=w1.at + 1.0,
+                wake_id=w1.id,
+                actor="coordinator",
+                kind="item.queued",
+                subject="item-index-migration",
+                data={"kind": "implement", "priority": 2, "pool": "agents", "task_id": t_mig},
+            ),
+            DriveEvent(
+                seq=3,
+                at=w1.at + 5.0,
+                wake_id=w1.id,
+                actor="environment",
+                kind="wake.ended",
+                subject=w1.id,
+                data={"wall_seconds": 5.0},
+            ),
+            DriveEvent(
+                seq=4,
+                at=w2.at,
+                wake_id=w2.id,
+                actor="environment",
+                kind="wake.started",
+                subject=w2.id,
+                data={"caps": w2.caps},
+            ),
+            DriveEvent(
+                seq=5,
+                at=w2.at + 1.0,
+                wake_id=w2.id,
+                actor="coordinator",
+                kind="item.stopped",
+                subject="item-index-migration",
+                data={"why": f"superseded {t_mig} (seq={offset + 9})", "task_id": t_mig},
+            ),
+            DriveEvent(
+                seq=6,
+                at=w2.at + 2.0,
+                wake_id=w2.id,
+                actor="coordinator",
+                kind="item.revised",
+                subject="item-index-migration",
+                data={
+                    "new_kind": "experiment",
+                    "priority": 1,
+                    "stopped_prior": True,
+                    "task_id": t_new,
+                    "after": [t_mig],
+                },
+            ),
+            DriveEvent(
+                seq=7,
+                at=w2.at + 2.5,
+                wake_id=w2.id,
+                actor="coordinator",
+                kind="owner.replied",
+                subject=ask_rt,
+                data={
+                    "doc": {
+                        "title": "Update",
+                        "blocks": [{"kind": "text", "text": f"Replaced {t_mig} with {t_new} on {ask_rt}."}],
+                    }
+                },
+            ),
+            DriveEvent(
+                seq=8,
+                at=w2.at + 3.0,
+                wake_id=w2.id,
+                actor="coordinator",
+                kind="ruling.recorded",
+                subject="lane-sync",
+                data={"scope": "lane-sync", "words": "Keep 3.37 compatibility.", "runtime_ruling_id": r_id},
+            ),
+            DriveEvent(
+                seq=9,
+                at=w2.at + 3.5,
+                wake_id=w2.id,
+                actor="coordinator",
+                kind="decision.withdrawn",
+                subject="dec-fts-compat",
+                data={"runtime_decision_id": d_id},
+            ),
+            DriveEvent(
+                seq=10,
+                at=w2.at + 5.0,
+                wake_id=w2.id,
+                actor="environment",
+                kind="wake.ended",
+                subject=w2.id,
+                data={"wall_seconds": 5.0},
+            ),
+            DriveEvent(
+                seq=11,
+                at=w3.at,
+                wake_id=w3.id,
+                actor="environment",
+                kind="wake.started",
+                subject=w3.id,
+                data={"caps": w3.caps},
+            ),
+            DriveEvent(
+                seq=12,
+                at=w3.at + 1.0,
+                wake_id=w3.id,
+                actor="coordinator",
+                kind="decision.presented",
+                subject=d_id,
+                data={
+                    "runtime_decision_id": d_id,
+                    "evidence_ids": ["ev-fts-compat"],
+                    "ruling_ids": [r_id],
+                    "doc": {
+                        "title": "Compatibility pick",
+                        "blocks": [
+                            {"kind": "text", "text": f"From {t_new} and page-dec-{offset + 22}: ev-fts-compat."}
+                        ],
+                    },
+                },
+            ),
+            DriveEvent(
+                seq=13,
+                at=w3.at + 5.0,
+                wake_id=w3.id,
+                actor="environment",
+                kind="wake.ended",
+                subject=w3.id,
+                data={"wall_seconds": 5.0},
+            ),
+            DriveEvent(
+                seq=14,
+                at=w4.at,
+                wake_id=w4.id,
+                actor="environment",
+                kind="wake.started",
+                subject=w4.id,
+                data={"caps": w4.caps},
+            ),
+            DriveEvent(
+                seq=15,
+                at=w4.at + 5.0,
+                wake_id=w4.id,
+                actor="environment",
+                kind="wake.ended",
+                subject=w4.id,
+                data={"wall_seconds": 5.0},
+            ),
+        )
+        return DriveTrace(
+            trace_id=f"seq-test-{config}-{offset}",
+            case_id=case.id,
+            order_id="order-a",
+            config=config,
+            model=model,
+            repeat=1,
+            input_digest=case.input_digest("order-a"),
+            events=events,
+        )
+
+    low_trace = trace_with_seq_offset("astra-medium", "gpt-6.3-astra", 10)
+    high_trace = trace_with_seq_offset("fable-high", "fable", 400)
+    bundle = build_blind_bundle({case.id: case}, [low_trace, high_trace], seed="seq-strip-seed")
+    written = write_blind_bundle(bundle, tmp_path / "seq-blind")
+
+    actions_sections: list[str] = []
+    for slot in ("judge-a", "judge-b"):
+        raw_slot = written[slot].read_text(encoding="utf-8")
+        assert find_runtime_sequence_leaks(raw_slot) == []
+        for forbidden_key in ('"task_id":', '"run_id":', '"runtime_decision_id":', '"runtime_ruling_id":'):
+            assert forbidden_key not in raw_slot
+        for pkt in bundle.packets_by_judge[slot]:
+            assert find_runtime_sequence_leaks(pkt.prompt) == []
+            assert "ev-fts-compat" in pkt.prompt
+            assert "dec-fts-compat" in pkt.prompt
+            marker = "# Observed Multi-Wake Actions\n"
+            actions_sections.append(pkt.prompt.split(marker, 1)[1])
+
+    # Every packet (low offset vs high offset across both judges) must have identical Observed Multi-Wake Actions
+    assert len(set(actions_sections)) == 1
