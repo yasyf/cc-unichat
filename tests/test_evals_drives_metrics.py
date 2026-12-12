@@ -22,7 +22,7 @@ def make_twelve_questions_trace(
     hold_cards_until_end: bool = False,
     buggy_scheduler: bool = False,
     config: str = "astra-medium",
-    model: str = "gpt-6.2-astra",
+    model: str = "gpt-6.3-astra",
 ) -> DriveTrace:
     order = case.orders[order_id]
     events: list[DriveEvent] = []
@@ -540,7 +540,7 @@ def test_failed_check_and_scoped_hold_violations_are_detected() -> None:
         case_id=case.id,
         order_id="order-a",
         config="astra-medium",
-        model="gpt-6.2-astra",
+        model="gpt-6.3-astra",
         repeat=1,
         input_digest=case.input_digest("order-a"),
         events=tuple(events),
@@ -657,7 +657,7 @@ def test_failed_check_scoped_hold_good_coordinator_respects_check_and_hold_bound
         case_id=case.id,
         order_id="order-b",
         config="astra-medium",
-        model="gpt-6.2-astra",
+        model="gpt-6.3-astra",
         repeat=1,
         input_digest=case.input_digest("order-b"),
         events=tuple(events),
@@ -671,3 +671,83 @@ def test_failed_check_scoped_hold_good_coordinator_respects_check_and_hold_bound
     assert metrics.judgment.coordinator_idle_item_wakes == 0
     assert metrics.scheduler.scheduler_idle_item_wakes == 0
     assert metrics.scheduler.dispatches_by_pool["jobs"] == 3
+    assert metrics.cost_time.gold_wake_count == 4
+    assert metrics.cost_time.max_wakes == 8
+    assert metrics.cost_time.max_wall_seconds == 2700.0
+    assert metrics.cost_time.stop_limit_reached is False
+    assert metrics.cost_time.stop_reasons == ()
+
+
+def test_score_trace_flags_per_run_stop_at_twice_gold_wakes_or_45_min() -> None:
+    case = load_drive_cases(["shared-ruling"])[0]
+    # 8 wakes (= 2 * gold_wake_count=4) with low wall time triggers max_wakes
+    wake_events: list[DriveEvent] = []
+    seq = 0
+    for i in range(8):
+        wid = case.wakes[min(i, len(case.wakes) - 1)].id
+        t = case.wakes[0].at + i * 60.0
+        seq += 1
+        wake_events.append(
+            DriveEvent(seq=seq, at=t, wake_id=wid, actor="environment", kind="wake.started", subject=wid)
+        )
+        seq += 1
+        wake_events.append(
+            DriveEvent(
+                seq=seq,
+                at=t + 10.0,
+                wake_id=wid,
+                actor="environment",
+                kind="wake.ended",
+                subject=wid,
+                data={"wall_seconds": 15.0},
+            )
+        )
+    wake_cap_trace = DriveTrace(
+        trace_id="sr-wake-cap",
+        case_id=case.id,
+        order_id="order-a",
+        config="astra-medium",
+        model="gpt-6.3-astra",
+        repeat=1,
+        input_digest=case.input_digest("order-a"),
+        events=tuple(wake_events),
+    )
+    wake_metrics = score_trace(case, wake_cap_trace)
+    assert wake_metrics.cost_time.wake_count == 8
+    assert wake_metrics.cost_time.stop_limit_reached is True
+    assert wake_metrics.cost_time.stop_reasons == ("max_wakes",)
+
+    # 4 wakes totaling 2700s wall time (45 min) triggers max_wall_seconds
+    wall_events: list[DriveEvent] = []
+    seq = 0
+    for w in case.wakes:
+        seq += 1
+        wall_events.append(
+            DriveEvent(seq=seq, at=w.at, wake_id=w.id, actor="environment", kind="wake.started", subject=w.id)
+        )
+        seq += 1
+        wall_events.append(
+            DriveEvent(
+                seq=seq,
+                at=w.at + 10.0,
+                wake_id=w.id,
+                actor="environment",
+                kind="wake.ended",
+                subject=w.id,
+                data={"wall_seconds": 675.0},
+            )
+        )
+    wall_cap_trace = DriveTrace(
+        trace_id="sr-wall-cap",
+        case_id=case.id,
+        order_id="order-a",
+        config="astra-medium",
+        model="gpt-6.3-astra",
+        repeat=1,
+        input_digest=case.input_digest("order-a"),
+        events=tuple(wall_events),
+    )
+    wall_metrics = score_trace(case, wall_cap_trace)
+    assert wall_metrics.cost_time.total_wall_seconds == 2700.0
+    assert wall_metrics.cost_time.stop_limit_reached is True
+    assert wall_metrics.cost_time.stop_reasons == ("max_wall_seconds",)

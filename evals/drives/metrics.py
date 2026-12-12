@@ -15,7 +15,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from evals import run as eval_run
-from evals.drives.schema import DriveCase, DriveTrace, GraphItem
+from evals.drives.schema import (
+    PER_RUN_MAX_WALL_SECONDS,
+    DriveCase,
+    DriveTrace,
+    GraphItem,
+    check_run_stop,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,7 +190,7 @@ class SchedulerMetrics:
 
 @dataclass(frozen=True, slots=True)
 class TimeCostMetrics:
-    """Wall time, event span, token counts, and dollar rollups for one drive trace."""
+    """Wall time, event span, token counts, dollar rollups, and per-run stop status for one drive trace."""
 
     wake_count: int
     total_wall_seconds: float
@@ -197,6 +203,11 @@ class TimeCostMetrics:
     total_dollars: float | None
     dollars_per_decision: float | None
     dollars_per_wake: float | None
+    gold_wake_count: int = 0
+    max_wakes: int = 0
+    max_wall_seconds: float = PER_RUN_MAX_WALL_SECONDS
+    stop_limit_reached: bool = False
+    stop_reasons: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -211,6 +222,11 @@ class TimeCostMetrics:
             "total_dollars": self.total_dollars,
             "dollars_per_decision": self.dollars_per_decision,
             "dollars_per_wake": self.dollars_per_wake,
+            "gold_wake_count": self.gold_wake_count,
+            "max_wakes": self.max_wakes,
+            "max_wall_seconds": self.max_wall_seconds,
+            "stop_limit_reached": self.stop_limit_reached,
+            "stop_reasons": list(self.stop_reasons),
         }
 
 
@@ -733,9 +749,11 @@ def score_trace(
     total_dollars = round(sum(wake_dollars), 6) if wake_dollars and not missing_dollars else None
     event_span = round(trace.events[-1].at - trace.events[0].at, 3) if len(trace.events) >= 2 else 0.0
     wake_count = len(wake_walls) or len({e.wake_id for e in trace.events})
+    total_wall = round(sum(wake_walls), 3)
+    stop_check = check_run_stop(case, wake_count=wake_count, wall_seconds=total_wall)
     cost_time = TimeCostMetrics(
         wake_count=wake_count,
-        total_wall_seconds=round(sum(wake_walls), 3),
+        total_wall_seconds=total_wall,
         median_wake_seconds=round(statistics.median(wake_walls), 3) if wake_walls else None,
         event_span_seconds=event_span,
         input_tokens=input_tokens,
@@ -749,6 +767,11 @@ def score_trace(
             else None
         ),
         dollars_per_wake=round(total_dollars / wake_count, 6) if total_dollars is not None and wake_count > 0 else None,
+        gold_wake_count=stop_check.gold_wake_count,
+        max_wakes=stop_check.max_wakes,
+        max_wall_seconds=stop_check.max_wall_seconds,
+        stop_limit_reached=stop_check.should_stop,
+        stop_reasons=stop_check.reasons,
     )
 
     return DriveMetrics(
