@@ -199,7 +199,8 @@ def wake_lanes(state: State, event: Event, lanes: Iterable[str]) -> Result:
 def affected_lanes(state: State, repo_name: str, lane_id: str | None) -> list[str]:
     if lane_id and lane_id in state.subjects:
         return [lane_id]
-    return [ln.id for ln in state.of(Lane) if ln.context and split_context(ln.context)[0] == repo_name]
+    bound = [ln for ln in state.of(Lane) if ln.context and split_context(ln.context)[0] == repo_name]
+    return [ln.id for ln in bound if ln.open] or [ln.id for ln in bound]
 
 
 def index_rows(state: State, ctx: str) -> list[str]:

@@ -109,8 +109,9 @@ def say(state: State, event: Event) -> Result:
         state, closed = withdraw(state, event, withdrawn, withdrawal(state, data["doc"], withdrawn))
         state, woken = settle(state, state[withdrawn].lane, event)
         effects = [*closed, *woken]
-    operator = ("run", None) in data.items() and (lane := reduce.lane_of(state, event.subject))
-    if operator:
+    lane = reduce.lane_of(state, event.subject) if ("run", None) in data.items() else None
+    work = reduce.lane_work(state)[2].get(lane, set()) - ({event.subject} if kw["done"] else set()) if lane else set()
+    if operator := bool(lane and lane in state.subjects and (state[lane].run or work)):
         state = reduce.deliver(state, lane, event, ask.id if (ask := reduce.owning(state, event.subject)) else None)
     d, ch = {k: post.doc[k] for k in post.doc if k != "thread"}, any(type(b) is Change for b in Doc.of(post.doc).blocks)
     state, more = (publish if ch else released)(state, event, post)
@@ -179,9 +180,6 @@ def checked(state: State, event: Event) -> Result:
         state, effects = released(state, event, post)
         return advise(state, event), [*effects, Effect("judge", {"question": "advice", "about": post.id})]
     return advise(state, event), []
-
-
-on("judge:advice")(lambda state, event: (advise(state, event), []))
 
 
 def released(state: State, event: Event, post: Post) -> Result:
