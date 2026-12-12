@@ -551,7 +551,7 @@ def check(kind: str, doc: str) -> None:
     click.echo(json.dumps({"ok": True, "kind": kind}))
 
 
-def load_spec(raw: str, hint: str = "DEFINITION") -> Any:
+def load_spec(raw: str, hint: str = "DEFINITION", *, compile: bool = False) -> Any:
     if raw == "-":
         txt, is_toml = click.open_file("-").read(), False
     elif raw.lstrip()[:1] in ("{", "["):
@@ -561,17 +561,10 @@ def load_spec(raw: str, hint: str = "DEFINITION") -> Any:
     else:
         raise click.BadParameter(f"expected JSON/TOML, '-', or file path: {raw}", param_hint=hint)
     try:
-        return tomllib.loads(txt) if is_toml else json.loads(txt)
-    except ValueError as err:
+        parsed = tomllib.loads(txt) if is_toml else json.loads(txt)
+        return (parsed, drive.compile_drive(parsed)) if compile else parsed
+    except (ValueError, drive.DriveError) as err:
         raise click.BadParameter(str(err), param_hint=hint) from None
-
-
-def load_drive(raw: str) -> tuple[Any, dict[str, Any]]:
-    parsed = load_spec(raw)
-    try:
-        return parsed, drive.compile_drive(parsed)
-    except drive.DriveError as err:
-        raise click.BadParameter(str(err), param_hint="DEFINITION") from None
 
 
 @main.group(name="drive")
@@ -583,7 +576,7 @@ def drive_group() -> None:
 @click.argument("definition")
 def drive_check(definition: str) -> None:
     """Validate DEFINITION (JSON, TOML, file path, or `-`) offline without creating runnable work."""
-    _, plan = load_drive(definition)
+    _, plan = load_spec(definition, compile=True)
     out = {"ok": True, "kinds": sorted(plan["kinds"]), "items": [i["id"] for i in plan["items"]]}
     click.echo(json.dumps(out | {k: plan[k] for k in ("deliverable", "first_generation", "limits")}))
 
@@ -594,7 +587,8 @@ def drive_check(definition: str) -> None:
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def drive_start(target: str, definition: str, ledger: str | None) -> None:
     """Validate DEFINITION with the drive compiler, then atomically dispatch its tasks on TARGET (lane or ask)."""
-    send("drive.started", target, drive=load_drive(definition)[0], **({"ledger": ledger} if ledger is not None else {}))
+    raw, _ = load_spec(definition, compile=True)
+    send("drive.started", target, drive=raw, **({"ledger": ledger} if ledger is not None else {}))
 
 
 @drive_group.command(name="revise")
