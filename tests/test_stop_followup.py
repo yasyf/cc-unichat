@@ -614,3 +614,194 @@ async def test_ten_same_coordinator_stops_deliver_exact_reasons_unread_and_ackno
     assert server.state["lane-a"].run is None and server.state["lane-a"].pending == ()
     assert dangling(server.state) == [] and stalled(server.state) == []
     await close_daemon(server)
+
+
+@pytest.mark.parametrize("mode", ["no_coordinator", "sender_exit"])
+async def test_incident_shaped_failed_launches_preserve_stops_and_held_events_across_retries_and_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Synthetic incident-shaped test (Stop seqs 37503..37545):
+    - Launch events are preserved on Run.events without polluting Run.inbox/read/wakes.
+    - Held events (e.g. non-waking advice notes) survive alongside Stop events through failed launches.
+    - 1st failed launch (unstarted) retries once with the exact original launch events (not run.ended).
+    - 2nd failed launch (unstarted) stops retrying (bounded retries), tallies turn.failed, and holds unread events.
+    - Eventual recovery wake delivers all preserved Stops + held events + the recovery wake cleanly.
+    """
+    db = tmp_path / "log.db"
+    server = make_daemon(db)
+    t1 = f"task-{server.submit('task', 'ask-2', {'brief': 'launch 61 ec2 instances', 'role': 'builder'}).seq}"
+    t2 = f"task-{server.submit('task', 'ask-2', {'brief': 'launch backup spike', 'role': 'builder'}).seq}"
+    # Seed a non-waking held note on lane-a and advance event seq to 37502 (incident Stop range 37503..37545).
+    post_id = f"post-{server.submit('say', 'ask-2', {'doc': {'blocks': [{'kind': 'text', 'text': 'Running.'}]}}).seq}"
+    server.submit("judge.answered", post_id, {"question": "advice", "note": "Keep cleanup visible."})
+    held_seq = server.state.seq
+    assert server.state["lane-a"].held == (held_seq,) and server.state["lane-a"].run is None
+
+    server.log.db.execute("insert into events values(37502, 0.0, 'transport.heard', 'slack', '{}')")
+    server.log.db.commit()
+
+    same_why = "Kill the 61 EC2 instances you launched."
+    if mode == "no_coordinator":
+        # Cold lane: first Stop (seq 37503) launches attempt1; second distinct same-reason Stop lands in inbox.
+        s1 = server.answer({"kind": "task.stopped", "subject": t1, "data": {"why": same_why}}, local=True)["seq"]
+        assert s1 == 37503
+        attempt1 = server.state["lane-a"].run
+        assert attempt1 is not None
+        assert server.state[attempt1].events == (held_seq, s1)
+        assert server.state[attempt1].asks == frozenset({"ask-2"})
+        assert server.state[attempt1].inbox == () and server.state[attempt1].read == 0
+        assert server.state[attempt1].wakes == frozenset()
+        s2 = server.answer({"kind": "task.stopped", "subject": t1, "data": {"why": same_why}}, local=True)["seq"]
+        s3 = server.answer({"kind": "task.stopped", "subject": t2, "data": {"why": same_why}}, local=True)["seq"]
+        assert server.state[attempt1].inbox == (s2, s3) and server.state[attempt1].wakes == {s2, s3}
+        expected = [held_seq, s1, s2, s3]
+    else:
+        # Sender exit: live coordinator sends distinct same-reason Stops + exits cleanly unread -> launches attempt1.
+        server.submit("lane.asked", "lane-a", {"text": "manage active spikes"})
+        sender = server.state["lane-a"].run
+        assert sender is not None
+        # Add a non-waking held note to sender's unread inbox as well.
+        server.submit("judge.answered", post_id, {"question": "advice", "note": "Track instances."})
+        held_seq = server.state.seq
+        s1 = server.answer({"kind": "task.stopped", "subject": t1, "data": {"run": sender, "why": same_why}})["seq"]
+        s2 = server.answer({"kind": "task.stopped", "subject": t1, "data": {"run": sender, "why": same_why}})["seq"]
+        s3 = server.answer({"kind": "task.stopped", "subject": t2, "data": {"run": sender, "why": same_why}})["seq"]
+        assert 37503 <= s1 < s2 < s3 <= 37545
+        server.submit("run.ended", sender, {"outcome": "ok"})
+        attempt1 = server.state["lane-a"].run
+        assert attempt1 is not None and attempt1 != sender
+        assert server.state[attempt1].events == (held_seq, s1, s2, s3)
+        assert server.state[attempt1].asks == frozenset()
+        assert server.state[attempt1].inbox == () and server.state[attempt1].read == 0
+        assert server.state[attempt1].wakes == frozenset()
+        expected = [held_seq, s1, s2, s3]
+
+    # 1st failed launch (unstarted): retries ONCE with all original launch + inbox events (no run.ended noise).
+    server.submit("run.ended", attempt1, {"outcome": "unstarted", "result": "RuntimeError: launch failed #1"})
+    attempt2 = server.state["lane-a"].run
+    assert attempt2 is not None and attempt2 != attempt1 and server.state.defects == {}
+    assert server.state[attempt2].events == tuple(expected)
+    assert server.state[attempt2].inbox == () and server.state[attempt2].read == 0
+    assert server.state["lane-a"].held == () and server.state["lane-a"].pending == ()
+    eff2 = next(e for _, e in server.log.pending() if e.kind == "run.start" and e.data["run"] == attempt2)
+    assert eff2.data["events"] == expected
+    evs2 = prompt_events(monkeypatch, db, server.state, eff2)
+    assert [e["seq"] for e in evs2 if e["kind"] == "task.stopped"] == [s1, s2, s3]
+    assert [e["seq"] for e in evs2 if e["kind"] == "judge.answered"] == [held_seq]
+
+    # 2nd failed launch (unstarted): bounded retries stop, turn.failed tallied, ALL unread events preserved in held.
+    server.submit("run.ended", attempt2, {"outcome": "unstarted", "result": "RuntimeError: launch failed #2"})
+    assert server.state["lane-a"].run is None and server.state["lane-a"].pending == ()
+    assert server.state.defects == {"turn.failed": 1}
+    assert server.state["lane-a"].held == tuple(expected)
+
+    # Eventual recovery: next wake carries every preserved Stop + held event + the recovery wake cleanly.
+    wake_seq = server.submit("lane.asked", "lane-a", {"text": "coordinator back online"}).seq
+    recovered = server.state["lane-a"].run
+    assert recovered is not None and recovered not in (attempt1, attempt2)
+    assert server.state["lane-a"].held == () and server.state["lane-a"].pending == ()
+    assert server.state[recovered].events == (*expected, wake_seq)
+    assert server.state[recovered].inbox == () and server.state[recovered].read == 0
+    eff_rec = next(e for _, e in server.log.pending() if e.kind == "run.start" and e.data["run"] == recovered)
+    evs_rec = prompt_events(monkeypatch, db, server.state, eff_rec)
+    assert [e["seq"] for e in evs_rec if e["kind"] == "task.stopped"] == [s1, s2, s3]
+    assert [e["seq"] for e in evs_rec if e["kind"] == "judge.answered"] == [held_seq]
+    assert any(e["seq"] == wake_seq and e["kind"] == "lane.asked" for e in evs_rec)
+
+    server.submit("run.ended", recovered, {"outcome": "ok"})
+    assert server.state["lane-a"].run is None and server.state["lane-a"].held == ()
+    assert server.state["lane-a"].pending == ()
+    assert dangling(server.state) == [] and stalled(server.state) == []
+    await close_daemon(server)
+
+
+async def test_failed_launch_preserves_1_of_10_and_10_of_10_stops_and_silent_unstarted_after_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "log.db"
+    server = make_daemon(db)
+    same_why = "Kill the 61 EC2 instances you launched."
+
+    # Case 1 (1/10): Single Stop on cold lane, launch fails twice, then recovers without losing the Stop.
+    t_single = f"task-{server.submit('task', 'ask-2', {'brief': 'single spike', 'role': 'builder'}).seq}"
+    s_only = server.answer({"kind": "task.stopped", "subject": t_single, "data": {"why": same_why}}, local=True)["seq"]
+    r1 = server.state["lane-a"].run
+    assert r1 is not None and server.state[r1].events == (s_only,) and server.state[r1].inbox == ()
+    server.submit("run.ended", r1, {"outcome": "unstarted"})
+    r2 = server.state["lane-a"].run
+    assert r2 is not None and r2 != r1 and server.state[r2].events == (s_only,)
+    eff2 = next(e for _, e in server.log.pending() if e.kind == "run.start" and e.data["run"] == r2)
+    assert eff2.data["events"] == [s_only]
+    server.submit("run.ended", r2, {"outcome": "unstarted"})
+    assert server.state["lane-a"].run is None and server.state["lane-a"].held == (s_only,)
+    assert server.state.defects == {"turn.failed": 1}
+    wake1 = server.submit("lane.asked", "lane-a", {"text": "recover single"}).seq
+    r3 = server.state["lane-a"].run
+    assert r3 is not None and server.state[r3].events == (s_only, wake1)
+    server.submit("run.ended", r3, {"outcome": "ok"})
+    assert server.state["lane-a"].run is None and server.state["lane-a"].held == ()
+
+    # Case 2 (10/10 + silent unstarted after run.started advanced read): all 10 distinct Stops survive.
+    t_ten = f"task-{server.submit('task', 'ask-2', {'brief': 'ten stop spike', 'role': 'builder'}).seq}"
+    stop_seqs = [
+        server.answer({"kind": "task.stopped", "subject": t_ten, "data": {"why": same_why}}, local=True)["seq"]
+        for _ in range(10)
+    ]
+    assert len(set(stop_seqs)) == 10
+    first = server.state["lane-a"].run
+    assert first is not None and server.state[first].events == (stop_seqs[0],)
+    assert server.state[first].inbox == tuple(stop_seqs[1:])
+    # Simulate run.start returning run.started with read=len(inbox) before process dies silently (unstarted).
+    server.submit("run.started", first, {"stream": "/s/first.jsonl", "pid": 99, "host": "local", "read": 9})
+    assert server.state[first].read == 9
+    server.submit("run.ended", first, {"outcome": "unstarted", "result": "unstarted: silent exit"})
+    retry = server.state["lane-a"].run
+    assert retry is not None and retry != first
+    assert server.state[retry].events == tuple(stop_seqs)
+    assert server.state[retry].inbox == () and server.state[retry].read == 0
+    eff_retry = next(e for _, e in server.log.pending() if e.kind == "run.start" and e.data["run"] == retry)
+    evs_retry = prompt_events(monkeypatch, db, server.state, eff_retry)
+    assert [e["seq"] for e in evs_retry if e["kind"] == "task.stopped"] == stop_seqs
+    server.submit("run.ended", retry, {"outcome": "ok"})
+    assert server.state["lane-a"].run is None and server.state["lane-a"].held == ()
+    assert dangling(server.state) == [] and stalled(server.state) == []
+    await close_daemon(server)
+
+
+async def test_exact_event_seq_dedupe_across_events_inbox_pending_and_held_and_legacy_run_reload(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "log.db"
+    server = make_daemon(db)
+    t1 = f"task-{server.submit('task', 'ask-2', {'brief': 'dedupe check', 'role': 'builder'}).seq}"
+    why = "Kill the 61 EC2 instances you launched."
+    s1 = server.answer({"kind": "task.stopped", "subject": t1, "data": {"why": why}}, local=True)["seq"]
+    s2 = server.answer({"kind": "task.stopped", "subject": t1, "data": {"why": why}}, local=True)["seq"]
+    assert s1 != s2
+    live_run = server.state["lane-a"].run
+    assert live_run is not None
+    assert server.state[live_run].events == (s1,) and server.state[live_run].inbox == (s2,)
+
+    # Exact same event seq dedupes against run.events and run.inbox; waking pending/held also dedupe by seq.
+    ev1 = Event(s1, 0.0, "task.stopped", t1, {"why": why})
+    ev2 = Event(s2, 0.0, "task.stopped", t1, {"why": why})
+    st = deliver(server.state, "lane-a", ev1, live=True)
+    assert st[live_run].inbox == (s2,) and s1 not in st[live_run].wakes
+    st = deliver(st, "lane-a", ev2, live=True)
+    assert st[live_run].inbox == (s2,)
+    st = deliver(st, "lane-a", ev1, wake=True, live=False)
+    st = deliver(st, "lane-a", ev1, wake=True, live=False)
+    assert st["lane-a"].pending == (s1,)
+    st = deliver(st, "lane-a", ev1, wake=False, live=False)
+    assert st["lane-a"].held == ()
+
+    # Backward compatibility: a persisted Run row saved before `events` existed loads with events=().
+    await close_daemon(server)
+    log = Log(db)
+    raw = json.loads(log.db.execute("select data from subjects where id = ?", (live_run,)).fetchone()[0])
+    raw.pop("events", None)
+    log.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw), live_run))
+    log.db.commit()
+    reloaded = log.replay()
+    assert reloaded[live_run].events == () and reloaded[live_run].inbox == (s2,)
+    log.db.close()
