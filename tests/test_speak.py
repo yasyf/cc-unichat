@@ -787,3 +787,19 @@ def test_withdrawing_a_decision_preserves_its_replacement_reference_across_doc_s
 
     # Plain withdrawal without any ref stays verbatim
     assert speak.withdrawal(story.state, said("No longer needed"), old_id) == "No longer needed"
+
+
+def test_historical_judge_post_replay_delivers_advice_without_republishing(tmp_path: Path) -> None:
+    log = Log(tmp_path / "log.db")
+    state = State()
+    for at, kind, subject, data in (
+        (0.0, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"}),
+        (1.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (2.0, "say", "ask-1", {"doc": said("Ready.")}),
+    ):
+        state, _ = log.append(state, at, kind, subject, data)
+    assert not state["post-3"].draft
+    state, outbox = log.append(state, 3.0, "judge.answered", "post-3", {"question": "post", "note": "Cite the PR."})
+    assert outbox == [] and state.seq in state["run-2"].inbox and state.defects == {}
+    rebuilt = log.replay(rebuild=True)
+    assert not rebuilt["post-3"].draft and rebuilt.seq in rebuilt["run-2"].inbox and rebuilt.defects == {}
