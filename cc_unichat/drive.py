@@ -9,38 +9,44 @@ from dataclasses import replace
 from typing import Any
 
 from . import hosts, reduce
-from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, deps, latest_run, parse_json, seq
-from .model import OWNER, Ask, Event, Lane, State, Subject, Task, until
+from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, latest_run, parse_json, seq
+from .model import OWNER, Ask, Event, Lane, Run, State, Subject, Task, until
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n```", re.S)
 TASK_ROLES = frozenset(r for r in PROFILES["role"] if r not in ("owner", "side"))
 FORBIDDEN_REV = frozenset({"owner", "side", "parent", JOB})
 TOP_KEYS = frozenset("deliverable items kinds limits".split())
+REVISE_KEYS = frozenset("deliverable items kinds drop limits".split())
 LIMIT_KEYS = frozenset(("workers", "jobs"))
 CRIT_KEYS, CHECK_KEYS = frozenset(("text", "check")), frozenset(("id", "command", "host"))
 KIND_KEYS = frozenset(
     "worker repo effort command host ref criteria checks verify max_rework block_successors resources teardown".split()
 )
 ITEM_KEYS = KIND_KEYS | frozenset("id brief kind after priority advances pick group needs".split())
+SPEC_KEYS = KIND_KEYS | frozenset(("kind", "after", "needs"))
+STARTED_KIND_KEYS = frozenset(("criteria", "checks", "verify"))
+STARTED_EDIT_KEYS = STARTED_KIND_KEYS | frozenset(("id", "priority"))
 RESERVED_NEEDS = frozenset(
     "after always_after pool_limit command host ref yield for yielded_run follow fyi done cleanup_for unresolved "
     "external_cloud drive item node order round reworks max_rework block_successors gate children checks review "
     "criteria check_id work fp isolated fence_seq failures history advised verdict stale_upstreams kind kind_revision "
     "spec overrides resources teardown produces card doc research verify limits agent_id steer dropped".split()
 )
-DEFAULT_REWORK, MAX_REWORK = 2, 5
+DEFAULT_REWORK, MAX_REWORK, DEAD = 2, 5, frozenset(("stopped", "failed", "rejected"))
 ARTIFACT_KEYS = frozenset("path ref uri digest content text data files format media_type".split())
 FORBIDDEN_VERIFIER = frozenset(
     "thought_trail reasoning chain_of_thought scratchpad transcript stream earlier_runs progress result session "
     "brief ledger editorial instructions coordinator_notes notes events projection rulings lineage open tasks runs "
     "deliverables advances pick words".split()
 )
+RUNTIME_NEEDS = ("reworks", "failures", "history", "fence_seq", "stale_upstreams", "yielded_run")
+MUTABLE_NEEDS = ("criteria", "pool_limit", "limits", "spec")
 Chk = Callable[..., bool]
 
 
 class DriveError(ValueError):
-    """Raised when a drive definition fails validation before any state is written."""
+    """Raised when a drive definition or revision fails validation before any state is written."""
 
     def __init__(self, issues: Sequence[tuple[str, str, str]]) -> None:
         self.issues = tuple(issues)
@@ -70,9 +76,18 @@ def checker() -> tuple[list[tuple[str, str, str]], Chk]:
     return out, lambda ok, i, m, c="schema": bool(ok) or bool(out.append((i, c, m)))
 
 
+def work_kids(work: Task) -> tuple[str, ...]:
+    return tuple(work.needs.get("children") or ())
+
+
 def work_gate(work: Task) -> str:
-    kids = work.needs.get("children") or ()
+    kids = work_kids(work)
     return kids[-1] if kids else work.id
+
+
+def ask_works(subjects: Mapping[str, Subject], ask_id: str) -> list[Task]:
+    ws = [t for t in subjects.values() if isinstance(t, Task) and t.ask == ask_id and t.needs.get("node") == "work"]
+    return sorted(ws, key=lambda t: (t.needs.get("order", 0), seq(t.id), t.id))
 
 
 def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
@@ -257,17 +272,17 @@ def compile_drive(
     subjects: Mapping[str, Subject] | None = None,
     lane: str | None = None,
     base_seq: int = 0,
+    ctx: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate and compile one drive definition into ordinary tasks/jobs or raise DriveError."""
     if not isinstance(raw, Mapping):
         raise DriveError([("drive", "schema", "drive must be an object with deliverable and items")])
-    issues, chk = checker()
+    ctx, (issues, chk) = ctx or {}, checker()
     chk(not (ex := sorted(set(raw) - TOP_KEYS)), "drive", f"unknown field(s): {', '.join(ex)}")
     for req in ("deliverable", "items"):
         chk(req in raw, req, f"missing required field {req!r}")
     deliverable = text(raw.get("deliverable")) or ""
     chk("deliverable" not in raw or bool(deliverable), "deliverable", "deliverable must be non-empty")
-
     limits: dict[str, int] = {}
     if "limits" in raw and chk(isinstance(rl := raw["limits"], Mapping), "limits", "limits must be an object"):
         chk(not (ex := sorted(set(rl) - LIMIT_KEYS)), "limits", f"unknown limit(s): {', '.join(ex)}")
@@ -277,10 +292,13 @@ def compile_drive(
 
     ln = subjects.get(lane) if lane and subjects else None
     base_k = {k: dict(v.get("fields", v)) for k, v in ln.kinds.items()} if isinstance(ln, Lane) else {}
-    kmap = merge_kinds(base_k, raw["kinds"], chk, local=local)[0] if "kinds" in raw else base_k
+    kmap = {k: dict(v) for k, v in ctx["kinds"].items()} if "kinds" in ctx else base_k
+    if "kinds" not in ctx and "kinds" in raw:
+        kmap = merge_kinds(base_k, raw["kinds"], chk, local=local)[0]
 
+    dead, dropped = ctx.get("dead", {}), ctx.get("dropped", frozenset())
     entries = parse_items(raw.get("items"), chk) if "items" in raw else []
-    seen_ids = {i for i, _ in entries}
+    seen_ids, own_prefix = {i for i, _ in entries}, f"task-{base_seq}." if base_seq else ""
     prereqs, ext_deps = ({i: [] for i, _ in entries} for _ in range(2))
     for iid, e in entries:
         if (af := e.get("after")) is None:
@@ -289,6 +307,12 @@ def compile_drive(
             for d in dict.fromkeys(x.strip() for x in af):
                 if d in seen_ids:
                     prereqs[iid].append(d)
+                elif d in dead:
+                    if (dg := work_gate(dead[d])) not in ext_deps[iid]:
+                        ext_deps[iid].append(dg)
+                elif d in dropped or (own_prefix and d.startswith(own_prefix)):
+                    msg = f"dependency {d!r} was dropped" if d in dropped else f"use item id, not {d!r}"
+                    chk(False, iid, msg, "unknown_endpoint")
                 elif subjects is not None and d in subjects:
                     why = reduce.valid_deps(subjects, lane, [d])
                     if chk(why is None, iid, why or "", "unknown_endpoint") and d not in ext_deps[iid]:
@@ -324,6 +348,7 @@ def compile_drive(
         wid = f"task-{base_seq}.{iid}"
         cids = [f"{wid}.check.{c['id']}" for c in cjobs]
         gid = gates[iid] = f"{wid}.review" if rev else (cids[-1] if cids else wid)
+        spec = {k: walk(e[k]) for k in e if k in SPEC_KEYS and (kname is not None or e[k] is not None)}
         meta = dict(item=iid, node="work", order=idx, reworks=0, max_rework=kf["mr"], block_successors=kf["bs"])
         opt = dict(
             criteria=kf["crit"] or None,
@@ -331,12 +356,12 @@ def compile_drive(
             limits=dict(limits) or None,
             resources=kf["resources"] or None,
             teardown=td if isinstance(td := eff.get("teardown"), str) else None,
+            kind=kname if isinstance(kname, str) else None,
+            spec=spec or None,
         )
         needs = user_needs | meta | {k: v for k, v in opt.items() if v is not None}
         if role == JOB and (cmd := text(eff.get("command"))):
             needs |= {"command": cmd, "host": eff.get("host") or BOX} | ({"ref": r} if (r := eff.get("ref")) else {})
-        if kspec is not None:
-            needs |= {"kind": kname} | ({"overrides": ov} if (ov := {k: e[k] for k in KIND_KEYS if k in e}) else {})
         tf = dict(brief=brief, needs=needs, role=role or "", priority=prio)
         tf |= {k: v if isinstance(v := eff.get(k), str) else None for k in ("repo", "effort")}
         tf |= {"group": v if isinstance(v := e.get("group"), str) else None}
@@ -385,31 +410,27 @@ def sync_nodes(
     state: State,
     event: Event,
     work: Task,
-    checks: Sequence[Mapping[str, Any]],
-    review: Mapping[str, Any] | None,
+    sp: Mapping[str, Any],
+    limits: Mapping[str, int] = (),
     *,
-    limits: Mapping[str, int] | None = None,
     fencing: bool = False,
+    old_kids: Sequence[str] | None = None,
 ) -> tuple[State, list[Any], bool, str]:
     effects, item, dirty, prev = [], work.needs["item"], False, work.id
-    lims = dict(limits) if limits is not None else dict(work.needs.get("limits") or {})
-    if limits is None and not lims:
-        for t in (work, *reduce.child_nodes(state, work)):
-            if (v := t.needs.get("pool_limit")) is not None:
-                lims.setdefault("jobs" if t.role == JOB else "workers", int(v))
+    lims = dict(limits)
     base = {"item": item, "order": work.needs.get("order", 0), "work": work.id}
     base_kw = dict(ask=work.ask, lane=work.lane, rank=work.rank, priority=work.priority)
     jlim, wlim = ({"pool_limit": lims[s]} if s in lims else {} for s in ("jobs", "workers"))
     desired = []
-    for c in checks:
+    for c in sp["checks"]:
         ex = dict(node="check", check_id=c["id"], command=c["command"], host=c["host"], fp=c["fp"]) | jlim
         ex |= {"ref": c["ref"]} if c.get("ref") else {}
         desired.append((f"{work.id}.check.{c['id']}", JOB, f"Check {item}:{c['id']}: {c['command']}", c["repo"], ex))
-    if review:
-        rx = dict(node="review", criteria=[dict(c) for c in review["criteria"]], fp=review["fp"], isolated=True) | wlim
-        desired.append((f"{work.id}.review", review["role"], f"Review {item} against criteria", None, rx))
+    if rev := sp["review"]:
+        rx = dict(node="review", criteria=[dict(c) for c in rev["criteria"]], fp=rev["fp"], isolated=True) | wlim
+        desired.append((f"{work.id}.review", rev["role"], f"Review {item} against criteria", None, rx))
     children = [nid for nid, *_ in desired]
-    old_g = work_gate(work)
+    wanted = set(children)
     for nid, role, brief, repo, raw_ex in desired:
         ex = raw_ex | ({"fence_seq": event.seq} if fencing else {})
         cur = state.subjects.get(nid)
@@ -421,140 +442,296 @@ def sync_nodes(
             if cur.priority != work.priority or nn != cur.needs:
                 state = state.put(replace(cur, priority=work.priority, needs=nn))
         elif not keep:
-            dirty = True
+            dirty, w = True, until(prev) if state[prev].open else OWNER
             if isinstance(cur, Task):
                 state, e1 = reduce.fence_task(state, event, cur, after=(prev,))
                 effects += e1
                 t = state[nid]
                 nn = {k: v for k, v in t.needs.items() if k not in ("pool_limit", "ref")} | ex
-                state = state.put(replace(t, role=role, repo=repo, brief=brief, priority=work.priority, needs=nn))
+                state = state.put(
+                    replace(t, wait=w, role=role, repo=repo, brief=brief, priority=work.priority, needs=nn)
+                )
             else:
-                w = until(prev) if state[prev].open else OWNER
                 nt = Task(id=nid, wait=w, role=role, repo=repo, brief=brief, after=(prev,), needs=base | ex, **base_kw)
                 state = state.put(nt)
         prev = nid
-    for dt in [n for n in reduce.child_nodes(state, work) if n.id not in children]:
-        if dt.open:
+    for dead in [i for i in (work_kids(work) if old_kids is None else old_kids) if i not in wanted]:
+        if isinstance(dt := state.subjects.get(dead), Task) and dt.open:
             state, e1 = reduce.fence_task(state, event, dt, close="superseded")
             effects, dirty = effects + e1, True
-        elif dt.outcome == "ok":
+        elif isinstance(dt, Task) and dt.outcome == "ok":
             dirty = True
-    if not fencing or dirty or prev != old_g:
-        wn = {k: v for k, v in state[work.id].needs.items() if k != "children"} | (
-            {"children": children} if children else {}
-        )
+    wn = {k: v for k, v in state[work.id].needs.items() if k != "children"} | (
+        {"children": children} if children else {}
+    )
+    if wn != state[work.id].needs:
         state = state.put(replace(state[work.id], needs=wn))
-        if fencing and prev != old_g:
-            for t in [t for t in state.of(Task) if old_g in deps(t) and t.id not in children]:
-                al = [prev if d == old_g else d for d in (t.needs.get("always_after") or ())]
-                na = tuple(prev if d == old_g else d for d in t.after)
-                state = state.put(replace(t, after=na, needs={**t.needs, "always_after": al} if al else t.needs))
-    return state, effects, dirty or prev != old_g, prev
+    return state, effects, dirty, prev
 
 
-def merge_kind(prev: Mapping[str, Any] | None, data: Mapping[str, Any]) -> dict[str, Any]:
-    out = {} if prev is None or data.get("replace") else dict(prev.get("fields", {}))
-    for k in KIND_KEYS & set(data):
-        out.pop(k, None) if data[k] is None else out.__setitem__(k, data[k])
-    return out
+def drive_asks(subjects: Mapping[str, Subject], lane_id: str) -> list[str]:
+    ts = (t for t in subjects.values() if isinstance(t, Task) and t.lane == lane_id and t.needs.get("node") == "work")
+    return sorted({t.ask for t in ts if t.open or (isinstance(a := subjects.get(t.ask), Ask) and a.open)}, key=seq)
 
 
-def put_kind(kinds: dict[str, Mapping[str, Any]], name: str, spec: Mapping[str, Any]) -> int | None:
-    clean, prev = walk(merge_kind(None, spec)), kinds.get(name)
-    if prev and walk(prev.get("fields", {})) == clean:
-        return None
-    rev = (prev["revision"] if prev else 0) + 1
-    kinds[name] = {"revision": rev, "fields": clean}
-    return rev
+def fail(item: str, code: str, msg: str) -> Any:
+    raise DriveError([(item, code, msg)])
 
 
-def drive_rule(
-    subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any], *, local: bool = True
-) -> str | None:
-    target = subjects.get(subject)
-    if isinstance(target, Ask) and (not target.open or target.lane is None):
-        return f"{subject} is already closed" if not target.open else f"{subject} has no lane yet"
-    if not isinstance(target, Ask | Lane):
-        return f"{subject} is not a lane or ask"
-    if why := reduce.stopped_msg(subjects, subject):
-        return why
-    lid = target.id if isinstance(target, Lane) else target.lane
-    try:
-        compile_drive(data.get("drive"), local=local, subjects=subjects, lane=lid)
-    except DriveError as err:
-        return str(err)
-    return None
+def target_lane(subjects: Mapping[str, Subject], subject: str) -> tuple[Lane, Ask | None]:
+    t = subjects.get(subject)
+    if isinstance(t, Ask):
+        if not t.open or not isinstance(ln := subjects.get(t.lane or ""), Lane):
+            fail(subject, "permission", f"{subject} {'is already closed' if not t.open else 'has no lane yet'}")
+    elif isinstance(t, Lane):
+        ln, t = t, None
+    else:
+        fail(subject, "permission", f"{subject} is not a lane or ask")
+    if ln.stopped is not None:
+        fail(ln.id, "permission", f"{ln.id} is stopped: {ln.stopped}")
+    return ln, t
 
 
-def kind_rule(subjects: Mapping[str, Subject], lane_id: str, data: Mapping[str, Any]) -> str | None:
-    if not isinstance(ln := subjects.get(lane_id), Lane):
-        return f"{lane_id} is not a lane"
-    if why := reduce.stopped_msg(subjects, lane_id):
-        return why
-    if not is_name(name := data.get("name")):
-        return f"invalid kind name {name!r}"
-    if ex := sorted(set(data) - {"name", "replace", "run", "ledger", *KIND_KEYS}):
-        return f"unknown kind field(s): {', '.join(ex)}"
-    merged = merge_kind(ln.kinds.get(name), data)
-    if name not in ln.kinds and not merged:
-        return f"kind {name} needs at least one non-null field"
+def plan_start(
+    subjects: Mapping[str, Subject], subject: str, raw: Any, *, local: bool = True, base_seq: int = 0
+) -> tuple[Lane, Ask | None, dict[str, Any]]:
+    lane, ask = target_lane(subjects, subject)
+    if ask is not None and ask_works(subjects, ask.id):
+        fail(ask.id, "duplicate", f"{ask.id} already has a drive; use ccu drive revise")
+    if ask is None and (active := drive_asks(subjects, lane.id)):
+        fail(lane.id, "duplicate", f"{lane.id} already has an active drive ({', '.join(active)}); use ccu drive revise")
+    if ask is not None and isinstance(raw, Mapping) and isinstance(rk := raw.get("kinds"), Mapping):
+        if drive_asks(subjects, lane.id):
+            for name, spec in rk.items():
+                if name in lane.kinds and isinstance(spec, Mapping):
+                    clean = walk({k: v for k, v in spec.items() if k in KIND_KEYS and v is not None})
+                    if clean != walk(lane.kinds[name].get("fields", {})):
+                        fail(f"kinds.{name}", "conflict", f"kind {name!r} exists on {lane.id}; use ccu drive revise")
+    return lane, ask, compile_drive(raw, local=local, subjects=subjects, lane=lane.id, base_seq=base_seq)
+
+
+def check_summary(state: State, subject: str, data: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
+    lane, _, plan = plan_start(state.subjects, subject, data["drive"], local=local, base_seq=state.seq + 1)
+    n, w = len(plan["items"]), len(plan["first_generation"])
+    repos = [sp["task"]["repo"] for sp in plan["items"] if sp["task"]["role"] != JOB] or [None]
+    base = Task(id="", wait=None, ask="", lane=lane.id, brief="", rank=lane.rank)
+    cap = max(hosts.pool_cap(state, replace(base, repo=r), "agents") for r in repos)
+    eff = min(cap, plan["limits"]["workers"]) if "workers" in plan["limits"] else cap
+    line = f"ok: {n} item{'s' * (n != 1)}, first-generation width {w}, worker limit {eff}"
+    return dict(ok=True, items=n, first_generation=w, worker_limit=eff, text=line)
+
+
+def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, local: bool = True) -> dict[str, Any]:
+    lane, ask = target_lane(subjects, subject)
+    if not isinstance(raw, Mapping):
+        fail("revise", "schema", "revise spec must be a JSON object")
     issues, chk = checker()
-    validate_fields(merged, f"kinds.{name}", chk, partial=True)
-    return str(DriveError(issues)) if issues else None
+    chk(not (ex := sorted(set(raw) - REVISE_KEYS)), "revise", f"unknown field(s): {', '.join(ex)}")
+    chk(any(k in raw for k in REVISE_KEYS), "revise", f"revise needs one of {', '.join(sorted(REVISE_KEYS))}")
+    old_kinds = {k: dict(v.get("fields", v)) for k, v in lane.kinds.items()}
+    new_kinds, deleted_kinds = dict(old_kinds), set()
+    if "kinds" in raw:
+        new_kinds, deleted_kinds = merge_kinds(old_kinds, raw["kinds"], chk, local=local, patch=True)
+    needs_drive = any(k in raw for k in ("items", "drop", "limits", "deliverable"))
+    active, target_ask = drive_asks(subjects, lane.id), None
+    if ask is not None:
+        has_w = bool(ask_works(subjects, ask.id))
+        chk(not needs_drive or has_w, ask.id, f"{ask.id} has no drive; use ccu drive start")
+        target_ask = ask if has_w else None
+    elif needs_drive and len(active) == 1:
+        target_ask = subjects[active[0]] if isinstance(subjects.get(active[0]), Ask) else None
+    elif needs_drive:
+        why = f"has multiple active drives ({', '.join(active)}); target ask" if active else "has no active drive"
+        chk(False, lane.id, f"{lane.id} {why}")
+    if issues:
+        raise DriveError(issues)
+
+    runs = (r for r in subjects.values() if isinstance(r, Run) and r.role != "judge")
+    started_about = {r.about for r in runs if r.held is None or r.started or r.finished}
+    drive_ids = list(dict.fromkeys([*([target_ask.id] if target_ask else ()), *(active if "kinds" in raw else ())]))
+    plans: list[dict[str, Any]] = []
+    for aid in drive_ids:
+        a_obj, works = subjects[aid], ask_works(subjects, aid)
+        assert isinstance(a_obj, Ask)
+        base_seq = seq(works[0].id)
+        dead = {w.needs["item"]: w for w in works if w.outcome in DEAD}
+        live = {w.needs["item"]: w for w in works if w.outcome not in DEAD}
+        started = {i for i, w in live.items() if not w.open or bool({w.id, *work_kids(w)} & started_about)}
+        primary = target_ask is not None and aid == target_ask.id
+        if not primary and not live:
+            continue
+
+        drop_ids: list[str] = []
+        if (
+            primary
+            and "drop" in raw
+            and chk(isinstance(rd := raw["drop"], list) and all(text(x) for x in rd), "drop", "drop must be list")
+        ):
+            for iid in dict.fromkeys(x.strip() for x in rd):
+                if iid in dead or iid in started:
+                    chk(False, iid, f"cannot drop {'closed' if iid in dead else 'started'} item {iid!r}", "started")
+                elif chk(iid in live, iid, f"unknown item {iid!r}", "unknown_endpoint"):
+                    drop_ids.append(iid)
+        drop_set, patches, added = set(drop_ids), {}, []
+        if primary and "items" in raw:
+            for iid, p in parse_items(raw["items"], chk, allow_empty=True):
+                if not chk(iid not in drop_set, iid, f"item {iid!r} cannot be both dropped and edited"):
+                    continue
+                if iid in dead:
+                    chk(False, iid, f"cannot edit closed item {iid!r} ({dead[iid].outcome})", "started")
+                elif iid in live:
+                    if iid in started:
+                        chk(not (ex := sorted(set(p) - ITEM_KEYS)), iid, f"unknown field(s): {', '.join(ex)}")
+                        bad = sorted((set(p) & ITEM_KEYS) - STARTED_EDIT_KEYS)
+                        chk(not bad, iid, f"started item {iid!r} cannot edit {', '.join(bad)}", "started")
+                    patches[iid] = p
+                else:
+                    added.append(p)
+
+        merged_items: list[dict[str, Any]] = []
+        for iid, w in live.items():
+            if iid in drop_set:
+                continue
+            old_item = {"id": iid, "brief": w.brief, "priority": w.priority} | dict(w.needs.get("spec") or {})
+            old_item |= {k: v for k, v in (("group", w.group), ("advances", w.advances), ("pick", w.pick)) if v}
+            new_item = dict(old_item)
+            for k, v in (patches.get(iid) or {}).items():
+                if k == "kind" and v is None:
+                    new_item.pop("kind", None)
+                elif k != "id":
+                    new_item[k] = [] if k == "after" and v is None else v
+            if (kn := new_item.get("kind")) in deleted_kinds:
+                chk(False, iid, f"cannot remove kind {kn!r} used by item {iid!r}")
+            if iid in started and "kinds" in raw:
+                ks0, ks1 = old_kinds.get(kn or "", {}), new_kinds.get(kn or "", {})
+                b0 = walk({k: old_item.get(k, ks0.get(k)) for k in KIND_KEYS if k in old_item or k in ks0})
+                b1 = walk({k: new_item.get(k, ks1.get(k)) for k in KIND_KEYS if k in new_item or k in ks1})
+                if bad := sorted(k for k in (KIND_KEYS - STARTED_KIND_KEYS) if b0.get(k) != b1.get(k)):
+                    chk(False, iid, f"started item {iid!r} cannot edit {', '.join(bad)} via kind {kn!r}", "started")
+            merged_items.append(new_item)
+        merged_items.extend(dict(p) for p in added)
+        if issues:
+            raise DriveError(issues)
+
+        cur_lim = next((dict(w.needs["limits"]) for w in live.values() if w.needs.get("limits")), {})
+        rl = raw["limits"] if primary and "limits" in raw else cur_lim
+        new_lim: Any = {} if rl is None else rl
+        if isinstance(rl, Mapping):
+            new_lim = {k: v for k, v in (cur_lim | dict(rl)).items() if v is not None}
+        deliv = raw["deliverable"] if primary and "deliverable" in raw else (a_obj.deliverable or a_obj.words)
+        cand: dict[str, Any] = dict(deliverable=deliv, items=merged_items)
+        if new_lim or (primary and "limits" in raw and rl is not None and not isinstance(rl, Mapping)):
+            cand["limits"] = new_lim
+        dropped_tids = frozenset(nid for iid in drop_ids for nid in (live[iid].id, *work_kids(live[iid])))
+        ctx = dict(kinds=new_kinds, dead=dead, dropped=dropped_tids)
+        compiled = compile_drive(cand, local=local, subjects=subjects, lane=lane.id, base_seq=base_seq, ctx=ctx)
+        plans.append(dict(ask_id=aid, live=live, started=started, drop=drop_ids, compiled=compiled))
+    return dict(lane_id=lane.id, kinds=new_kinds, deleted=deleted_kinds, plans=plans)
 
 
-reduce.RULES["drive.started"] = drive_rule
-reduce.RULES["kind.defined"] = kind_rule
+def check_rule(fn: Callable[..., Any], key: str) -> Callable[..., str | None]:
+    def rule(s: Mapping[str, Subject], sub: str, data: Mapping[str, Any], *, local: bool = True) -> str | None:
+        try:
+            fn(s, sub, data.get(key), local=local)
+        except DriveError as exc:
+            return str(exc)
+        return None
+
+    return rule
+
+
+drive_rule, revise_rule = check_rule(plan_start, "drive"), check_rule(plan_revise, "revise")
+reduce.RULES["drive.started"], reduce.RULES["drive.revised"] = drive_rule, revise_rule
+
+
+def apply_plans(state: State, event: Event, doc: Mapping[str, Any], *, fencing: bool) -> reduce.Result:
+    lane: Lane = state[doc["lane_id"]]
+    kinds = {k: v for k, v in lane.kinds.items() if k not in doc.get("deleted", ())}
+    for name, spec in doc["kinds"].items():
+        prev, clean = kinds.get(name), walk({k: v for k, v in spec.items() if k in KIND_KEYS and v is not None})
+        if not prev or walk(prev.get("fields", {})) != clean:
+            kinds[name] = {"revision": (prev["revision"] if prev else 0) + 1, "fields": clean}
+    lane = replace(lane, kinds=kinds)
+    state, effects, roots, gate_changes = state.put(lane), [], set(), {}
+
+    for dp in doc["plans"]:
+        aid, live, started, compiled = dp["ask_id"], dp["live"], dp["started"], dp["compiled"]
+        state = state.put(replace(state[aid], deliverable=compiled["deliverable"]))
+        for iid in dp["drop"]:
+            for nid in (live[iid].id, *work_kids(live[iid])):
+                if isinstance(t := state.subjects.get(nid), Task) and t.open:
+                    state, e1 = reduce.fence_task(state, event, t, close="stopped", why="dropped by revise")
+                    effects += e1
+        for sp in compiled["items"]:
+            iid, wid = sp["id"], sp["work_id"]
+            new_n = dict(sp["task"]["needs"])
+            w = until(*sp["deps"]) if sp["deps"] else OWNER
+            if iid not in live:
+                kw = dict(id=wid, wait=w, ask=aid, lane=lane.id, rank=lane.rank, after=sp["deps"])
+                updated, old_g, old_kids = Task(**kw, **{**sp["task"], "needs": new_n}), None, None
+            else:
+                cur: Task = state[wid]
+                old_g, old_kids = work_gate(cur), work_kids(cur)
+                rt = {k: cur.needs[k] for k in RUNTIME_NEEDS if k in cur.needs}
+                if iid not in started:
+                    if held := [r.id for r in state.live(Run) if r.about == wid and r.held and r.role != "judge"]:
+                        state = state.drop(*held)
+                    updated = replace(cur, wait=w, after=sp["deps"], **{**sp["task"], "needs": new_n | rt})
+                else:
+                    kept = {k: v for k, v in cur.needs.items() if k not in MUTABLE_NEEDS}
+                    kept |= {k: new_n[k] for k in MUTABLE_NEEDS if k in new_n}
+                    updated = replace(cur, priority=sp["task"]["priority"], needs=kept | rt)
+            skw = dict(fencing=fencing and iid in live, old_kids=old_kids)
+            state, e1, dirty, new_g = sync_nodes(state.put(updated), event, updated, sp, compiled["limits"], **skw)
+            effects += e1
+            if old_g is not None and new_g != old_g:
+                gate_changes[old_g] = (wid, new_g)
+            if iid in started and (dirty or new_g != old_g) and not updated.open and state[new_g].open:
+                roots.add(new_g)
+
+    for old_g, (wid, new_g) in gate_changes.items():
+        for t in [t for t in state.of(Task) if old_g in t.after and t.needs.get("work") != wid]:
+            na = tuple(dict.fromkeys(new_g if d == old_g else d for d in t.after))
+            al = list(dict.fromkeys(new_g if d == old_g else d for d in (t.needs.get("always_after") or ())))
+            state = state.put(replace(t, after=na, needs={**t.needs, "always_after": al} if al else t.needs))
+    if roots:
+        state, f_eff = reduce.fence_dependents(state, event, roots, reopen=False)
+        effects += f_eff
+    state, more = reduce.schedule(state, event)
+    for dp in doc["plans"]:
+        aid = dp["ask_id"]
+        if state[aid].open:
+            on_wait = reduce.waiting(state, state[aid]) | ({state[lane.id].run} if state[lane.id].run else set())
+            state = state.put(replace(state[aid], wait=until(*on_wait) if on_wait else OWNER))
+    return state, [*effects, *more]
 
 
 @reduce.on("drive.started")
 def start_drive(state: State, event: Event) -> reduce.Result:
-    target = state[event.subject]
-    lane = target if isinstance(target, Lane) else state[target.lane]
-    plan = compile_drive(event.data["drive"], subjects=state.subjects, lane=lane.id, base_seq=event.seq)
+    lane, ask, plan = plan_start(state.subjects, event.subject, event.data["drive"], base_seq=event.seq)
     aid, deliv = f"ask-{event.seq}", plan["deliverable"]
-    if isinstance(target, Lane):
-        ask = Ask(id=aid, wait=OWNER, words=deliv, source=aid, lane=lane.id, deliverable=deliv)
-    else:
-        ask = replace(target, deliverable=deliv)
-    kinds = dict(lane.kinds)
-    for name, spec in plan["kinds"].items():
-        put_kind(kinds, name, spec)
-    state = state.put(replace(lane, kinds=kinds), ask)
-    for sp in plan["items"]:
-        w = until(*sp["deps"]) if sp["deps"] else OWNER
-        work = Task(id=sp["work_id"], wait=w, ask=ask.id, lane=lane.id, rank=lane.rank, after=sp["deps"], **sp["task"])
-        state, _, _, _ = sync_nodes(state.put(work), event, work, sp["checks"], sp["review"], limits=plan["limits"])
-    state, more = reduce.schedule(state, event)
-    on_wait = reduce.waiting(state, state[ask.id]) | ({state[lane.id].run} if state[lane.id].run else set())
-    return state.put(replace(state[ask.id], wait=until(*on_wait) if on_wait else OWNER)), more
+    ask = Ask(id=aid, wait=OWNER, words=deliv, source=aid, lane=lane.id, deliverable=deliv) if ask is None else ask
+    dp = dict(ask_id=ask.id, live={}, started=set(), drop=(), compiled=plan)
+    return apply_plans(state.put(ask), event, dict(lane_id=lane.id, kinds=plan["kinds"], plans=[dp]), fencing=False)
 
 
-@reduce.on("kind.defined")
-def define_kind(state: State, event: Event) -> reduce.Result:
-    lane: Lane = state[event.subject]
-    name, kinds = event.data["name"], dict(lane.kinds)
-    merged = merge_kind(kinds.get(name), event.data)
-    if put_kind(kinds, name, merged) is None:
-        return state, []
-    state, effects, roots = state.put(replace(lane, kinds=kinds)), [], set()
-    works = [
-        t for t in state.of(Task) if t.lane == lane.id and t.needs.get("node") == "work" and t.needs.get("kind") == name
-    ]
-    for work in sorted(works, key=lambda t: (seq(t.id), t.needs.get("order", 0), t.id)):
-        over = work.needs.get("overrides") or {}
-        eff = {k: over[k] if k in over else merged[k] for k in KIND_KEYS if k in over or k in merged}
-        eff |= {"worker": work.role} | ({"repo": work.repo} if work.repo else {})
-        kf = validate_fields(eff, work.id, lambda ok, *_: bool(ok))
-        wn = {k: v for k, v in work.needs.items() if k != "criteria"} | ({"criteria": kf["crit"]} if kf["crit"] else {})
-        work = replace(work, needs=wn)
-        state = state.put(work)
-        state, e1, dirty, gate = sync_nodes(state, event, work, kf["checks"], kf["review"], fencing=True)
-        effects += e1
-        if dirty:
-            roots.add(gate)
-    if roots:
-        state, f_eff = reduce.fence_dependents(state, event, roots, reopen=False)
-        state, more = reduce.schedule(state, event)
-        effects += [*f_eff, *more]
-    return state, effects
+@reduce.on("drive.revised")
+def revise_drive(state: State, event: Event) -> reduce.Result:
+    return apply_plans(state, event, plan_revise(state.subjects, event.subject, event.data["revise"]), fencing=True)
+
+
+def reply(state: State, kind: str, subject: str, data: Mapping[str, Any]) -> dict[str, Any]:
+    target = state.subjects[subject]
+    lid = target.id if isinstance(target, Lane) else target.lane
+    assert lid is not None
+    if kind == "drive.started":
+        aid = subject if isinstance(target, Ask) else f"ask-{state.seq}"
+        return {"seq": state.seq, "ask": aid, "tasks": {t.needs["item"]: t.id for t in ask_works(state.subjects, aid)}}
+    out: dict[str, Any] = {"seq": state.seq, "lane": lid}
+    if isinstance(rk := (data.get("revise") or {}).get("kinds"), Mapping):
+        out["kinds"] = {k: state[lid].kinds[k]["revision"] for k in sorted(rk) if k in state[lid].kinds}
+    active = drive_asks(state.subjects, lid)
+    if aid := target.id if isinstance(target, Ask) else (active[0] if len(active) == 1 else None):
+        tasks = {t.needs["item"]: t.id for t in ask_works(state.subjects, aid) if t.outcome not in DEAD}
+        out |= {"ask": aid, "tasks": tasks}
+    return out
