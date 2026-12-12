@@ -5027,6 +5027,46 @@ def test_coordinator_guidance_parallelizes_independent_decisions_without_serial_
     assert prompt.count("Use a diagram when it explains the point") == 1
 
 
+def test_coordinator_instructions_expose_exact_head_change_usage_and_ended_hold_guidance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codex_prompt = rules_of(command("owner", None, True))
+    pin_claude_owner(monkeypatch)
+    claude_prompt = rules_of(command("owner", None, True))
+    owner_only = run.config.text("roles/owner.md")
+    owner_prompt = system("owner")
+
+    for generated in (codex_prompt, claude_prompt):
+        usage_block = generated.split("<usage>\n", 1)[1].split("\n</usage>", 1)[0]
+        change_line = next(line for line in usage_block.splitlines() if line.startswith("ccu change "))
+        for token in (
+            "ccu change PR",
+            "[--head TEXT]",
+            "[--hold TEXT]",
+            "[--ready]",
+            "--hold WHY",
+            "--head SHA --ready",
+        ):
+            assert token in change_line
+        for phrase in (
+            "On any tracked PR in your lane, run `ccu change PR --head SHA --ready` yourself at the verified exact "
+            "head to lift an ended worker's hold",
+            "(or `ccu change PR --hold WHY` to hold or replace an ended worker's hold) instead of routing through "
+            "another worker",
+            "live worker holds, operator holds, other lanes' PRs and all review, approval and check gates stay in "
+            "force",
+        ):
+            assert phrase in owner_only
+            assert phrase in owner_prompt
+            assert generated.count(phrase) == 1
+
+    assert "ccu change " not in cli.usage(*PROFILES["role"]["side"]["verbs"])
+    for role in ("builder", "rote", "operator", "find", "research", "review"):
+        worker_prompt = rules_of(command(role, None, PROFILES["role"][role]["host"] == "local"))
+        usage_block = worker_prompt.split("<usage>\n", 1)[1].split("\n</usage>", 1)[0]
+        assert "ccu change " not in usage_block
+
+
 def test_an_open_check_back_shows_its_lane_when_it_wakes() -> None:
     story = routed()
     story("task", "ask-1", brief="check the push run", at=7200.0, role="find")

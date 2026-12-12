@@ -103,7 +103,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 def usage(*verbs: str) -> str:
     named = verbs or (
         *"say curate decide task job stop lane ask deliverable ask-parent forward-to-parent".split(),
-        *"reply show log ruling page check spend problem tell".split(),
+        *"reply change show log ruling page check spend problem tell".split(),
         "context put",
     )
     lines = []
@@ -439,7 +439,7 @@ def forward_to_parent(id: str, comment: str, done: bool) -> None:
 @click.option("--past-queue", help="Ask to merge past the merge queue at its head: why it cannot wait.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def change(pr: str, **kw: Any) -> None:
-    """Report a PR as owner/repo#number: the one a builder opened, or what changed about it."""
+    """Report a PR as owner/repo#number: open, hold (--hold WHY), or mark an exact head ready (--head SHA --ready)."""
     why, ready, stored = kw.pop("why"), kw.pop("ready"), kw.pop("stored")
     if not changes.CHANGE_ID.fullmatch(pr := changes.change_id(pr)):
         raise click.BadParameter(changes.PR_HINT, param_hint="PR")

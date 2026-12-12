@@ -54,6 +54,15 @@ def test_owner_usage_say_line_names_block_kinds_and_when_to_use_a_visual() -> No
         assert token in say_line
 
 
+def test_owner_usage_includes_exact_head_change_ready_and_hold() -> None:
+    change_line = next(line for line in cli.usage().splitlines() if line.startswith("ccu change "))
+    assert not change_line.endswith("...")
+    for token in ("ccu change PR", "[--head TEXT]", "[--hold TEXT]", "[--ready]", "--hold WHY", "--head SHA --ready"):
+        assert token in change_line
+    assert "ccu change " not in cli.usage(*run.PROFILES["role"]["side"]["verbs"])
+    assert "ccu change " not in cli.usage("problem", "tell")
+
+
 def test_cli_decide_replace_sends_replaces_in_event_data(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[tuple[str, str, dict[str, Any]]] = []
     monkeypatch.setattr(cli, "rpc", lambda kind, subject, **data: sent.append((kind, subject, data)) or {"seq": 9})
