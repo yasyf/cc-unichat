@@ -1749,22 +1749,27 @@ def test_webhook_before_report_same_head_multiple_prs_and_rejects_bad_evidence()
     s_dup_same("run.ended", w_run, outcome="ok", result="Mirror PRs at same commit")
     assert drive.work_revision(s_dup_same.state, s_dup_same.state[c]) == (True, {"repo": "acme/app", "sha": sha1}, None)
 
-    # 5. Reject JSON aliases, non-head: text aliases, and conflicting duplicate text lines.
+    # 5. Reject JSON aliases, non-head: text aliases, malformed values, and conflicting duplicate lines.
     bad_texts = [
         json.dumps({"repo": "acme/app", "branch": "feat/x", "head": sha1}),
         json.dumps({"head_sha": sha1}),
         json.dumps({"sha": sha1}),
         json.dumps({"commit": sha1}),
         json.dumps({"revision": {"repo": "acme/app", "head": sha1}}),
-        f"head_sha: {sha1}\n",
-        f"head sha: {sha1}\n",
         f"sha: {sha1}\n",
         f"commit: {sha1}\n",
-        f"**head**: {sha1}\n",
-        f"- head: {sha1}\n",
         f"head: {sha1}\nhead: {sha2}\n",
+        f"Head SHA: {sha1}\nhead: {sha2}\n",
+        f"`head: {sha1}` and `head: {sha2}`\n",
         f"repo: acme/a\nrepo: acme/b\nhead: {sha1}\n",
         f"branch: feat/a\nbranch: feat/b\nhead: {sha1}\n",
+        f"head: `{sha1}\n",
+        f"head: {sha1}`\n",
+        f"head: ``{sha1}``\n",
+        f"**head: {sha1}\n",
+        f"head: {sha1}.\n",
+        f"head: {sha1} extra\n",
+        f"head: {sha1} (draft)\n",
     ]
     for bad in bad_texts:
         s_bad, w, c, r = start_work("implement")
@@ -1773,11 +1778,13 @@ def test_webhook_before_report_same_head_multiple_prs_and_rejects_bad_evidence()
         assert req and rev is None and err, (bad, rev, err)
         assert "ref" not in s_bad.state[c].needs and "rev_error" in s_bad.state[r].needs
 
-    # 6. Reject ambiguous multi-PR reports (different heads or different repos, with or without head: line).
+    # 6. Reject ambiguous multi-PR reports (without matching head:, or same sha across two repos without repo:).
     for prs, reply in (
         ([("acme/app#7", sha1), ("acme/app#8", sha2)], "Opened #7 and #8"),
-        ([("acme/app#7", sha1), ("acme/app#8", sha2)], f"head: {sha2}\n"),
+        ([("acme/app#7", sha1), ("acme/app#8", sha2)], "branch: feat/b\n"),
         ([("acme/app#7", sha1), ("acme/other#8", sha1)], "Opened two repos"),
+        ([("acme/app#7", sha1), ("acme/other#8", sha1)], f"head: {sha1}\n"),
+        ([("acme/app#7", sha1), ("acme/other#8", sha2)], "repo: acme/other\n"),
     ):
         s_amb, w, c, _ = start_work()
         w_run = live_run(s_amb.state, w)
@@ -1864,3 +1871,285 @@ def test_webhook_before_report_same_head_multiple_prs_and_rejects_bad_evidence()
     open_other_pr(s_ot, "acme/app#7", sha1)
     s_ot("run.ended", live_run(s_ot.state, w), outcome="ok", result="Done")
     assert drive.work_revision(s_ot.state, s_ot.state[c])[1] is None
+
+
+def test_reply_parsing_restored_forms_same_head_twice_and_rejects_mismatched_single_pr() -> None:
+    sha_a, sha_b = "a" * 40, "b" * 40
+    sha_a_up = sha_a.upper()
+
+    def start_work(role: str = "implement", repo: str = "acme/app") -> tuple[Story, str, str, str]:
+        story = setup_lane_story()
+        defn = {
+            "deliverable": "Restored reply forms",
+            "items": [
+                {
+                    "id": "w",
+                    "worker": {"role": role, "repo": repo},
+                    "brief": "Implement change",
+                    "criteria": [{"id": "c1", "text": "Verified"}],
+                    "checks": [{"id": "u", "command": "echo ok", "host": "local"}],
+                    "verify": True,
+                    "max_rework": 2,
+                }
+            ],
+        }
+        story("drive.started", "lane-a", drive=defn)
+        s = story.state.seq
+        return story, f"task-{s}.w", f"task-{s}.w.check.u", f"task-{s}.w.review"
+
+    good_cases = [
+        (f"Done.\n\n- head: {sha_a}\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"head: `{sha_a}`\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"Head SHA: {sha_a}\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"head_sha: {sha_a}\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"* **head**: `{sha_a}`\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"* **head:** `{sha_a}`\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"- _**head**_: `{sha_a}`\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"* _**head**: `{sha_a}`_\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"- ***head***: `{sha_a}`\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"- ***head**: `{sha_a}`*\n", {"repo": "acme/app", "sha": sha_a}),
+        (f"`branch: feat/work` and `head: {sha_a}`\n", {"repo": "acme/app", "sha": sha_a, "branch": "feat/work"}),
+        (
+            f"`branch: feat/work` and `head: {sha_a}` (`repo: acme/other`).\n",
+            {"repo": "acme/other", "sha": sha_a, "branch": "feat/work"},
+        ),
+        (
+            f"`branch: feat/work` and `head: {sha_a}` (and `repo: acme/other`)\n",
+            {"repo": "acme/other", "sha": sha_a, "branch": "feat/work"},
+        ),
+        (
+            f"`branch: feat/work`\n`head: {sha_a}`\n`repo: acme/other`\n",
+            {"repo": "acme/other", "sha": sha_a, "branch": "feat/work"},
+        ),
+        (
+            f"branch: _feat/work and head: {sha_a}\n",
+            {"repo": "acme/app", "sha": sha_a, "branch": "_feat/work"},
+        ),
+        (
+            f"Updated parser so `branch: <branch>` and `head: <40-char sha>` work.\n\n"
+            f"Head SHA: {sha_a_up}\n* **head**: `{sha_a}`\n",
+            {"repo": "acme/app", "sha": sha_a},
+        ),
+        (
+            f"`head: {sha_a}` and `head: {sha_a_up}`\n",
+            {"repo": "acme/app", "sha": sha_a},
+        ),
+    ]
+    for reply, want in good_cases:
+        story, w, c, r = start_work()
+        story("run.ended", live_run(story.state, w), outcome="ok", result=reply)
+        assert drive.work_revision(story.state, story.state[c]) == (True, want, None), reply
+        assert drive.work_revision(story.state, story.state[r]) == (True, want, None), reply
+        assert story.state[c].needs["ref"] == story.state[r].needs["ref"] == want["sha"]
+        assert story.state[c].needs["repo"] == story.state[r].needs["repo"] == want["repo"]
+        assert story.state[c].needs.get("branch") == story.state[r].needs.get("branch") == want.get("branch")
+        assert story.state[w].needs["reworks"] == 0 and story.state[w].needs["round"] == 0
+
+    # Single PR A with newer reply B (plain or formatted) or malformed reply SHA is always rejected.
+    for bad_reply in (
+        f"head: {sha_b}\n",
+        f"- head: {sha_b}\n",
+        f"head: `{sha_b}`\n",
+        f"Head SHA: {sha_b}\n",
+        f"* **head**: `{sha_b}`\n",
+        f"`branch: feat/work` and `head: {sha_b}`\n",
+        "head: abc1234\n",
+        f"head: `{sha_a}\n",
+    ):
+        story, w, c, r = start_work("builder")
+        w_run = live_run(story.state, w)
+        story("change.reported", "acme/app#7", run=w_run, head=sha_a)
+        story("run.ended", w_run, outcome="ok", result=bad_reply)
+        for nid in (c, r):
+            req, rev, err = drive.work_revision(story.state, story.state[nid])
+            assert req and rev is None and err, (bad_reply, nid, rev, err)
+            assert "ref" not in story.state[nid].needs and "rev_error" in story.state[nid].needs
+
+
+@pytest.mark.anyio
+async def test_stacked_prs_final_head_selects_reported_commit_without_rework_and_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    if not hasattr(select, "kqueue"):
+        monkeypatch.setattr(run, "watched", ticking)
+    _, clone, shas = make_disposable_git_repo(
+        tmp_path,
+        "acme/app",
+        [
+            ("main", {"app.py": 'VALUE = "base"\n'}, "base"),
+            ("feat/part-a", {"app.py": 'VALUE = "part-a"\n'}, "commit A"),
+            ("feat/part-b", {"app.py": 'VALUE = "part-b"\n'}, "commit B"),
+        ],
+    )
+    sha_a, sha_b = shas["feat/part-a"], shas["feat/part-b"]
+    sha_c = "c" * 40
+    monkeypatch.setitem(REPOS, "acme/app", Repo("acme/app", {}, clone))
+
+    read_rev = (
+        "import pathlib, subprocess; "
+        "print(subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), "
+        "pathlib.Path('app.py').read_text().strip())"
+    )
+    check_cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(read_rev)}"
+    defn = {
+        "deliverable": "Stacked PR selection without unnecessary rework",
+        "items": [
+            {
+                "id": "impl",
+                "worker": {"role": "builder", "repo": "acme/app"},
+                "brief": "Open stacked PRs A and B and report final head B",
+                "criteria": [{"id": "c1", "text": "Matches stacked head B"}],
+                "checks": [{"id": "unit", "command": check_cmd, "host": "local", "ref": "main"}],
+                "verify": True,
+                "max_rework": 2,
+            }
+        ],
+    }
+
+    db = tmp_path / "stacked.db"
+    log, state, at = Log(db), State(), 100.0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state, at
+        at += 1.0
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    async def exec_local(eff: Effect, step_id: str) -> tuple[str, dict[str, Any]]:
+        k, subj, d = await run.start(step_id, eff, state)
+        step(k, subj, d)
+        if k == "run.ended":
+            return d["outcome"], d
+        fe = Effect("run.follow", {"run": subj, "stream": d["stream"], "offset": 0})
+        while True:
+            fk, fs, fd = await run.follow(f"{step_id}.f", fe, state)
+            step(fk, fs, fd)
+            if fk == "run.ended":
+                return fd["outcome"], fd
+            fe = Effect("run.follow", {"run": subj, "stream": d["stream"], "offset": fd["offset"]})
+
+    step("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    step("drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    w_id, c_id, rev_id = f"task-{s}.impl", f"task-{s}.impl.check.unit", f"task-{s}.impl.review"
+
+    w_run = live_run(state, w_id)
+    for num, head, br in ((7, sha_a, "feat/part-a"), (8, sha_b, "feat/part-b")):
+        step("change.reported", f"acme/app#{num}", {"run": w_run, "head": head})
+        step(
+            "github",
+            "acme/app",
+            {
+                "guid": f"g-pr-{num}",
+                "event": "pull_request",
+                "action": "synchronize",
+                "state": "open",
+                "numbers": [num],
+                "head": head,
+                "branch": br,
+            },
+        )
+
+    eff_w = step(
+        "run.ended",
+        w_run,
+        {"outcome": "ok", "result": f"Opened stacked PRs #7 and #8.\n\nHead SHA: {sha_b}\nhead: {sha_b}\n"},
+    )
+    want = {"repo": "acme/app", "sha": sha_b, "branch": "feat/part-b"}
+    assert drive.work_revision(state, state[c_id]) == (True, want, None)
+    assert drive.work_revision(state, state[rev_id]) == (True, want, None)
+    assert state[w_id].needs["pinned"] == {"repo": "acme/app", "ref": sha_b, "branch": "feat/part-b"}
+    assert state[c_id].needs["ref"] == state[rev_id].needs["ref"] == sha_b
+    assert state[c_id].needs["branch"] == state[rev_id].needs["branch"] == "feat/part-b"
+
+    # Check executes at exact stacked head B (part-b), passes with zero rework.
+    [c_eff] = [e for e in eff_w if e.kind == "run.start" and e.data["about"] == c_id]
+    c_out, c_end = await exec_local(c_eff, "chk-b")
+    assert c_out == "ok" and sha_b in c_end["result"] and 'VALUE = "part-b"' in c_end["result"]
+
+    # Isolated review executes at exact stacked head B (part-b), passes with zero rework.
+    capture, bin_dir = tmp_path / "stack-capture.json", tmp_path / "bin"
+    verdict = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": f"verified part-b at {sha_b[:12]}"}}}
+    install_fake_claude(bin_dir, capture, verdict)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+
+    rev_run = live_run(state, rev_id)
+    rev_eff = Effect("run.start", {"run": rev_run, "about": rev_id, "role": "review", "lane": "lane-a"})
+    rev_out, _ = await exec_local(rev_eff, "rev-b")
+    assert rev_out == "ok" and state[rev_id].outcome == "ok"
+    got = json.loads(capture.read_text())
+    assert got["head"] == sha_b and got["app"] == 'VALUE = "part-b"\n'
+    got_rev = json.loads(got["stdin"])["revision"]
+    assert {k: got_rev[k] for k in want} == want and got_rev["commit"] == "commit B"
+    assert drive.verifier_input(state, state[rev_id])["revision"] == want
+    assert state[w_id].needs["reworks"] == 0 and state[w_id].needs["round"] == 0
+    assert len([r for r in state.of(Run) if r.about == w_id]) == 1
+
+    # Persisted reload and full seq-0 rebuild match identically.
+    assert Log(db).replay() == state and Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+    # Stacked PRs edge cases: cross-repo disambiguation and rejection of mismatched/malformed/cross-PR evidence.
+    def run_stacked(prs: list[tuple[str, str, str | None]], reply: str) -> tuple[Story, str, str]:
+        story = setup_lane_story()
+        story("drive.started", "lane-a", drive=defn)
+        sn = story.state.seq
+        w, c, r = f"task-{sn}.impl", f"task-{sn}.impl.check.unit", f"task-{sn}.impl.review"
+        wr = live_run(story.state, w)
+        for idx, (pr, h, br) in enumerate(prs):
+            story("change.reported", pr, run=wr, head=h)
+            if br:
+                rp, num = pr.split("#")
+                story(
+                    "github",
+                    rp,
+                    guid=f"g-edge-{idx}",
+                    event="pull_request",
+                    action="synchronize",
+                    state="open",
+                    numbers=[int(num)],
+                    head=h,
+                    branch=br,
+                )
+        story("run.ended", wr, outcome="ok", result=reply)
+        return story, c, r
+
+    # Valid disambiguations: cross-repo different heads, cross-repo same head with repo:, formatted stacked head B.
+    for prs, reply, exp in (
+        (
+            [("acme/app#7", sha_a, "feat/part-a"), ("acme/app#8", sha_b, "feat/part-b")],
+            f"* **head**: `{sha_b}`\n",
+            {"repo": "acme/app", "sha": sha_b, "branch": "feat/part-b"},
+        ),
+        (
+            [("acme/app#7", sha_a, None), ("acme/other#8", sha_b, None)],
+            f"head: {sha_b}\n",
+            {"repo": "acme/other", "sha": sha_b},
+        ),
+        (
+            [("acme/app#7", sha_a, None), ("acme/other#8", sha_a, None)],
+            f"repo: acme/other\nhead: {sha_a}\n",
+            {"repo": "acme/other", "sha": sha_a},
+        ),
+    ):
+        st, c, r = run_stacked(prs, reply)
+        assert drive.work_revision(st.state, st.state[c]) == (True, exp, None), (prs, reply)
+        assert drive.work_revision(st.state, st.state[r]) == (True, exp, None), (prs, reply)
+
+    # Rejections: head C not in {A, B}, cross-PR branch/repo mismatch, malformed PR alongside valid PR.
+    for prs, reply in (
+        ([("acme/app#7", sha_a, "feat/part-a"), ("acme/app#8", sha_b, "feat/part-b")], f"head: {sha_c}\n"),
+        (
+            [("acme/app#7", sha_a, "feat/part-a"), ("acme/app#8", sha_b, "feat/part-b")],
+            f"branch: feat/part-a\nhead: {sha_b}\n",
+        ),
+        ([("acme/app#7", sha_a, None), ("acme/other#8", sha_b, None)], f"repo: acme/app\nhead: {sha_b}\n"),
+        ([("acme/app#7", "abc1234", None), ("acme/app#8", sha_b, None)], f"head: {sha_b}\n"),
+    ):
+        st, c, r = run_stacked(prs, reply)
+        for nid in (c, r):
+            req, rev, err = drive.work_revision(st.state, st.state[nid])
+            assert req and rev is None and err, (prs, reply, nid, rev, err)
+            assert "ref" not in st.state[nid].needs and "rev_error" in st.state[nid].needs
