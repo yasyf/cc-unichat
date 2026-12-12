@@ -99,12 +99,8 @@ def armed(before: State, after: State, event: Event, effects: list[Effect]) -> R
     elif event.kind == "owner.said" and event.data.get("thread"):
         if isinstance(a := after.subjects.get(f"ask-{event.seq}"), Ask):
             lane = a.lane or lane_of(after, a.about or "")
-    if (
-        not lane
-        or reduce.lane_stopped(after, lane)
-        or isinstance(cur := after.subjects.get(f"curate-{lane}"), Curation)
-        and cur.open
-    ):
+    cur = after.subjects.get(f"curate-{lane}") if lane else None
+    if not lane or reduce.lane_stopped(after, lane) or (isinstance(cur, Curation) and cur.open):
         return after, effects
     return after.put(Curation(id=f"curate-{lane}", wait=Wait(deadline=event.at + AFTER_SECONDS), lane=lane)), effects
 
