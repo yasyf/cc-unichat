@@ -1180,3 +1180,148 @@ def test_manual_keep_survives_recurring_automatic_passes_while_preserving_explic
     ctx, qs = curate.ask(story.state, root_job.data)
     assert list(ctx["posts"]) == [r1, r2, r3] and list(qs) == [r1]
     assert curate.picked(story.state, root_job.data, {r1: r2, r2: r3}) == {"fold": [r1], "covers": {r1: r2}}
+
+
+def test_open_decision_ref_posts_stay_unfolded_across_auto_and_manual_paths_until_answered() -> None:
+    story = threaded()
+    story("decide", "ask-2", doc=ASKED)
+    dec_id, card_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    deliver(story, card_id, 105)
+
+    earlier = said(story, "initial status", to=THREAD)
+    story.at += 1
+    with_ref = story(
+        "say",
+        "ask-2",
+        doc={"blocks": [{"kind": "text", "text": f"Pick next: {{{dec_id}|choose}}"}]},
+        to=THREAD,
+    )[0].data["post"]
+    story("post.published", with_ref, ref=f"{THREAD[:-3]}115?thread_ts=1700000000.000100&cid=C1")
+    story.at += 1
+    later = said(story, "follow-up note", to=THREAD)
+
+    # Also create a decision page post (placed in dec_id's card thread) alongside a later reply in that same thread.
+    story("page", dec_id, title="Decision notes", blocks=[{"kind": "text", "text": "Context for the pick."}])
+    page_post = next(p.id for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
+    deliver(story, page_post, 200)
+    later_page_reply = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "later note"}]}, to=card_id)[
+        0
+    ].data["post"]
+    deliver(story, later_page_reply, 210)
+    card_thread = reduce.post_place(story.state[page_post])
+    assert card_thread == reduce.post_place(story.state[later_page_reply])
+
+    slack = Slack(unused, Path())
+    for pid in (with_ref, page_post):
+        drawn = asyncio.run(slack.draw(story.state[pid], story.state))
+        assert [e["text"]["text"] for e in drawn.blocks[-1]["elements"]] == ["a", "b", "Other"]
+
+    # Shared guard blocks folding posts that carry open decision controls across both auto and manual paths.
+    for pid in (with_ref, page_post):
+        why = curate.fold_blocked(story.state.subjects, story.state[pid])
+        assert why is not None and dec_id in why
+        assert curate.refused(story.state.subjects, "lane-a", {"fold": [pid]}) == why
+        assert curate.refused(story.state.subjects, "lane-a", {"keep": [pid]}) is None
+
+    req = {"kind": "curated", "subject": "lane-a", "data": {"fold": [with_ref], "covers": {with_ref: later}}}
+    assert refusal(story.state, req) == curate.fold_blocked(story.state.subjects, story.state[with_ref])
+    assert [
+        e for e in story("curated", "lane-a", fold=[with_ref], covers={with_ref: later}) if e.kind == "publish"
+    ] == []
+    assert [
+        e
+        for e in story("curated", "lane-a", fold=[page_post], covers={page_post: later_page_reply})
+        if e.kind == "publish"
+    ] == []
+    assert story.state.defects == {"curated:PermissionError": 2}
+    assert not story.state[with_ref].folded and not story.state[page_post].folded
+
+    # Automated picks exclude with_ref and page_post, while earlier can still be covered by with_ref.
+    thread_data = {"about": "curate-lane-a", "thread": KEY}
+    card_data = {"about": "curate-lane-a", "thread": card_thread}
+    ctx, qs = curate.ask(story.state, thread_data)
+    assert list(ctx["posts"]) == [earlier, with_ref, later]
+    assert list(qs) == [earlier] and list(qs[earlier].options) == ["keep", with_ref, later]
+    assert curate.picked(story.state, thread_data, {earlier: with_ref, with_ref: later}) == {
+        "fold": [earlier],
+        "covers": {earlier: with_ref},
+    }
+    assert curate.ask(story.state, card_data)[1] == {}
+    assert curate.picked(story.state, card_data, {page_post: later_page_reply}) == {"fold": [], "covers": {}}
+
+    # Even an in-flight judge answer naming with_ref or page_post is dropped by judged().
+    story.at = story.state["curate-lane-a"].wait.deadline
+    effects = story("deadline.fired", "curate-lane-a", deadline=story.at)
+    assert effects == [Effect("judge", {"question": "curate", "about": "curate-lane-a", "thread": KEY})]
+    judged = story(
+        "judge.answered",
+        "curate-lane-a",
+        question="curate",
+        fold=[earlier, with_ref, page_post],
+        covers={earlier: with_ref, with_ref: later, page_post: later_page_reply},
+    )
+    assert judged == [Effect("publish", {"post": earlier})]
+    assert story.state[earlier].folded is True and story.state[earlier].cover == with_ref
+    assert not story.state[with_ref].folded and not story.state[page_post].folded
+    drawn = asyncio.run(slack.draw(story.state[with_ref], story.state))
+    assert [e["text"]["text"] for e in drawn.blocks[-1]["elements"]] == ["a", "b", "Other"]
+
+    # With only with_ref and later left in thread, wake skips asking the judge.
+    story("curated", "lane-a", fold=[])
+    assert story("deadline.fired", "curate-lane-a", deadline=story.at) == []
+
+    # Answering the decision removes the buttons and re-enables folding on both paths.
+    story("decision.answered", dec_id, answer="a")
+    for pid in (with_ref, page_post):
+        assert curate.fold_blocked(story.state.subjects, story.state[pid]) is None
+        assert curate.refused(story.state.subjects, "lane-a", {"fold": [pid]}) is None
+    assert list(curate.ask(story.state, thread_data)[1]) == [with_ref]
+    assert curate.picked(story.state, thread_data, {with_ref: later}) == {
+        "fold": [with_ref],
+        "covers": {with_ref: later},
+    }
+    assert list(curate.ask(story.state, card_data)[1]) == [page_post]
+
+    # Undoing the answer reopens the decision and re-protects unfolded posts on both paths.
+    story("decision.undone", dec_id)
+    assert curate.fold_blocked(story.state.subjects, story.state[with_ref]) is not None
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [with_ref]}) is not None
+    assert curate.ask(story.state, thread_data)[1] == {}
+    assert curate.picked(story.state, thread_data, {with_ref: later}) == {"fold": [], "covers": {}}
+
+    # Re-answering allows both automated judge:curate and manual curated to fold them cleanly.
+    story("decision.answered", dec_id, answer="a")
+    story("curated", "lane-a", fold=[])
+    assert Effect("judge", {"question": "curate", "about": "curate-lane-a", "thread": KEY}) in story(
+        "deadline.fired", "curate-lane-a", deadline=story.at
+    )
+    assert story("judge.answered", "curate-lane-a", question="curate", fold=[with_ref], covers={with_ref: later}) == [
+        Effect("publish", {"post": with_ref}),
+        Effect("publish", {"post": earlier}),
+    ]
+    assert story.state[with_ref].folded is True and story.state[with_ref].cover == later
+    assert story.state[earlier].folded is True and story.state[earlier].cover == later
+    assert story("curated", "lane-a", fold=[page_post], covers={page_post: later_page_reply}) == [
+        Effect("publish", {"post": page_post})
+    ]
+    assert story.state[page_post].folded is True and story.state[page_post].cover == later_page_reply
+
+    # Withdrawing a decision also clears the open-card guard.
+    story("decide", "ask-2", doc={**ASKED, "title": "Second pick?"})
+    dec2_id, card2_id = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    deliver(story, card2_id, 220)
+    wd_ref = story(
+        "say",
+        "ask-2",
+        doc={"blocks": [{"kind": "text", "text": f"{{{dec2_id}|second}}"}]},
+        to=THREAD,
+    )[0].data["post"]
+    story("post.published", wd_ref, ref=f"{THREAD[:-3]}225?thread_ts=1700000000.000100&cid=C1")
+    wd_after = said(story, "closing out", to=THREAD)
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [wd_ref]}) is not None
+    assert wd_ref not in curate.ask(story.state, thread_data)[1]
+    story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "No longer needed."}]}, withdraws=dec2_id)
+    assert curate.refused(story.state.subjects, "lane-a", {"fold": [wd_ref]}) is None
+    assert wd_ref in curate.ask(story.state, thread_data)[1]
+    assert story("curated", "lane-a", fold=[wd_ref], covers={wd_ref: wd_after}) == [Effect("publish", {"post": wd_ref})]
+    assert story.state[wd_ref].folded is True and story.state[wd_ref].cover == wd_after
