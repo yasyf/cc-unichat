@@ -103,7 +103,6 @@ def make_invalid_cases() -> list[tuple[str, dict[str, Any], str, str]]:
     add("item-deliverable-alias-rejected", lambda d: d["items"][0].update({"deliverable": "note"}), "schema", "r1")
     add("acceptance-alias-rejected", lambda d: d["items"][0].update({"acceptance": ["ok"]}), "schema", "r1")
     add("reviewer-role-alias-rejected", lambda d: d["items"][0].update({"reviewer_role": "review"}), "schema", "r1")
-    add("card-marker-not-in-compiler", lambda d: d["items"][0].update({"card": True}), "schema", "r1")
     add("doc-predraft-rejected", lambda d: d["items"][0].update({"doc": {"title": "t", "blocks": []}}), "schema", "r1")
     add("research-editorial-field-rejected", lambda d: d["items"][0].update({"research": ["RS1"]}), "schema", "r1")
     add(

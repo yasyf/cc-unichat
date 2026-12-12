@@ -8,12 +8,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
-from . import hosts, reduce
+from . import doc, hosts, reduce
+from .effects import Outcome, executor
 from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, latest_run, parse_json, seq
-from .model import OWNER, Ask, Event, Lane, Run, State, Subject, Task, until
+from .model import OWNER, Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, until
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n```", re.S)
+CARD_FENCE_RE = re.compile(r"```(?:json(?::[\w-]+)?)?\s*\n(.*?)\n```", re.S)
 TASK_ROLES = frozenset(r for r in PROFILES["role"] if r not in ("owner", "side"))
 FORBIDDEN_REV = frozenset({"owner", "side", "parent", JOB})
 TOP_KEYS = frozenset("deliverable items kinds limits".split())
@@ -21,7 +23,8 @@ REVISE_KEYS = frozenset("deliverable items kinds drop limits".split())
 LIMIT_KEYS = frozenset(("workers", "jobs"))
 CRIT_KEYS, CHECK_KEYS = frozenset(("text", "check")), frozenset(("id", "command", "host"))
 KIND_KEYS = frozenset(
-    "worker repo effort command host ref criteria checks verify max_rework block_successors resources teardown".split()
+    "worker repo effort command host ref criteria checks verify card max_rework block_successors "
+    "resources teardown".split()
 )
 ITEM_KEYS = KIND_KEYS | frozenset("id brief kind after priority advances pick group needs".split())
 SPEC_KEYS = KIND_KEYS | frozenset(("kind", "after", "needs"))
@@ -31,9 +34,18 @@ RESERVED_NEEDS = frozenset(
     "after always_after pool_limit command host ref yield for yielded_run follow fyi done cleanup_for unresolved "
     "external_cloud drive item node order round reworks max_rework block_successors gate children checks review "
     "criteria check_id work fp isolated fence_seq failures history advised verdict stale_upstreams kind kind_revision "
-    "spec overrides resources teardown produces card doc research verify limits agent_id steer dropped".split()
+    "spec overrides resources teardown produces card card_doc decision decisions posted_digest attempt host_error "
+    "host_faults host_reported doc research verify limits agent_id steer dropped".split()
 )
-DEFAULT_REWORK, MAX_REWORK, DEAD = 2, 5, frozenset(("stopped", "failed", "rejected"))
+DEFAULT_REWORK, MAX_REWORK, CARD_FAULT_CAP = 2, 5, 3
+DEAD = frozenset(("stopped", "failed", "rejected"))
+CARD_BRIEF = (
+    "Return a decision card JSON document in your final reply grounded in the upstream evidence "
+    '({"title": "...", "blocks": [{"kind": "story", ...}, {"kind": "visual", ...}, '
+    '{"kind": "options", "options": [...], "recommended": "...", "reason": "..."}]}). '
+    "Include an options block with at least two options and a reason for any recommendation. "
+    "Do not post the card yourself; the daemon validates, renders visuals, verifies checks, and posts it."
+)
 ARTIFACT_KEYS = frozenset("path ref uri digest content text data files format media_type".split())
 FORBIDDEN_VERIFIER = frozenset(
     "thought_trail reasoning chain_of_thought scratchpad transcript stream earlier_runs progress result session "
@@ -94,13 +106,16 @@ def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
     """Build isolated reviewer input: artifact, criteria, and check results only."""
     wid = review_task.needs.get("work") or ""
     work, last = state.subjects.get(wid), latest_run(state, wid)
-    raw: Any = last.result if last else None
-    if isinstance(raw, str) and (parsed := parse_json(raw)):
-        raw = parsed
-    art = raw
-    if isinstance(raw, Mapping):
-        kept = {str(k): walk(v, FORBIDDEN_VERIFIER) for k, v in raw.items() if str(k) in ARTIFACT_KEYS}
-        art = kept or walk(raw, FORBIDDEN_VERIFIER)
+    if isinstance(work, Task) and isinstance(cd := work.needs.get("card_doc"), Mapping):
+        art: Any = walk(cd, FORBIDDEN_VERIFIER - {"rulings"})
+    else:
+        raw: Any = last.result if last else None
+        if isinstance(raw, str) and (parsed := parse_json(raw)):
+            raw = parsed
+        art = raw
+        if isinstance(raw, Mapping):
+            kept = {str(k): walk(v, FORBIDDEN_VERIFIER) for k, v in raw.items() if str(k) in ARTIFACT_KEYS}
+            art = kept or walk(raw, FORBIDDEN_VERIFIER)
     chks = []
     if isinstance(work, Task):
         for c in reduce.child_nodes(state, work):
@@ -112,6 +127,33 @@ def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
     fmt = {"passed": True, "criteria": {"<id>": {"passed": True, "evidence": "<concrete evidence>"}}}
     crit = walk(review_task.needs.get("criteria") or [], FORBIDDEN_VERIFIER)
     return {"artifact": art, "criteria": crit, "verdict_format": fmt} | ({"checks": chks} if chks else {})
+
+
+def parse_card(data: Mapping[str, Any], body: str | None) -> tuple[dict[str, Any] | None, str | None]:
+    """Extract and validate a worker-returned decision card document via the shared decide rules."""
+    hint = 'return a JSON decision card {"title": ..., "blocks": [...]} with an options block'
+    raw: Any = data.get("doc") if isinstance(data.get("doc"), Mapping) else None
+    if raw is None and isinstance(body, str) and (txt := body.strip()):
+        found, err = [], None
+        for cand in (txt, *(m.group(1).strip() for m in CARD_FENCE_RE.finditer(txt))):
+            try:
+                if isinstance(p := json.loads(cand), Mapping):
+                    found.append(p)
+            except ValueError as e:
+                err = str(e)
+        raw = next(
+            (p for p in found if "blocks" in p or isinstance(p.get("doc"), Mapping)), found[0] if found else None
+        )
+        if raw is None:
+            return None, f"invalid card JSON ({err}): {hint}" if err else f"missing card JSON: {hint}"
+    if not isinstance(raw, Mapping):
+        return None, f"missing card JSON: {hint}"
+    raw = raw["doc"] if "blocks" not in raw and isinstance(raw.get("doc"), Mapping) else raw
+    try:
+        doc.check_doc(raw, decide=True, reasons=True)
+    except (doc.DocError, TypeError) as err:
+        return None, str(err)
+    return {k: raw[k] for k in ("title", "blocks", "thread") if k in raw}, None
 
 
 def evaluate_verdict(
@@ -237,8 +279,10 @@ def validate_fields(
     if want_rev and chk(rrole in PROFILES["role"] and rrole not in FORBIDDEN_REV, loc, f"invalid reviewer {rrole!r}"):
         fp = digest(dict(role=rrole, criteria=unchecked, checks=[j["fp"] for j in jobs]))
         review = dict(role=rrole, criteria=tuple(unchecked), fp=fp)
+    raw_card = eff.get("card")
+    chk(raw_card is None or isinstance(raw_card, bool), loc, "card must be bool")
     res = [r.strip() for r in raw_res] if ok_res and raw_res else []
-    return dict(role=role, crit=crit, checks=jobs, review=review, mr=mr, bs=bs, resources=res)
+    return dict(role=role, crit=crit, checks=jobs, review=review, card=raw_card is True, mr=mr, bs=bs, resources=res)
 
 
 def merge_kinds(
@@ -322,7 +366,7 @@ def compile_drive(
                 else:
                     chk(False, iid, f"unknown dependency {d!r}", "unknown_endpoint")
 
-    res_checks, specs, gates, owners = [], [], {}, {}
+    cards, res_checks, specs, gates, owners = [], [], [], {}, {}
 
     def claim_id(nid: str, iid: str, wid: str, node_kind: str) -> None:
         if prev_owner := owners.get(nid):
@@ -361,20 +405,28 @@ def compile_drive(
                 chk(isinstance(eta, int | float) and not isinstance(eta, bool) and math.isfinite(eta), iid, "bad eta")
             user_needs = {str(k): v for k, v in rn.items() if str(k) not in RESERVED_NEEDS}
         kf = validate_fields(eff, iid, chk, local=local)
-        role, cjobs, rev = kf["role"], kf["checks"], kf["review"]
+        role, cjobs, rev, is_card = kf["role"], kf["checks"], kf["review"], kf["card"]
+        if is_card:
+            cards.append(iid)
         if kf["resources"] or eff.get("teardown") is not None:
             res_checks.append((iid, eff.get("teardown")))
         wid = f"task-{base_seq}.{iid}"
-        cids = [f"{wid}.check.{c['id']}" for c in cjobs]
-        for nid, nk in ((wid, "work"), *((c, "check") for c in cids), *((f"{wid}.review", "review"),) * bool(rev)):
+        nids = [
+            (wid, "work"),
+            *((f"{wid}.check.{c['id']}", "check") for c in cjobs),
+            *((f"{wid}.review", "review"),) * bool(rev),
+            *((f"{wid}.card", "card"),) * is_card,
+        ]
+        for nid, nk in nids:
             claim_id(nid, iid, wid, nk)
-        gid = gates[iid] = f"{wid}.review" if rev else (cids[-1] if cids else wid)
+        gid = gates[iid] = nids[-1][0]
         spec = {k: walk(e[k]) for k in e if k in SPEC_KEYS and (kname is not None or e[k] is not None)}
         meta = dict(item=iid, node="work", order=idx, reworks=0, max_rework=kf["mr"], block_successors=kf["bs"])
         opt = dict(
             criteria=kf["crit"] or None,
             pool_limit=limits.get("jobs" if role == JOB else "workers"),
             limits=dict(limits) or None,
+            card=True if is_card else None,
             resources=kf["resources"] or None,
             teardown=td if isinstance(td := eff.get("teardown"), str) else None,
             kind=kname if isinstance(kname, str) else None,
@@ -387,7 +439,7 @@ def compile_drive(
         tf |= {k: v if isinstance(v := eff.get(k), str) else None for k in ("repo", "effort")}
         tf |= {"group": v if isinstance(v := e.get("group"), str) else None}
         tf |= {k: v if isinstance(v := e.get(k), str) else "" for k in ("advances", "pick")}
-        specs.append(dict(id=iid, work_id=wid, gate_id=gid, task=tf, checks=cjobs, review=rev))
+        specs.append(dict(id=iid, work_id=wid, gate_id=gid, task=tf, checks=cjobs, review=rev, card=is_card))
 
     always_map: dict[str, list[str]] = {i: [] for i, _ in entries}
     for iid, td in res_checks:
@@ -437,7 +489,13 @@ def compile_drive(
             cid = f"{sp['work_id']}.check.{c['id']}"
             extra[cid], prev = (prev,), cid
         if sp["review"]:
-            extra[f"{sp['work_id']}.review"] = (prev,)
+            rid = f"{sp['work_id']}.review"
+            extra[rid], prev = (prev,), rid
+        if sp["card"]:
+            extra[f"{sp['work_id']}.card"] = (prev,)
+    for iid in cards:
+        has_up = bool(prereqs[iid]) or bool(subjects and any(isinstance(subjects.get(d), Task) for d in ext_deps[iid]))
+        chk(has_up, iid, f"card {iid!r} requires an upstream item", "unsupported_card")
     for sp in specs:
         if reduce.has_cycle(subjects or {}, sp["work_id"], sp["deps"], extra):
             chk(False, sp["id"], f"cycle {sp['id']!r}", "cycle")
@@ -464,6 +522,10 @@ def plan_children(
     if rev := sp["review"]:
         rx = dict(node="review", criteria=[dict(c) for c in rev["criteria"]], fp=rev["fp"], isolated=True) | wlim
         desired.append((f"{work.id}.review", rev["role"], f"Review {item} against criteria", None, rx))
+    if sp.get("card"):
+        desired.append(
+            (f"{work.id}.card", "card", f"Post decision card for {item}", None, {"node": "card", "fp": "card"})
+        )
     steps, dirty, prev, wanted = [], False, work.id, {nid for nid, *_ in desired}
     for nid, role, brief, repo, ex in desired:
         cur = subjects.get(nid)
@@ -757,6 +819,119 @@ def check_rule(fn: Callable[..., Any], key: str) -> Callable[..., str | None]:
 
 drive_rule, revise_rule = check_rule(plan_start, "drive"), check_rule(plan_revise, "revise")
 reduce.RULES["drive.started"], reduce.RULES["drive.revised"] = drive_rule, revise_rule
+core_decide_rule = reduce.RULES["decide"]
+core_decide = reduce.HANDLERS["decide"]
+
+
+def card_live(subjects: Mapping[str, Subject], card_id: Any, attempt: Any) -> Task | None:
+    c = subjects.get(card_id or "")
+    if not (isinstance(c, Task) and c.needs.get("node") == "card" and c.open and c.needs.get("attempt") == attempt):
+        return None
+    ln = subjects.get(c.lane)
+    return None if isinstance(ln, Lane) and ln.stopped is not None else c
+
+
+def card_stale(subjects: Mapping[str, Subject], e: Effect) -> bool:
+    return e.kind == "card.post" and card_live(subjects, e.data.get("card"), e.data.get("attempt")) is None
+
+
+def card_decide_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    if (cid := data.get("card")) is not None:
+        if card_live(subjects, cid, data.get("attempt")) is None:
+            return None
+        if (rep := data.get("replaces")) and not (isinstance(old := subjects.get(rep), Decision) and old.open):
+            return core_decide_rule(subjects, subject, {k: v for k, v in data.items() if k != "replaces"})
+    return core_decide_rule(subjects, subject, data)
+
+
+reduce.RULES["decide"] = card_decide_rule
+
+
+def maybe_post_card(state: State, event: Event, card: Task) -> reduce.Result:
+    cn = {k: v for k, v in card.needs.items() if k not in reduce.CARD_TRANSIENT}
+    work = state.subjects.get(card.needs.get("work") or "")
+    if not isinstance(work, Task) or not isinstance(raw := work.needs.get("card_doc"), Mapping):
+        return state.put(replace(card, wait=None, outcome="failed", why="missing card document", needs=cn)), []
+    dec = state.subjects.get(card.needs.get("decision") or "")
+    changed = digest(raw) != card.needs.get("posted_digest")
+    if isinstance(dec, Decision) and dec.closed is None and not changed:
+        return state.put(replace(card, wait=None, outcome="ok", why=None, needs=cn)), []
+    replaces = dec.id if isinstance(dec, Decision) and dec.open and changed else None
+    updated = replace(card, wait=OWNER, outcome=None, why=None, needs=cn | {"attempt": event.seq})
+    payload = {"card": card.id, "work": work.id, "ask": card.ask, "lane": card.lane, "doc": raw, "attempt": event.seq}
+    return state.put(updated), [Effect("card.post", payload | ({"replaces": replaces} if replaces else {}))]
+
+
+def card_host_fault(state: State, event: Event) -> reduce.Result:
+    if (card := card_live(state.subjects, event.data.get("card"), event.data.get("attempt"))) is None:
+        return state, []
+    err = str(event.data.get("error") or "card renderer fault")
+    faults, reported = int(card.needs.get("host_faults", 0)) + 1, int(card.needs.get("host_reported", 0))
+    tell = reported < CARD_FAULT_CAP and (reported == 0 or err != card.needs.get("host_error"))
+    cn = {**card.needs, "host_error": err, "host_faults": faults, "host_reported": reported + int(tell)}
+    msg = f"Card {card.id} paused on host renderer fault ({err}); pending effect retained for recovery."
+    eff = [Effect("operator.tell", {"about": card.id, "lane": card.lane, "text": msg})] if tell else []
+    return state.put(replace(card, needs=cn)), eff
+
+
+@reduce.on("card.failed")
+def card_failed(state: State, event: Event) -> reduce.Result:
+    if (card := card_live(state.subjects, event.subject, event.data.get("attempt"))) is None:
+        return state, []
+    err = str(event.data.get("error") or "card check failed")
+    fails = [{"id": "card", "kind": "card", "status": "failed", "detail": err}]
+    state, effects = reduce.rework_or_fail(state, event, card, err, fails, reworkable=True)
+    state, sched = reduce.schedule(state, event)
+    state, woken = reduce.settle(state, card.lane, event)
+    return state, [*effects, *sched, *woken]
+
+
+@reduce.on("decide")
+def card_decide(state: State, event: Event) -> reduce.Result:
+    if (card_id := event.data.get("card")) is None:
+        return core_decide(state, event)
+    if (card := card_live(state.subjects, card_id, event.data.get("attempt"))) is None:
+        return state, []
+    cn = {k: v for k, v in card.needs.items() if k not in reduce.CARD_TRANSIENT}
+    old_did, ev, rep = card.needs.get("decision"), event, event.data.get("replaces")
+    doc_dig, old, effects, fenced = digest(event.data["doc"]), state.subjects.get(rep) if rep else None, [], []
+    answered = isinstance(old, Decision) and not old.open
+    if (rep is None or (isinstance(old, Decision) and old.closed is None)) and not (
+        answered and doc_dig == card.needs.get("posted_digest")
+    ):
+        if answered:
+            rep, ev = None, replace(event, data={k: v for k, v in event.data.items() if k != "replaces"})
+        state, effects = core_decide(state, ev)
+        dec_id = rep or f"dec-{event.seq}"
+        if old_did and old_did != dec_id:
+            state, fenced = reduce.fence_dependents(state, event, (old_did,), reopen=True)
+        hist = list(dict.fromkeys([*(card.needs.get("decisions") or ()), dec_id]))
+        cn |= {"decision": dec_id, "decisions": hist, "posted_digest": doc_dig}
+    state = state.put(replace(card, wait=None, outcome="ok", why=None, needs=cn))
+    state, sched = reduce.schedule(state, event)
+    state, woken = reduce.settle(state, card.lane, event)
+    return state, [*effects, *fenced, *sched, *woken]
+
+
+@executor("card.post")
+async def post_card(id: str, effect: Effect, state: State) -> Outcome | None:
+    from . import daemon
+
+    data = effect.data
+    card_id, attempt, raw = data["card"], data["attempt"], data["doc"]
+    if (card := card_live(state.subjects, card_id, attempt)) is None:
+        return None
+    replaces = data.get("replaces")
+    if replaces and isinstance(old := state.subjects.get(replaces), Decision) and not old.open:
+        if old.closed is not None:
+            return "decide", card.ask, {"doc": raw, "replaces": replaces, "card": card_id, "attempt": attempt}
+        replaces = None
+    decide_data = {"doc": raw, **({"replaces": replaces} if replaces else {})}
+    if why := core_decide_rule(state.subjects, card.ask, decide_data):
+        return "card.failed", card_id, {"attempt": attempt, "error": why}
+    if bad := await daemon.draw_visuals(raw, raise_host=True):
+        return "card.failed", card_id, {"attempt": attempt, "error": "\n".join(bad)}
+    return "decide", card.ask, decide_data | {"card": card_id, "attempt": attempt}
 
 
 def apply_plans(state: State, event: Event, doc: Mapping[str, Any], *, fencing: bool) -> reduce.Result:

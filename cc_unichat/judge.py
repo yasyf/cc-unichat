@@ -411,7 +411,9 @@ async def judge(id: str, effect: Effect, state: State) -> Outcome | None:
 
 
 def raw(s: Subject | None, state: State) -> str | None:
-    if isinstance(s, Ask) and answered_card(state, s) is not None:
+    if (isinstance(s, Ask) and answered_card(state, s) is not None) or (
+        isinstance(s, Task) and s.needs.get("node") == "card"
+    ):
         return None
     attr = {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and run_titled(s) else "_")
     return getattr(s, attr, None)

@@ -303,6 +303,8 @@ def task_info(
     if not live and (blk := blocked_by(state, task)):
         parts = [f"{id} ({st})" if st not in ("running", "queued") else id for id, st in blk.items()]
         held = f"Blocked by {', '.join(parts)}"
+    if err := task.needs.get("host_error"):
+        held = f"Renderer fault: {err}"
     return ("held" if held else "working"), held, progress, attempts
 
 
@@ -450,9 +452,12 @@ def configured(state: State, event: Event) -> Result:
 
 @on("decide")
 def decide(state: State, event: Event) -> Result:
-    dec_id = event.data.get("replaces") or f"dec-{event.seq}"
-    id, title = f"page-{dec_id}", event.data["doc"].get("title", "")
+    before = state
     state, effects = core["decide"](state, event)
+    dec_id = f"dec-{event.seq}" if f"dec-{event.seq}" in state.subjects else event.data.get("replaces") or ""
+    if state is before or dec_id not in state.subjects or (event.data.get("card") and not state[dec_id].open):
+        return state, effects
+    id, title = f"page-{dec_id}", event.data["doc"].get("title", "")
     if isinstance(old := state.subjects.get(id), Page):
         return state.put(replace(old, title=title)), effects
     return state.put(Page(id=id, wait=None, about=dec_id, lane=state[dec_id].lane, title=title, at=event.at)), effects
@@ -819,6 +824,11 @@ def ask_activity(
                 ot.append(s.id)
                 if any(r.held is None for r in by.get(s.id, ()) if r.open):
                     active = True
+                elif s.needs.get("node") == "card" and s.needs.get("attempt"):
+                    if err := s.needs.get("host_error"):
+                        exts.append(f"{s.id} (renderer fault: {short(str(err), 80)})")
+                    else:
+                        active = True
                 elif blk := blocked_by(state, s):
                     if failed_ancestor(state, s):
                         exts.append(f"{s.id} (blocked by {', '.join(f'{k}: {v}' for k, v in blk.items())})")
