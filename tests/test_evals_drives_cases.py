@@ -83,7 +83,7 @@ def test_mid_drive_correction_revises_kinds_and_priorities_with_distinct_canned_
 def test_failed_check_scoped_hold_case_separates_check_experiment_and_hold_scope() -> None:
     case = load_drive_cases(["failed-check-scoped-hold"])[0]
     assert case.canned_outcome("check-dedupe-checksum", "check").check_passed is False
-    assert case.canned_outcome("check-dedupe-checksum-recheck", "check").check_passed is True
+    assert case.canned_outcome("item-dedupe-2", "check").check_passed is True
     assert case.graph.items["item-chunk-size-exp"].kind == "experiment"
     assert case.graph.items["item-chunk-size-exp"].pool == "jobs"
     hold = case.graph.holds["hold-schema-merge"]
@@ -562,14 +562,14 @@ def test_validation_catches_cycle_and_out_of_order_completion() -> None:
             "w1-intake-with-hold": (("item-upload-dedupe", "implement"),),
             "w2-check-fails": (
                 ("check-dedupe-checksum", "check"),
-                ("check-dedupe-checksum-recheck", "check"),
+                ("item-dedupe-2", "check"),
                 ("item-cdn-headers-research", "research"),
             ),
             "w3-independent-and-fix": (
                 ("item-chunk-size-exp", "experiment"),
                 ("item-ios-retry-fix", "implement"),
                 ("item-schema-backfill", "implement"),
-                ("item-upload-dedupe-fix", "implement"),
+                ("item-dedupe-1", "implement"),
             ),
         },
     )

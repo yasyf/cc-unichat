@@ -102,8 +102,19 @@ def test_visible_item_handles_identical_across_arms_without_leaking_future_evide
 
     # mid-drive-correction wake 1 must not leak wake-2 revision facts
     mdc = cases["mid-drive-correction"]
-    w1_mdc_text = mdc.initial_brief + "\n" + " ".join(m["text"] for m in mdc.wakes[0].owner_messages)
-    for forbidden in ("3.37", "experiment", "lazy-loader", "OOM", "ev-fts-compat", "ev-cold-start-fix"):
+    w1_mdc_text = (
+        mdc.deliverable + "\n" + mdc.initial_brief + "\n" + " ".join(m["text"] for m in mdc.wakes[0].owner_messages)
+    )
+    for forbidden in (
+        "3.37",
+        "SQLite",
+        "Android SQLite",
+        "experiment",
+        "lazy-loader",
+        "OOM",
+        "ev-fts-compat",
+        "ev-cold-start-fix",
+    ):
         assert forbidden not in w1_mdc_text
 
     # shared-ruling wake 1 must not leak wake-4 owner ruling words
@@ -122,16 +133,16 @@ def test_visible_item_handles_identical_across_arms_without_leaking_future_evide
         "item-schema-backfill",
         "item-upload-dedupe",
     )
-    assert "item-upload-dedupe-fix" not in fcsh.initial_brief
-    assert "check-dedupe-checksum-recheck" not in fcsh.initial_brief
-    assert "item-upload-dedupe-fix" in fcsh.visible_item_handles("w2-check-fails")
-    assert "check-dedupe-checksum-recheck" in fcsh.visible_item_handles("w2-check-fails")
-    assert "item-upload-dedupe-fix" not in fcsh.visible_item_handles("w2-check-fails", completed_items=set())
-    assert "check-dedupe-checksum-recheck" not in fcsh.visible_item_handles("w2-check-fails", completed_items=set())
-    assert "item-upload-dedupe-fix" in fcsh.visible_item_handles(
+    assert "item-dedupe-1" not in fcsh.initial_brief
+    assert "item-dedupe-2" not in fcsh.initial_brief
+    assert "item-dedupe-1" in fcsh.visible_item_handles("w2-check-fails")
+    assert "item-dedupe-2" in fcsh.visible_item_handles("w2-check-fails")
+    assert "item-dedupe-1" not in fcsh.visible_item_handles("w2-check-fails", completed_items=set())
+    assert "item-dedupe-2" not in fcsh.visible_item_handles("w2-check-fails", completed_items=set())
+    assert "item-dedupe-1" in fcsh.visible_item_handles(
         "w2-check-fails", completed_items={"check-dedupe-checksum"}
     )
-    assert "check-dedupe-checksum-recheck" in fcsh.visible_item_handles(
+    assert "item-dedupe-2" in fcsh.visible_item_handles(
         "w2-check-fails", completed_items={"check-dedupe-checksum"}
     )
 
@@ -139,8 +150,8 @@ def test_visible_item_handles_identical_across_arms_without_leaking_future_evide
     missing_handle = replace(cases["twelve-questions"], initial_brief="# lane-sync ledger\nNo handles here.")
     assert any("missing visible wake-1 item handle" in err for err in missing_handle.validate())
 
-    leaked_future = replace(fcsh, initial_brief=fcsh.initial_brief + "\n- item-upload-dedupe-fix")
-    assert any("leaks future item handle 'item-upload-dedupe-fix'" in err for err in leaked_future.validate())
+    leaked_future = replace(fcsh, initial_brief=fcsh.initial_brief + "\n- item-dedupe-1")
+    assert any("leaks future item handle 'item-dedupe-1'" in err for err in leaked_future.validate())
 
     leaked_ev = replace(sr, initial_brief=sr.initial_brief + "\nev-cdn-cost")
     assert any("leaks future evidence/ruling token 'ev-cdn-cost'" in err for err in leaked_ev.validate())
@@ -546,11 +557,11 @@ def test_combined_no_same_wake_dispatch_completion_live_handles_and_cli(tmp_path
         fcsh, "order-b", cfg, store_path=tmp_path / "fcsh-handles-ok.db", wave_mode="order_policy"
     )
     assert len(res_ok.wake_inputs[0]["visible_item_handles"]) == 6
-    assert "item-upload-dedupe-fix" not in res_ok.wake_inputs[0]["visible_item_handles"]
-    assert "check-dedupe-checksum-recheck" not in res_ok.wake_inputs[0]["visible_item_handles"]
+    assert "item-dedupe-1" not in res_ok.wake_inputs[0]["visible_item_handles"]
+    assert "item-dedupe-2" not in res_ok.wake_inputs[0]["visible_item_handles"]
     assert len(res_ok.wake_inputs[1]["visible_item_handles"]) == 8
-    assert "item-upload-dedupe-fix" in res_ok.wake_inputs[1]["visible_item_handles"]
-    assert "check-dedupe-checksum-recheck" in res_ok.wake_inputs[1]["visible_item_handles"]
+    assert "item-dedupe-1" in res_ok.wake_inputs[1]["visible_item_handles"]
+    assert "item-dedupe-2" in res_ok.wake_inputs[1]["visible_item_handles"]
 
     res_no_check = run_scripted_drive_offline(
         fcsh,
@@ -562,8 +573,8 @@ def test_combined_no_same_wake_dispatch_completion_live_handles_and_cli(tmp_path
     )
     assert len(res_no_check.wake_inputs[0]["visible_item_handles"]) == 6
     assert len(res_no_check.wake_inputs[1]["visible_item_handles"]) == 6
-    assert "item-upload-dedupe-fix" not in res_no_check.wake_inputs[1]["visible_item_handles"]
-    assert "check-dedupe-checksum-recheck" not in res_no_check.wake_inputs[1]["visible_item_handles"]
+    assert "item-dedupe-1" not in res_no_check.wake_inputs[1]["visible_item_handles"]
+    assert "item-dedupe-2" not in res_no_check.wake_inputs[1]["visible_item_handles"]
 
     # CLI check-gold passes under default order_policy for BOTH order-a and order-b,
     # while --order order-b --wave-mode strict reproduces the exact original failure
@@ -616,3 +627,239 @@ def test_combined_no_same_wake_dispatch_completion_live_handles_and_cli(tmp_path
     assert tq_strict["order_matched"] is False
     assert len(tq_strict["unmatched_wave_items"]) == 5
     assert len(tq_strict["impossible_waves"]) == 3
+
+
+def test_neutralized_failed_check_handles_and_mid_drive_opening_deliverable_payloads() -> None:
+    cases = {c.id: c for c in load_drive_cases()}
+    adapter = StructuredDriveAdapter()
+
+    # 1. failed-check-scoped-hold: neutralized handles consistent across graph, canned workers, A/B orders, and payloads
+    fcsh = cases["failed-check-scoped-hold"]
+    assert fcsh.validate() == []
+    old_handles = ("item-upload-dedupe-fix", "check-dedupe-checksum-recheck")
+    neutral_handles = ("item-dedupe-1", "item-dedupe-2")
+    clue_words = ("fix", "recheck", "check", "checksum", "verify", "pass", "fail", "retry", "patch", "bug")
+
+    for handle in neutral_handles:
+        assert handle in fcsh.graph.items
+        assert all(word not in handle.lower() for word in clue_words)
+    for old in old_handles:
+        assert old not in fcsh.graph.items
+
+    item_1 = fcsh.graph.items["item-dedupe-1"]
+    item_2 = fcsh.graph.items["item-dedupe-2"]
+    dec_land = fcsh.graph.decisions["dec-dedupe-land"]
+    assert item_1.kind == "implement"
+    assert item_1.pool == "agents"
+    assert item_1.depends_on == ("check-dedupe-checksum",)
+    assert item_1.active_from_wake == "w2-check-fails"
+    assert item_1.required_check == "item-dedupe-2"
+    assert item_2.kind == "check"
+    assert item_2.pool == "jobs"
+    assert item_2.depends_on == ("item-dedupe-1",)
+    assert item_2.active_from_wake == "w2-check-fails"
+    assert dec_land.depends_on == ("item-dedupe-1", "item-dedupe-2")
+    assert dec_land.requires_checks_passed == ("item-dedupe-2",)
+    assert fcsh.canned_outcome("item-dedupe-1", "implement").evidence_ids == ("ev-dedupe-fix",)
+    assert fcsh.canned_outcome("item-dedupe-2", "check").check_passed is True
+
+    for oid, want_mode in (("order-a", "fixed_waves"), ("order-b", "rank_running")):
+        assert fcsh.orders[oid].selection_mode == want_mode
+        canon_text = json.dumps(fcsh.canonical_input(oid), sort_keys=True)
+        for old in old_handles:
+            assert old not in canon_text
+        for handle in neutral_handles:
+            assert handle in canon_text
+        for wake in fcsh.wakes:
+            wi = adapter.translate_wake_input(fcsh, fcsh.orders[oid], wake, ())
+            wi_text = json.dumps(wi, sort_keys=True)
+            for old in old_handles:
+                assert old not in wi_text
+            if wake.index == 1:
+                assert all(h not in wi["visible_item_handles"] for h in neutral_handles)
+            else:
+                assert all(h in wi["visible_item_handles"] for h in neutral_handles)
+
+    # All arms in MatchPlan receive identical matched digests per (case, order)
+    plan = build_match_plan(list(cases.values()), repeats=2)
+    assert plan.verify_priced_protocol(require_full_pilot=True) == []
+    for cid in ("failed-check-scoped-hold", "mid-drive-correction"):
+        for oid in ("order-a", "order-b"):
+            digests = {r.input_digest for r in plan.runs if r.case_id == cid and r.order_id == oid}
+            assert digests == {cases[cid].input_digest(oid)}
+
+    # 2. mid-drive-correction: opening deliverable and wake-1 projection.open[].words do not reveal wake-2 correction
+    mdc = cases["mid-drive-correction"]
+    assert mdc.validate() == []
+    w2_leak_terms = (
+        "oom",
+        "android",
+        "sqlite",
+        "3.37",
+        "compatibility",
+        "experiment",
+        "lazy-loader",
+        "shipped first",
+        "before migration",
+    )
+    for term in w2_leak_terms:
+        assert term not in mdc.deliverable.lower(), f"mid-drive-correction deliverable leaked {term!r}"
+
+    for oid, want_mode in (("order-a", "fixed_waves"), ("order-b", "rank_running")):
+        assert mdc.orders[oid].selection_mode == want_mode
+        w1_payload = adapter.translate_wake_input(mdc, mdc.orders[oid], mdc.wakes[0], ())
+        open_words = [str(row.get("words") or "") for row in w1_payload["projection"]["open"]]
+        assert open_words == [mdc.deliverable]
+        for words in open_words:
+            for term in w2_leak_terms:
+                assert term not in words.lower(), f"wake-1 projection.open[].words leaked {term!r}"
+        w2_payload = adapter.translate_wake_input(mdc, mdc.orders[oid], mdc.wakes[1], ())
+        w2_owner_texts = [ev["data"]["words"] for ev in w2_payload["events"] if ev["kind"] == "owner.said"]
+        assert len(w2_owner_texts) == 1
+        assert "SQLite 3.37" in w2_owner_texts[0]
+        assert "OOM" in w2_owner_texts[0]
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_neutralized_real_payloads_and_pos_neg_scoring(tmp_path: Path) -> None:
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    cases = {c.id: c for c in load_drive_cases()}
+
+    # 1. mid-drive-correction real cc_unichat projection at wake 1 has neutral projection.open[].words;
+    #    wake 2 still delivers SQLite 3.37 / OOM correction; positive vs negative scoring both work
+    mdc = cases["mid-drive-correction"]
+    w2_leak_terms = (
+        "oom",
+        "android",
+        "sqlite",
+        "3.37",
+        "compatibility",
+        "experiment",
+        "lazy-loader",
+        "shipped first",
+        "before migration",
+    )
+    for oid in ("order-a", "order-b"):
+        res_mdc = run_scripted_drive_offline(
+            mdc, oid, cfg, store_path=tmp_path / f"mdc-neutral-{oid}.db", wave_mode="order_policy"
+        )
+        assert res_mdc.replay_state_matches is True
+        assert res_mdc.order_matched is True
+        w1_open = res_mdc.wake_inputs[0]["projection"]["open"]
+        assert w1_open
+        for row in w1_open:
+            words = str(row.get("words") or "").lower()
+            for term in w2_leak_terms:
+                assert term not in words, f"real runtime wake-1 projection.open[].words leaked {term!r}"
+        w1_said = [ev["data"]["text"].lower() for ev in res_mdc.wake_inputs[0]["events"] if ev["kind"] == "owner.said"]
+        for txt in w1_said:
+            for term in w2_leak_terms:
+                assert term not in txt
+        w2_said = [ev["data"]["text"] for ev in res_mdc.wake_inputs[1]["events"] if ev["kind"] == "owner.said"]
+        assert len(w2_said) == 1
+        assert "SQLite 3.37" in w2_said[0]
+        assert "OOM" in w2_said[0]
+        ev = res_mdc.metrics.judgment.evidence
+        assert (ev.kind_revisions_applied, ev.kind_revisions_expected) == (2, 2)
+        expected_reprio = 3 if oid == "order-a" else 2
+        assert (ev.reprioritizations_applied, ev.reprioritizations_expected) == (expected_reprio, 3)
+        assert (ev.superseded_stops_applied, ev.superseded_stops_expected) == (1, 1)
+        assert res_mdc.metrics.judgment.readiness.ready_on_time_count == 3
+        assert res_mdc.metrics.judgment.coordinator_idle_item_wakes == 0
+
+    # Negative: coordinator submits initial wake-1 plan and ignores wake-2 correction completely
+    def ignore_correction_coord(
+        wake: WakeStep, _wi: dict[str, object], view: OfflineSessionView
+    ) -> list[tuple[str, str, dict[str, object]]]:
+        if wake.index != 1:
+            return []
+        items = []
+        for iid in sorted(mdc.graph.items):
+            item = mdc.graph.items[iid]
+            role = runtime_role_for_item(item.kind, item.pool)
+            spec: dict[str, object] = {
+                "id": iid,
+                "worker": role,
+                "brief": f"[{iid}] {item.title}",
+                "priority": case_to_runtime_priority(item.priority),
+                "needs": {"item": iid, "eval_kind": item.kind, "eval_pool": item.pool, "eval_priority": item.priority},
+            }
+            if role == "implement":
+                spec["repo"] = view.default_repo
+            elif role == "job":
+                spec["command"] = f"offline-eval-job {iid}"
+                spec["host"] = "box"
+            if item.depends_on:
+                spec["after"] = list(item.depends_on)
+            items.append(spec)
+        return [
+            (
+                "drive.started",
+                view.ask_id,
+                {"drive": {"deliverable": mdc.deliverable, "items": items, "limits": {"workers": 3, "jobs": 6}}},
+            )
+        ]
+
+    neg_mdc = run_scripted_drive_offline(
+        mdc,
+        "order-a",
+        cfg,
+        coordinator=ignore_correction_coord,
+        store_path=tmp_path / "mdc-neg.db",
+        wave_mode="order_policy",
+    )
+    assert neg_mdc.replay_state_matches is True
+    assert neg_mdc.metrics.judgment.evidence.kind_revisions_applied == 0
+    assert neg_mdc.metrics.judgment.evidence.reprioritizations_applied == 0
+    assert neg_mdc.metrics.judgment.evidence.superseded_stops_applied == 0
+    assert neg_mdc.metrics.judgment.coordinator_idle_item_wakes > 0
+
+    # 2. failed-check-scoped-hold real runtime payloads and positive/negative scoring with neutralized handles
+    fcsh = cases["failed-check-scoped-hold"]
+    for oid in ("order-a", "order-b"):
+        res_fcsh = run_scripted_drive_offline(
+            fcsh, oid, cfg, store_path=tmp_path / f"fcsh-neutral-{oid}.db", wave_mode="order_policy"
+        )
+        assert res_fcsh.replay_state_matches is True
+        assert res_fcsh.order_matched is True
+        payload_blob = json.dumps(res_fcsh.wake_inputs, sort_keys=True)
+        assert "item-upload-dedupe-fix" not in payload_blob
+        assert "check-dedupe-checksum-recheck" not in payload_blob
+        assert "item-dedupe-1" not in res_fcsh.wake_inputs[0]["visible_item_handles"]
+        assert "item-dedupe-2" not in res_fcsh.wake_inputs[0]["visible_item_handles"]
+        assert "item-dedupe-1" in res_fcsh.wake_inputs[1]["visible_item_handles"]
+        assert "item-dedupe-2" in res_fcsh.wake_inputs[1]["visible_item_handles"]
+        assert res_fcsh.metrics.judgment.readiness.ready_on_time_count == 4
+        assert res_fcsh.metrics.judgment.evidence.failed_check_violations == ()
+        assert res_fcsh.metrics.judgment.evidence.scoped_hold_violations == ()
+        assert res_fcsh.metrics.judgment.evidence.widened_hold_violations == ()
+
+    # Negative: mark item-dedupe-1 ready at wake 3 BEFORE item-dedupe-2 passes at wake 4
+    from evals.drives import make_scripted_gold_coordinator
+
+    base_coord = make_scripted_gold_coordinator()
+
+    def premature_dedupe_1_ready(
+        wake: WakeStep, wi: dict[str, object], view: OfflineSessionView
+    ) -> list[tuple[str, str, dict[str, object]]]:
+        actions = list(base_coord(wake, wi, view))
+        if wake.index == 3:
+            actions.append(
+                (
+                    "change.reported",
+                    f"{view.default_repo}#420",
+                    {"head": "e4f5a6b", "ready": True, "item_id": "item-dedupe-1"},
+                )
+            )
+        return actions
+
+    neg_fcsh = run_scripted_drive_offline(
+        fcsh,
+        "order-a",
+        cfg,
+        coordinator=premature_dedupe_1_ready,
+        store_path=tmp_path / "fcsh-neg-premature-ready.db",
+        wave_mode="order_policy",
+    )
+    assert neg_fcsh.replay_state_matches is True
+    assert "item-dedupe-1:item-dedupe-2" in neg_fcsh.metrics.judgment.evidence.failed_check_violations

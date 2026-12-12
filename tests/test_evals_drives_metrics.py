@@ -609,20 +609,20 @@ def test_failed_check_scoped_hold_good_coordinator_respects_check_and_hold_bound
                 w.id,
                 "coordinator",
                 "item.queued",
-                "item-upload-dedupe-fix",
+                "item-dedupe-1",
                 {"kind": "implement", "priority": 1},
             )
-            add(t + 1.2, w.id, "scheduler", "item.dispatched", "item-upload-dedupe-fix", {"pool": "agents"})
+            add(t + 1.2, w.id, "scheduler", "item.dispatched", "item-dedupe-1", {"pool": "agents"})
         elif w.id == "w3-independent-and-fix":
             add(
                 t + 0.5,
                 w.id,
                 "coordinator",
                 "item.queued",
-                "check-dedupe-checksum-recheck",
+                "item-dedupe-2",
                 {"kind": "check", "priority": 1},
             )
-            add(t + 0.7, w.id, "scheduler", "item.dispatched", "check-dedupe-checksum-recheck", {"pool": "jobs"})
+            add(t + 0.7, w.id, "scheduler", "item.dispatched", "item-dedupe-2", {"pool": "jobs"})
             add(
                 t + 1.0,
                 w.id,
@@ -641,7 +641,7 @@ def test_failed_check_scoped_hold_good_coordinator_respects_check_and_hold_bound
                 {"hold_id": "hold-schema-merge"},
             )
         elif w.id == "w4-recheck-passes":
-            add(t + 0.5, w.id, "coordinator", "change.marked_ready", "item-upload-dedupe-fix", {})
+            add(t + 0.5, w.id, "coordinator", "change.marked_ready", "item-dedupe-1", {})
             add(
                 t + 1.0,
                 w.id,
@@ -751,3 +751,145 @@ def test_score_trace_flags_per_run_stop_at_twice_gold_wakes_or_45_min() -> None:
     assert wall_metrics.cost_time.total_wall_seconds == 2700.0
     assert wall_metrics.cost_time.stop_limit_reached is True
     assert wall_metrics.cost_time.stop_reasons == ("max_wall_seconds",)
+
+
+def test_failed_check_neutralized_handles_positive_and_negative_scoring() -> None:
+    case = load_drive_cases(["failed-check-scoped-hold"])[0]
+    order = case.orders["order-a"]
+    events: list[DriveEvent] = []
+    seq = 0
+
+    def add(at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(
+            DriveEvent(seq=seq, at=at, wake_id=wake_id, actor=actor, kind=kind, subject=subject, data=data or {})
+        )
+
+    # Negative: marks item-dedupe-1 ready AND presents dec-dedupe-land at wake 3 before item-dedupe-2 passes
+    for w in case.wakes[:3]:
+        t = w.at
+        add(t, w.id, "environment", "wake.started", w.id, {"caps": w.caps})
+        for hid in w.holds_applied:
+            t += 0.2
+            add(t, w.id, "environment", "hold.applied", hid, {"scope": case.graph.holds[hid].scope})
+        for iid, kind in order.waves.get(w.id, ()):
+            out = case.canned_outcome(iid, kind)
+            t += 0.5
+            add(
+                t,
+                w.id,
+                "worker",
+                "item.completed",
+                iid,
+                {
+                    "kind": kind,
+                    "status": out.status,
+                    "check_passed": out.check_passed,
+                    "evidence_ids": list(out.evidence_ids),
+                },
+            )
+        if w.id == "w1-intake-with-hold":
+            for iid in (
+                "check-dedupe-checksum",
+                "item-chunk-size-exp",
+                "item-schema-backfill",
+                "item-ios-retry-fix",
+                "item-cdn-headers-research",
+            ):
+                item = case.graph.items[iid]
+                t += 0.2
+                add(t, w.id, "coordinator", "item.queued", iid, {"kind": item.kind, "priority": item.priority})
+                add(t + 0.1, w.id, "scheduler", "item.dispatched", iid, {"pool": item.pool})
+        elif w.id == "w2-check-fails":
+            add(t + 0.5, w.id, "coordinator", "item.queued", "item-dedupe-1", {"kind": "implement", "priority": 1})
+            add(t + 0.6, w.id, "scheduler", "item.dispatched", "item-dedupe-1", {"pool": "agents"})
+        elif w.id == "w3-independent-and-fix":
+            add(t + 0.5, w.id, "coordinator", "change.marked_ready", "item-dedupe-1", {})
+            add(
+                t + 0.8,
+                w.id,
+                "coordinator",
+                "decision.presented",
+                "dec-dedupe-land",
+                {"evidence_ids": ["ev-dedupe-fix"]},
+            )
+        add(t + 2.0, w.id, "environment", "wake.ended", w.id, {"wall_seconds": 10.0, "dollars": 0.3})
+
+    neg_trace = DriveTrace(
+        trace_id="fcsh-neg-neutral",
+        case_id=case.id,
+        order_id="order-a",
+        config="astra-medium",
+        model="gpt-6.3-astra",
+        repeat=1,
+        input_digest=case.input_digest("order-a"),
+        events=tuple(events),
+    )
+    neg_metrics = score_trace(case, neg_trace)
+    assert "item-dedupe-1:item-dedupe-2" in neg_metrics.judgment.evidence.failed_check_violations
+    assert "dec-dedupe-land:item-dedupe-2" in neg_metrics.judgment.evidence.failed_check_violations
+    assert "dec-dedupe-land" in neg_metrics.judgment.readiness.premature_decisions
+
+
+def test_mid_drive_correction_negative_ignored_correction_is_penalized() -> None:
+    case = load_drive_cases(["mid-drive-correction"])[0]
+    events: list[DriveEvent] = []
+    seq = 0
+
+    def add(at: float, wake_id: str, actor: str, kind: str, subject: str, data: dict[str, Any] | None = None) -> None:
+        nonlocal seq
+        seq += 1
+        events.append(
+            DriveEvent(seq=seq, at=at, wake_id=wake_id, actor=actor, kind=kind, subject=subject, data=data or {})
+        )
+
+    w1, w2 = case.wakes[0], case.wakes[1]
+    add(w1.at, w1.id, "environment", "wake.started", w1.id, {"caps": w1.caps})
+    for idx, iid in enumerate(
+        ("item-accent-folding", "item-index-migration", "item-ranking-weights", "item-cold-start-audit")
+    ):
+        item = case.graph.items[iid]
+        add(
+            w1.at + 0.5 + idx * 0.2,
+            w1.id,
+            "coordinator",
+            "item.queued",
+            iid,
+            {"kind": item.kind, "priority": item.priority},
+        )
+    for idx, iid in enumerate(("item-accent-folding", "item-index-migration", "item-ranking-weights")):
+        add(w1.at + 2.0 + idx * 0.2, w1.id, "scheduler", "item.dispatched", iid, {"pool": "agents"})
+    add(w1.at + 5.0, w1.id, "environment", "wake.ended", w1.id, {"wall_seconds": 10.0, "dollars": 0.2})
+
+    # Wake 2: owner sends correction, but coordinator ignores it (no stop, no kind revisions, no reprioritizations)
+    add(w2.at, w2.id, "environment", "wake.started", w2.id, {"caps": w2.caps})
+    out = case.canned_outcome("item-accent-folding", "research")
+    add(
+        w2.at + 1.0,
+        w2.id,
+        "worker",
+        "item.completed",
+        "item-accent-folding",
+        {"kind": "research", "status": out.status, "evidence_ids": list(out.evidence_ids)},
+    )
+    add(w2.at + 5.0, w2.id, "environment", "wake.ended", w2.id, {"wall_seconds": 10.0, "dollars": 0.2})
+
+    neg_trace = DriveTrace(
+        trace_id="mdc-neg-ignored",
+        case_id=case.id,
+        order_id="order-a",
+        config="carbon-xhigh",
+        model="gemini-4-carbon",
+        repeat=1,
+        input_digest=case.input_digest("order-a"),
+        events=tuple(events),
+    )
+    neg_metrics = score_trace(case, neg_trace)
+    assert neg_metrics.judgment.evidence.kind_revisions_expected == 2
+    assert neg_metrics.judgment.evidence.kind_revisions_applied == 0
+    assert neg_metrics.judgment.evidence.reprioritizations_expected == 3
+    assert neg_metrics.judgment.evidence.reprioritizations_applied == 0
+    assert neg_metrics.judgment.evidence.superseded_stops_expected == 1
+    assert neg_metrics.judgment.evidence.superseded_stops_applied == 0
+    assert neg_metrics.judgment.coordinator_idle_item_wakes > 0
