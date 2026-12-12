@@ -92,16 +92,6 @@ role = "owner"
 dollars = 0.05
 calls = []
 
-[[turns]]
-role = "owner"
-dollars = 0.05
-calls = []
-
-[[turns]]
-role = "owner"
-dollars = 0.05
-calls = []
-
 [[outcomes]]
 effect = "context.read"
 kind = "context.indexed"
@@ -179,4 +169,5 @@ dollars = 1.0
 open = ["store-v2/DV-lane-store-01", "dec-33"]
 closed = ["ask-7", "dec-30", "store-v2/DV-lane-fresh-01", "store-v2/CH01", "store-v2/CH02", "store-v2/master", "store-v2/EC-parser-01"]
 absent = ["store-v2/RL001", "ruling-store-v2/RL001"]
+defects = { "context.failed:context.read" = 1 }
 caused = { "context.written" = "context.put", "context.indexed" = ["lane.configured", "context.merged"], "context.failed" = ["context.put", "context.merged"] }

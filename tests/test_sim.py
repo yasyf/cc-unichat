@@ -73,6 +73,30 @@ async def test_curate_scenario_records_fresh_brief_and_runs_a_second_owner_turn(
     assert len([r for r in trace.state.of(Run) if r.role == "owner" and r.about == "lane-curate"]) == 2
 
 
+async def test_context_scenario_records_unreceived_read_defect_without_waking_owner_waiting_lanes(
+    tmp_path: Path,
+) -> None:
+    scenario = Scenario.load(Path(__file__).parent.parent / "scenarios/context.toml")
+    trace = await play(scenario, tmp_path)
+    assert grade(scenario, trace) == []
+    assert dict(trace.state.defects) == {"context.failed:context.read": 1}
+
+    failed = {e.data["op"]: e for e in trace.events if e.kind == "context.failed"}
+    assert set(failed) == {"context.write", "context.check", "context.read"}
+    assert failed["context.read"].subject == "o/docs" and failed["context.read"].data["commit"] == "bad9999"
+
+    runs = list(trace.state.of(Run))
+    assert trace.state[f"run-{failed['context.write'].seq}"].about == "lane-store"
+    assert trace.state[f"run-{failed['context.check'].seq}"].about == "lane-store"
+    assert not [r for r in runs if r.id.startswith(f"run-{failed['context.read'].seq}")]
+    answered = next(e for e in trace.events if e.kind == "decision.answered" and e.subject == "dec-30")
+    assert trace.state[f"run-{answered.seq}"].about == "lane-fresh"
+    assert len(runs) == 6 and [e.kind for e in trace.events].count("run.ended") == 6
+
+    reopened = Log(tmp_path / "log.db")
+    assert reopened.replay() == trace.state and reopened.replay(rebuild=True) == trace.state
+
+
 @pytest.mark.parametrize(
     ("name", "written", "moved"),
     [("dashboard", "dec-38", "dec-37"), ("slack-transport", "dec-6", "dec-5")],
