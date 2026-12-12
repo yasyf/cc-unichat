@@ -554,15 +554,15 @@ def indexed(state: State, event: Event) -> Result:
         )
         state = state.put(rec)
         if kind == "ruling" and status != "superseded":
-            sup = item.get("supersedes")
+            sup, prev = item.get("supersedes"), state.subjects.get(rid := f"ruling-{record_id}")
             if sup and not sup.startswith("ruling-"):
                 sup = f"ruling-{project}/{sup}" if "/" not in sup else f"ruling-{sup}"
             state = state.put(
                 Ruling(
-                    id=f"ruling-{record_id}",
+                    id=rid,
                     wait=None,
                     words=item.get("words") or rec.title,
-                    at=event.at,
+                    at=prev.at if isinstance(prev, Ruling) else event.at,
                     supersedes=sup,
                     scope=lane.id if lane is not None else project,
                     source=item.get("source", ""),
