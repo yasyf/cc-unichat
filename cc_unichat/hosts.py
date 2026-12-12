@@ -179,6 +179,13 @@ def drive_key(task: Task) -> int | None:
     return seq(task.id) if task.needs.get("node") in ("work", "check", "review") and "." in task.id else None
 
 
+def drive_limit(state: State, task: Task) -> int | None:
+    work = task if task.needs.get("node") == "work" else state.subjects.get(task.needs.get("work") or "")
+    lims = work.needs.get("limits") if isinstance(work, Task) else None
+    lim = lims.get("jobs" if task.role == JOB else "workers") if isinstance(lims, Mapping) else None
+    return int(lim) if lim else None
+
+
 def running(state: State, task: Task, *, exclude: str | None = None) -> tuple[list[str], int]:
     live = [r for r in state.live(Run) if r.held is None and r.id != exclude]
     if task.role == JOB:
@@ -187,8 +194,8 @@ def running(state: State, task: Task, *, exclude: str | None = None) -> tuple[li
         pool = {t.id for t in state.of(Task) if t.lane == task.lane and t.role != JOB}
         held = [r.id for r in live if r.about in pool and capped(r.role)]
         cap = pool_cap(state, task, "agents")
-    if (drive := drive_key(task)) is not None and (lim := task.needs.get("pool_limit")):
-        dlim = min(cap, int(lim))
+    if (drive := drive_key(task)) is not None and (lim := drive_limit(state, task)):
+        dlim = min(cap, lim)
         dheld = [
             r
             for r in held

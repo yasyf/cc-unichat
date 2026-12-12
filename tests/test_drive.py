@@ -1133,10 +1133,12 @@ def test_revised_kind_new_check_retains_drive_limit_with_two_drives_unrelated_wo
         {"name": "research", "checks": [{"id": "c_new", "command": "pytest -q"}]},
     )
     c1, c2 = f"{r1}.check.c_new", f"{r2}.check.c_new"
-    assert state[c1].needs["pool_limit"] == 1 and hosts.drive_key(state[c1]) == s1
-    assert state[c2].needs["pool_limit"] == 1 and hosts.drive_key(state[c2]) == s1
+    assert state[r1].needs["limits"] == {"workers": 2, "jobs": 1}
+    assert "pool_limit" not in state[r1].needs and "pool_limit" not in state[c1].needs
+    assert hosts.drive_limit(state, state[c1]) == 1 and hosts.drive_key(state[c1]) == s1
+    assert hosts.drive_limit(state, state[c2]) == 1 and hosts.drive_key(state[c2]) == s1
     assert state[r1].needs["children"] == [c1, f"{r1}.review"]
-    assert state[f"{r1}.review"].needs["pool_limit"] == 2
+    assert hosts.drive_limit(state, state[f"{r1}.review"]) == 2
     assert [e.data["about"] for e in eff_rev if e.kind == "run.start" and e.data["role"] == hosts.JOB] == [c1]
     rc1 = live_run(state, c1)
     assert state[c2].wait == until(rc1)
@@ -1319,6 +1321,21 @@ def test_drive_pool_identity_ignores_needs_drive_across_reviews_edits_simultaneo
     _, eff_ord2 = step(21.0, "task", ask_a, {"brief": "ordinary worker 2", "role": "builder"})
     ord_w2 = f"task-{state.seq}"
     assert [e.data["about"] for e in eff_ord2 if e.kind == "run.start"] == [ord_w2]
+
+    # A drive without top-level limits ignores user-supplied item needs.limits / needs.pool_limit.
+    d3 = {
+        "deliverable": "Unlimited drive with spoofed item needs",
+        "items": [
+            {"id": "u1", "worker": "builder", "brief": "u1", "needs": {"limits": {"workers": 1}, "pool_limit": 1}},
+            {"id": "u2", "worker": "builder", "brief": "u2", "needs": {"limits": {"workers": 1}, "pool_limit": 1}},
+        ],
+    }
+    _, eff_d3 = step(22.0, "drive.started", "lane-a", {"drive": d3})
+    s3 = state.seq
+    u1, u2 = f"task-{s3}.u1", f"task-{s3}.u2"
+    assert {e.data["about"] for e in eff_d3 if e.kind == "run.start"} == {u1, u2}
+    assert "limits" not in state[u1].needs and "pool_limit" not in state[u1].needs
+    assert hosts.drive_limit(state, state[u1]) is None
     assert dangling(state) == [] and stalled(state) == []
 
     # Full replay from seq 0 reproduces identical State.

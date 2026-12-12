@@ -379,11 +379,11 @@ def compile_drive(
 
         wid = f"task-{base_seq}.{iid}"
         gates[iid] = f"{wid}{nodes[-1][0]}" if nodes else wid
-        lim = limits.get("jobs" if role == JOB else "workers")
-        needs = bneeds | {"item": iid, "node": "work", "order": idx, "reworks": 0}
+        needs = {k: v for k, v in bneeds.items() if k not in ("limits", "pool_limit")}
+        needs |= {"item": iid, "node": "work", "order": idx, "reworks": 0}
         needs |= {"max_rework": mr if ok_mr else DEFAULT_REWORK, "block_successors": bs if ok_bs else True}
-        dlims = {k: limits[k] for k in ("jobs", "workers") if k in limits}
-        needs |= ({"pool_limit": lim} if lim else {}) | ({"limits": dlims} if dlims else {})
+        if dlims := {k: limits[k] for k in ("jobs", "workers") if k in limits}:
+            needs["limits"] = dlims
         if role == JOB and text(cmd):
             needs |= {"command": cmd.strip(), "host": hk or BOX} | ({"ref": ref} if ref else {})
         if kspec:
@@ -432,20 +432,9 @@ def compile_drive(
 
 
 def sync_nodes(
-    state: State,
-    event: Event,
-    work: Task,
-    nodes: Sequence[Node],
-    *,
-    limits: Mapping[str, int] | None = None,
-    fencing: bool = False,
+    state: State, event: Event, work: Task, nodes: Sequence[Node], *, fencing: bool = False
 ) -> tuple[State, list[Any], bool, str]:
     effects, item, dirty, prev = [], work.needs["item"], False, work.id
-    lims = dict(limits or work.needs.get("limits") or {})
-    if not lims:
-        for t in (work, *reduce.child_nodes(state, work)):
-            if (v := t.needs.get("pool_limit")) is not None:
-                lims.setdefault("jobs" if t.role == JOB else "workers", int(v))
     base = {"item": item, "order": work.needs.get("order", 0), "work": work.id}
     base_kw = dict(ask=work.ask, lane=work.lane, rank=work.rank, priority=work.priority)
     children = [f"{work.id}{s}" for s, *_ in nodes]
@@ -453,8 +442,7 @@ def sync_nodes(
     old_g = old_kids[-1] if old_kids else work.id
     for nid, (_, role, brief_t, repo, raw_ex) in zip(children, nodes):
         brief = brief_t.format(item=item)
-        lim = lims.get("jobs" if role == JOB else "workers")
-        ex = raw_ex | ({"fence_seq": event.seq} if fencing else {}) | ({"pool_limit": lim} if lim else {})
+        ex = raw_ex | ({"fence_seq": event.seq} if fencing else {})
         cur = state.subjects.get(nid)
         if not (isinstance(cur, Task) and cur.needs.get("fp") == ex["fp"] and cur.after == (prev,) and not dirty):
             dirty = True
@@ -557,7 +545,7 @@ def start_drive(state: State, event: Event) -> reduce.Result:
     for sp in plan["items"]:
         w = until(*sp["deps"]) if sp["deps"] else OWNER
         work = Task(id=sp["work_id"], wait=w, ask=ask.id, lane=lane.id, rank=lane.rank, after=sp["deps"], **sp["task"])
-        state, _, _, _ = sync_nodes(state.put(work), event, work, sp["nodes"], limits=plan["limits"])
+        state, _, _, _ = sync_nodes(state.put(work), event, work, sp["nodes"])
     state, more = reduce.schedule(state, event)
     on_wait = reduce.waiting(state, state[ask.id]) | ({state[lane.id].run} if state[lane.id].run else set())
     return state.put(replace(state[ask.id], wait=until(*on_wait) if on_wait else OWNER)), more
