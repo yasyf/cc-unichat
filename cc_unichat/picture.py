@@ -93,9 +93,8 @@ class DevTools(asyncio.Protocol):
     def __init__(self) -> None:
         self._buf, self._seq, self._closed = bytearray(), 0, False
         self._write: asyncio.WriteTransport | None = None
-        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._pending: dict[int | str, asyncio.Future[Any]] = {}
         self._loaded: set[str] = set()
-        self._waiters: dict[str, asyncio.Future[None]] = {}
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         if isinstance(transport, asyncio.WriteTransport):
@@ -112,13 +111,13 @@ class DevTools(asyncio.Protocol):
 
     def _dispatch(self, message: dict[str, Any]) -> None:
         if (mid := message.get("id")) is not None:
-            if (fut := self._pending.pop(mid, None)) and not fut.done():
-                fut.set_result(message)
+            key: int | str = mid
+        elif message.get("method") == "Page.lifecycleEvent" and (p := message.get("params", {})).get("name") == "load":
+            self._loaded.add(key := str(p["loaderId"]))
+        else:
             return
-        if message.get("method") == "Page.lifecycleEvent" and (p := message.get("params", {})).get("name") == "load":
-            self._loaded.add(lid := p["loaderId"])
-            if (fut := self._waiters.pop(lid, None)) and not fut.done():
-                fut.set_result(None)
+        if (fut := self._pending.pop(key, None)) and not fut.done():
+            fut.set_result(message)
 
     def eof_received(self) -> bool:
         self.fail()
@@ -129,19 +128,17 @@ class DevTools(asyncio.Protocol):
 
     def fail(self) -> None:
         self._closed = True
-        for waiters in (self._pending, self._waiters):
-            for fut in waiters.values():
-                if not fut.done():
-                    fut.set_exception(EOFError())
-            waiters.clear()
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(EOFError())
+        self._pending.clear()
 
     async def call(self, method: str, params: dict[str, Any] | None = None, session: str = "") -> dict[str, Any]:
         if self._closed or self._write is None:
             raise EOFError()
         self._seq += 1
         extra = ({"params": params} if params else {}) | ({"sessionId": session} if session else {})
-        fut = asyncio.get_running_loop().create_future()
-        self._pending[self._seq] = fut
+        self._pending[self._seq] = fut = asyncio.get_running_loop().create_future()
         self._write.write(json.dumps({"id": self._seq, "method": method} | extra).encode() + b"\0")
         reply = await fut
         if error := reply.get("error"):
@@ -153,9 +150,7 @@ class DevTools(asyncio.Protocol):
             return
         if self._closed:
             raise EOFError()
-        fut = asyncio.get_running_loop().create_future()
-        self._waiters[loader_id] = fut
-        await fut
+        await self._pending.setdefault(loader_id, asyncio.get_running_loop().create_future())
 
     async def evaluate(self, expression: str, session: str) -> Any:
         params = {"expression": expression, "awaitPromise": True, "returnByValue": True}
