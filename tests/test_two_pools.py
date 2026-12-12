@@ -1181,3 +1181,62 @@ async def test_run_start_rechecks_lane_agent_cap_for_local_research_and_dual_cap
         "Waiting for a local slot",
         "Waiting for a local slot",
     )
+
+
+@pytest.mark.parametrize("role", ["operator", "builder", "research"])
+def test_held_judge_advice_run_does_not_block_capacity_wait_refill_or_refresh(role: str) -> None:
+    story = two_pool_story(caps=1, ceilings={"0": 0.4, "1": 0.3, "2": 0.05})
+    story("lane.configured", "lane-a", context="o/docs:context/p")
+    eff_r1 = story("task", "ask-2", brief="first", role="builder")
+    r1 = next(e.data["run"] for e in eff_r1 if e.kind == "run.start" and e.data["role"] == "builder")
+    story("run.alive", r1, dollars=0.05)
+
+    eff_t2 = story("task", "ask-2", brief="second", role=role)
+    t2 = f"task-{story.state.seq}"
+    assert not any(e.kind == "run.start" and e.data["about"] == t2 for e in eff_t2)
+    assert story.state[t2].wait == until(r1)
+    held_judges = [r for r in story.state.live(Run) if r.about == t2 and r.role == "judge" and r.held is not None]
+    assert len(held_judges) == 1
+
+    story("run.ended", r1, outcome="ok")
+    assert dangling(story.state) == [] and stalled(story.state) == []
+    worker_runs = [r for r in story.state.live(Run) if r.about == t2 and r.role == role]
+    assert len(worker_runs) == 1
+    assert story.state[t2].wait == until(worker_runs[0].id)
+    assert worker_runs[0].held is not None and worker_runs[0].wait == until(BUDGET)
+
+    released = story("budget.configured", BUDGET, **(DEFAULT | {"caps": 1, "ceilings": {"0": 0.4, "1": 0.3, "2": 1.0}}))
+    assert any(e.kind == "run.start" and e.data["run"] == worker_runs[0].id for e in released)
+    assert story.state[worker_runs[0].id].held is None
+    assert lane_caps(story.state, story.state["lane-a"])["agents"] == {"in_use": 1, "cap": 1, "scope": "lane"}
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+    ref = two_pool_story(caps=3, ceilings={"0": 0.4, "1": 0.3, "2": 0.05})
+    ref("lane.configured", "lane-a", context="o/docs:context/p")
+    runs = [
+        next(e.data["run"] for e in ref("task", "ask-2", brief=f"b{i}", role="builder") if e.kind == "run.start")
+        for i in range(3)
+    ]
+    ref("run.alive", runs[0], dollars=0.05)
+    ref("budget.configured", BUDGET, **(DEFAULT | {"caps": 2, "ceilings": {"0": 0.4, "1": 0.3, "2": 0.05}}))
+    ref("task", "ask-2", brief="queued", role=role)
+    t_q = f"task-{ref.state.seq}"
+    assert ref.state[t_q].wait == until(*runs)
+    assert any(r.about == t_q and r.role == "judge" and r.held is not None for r in ref.state.live(Run))
+
+    ref("run.ended", runs[0], outcome="ok")
+    assert ref.state[t_q].wait == until(*runs[1:])
+    assert dangling(ref.state) == [] and stalled(ref.state) == []
+
+    retry = two_pool_story(caps=2, ceilings={"0": 0.4, "1": 0.3, "2": 0.05})
+    retry("lane.configured", "lane-a", context="o/docs:context/p")
+    retry("run.alive", "run-3", dollars=0.05)
+    retry("task", "ask-2", brief="flaky", role=role)
+    t_flaky = f"task-{retry.state.seq}"
+    assert any(r.about == t_flaky and r.role == "judge" and r.held is not None for r in retry.state.live(Run))
+    first_run = next(r.id for r in retry.state.live(Run) if r.about == t_flaky and r.role == role)
+    retry("run.ended", first_run, outcome="lost")
+    retries = [r for r in retry.state.live(Run) if r.about == t_flaky and r.role == role]
+    assert len(retries) == 1 and retries[0].id != first_run
+    assert retry.state[t_flaky].wait == until(retries[0].id)
+    assert dangling(retry.state) == [] and stalled(retry.state) == []
