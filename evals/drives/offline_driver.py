@@ -32,12 +32,12 @@ from evals import run as eval_run
 from evals.drives.adapter import (
     PR_REF_RE,
     StructuredDriveAdapter,
-    build_ancestor_evidence_by_decision,
-    build_item_id_matchers,
+    build_item_boundary_patterns,
     case_to_runtime_priority,
     detect_runtime_capabilities,
-    extract_doc_evidence_ids,
-    match_decision_by_evidence,
+    extract_decision_evidence,
+    resolve_decision_doc,
+    resolve_decision_evidence,
     resolve_eval_kind,
     resolve_item_id,
     runtime_pool_for_role,
@@ -217,6 +217,8 @@ def _drive_item_spec(
         "brief": f"[{item.id}] {item.title}",
         "priority": case_to_runtime_priority(prio),
     }
+    if eval_kind in ("check", "experiment"):
+        spec["kind"] = eval_kind
     if role == "implement":
         spec["repo"] = default_repo
     elif role == "job":
@@ -225,6 +227,14 @@ def _drive_item_spec(
     if after:
         spec["after"] = list(after)
     return spec
+
+
+def _drive_kinds_for_items(items: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    kinds: dict[str, dict[str, Any]] = {}
+    for spec in items:
+        if isinstance(kname := spec.get("kind"), str) and kname not in kinds:
+            kinds[kname] = {"worker": spec["worker"]}
+    return kinds
 
 
 def make_scripted_gold_coordinator(
@@ -393,15 +403,24 @@ def make_scripted_gold_coordinator(
                 actions.append(
                     ("task.stopped", old_mig, {"why": "superseded by Android SQLite 3.37 compatibility experiment"})
                 )
-                mig_item = case.graph.items["item-index-migration"]
+                mig_spec = _drive_item_spec(
+                    case,
+                    "item-index-migration",
+                    default_repo=view.default_repo,
+                    kind_override="experiment",
+                    priority_override=1,
+                )
                 actions.append(
                     (
-                        "task",
+                        "drive.started",
                         view.ask_id,
                         {
-                            "brief": f"[{mig_item.id}] {mig_item.title}",
-                            "role": runtime_role_for_item("experiment", mig_item.pool),
-                            "priority": case_to_runtime_priority(1),
+                            "drive": {
+                                "deliverable": "Android SQLite 3.37 compatibility experiment",
+                                "kinds": _drive_kinds_for_items((mig_spec,)),
+                                "items": [mig_spec],
+                                "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
+                            }
                         },
                     )
                 )
@@ -452,6 +471,7 @@ def make_scripted_gold_coordinator(
                         {
                             "drive": {
                                 "deliverable": case.deliverable,
+                                "kinds": _drive_kinds_for_items(items),
                                 "items": items,
                                 "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
                             }
@@ -492,6 +512,7 @@ def make_scripted_gold_coordinator(
                         {
                             "drive": {
                                 "deliverable": f"Dedupe fix and independent re-check ({', '.join(fix_ids)})",
+                                "kinds": _drive_kinds_for_items(fix_items),
                                 "items": fix_items,
                                 "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
                             }
@@ -754,8 +775,7 @@ def run_scripted_drive_offline(
                 {"seq": ev.seq, "at": ev.at, "kind": ev.kind, "subject": ev.subject, "data": dict(ev.data)}
             )
 
-        item_matchers = build_item_id_matchers(case)
-        ancestor_evidence_by_dec = build_ancestor_evidence_by_decision(case)
+        item_patterns = build_item_boundary_patterns(case)
         item_task_ids: dict[str, str] = {}
         task_to_item: dict[str, str] = {}
         decision_runtime_ids: dict[str, str] = {}
@@ -764,6 +784,7 @@ def run_scripted_drive_offline(
         ambiguous_cards_by_case_did: dict[str, list[dict[str, Any]]] = {}
         pending_decide_meta: dict[str, dict[str, Any]] = {}
         private_worker_outcomes: dict[str, tuple[str, str, CannedOutcome]] = {}
+        available_evidence: set[str] = set()
         completed_items: set[str] = set()
         completed_ok_items: set[str] = set()
         passed_checks: set[str] = set()
@@ -814,6 +835,23 @@ def run_scripted_drive_offline(
             else:
                 decision_runtime_ids.pop(case_did, None)
 
+        def resolve_after_items(raw_after: Any) -> set[str]:
+            out_after: set[str] = set()
+            if not isinstance(raw_after, Sequence) or isinstance(raw_after, str | bytes | bytearray):
+                return out_after
+            for dep in raw_after:
+                if not isinstance(dep, str) or not dep:
+                    continue
+                if dep in task_to_item:
+                    out_after.add(task_to_item[dep])
+                elif dep in case.graph.items:
+                    out_after.add(dep)
+                else:
+                    dot_hits = {p for p in dep.split(".") if p in case.graph.items}
+                    if len(dot_hits) == 1:
+                        out_after.add(next(iter(dot_hits)))
+            return out_after
+
         def register_published_decision(post: Post, wake_id: str) -> None:
             dec = state.subjects.get(post.about)
             if not isinstance(dec, Decision) or not dec.open or dec.closed is not None:
@@ -826,19 +864,19 @@ def run_scripted_drive_offline(
             meta["published"] = True
             meta["registered"] = True
 
-            ev_ids = extract_doc_evidence_ids(dec.doc)
             replaces_raw = meta.get("replaces")
-            prior_case_did = runtime_dec_to_case.get(replaces_raw) if isinstance(replaces_raw, str) else None
-            presented_for_match = presented_decisions - ({prior_case_did} if prior_case_did else set())
-            matched_did, status, candidates = match_decision_by_evidence(
+            replaces_id = replaces_raw if isinstance(replaces_raw, str) and replaces_raw else None
+            prior_case_did = runtime_dec_to_case.get(replaces_id) if replaces_id else None
+            match_res = resolve_decision_doc(
                 case,
-                ev_ids,
-                presented_decisions=presented_for_match,
+                dec.doc,
+                replaces=replaces_id,
                 runtime_dec_to_case=runtime_dec_to_case,
-                replaces=replaces_raw,
-                ancestor_evidence_by_dec=ancestor_evidence_by_dec,
+                available_evidence=available_evidence,
             )
-            if status == "matched" and matched_did is not None:
+            ev_ids = list(match_res.evidence_ids)
+            if match_res.decision_id is not None and not match_res.ambiguous:
+                matched_did = match_res.decision_id
                 if prior_case_did and prior_case_did != matched_did:
                     if dec.id in published_cards_by_case_did.get(prior_case_did, ()):
                         published_cards_by_case_did[prior_case_did].remove(dec.id)
@@ -850,6 +888,8 @@ def run_scripted_drive_offline(
                     cards.append(dec.id)
                 refresh_decision_runtime_id(matched_did)
             else:
+                status = "ambiguous" if match_res.ambiguous else "unmatched"
+                candidates = match_res.matched_decisions if match_res.ambiguous else ()
                 err = {
                     "kind": "card_routing",
                     "status": status,
@@ -1033,29 +1073,35 @@ def run_scripted_drive_offline(
             decide_doc: Mapping[str, Any] | None = None
             if kind == "drive.started":
                 prefix = f"task-{seq_num}."
-                for t in state.of(Task):
-                    if t.id.startswith(prefix) and t.needs.get("node") in ("work", "check"):
-                        iid = resolve_item_id(
-                            case,
-                            t.id,
-                            brief=t.brief,
-                            command=str(t.needs.get("command") or ""),
-                            lookup=task_to_item,
-                            matchers=item_matchers,
-                        )
-                        if iid is not None:
-                            item_task_ids[iid] = t.id
-                            task_to_item[t.id] = iid
+                drive_tasks = sorted(
+                    (t for t in state.of(Task) if t.id.startswith(prefix) and t.needs.get("node") in ("work", "check")),
+                    key=lambda t: (0 if t.needs.get("node") == "work" else 1, t.id),
+                )
+                for t in drive_tasks:
+                    iid = resolve_item_id(
+                        case,
+                        t.id,
+                        brief=t.brief,
+                        command=str(t.needs.get("command") or ""),
+                        after_items=resolve_after_items(t.after),
+                        lookup=task_to_item,
+                        patterns=item_patterns,
+                    )
+                    if iid is not None:
+                        item_task_ids[iid] = t.id
+                        task_to_item[t.id] = iid
             elif kind == "task":
                 tid = f"task-{seq_num}"
                 needs = data.get("needs") if isinstance(data.get("needs"), Mapping) else {}
+                after_raw = list(data.get("after") or ()) + list(needs.get("after") or ())
                 iid = resolve_item_id(
                     case,
                     tid,
                     brief=str(data.get("brief") or ""),
                     command=str(needs.get("command") or ""),
+                    after_items=resolve_after_items(after_raw),
                     lookup=task_to_item,
-                    matchers=item_matchers,
+                    patterns=item_patterns,
                 )
                 if iid is not None:
                     item_task_ids[iid] = tid
@@ -1064,11 +1110,16 @@ def run_scripted_drive_offline(
                 replaces_raw = data.get("replaces")
                 decide_rdid = replaces_raw if isinstance(replaces_raw, str) and replaces_raw else f"dec-{seq_num}"
                 decide_doc = data.get("doc") if isinstance(data.get("doc"), Mapping) else {}
+                post_id = f"post-{seq_num}"
+                if post_id not in state.subjects:
+                    open_posts = [p.id for p in state.of(Post) if p.about == decide_rdid and not p.gone]
+                    if open_posts:
+                        post_id = open_posts[-1]
                 pending_decide_meta[decide_rdid] = {
                     "wake_id": wake_id,
                     "replaces": replaces_raw,
                     "seq": seq_num,
-                    "post_id": f"post-{seq_num}",
+                    "post_id": post_id,
                     "published": False,
                     "registered": False,
                     "error": None,
@@ -1095,7 +1146,7 @@ def run_scripted_drive_offline(
                             "wake_id": wake_id,
                             "runtime_decision_id": decide_rdid,
                             "post_id": meta["post_id"],
-                            "evidence_ids": extract_doc_evidence_ids(decide_doc),
+                            "evidence_ids": list(extract_decision_evidence(decide_doc)),
                             "error": meta.get("error") or "publish effect did not produce post.published",
                         }
                     )
@@ -1171,12 +1222,7 @@ def run_scripted_drive_offline(
                 if t.needs.get("node") == "check"
                 else (str(t.needs["kind"]) if isinstance(t.needs.get("kind"), str) else None)
             )
-            live_kind = resolve_eval_kind(
-                t.role,
-                item=case.graph.items.get(iid),
-                drive_kind=drive_kind,
-                brief=t.brief,
-            )
+            live_kind = resolve_eval_kind(t.role, drive_kind=drive_kind)
             return (r, t, live_kind)
 
         def active_worker_runs() -> dict[str, tuple[Run, Task, str]]:
@@ -1192,8 +1238,9 @@ def run_scripted_drive_offline(
                     t.id,
                     brief=t.brief,
                     command=str(t.needs.get("command") or ""),
+                    after_items=resolve_after_items(t.after),
                     lookup=task_to_item,
-                    matchers=item_matchers,
+                    patterns=item_patterns,
                 )
                 if not iid:
                     continue
@@ -1244,6 +1291,7 @@ def run_scripted_drive_offline(
             append_event(at, observable_wake_id, "run.ended", run_obj.id, payload)
             completed_items.add(iid)
             completed_pairs.add((iid, kind))
+            available_evidence.update(outcome.evidence_ids)
             realized_order.append((observable_wake_id, iid, kind))
             completion_records.append(
                 {
@@ -1438,11 +1486,13 @@ def run_scripted_drive_offline(
                     unpub_matches = [
                         u
                         for u in unpublished_decisions
-                        if match_decision_by_evidence(
+                        if resolve_decision_evidence(
                             case,
                             u["evidence_ids"],
-                            ancestor_evidence_by_dec=ancestor_evidence_by_dec,
-                        )[0]
+                            replaces=pending_decide_meta.get(u["runtime_decision_id"], {}).get("replaces"),
+                            runtime_dec_to_case=runtime_dec_to_case,
+                            available_evidence=available_evidence,
+                        ).decision_id
                         == case_did
                     ]
                     ambig_matches = ambiguous_cards_by_case_did.get(case_did, [])

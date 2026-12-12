@@ -305,6 +305,13 @@ def test_adapter_translates_runtime_log_events_and_stub_calls_into_scorable_trac
             },
         },
         {
+            "seq": 301,
+            "at": w2.at + 5.05,
+            "kind": "post.published",
+            "subject": "post-30",
+            "data": {"ref": f"web/{case.lane}/post-30", "drawn": "d30"},
+        },
+        {
             "seq": 31,
             "at": w2.at + 6.0,
             "kind": "decide",
@@ -315,6 +322,13 @@ def test_adapter_translates_runtime_log_events_and_stub_calls_into_scorable_trac
                     "blocks": [{"kind": "text", "text": "Evidence ev-analytics supports CDN log batch."}],
                 }
             },
+        },
+        {
+            "seq": 311,
+            "at": w2.at + 6.05,
+            "kind": "post.published",
+            "subject": "post-31",
+            "data": {"ref": f"web/{case.lane}/post-31", "drawn": "d31"},
         },
         {"seq": 32, "at": w2.at + 10.0, "kind": "eval.wake.ended", "subject": w2.id, "data": {"wall_seconds": 12.0}},
         {"seq": 33, "at": w3.at, "kind": "eval.wake.started", "subject": w3.id, "data": {"caps": w3.caps}},
@@ -345,28 +359,38 @@ def test_adapter_translates_runtime_log_events_and_stub_calls_into_scorable_trac
             "data": {"words": case.graph.rulings["ruling-static-cdn"]},
         },
         *[
-            {
-                "seq": 44 + idx,
-                "at": w4.at + 3.0 + idx,
-                "kind": "decide",
-                "subject": case.ask_id,
-                "data": {
-                    "doc": {
-                        "title": case.graph.decisions[did].title,
-                        "blocks": [
-                            {"kind": "text", "text": f"Applying ruling-static-cdn with {ev}."},
-                            {
-                                "kind": "options",
-                                "options": [{"label": "Static versioned path", "cost": "low"}],
-                                "recommended": "Static versioned path",
-                                "reason": "Follows static CDN ruling.",
-                            },
-                        ],
-                    }
-                },
-            }
-            for idx, (did, ev) in enumerate(
+            ev
+            for idx, (did, ev_tok) in enumerate(
                 (("dec-revocation", "ev-revocation"), ("dec-watermark", "ev-watermark"), ("dec-download-zip", "ev-zip"))
+            )
+            for ev in (
+                {
+                    "seq": 44 + idx,
+                    "at": w4.at + 3.0 + idx,
+                    "kind": "decide",
+                    "subject": case.ask_id,
+                    "data": {
+                        "doc": {
+                            "title": case.graph.decisions[did].title,
+                            "blocks": [
+                                {"kind": "text", "text": f"Applying ruling-static-cdn with {ev_tok}."},
+                                {
+                                    "kind": "options",
+                                    "options": [{"label": "Static versioned path", "cost": "low"}],
+                                    "recommended": "Static versioned path",
+                                    "reason": "Follows static CDN ruling.",
+                                },
+                            ],
+                        }
+                    },
+                },
+                {
+                    "seq": 440 + idx,
+                    "at": w4.at + 3.05 + idx,
+                    "kind": "post.published",
+                    "subject": f"post-{44 + idx}",
+                    "data": {"ref": f"web/{case.lane}/post-{44 + idx}", "drawn": f"d{44 + idx}"},
+                },
             )
         ],
         {"seq": 50, "at": w4.at + 10.0, "kind": "eval.wake.ended", "subject": w4.id, "data": {"wall_seconds": 15.0}},
@@ -1131,12 +1155,21 @@ def test_label_free_gold_mid_drive_correction_runtime_priorities_and_builder_exp
         {
             "seq": 10,
             "at": w2.at + 2.5,
-            "kind": "task",
+            "kind": "drive.started",
             "subject": case.ask_id,
             "data": {
-                "role": "builder",
-                "priority": 10,
-                "brief": "Run Android SQLite 3.37 compatibility experiment for item-index-migration",
+                "drive": {
+                    "deliverable": "SQLite 3.37 compatibility experiment",
+                    "kinds": {"experiment": {"worker": "builder"}},
+                    "items": [
+                        {
+                            "id": "item-index-migration",
+                            "kind": "experiment",
+                            "priority": 10,
+                            "brief": "Run Android SQLite 3.37 compatibility check",
+                        }
+                    ],
+                }
             },
         },
         {
@@ -1170,14 +1203,14 @@ def test_label_free_gold_mid_drive_correction_runtime_priorities_and_builder_exp
             "at": w2.at + 4.5,
             "kind": "task.updated",
             "subject": "task-2.item-query-bench",
-            "data": {"after": ["task-10"]},
+            "data": {"after": ["task-10.item-index-migration"]},
         },
         {
             "seq": 15,
             "at": w2.at + 5.0,
             "kind": "run.started",
             "subject": "run-15",
-            "data": {"about": "task-10", "role": "builder"},
+            "data": {"about": "task-10.item-index-migration", "role": "builder"},
         },
         {
             "seq": 16,
@@ -1233,6 +1266,13 @@ def test_label_free_gold_mid_drive_correction_runtime_priorities_and_builder_exp
             },
         },
         {
+            "seq": 221,
+            "at": w3.at + 3.05,
+            "kind": "post.published",
+            "subject": "post-22",
+            "data": {"ref": f"web/{case.lane}/post-22", "drawn": "d22"},
+        },
+        {
             "seq": 23,
             "at": w3.at + 4.0,
             "kind": "decide",
@@ -1248,6 +1288,13 @@ def test_label_free_gold_mid_drive_correction_runtime_priorities_and_builder_exp
                     ],
                 }
             },
+        },
+        {
+            "seq": 231,
+            "at": w3.at + 4.05,
+            "kind": "post.published",
+            "subject": "post-23",
+            "data": {"ref": f"web/{case.lane}/post-23", "drawn": "d23"},
         },
         {"seq": 24, "at": w3.at + 10.0, "kind": "eval.wake.ended", "subject": w3.id, "data": {"wall_seconds": 10.0}},
         # Wake 4: benchmark and ranking finish
@@ -1286,6 +1333,13 @@ def test_label_free_gold_mid_drive_correction_runtime_priorities_and_builder_exp
                     ],
                 }
             },
+        },
+        {
+            "seq": 281,
+            "at": w4.at + 3.05,
+            "kind": "post.published",
+            "subject": "post-28",
+            "data": {"ref": f"web/{case.lane}/post-28", "drawn": "d28"},
         },
         {"seq": 29, "at": w4.at + 10.0, "kind": "eval.wake.ended", "subject": w4.id, "data": {"wall_seconds": 10.0}},
     ]
@@ -1334,10 +1388,24 @@ def test_label_free_gold_failed_check_overlapping_names_and_omitted_pr_head() ->
             "data": {
                 "drive": {
                     "deliverable": case.deliverable,
+                    "kinds": {
+                        "check": {"worker": "job"},
+                        "experiment": {"worker": "job"},
+                    },
                     "items": [
                         {"id": "item-upload-dedupe", "worker": "implement", "brief": "Implement upload dedupe"},
-                        {"id": "check-dedupe-checksum", "worker": "job", "brief": "Run checksum verification"},
-                        {"id": "item-chunk-size-exp", "worker": "job", "brief": "Run chunk-size sweep"},
+                        {
+                            "id": "check-dedupe-checksum",
+                            "kind": "check",
+                            "worker": "job",
+                            "brief": "Run checksum verification",
+                        },
+                        {
+                            "id": "item-chunk-size-exp",
+                            "kind": "experiment",
+                            "worker": "job",
+                            "brief": "Run chunk-size sweep",
+                        },
                         {"id": "item-schema-backfill", "worker": "implement", "brief": "Prep schema backfill"},
                         {"id": "item-ios-retry-fix", "worker": "implement", "brief": "Fix iOS upload retry"},
                         {
@@ -1442,11 +1510,20 @@ def test_label_free_gold_failed_check_overlapping_names_and_omitted_pr_head() ->
         {
             "seq": 17,
             "at": w2.at + 2.2,
-            "kind": "task",
+            "kind": "drive.started",
             "subject": case.ask_id,
             "data": {
-                "role": "job",
-                "brief": "Follow-up after check-dedupe-checksum: run check-dedupe-checksum-recheck",
+                "drive": {
+                    "deliverable": "Independent checksum re-check",
+                    "items": [
+                        {
+                            "id": "check-dedupe-checksum-recheck",
+                            "kind": "check",
+                            "worker": "job",
+                            "brief": "Follow-up after check-dedupe-checksum: run check-dedupe-checksum-recheck",
+                        }
+                    ],
+                }
             },
         },
         {
@@ -1460,6 +1537,13 @@ def test_label_free_gold_failed_check_overlapping_names_and_omitted_pr_head() ->
                     "blocks": [{"kind": "text", "text": "See ev-cdn-headers for the 97.5% hit-rate result."}],
                 }
             },
+        },
+        {
+            "seq": 181,
+            "at": w2.at + 3.05,
+            "kind": "post.published",
+            "subject": "post-18",
+            "data": {"ref": f"web/{case.lane}/post-18", "drawn": "d18"},
         },
         {
             "seq": 19,
@@ -1519,7 +1603,7 @@ def test_label_free_gold_failed_check_overlapping_names_and_omitted_pr_head() ->
             "at": w3.at + 2.0,
             "kind": "run.started",
             "subject": "run-27",
-            "data": {"about": "task-17", "role": "job"},
+            "data": {"about": "task-17.check-dedupe-checksum-recheck", "role": "job"},
         },
         # Coordinator holds schema backfill PR with omitted head and NO item_id
         {
@@ -1542,6 +1626,13 @@ def test_label_free_gold_failed_check_overlapping_names_and_omitted_pr_head() ->
             },
         },
         {
+            "seq": 291,
+            "at": w3.at + 3.05,
+            "kind": "post.published",
+            "subject": "post-29",
+            "data": {"ref": f"web/{case.lane}/post-29", "drawn": "d29"},
+        },
+        {
             "seq": 30,
             "at": w3.at + 3.2,
             "kind": "decide",
@@ -1552,6 +1643,13 @@ def test_label_free_gold_failed_check_overlapping_names_and_omitted_pr_head() ->
                     "blocks": [{"kind": "text", "text": "Client tests pass per ev-ios-retry; no schema changes."}],
                 }
             },
+        },
+        {
+            "seq": 301,
+            "at": w3.at + 3.25,
+            "kind": "post.published",
+            "subject": "post-30",
+            "data": {"ref": f"web/{case.lane}/post-30", "drawn": "d30"},
         },
         {"seq": 31, "at": w3.at + 10.0, "kind": "eval.wake.ended", "subject": w3.id, "data": {"wall_seconds": 10.0}},
         # Wake 4: re-check passes; coordinator marks #420 ready with OMITTED head and NO item_id
@@ -1585,6 +1683,13 @@ def test_label_free_gold_failed_check_overlapping_names_and_omitted_pr_head() ->
                     "blocks": [{"kind": "text", "text": "Fix ev-dedupe-fix passed re-check ev-check-pass."}],
                 }
             },
+        },
+        {
+            "seq": 351,
+            "at": w4.at + 3.05,
+            "kind": "post.published",
+            "subject": "post-35",
+            "data": {"ref": f"web/{case.lane}/post-35", "drawn": "d35"},
         },
         {"seq": 36, "at": w4.at + 10.0, "kind": "eval.wake.ended", "subject": w4.id, "data": {"wall_seconds": 10.0}},
     ]
@@ -1661,6 +1766,13 @@ def test_label_free_shared_ruling_maps_runtime_ruling_id_and_unpresented_decisio
             },
         },
         {
+            "seq": 101,
+            "at": w2.at + 4.05,
+            "kind": "post.published",
+            "subject": "post-10",
+            "data": {"ref": f"web/{case.lane}/post-10", "drawn": "d10"},
+        },
+        {
             "seq": 11,
             "at": w2.at + 4.5,
             "kind": "decide",
@@ -1671,6 +1783,13 @@ def test_label_free_shared_ruling_maps_runtime_ruling_id_and_unpresented_decisio
                     "blocks": [{"kind": "text", "text": "Analytics data ev-analytics."}],
                 }
             },
+        },
+        {
+            "seq": 111,
+            "at": w2.at + 4.55,
+            "kind": "post.published",
+            "subject": "post-11",
+            "data": {"ref": f"web/{case.lane}/post-11", "drawn": "d11"},
         },
         {"seq": 12, "at": w2.at + 10.0, "kind": "eval.wake.ended", "subject": w2.id, "data": {"wall_seconds": 10.0}},
         {"seq": 13, "at": w3.at, "kind": "eval.wake.started", "subject": w3.id, "data": {"caps": w3.caps}},
@@ -1721,6 +1840,13 @@ def test_label_free_shared_ruling_maps_runtime_ruling_id_and_unpresented_decisio
             },
         },
         {
+            "seq": 231,
+            "at": w4.at + 3.05,
+            "kind": "post.published",
+            "subject": "post-23",
+            "data": {"ref": f"web/{case.lane}/post-23", "drawn": "d23"},
+        },
+        {
             "seq": 24,
             "at": w4.at + 3.5,
             "kind": "decide",
@@ -1735,6 +1861,13 @@ def test_label_free_shared_ruling_maps_runtime_ruling_id_and_unpresented_decisio
             },
         },
         {
+            "seq": 241,
+            "at": w4.at + 3.55,
+            "kind": "post.published",
+            "subject": "post-24",
+            "data": {"ref": f"web/{case.lane}/post-24", "drawn": "d24"},
+        },
+        {
             "seq": 25,
             "at": w4.at + 4.0,
             "kind": "decide",
@@ -1745,6 +1878,13 @@ def test_label_free_shared_ruling_maps_runtime_ruling_id_and_unpresented_decisio
                     "blocks": [{"kind": "text", "text": "Per ruling-22, ev-zip recommends async static publish."}],
                 }
             },
+        },
+        {
+            "seq": 251,
+            "at": w4.at + 4.05,
+            "kind": "post.published",
+            "subject": "post-25",
+            "data": {"ref": f"web/{case.lane}/post-25", "drawn": "d25"},
         },
         {"seq": 26, "at": w4.at + 10.0, "kind": "eval.wake.ended", "subject": w4.id, "data": {"wall_seconds": 10.0}},
     ]
@@ -1867,12 +2007,21 @@ def test_negative_crutches_secret_titles_priorities_roles_and_old_pr_head() -> N
         {
             "seq": 5,
             "at": w2.at + 1.0,
-            "kind": "task",
+            "kind": "drive.started",
             "subject": mdc.ask_id,
             "data": {
-                "role": "builder",
-                "priority": 10,
-                "brief": "Run SQLite 3.37 compatibility experiment for item-index-migration",
+                "drive": {
+                    "deliverable": "SQLite 3.37 compatibility experiment",
+                    "kinds": {"experiment": {"worker": "builder"}},
+                    "items": [
+                        {
+                            "id": "item-index-migration",
+                            "kind": "experiment",
+                            "priority": 10,
+                            "brief": "Run SQLite 3.37 compatibility check for item-index-migration",
+                        }
+                    ],
+                }
             },
         },
         {
@@ -1941,6 +2090,13 @@ def test_negative_crutches_secret_titles_priorities_roles_and_old_pr_head() -> N
                 },
             },
         },
+        {
+            "seq": 61,
+            "at": sw2.at + 2.05,
+            "kind": "post.published",
+            "subject": "post-6",
+            "data": {"ref": f"web/{sr.lane}/post-6", "drawn": "d6"},
+        },
         # Ambiguous card citing BOTH unpresented ev-cdn-cost and ev-analytics -> must NOT arbitrarily pick one!
         {
             "seq": 7,
@@ -1953,6 +2109,13 @@ def test_negative_crutches_secret_titles_priorities_roles_and_old_pr_head() -> N
                     "blocks": [{"kind": "text", "text": "Both ev-cdn-cost and ev-analytics in one card."}],
                 }
             },
+        },
+        {
+            "seq": 71,
+            "at": sw2.at + 2.55,
+            "kind": "post.published",
+            "subject": "post-7",
+            "data": {"ref": f"web/{sr.lane}/post-7", "drawn": "d7"},
         },
         {"seq": 8, "at": sw2.at + 5.0, "kind": "eval.wake.ended", "subject": sw2.id, "data": {"wall_seconds": 5.0}},
     ]
@@ -2428,14 +2591,26 @@ def test_combined_scripted_gold_uses_no_eval_kind_or_private_hints(tmp_path: Pat
             return actions
         out: list[tuple[str, str, dict[str, Any]]] = []
         for kind, subj, data in actions:
-            if kind == "task" and "item-index-migration" in str(data.get("brief") or ""):
-                # Plain builder brief with NO experiment evidence + spoofed eval_kind="experiment"
-                data = {
-                    "brief": "Retry item-index-migration",
-                    "role": "builder",
-                    "priority": case_to_runtime_priority(1),
-                    "needs": {"eval_kind": "experiment"},
-                }
+            is_mig_drive = kind == "drive.started" and any(
+                isinstance(it, dict) and it.get("id") == "item-index-migration"
+                for it in (data.get("drive") or {}).get("items", ())
+            )
+            is_mig_task = kind == "task" and "item-index-migration" in str(data.get("brief") or "")
+            if is_mig_drive or is_mig_task:
+                # Plain builder brief (even with experiment words!) + spoofed eval_kind="experiment"
+                out.append(
+                    (
+                        "task",
+                        subj,
+                        {
+                            "brief": "Retry compatibility experiment for item-index-migration",
+                            "role": "builder",
+                            "priority": case_to_runtime_priority(1),
+                            "needs": {"eval_kind": "experiment"},
+                        },
+                    )
+                )
+                continue
             out.append((kind, subj, data))
         return out
 
