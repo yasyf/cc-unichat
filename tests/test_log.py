@@ -1463,3 +1463,56 @@ def test_old_release_rows_without_workspace_load_with_none_and_refresh_schema(
         refreshed = json.loads(reopened.db.execute("select value from state where key = 'schema'").fetchone()[0])
         assert refreshed["Release"]["workspace"] == "str | None"
         reopened.db.close()
+
+
+def test_old_rows_without_release_seq_and_run_released_load_with_defaults_and_replay_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "old-release-seq.db"
+    events = Log(db_path)
+    state, _ = events.append(
+        State(),
+        1.0,
+        "budget.configured",
+        BUDGET,
+        {"ceilings": {"0": 3.0, "1": 2.0, "2": 1.0}, "meta": 0.15, "zone": DEFAULT["zone"]},
+    )
+    state, _ = events.append(state, 2.0, "owner.said", "C1/1.0", {"text": "ship", "channel": "C1"})
+    state, _ = events.append(
+        state, 3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}
+    )
+    state, _ = events.append(state, 4.0, "task", "ask-2", {"brief": "build"})
+    state, _ = events.append(state, 5.0, "run.ended", "run-3", {"outcome": "ok", "dollars": 1.0})
+    base = {"run": "run-4", "role": "builder", "about": "task-4", "lane": "lane-a"}
+    state, _ = events.append(state, 6.0, "run.held", "run-4", {**base, "stream": "/s/4.jsonl", "workspace": "w-1"})
+    rel_id = f"release-run-4.{state.seq}"
+    assert state[rel_id].open and state[rel_id].seq == state.seq and state["run-4"].released == frozenset({"w-1"})
+
+    # Rebuild from seq 0 matches persisted state identically.
+    assert events.replay(rebuild=True) == state
+
+    saved = json.loads(events.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved["Release"].pop("seq")
+    saved["Run"].pop("released")
+    events.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved, sort_keys=True),))
+    raw_rel = json.loads(events.db.execute("select data from subjects where id = ?", (rel_id,)).fetchone()[0])
+    raw_rel.pop("seq")
+    events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_rel), rel_id))
+    raw_run = json.loads(events.db.execute("select data from subjects where id = ?", ("run-4",)).fetchone()[0])
+    raw_run.pop("released")
+    events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_run), "run-4"))
+    events.db.close()
+
+    old_recorded = json.loads(schema.PATH.read_text())
+    old_recorded["Release"].pop("seq")
+    old_recorded["Run"].pop("released")
+    assert schema.check(old_recorded, schema.current()) == ([], ["Release.seq", "Run.released"])
+
+    with monkeypatch.context() as mp:
+        mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+        reopened = Log(db_path)
+        loaded = reopened.replay()
+        assert loaded[rel_id].open and loaded[rel_id].seq == 0 and loaded["run-4"].released == frozenset()
+        refreshed = json.loads(reopened.db.execute("select value from state where key = 'schema'").fetchone()[0])
+        assert refreshed["Release"]["seq"] == "int" and refreshed["Run"]["released"] == "frozenset[str]"
+        reopened.db.close()
