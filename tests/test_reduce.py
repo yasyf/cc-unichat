@@ -2808,3 +2808,227 @@ def test_overlapping_release_claims_deduplicate_in_either_order_and_preserve_new
     assert releases(st("run.ended", r_new.id, outcome="ok")) == [
         Effect("host.release", {"release": f"release-{r_new.id}", "stream": "/s/new.jsonl"})
     ]
+
+
+def test_retained_workspace_late_start_and_claim_paths_never_reopen_release_or_hide_fresh_ownership() -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    # 1. P1: R1 lost keeping w-1; R2 ends before stream via Stop or Mac sleep (RUN_LEASE timeout), releasing R1 w-1.
+    # Late R2 run.started, run.ended (streamed or headerless), or run.held with w-1 never reopens a Release,
+    # while a different workspace w-2 on late R2 still releases.
+    for close_via in ("stop", "sleep"):
+        for late_kind in ("started", "ended-stream", "ended-headerless", "held"):
+            s = routed()
+            s("task", "ask-1", brief=f"{close_via}-{late_kind}")
+            s("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+            s.at = 10.0
+            assert releases(s("run.ended", "run-3", outcome="lost")) == []
+            [r2] = [r for r in s.state.live(Run) if r.about == "task-3"]
+            if close_via == "stop":
+                s("task.stopped", "task-3", run="run-2", why="stop retry before stream")
+                s.at = 20.0
+                rel_effs = releases(s("run.ended", r2.id, outcome="stopped"))
+            else:
+                s.at = r2.wait.deadline
+                rel_effs = releases(s("deadline.fired", r2.id, deadline=s.at))
+            assert rel_effs == [Effect("host.release", {"release": "release-run-3", "stream": "/s/1.jsonl"})]
+            s("host.released", "release-run-3", host="m-1", workspace="w-1")
+            assert not list(s.state.of(Release))
+
+            if late_kind == "started":
+                late = s("run.started", r2.id, host="m-1", workspace="w-1", stream="/s/2.jsonl", pid=8)
+                assert late == [Effect("run.stop", {"run": r2.id})]
+                assert s.state[r2.id].stream == "/s/2.jsonl" and s.state[r2.id].workspace is None
+            elif late_kind == "ended-stream":
+                assert s("run.ended", r2.id, outcome="unstarted", stream="/s/2.jsonl", workspace="w-1") == []
+            elif late_kind == "ended-headerless":
+                assert s("run.ended", r2.id, outcome="unstarted", stream="", workspace="w-1") == []
+            else:
+                base = {"run": r2.id, "role": "builder", "about": "task-3", "lane": "lane-a"}
+                assert s("run.held", r2.id, **base, stream="/s/2.jsonl", workspace="w-1") == []
+            assert not list(s.state.of(Release))
+
+        # Other workspace (w-2) on late R2 after R1 w-1 was released still opens a Release for w-2.
+        so = routed()
+        so("task", "ask-1", brief=f"{close_via}-other-ws")
+        so("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+        so.at = 10.0
+        so("run.ended", "run-3", outcome="lost")
+        [r2] = [r for r in so.state.live(Run) if r.about == "task-3"]
+        if close_via == "stop":
+            so("task.stopped", "task-3", run="run-2", why="stop")
+            so.at = 20.0
+            so("run.ended", r2.id, outcome="stopped")
+        else:
+            so.at = r2.wait.deadline
+            so("deadline.fired", r2.id, deadline=so.at)
+        so("host.released", "release-run-3", host="m-1", workspace="w-1")
+        late_other = so("run.started", r2.id, host="m-2", workspace="w-2", stream="/s/2.jsonl", pid=8)
+        assert releases(late_other) == [Effect("host.release", {"release": f"release-{r2.id}", "stream": "/s/2.jsonl"})]
+        assert so.state[f"release-{r2.id}"].workspace == "w-2"
+
+    # 2. Multi-attempt preservation: late R2 run.started while task-3 is still open (R3 live) never shadows R1's
+    # retained w-1, and late R2 run.started after R3 took over and released w-1 never reopens a Release.
+    for r3_runs_w1 in (False, True):
+        sm = routed()
+        sm("task", "ask-1", brief=f"three-attempts-{r3_runs_w1}")
+        sm("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+        sm.at = 10.0
+        sm("run.ended", "run-3", outcome="lost")
+        [r2] = [r for r in sm.state.live(Run) if r.about == "task-3"]
+        sm.at = 20.0
+        assert releases(sm("run.ended", r2.id, outcome="unstarted")) == []
+        [r3] = [r for r in sm.state.live(Run) if r.about == "task-3"]
+        if not r3_runs_w1:
+            assert sm("run.started", r2.id, host="m-1", workspace="w-1", stream="/s/2.jsonl", pid=8) == [
+                Effect("run.stop", {"run": r2.id})
+            ]
+            assert not list(sm.state.of(Release))
+            sm.at = 30.0
+            assert releases(sm("run.ended", r3.id, outcome="unstarted")) == [
+                Effect("host.release", {"release": "release-run-3", "stream": "/s/1.jsonl"})
+            ]
+            sm("host.released", "release-run-3", host="m-1", workspace="w-1")
+            assert sm("run.started", r3.id, host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=9) == [
+                Effect("run.stop", {"run": r3.id})
+            ]
+        else:
+            sm("run.started", r3.id, host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=9)
+            sm.at = 30.0
+            assert releases(sm("run.ended", r3.id, outcome="ok")) == [
+                Effect("host.release", {"release": f"release-{r3.id}", "stream": "/s/3.jsonl"})
+            ]
+            sm("host.released", f"release-{r3.id}", host="m-1", workspace="w-1")
+            assert sm("run.started", r2.id, host="m-1", workspace="w-1", stream="/s/2.jsonl", pid=8) == [
+                Effect("run.stop", {"run": r2.id})
+            ]
+        assert not list(sm.state.of(Release))
+
+    # 3. Streamed pre-start failure on fresh w-2 in R2 releases w-2 without shadowing R1's retained w-1 for R3.
+    sf = routed()
+    sf("task", "ask-1", brief="fresh w-2 then retained w-1")
+    sf("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+    sf.at = 10.0
+    sf("run.ended", "run-3", outcome="lost")
+    [r2] = [r for r in sf.state.live(Run) if r.about == "task-3"]
+    sf.at = 20.0
+    assert releases(sf("run.ended", r2.id, outcome="unstarted", stream="/s/2.jsonl", workspace="w-2")) == [
+        Effect("host.release", {"release": f"release-{r2.id}", "stream": "/s/2.jsonl"})
+    ]
+    sf("host.released", f"release-{r2.id}", host="m-2", workspace="w-2")
+    [r3] = [r for r in sf.state.live(Run) if r.about == "task-3"]
+    sf.at = 30.0
+    assert releases(sf("run.ended", r3.id, outcome="unstarted")) == [
+        Effect("host.release", {"release": "release-run-3", "stream": "/s/1.jsonl"})
+    ]
+
+    # 4. Fresh ownership and legitimate retries are never hidden:
+    # (a) Recycled w-1 on a different task still releases on late start.
+    # (b) Recycled w-1 on the same task after non-retained R1 (unstarted or job lost) still releases on late start.
+    # (c) Recycled w-1 on R3 after R2 started on w-1 and ended unstarted (superseding R1) still releases on late start.
+    sd = routed()
+    sd("task", "ask-1", brief="task-a")
+    sd("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/a1.jsonl", pid=7)
+    sd.at = 10.0
+    sd("run.ended", "run-3", outcome="lost")
+    [ra2] = [r for r in sd.state.live(Run) if r.about == "task-3"]
+    sd.at = ra2.wait.deadline
+    sd("deadline.fired", ra2.id, deadline=sd.at)
+    sd("host.released", "release-run-3", host="m-1", workspace="w-1")
+    sd("task", "ask-1", brief="task-b")
+    tb = f"task-{sd.state.seq}"
+    [rb1] = [r for r in sd.state.live(Run) if r.about == tb]
+    sd.at = rb1.wait.deadline
+    sd("deadline.fired", rb1.id, deadline=sd.at)
+    assert releases(sd("run.started", rb1.id, host="m-1", workspace="w-1", stream="/s/b1.jsonl", pid=9)) == [
+        Effect("host.release", {"release": f"release-{rb1.id}", "stream": "/s/b1.jsonl"})
+    ]
+
+    for role, extra, first_out in (
+        ("builder", {}, "unstarted"),
+        ("job", {"needs": {"command": "echo hi"}}, "lost"),
+    ):
+        snr = routed()
+        snr("task", "ask-1", brief=f"non-retained-{role}", role=role, **extra)
+        [r1] = [r for r in snr.state.live(Run) if r.about == "task-3"]
+        snr("run.started", r1.id, host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+        snr.at = 10.0
+        snr("run.ended", r1.id, outcome=first_out)
+        snr("host.released", f"release-{r1.id}", host="m-1", workspace="w-1")
+        [r2] = [r for r in snr.state.live(Run) if r.about == "task-3"]
+        snr.at = r2.wait.deadline
+        snr("deadline.fired", r2.id, deadline=snr.at)
+        assert releases(snr("run.started", r2.id, host="m-1", workspace="w-1", stream="/s/2.jsonl", pid=8)) == [
+            Effect("host.release", {"release": f"release-{r2.id}", "stream": "/s/2.jsonl"})
+        ]
+
+    ssup = routed()
+    ssup("task", "ask-1", brief="superseded-recycled")
+    ssup("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+    ssup.at = 10.0
+    ssup("run.ended", "run-3", outcome="lost")
+    [r2] = [r for r in ssup.state.live(Run) if r.about == "task-3"]
+    ssup("run.started", r2.id, host="m-1", workspace="w-1", stream="/s/2.jsonl", pid=8)
+    ssup.at = 20.0
+    assert releases(ssup("run.ended", r2.id, outcome="unstarted")) == [
+        Effect("host.release", {"release": f"release-{r2.id}", "stream": "/s/2.jsonl"})
+    ]
+    ssup("host.released", f"release-{r2.id}", host="m-1", workspace="w-1")
+    [r3] = [r for r in ssup.state.live(Run) if r.about == "task-3"]
+    ssup.at = r3.wait.deadline
+    ssup("deadline.fired", r3.id, deadline=ssup.at)
+    assert releases(ssup("run.started", r3.id, host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=9)) == [
+        Effect("host.release", {"release": f"release-{r3.id}", "stream": "/s/3.jsonl"})
+    ]
+
+    # (d) Open R2 run.held with R1's retained w-1 keeps w-1 retained while held; unholding and finishing releases once.
+    sh = Story()
+    sh("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 1.0}, meta=0.15, zone=DEFAULT["zone"])
+    sh("owner.said", "C1/1.0", text="ship", channel="C1")
+    sh("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
+    sh("task", "ask-2", brief="held retained")
+    th = f"task-{sh.state.seq}"
+    [rh1] = [r for r in sh.state.live(Run) if r.about == th]
+    sh("run.started", rh1.id, host="m-1", workspace="w-1", stream="/s/h1.jsonl", pid=7)
+    sh.at = 10.0
+    sh("run.ended", rh1.id, outcome="lost", dollars=1.0)
+    [rh2] = [r for r in sh.state.live(Run) if r.about == th]
+    base_h = {"run": rh2.id, "role": "builder", "about": th, "lane": "lane-a"}
+    assert releases(sh("run.held", rh2.id, **base_h, stream="/s/h2.jsonl", workspace="w-1")) == []
+    assert not list(sh.state.of(Release)) and sh.state[rh2.id].held == base_h
+    sh("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 10.0}, meta=0.15, zone=DEFAULT["zone"])
+    sh("run.started", rh2.id, host="m-1", workspace="w-1", stream="/s/h2.jsonl", pid=8)
+    assert releases(sh("run.ended", rh2.id, outcome="ok")) == [
+        Effect("host.release", {"release": f"release-{rh2.id}", "stream": "/s/h2.jsonl"})
+    ]
+
+
+def test_host_unreleased_defect_signals_only_at_threshold_across_repeated_failed_retries() -> None:
+    s = routed()
+    s("task", "ask-1", brief="stuck release")
+    s("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=7)
+    s("run.ended", "run-3", outcome="ok")
+    emitted = 0
+    for n in range(1, 9):
+        s("effect.failed", f"10.{n}", kind="host.release", error="RuntimeError('destroy failed')")
+        s.at = s.state["release-run-3"].wait.deadline
+        effs = [e for e in s("deadline.fired", "release-run-3", deadline=s.at) if e.kind == "host.release"]
+        assert effs == [Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})]
+        emitted += len(effs)
+        assert s.state["release-run-3"].tries == n
+        assert s.state.defects.get("host.unreleased", 0) == (0 if n < RELEASE_TRIES else 1)
+    assert emitted == 8 and s.state.defects["host.unreleased"] == 1
+    assert not [a for a in s.state.of(Ask) if "host.unreleased" in a.words]
+
+    # A second distinct stuck release still contributes its own threshold signal.
+    s("task", "ask-1", brief="second stuck release")
+    t2 = f"task-{s.state.seq}"
+    [r2] = [r for r in s.state.live(Run) if r.about == t2]
+    s("run.started", r2.id, host="m-2", workspace="w-2", stream="/s/4.jsonl", pid=8)
+    s("run.ended", r2.id, outcome="ok")
+    for n in range(1, RELEASE_TRIES + 2):
+        s("effect.failed", f"20.{n}", kind="host.release", error="RuntimeError('destroy failed')")
+        s.at = s.state[f"release-{r2.id}"].wait.deadline
+        s("deadline.fired", f"release-{r2.id}", deadline=s.at)
+    assert s.state.defects["host.unreleased"] == 2
