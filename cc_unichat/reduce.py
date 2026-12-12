@@ -1055,7 +1055,14 @@ RULES["lane.stopped"] = lane_stop_rule
 def cleanup_runs(state: State, lane_id: str) -> list[dict[str, Any]]:
     rels = {rel.id.removeprefix("release-"): rel for rel in state.live(model.Release)}
     runs = sorted(
-        (r for r in state.of(Run) if r.role != "judge" and lane_of_run(state, r) == lane_id), key=lambda r: seq(r.id)
+        (
+            r
+            for r in state.of(Run)
+            if r.role != "judge"
+            and lane_of_run(state, r) == lane_id
+            and (r.open or r.host or r.workspace or r.pid is not None or r.released is not None)
+        ),
+        key=lambda r: seq(r.id),
     )
     out = []
     for r in runs:
