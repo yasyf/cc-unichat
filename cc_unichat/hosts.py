@@ -156,7 +156,8 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
 
 
 def seq(id: str) -> int:
-    return int(id.split("-")[1].split(".")[0])
+    head = id.split("-", 1)[1].split(".", 1)[0] if "-" in id else ""
+    return int(head) if head.isdigit() else 0
 
 
 def pool_cap(state: State, task: Task, pool: str) -> int:
