@@ -82,10 +82,8 @@ def workspace_held(s: State, ws: str | None) -> bool:
 
 
 def release_ws(s: State, rel: model.Release) -> str | None:
-    if rel.workspace:
-        return rel.workspace
-    r = s.subjects.get(rel.id.removeprefix("release-"))
-    return r.workspace if isinstance(r, Run) else None
+    r = None if rel.workspace else s.subjects.get(rel.id.removeprefix("release-"))
+    return rel.workspace or (r.workspace if isinstance(r, Run) else None)
 
 
 def release(state: State, event: Event, id: str, stream: str, tries: int = 0, ws: str | None = None) -> Result:
@@ -512,12 +510,9 @@ def claimed_ws(run: Run, data: Mapping[str, Any]) -> tuple[str, str] | None:
 
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data, claimed = event.data, claimed_ws(run, event.data)
-    if not run.open:
-        if not claimed:
-            return state, []
-        done = replace(run, stream=claimed[0], released=run.released | {claimed[1]})
-        return release(state.put(done), event, run.id, claimed[0], ws=claimed[1])
     run = replace(run, stream=claimed[0], released=run.released | {claimed[1]}) if claimed else run
+    if not run.open:
+        return release(state.put(run), event, run.id, claimed[0], ws=claimed[1]) if claimed else (state, [])
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
@@ -639,9 +634,8 @@ def started(state: State, event: Event) -> Result:
     ws = data.get("workspace")
     if run.open and ws and (stale := [r.id for r in state.live(model.Release) if release_ws(state, r) == ws]):
         state = state.drop(*stale)
-    rel: list[Effect] = []
-    if not run.open and holds(run) and not (ws and ws in run.released):
-        state, rel = release(state, event, run.id, data["stream"], ws=ws)
+    can_rel = not run.open and holds(run) and not (ws and ws in run.released)
+    state, rel = release(state, event, run.id, data["stream"], ws=ws) if can_rel else (state, [])
     seen = frozenset() if run.open else run.released | ({ws} if ws else frozenset())
     run = replace(run, **kept, pid=data.get("pid"), wait=lease, read=max(run.read, data.get("read", 0)), released=seen)
     stop = [Effect("run.stop", {"run": run.id}), *([] if host(run) == CURSOR else rel)]

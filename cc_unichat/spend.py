@@ -190,10 +190,9 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
                     state = state.put(replace(about, wait=Wait(deadline=event.at + JUDGE_LEASE)))
                 released.append(Effect("judge", run.held))
             else:
-                clear = {"released": frozenset()} if event.kind != "run.held" else {}
-                state = state.put(
-                    replace(run, held=None, started=event.at, wait=Wait(deadline=event.at + RUN_LEASE), **clear)
-                )
+                seen = frozenset() if event.kind != "run.held" else run.released
+                up = replace(run, held=None, started=event.at, wait=Wait(deadline=event.at + RUN_LEASE), released=seen)
+                state = state.put(up)
                 released += [] if run.id in fresh else [Effect("run.start", run.held)]
             continue
         key, wait = why
