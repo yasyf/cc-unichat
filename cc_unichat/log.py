@@ -99,20 +99,12 @@ def decode(cls: type[Subject], data: str, known: Collection[str], moved: Collect
         raise StateError(f"saved state cannot load {who}: {e}") from e
 
 
-def moved_fields(
-    saved: Mapping[str, Mapping[str, str]], current: Mapping[str, Mapping[str, str]]
-) -> dict[str, set[str]]:
-    return {
-        k: m
-        for k, cur in current.items()
-        if (m := {f for f, t in saved.get(k, {}).items() if f in cur and cur[f] != t})
-    }
-
-
-def read_state(db: sqlite3.Connection) -> State | None:
+def load_state(
+    db: sqlite3.Connection,
+) -> tuple[State | None, dict[str, Any], dict[str, dict[str, str]], dict[str, set[str]]]:
     meta = dict(db.execute("select key, value from state where key in ('seq', 'defects', 'schema')"))
     if "seq" not in meta:
-        return None
+        return None, {}, {}, {}
     try:
         seq, defects = json.loads(meta["seq"]), json.loads(meta.get("defects", "{}"))
         saved = json.loads(meta["schema"]) if "schema" in meta else {}
@@ -120,19 +112,24 @@ def read_state(db: sqlite3.Connection) -> State | None:
             raise ValueError("invalid metadata")
     except ValueError as e:
         raise StateError(f"saved state metadata invalid: {e}") from e
-    current = schema(table := kinds())
+    current, moved = schema(table := kinds()), {}
     for k, fs in saved.items():
         if not isinstance(fs, dict):
             raise StateError(f"saved state schema for {k} invalid")
         for f, t in fs.items() if (cur := current.get(k)) is not None else ():
-            if f in cur and cur[f] != t and (k, f) not in MIGRATE:
-                raise StateError(f"saved state cannot load {k}.{f}: type changed from {t!r} to {cur[f]!r}")
-    moved = moved_fields(saved, current)
+            if f in cur and cur[f] != t:
+                if (k, f) not in MIGRATE:
+                    raise StateError(f"saved state cannot load {k}.{f}: type changed from {t!r} to {cur[f]!r}")
+                moved.setdefault(k, set()).add(f)
     rows = db.execute("select id, kind, data from subjects order by rowid").fetchall()
     if bad := next(((k, i) for i, k, _ in rows if k not in table), None):
         raise StateError(f"saved state cannot load {bad[0]} ({bad[1]}): unknown subject class")
     subjects = {id: decode(table[kind], data, current[kind], moved.get(kind, ()), id) for id, kind, data in rows}
-    return State(MappingProxyType(subjects), seq, MappingProxyType(defects))
+    return State(MappingProxyType(subjects), seq, MappingProxyType(defects)), saved, current, moved
+
+
+def read_state(db: sqlite3.Connection) -> State | None:
+    return load_state(db)[0]
 
 
 def owned(state: State, effects: Sequence[Effect]) -> dict[str, tuple[str, State]]:
@@ -211,7 +208,7 @@ class Log:
         self.db.executemany(UPSERT_META, meta)
 
     def replay(self, *, rebuild: bool = False) -> State:
-        loaded = None if rebuild else read_state(self.db)
+        loaded, saved, cur, moved = (None, {}, {}, {}) if rebuild else load_state(self.db)
         if loaded is not None:
             self.sent()
         state, began, last = (base := State() if loaded is None else loaded), {}, None
@@ -225,13 +222,8 @@ class Log:
             began |= owned(state, effects)
         if loaded is None and last is not None:
             state = unfired(state, last.at - 60.0)
-        merged, moved = None, {}
-        if loaded is not None:
-            raw = self.db.execute("select value from state where key = 'schema'").fetchone()
-            saved, cur = json.loads(raw[0]) if raw else {}, schema()
-            moved = moved_fields(saved, cur)
-            if (cand := {k: saved.get(k, {}) | cur.get(k, {}) for k in saved | cur}) != saved:
-                merged = cand
+        cand = {k: saved.get(k, {}) | cur.get(k, {}) for k in saved | cur} if loaded is not None else None
+        merged = cand if cand is not None and cand != saved else None
         if rebuild or (loaded is None and state.seq) or state.seq > base.seq or merged is not None:
             self.db.execute("begin immediate")
             with self.db:
