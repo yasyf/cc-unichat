@@ -20,13 +20,12 @@ from .changes import CONFIG, PLUGIN, RED, REPOS, gh, repo, spawned
 from .doc import REF
 from .effects import EXECUTORS, HOME, Outcome, Refused, executor, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, Wait, until
-from .reduce import AFTER, HANDLERS, RULES, Result, addressed, deliver, on, publish, settle
+from .reduce import AFTER, HANDLERS, RULES, Result, addressed, notify, on, publish
 
 MODELS, FOLDERS = ("fable", "opus", "sonnet"), {"research": "research", "edge": "edges"}
 NUMBERED = {"ruling": ("RL", "rulings", 3), "question": ("QN", "questions", 2), "chunk": ("CH", "plans", 2)}
 NUMBERED |= {"constraint": ("CN", "constraints", 3), "observation": ("OB", "observations", 3)}
-PREFIXES = {"RL": "ruling", "QN": "question", "CH": "chunk", "RS": "research", "EC": "edge", "DV": "deviation"}
-PREFIXES |= {"CN": "constraint", "OB": "observation"}
+PREFIXES = {p: k for k, (p, _, _) in NUMBERED.items()} | {"RS": "research", "EC": "edge", "DV": "deviation"}
 ROOT_IDLESS = frozenset({"PRIMER.md", "RULES.md", "brief.md", "architecture.md", "terms.md"})
 IDLESS_KINDS = frozenset({"notes", "requirements"})
 FRONT = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
@@ -190,16 +189,16 @@ def resolve_lane(state: State, subject: str, data: Mapping[str, Any], meta: Mapp
 def wake_lanes(state: State, event: Event, lanes: Iterable[str]) -> Result:
     effects: list[Effect] = []
     for lid in sorted(set(lanes)):
-        if lid in state.subjects:
-            state, more = settle(deliver(state, lid, event), lid, event)
-            effects += more
+        state, more = notify(state, lid, event)
+        effects += more
     return state, effects
 
 
 def affected_lanes(state: State, repo_name: str, lane_id: str | None) -> list[str]:
     if lane_id and lane_id in state.subjects:
         return [lane_id]
-    return [ln.id for ln in state.of(Lane) if ln.context and split_context(ln.context)[0] == repo_name]
+    bound = [ln for ln in state.of(Lane) if ln.context and split_context(ln.context)[0] == repo_name]
+    return [ln.id for ln in bound if ln.open] or [ln.id for ln in bound]
 
 
 def index_rows(state: State, ctx: str) -> list[str]:
@@ -279,7 +278,7 @@ def configured(state: State, event: Event) -> Result:
     if not orphans:
         return state, effects
     state = state.put(*(replace(r, lane=lane.id, wait=until(lane.id)) for r in orphans))
-    state, more = settle(deliver(state, lane.id, event), lane.id, event)
+    state, more = notify(state, lane.id, event)
     return state, [*effects, *more]
 
 
