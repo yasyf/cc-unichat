@@ -555,19 +555,26 @@ def check(kind: str, doc: str) -> None:
     click.echo(json.dumps({"ok": True, "kind": kind}))
 
 
-def load_drive(raw: str) -> tuple[Any, dict[str, Any]]:
+def load_spec(raw: str, hint: str = "DEFINITION") -> Any:
     if raw == "-":
-        text, is_toml = click.open_file("-").read(), False
+        txt, is_toml = click.open_file("-").read(), False
     elif raw.lstrip()[:1] in ("{", "["):
-        text, is_toml = raw, False
+        txt, is_toml = raw, False
     elif (path := Path(raw)).is_file():
-        text, is_toml = path.read_text(), path.suffix.lower() == ".toml"
+        txt, is_toml = path.read_text(), path.suffix.lower() == ".toml"
     else:
-        raise click.BadParameter(f"expected JSON/TOML, '-', or file path: {raw}", param_hint="DEFINITION")
+        raise click.BadParameter(f"expected JSON/TOML, '-', or file path: {raw}", param_hint=hint)
     try:
-        parsed = tomllib.loads(text) if is_toml else json.loads(text)
+        return tomllib.loads(txt) if is_toml else json.loads(txt)
+    except ValueError as err:
+        raise click.BadParameter(str(err), param_hint=hint) from None
+
+
+def load_drive(raw: str) -> tuple[Any, dict[str, Any]]:
+    parsed = load_spec(raw)
+    try:
         return parsed, drive.compile_drive(parsed)
-    except (ValueError, drive.DriveError) as err:
+    except drive.DriveError as err:
         raise click.BadParameter(str(err), param_hint="DEFINITION") from None
 
 
@@ -585,11 +592,9 @@ def drive_check(definition: str) -> None:
         "ok": True,
         "deliverable": plan["deliverable"],
         "kinds": sorted(plan["kinds"]),
-        "items": [it["id"] for it in plan["items"]],
-        "first_generation": list(plan["first_generation"]),
-        "limits": dict(plan["limits"]),
+        "items": [i["id"] for i in plan["items"]],
     }
-    click.echo(json.dumps(out))
+    click.echo(json.dumps(out | {"first_generation": list(plan["first_generation"]), "limits": dict(plan["limits"])}))
 
 
 @drive_group.command(name="start")
@@ -598,8 +603,7 @@ def drive_check(definition: str) -> None:
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def drive_start(target: str, definition: str, ledger: str | None) -> None:
     """Validate DEFINITION with the drive compiler, then atomically dispatch its tasks on TARGET (lane or ask)."""
-    parsed, _ = load_drive(definition)
-    send("drive.started", target, drive=parsed, **({"ledger": ledger} if ledger is not None else {}))
+    send("drive.started", target, drive=load_drive(definition)[0], **({"ledger": ledger} if ledger is not None else {}))
 
 
 @drive_group.command(name="revise")
@@ -608,23 +612,12 @@ def drive_start(target: str, definition: str, ledger: str | None) -> None:
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def drive_revise(lane: str, spec: str, ledger: str | None) -> None:
     """Revise one kind definition on LANE from JSON/TOML/file/`-` and deterministically recompile affected nodes."""
-    raw = click.open_file("-").read() if spec == "-" else Path(spec).read_text() if Path(spec).is_file() else spec
-    try:
-        parsed = tomllib.loads(raw) if spec.endswith(".toml") else json.loads(raw)
-    except ValueError as err:
-        raise click.BadParameter(str(err), param_hint="SPEC") from None
-    if not isinstance(parsed, Mapping):
+    if not isinstance(parsed := load_spec(spec, "SPEC"), Mapping):
         raise click.BadParameter("expected a JSON/TOML object with 'name' and kind fields", param_hint="SPEC")
     send("kind.defined", lane, **parsed, **({"ledger": ledger} if ledger is not None else {}))
 
 
-@drive_group.command(name="stop")
-@click.argument("lane")
-@click.argument("why")
-@click.option("--owner", help="Named surviving owner outside LANE for cleanup (e.g. operator or a surviving lane id).")
-def drive_stop(lane: str, why: str, owner: str | None) -> None:
-    """Stop a drive's lane durably, withdraw open cards, reconcile queued merges, and assign cleanup."""
-    send("lane.stopped", lane, why=why, **({"owner": owner} if owner is not None else {}))
+drive_group.add_command(stop_lane, name="stop")
 
 
 @main.command()
