@@ -633,10 +633,9 @@ def logged(subject: str, kind: str, text: str, after: int, before: int, limit: i
 
 @main.group(name="spend", invoke_without_command=True)
 @click.option("--json", "raw", is_flag=True, help="Print the full JSON, with tokens, hosts and the per-ask map.")
-@click.pass_context
-def spent(ctx: click.Context, raw: bool) -> None:
+def spent(raw: bool) -> None:
     """Print today's spend: total, ceilings, top lanes, roles, models, per-unit cost and meta share."""
-    if ctx.invoked_subcommand is None:
+    if click.get_current_context().invoked_subcommand is None:
         got = rpc("spend", "")
         click.echo(json.dumps(got, default=sorted) if raw else spend.brief(got))
 

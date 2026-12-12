@@ -26,7 +26,7 @@ from .hosts import META, local, running, seq
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task
 from .picture import MODULES, SITE
 from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, undo_until, unheard
-from .spend import BUDGET, answered_card, clock, lane_of, summary
+from .spend import BUDGET, Raise, answered_card, clock, lane_of, summary
 
 COST, DASHBOARD, OK = "cost", "http://127.0.0.1:41330/", ("ok", "handoff", "due", "forwarded", "answered")
 BOUND = set("cards live progress tasks waits approve stack staging path change cost metrics custom".split())
@@ -518,6 +518,7 @@ def rows(
     kind, _, of = block.get("scope", "all").partition(":")
     asks = {a.id for a in state.of(Ask) if {"all": a.open, "ask": of == a.id}.get(kind, of in (a.lane, *a.priorities))}
     work = (s for s in state.subjects.values() if isinstance(s, Task | Decision | Change) and type(s) is not Approval)
+    work = (s for s in work if not (isinstance(s, Raise) and not s.label))
     steps = [i for s in block.get("steps", ()) for i in s.get("items", ())]
     picked = list(dict.fromkeys([*block.get("items", ()), *block.get("questions", ()), *block.get("prs", ()), *steps]))
     named = picked or ([block["change"]] if block.get("change") else None)
