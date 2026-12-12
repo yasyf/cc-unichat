@@ -776,6 +776,258 @@ def test_p1_required_waits_protected_and_withdrawal_allows_explicit_revision_not
     log.db.close()
 
 
+@pytest.mark.anyio
+async def test_required_waits_distinguish_compiler_links_from_optional_waits_across_edits_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "compiler_links.db"
+    d = Daemon(Log(db), {}, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.asked", "lane-a", {"text": "External decision"})
+        ext_ask = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        d.submit("decide", ext_ask, {"doc": valid_card_doc("External approval?")})
+        dec_ext = f"dec-{d.state.seq}"
+
+        defn = {
+            "deliverable": "Distinguish compiler-owned child links from optional waits",
+            "kinds": {
+                "ck": {
+                    "worker": "review",
+                    "card": True,
+                    "criteria": ["Grounded"],
+                    "checks": [{"id": "c1", "command": "echo 1"}, {"id": "c2", "command": "echo 2"}],
+                    "verify": True,
+                }
+            },
+            "items": [
+                {"id": "r1", "worker": "research", "brief": "Research"},
+                {"id": "opt", "worker": "builder", "brief": "Optional sibling"},
+                {"id": "only", "worker": "review", "card": True, "brief": "Card-only item", "after": ["r1"]},
+                {
+                    "id": "pick",
+                    "kind": "ck",
+                    "brief": "Author card",
+                    "after": ["r1"],
+                    "resources": ["sandbox"],
+                    "teardown": {"item": "td"},
+                },
+                {"id": "td", "worker": "operator", "brief": "Cleanup", "after": ["pick"]},
+            ],
+        }
+        started = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        assert "seq" in started, started
+        s, ask_id = started["seq"], started["ask"]
+        r1, opt, only, only_card = f"task-{s}.r1", f"task-{s}.opt", f"task-{s}.only", f"task-{s}.only.card"
+        pick, c1, c2 = f"task-{s}.pick", f"task-{s}.pick.check.c1", f"task-{s}.pick.check.c2"
+        rev, card_id, td = f"task-{s}.pick.review", f"task-{s}.pick.card", f"task-{s}.td"
+        ok_v = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "verified evidence"}}}
+
+        def upd(subj: str, after: list[str]) -> dict[str, Any]:
+            return d.answer({"kind": "task.updated", "subject": subj, "data": {"after": after}})
+
+        # 1. Public task.updated path on check, review, card, and card-only children:
+        #    compiler link cannot be dropped, added optional wait IS removable.
+        for child, prev in ((c1, pick), (c2, c1), (rev, c2), (card_id, rev), (only_card, only)):
+            assert "required wait" in upd(child, [])["refused"]
+            assert "required wait" in upd(child, [opt])["refused"]
+            assert "seq" in upd(child, [prev, opt])
+            assert d.state[child].after == (prev, opt)
+            assert hosts.required_waits(d.state.subjects, d.state[child]) == {prev}
+            assert "required wait" in upd(child, [opt])["refused"]
+            assert "seq" in upd(child, [prev])
+            assert d.state[child].after == (prev,)
+
+        # Verify CLI `ccu schedule` exercises the same edit surface (no new edit flags).
+        assert {p.name for p in cli.schedule.params} == {"task", "priority", "after", "clear_after", "ledger"}
+
+        def fake_send(kind: str, subject: str, **data: Any) -> None:
+            rep = d.answer({"kind": kind, "subject": subject, "data": data})
+            if "refused" in rep:
+                raise SystemExit(rep["refused"])
+
+        monkeypatch.setattr(cli, "send", fake_send)
+        runner = CliRunner()
+        assert runner.invoke(cli.schedule, [card_id, "--clear-after"]).exit_code != 0
+        assert runner.invoke(cli.schedule, [card_id, "--after", rev, "--after", opt]).exit_code == 0
+        assert d.state[card_id].after == (rev, opt)
+        assert runner.invoke(cli.schedule, [card_id, "--after", rev]).exit_code == 0
+        assert d.state[card_id].after == (rev,)
+
+        # 2. Optional edges added before restart remain removable after SQLite reload while compiler links stay locked.
+        assert "seq" in upd(c1, [pick, opt])
+        assert "seq" in upd(card_id, [rev, opt])
+    finally:
+        await close_daemon(d)
+
+    d2 = Daemon(Log(db), {}, now=lambda: 120.0)
+    try:
+
+        def upd2(subj: str, after: list[str]) -> dict[str, Any]:
+            return d2.answer({"kind": "task.updated", "subject": subj, "data": {"after": after}})
+
+        assert d2.state[c1].after == (pick, opt) and d2.state[card_id].after == (rev, opt)
+        assert hosts.required_waits(d2.state.subjects, d2.state[c1]) == {pick}
+        assert hosts.required_waits(d2.state.subjects, d2.state[card_id]) == {rev}
+        assert "required wait" in upd2(c1, [opt])["refused"]
+        assert "required wait" in upd2(card_id, [opt])["refused"]
+        assert "seq" in upd2(c1, [pick])
+        assert "seq" in upd2(card_id, [rev])
+
+        # 3. Teardown always_after stays required while optional edge on td is removable.
+        assert "seq" in upd2(td, [card_id, opt])
+        assert hosts.required_waits(d2.state.subjects, d2.state[td]) == {card_id}
+        assert "required wait" in upd2(td, [opt])["refused"]
+        assert "seq" in upd2(td, [card_id])
+        # Hold td on opt too so it stays queued through card withdrawal below.
+        assert "seq" in upd2(td, [card_id, opt])
+
+        # 4. Approvals (Decision + another card child) on a generated child stay required while open/answered;
+        #    optional wait alongside them stays removable.
+        assert "seq" in upd2(card_id, [rev, dec_ext, only_card, opt])
+        assert hosts.required_waits(d2.state.subjects, d2.state[card_id]) == {rev, dec_ext, only_card}
+        assert "required wait" in upd2(card_id, [rev, only_card, opt])["refused"]
+        assert "required wait" in upd2(card_id, [rev, dec_ext, opt])["refused"]
+        assert "seq" in upd2(card_id, [rev, dec_ext, only_card])
+        d2.submit("decision.answered", dec_ext, {"answer": "Engine A"})
+        assert "required wait" in upd2(card_id, [rev, only_card])["refused"]
+        d2.submit(
+            "say",
+            ext_ask,
+            {
+                "doc": {"title": "Withdraw ext", "blocks": [{"kind": "text", "text": "Drop external approval."}]},
+                "withdraws": dec_ext,
+            },
+        )
+        assert "seq" in upd2(card_id, [rev, only_card])
+        assert "required wait" in upd2(card_id, [rev])["refused"]
+        d2.submit("task.stopped", only, {"why": "not needed"})
+        assert not d2.state[only_card].open
+        assert "seq" in upd2(card_id, [rev])
+
+        # 5. Yield jobs stay required on both work tasks and review children while optional edges remain removable.
+        r1_run = live_run(d2.state, r1)
+        y1_rep = d2.answer(
+            {
+                "kind": "task",
+                "subject": ask_id,
+                "data": {
+                    "brief": "Helper job for r1",
+                    "role": "job",
+                    "run": r1_run,
+                    "needs": {"command": "echo y1", "host": "box", "yield": True},
+                },
+            }
+        )
+        y1 = f"task-{y1_rep['seq']}"
+        d2.submit("run.ended", r1_run, {"outcome": "ok", "result": "yielding"})
+        assert d2.state[r1].open and y1 in d2.state[r1].after
+        assert "seq" in upd2(r1, [y1, opt])
+        assert "required wait" in upd2(r1, [opt])["refused"]
+        assert "seq" in upd2(r1, [y1])
+        d2.submit("run.ended", live_run(d2.state, y1), {"outcome": "ok", "result": "y1 done"})
+        d2.submit("run.ended", live_run(d2.state, r1), {"outcome": "ok", "result": "r1 facts"})
+        d2.submit("run.ended", live_run(d2.state, pick), {"outcome": "ok", "result": json.dumps(valid_card_doc())})
+
+        # Running check child refuses after edits while busy.
+        assert "once a run exists" in upd2(c1, [pick, opt])["refused"]
+        d2.submit("run.ended", live_run(d2.state, c1), {"outcome": "ok", "result": "c1 ok"})
+        d2.submit("run.ended", live_run(d2.state, c2), {"outcome": "ok", "result": "c2 ok"})
+
+        # Hold pick.card on opt before review finishes, and exercise review yield job.
+        assert "seq" in upd2(card_id, [rev, opt])
+        rev_run = live_run(d2.state, rev)
+        assert "once a run exists" in upd2(rev, [c2, opt])["refused"]
+        y_rev_rep = d2.answer(
+            {
+                "kind": "task",
+                "subject": ask_id,
+                "data": {
+                    "brief": "Helper job for review",
+                    "role": "job",
+                    "run": rev_run,
+                    "needs": {"command": "echo yrev", "host": "box", "yield": True},
+                },
+            }
+        )
+        y_rev = f"task-{y_rev_rep['seq']}"
+        d2.submit("run.ended", rev_run, {"outcome": "ok", "result": "yielding review"})
+        assert hosts.required_waits(d2.state.subjects, d2.state[rev]) == {c2, y_rev}
+        assert "seq" in upd2(rev, [c2, y_rev, opt])
+        assert "required wait" in upd2(rev, [y_rev, opt])["refused"]
+        assert "required wait" in upd2(rev, [c2, opt])["refused"]
+        assert "seq" in upd2(rev, [c2, y_rev])
+        d2.submit("run.ended", live_run(d2.state, y_rev), {"outcome": "ok", "result": "yrev done"})
+        d2.submit("run.ended", live_run(d2.state, rev), {"outcome": "ok", "verdict": ok_v})
+
+        # 6. Mid-post safety: pick.card waited on opt -> removing opt starts card.post -> mid-post refuses all edits!
+        assert d2.state[card_id].open and "attempt" not in d2.state[card_id].needs
+        assert "seq" in upd2(card_id, [rev])
+        assert d2.state[card_id].open and d2.state[card_id].needs.get("attempt")
+        for bad_after in ([rev, opt], [rev], []):
+            assert "once a run exists" in upd2(card_id, bad_after)["refused"]
+        # Host fault keeps attempt set -> mid-post refusal stays intact.
+        att = d2.state[card_id].needs["attempt"]
+        d2.submit(
+            "effect.failed", "e-card", {"kind": "card.post", "card": card_id, "attempt": att, "error": "no Chrome"}
+        )
+        assert d2.state[card_id].needs.get("host_error") and d2.state[card_id].needs.get("attempt") == att
+        assert "once a run exists" in upd2(card_id, [rev, opt])["refused"]
+
+        # Complete card post -> closed card refuses edits; withdrawing decision still keeps td always_after required!
+        d2.submit("decide", ask_id, {"doc": valid_card_doc(), "card": card_id, "attempt": att})
+        dec_card = f"dec-{d2.state.seq}"
+        assert "already closed" in upd2(card_id, [rev])["refused"]
+        d2.submit(
+            "say",
+            ask_id,
+            {
+                "doc": {"title": "Withdraw card", "blocks": [{"kind": "text", "text": "Drop card."}]},
+                "withdraws": dec_card,
+            },
+        )
+        assert "required wait" in upd2(td, [opt])["refused"]
+        assert "required wait" in upd2(td, [])["refused"]
+        assert "closed without an answer" in upd2(td, [card_id, dec_ext])["refused"]
+        assert "seq" in upd2(td, [card_id])
+
+        # 7. kind.defined revision updates compiler-owned link on reopened card child cleanly.
+        d2.submit(
+            "kind.defined",
+            "lane-a",
+            {
+                "name": "ck",
+                "checks": [{"id": "c1", "command": "echo 1"}, {"id": "c2", "command": "echo 2b"}],
+                "verify": False,
+            },
+        )
+        assert d2.state[pick].needs["children"] == [c1, c2, card_id]
+        assert d2.state[card_id].open and d2.state[card_id].after == (c2,) and "attempt" not in d2.state[card_id].needs
+        assert "seq" in upd2(card_id, [c2, opt])
+        assert hosts.required_waits(d2.state.subjects, d2.state[card_id]) == {c2}
+        assert "required wait" in upd2(card_id, [opt])["refused"]
+        assert "seq" in upd2(card_id, [c2])
+
+        # 8. Orphaned generated child without parent children metadata conservatively retains all deps.
+        orphan = Task(
+            id="task-999.orphan.check.x",
+            wait=until(opt),
+            ask=ask_id,
+            lane="lane-a",
+            brief="Orphan check",
+            after=(pick, opt),
+            needs={"node": "check", "work": "missing-work"},
+        )
+        assert hosts.required_waits(d2.state.subjects | {orphan.id: orphan}, orphan) == {pick, opt}
+
+        assert dangling(d2.state) == [] and stalled(d2.state) == []
+        assert Log(db).replay(rebuild=True) == d2.state
+    finally:
+        await close_daemon(d2)
+
+
 def test_rereview_and_revision_in_place_and_answered_or_withdrawn_races(tmp_path: Path) -> None:
     db = tmp_path / "rereview.db"
     log, state = Log(db), State()
