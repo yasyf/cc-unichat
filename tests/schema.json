@@ -118,6 +118,10 @@
       "default": true,
       "type": "str | None"
     },
+    "stranded": {
+      "default": true,
+      "type": "str"
+    },
     "title": {
       "default": true,
       "type": "str | None"
@@ -613,36 +617,6 @@
       "type": "str"
     },
     "kind": {
-      "default": false,
-      "type": "str"
-    },
-    "title": {
-      "default": true,
-      "type": "str | None"
-    },
-    "title_digest": {
-      "default": true,
-      "type": "str | None"
-    },
-    "wait": {
-      "default": false,
-      "type": "Wait | None"
-    }
-  },
-  "Idle": {
-    "id": {
-      "default": false,
-      "type": "str"
-    },
-    "lane": {
-      "default": false,
-      "type": "str"
-    },
-    "reported": {
-      "default": true,
-      "type": "bool"
-    },
-    "target": {
       "default": false,
       "type": "str"
     },

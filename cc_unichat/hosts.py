@@ -138,12 +138,21 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
     return out
 
 
-def failed_ancestor(state: State, task: Task) -> bool:
+def failed_ancestors(state: State, task: Task) -> dict[str, str]:
     def adj(u: str) -> list[str]:
         return blockers(state, t)[0] if isinstance(t := state.subjects.get(u), Task) else []
 
     nodes = {task.id} | reachable(blockers(state, task)[0], adj)
-    return any(blockers(state, s)[1] for i in nodes if isinstance(s := state.subjects.get(i), Task))
+    return {
+        d: dep_state(state, d)
+        for i in sorted(nodes, key=lambda x: (seq(x), x))
+        if isinstance(s := state.subjects.get(i), Task)
+        for d in blockers(state, s)[1]
+    }
+
+
+def failed_ancestor(state: State, task: Task) -> bool:
+    return bool(failed_ancestors(state, task))
 
 
 def runnable(state: State, task: Task) -> bool:

@@ -91,6 +91,7 @@ class Ask(Subject):
     deliverable: str = ""
     doing: str = ""
     stopped: str | None = None
+    stranded: str = ""
 
 
 @dataclass(frozen=True, kw_only=True)

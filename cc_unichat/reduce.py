@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import re
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, replace
 from typing import Any
 
-from . import model, prcard
+from . import hosts, model, prcard
 from .doc import Change, Doc
 from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, reachable, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
@@ -1495,7 +1496,7 @@ def stop_lane(state: State, event: Event) -> Result:
                     effects += [Effect("run.stop", {"run": s.id})] if s.stream is not None else []
             case _ if getattr(s, "lane", None) == lane_id and type(s).__name__ == "Change":
                 effects.append(changes.read(s)) if s.queued else updates.append(replace(s, wait=None))
-            case _ if getattr(s, "lane", None) == lane_id and type(s).__name__ in ("Curation", "Idle"):
+            case _ if getattr(s, "lane", None) == lane_id and type(s).__name__ == "Curation":
                 updates.append(replace(s, wait=None))
     state = state.put(*updates)
     for did in undo_decs:
@@ -1611,6 +1612,89 @@ def undo_rule(s: Mapping[str, Subject], id: str, _: Mapping[str, Any]) -> str | 
     return UNDO_PASSED
 
 
+def stranded_items(
+    state: State, ask: Ask, active: Collection[str] | None = None, tasks: Collection[Task] | None = None
+) -> list[dict[str, Any]]:
+    if not ask.open or ask.deleted or not ask.lane or ask.lane not in state.subjects or lane_stopped(state, ask.lane):
+        return []
+    own = [t for t in state.live(Task) if t.ask == ask.id and t.lane == ask.lane] if tasks is None else tasks
+    work = [t for t in own if t.wait.deadline is None and t.role != "parent"]
+    if not work:
+        return []
+    live = (
+        {r.about for r in state.live(Run) if r.held is None and r.role != "judge" and not run_fenced(state, r)}
+        if active is None
+        else active
+    )
+    items: list[dict[str, Any]] = []
+    for t in sorted(work, key=lambda t: (seq(t.id), t.id)):
+        if t.id in live or hosts.runnable(state, t) or not (roots := hosts.failed_ancestors(state, t)):
+            return []
+        blk = hosts.blocked_by(state, t)
+        items.append({"task": t.id, "blocked_by": blk} | ({"failed_ancestors": roots} if roots != blk else {}))
+    return items
+
+
+def wake_pending(state: State, ask: Ask) -> bool:
+    ln = state[ask.lane]
+    if ln.run or ln.pending or ask.front or ask.wait.deadline is not None:
+        return True
+    for s in state.subjects.values():
+        if not s.open:
+            continue
+        if (
+            (isinstance(s, Task) and s.ask == ask.id and (s.wait.deadline is not None or s.role == "parent"))
+            or (isinstance(s, Decision) and s.ask == ask.id)
+            or (isinstance(s, Ask) and s.parent == ask.id)
+            or (isinstance(s, Run) and s.about == ask.id)
+            or (isinstance(s, Post) and owning(state, s.about) == ask)
+            or (
+                type(s).__name__ == "Change"
+                and getattr(s, "ask", None) == ask.id
+                and bool(getattr(s, "ready", False) or getattr(s, "queued", None) or getattr(s, "judging", None))
+            )
+        ):
+            return True
+    return False
+
+
+def stranded(state: State, ask: Ask) -> list[dict[str, Any]]:
+    return items if (items := stranded_items(state, ask)) and not wake_pending(state, ask) else []
+
+
+def wake_stranded(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
+    if before.subjects is after.subjects and event.kind != "daemon.started":
+        return after, effects
+    by_ask: dict[str, list[Task]] = defaultdict(list)
+    for t in after.live(Task):
+        by_ask[t.ask].append(t)
+    if not by_ask and not any(a.stranded for a in after.of(Ask)):
+        return after, effects
+    active = {r.about for r in after.live(Run) if r.held is None and r.role != "judge" and not run_fenced(after, r)}
+    by_lane: dict[str, list[tuple[Ask, list[dict[str, Any]], str]]] = defaultdict(list)
+    clears: list[Ask] = []
+    for ask in sorted(after.of(Ask), key=lambda a: (seq(a.id), a.id)):
+        own = [t for t in by_ask.get(ask.id, ()) if t.lane == ask.lane]
+        if not (items := stranded_items(after, ask, active, own)):
+            if ask.stranded:
+                clears.append(replace(ask, stranded=""))
+            continue
+        if not wake_pending(after, ask) and ask.stranded != (sig := json.dumps(items, sort_keys=True)):
+            by_lane[ask.lane].append((ask, items, sig))
+    state = after.put(*clears) if clears else after
+    for lid, group in by_lane.items():
+        payload = [{"ask": a.id, "items": items} for a, items, _ in group]
+        state = state.put(*(replace(a, stranded=sig) for a, _, sig in group))
+        for a, _, _ in group:
+            state = deliver(state, lid, event, a.id)
+        state, more = settle(state, lid, event)
+        effects = [
+            *effects,
+            *(Effect(e.kind, {**e.data, "stranded": payload}) if e.kind == "run.start" else e for e in more),
+        ]
+    return state, effects
+
+
 RULES["decision.undone"] = undo_rule
 
-AFTER.append(closed_child)
+AFTER.extend([closed_child, wake_stranded])

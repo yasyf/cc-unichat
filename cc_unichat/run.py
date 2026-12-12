@@ -420,6 +420,7 @@ def prompt(
     now = {"now": spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z"), "events": events}
     now |= {"posting": config.text("voice/turn.md").strip()} if data["role"] in ROLES else {}
     head = ({"deliverables": goals} if goals else {}) | now | ({"running": running} if running else {})
+    head |= {"stranded": data["stranded"]} if data.get("stranded") else {}
     return json.dumps(head | (resumed_body if resumed else cold), default=sorted).encode()
 
 
