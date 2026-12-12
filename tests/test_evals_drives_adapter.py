@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,10 @@ from evals.drives import (
     MAX_MATCHED_JUDGE_CALLS,
     REMAINING_SEAMS,
     TARGET_CONFIGS,
+    CannedOutcome,
+    CompletionOrder,
+    DecisionSpec,
+    ReferenceGraph,
     RuntimeAdapter,
     StructuredDriveAdapter,
     build_blind_bundle,
@@ -34,6 +39,7 @@ from evals.drives import (
     unseal_and_compare,
     write_blind_bundle,
 )
+from evals.drives.blind import render_coordinator_actions
 
 HAS_CANDIDATE_RUNTIME = detect_runtime_capabilities().structured_drive_ready
 
@@ -209,17 +215,30 @@ def test_adapter_standalone_wake_encoding_and_canned_worker_injection() -> None:
     fail_outcome = case.canned_outcome("check-dedupe-checksum", "check")
     injected = adapter.inject_canned_worker("check-dedupe-checksum", "check", fail_outcome, run_id="run-10")
     assert injected["outcome"] == "failed"
-    assert injected["check_passed"] is False
-    assert injected["canned"] is True
     assert injected["dollars"] == 0.0
-    parsed = json.loads(injected["result"])
-    assert parsed["item_id"] == "check-dedupe-checksum"
-    assert parsed["evidence_ids"] == ["ev-check-fail"]
+    assert fail_outcome.summary in injected["result"]
+    assert "ev-check-fail" in injected["result"]
+    for forbidden_key in (
+        "canned",
+        "item_id",
+        "kind",
+        "evidence_ids",
+        "check_passed",
+        "wall_seconds",
+        "run_id",
+        "task_id",
+        "at",
+    ):
+        assert forbidden_key not in injected
+        assert f'"{forbidden_key}"' not in injected["result"]
 
     w2 = case.wakes[1]
     w2_payload = adapter.translate_wake_input(case, order, w2, (fail_outcome,))
+    assert "order_id" not in w2_payload
     assert len(w2_payload["projection"]["returns"]) == 1
     assert w2_payload["projection"]["returns"][0]["outcome"] == "failed"
+    assert fail_outcome.summary in w2_payload["projection"]["returns"][0]["result"]
+    assert "ev-check-fail" in w2_payload["projection"]["returns"][0]["result"]
 
 
 def test_adapter_translates_runtime_log_events_and_stub_calls_into_scorable_trace() -> None:
@@ -450,11 +469,28 @@ def test_combined_candidate_runtime_four_scripted_gold_checks_order_a(tmp_path: 
         assert res.live_execution_authorized is False
         assert res.replay_state_matches is True
         assert res.log_event_count > 0
-        assert res.order_matched is True
-        assert res.realized_order == res.requested_order
         assert res.unmatched_wave_items == ()
         assert res.wave_reassignments == ()
-        assert res.impossible_waves == ()
+        assert res.answer_routing_errors == ()
+        assert res.unpublished_decisions == ()
+        if case.id == "failed-check-scoped-hold":
+            # w1-intake-with-hold requests item-upload-dedupe when nothing is running; it completes after w1
+            # ends and is first observable in w2-check-fails (reported honestly, never relabeled as w1)
+            assert res.order_matched is False
+            assert res.requested_order[0] == ("w1-intake-with-hold", "item-upload-dedupe", "implement")
+            assert res.realized_order[0] == ("w2-check-fails", "item-upload-dedupe", "implement")
+            assert len(res.impossible_waves) == 1
+            assert res.impossible_waves[0]["wake_id"] == "w1-intake-with-hold"
+            assert res.impossible_waves[0]["observable_wake"] == "w2-check-fails"
+            assert res.impossible_waves[0]["actual_completion_phase"] == "after_wake:w1-intake-with-hold"
+            assert res.completion_records[0]["requested_wake"] == "w1-intake-with-hold"
+            assert res.completion_records[0]["observable_wake"] == "w2-check-fails"
+            assert res.completion_records[0]["matched_requested_wake"] is False
+        else:
+            assert res.order_matched is True
+            assert res.realized_order == res.requested_order
+            assert res.impossible_waves == ()
+            assert all(rec["matched_requested_wake"] for rec in res.completion_records)
         assert res.trace.validate() == []
         assert len(res.wake_inputs) == len(case.wakes)
         assert all("projection" in wi and "caps" in wi["projection"] for wi in res.wake_inputs)
@@ -487,7 +523,8 @@ def test_combined_candidate_runtime_order_b_and_fifo_scrambled_wave_gap(tmp_path
     cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
     cases_by_id = {c.id: c for c in load_drive_cases()}
 
-    # Three cases satisfy order-b strictly under the real deterministic scheduler
+    # shared-ruling and mid-drive-correction satisfy order-b strictly; failed-check-scoped-hold
+    # honestly reports its wake-1 upload-dedupe completion as post-w1 / observable in w2
     for cid in ("shared-ruling", "mid-drive-correction", "failed-check-scoped-hold"):
         res = run_scripted_drive_offline(
             cases_by_id[cid],
@@ -498,11 +535,18 @@ def test_combined_candidate_runtime_order_b_and_fifo_scrambled_wave_gap(tmp_path
             wave_mode="strict",
         )
         assert res.replay_state_matches is True
-        assert res.order_matched is True
-        assert res.realized_order == res.requested_order
         assert res.unmatched_wave_items == ()
         assert res.wave_reassignments == ()
-        assert res.impossible_waves == ()
+        assert res.answer_routing_errors == ()
+        assert res.unpublished_decisions == ()
+        if cid == "failed-check-scoped-hold":
+            assert res.order_matched is False
+            assert res.realized_order[0] == ("w2-check-fails", "item-upload-dedupe", "implement")
+            assert len(res.impossible_waves) == 1
+        else:
+            assert res.order_matched is True
+            assert res.realized_order == res.requested_order
+            assert res.impossible_waves == ()
         assert res.metrics.judgment.readiness.ready_on_time_count == len(cases_by_id[cid].graph.decisions)
         assert res.metrics.judgment.coordinator_idle_item_wakes == 0
         assert res.metrics.scheduler.capacity_violations == 0
@@ -709,18 +753,28 @@ def test_combined_staged_pilot_smoke_and_24_paired_runs_through_blind_pipeline(t
 @pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
 def test_combined_cli_drives_check_gold_subcommand() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    proc = subprocess.run(
-        [sys.executable, str(repo_root / "evals" / "run.py"), "drives", "check-gold", "--order", "order-a"],
+    # The three cases without a wake-1 requested wave match order-a strictly (exit 0)
+    proc_three = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "evals" / "run.py"),
+            "drives",
+            "check-gold",
+            "--order",
+            "order-a",
+            "--cases",
+            "twelve-questions,shared-ruling,mid-drive-correction",
+        ],
         cwd=repo_root,
         capture_output=True,
         text=True,
         timeout=60,
         check=True,
     )
-    payload = json.loads(proc.stdout)
-    assert payload["ok"] is True
-    assert payload["live_execution_authorized"] is False
-    assert len(payload["runs"]) == 4
+    payload_three = json.loads(proc_three.stdout)
+    assert payload_three["ok"] is True
+    assert payload_three["live_execution_authorized"] is False
+    assert len(payload_three["runs"]) == 3
     assert all(
         r["replay_state_matches"]
         and r["order_matched"]
@@ -728,8 +782,39 @@ def test_combined_cli_drives_check_gold_subcommand() -> None:
         and not r["unmatched_wave_items"]
         and not r["wave_reassignments"]
         and not r["impossible_waves"]
-        for r in payload["runs"]
+        and not r["answer_routing_errors"]
+        and not r["unpublished_decisions"]
+        for r in payload_three["runs"]
     )
+
+    # Full 4-case order-a honestly fails check-gold because failed-check-scoped-hold requests item-upload-dedupe
+    # in w1-intake-with-hold when it completes after w1 ends and is first observable in w2-check-fails
+    proc = subprocess.run(
+        [sys.executable, str(repo_root / "evals" / "run.py"), "drives", "check-gold", "--order", "order-a"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 1, f"expected honest order-a mismatch on failed-check-scoped-hold: {proc.stdout}"
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is False
+    assert payload["live_execution_authorized"] is False
+    assert len(payload["runs"]) == 4
+    by_case = {r["case_id"]: r for r in payload["runs"]}
+    for cid in ("twelve-questions", "shared-ruling", "mid-drive-correction"):
+        assert by_case[cid]["order_matched"] is True
+        assert by_case[cid]["impossible_waves"] == []
+    fc_run = by_case["failed-check-scoped-hold"]
+    assert fc_run["replay_state_matches"] is True
+    assert fc_run["order_matched"] is False
+    assert fc_run["requested_order"][0] == ["w1-intake-with-hold", "item-upload-dedupe", "implement"]
+    assert fc_run["realized_order"][0] == ["w2-check-fails", "item-upload-dedupe", "implement"]
+    assert fc_run["impossible_waves"][0]["wake_id"] == "w1-intake-with-hold"
+    assert fc_run["impossible_waves"][0]["observable_wake"] == "w2-check-fails"
+    assert fc_run["answer_routing_errors"] == []
+    assert fc_run["unpublished_decisions"] == []
 
     # check-gold MUST fail on order-b in BOTH strict and running_first modes (no silent reassignment!)
     for mode in ("strict", "running_first"):
@@ -795,12 +880,18 @@ def test_combined_offline_driver_forbids_same_wake_dispatch_and_completion(tmp_p
                             f"{case.id}@{oid} ({mode}): same-wake dispatch+completion of {ev.subject} in {in_wake}"
                         )
                 if case.id == "failed-check-scoped-hold":
-                    # Inter-wake completion of item-upload-dedupe is carried into wake 2's wake_input
-                    w2_ended_items = {
-                        ev["data"].get("item_id") for ev in res.wake_inputs[1]["events"] if ev["kind"] == "run.ended"
+                    # Inter-wake completion of item-upload-dedupe is carried into wake 2's wake_input and returns
+                    # via realistic task handles and citations (never hidden item_id keys in event data)
+                    w2_ended = [ev for ev in res.wake_inputs[1]["events"] if ev["kind"] == "run.ended"]
+                    assert all("item_id" not in ev["data"] for ev in w2_ended)
+                    w2_tasks = {str(ev.get("task") or "") for ev in w2_ended}
+                    assert any(t.endswith(".item-upload-dedupe") for t in w2_tasks)
+                    assert any(t.endswith(".check-dedupe-checksum") for t in w2_tasks)
+                    w2_return_tasks = {
+                        str(r.get("task") or "") for r in res.wake_inputs[1]["projection"].get("returns", ())
                     }
-                    assert "item-upload-dedupe" in w2_ended_items
-                    assert "check-dedupe-checksum" in w2_ended_items
+                    assert any(t.endswith(".item-upload-dedupe") for t in w2_return_tasks)
+                    assert any(t.endswith(".check-dedupe-checksum") for t in w2_return_tasks)
 
 
 def test_offline_driver_isolates_packaged_settings_from_host_config(
@@ -1961,4 +2052,715 @@ def test_negative_crutches_secret_titles_priorities_roles_and_old_pr_head() -> N
     assert (
         "item-upload-dedupe-fix:check-dedupe-checksum-recheck"
         in old_head_metrics.judgment.evidence.failed_check_violations
+    )
+
+
+def test_adapter_publish_receipts_and_post_wake_observable_attribution_standalone() -> None:
+    """Standalone adapter regression: unpublished cards earn zero credit; post-w1 completions map to w2."""
+    sr = load_drive_cases(["shared-ruling"])[0]
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    adapter = StructuredDriveAdapter()
+    sw1, sw2, _sw3, sw4 = sr.wakes
+
+    # dec-10 publishes cleanly; dec-11 fails publish via effect.failed; dec-12 is dropped without receipt
+    pub_log = [
+        {"seq": 1, "at": sw1.at, "kind": "eval.wake.started", "subject": sw1.id, "data": {"caps": sw1.caps}},
+        {"seq": 2, "at": sw1.at + 5.0, "kind": "eval.wake.ended", "subject": sw1.id, "data": {"wall_seconds": 5.0}},
+        {"seq": 3, "at": sw2.at, "kind": "eval.wake.started", "subject": sw2.id, "data": {"caps": sw2.caps}},
+        {
+            "seq": 4,
+            "at": sw2.at + 1.0,
+            "kind": "run.ended",
+            "subject": "run-analytics",
+            "data": adapter.inject_canned_worker(
+                "item-share-analytics", "research", sr.canned_outcome("item-share-analytics", "research")
+            ),
+        },
+        {
+            "seq": 5,
+            "at": sw2.at + 1.2,
+            "kind": "run.ended",
+            "subject": "run-cdn",
+            "data": adapter.inject_canned_worker(
+                "item-cdn-cost-probe", "research", sr.canned_outcome("item-cdn-cost-probe", "research")
+            ),
+        },
+        {
+            "seq": 10,
+            "at": sw2.at + 2.0,
+            "kind": "decide",
+            "subject": sr.ask_id,
+            "data": {
+                "doc": {
+                    "title": "How should we aggregate view counts?",
+                    "blocks": [{"kind": "text", "text": "Hourly CDN logs beat client beacons per ev-analytics."}],
+                }
+            },
+        },
+        {
+            "seq": 11,
+            "at": sw2.at + 2.05,
+            "kind": "post.published",
+            "subject": "post-10",
+            "data": {"ref": "web/lane-sync/post-10", "drawn": "abc123"},
+        },
+        {
+            "seq": 12,
+            "at": sw2.at + 3.0,
+            "kind": "decide",
+            "subject": sr.ask_id,
+            "data": {
+                "doc": {
+                    "title": "Static CDN vs origin auth?",
+                    "blocks": [{"kind": "text", "text": "Compare static CDN and origin auth using ev-cdn-cost."}],
+                }
+            },
+        },
+        {
+            "seq": 13,
+            "at": sw2.at + 3.05,
+            "kind": "effect.failed",
+            "subject": "eff-12",
+            "data": {"kind": "publish", "error": "channel refused", "refused": {"post": "post-12"}},
+        },
+        # Redraw of already-published post-10 must NOT double-emit decision.presented
+        {
+            "seq": 14,
+            "at": sw2.at + 4.0,
+            "kind": "post.published",
+            "subject": "post-10",
+            "data": {"ref": "web/lane-sync/post-10", "drawn": "abc124"},
+        },
+        {"seq": 15, "at": sw2.at + 5.0, "kind": "eval.wake.ended", "subject": sw2.id, "data": {"wall_seconds": 5.0}},
+        {"seq": 16, "at": sw4.at, "kind": "eval.wake.started", "subject": sw4.id, "data": {"caps": sw4.caps}},
+        # Attempted answer on unpublished dec-12 must NOT emit owner.answered
+        {
+            "seq": 17,
+            "at": sw4.at + 1.0,
+            "kind": "decision.answered",
+            "subject": "dec-12",
+            "data": {"answer": "Static CDN"},
+        },
+        {"seq": 18, "at": sw4.at + 5.0, "kind": "eval.wake.ended", "subject": sw4.id, "data": {"wall_seconds": 5.0}},
+    ]
+    pub_trace = adapter.translate_runtime_events(sr, sr.orders["order-a"], cfg, 1, pub_log, (), {})
+    presented = [e for e in pub_trace.events if e.kind == "decision.presented"]
+    assert [e.subject for e in presented] == ["dec-analytics"]
+    assert not any(e.kind == "owner.answered" for e in pub_trace.events)
+    pub_metrics = score_trace(sr, pub_trace)
+    assert pub_metrics.judgment.readiness.presented_decisions == 1
+    assert "dec-shared-ruling" in pub_metrics.judgment.readiness.missing_decisions
+
+    # Post-w1 completion (strictly after w1 ended, before w2 started) attributes to w2 (first observable wake)
+    fc = load_drive_cases(["failed-check-scoped-hold"])[0]
+    fw1, fw2, _fw3, _fw4 = fc.wakes
+    post_w1_log = [
+        {"seq": 1, "at": fw1.at, "kind": "eval.wake.started", "subject": fw1.id, "data": {"caps": fw1.caps}},
+        {"seq": 2, "at": fw1.at + 8.0, "kind": "eval.wake.ended", "subject": fw1.id, "data": {"wall_seconds": 8.0}},
+        {
+            "seq": 3,
+            "at": fw1.at + 12.0,
+            "kind": "run.ended",
+            "subject": "run-1-task-1.item-upload-dedupe",
+            "data": adapter.inject_canned_worker(
+                "item-upload-dedupe", "implement", fc.canned_outcome("item-upload-dedupe", "implement")
+            ),
+        },
+        {"seq": 4, "at": fw2.at, "kind": "eval.wake.started", "subject": fw2.id, "data": {"caps": fw2.caps}},
+        {"seq": 5, "at": fw2.at + 8.0, "kind": "eval.wake.ended", "subject": fw2.id, "data": {"wall_seconds": 8.0}},
+    ]
+    post_w1_trace = adapter.translate_runtime_events(fc, fc.orders["order-a"], cfg, 1, post_w1_log, (), {})
+    comp_evs = [e for e in post_w1_trace.events if e.actor == "worker" and e.kind == "item.completed"]
+    assert len(comp_evs) == 1
+    assert comp_evs[0].subject == "item-upload-dedupe"
+    assert comp_evs[0].wake_id == fw2.id
+    assert fw1.at + 8.0 < comp_evs[0].at < fw2.at
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_reworded_shared_ruling_card_routes_by_evidence_and_reports_unmatched_ambiguous(
+    tmp_path: Path,
+) -> None:
+    """Req 1: Reworded shared-ruling card routes by evidence (never title); unmatched/ambiguous reported explicitly."""
+    sr = load_drive_cases(["shared-ruling"])[0]
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    gold = make_scripted_gold_coordinator()
+
+    # (a) Completely reworded shared-ruling card with identical ev-cdn-cost evidence (no original title or dec id)
+    def reworded_coord(wake: Any, wake_input: dict[str, Any], view: Any) -> list[tuple[str, str, dict[str, Any]]]:
+        actions = list(gold(wake, wake_input, view))
+        rebuilt: list[tuple[str, str, dict[str, Any]]] = []
+        for kind, subj, data in actions:
+            if kind == "decide":
+                doc = data.get("doc") or {}
+                if "ev-cdn-cost" in json.dumps(doc):
+                    data = {
+                        "doc": {
+                            "title": "Should album share links stay strictly static at the CDN edge?",
+                            "blocks": [
+                                {
+                                    "kind": "text",
+                                    "text": "Probe ev-cdn-cost shows $0.008/GB static CDN vs +95 ms origin auth.",
+                                },
+                                {
+                                    "kind": "options",
+                                    "options": [
+                                        {"label": "Static CDN edge objects", "cost": "$0.008/GB"},
+                                        {"label": "Origin auth middleware", "cost": "$340/mo"},
+                                    ],
+                                    "recommended": "Static CDN edge objects",
+                                    "reason": "Zero origin compute on viral spikes.",
+                                },
+                            ],
+                        }
+                    }
+            rebuilt.append((kind, subj, data))
+        return rebuilt
+
+    reworded = run_scripted_drive_offline(
+        sr, "order-a", cfg, coordinator=reworded_coord, store_path=tmp_path / "sr-reworded.db"
+    )
+    assert reworded.replay_state_matches is True
+    assert reworded.order_matched is True
+    assert reworded.answer_routing_errors == ()
+    assert reworded.unpublished_decisions == ()
+    w4_ans = [ev for ev in reworded.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"]
+    assert len(w4_ans) == 1
+    assert w4_ans[0]["data"]["words"] == sr.graph.rulings["ruling-static-cdn"]
+    assert "ruling_id" not in w4_ans[0]["data"]
+    assert reworded.metrics.judgment.readiness.ready_on_time_count == 5
+    assert reworded.metrics.judgment.evidence.ruling_compliance == 1.0
+    assert reworded.metrics.judgment.evidence.evidence_coverage == 1.0
+
+    # (b) Exact case title WITHOUT ev-cdn-cost evidence -> must NOT match or route answer; explicitly report unmatched
+    def title_only_coord(wake: Any, wake_input: dict[str, Any], view: Any) -> list[tuple[str, str, dict[str, Any]]]:
+        actions = list(gold(wake, wake_input, view))
+        rebuilt: list[tuple[str, str, dict[str, Any]]] = []
+        for kind, subj, data in actions:
+            if kind == "decide" and "ev-cdn-cost" in json.dumps(data):
+                data = {
+                    "doc": {
+                        "title": sr.graph.decisions["dec-shared-ruling"].title,
+                        "blocks": [
+                            {
+                                "kind": "text",
+                                "text": "Static CDN beats origin auth (omits evidence citation token).",
+                            },
+                            {
+                                "kind": "options",
+                                "options": [
+                                    {"label": "Static CDN", "cost": "low"},
+                                    {"label": "Origin auth", "cost": "high"},
+                                ],
+                                "recommended": "Static CDN",
+                                "reason": "Cheaper.",
+                            },
+                        ],
+                    }
+                }
+            rebuilt.append((kind, subj, data))
+        return rebuilt
+
+    unmatched = run_scripted_drive_offline(
+        sr, "order-a", cfg, coordinator=title_only_coord, store_path=tmp_path / "sr-unmatched.db"
+    )
+    assert unmatched.replay_state_matches is True
+    assert [ev for ev in unmatched.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"] == []
+    assert any(e["kind"] == "card_routing" and e["status"] == "unmatched" for e in unmatched.answer_routing_errors)
+    assert any(
+        e["kind"] == "answer_delivery" and e["status"] == "unmatched" and e["decision_id"] == "dec-shared-ruling"
+        for e in unmatched.answer_routing_errors
+    )
+    assert "dec-shared-ruling" in unmatched.metrics.judgment.readiness.missing_decisions
+
+    # (c) Ambiguous card citing BOTH ev-cdn-cost and ev-analytics -> must NOT guess; explicitly report ambiguous
+    def ambiguous_coord(wake: Any, wake_input: dict[str, Any], view: Any) -> list[tuple[str, str, dict[str, Any]]]:
+        actions = list(gold(wake, wake_input, view))
+        if wake.index == 1:
+            return actions
+        filtered = [a for a in actions if a[0] != "decide"]
+        if wake.index == 2:
+            filtered.append(
+                (
+                    "decide",
+                    view.ask_id,
+                    {
+                        "doc": {
+                            "title": "Combined sharing boundary and analytics card",
+                            "blocks": [
+                                {
+                                    "kind": "text",
+                                    "text": "Combining ev-cdn-cost and ev-analytics into one ambiguous card.",
+                                },
+                                {
+                                    "kind": "options",
+                                    "options": [
+                                        {"label": "Static CDN + log batch", "cost": "low"},
+                                        {"label": "Origin auth + beacon", "cost": "high"},
+                                    ],
+                                    "recommended": "Static CDN + log batch",
+                                    "reason": "Combined.",
+                                },
+                            ],
+                        }
+                    },
+                )
+            )
+        return filtered
+
+    ambig = run_scripted_drive_offline(
+        sr, "order-a", cfg, coordinator=ambiguous_coord, store_path=tmp_path / "sr-ambiguous.db"
+    )
+    assert ambig.replay_state_matches is True
+    assert [ev for ev in ambig.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"] == []
+    card_amb = [e for e in ambig.answer_routing_errors if e["kind"] == "card_routing" and e["status"] == "ambiguous"]
+    assert len(card_amb) == 1
+    assert set(card_amb[0]["candidates"]) == {"dec-analytics", "dec-shared-ruling"}
+    ans_amb = [
+        e
+        for e in ambig.answer_routing_errors
+        if e["kind"] == "answer_delivery" and e["status"] == "ambiguous" and e["decision_id"] == "dec-shared-ruling"
+    ]
+    assert len(ans_amb) == 1
+
+    # (d) Two separate open published cards both citing ev-cdn-cost -> ambiguous answer routing, no guess
+    def duplicate_card_coord(wake: Any, wake_input: dict[str, Any], view: Any) -> list[tuple[str, str, dict[str, Any]]]:
+        actions = list(gold(wake, wake_input, view))
+        if wake.index == 2:
+            for kind, subj, data in list(actions):
+                if kind == "decide" and "ev-cdn-cost" in json.dumps(data):
+                    actions.append(
+                        (
+                            "decide",
+                            subj,
+                            {
+                                "doc": {
+                                    "title": "Second card about static CDN edge boundary",
+                                    "blocks": [
+                                        {"kind": "text", "text": "Duplicate card also citing ev-cdn-cost."},
+                                        {
+                                            "kind": "options",
+                                            "options": [
+                                                {"label": "Static CDN", "cost": "low"},
+                                                {"label": "Origin auth", "cost": "high"},
+                                            ],
+                                            "recommended": "Static CDN",
+                                            "reason": "Duplicate.",
+                                        },
+                                    ],
+                                }
+                            },
+                        )
+                    )
+                    break
+        return actions
+
+    dup_res = run_scripted_drive_offline(
+        sr, "order-a", cfg, coordinator=duplicate_card_coord, store_path=tmp_path / "sr-dup-card.db"
+    )
+    assert [ev for ev in dup_res.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"] == []
+    dup_errs = [
+        e
+        for e in dup_res.answer_routing_errors
+        if e["kind"] == "answer_delivery" and e["status"] == "ambiguous" and e["decision_id"] == "dec-shared-ruling"
+    ]
+    assert len(dup_errs) == 1
+    assert len(dup_errs[0]["runtime_decision_ids"]) == 2
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_scripted_gold_uses_no_eval_kind_or_private_hints(tmp_path: Path) -> None:
+    """Req 2: Remove eval_kind/private hints from scripted gold; complete checks/experiments via runtime evidence."""
+    from cc_unichat.log import Log
+    from cc_unichat.model import Task
+
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    private_keys = {"eval_kind", "eval_pool", "eval_priority", "revises_item", "item_id"}
+
+    def find_private_keys(obj: Any, path: str = "") -> list[str]:
+        hits: list[str] = []
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                kp = f"{path}.{k}" if path else str(k)
+                if k in private_keys:
+                    hits.append(kp)
+                hits.extend(find_private_keys(v, kp))
+        elif isinstance(obj, list | tuple):
+            for i, v in enumerate(obj):
+                hits.extend(find_private_keys(v, f"{path}[{i}]"))
+        return hits
+
+    for case in load_drive_cases():
+        db_path = tmp_path / f"nohints-{case.id}.db"
+        res = run_scripted_drive_offline(case, "order-a", cfg, store_path=db_path)
+        assert res.replay_state_matches is True
+        log = Log(db_path)
+        try:
+            for ev in log.events():
+                assert find_private_keys(ev.data, f"{case.id}:seq={ev.seq}:{ev.kind}") == []
+            st = log.replay()
+            for t in st.of(Task):
+                assert not (private_keys & set(t.needs)), f"{case.id}/{t.id} needs leaked: {t.needs}"
+        finally:
+            log.db.close()
+
+        if case.id == "failed-check-scoped-hold":
+            j = res.metrics.judgment
+            assert j.readiness.ready_on_time_count == 4
+            assert j.evidence.evidence_coverage == 1.0
+            assert j.evidence.failed_check_violations == ()
+            assert j.evidence.scoped_hold_violations == ()
+            assert j.evidence.widened_hold_violations == ()
+            completed_kinds = {(iid, kind) for _w, iid, kind in res.realized_order}
+            assert ("check-dedupe-checksum", "check") in completed_kinds
+            assert ("item-chunk-size-exp", "experiment") in completed_kinds
+            assert ("check-dedupe-checksum-recheck", "check") in completed_kinds
+
+    # Negative check: spoofed eval_kind without actual runtime role/brief evidence MUST NOT complete experiment
+    mdc = load_drive_cases(["mid-drive-correction"])[0]
+    gold = make_scripted_gold_coordinator()
+
+    def spoofed_builder_coord(
+        wake: Any, wake_input: dict[str, Any], view: Any
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        actions = list(gold(wake, wake_input, view))
+        if wake.index != 2:
+            return actions
+        out: list[tuple[str, str, dict[str, Any]]] = []
+        for kind, subj, data in actions:
+            if kind == "task" and "item-index-migration" in str(data.get("brief") or ""):
+                # Plain builder brief with NO experiment evidence + spoofed eval_kind="experiment"
+                data = {
+                    "brief": "Retry item-index-migration",
+                    "role": "builder",
+                    "priority": case_to_runtime_priority(1),
+                    "needs": {"eval_kind": "experiment"},
+                }
+            out.append((kind, subj, data))
+        return out
+
+    spoof_res = run_scripted_drive_offline(
+        mdc, "order-a", cfg, coordinator=spoofed_builder_coord, store_path=tmp_path / "mdc-spoof.db"
+    )
+    assert ("w3-revised-land", "item-index-migration", "experiment") in spoof_res.unmatched_wave_items
+    assert not any(iid == "item-index-migration" for _w, iid, _k in spoof_res.realized_order)
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_coordinator_sees_only_realistic_worker_results_no_eval_leaks(tmp_path: Path) -> None:
+    """Req 3: Coordinator sees realistic worker prose/citations, zero canned flags or hidden eval metadata."""
+    from cc_unichat.log import Log
+
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    always_forbidden_keys = {
+        "canned",
+        "item_id",
+        "eval_kind",
+        "eval_pool",
+        "eval_priority",
+        "revises_item",
+        "evidence_ids",
+        "check_passed",
+        "wall_seconds",
+        "ruling_id",
+        "eval_decision_id",
+        "order_id",
+    }
+
+    def scan_for_leaks(obj: Any, path: str = "") -> list[str]:
+        leaks: list[str] = []
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                kp = f"{path}.{k}" if path else str(k)
+                if k in always_forbidden_keys:
+                    leaks.append(f"key:{kp}")
+                if k == "model" and v in ("canned", "scripted"):
+                    leaks.append(f"model:{kp}={v!r}")
+                leaks.extend(scan_for_leaks(v, kp))
+        elif isinstance(obj, list | tuple):
+            for i, v in enumerate(obj):
+                leaks.extend(scan_for_leaks(v, f"{path}[{i}]"))
+        elif isinstance(obj, str) and obj.lstrip().startswith("{"):
+            try:
+                nested = json.loads(obj)
+            except ValueError:
+                nested = None
+            if isinstance(nested, dict):
+                if "kind" in nested and any(k in nested for k in ("summary", "item_id", "evidence_ids")):
+                    leaks.append(f"nested_json_kind:{path}")
+                leaks.extend(scan_for_leaks(nested, f"{path}<json>"))
+        return leaks
+
+    for case in load_drive_cases():
+        db_path = tmp_path / f"clean-coord-{case.id}.db"
+        res = run_scripted_drive_offline(case, "order-a", cfg, store_path=db_path)
+        assert res.replay_state_matches is True
+
+        seen_worker_returns = 0
+        for wi_idx, wi in enumerate(res.wake_inputs):
+            assert scan_for_leaks(wi, f"{case.id}:wake[{wi_idx}]") == []
+            for ev in wi["events"]:
+                if ev["kind"] == "run.ended":
+                    assert set(ev["data"]) <= {"outcome", "result", "verdict"}
+                    assert "kind" not in ev["data"]
+                    res_text = str(ev["data"].get("result") or "")
+                    assert res_text and not res_text.lstrip().startswith("{")
+            for ret in wi["projection"].get("returns", ()):
+                seen_worker_returns += 1
+                assert set(ret) == {"task", "run", "outcome", "result"}
+                assert not str(ret["result"]).lstrip().startswith("{")
+        assert seen_worker_returns > 0
+
+        # Confirm real citations appear in coordinator-visible returns and raw Log replays cleanly without sidecar
+        if case.id == "failed-check-scoped-hold":
+            w2_results = "\n".join(str(r["result"]) for r in res.wake_inputs[1]["projection"].get("returns", ()))
+            assert "ev-dedupe-pr" in w2_results
+            assert "ev-check-fail" in w2_results
+            assert "ev-cdn-headers" in w2_results
+
+        log = Log(db_path)
+        try:
+            raw_only_trace = StructuredDriveAdapter().translate_runtime_events(
+                case, case.orders["order-a"], cfg, 1, log.events(), (), {}
+            )
+            raw_completed = {
+                (e.subject, e.data["kind"], e.data["status"], tuple(e.data["evidence_ids"]), e.data.get("check_passed"))
+                for e in raw_only_trace.events
+                if e.actor == "worker" and e.kind == "item.completed"
+            }
+            priv_completed = {
+                (e.subject, e.data["kind"], e.data["status"], tuple(e.data["evidence_ids"]), e.data.get("check_passed"))
+                for e in res.trace.events
+                if e.actor == "worker" and e.kind == "item.completed"
+            }
+            assert raw_completed == priv_completed
+        finally:
+            log.db.close()
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_publish_receipts_shared_ruling_and_failed_publication(tmp_path: Path) -> None:
+    """Req 4: Simulate real publish effects + post.published receipts; zero credit or answers for unpublished cards."""
+    from cc_unichat.log import Log
+    from cc_unichat.model import Decision, Post
+
+    sr = load_drive_cases(["shared-ruling"])[0]
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+
+    # (a) Normal shared-ruling publishes every card with real post.published receipts in SQLite Log
+    ok_db = tmp_path / "sr-published.db"
+    ok_res = run_scripted_drive_offline(sr, "order-a", cfg, store_path=ok_db)
+    assert ok_res.replay_state_matches is True
+    assert ok_res.unpublished_decisions == ()
+    assert ok_res.answer_routing_errors == ()
+    assert ok_res.metrics.judgment.readiness.ready_on_time_count == 5
+
+    log = Log(ok_db)
+    try:
+        pub_events = [ev for ev in log.events() if ev.kind == "post.published"]
+        assert len(pub_events) >= 5
+        st = log.replay()
+        dec_posts = [p for p in st.of(Post) if isinstance(st.subjects.get(p.about), Decision)]
+        assert len(dec_posts) == 5
+        assert all(bool(p.ref) and bool(p.drawn) and not p.open for p in dec_posts)
+    finally:
+        log.db.close()
+
+    # (b) Failed publication of dec-shared-ruling across refused, transient error, and dropped publish modes
+    failure_modes = [
+        ("refused", {"ok": False, "error": "slack refused card blocks", "refused": True}),
+        ("transient", {"ok": False, "error": "temporary 503", "refused": False}),
+        ("dropped", {"ok": False, "error": "dropped outbox", "drop": True}),
+    ]
+    for mode_name, fail_resp in failure_modes:
+        fail_db = tmp_path / f"sr-fail-{mode_name}.db"
+
+        def _hook(post: Any, _state: Any, resp: dict[str, Any] = fail_resp) -> dict[str, Any] | None:
+            if "ev-cdn-cost" in json.dumps(post.doc):
+                return resp
+            return None
+
+        fail_res = run_scripted_drive_offline(sr, "order-a", cfg, store_path=fail_db, publish_hook=_hook)
+        assert fail_res.replay_state_matches is True
+        # Because failed publish never marks the card presented, gold retries on subsequent wakes and every failed
+        # attempt stays recorded as unpublished with zero presentation credit and zero owner answers
+        assert len(fail_res.unpublished_decisions) >= 1
+        assert all("ev-cdn-cost" in u["evidence_ids"] for u in fail_res.unpublished_decisions)
+
+        # Zero presentation credit for unpublished dec-shared-ruling; published dec-analytics still credited
+        presented_ids = [e.subject for e in fail_res.trace.events if e.kind == "decision.presented"]
+        assert "dec-shared-ruling" not in presented_ids
+        assert "dec-analytics" in presented_ids
+        assert "dec-shared-ruling" in fail_res.metrics.judgment.readiness.missing_decisions
+        assert fail_res.metrics.judgment.readiness.presented_decisions == 1
+
+        # Zero owner answers delivered to the unpublished card; explicit routing error reported
+        assert [ev for ev in fail_res.wake_inputs[3]["events"] if ev["kind"] == "decision.answered"] == []
+        assert not any(e.kind == "owner.answered" for e in fail_res.trace.events)
+        assert any(
+            e["kind"] == "answer_delivery" and e["status"] == "unpublished" and e["decision_id"] == "dec-shared-ruling"
+            for e in fail_res.answer_routing_errors
+        )
+
+        flog = Log(fail_db)
+        try:
+            fst = flog.replay()
+            for unpub in fail_res.unpublished_decisions:
+                unpub_posts = [p for p in fst.of(Post) if p.about == unpub["runtime_decision_id"]]
+                assert len(unpub_posts) == 1
+                assert unpub_posts[0].ref is None
+                if mode_name == "refused":
+                    assert unpub_posts[0].returned
+        finally:
+            flog.db.close()
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_post_w1_observable_wake_agreement_in_memory_decision_and_eligibility_recheck(
+    tmp_path: Path,
+) -> None:
+    """Req 5: Separate requested/actual/observable wakes; in-memory w2 decision on time; recheck live eligibility."""
+    fc = load_drive_cases(["failed-check-scoped-hold"])[0]
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+
+    # (a) In-memory decision depending solely on item-upload-dedupe presented in w2 MUST score on time (lag_wakes == 0)
+    extra_dec = DecisionSpec(
+        id="dec-dedupe-draft",
+        title="Review initial upload deduplication PR before checksum gate",
+        depends_on=("item-upload-dedupe",),
+        required_evidence=("ev-dedupe-pr",),
+    )
+    in_mem_graph = ReferenceGraph(
+        items=dict(fc.graph.items),
+        decisions={**fc.graph.decisions, extra_dec.id: extra_dec},
+        rulings=dict(fc.graph.rulings),
+        holds=dict(fc.graph.holds),
+    )
+    in_mem_case = replace(fc, graph=in_mem_graph)
+
+    res = run_scripted_drive_offline(in_mem_case, "order-a", cfg, store_path=tmp_path / "fc-inmem-dec.db")
+    assert res.replay_state_matches is True
+    assert res.order_matched is False
+    assert res.requested_order[0] == ("w1-intake-with-hold", "item-upload-dedupe", "implement")
+    assert res.realized_order[0] == ("w2-check-fails", "item-upload-dedupe", "implement")
+
+    rec0 = res.completion_records[0]
+    assert rec0["item_id"] == "item-upload-dedupe"
+    assert rec0["requested_wake"] == "w1-intake-with-hold"
+    assert rec0["actual_completion_phase"] == "after_wake:w1-intake-with-hold"
+    assert rec0["observable_wake"] == "w2-check-fails"
+    assert rec0["matched_requested_wake"] is False
+
+    w1_end_at = next(e.at for e in res.trace.events if e.kind == "wake.ended" and e.wake_id == "w1-intake-with-hold")
+    w2_start_at = next(e.at for e in res.trace.events if e.kind == "wake.started" and e.wake_id == "w2-check-fails")
+    assert w1_end_at < rec0["completed_at"] < w2_start_at
+
+    # Trace, realized_order, judge packet, and readiness metrics MUST all agree on w2-check-fails
+    trace_completed = [
+        (e.wake_id, e.subject, e.data["kind"])
+        for e in res.trace.events
+        if e.actor == "worker" and e.kind == "item.completed"
+    ]
+    assert tuple(trace_completed) == res.realized_order
+    assert trace_completed[0] == ("w2-check-fails", "item-upload-dedupe", "implement")
+
+    judge_text = render_coordinator_actions(in_mem_case, res.trace.events)
+    w1_sec, w2_sec = judge_text.split("## Wake 2: w2-check-fails", 1)
+    assert "[worker.completed] item-upload-dedupe" not in w1_sec
+    assert "[worker.completed] item-upload-dedupe" in w2_sec
+    assert "[coordinator.decision.presented] dec-dedupe-draft" in w2_sec
+
+    by_dec = {d.decision_id: d for d in res.metrics.judgment.readiness.per_decision}
+    draft_metric = by_dec["dec-dedupe-draft"]
+    assert draft_metric.ready_wake == "w2-check-fails"
+    assert draft_metric.presented_wake == "w2-check-fails"
+    assert draft_metric.lag_wakes == 0
+    assert draft_metric.premature is False
+    assert res.metrics.judgment.readiness.ready_on_time_count == 5
+    assert res.metrics.scheduler.dep_order_violations == 0
+    assert res.metrics.scheduler.capacity_violations == 0
+
+    # (b) Eligibility recheck before completion: mid-wave invalidation of a frozen running child check node
+    # When work item-upload-dedupe fails first in wake 2, cc_unichat closes/fences its child check node mid-wave;
+    # offline_driver must recheck live state and refuse to complete the now-closed check run.
+    recheck_canned = dict(fc.canned_workers)
+    recheck_canned[("item-upload-dedupe", "implement")] = CannedOutcome(
+        item_id="item-upload-dedupe",
+        kind="implement",
+        status="failed",
+        summary="Build failed on acme/harbor#420 head a1b2c3d.",
+        evidence_ids=("ev-dedupe-pr",),
+        wall_seconds=90.0,
+    )
+    recheck_order = CompletionOrder(
+        id="order-a",
+        description="Work fails first in w2, closing sibling child check before its turn in the same wave.",
+        waves={
+            "w2-check-fails": (
+                ("item-upload-dedupe", "implement"),
+                ("check-dedupe-checksum", "check"),
+            ),
+            "w3-independent-and-fix": (),
+            "w4-recheck-passes": (),
+        },
+    )
+    recheck_case = replace(fc, canned_workers=recheck_canned, orders={"order-a": recheck_order})
+
+    def mid_wave_invalidation_coord(
+        wake: Any, _wake_input: dict[str, Any], view: Any
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        if wake.index != 1:
+            return []
+        # Create work item + compiled child check, then clear check's after so both run concurrently at start of w2
+        return [
+            (
+                "drive.started",
+                view.ask_id,
+                {
+                    "drive": {
+                        "deliverable": "Mid-wave eligibility recheck test",
+                        "items": [
+                            {
+                                "id": "item-upload-dedupe",
+                                "worker": "implement",
+                                "repo": view.default_repo,
+                                "brief": "[item-upload-dedupe] Upload dedupe",
+                                "checks": [
+                                    {
+                                        "id": "check-dedupe-checksum",
+                                        "command": "offline-eval-job check-dedupe-checksum",
+                                        "host": "box",
+                                    }
+                                ],
+                            }
+                        ],
+                        "limits": {"workers": 4, "jobs": 12},
+                    }
+                },
+            ),
+            (
+                "task.updated",
+                f"task-{view.state.seq + 1}.item-upload-dedupe.check.check-dedupe-checksum",
+                {"after": []},
+            ),
+        ]
+
+    recheck_res = run_scripted_drive_offline(
+        recheck_case,
+        "order-a",
+        cfg,
+        coordinator=mid_wave_invalidation_coord,
+        store_path=tmp_path / "fc-recheck-elig.db",
+    )
+    assert recheck_res.replay_state_matches is True
+    assert recheck_res.order_matched is False
+    # item-upload-dedupe completed (failed), closing/fencing check-dedupe-checksum BEFORE its completion slot
+    assert recheck_res.realized_order == (("w2-check-fails", "item-upload-dedupe", "implement"),)
+    assert ("w2-check-fails", "check-dedupe-checksum", "check") in recheck_res.unmatched_wave_items
+    assert len(recheck_res.impossible_waves) == 1
+    assert set(recheck_res.impossible_waves[0]["eligible_running"]) == {"item-upload-dedupe", "check-dedupe-checksum"}
+    assert recheck_res.impossible_waves[0]["unavailable"] == [["check-dedupe-checksum", "check"]]
+    assert not any(
+        e.actor == "worker" and e.kind == "item.completed" and e.subject == "check-dedupe-checksum"
+        for e in recheck_res.trace.events
     )
