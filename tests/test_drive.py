@@ -1132,16 +1132,23 @@ def test_multihop_teardown_preserves_unrelated_prerequisites_and_handles_decisio
     s1("run.ended", live_run(s1.state, td), outcome="ok")
     assert len(runs_for(s1.state, td)) == 1
 
-    # B. Unrelated failed prep still blocks cleanup (not bypassed by always_after, not falsely stalled).
+    # B. P3: unrelated failed prep gating cleanup never runs gated cleanup and never silently strands at wait=OWNER;
+    # cleanup closes handed_off and dispatches an explicit surviving operator handoff task + operator.tell.
     s2 = setup_lane_story()
     s2("drive.started", "lane-a", drive=with_prep_defn())
     n = s2.state.seq
     exp, prep, td = f"task-{n}.exp", f"task-{n}.prep", f"task-{n}.cleanup"
     s2("run.ended", live_run(s2.state, exp), outcome="failed")
-    s2("run.ended", live_run(s2.state, prep), outcome="failed")
-    assert s2.state[td].open and not runs_for(s2.state, td)
-    assert hosts.blocked_by(s2.state, s2.state[td]) == {prep: "failed"}
-    assert s2.state[td].wait == OWNER
+    eff_p3 = s2("run.ended", live_run(s2.state, prep), outcome="failed")
+    assert not s2.state[td].open and s2.state[td].outcome == "handed_off" and not runs_for(s2.state, td)
+    ht = s2.state[td].needs["handoff"]
+    assert s2.state[ht].open and s2.state[ht].role == "operator"
+    assert s2.state[ht].needs["cleanup_handoff"] == td and s2.state[ht].needs["blocked_by"] == {prep: "failed"}
+    assert any(e.kind == "run.start" and e.data["about"] == ht for e in eff_p3)
+    assert any(e.kind == "operator.tell" and td in e.data["text"] and prep in e.data["text"] for e in eff_p3)
+    s2("run.ended", live_run(s2.state, ht), outcome="ok")
+    assert not s2.state[ht].open and s2.state[ht].outcome == "ok" and len(runs_for(s2.state, ht)) == 1
+    assert not runs_for(s2.state, td)
     assert dangling(s2.state) == [] and stalled(s2.state) == []
 
     # C. Unrelated decision prerequisite on cleanup is preserved.
@@ -1214,7 +1221,8 @@ def test_multihop_teardown_preserves_unrelated_prerequisites_and_handles_decisio
     assert len(runs_for(s4.state, td)) == 1
     assert dangling(s4.state) == [] and stalled(s4.state) == []
 
-    # E. Completed cleanup is NEVER reopened when an intermediate decision is later undone or withdrawn.
+    # E. Completed cleanup is NEVER reopened when an intermediate decision is later undone and re-answered
+    # (both when exp failed and when exp + mid succeeded: P1).
     s5 = setup_lane_story()
     s5("lane.asked", "lane-a", text="Undo after teardown")
     ask_id = f"ask-{s5.state.seq}"
@@ -1240,14 +1248,17 @@ def test_multihop_teardown_preserves_unrelated_prerequisites_and_handles_decisio
         },
     )
     n = s5.state.seq
-    exp, td = f"task-{n}.exp", f"task-{n}.cleanup"
+    exp, mid, td = f"task-{n}.exp", f"task-{n}.mid", f"task-{n}.cleanup"
+    assert s5.state[td].needs["creators"] == [exp]
     s5("decision.answered", dec_id, answer="Merge")
     s5("run.ended", live_run(s5.state, exp), outcome="failed")
     s5("run.ended", live_run(s5.state, td), outcome="ok")
     assert not s5.state[td].open and len(runs_for(s5.state, td)) == 1
     eff_undo = s5("decision.undone", dec_id)
-    assert not s5.state[td].open and not any(e.data.get("about") == td for e in eff_undo)
-    assert len(runs_for(s5.state, td)) == 1
+    assert not s5.state[td].open and not any(e.data.get("about") in (mid, td) for e in eff_undo)
+    eff_reans = s5("decision.answered", dec_id, answer="Hold")
+    assert not any(e.kind == "run.start" and e.data["about"] in (mid, td) for e in eff_reans)
+    assert not runs_for(s5.state, mid) and len(runs_for(s5.state, td)) == 1
     assert dangling(s5.state) == [] and stalled(s5.state) == []
 
     # F. If a decision upstream of exp itself is undone after completion, exp/mid/cleanup all reopen cleanly.
@@ -1421,14 +1432,14 @@ async def test_multihop_teardown_exactly_once_across_restart_and_replay(
     assert Log(q_db).replay(rebuild=True) == q_live
 
 
-def test_sim_grade_stalled_catches_stuck_teardown_and_unscheduled_task_without_false_positives() -> None:
-    # 1. Pre-fix Review 114357 #5 stuck state: exp failed, mid wait=OWNER, cleanup wait=until(mid) w/ always_after=[exp]
+def test_sim_grade_stalled_retains_runnable_owner_wait_and_multihop_failed_prep_hands_off() -> None:
+    # 1. Unscheduled runnable task sitting at wait=OWNER with no live run is caught by stalled().
     story = setup_lane_story()
     story(
         "drive.started",
         "lane-a",
         drive={
-            "deliverable": "Stalled false negative check",
+            "deliverable": "Runnable owner-wait invariant check",
             "items": [
                 {
                     "id": "exp",
@@ -1444,25 +1455,17 @@ def test_sim_grade_stalled_catches_stuck_teardown_and_unscheduled_task_without_f
         },
     )
     n = story.state.seq
-    exp, mid, mid2, td = f"task-{n}.exp", f"task-{n}.mid", f"task-{n}.mid2", f"task-{n}.cleanup"
+    exp, mid, td = f"task-{n}.exp", f"task-{n}.mid", f"task-{n}.cleanup"
     story("run.ended", live_run(story.state, exp), outcome="failed")
-    # In the fixed state, cleanup is running and stalled() is [].
     assert stalled(story.state) == []
-    # Reconstruct pre-fix 2-hop and 3-hop stuck states (always_after=[exp] only, cleanup waiting on failed-blocked mid):
     td_run = live_run(story.state, td)
-    broken_2 = story.state.drop(td_run).put(
-        replace(story.state[td], wait=until(mid), needs={**story.state[td].needs, "always_after": [exp]})
-    )
-    broken_3 = story.state.drop(td_run).put(
-        replace(story.state[td], wait=until(mid2), needs={**story.state[td].needs, "always_after": [exp]})
-    )
-    assert stalled(broken_2) == [td] and stalled(broken_3) == [td]
-
-    # 2. Unscheduled runnable task sitting at wait=OWNER with no live run is caught by stalled().
     unsched = story.state.drop(td_run).put(replace(story.state[td], wait=OWNER))
     assert stalled(unsched) == [td]
+    # Non-runnable blocked task at wait=OWNER is NOT falsely flagged as stalled.
+    assert story.state[mid].open and story.state[mid].wait == OWNER
+    assert mid not in stalled(story.state)
 
-    # 3. No false positive when cleanup is blocked on an UNRELATED failed chain (other -> other2 -> cleanup).
+    # 2. Multi-hop unrelated failed chain (other -> other2 -> cleanup) hands off cleanup instead of stranding!
     s_unrel = setup_lane_story()
     s_unrel(
         "drive.started",
@@ -1479,16 +1482,30 @@ def test_sim_grade_stalled_catches_stuck_teardown_and_unscheduled_task_without_f
                 },
                 {"id": "other", "worker": "builder", "brief": "Other"},
                 {"id": "other2", "worker": "builder", "brief": "Other2", "after": ["other"]},
+                {"id": "normal", "worker": "builder", "brief": "Normal", "after": ["other2"]},
                 {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["exp", "other2"]},
             ],
         },
     )
     n2 = s_unrel.state.seq
-    exp2, other, other2, td2 = f"task-{n2}.exp", f"task-{n2}.other", f"task-{n2}.other2", f"task-{n2}.cleanup"
+    exp2, other, other2, normal, td2 = (
+        f"task-{n2}.exp",
+        f"task-{n2}.other",
+        f"task-{n2}.other2",
+        f"task-{n2}.normal",
+        f"task-{n2}.cleanup",
+    )
     s_unrel("run.ended", live_run(s_unrel.state, exp2), outcome="failed")
-    s_unrel("run.ended", live_run(s_unrel.state, other), outcome="failed")
-    assert s_unrel.state[td2].open and s_unrel.state[td2].wait == until(other2)
-    assert stalled(s_unrel.state) == []
+    eff_u = s_unrel("run.ended", live_run(s_unrel.state, other), outcome="failed")
+    assert not s_unrel.state[td2].open and s_unrel.state[td2].outcome == "handed_off"
+    assert not runs_for(s_unrel.state, td2)
+    ht2 = s_unrel.state[td2].needs["handoff"]
+    assert any(e.kind == "run.start" and e.data["about"] == ht2 for e in eff_u)
+    assert any(e.kind == "operator.tell" and td2 in e.data["text"] and other2 in e.data["text"] for e in eff_u)
+    s_unrel("run.ended", live_run(s_unrel.state, ht2), outcome="ok")
+    assert not s_unrel.state[ht2].open and s_unrel.state[ht2].outcome == "ok"
+    assert s_unrel.state[normal].open and s_unrel.state[normal].wait == until(other2)
+    assert dangling(s_unrel.state) == [] and stalled(s_unrel.state) == []
 
 
 @pytest.mark.parametrize("seed", range(25))
@@ -1539,3 +1556,817 @@ def test_property_multihop_teardown_never_stalls_and_runs_once(seed: int) -> Non
         assert stalled(story.state) == [], (seed, step_i, r.id)
     assert not story.state[td].open and story.state[td].outcome == "ok"
     assert len(runs_for(story.state, td)) == 1
+
+
+def test_review_117005_p1_undo_middle_decision_never_reruns_cleanup_or_mid_and_preserves_shared_creators() -> None:
+    # P1 core: creator succeeds, middle gated by decision succeeds, cleanup succeeds, undo middle decision then
+    # re-answer -> MUST NOT rerun cleanup or dispatch middle against destroyed VM.
+    s = setup_lane_story()
+    s("lane.asked", "lane-a", text="P1 core")
+    ask_id = f"ask-{s.state.seq}"
+    s("run.ended", s.state["lane-a"].run, outcome="ok")
+    s("decide", ask_id, doc=ASKED)
+    dec_mid = f"dec-{s.state.seq}"
+    s(
+        "drive.started",
+        ask_id,
+        drive={
+            "deliverable": "P1 undo middle after cleanup",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Create VM",
+                    "criteria": ["VM up"],
+                    "checks": [{"id": "c1", "command": "echo up"}],
+                    "resources": ["vm-1"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {
+                    "id": "mid",
+                    "worker": "builder",
+                    "brief": "Use VM",
+                    "after": ["exp", dec_mid],
+                    "criteria": ["Used"],
+                    "checks": [{"id": "m1", "command": "echo used"}],
+                },
+                {"id": "cleanup", "worker": "operator", "brief": "Destroy VM", "after": ["mid"]},
+            ],
+        },
+    )
+    n = s.state.seq
+    exp, exp_c, mid, mid_c, td = (
+        f"task-{n}.exp",
+        f"task-{n}.exp.check.c1",
+        f"task-{n}.mid",
+        f"task-{n}.mid.check.m1",
+        f"task-{n}.cleanup",
+    )
+    assert s.state[td].needs["creators"] == [exp]
+    assert set(s.state[td].needs["always_after"]) == {exp_c, mid_c}
+    s("decision.answered", dec_mid, answer="Merge")
+    s("run.ended", live_run(s.state, exp), outcome="ok")
+    s("run.ended", live_run(s.state, exp_c), outcome="ok")
+    s("run.ended", live_run(s.state, mid), outcome="ok")
+    s("run.ended", live_run(s.state, mid_c), outcome="ok")
+    s("run.ended", live_run(s.state, td), outcome="ok")
+    assert len(runs_for(s.state, mid)) == 1 and len(runs_for(s.state, td)) == 1
+
+    eff_undo = s("decision.undone", dec_mid)
+    assert not s.state[mid].open and not s.state[mid_c].open and not s.state[td].open
+    assert dec_mid in s.state[mid].needs.get("stale_upstreams", {})
+    assert not any(e.kind in ("run.start", "run.stop") and e.data.get("about") in (mid, mid_c, td) for e in eff_undo)
+
+    eff_reans = s("decision.answered", dec_mid, answer="Hold")
+    assert not any(e.kind == "run.start" and e.data["about"] in (mid, mid_c, td) for e in eff_reans)
+    assert len(runs_for(s.state, mid)) == 1 and len(runs_for(s.state, td)) == 1
+    assert dangling(s.state) == [] and stalled(s.state) == []
+
+    # P1b: undo middle decision WHILE cleanup is actively running -> does NOT stop cleanup or reopen mid.
+    s_run = setup_lane_story()
+    s_run("lane.asked", "lane-a", text="P1 during running cleanup")
+    ask2 = f"ask-{s_run.state.seq}"
+    s_run("run.ended", s_run.state["lane-a"].run, outcome="ok")
+    s_run("decide", ask2, doc=ASKED)
+    dec2 = f"dec-{s_run.state.seq}"
+    s_run("decide", ask2, doc=ASKED)
+    dec2_td = f"dec-{s_run.state.seq}"
+    s_run(
+        "drive.started",
+        ask2,
+        drive={
+            "deliverable": "P1 running cleanup",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp", dec2]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid", dec2_td]},
+            ],
+        },
+    )
+    n2 = s_run.state.seq
+    exp2, mid2, td2 = f"task-{n2}.exp", f"task-{n2}.mid", f"task-{n2}.cleanup"
+    s_run("decision.answered", dec2, answer="Merge")
+    s_run("decision.answered", dec2_td, answer="Merge")
+    s_run("run.ended", live_run(s_run.state, exp2), outcome="ok")
+    s_run("run.ended", live_run(s_run.state, mid2), outcome="ok")
+    td2_run = live_run(s_run.state, td2)
+    eff_u2 = s_run("decision.undone", dec2)
+    assert not s_run.state[mid2].open and s_run.state[td2_run].open
+    assert Effect("run.stop", {"run": td2_run}) not in eff_u2
+    # Undo dec2_td while td2_run is active (bumping td2's fence_seq), then undo dec2 again:
+    # mid2 MUST STILL stay closed because Gen 1 teardown already started (gen_seq stays 0)!
+    s_run("decision.undone", dec2_td)
+    s_run("decision.answered", dec2, answer="Hold")
+    s_run("decision.undone", dec2)
+    assert not s_run.state[mid2].open and len(runs_for(s_run.state, mid2)) == 1
+    s_run("run.ended", td2_run, outcome="stopped")
+    s_run("decision.answered", dec2_td, answer="Hold")
+    s_run("run.ended", live_run(s_run.state, td2), outcome="ok")
+    # Undoing dec2_td AFTER td2 completed MUST NOT reopen td2!
+    s_run("decision.undone", dec2_td)
+    assert not s_run.state[td2].open and len(runs_for(s_run.state, mid2)) == 1
+    s_run("decision.answered", dec2_td, answer="Merge")
+    assert not s_run.state[td2].open
+    assert dangling(s_run.state) == [] and stalled(s_run.state) == []
+
+    # P1c: undo middle decision BEFORE cleanup starts (sibling u2 still running, VM still alive) -> mid CAN reopen
+    # and run against the live VM, then cleanup runs ONCE after both finish.
+    s_live = setup_lane_story()
+    s_live("lane.asked", "lane-a", text="Undo while VM alive")
+    ask3 = f"ask-{s_live.state.seq}"
+    s_live("run.ended", s_live.state["lane-a"].run, outcome="ok")
+    s_live("decide", ask3, doc=ASKED)
+    dec3 = f"dec-{s_live.state.seq}"
+    s_live(
+        "drive.started",
+        ask3,
+        drive={
+            "deliverable": "Undo while sibling keeps VM alive",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "u1", "worker": "builder", "brief": "U1", "after": ["exp", dec3]},
+                {"id": "u2", "worker": "builder", "brief": "U2", "after": ["exp"]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["u1", "u2"]},
+            ],
+        },
+    )
+    n3 = s_live.state.seq
+    exp3, u1, u2, td3 = f"task-{n3}.exp", f"task-{n3}.u1", f"task-{n3}.u2", f"task-{n3}.cleanup"
+    s_live("decision.answered", dec3, answer="Merge")
+    s_live("run.ended", live_run(s_live.state, exp3), outcome="ok")
+    s_live("run.ended", live_run(s_live.state, u1), outcome="ok")
+    assert not runs_for(s_live.state, td3) and live_run(s_live.state, u2)
+    s_live("decision.undone", dec3)
+    assert s_live.state[u1].open and s_live.state[td3].open
+    s_live("run.ended", live_run(s_live.state, u2), outcome="ok")
+    assert not runs_for(s_live.state, td3)
+    s_live("decision.answered", dec3, answer="Hold")
+    s_live("run.ended", live_run(s_live.state, u1), outcome="ok")
+    s_live("run.ended", live_run(s_live.state, td3), outcome="ok")
+    assert len(runs_for(s_live.state, u1)) == 2 and len(runs_for(s_live.state, td3)) == 1
+    assert dangling(s_live.state) == [] and stalled(s_live.state) == []
+
+    # P1d: skipped open user after unrelated branch failure must NOT become runnable against destroyed VM on undo.
+    s_skip = setup_lane_story()
+    s_skip("lane.asked", "lane-a", text="Skipped open user")
+    ask4 = f"ask-{s_skip.state.seq}"
+    s_skip("run.ended", s_skip.state["lane-a"].run, outcome="ok")
+    s_skip("decide", ask4, doc=ASKED)
+    dec_o = f"dec-{s_skip.state.seq}"
+    s_skip(
+        "drive.started",
+        ask4,
+        drive={
+            "deliverable": "Skipped open user protection",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "other", "worker": "builder", "brief": "Other", "after": [dec_o]},
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp", "other"]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid"]},
+            ],
+        },
+    )
+    n4 = s_skip.state.seq
+    exp4, other4, mid4, td4 = f"task-{n4}.exp", f"task-{n4}.other", f"task-{n4}.mid", f"task-{n4}.cleanup"
+    s_skip("decision.answered", dec_o, answer="Merge")
+    s_skip("run.ended", live_run(s_skip.state, exp4), outcome="ok")
+    s_skip("run.ended", live_run(s_skip.state, other4), outcome="failed")
+    s_skip("run.ended", live_run(s_skip.state, td4), outcome="ok")
+    assert len(runs_for(s_skip.state, td4)) == 1 and not runs_for(s_skip.state, mid4)
+    s_skip("decision.undone", dec_o)
+    assert s_skip.state[other4].open and not s_skip.state[mid4].open and not s_skip.state[td4].open
+    s_skip("decision.answered", dec_o, answer="Hold")
+    s_skip("run.ended", live_run(s_skip.state, other4), outcome="ok")
+    assert not runs_for(s_skip.state, mid4) and len(runs_for(s_skip.state, td4)) == 1
+    assert dangling(s_skip.state) == [] and stalled(s_skip.state) == []
+
+    # Shared creators (exp1 gated by dec1, exp2 ungated) sharing one cleanup, plus join using both VMs.
+    s_sh = setup_lane_story()
+    s_sh("lane.asked", "lane-a", text="Shared creators")
+    ask5 = f"ask-{s_sh.state.seq}"
+    s_sh("run.ended", s_sh.state["lane-a"].run, outcome="ok")
+    s_sh("decide", ask5, doc=ASKED)
+    dec_e1 = f"dec-{s_sh.state.seq}"
+    s_sh("decide", ask5, doc=ASKED)
+    dec_m1 = f"dec-{s_sh.state.seq}"
+    s_sh(
+        "drive.started",
+        ask5,
+        drive={
+            "deliverable": "Shared teardown across two creators",
+            "items": [
+                {
+                    "id": "exp1",
+                    "worker": "builder",
+                    "brief": "Exp1",
+                    "after": [dec_e1],
+                    "resources": ["vm1"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {
+                    "id": "exp2",
+                    "worker": "builder",
+                    "brief": "Exp2",
+                    "resources": ["vm2"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid1", "worker": "builder", "brief": "Mid1", "after": ["exp1", dec_m1]},
+                {"id": "join", "worker": "builder", "brief": "Join", "after": ["exp1", "exp2"]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid1", "join"]},
+            ],
+        },
+    )
+    n5 = s_sh.state.seq
+    exp1, exp2, mid1, join, td5 = (
+        f"task-{n5}.exp1",
+        f"task-{n5}.exp2",
+        f"task-{n5}.mid1",
+        f"task-{n5}.join",
+        f"task-{n5}.cleanup",
+    )
+    assert s_sh.state[td5].needs["creators"] == [exp1, exp2]
+    s_sh("decision.answered", dec_e1, answer="Merge")
+    s_sh("decision.answered", dec_m1, answer="Merge")
+    s_sh("run.ended", live_run(s_sh.state, exp1), outcome="ok")
+    s_sh("run.ended", live_run(s_sh.state, exp2), outcome="ok")
+    s_sh("run.ended", live_run(s_sh.state, mid1), outcome="ok")
+    s_sh("run.ended", live_run(s_sh.state, join), outcome="ok")
+    s_sh("run.ended", live_run(s_sh.state, td5), outcome="ok")
+    # Undo dec_m1 (middle only) -> neither mid1 nor cleanup reopens!
+    s_sh("decision.undone", dec_m1)
+    assert not s_sh.state[mid1].open and not s_sh.state[td5].open
+    s_sh("decision.answered", dec_m1, answer="Hold")
+    assert len(runs_for(s_sh.state, mid1)) == 1 and len(runs_for(s_sh.state, td5)) == 1
+    # Undo dec_e1 (creator exp1) -> exp1, mid1, cleanup reopen; exp2 stays closed; join stays closed (vm2 gone)!
+    s_sh("decision.undone", dec_e1)
+    assert s_sh.state[exp1].open and s_sh.state[mid1].open and s_sh.state[td5].open
+    assert not s_sh.state[exp2].open and not s_sh.state[join].open
+    s_sh("decision.answered", dec_e1, answer="Hold")
+    s_sh("run.ended", live_run(s_sh.state, exp1), outcome="ok")
+    s_sh("run.ended", live_run(s_sh.state, mid1), outcome="ok")
+    s_sh("run.ended", live_run(s_sh.state, td5), outcome="ok")
+    assert len(runs_for(s_sh.state, join)) == 1 and len(runs_for(s_sh.state, td5)) == 2
+    assert dangling(s_sh.state) == [] and stalled(s_sh.state) == []
+
+    # Creator rework after prior teardown (e.g. via kind revision adding failing check) reopens cleanup for new VM.
+    s_rw = setup_lane_story()
+    s_rw(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Creator rework after prior teardown",
+            "kinds": {
+                "exp_k": {
+                    "worker": "builder",
+                    "criteria": ["V1"],
+                    "checks": [{"id": "c1", "command": "echo v1"}],
+                    "max_rework": 1,
+                }
+            },
+            "items": [
+                {"id": "exp", "kind": "exp_k", "brief": "Exp", "resources": ["vm"], "teardown": {"item": "cleanup"}},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["exp"]},
+            ],
+        },
+    )
+    n6 = s_rw.state.seq
+    exp6, c1_6, td6 = f"task-{n6}.exp", f"task-{n6}.exp.check.c1", f"task-{n6}.cleanup"
+    s_rw("run.ended", live_run(s_rw.state, exp6), outcome="ok")
+    s_rw("run.ended", live_run(s_rw.state, c1_6), outcome="ok")
+    s_rw("run.ended", live_run(s_rw.state, td6), outcome="ok")
+    assert len(runs_for(s_rw.state, td6)) == 1
+    s_rw(
+        "kind.defined",
+        "lane-a",
+        name="exp_k",
+        checks=[{"id": "c1", "command": "echo v1"}, {"id": "c2", "command": "echo v2"}],
+    )
+    c2_6 = f"task-{n6}.exp.check.c2"
+    assert not s_rw.state[td6].open
+    # New check fails -> triggers creator rework (new VM!) -> cleanup MUST reopen and run once for Gen 2!
+    s_rw("run.ended", live_run(s_rw.state, c2_6), outcome="failed", result="v2 failed")
+    assert s_rw.state[exp6].open and s_rw.state[td6].open
+    s_rw("run.ended", live_run(s_rw.state, exp6), outcome="ok")
+    s_rw("run.ended", live_run(s_rw.state, c2_6), outcome="ok")
+    s_rw("run.ended", live_run(s_rw.state, td6), outcome="ok")
+    assert not s_rw.state[td6].open and len(runs_for(s_rw.state, td6)) == 2
+    assert dangling(s_rw.state) == [] and stalled(s_rw.state) == []
+
+
+def test_review_117005_p2_p3_surviving_cleanup_handoff_and_fenced_shutdown() -> None:
+    # P2a: withdrawn decision directly gating teardown (with checks on teardown) NEVER executes gated teardown;
+    # closes teardown + its checks as handed_off, dispatches surviving operator handoff + operator.tell.
+    s1 = setup_lane_story()
+    s1("lane.asked", "lane-a", text="P2 direct")
+    ask1 = f"ask-{s1.state.seq}"
+    s1("run.ended", s1.state["lane-a"].run, outcome="ok")
+    s1("decide", ask1, doc=ASKED)
+    dec_td = f"dec-{s1.state.seq}"
+    s1(
+        "drive.started",
+        ask1,
+        drive={
+            "deliverable": "P2 withdrawn decision directly gating teardown",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Create VM",
+                    "resources": [{"kind": "cloud-vm", "name": "box-p2"}],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid", "worker": "builder", "brief": "Use VM", "after": ["exp"]},
+                {
+                    "id": "cleanup",
+                    "worker": "operator",
+                    "brief": "Gated teardown",
+                    "after": ["mid", dec_td],
+                    "criteria": ["Verified"],
+                    "checks": [{"id": "v1", "command": "echo check"}],
+                },
+            ],
+        },
+    )
+    n1 = s1.state.seq
+    exp1, mid1, td1, td1_chk = (
+        f"task-{n1}.exp",
+        f"task-{n1}.mid",
+        f"task-{n1}.cleanup",
+        f"task-{n1}.cleanup.check.v1",
+    )
+    s1("run.ended", live_run(s1.state, exp1), outcome="ok")
+    s1("run.ended", live_run(s1.state, mid1), outcome="ok")
+    assert s1.state[td1].open and s1.state[td1].wait == until(dec_td) and not runs_for(s1.state, td1)
+
+    eff_wd = s1("say", ask1, doc={"blocks": [{"kind": "text", "text": "Withdraw teardown gate."}]}, withdraws=dec_td)
+    assert not s1.state[td1].open and s1.state[td1].outcome == "handed_off"
+    assert not s1.state[td1_chk].open and s1.state[td1_chk].outcome == "handed_off"
+    assert not runs_for(s1.state, td1) and not runs_for(s1.state, td1_chk)
+    ht1 = s1.state[td1].needs["handoff"]
+    assert s1.state[ht1].open and s1.state[ht1].role == "operator"
+    assert s1.state[ht1].needs["blocked_by"] == {dec_td: "withdrawn"}
+    assert s1.state[ht1].needs["resources"] == ["box-p2"]
+    assert any(e.kind == "run.start" and e.data["about"] == ht1 for e in eff_wd)
+    assert any(e.kind == "operator.tell" and td1 in e.data["text"] and "box-p2" in e.data["text"] for e in eff_wd)
+    s1("run.ended", live_run(s1.state, ht1), outcome="ok")
+    assert not s1.state[ht1].open and s1.state[ht1].outcome == "ok" and len(runs_for(s1.state, ht1)) == 1
+    assert dangling(s1.state) == [] and stalled(s1.state) == []
+
+    # P2b: withdrawal while live resource user is running (fenced shutdown) -> NO handoff until fenced run exits!
+    s2 = setup_lane_story()
+    s2("lane.asked", "lane-a", text="P2 fenced shutdown")
+    ask2 = f"ask-{s2.state.seq}"
+    s2("run.ended", s2.state["lane-a"].run, outcome="ok")
+    s2("decide", ask2, doc=ASKED)
+    dec2 = f"dec-{s2.state.seq}"
+    s2(
+        "drive.started",
+        ask2,
+        drive={
+            "deliverable": "P2 fenced shutdown",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp", dec2]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid", dec2]},
+            ],
+        },
+    )
+    n2 = s2.state.seq
+    exp2, mid2, td2 = f"task-{n2}.exp", f"task-{n2}.mid", f"task-{n2}.cleanup"
+    s2("decision.answered", dec2, answer="Merge")
+    s2("run.ended", live_run(s2.state, exp2), outcome="ok")
+    mid2_run = live_run(s2.state, mid2)
+    eff_f = s2("say", ask2, doc={"blocks": [{"kind": "text", "text": "Abort."}]}, withdraws=dec2)
+    assert Effect("run.stop", {"run": mid2_run}) in eff_f
+    assert s2.state[td2].open and s2.state[td2].wait == until(mid2)
+    assert "handoff" not in s2.state[td2].needs and not runs_for(s2.state, td2)
+    assert dangling(s2.state) == [] and stalled(s2.state) == []
+
+    eff_done = s2("run.ended", mid2_run, outcome="stopped", result="stopped")
+    assert not s2.state[td2].open and s2.state[td2].outcome == "handed_off" and not runs_for(s2.state, td2)
+    ht2 = s2.state[td2].needs["handoff"]
+    assert any(e.kind == "run.start" and e.data["about"] == ht2 for e in eff_done)
+    s2("run.ended", live_run(s2.state, ht2), outcome="ok")
+    assert len(runs_for(s2.state, ht2)) == 1 and not runs_for(s2.state, td2)
+    assert dangling(s2.state) == [] and stalled(s2.state) == []
+
+    # P2c: withdrawal does NOT reopen an already-cancelled teardown or cancelled mid task.
+    s3 = setup_lane_story()
+    s3("lane.asked", "lane-a", text="Withdrawal after cancel")
+    ask3 = f"ask-{s3.state.seq}"
+    s3("run.ended", s3.state["lane-a"].run, outcome="ok")
+    s3("decide", ask3, doc=ASKED)
+    dec3 = f"dec-{s3.state.seq}"
+    s3(
+        "drive.started",
+        ask3,
+        drive={
+            "deliverable": "No reopen cancelled on withdraw",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp", dec3]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid", dec3]},
+            ],
+        },
+    )
+    n3 = s3.state.seq
+    exp3, mid3, td3 = f"task-{n3}.exp", f"task-{n3}.mid", f"task-{n3}.cleanup"
+    s3("run.ended", live_run(s3.state, exp3), outcome="ok")
+    s3("task.stopped", mid3, why="cancelled mid")
+    s3("task.stopped", td3, why="cancelled td")
+    eff_c = s3("say", ask3, doc={"blocks": [{"kind": "text", "text": "Drop."}]}, withdraws=dec3)
+    assert not s3.state[mid3].open and s3.state[mid3].outcome == "stopped"
+    assert not s3.state[td3].open and s3.state[td3].outcome == "stopped"
+    assert "handoff" not in s3.state[td3].needs
+    assert not any(e.kind == "run.start" and e.data["role"] != "owner" for e in eff_c)
+    assert dangling(s3.state) == [] and stalled(s3.state) == []
+
+    # P2d: surviving teardown.owner lane receives handoff task; stopped owner falls back to live lane + operator@ccu.
+    s4 = setup_lane_story()
+    s4("lane.configured", "lane-ops", channel="C2")
+    s4("lane.asked", "lane-a", text="Named surviving owner")
+    ask4 = f"ask-{s4.state.seq}"
+    s4("run.ended", s4.state["lane-a"].run, outcome="ok")
+    s4("decide", ask4, doc=ASKED)
+    dec4 = f"dec-{s4.state.seq}"
+    s4(
+        "drive.started",
+        ask4,
+        drive={
+            "deliverable": "Handoff to surviving owner lane",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm-ops"],
+                    "teardown": {"item": "cleanup", "owner": "lane-ops"},
+                },
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["exp", dec4]},
+            ],
+        },
+    )
+    n4 = s4.state.seq
+    exp4, td4 = f"task-{n4}.exp", f"task-{n4}.cleanup"
+    s4("run.ended", live_run(s4.state, exp4), outcome="ok")
+    eff_ow = s4("say", ask4, doc={"blocks": [{"kind": "text", "text": "Withdraw."}]}, withdraws=dec4)
+    ht4 = s4.state[td4].needs["handoff"]
+    assert s4.state[ht4].lane == "lane-ops" and s4.state[ht4].role == "operator"
+    assert any(e.kind == "run.start" and e.data["about"] == ht4 and e.data["lane"] == "lane-ops" for e in eff_ow)
+    assert any(e.kind == "operator.tell" and e.data["lane"] == "lane-ops" and "to" not in e.data for e in eff_ow)
+    s4("run.ended", live_run(s4.state, ht4), outcome="ok")
+    assert dangling(s4.state) == [] and stalled(s4.state) == []
+
+    # Stopped named owner falls back to live lane + operator@ccu (never sends --to a stopped lane),
+    # and shared creators wait for ALL live creators before handing off with both creators/resources listed.
+    s4b = setup_lane_story()
+    s4b("lane.configured", "lane-dead", channel="C9")
+    s4b("lane.stopped", "lane-dead", why="retired")
+    s4b(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Shared creators P3 + stopped owner fallback",
+            "items": [
+                {
+                    "id": "exp1",
+                    "worker": "builder",
+                    "brief": "Exp1",
+                    "resources": ["vm-a"],
+                    "teardown": {"item": "cleanup", "owner": "lane-dead"},
+                },
+                {
+                    "id": "exp2",
+                    "worker": "builder",
+                    "brief": "Exp2",
+                    "resources": ["vm-b"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "prep", "worker": "builder", "brief": "Prep"},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["exp1", "exp2", "prep"]},
+            ],
+        },
+    )
+    n4b = s4b.state.seq
+    exp4a, exp4b, prep4b, td4b = f"task-{n4b}.exp1", f"task-{n4b}.exp2", f"task-{n4b}.prep", f"task-{n4b}.cleanup"
+    s4b("run.ended", live_run(s4b.state, exp4a), outcome="failed")
+    s4b("run.ended", live_run(s4b.state, prep4b), outcome="failed")
+    # exp2 is STILL RUNNING -> NO early handoff!
+    assert s4b.state[td4b].open and s4b.state[td4b].wait == until(exp4b) and "handoff" not in s4b.state[td4b].needs
+    eff_sh = s4b("run.ended", live_run(s4b.state, exp4b), outcome="ok")
+    ht4b = s4b.state[td4b].needs["handoff"]
+    assert s4b.state[ht4b].lane == "lane-a" and "handoff_owner" not in s4b.state[ht4b].needs
+    assert s4b.state[ht4b].needs["creators"] == [exp4a, exp4b]
+    assert s4b.state[ht4b].needs["resources"] == ["vm-a", "vm-b"]
+    assert any(e.kind == "operator.tell" and "to" not in e.data and td4b in e.data["text"] for e in eff_sh)
+    s4b("run.ended", live_run(s4b.state, ht4b), outcome="ok")
+    assert not runs_for(s4b.state, td4b)
+    assert dangling(s4b.state) == [] and stalled(s4b.state) == []
+
+    # P2e: Gen 1 handoff followed by creator undo -> Gen 2 gets its own distinct handoff without disturbing Gen 1!
+    s5 = setup_lane_story()
+    s5("lane.asked", "lane-a", text="Two gen handoff")
+    ask5 = f"ask-{s5.state.seq}"
+    s5("run.ended", s5.state["lane-a"].run, outcome="ok")
+    s5("decide", ask5, doc=ASKED)
+    dec_e = f"dec-{s5.state.seq}"
+    s5("decide", ask5, doc=ASKED)
+    dec_t = f"dec-{s5.state.seq}"
+    s5(
+        "drive.started",
+        ask5,
+        drive={
+            "deliverable": "Two generation handoffs",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "after": [dec_e],
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp"]},
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid", dec_t]},
+            ],
+        },
+    )
+    n5 = s5.state.seq
+    exp5, mid5, td5 = f"task-{n5}.exp", f"task-{n5}.mid", f"task-{n5}.cleanup"
+    s5("decision.answered", dec_e, answer="Merge")
+    s5("run.ended", live_run(s5.state, exp5), outcome="ok")
+    s5("run.ended", live_run(s5.state, mid5), outcome="ok")
+    s5("say", ask5, doc={"blocks": [{"kind": "text", "text": "Withdraw gate."}]}, withdraws=dec_t)
+    ht5_1 = s5.state[td5].needs["handoff"]
+    s5("run.ended", live_run(s5.state, ht5_1), outcome="ok")
+    s5("decision.undone", dec_e)
+    assert s5.state[exp5].open and s5.state[mid5].open and s5.state[td5].open
+    assert "handoff" not in s5.state[td5].needs
+    assert not s5.state[ht5_1].open and s5.state[ht5_1].outcome == "ok"
+    s5("decision.answered", dec_e, answer="Hold")
+    s5("run.ended", live_run(s5.state, exp5), outcome="ok")
+    eff_g2 = s5("run.ended", live_run(s5.state, mid5), outcome="ok")
+    ht5_2 = s5.state[td5].needs["handoff"]
+    assert ht5_2 != ht5_1 and any(e.kind == "run.start" and e.data["about"] == ht5_2 for e in eff_g2)
+    s5("run.ended", live_run(s5.state, ht5_2), outcome="ok")
+    assert not runs_for(s5.state, td5)
+    assert dangling(s5.state) == [] and stalled(s5.state) == []
+
+    # P3a: prep fails BEFORE mid finishes -> cleanup waits on mid (NO early handoff), then hands off when mid exits!
+    # P3b: prep with rework remaining -> NO early handoff during prep rework; hands off only on exhaustion!
+    s6 = setup_lane_story()
+    s6(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "P3 prep fails early and prep rework",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Exp",
+                    "resources": ["vm"],
+                    "teardown": {"item": "cleanup"},
+                },
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp"]},
+                {
+                    "id": "prep",
+                    "worker": "builder",
+                    "brief": "Prep",
+                    "criteria": ["Prep ok"],
+                    "checks": [{"id": "p1", "command": "echo prep"}],
+                    "max_rework": 1,
+                },
+                {"id": "cleanup", "worker": "operator", "brief": "TD", "after": ["mid", "prep"]},
+            ],
+        },
+    )
+    n6 = s6.state.seq
+    exp6, mid6, prep6, prep6_c, td6 = (
+        f"task-{n6}.exp",
+        f"task-{n6}.mid",
+        f"task-{n6}.prep",
+        f"task-{n6}.prep.check.p1",
+        f"task-{n6}.cleanup",
+    )
+    s6("run.ended", live_run(s6.state, exp6), outcome="ok")
+    assert live_run(s6.state, mid6)
+    s6("run.ended", live_run(s6.state, prep6), outcome="ok")
+    # First prep check failure triggers rework -> NO handoff yet!
+    s6("run.ended", live_run(s6.state, prep6_c), outcome="failed")
+    assert s6.state[prep6].open and s6.state[td6].open and "handoff" not in s6.state[td6].needs
+    # Second prep check failure exhausts rework while mid is STILL RUNNING -> cleanup waits on mid (NO early handoff)!
+    s6("run.ended", live_run(s6.state, prep6), outcome="ok")
+    s6("run.ended", live_run(s6.state, prep6_c), outcome="failed")
+    assert s6.state[prep6_c].outcome == "rejected"
+    assert s6.state[td6].open and s6.state[td6].wait == until(mid6) and "handoff" not in s6.state[td6].needs
+    assert dangling(s6.state) == [] and stalled(s6.state) == []
+    # Now mid finishes -> handoff triggers immediately!
+    eff_p3b = s6("run.ended", live_run(s6.state, mid6), outcome="ok")
+    assert not s6.state[td6].open and s6.state[td6].outcome == "handed_off" and not runs_for(s6.state, td6)
+    ht6 = s6.state[td6].needs["handoff"]
+    assert any(e.kind == "run.start" and e.data["about"] == ht6 for e in eff_p3b)
+    s6("run.ended", live_run(s6.state, ht6), outcome="ok")
+    assert len(runs_for(s6.state, ht6)) == 1
+    assert dangling(s6.state) == [] and stalled(s6.state) == []
+
+
+@pytest.mark.anyio
+async def test_review_117005_handoff_saturated_pool_restart_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr(run, "SENT", {})
+    db = tmp_path / "handoff-replay.db"
+    ev_log, st = Log(db), State()
+    st, _ = ev_log.append(st, 1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 3, "job_caps": 3})
+    st, _ = ev_log.append(st, 2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    st, _ = ev_log.append(
+        st,
+        3.0,
+        "drive.started",
+        "lane-a",
+        {
+            "drive": {
+                "deliverable": "Handoff restart/replay parity",
+                "items": [
+                    {"id": "exp", "worker": "builder", "brief": "Exp", "resources": ["vm"], "teardown": {"item": "td"}},
+                    {"id": "prep", "worker": "builder", "brief": "Prep"},
+                    {"id": "busy", "worker": "builder", "brief": "Busy"},
+                    {"id": "td", "worker": "operator", "brief": "TD", "after": ["exp", "prep"]},
+                ],
+            }
+        },
+    )
+    n = st.seq
+    exp, prep, busy, td = f"task-{n}.exp", f"task-{n}.prep", f"task-{n}.busy", f"task-{n}.td"
+    st, _ = ev_log.append(st, 4.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 1, "job_caps": 1})
+    st, _ = ev_log.append(st, 5.0, "run.ended", live_run(st, exp), {"outcome": "ok"})
+    st, out = ev_log.append(st, 6.0, "run.ended", live_run(st, prep), {"outcome": "failed"})
+    busy_run = live_run(st, busy)
+    ht = st[td].needs["handoff"]
+    assert not st[td].open and st[td].outcome == "handed_off" and not runs_for(st, td)
+    assert st[ht].open and st[ht].wait == until(busy_run) and not runs_for(st, ht)
+    assert any(e.kind == "operator.tell" and td in e.data["text"] for _, e in out)
+    assert dangling(st) == [] and stalled(st) == []
+    ev_log.db.execute("delete from outbox")
+    ev_log.db.close()
+
+    starts: list[str] = []
+
+    async def cap_start(id: str, effect: Effect, s: State) -> Outcome:
+        starts.append(effect.data["about"])
+        return "run.started", effect.data["run"], {"host": "sim", "stream": f"/s/{id}.jsonl"}
+
+    async def noop(id: str, effect: Effect, s: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.check run.follow host.release title operator.tell".split(), noop) | {
+        "run.start": cap_start
+    }
+    d = Daemon(Log(db), execs, now=lambda: 20.0)
+    try:
+        d.started()
+        d.resume()
+        await asyncio.sleep(0.05)
+        assert starts == []
+        d.submit("run.ended", busy_run, {"outcome": "ok"})
+        await asyncio.sleep(0.05)
+        assert starts == [ht]
+        d.submit("run.ended", live_run(d.state, ht), {"outcome": "ok"})
+        assert not d.state[ht].open and d.state[ht].outcome == "ok" and len(runs_for(d.state, ht)) == 1
+        assert not runs_for(d.state, td)
+        assert dangling(d.state) == [] and stalled(d.state) == []
+        live_state = d.state
+    finally:
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("must not refold")))
+        assert Log(db).replay() == live_state
+    assert Log(db).replay(rebuild=True) == live_state
+
+
+@pytest.mark.parametrize("seed", range(50))
+def test_property_review_117005_gated_teardown_p1_p2_p3(seed: int) -> None:
+    rng = Random(seed)
+    story = setup_lane_story(caps=2, job_caps=2)
+    story("lane.asked", "lane-a", text="Prop gated teardown")
+    ask_id = f"ask-{story.state.seq}"
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
+    story("decide", ask_id, doc=ASKED)
+    dec_mid = f"dec-{story.state.seq}"
+    story("decide", ask_id, doc=ASKED)
+    dec_td = f"dec-{story.state.seq}"
+    story(
+        "drive.started",
+        ask_id,
+        drive={
+            "deliverable": "Property gated teardown P1-P3",
+            "items": [
+                {"id": "exp", "worker": "builder", "brief": "Exp", "resources": ["vm"], "teardown": {"item": "td"}},
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["exp", dec_mid]},
+                {"id": "prep", "worker": "builder", "brief": "Prep"},
+                {"id": "td", "worker": "operator", "brief": "TD", "after": ["mid", "prep", dec_td]},
+            ],
+        },
+    )
+    n = story.state.seq
+    mid, prep, td = f"task-{n}.mid", f"task-{n}.prep", f"task-{n}.td"
+    td_closed_mid_runs: int | None = None
+    for step_i in range(60):
+        moves: list[tuple[str, str, dict[str, Any]]] = []
+        for r in story.state.live(Run):
+            if r.held is None:
+                out = (
+                    "ok"
+                    if r.role == "owner" or r.about == td or r.about.startswith(f"{td}.handoff")
+                    else rng.choice(["ok", "failed", "stopped"])
+                )
+                moves.append(("run.ended", r.id, {"outcome": out}))
+        for did in (dec_mid, dec_td):
+            d = story.state[did]
+            if d.open:
+                moves.append(("decision.answered", did, {"answer": "Merge"}))
+                moves.append(
+                    ("say", ask_id, {"doc": {"blocks": [{"kind": "text", "text": "Drop."}]}, "withdraws": did})
+                )
+            elif d.answer is not None and d.closed is None:
+                moves.append(("decision.undone", did, {}))
+        if not moves:
+            break
+        k, s, d = rng.choice(moves)
+        story(k, s, **d)
+        assert dangling(story.state) == [], (seed, step_i, k, s)
+        assert stalled(story.state) == [], (seed, step_i, k, s)
+        # Gated td NEVER runs when dec_td is withdrawn or prep closed non-ok!
+        if story.state[dec_td].closed is not None or (not story.state[prep].open and story.state[prep].outcome != "ok"):
+            assert not any(
+                r.about == td and r.open and not hosts.run_fenced(story.state, r) for r in story.state.live(Run)
+            )
+        # Once teardown starts or closes, mid must NEVER dispatch again (no new creator generation here)!
+        if (
+            any(r.about == td and r.held is None and (r.open or r.outcome != "unstarted") for r in story.state.of(Run))
+            or not story.state[td].open
+        ):
+            if td_closed_mid_runs is None:
+                td_closed_mid_runs = len(runs_for(story.state, mid))
+            else:
+                assert len(runs_for(story.state, mid)) == td_closed_mid_runs
+        if not story.state[td].open:
+            assert not story.state[td].open
+    # Drain any remaining open decisions / live runs so cleanup MUST complete via either td or handoff!
+    for did in (dec_mid, dec_td):
+        if story.state[did].open:
+            story("decision.answered", did, answer="Merge")
+    for _ in range(30):
+        live = [r for r in story.state.live(Run) if r.held is None]
+        if not live:
+            break
+        story("run.ended", live[0].id, outcome="ok")
+        assert dangling(story.state) == [] and stalled(story.state) == []
+    assert not story.state[td].open
+    if story.state[td].outcome == "handed_off":
+        ht = story.state[td].needs["handoff"]
+        assert not story.state[ht].open and story.state[ht].outcome == "ok" and len(runs_for(story.state, ht)) == 1
+        assert not [r for r in runs_for(story.state, td) if not hosts.run_fenced(story.state, r)]
+    else:
+        assert story.state[td].outcome == "ok"
+        assert len([r for r in runs_for(story.state, td) if not hosts.run_fenced(story.state, r)]) == 1
