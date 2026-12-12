@@ -156,7 +156,7 @@ def decision_row(state: State, d: Decision, at: float, posts: Mapping[str, Seque
     row |= {"title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
     row |= {"undo_until": undo_until(state, d.id), "status": "waiting on you" if live else "done"}
     closed = {"closed": c} if (c := pages.closed_line(state, d, at, posts)) else {}
-    return row | closed | {"options": options(d)}
+    return row | closed | {"options": pages.option_labels(d)}
 
 
 def replaced(state: State, id: str, log: Log | None) -> str:
@@ -391,14 +391,15 @@ def item(
     project = project_name(state, ask, names) if ask else names.get(decision.lane)
     out |= {"project": project, "change": change.id if change else None}
     out |= {"priorities": list(ask.priorities) if ask else [], "blocks": len(unlocks), "unlocks": unlocks}
+    out["options"] = pages.option_labels(decision)
     if busy:
-        return out | {"why": "Being answered: it ranks lower until the reply comes back", "options": options(decision)}
+        return out | {"why": "Being answered: it ranks lower until the reply comes back"}
     named = [names[p] for p in ask.priorities if p in names and state[p].rank == 1] if level == 1 and ask else []
     labels = [f"“{u['title']}”" for u in unlocks]
     tail = "" if len(labels) < 2 else f" and {labels[1] if len(labels) == 2 else f'{len(labels) - 1} more'}"
     holds = f"holds up {labels[0]}{tail}" if labels else "holds nothing else up"
     why = " · ".join(filter(None, [f"Priority: {', '.join(named)}" if named else RANKS[level], holds]))
-    return out | {"why": why, "options": options(decision)}
+    return out | {"why": why}
 
 
 def title(doc: Mapping[str, Any]) -> str:
@@ -406,11 +407,6 @@ def title(doc: Mapping[str, Any]) -> str:
         return doc["title"]
     first = next((t for b in doc.get("blocks", ()) if (t := b.get("text") or b.get("happened") or "").strip()), "")
     return REF.sub(r"\2", first).strip().splitlines()[0] if first else ""
-
-
-def options(decision: Decision) -> list[str]:
-    block = next((b for b in decision.doc.get("blocks", ()) if b.get("kind") == "options"), {})
-    return [o["label"] for o in block.get("options", ())]
 
 
 def href(state: State, target: str) -> str:
@@ -617,11 +613,7 @@ class Web:
         state, cursor = self.daemon.state, before or self.daemon.state.seq + 1
         names, full = lane_names(state), False
         rows: dict[str | int, dict[str, Any]] = {}
-        while len(rows) < PAGE:
-            chunk = self.daemon.log.page(MOMENTS, after, cursor, PAGE)
-            if not chunk:
-                full = False
-                break
+        while len(rows) < PAGE and (chunk := self.daemon.log.page(MOMENTS, after, cursor, PAGE)):
             cursor, full = chunk[0].seq, len(chunk) == PAGE
             for e in reversed(chunk):
                 if (m := moment(e, state, names)) is not None:
@@ -808,7 +800,7 @@ class Web:
 
 def pressed(decision: Decision, key: str, head: str | None) -> Outcome:
     """What a hotkey on an item in focus does: `a` approves a PR, a digit picks that option, `u` undoes."""
-    labels = options(decision)
+    labels = pages.option_labels(decision)
     match key:
         case "a" if isinstance(decision, Approval):
             return "decision.answered", decision.id, {"answer": APPROVE, "source": "web", "head": head}

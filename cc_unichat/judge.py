@@ -24,7 +24,7 @@ from .changes import Approval, Change
 from .doc import Doc, clean_title, title_rules, usable_title
 from .effects import Outcome, executor, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, dashboard, until
-from .pages import Page, answered_card, page_title, run_titled
+from .pages import Page, answered_card, option_labels, page_title, run_titled
 from .reduce import AFTER, MAIN, Result, on, owning, unanswered
 from .speak import flat, problems
 
@@ -225,8 +225,7 @@ def advice(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Quest
         ids = () if isinstance(about, Task) else (about.id.removeprefix("page-"), about.about)
         card = next((s for k in ids if isinstance(s := state.subjects.get(k), Decision)), None)
         ask = owning(state, about.ask if isinstance(about, Task) else (card.ask if card and card.ask else about.about))
-        head = {} if isinstance(about, Task) else about.head or {}
-        drawn = about.brief if isinstance(about, Task) else {"title": about.title, **head, "blocks": list(about.blocks)}
+        drawn = about.brief if isinstance(about, Task) else about.doc
         told = {"post": drawn, "wrote": [ask.words] if ask else [], "owner": data.get("owner", [])}
         return told | ({"card": card.doc} if card else {}), {"note": ADVICE}
     ask = owning(state, about.about)
@@ -248,17 +247,14 @@ def title_digest(body: str) -> str:
 TITLE_DIGEST = title_digest(config.text("voice/titles.md").strip())
 
 
-def labels(decision: Decision) -> list[str]:
-    return [o["label"] for b in decision.doc.get("blocks", ()) for o in b.get("options", ())]
-
-
 def picked(s: State, d: Mapping[str, Any], a: Answers) -> dict[str, Any]:
-    return {"answer": (c := s[d["about"]]).answer, "picked": [lb for n, lb in enumerate(labels(c)) if a.get(str(n))]}
+    c = s[d["about"]]
+    return {"answer": c.answer, "picked": [lb for n, lb in enumerate(option_labels(c)) if a.get(str(n))]}
 
 
 @question("picks", picked)
 def picks(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
-    c, opts = (card := state[data["about"]]), dict(enumerate(labels(card)))
+    c, opts = (card := state[data["about"]]), dict(enumerate(option_labels(card)))
     ask = "`answer` is the owner's own words answering `card`. Does it pick `options.{}`, alone or with others?"
     yes = "It picks that option, alone or combined with another."
     no = "It names a different option, or an answer of their own that no option names."
