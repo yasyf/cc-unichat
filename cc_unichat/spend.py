@@ -256,7 +256,7 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
             state, told = tell(state, event, run, key, day)
             released += told
     effects = [*(e for e in effects if e.kind != "run.start" or e.data["run"] not in stopping), *released]
-    for r in [r for r in state.live(Raise) if r.day == day] if reopened or touched else ():
+    for r in [r for r in state.live(Raise) if r.day == day] if reopened or touched or (fresh.keys() & stopping) else ():
         if (doc := raise_doc(state, r.key, event.at, r.amount, r.label)) != r.doc:
             state, more = reduce.redraw(state.put(replace(r, doc=doc)), event, r.id, doc)
             effects = [*(e for e in effects if e not in more), *more]

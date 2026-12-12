@@ -200,17 +200,17 @@ def addressed(
 
 
 def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None = None) -> Result:
-    sub, live, pend = state.subjects.get(about), [], []
-    for p in state.of(Post):
-        if p.about != about or p.draft or p.gone or not (p.ref or (p.open and not p.folded)):
-            continue
+    effects, sub = [], state.subjects.get(about)
+    for p in [p for p in state.of(Post) if p.about == about and not (p.draft or p.gone) and (p.ref or not p.folded)]:
         if doc is not None:
             if isinstance(sub, Decision) and not is_card(p, sub):
                 continue
             tail = [b for b in p.doc["blocks"] if b.get("kind") == "status"]
             p = replace(p, doc={**doc, "blocks": [*doc["blocks"], *tail]})
-        (live if p.ref else pend).append(p)
-    return sync_posts(state.put(*pend) if pend else state, event, live)
+        send = doc is None or (bool(p.ref) and not p.where.startswith(WEB))
+        state, more = publish(state, event, p) if send else (state.put(p) if p.ref or p.open else state, [])
+        effects += more
+    return state, effects
 
 
 def replace_card(state: State, event: Event, dec: Decision, doc: Mapping[str, Any]) -> Result:
