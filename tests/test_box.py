@@ -10,7 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import run
-from cc_unichat.changes import identities
+from cc_unichat.changes import PRE_PUSH, identities, push_guard
 from cc_unichat.cli import main
 from cc_unichat.model import Event, State
 from cc_unichat.reduce import reduce
@@ -96,6 +96,21 @@ def test_a_box_push_refuses_history_the_remotes_default_branch_never_held(
     landed = ["git", "-C", "remote.git", "rev-parse", "-q", "--verify", "feat"]
     held = subprocess.run(landed, cwd=tmp_path, env=env, capture_output=True).returncode == 0
     assert (pushed.returncode != 0, "ccu: refusing to push" in pushed.stderr, held) == (refused, refused, not refused)
+
+
+def test_push_guard_writes_once_refreshes_stale_and_preserves_prior_git_config_parameters(tmp_path: Path) -> None:
+    home = tmp_path / "ccu's home"
+    params = push_guard(home, prior="'user.name'='Ada'")
+    script = home / "pre-push"
+    assert script.is_file() and script.stat().st_mode & 0o100 and script.read_text() == PRE_PUSH
+    assert params.startswith("'user.name'='Ada' 'hook.ccu-history.event'='pre-push' ")
+    inode = script.stat().st_ino
+    assert push_guard(home) == push_guard(home) and script.stat().st_ino == inode
+    script.write_text("#!/bin/sh\nexit 0\n")
+    script.chmod(0o644)
+    push_guard(home)
+    assert script.read_text() == PRE_PUSH and script.stat().st_mode & 0o100
+    assert list(home.iterdir()) == [script]
 
 
 class Reply:
