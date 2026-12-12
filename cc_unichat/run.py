@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import tomllib
 import uuid
@@ -27,7 +28,7 @@ from typing import Any, BinaryIO
 import httpx
 
 from . import codex, config, context, effects, hosts, reduce, spend
-from .changes import CHANGE_ID, REPOS, Approval, Change, identities, push_guard, repo, spawned
+from .changes import CHANGE_ID, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
@@ -50,6 +51,8 @@ LANE_QUIET = frozenset({"pending", "held", "run", "wait", "asks"})
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
 ROW_FIELDS = tuple("id kind role status outcome title words supersedes head ready queued checks".split())
 PLUGIN = Path(__file__).with_name("plugin")
+MAC_GIT, GUARD_TIMEOUT = "/usr/bin/git", 10.0
+GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
 Spool = tuple[dict[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None]
 
 
@@ -295,18 +298,51 @@ async def remember_secrets(*, fresh: bool = False) -> list[str]:
     return missing
 
 
-async def inherited_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+async def verify_push_guard(env: Mapping[str, str], home: Path) -> None:
+    script = home.resolve() / "pre-push"
+    if not (script.is_file() and os.access(script, os.R_OK | os.X_OK) and script.read_bytes() == PRE_PUSH.encode()):
+        raise RuntimeError("push guard inactive: pre-push hook script is missing or not executable")
+    if not (path_git := shutil.which("git", path=env.get("PATH", os.defpath))):
+        raise RuntimeError(f"push guard failed: no git found on launch PATH; {GUARD_HINT}")
+    mac = sys.platform == "darwin" and bool(MAC_GIT) and Path(MAC_GIT).exists()
+    gits = [path_git, *([MAC_GIT] if mac and os.path.realpath(path_git) != os.path.realpath(MAC_GIT) else ())]
+    clean = {k: v for k, v in env.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}
+    checks = (("hook", "list", "--show-scope", "pre-push"), ("config", "--get", "hook.ccu-history.command"))
+    with tempfile.TemporaryDirectory(prefix="ccu-git-guard-") as tmp:
+        (probe := Path(tmp)).joinpath("HEAD").write_text("ref: refs/heads/main\n")
+        for sub in ("objects", "refs"):
+            (probe / sub).mkdir()
+        for git_bin in gits:
+            try:
+                (code, out), (cc, cmd) = [
+                    await asyncio.wait_for(spawned(git_bin, "--git-dir", str(probe), *a, env=clean), GUARD_TIMEOUT)
+                    for a in checks
+                ]
+            except (OSError, TimeoutError, UnicodeError) as error:
+                raise RuntimeError(f"push guard failed for {git_bin} ({type(error).__name__}); {GUARD_HINT}") from None
+            if code != 0 or "command\tccu-history" not in out.splitlines():
+                why = f"exit {code}" if code else "disabled" if "disabled\tccu-history" in out else "inactive"
+                raise RuntimeError(f"push guard failed for {git_bin} ({why}); {GUARD_HINT}")
+            if cc != 0 or cmd.rstrip("\r\n") != shlex.quote(str(script)):
+                raise RuntimeError(f"push guard failed for {git_bin} (hook.ccu-history.command mismatch); {GUARD_HINT}")
+
+
+async def inherited_env(extra: Mapping[str, str] | None = None, *, verify: bool = False) -> dict[str, str]:
     await remember_secrets()
     blocked, prefixes = config.kept(), ("CLAUDE_CODE_SESSION", "CLAUDECODE")
     env = {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)} | dict(extra or ())
-    return env | {"GIT_CONFIG_PARAMETERS": push_guard(HOME, env.get("GIT_CONFIG_PARAMETERS", ""))}
+    env |= {"GIT_CONFIG_PARAMETERS": push_guard(HOME, env.get("GIT_CONFIG_PARAMETERS", ""))}
+    if verify:
+        await verify_push_guard(env, HOME)
+    return env
 
 
-async def environment(run: str, role: str) -> dict[str, str]:
+async def environment(run: str, role: str, *, verify: bool = False) -> dict[str, str]:
     session, profile = PROFILES["session"], PROFILES["role"][role]
     packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
     repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
     hooks = {
+        "CCU_RUN": run,
         "HOOKS_CCU": str(Path(sys.executable).with_name("ccu")),
         "HOOKS_CCU_RUN": run,
         "HOOKS_CCN_REPOS": repos,
@@ -314,7 +350,7 @@ async def environment(run: str, role: str) -> dict[str, str]:
         "CAPT_HOOK_PACKS": packs,
     }
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if codex.is_codex(profile["model"]) else {}
-    return await inherited_env(session["env"] | profile.get("env", {}) | {"CCU_RUN": run} | hooks | extra)
+    return await inherited_env(session["env"] | profile.get("env", {}) | hooks | extra, verify=verify)
 
 
 def returned(state: State, event: Event) -> dict[str, Any]:
@@ -587,6 +623,7 @@ async def start_job(
     try:
         if kind == "local":
             trees: list[Path] = []
+            env = await inherited_env({"CCU_RUN": data["run"]}, verify=not gate.exists())
             if task.repo and not gate.exists():
                 target = REPOS.get(task.repo)
                 if not (target and target.clone):
@@ -597,7 +634,6 @@ async def start_job(
             head = {"type": "ccu.start", "host": "local"}
             if not gate.exists():
                 stream.write_text(json.dumps(head) + "\n")
-            env = await inherited_env({"CCU_RUN": data["run"]})
             pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
         if not head:
@@ -677,6 +713,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             started = {"stream": str(stream), "pid": None, "host": head["host"], "model": head["model"], "read": read}
             return "run.started", data["run"], started
         sprite, step = profile["host"] == "remote", "ccu-" + id.replace(".", "-")
+        local = {} if sprite else await environment(data["run"], data["role"], verify=not gate.exists())
         owner = data["role"] == "owner"
         resuming = not sprite and profile.get("resume", True)
         since = bound.curated if owner and bound else 0.0
@@ -729,7 +766,6 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
-        local = {} if sprite else await environment(data["run"], data["role"])
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
         pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees)
     except Exception as error:

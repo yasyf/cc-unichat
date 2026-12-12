@@ -240,7 +240,7 @@ def push_guard(home: Path | None = None, prior: str = "") -> str:
     cmd = "~/.config/ccu/pre-push"
     if home is not None:
         path = home.resolve() / "pre-push"
-        if not (path.is_file() and path.stat().st_mode & 0o100 and path.read_bytes() == PRE_PUSH.encode()):
+        if not (path.is_file() and os.access(path, os.R_OK | os.X_OK) and path.read_bytes() == PRE_PUSH.encode()):
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(f".{path.name}.{os.getpid()}")
             tmp.write_text(PRE_PUSH)
@@ -287,9 +287,10 @@ def tail(out: bytes, err: bytes, limit: int = TAIL) -> str:
     return clip(e or o, limit)
 
 
-async def spawned(*argv: str, stdin: str | None = None, warned: bool = False) -> tuple[int, str]:
+async def spawned(*argv: str, stdin: str | None = None, warned: bool = False, env: Any = None) -> tuple[int, str]:
     pipe = asyncio.subprocess.PIPE
-    p = await asyncio.create_subprocess_exec(*argv, stdin=pipe if stdin is not None else None, stdout=pipe, stderr=pipe)
+    inp = pipe if stdin is not None else None
+    p = await asyncio.create_subprocess_exec(*argv, stdin=inp, stdout=pipe, stderr=pipe, env=env)
     try:
         out, err = await p.communicate(stdin.encode() if stdin is not None else None)
     except BaseException:
