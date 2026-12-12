@@ -476,7 +476,6 @@ async def test_cli_job_and_daemon_refusals(monkeypatch: pytest.MonkeyPatch, tmp_
             "box",
             "--title",
             "Run tests",
-            "--batch",
             "--",
             "uv",
             "run",
@@ -493,7 +492,7 @@ async def test_cli_job_and_daemon_refusals(monkeypatch: pytest.MonkeyPatch, tmp_
                 "brief": "Run tests",
                 "role": JOB,
                 "repo": "yasyf/cc-unichat",
-                "needs": {"command": "uv run pytest -q", "host": BOX, "ref": "ci/cut-actions-minutes", "batch": True},
+                "needs": {"command": "uv run pytest -q", "host": BOX, "ref": "ci/cut-actions-minutes"},
             },
         ),
     ]
