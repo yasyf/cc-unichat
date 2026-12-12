@@ -628,6 +628,135 @@ def test_picture_named_invalidates_when_site_package_pin_changes(
     assert picture.named("arch", "{}", {}) != before
 
 
+async def test_arch_picture_renders_all_story_blocks_with_and_without_start_story_or_path(
+    tmp_path: Path, layers: tuple[Path, Path], drawn: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import re
+
+    pics = tmp_path / "pictures"
+    base = {
+        "arch": 1,
+        "name": "writer-placement",
+        "title": "Each physical database names its writer",
+        "nodes": [
+            {"id": "caller", "kind": "app", "name": "Caller", "role": "a client app"},
+            {"id": "w1", "kind": "service", "name": "Writer", "role": "named for each physical database"},
+            {"id": "phys-base", "kind": "store", "medium": "pages", "name": "Base DB", "role": "customers"},
+            {"id": "phys-split", "kind": "store", "medium": "pages", "name": "Split DB", "role": "orders"},
+            {"id": "w2", "kind": "service", "name": "Other writer", "role": "only if moved", "status": "planned"},
+        ],
+        "edges": [
+            {"from": "caller", "to": "w1", "label": "write"},
+            {"from": "w1", "to": "phys-base", "label": "writer of"},
+            {"from": "w1", "to": "phys-split", "label": "writer of"},
+            {"from": "w2", "to": "phys-split", "label": "if moved"},
+        ],
+        "stories": [
+            {
+                "id": "placed",
+                "label": "As placed",
+                "tone": "ok",
+                "steps": [
+                    {"from": "caller", "to": "w1", "say": "Write reaches logical db writer"},
+                    {"from": "w1", "to": "phys-split", "say": "Split starts on the same writer"},
+                ],
+            },
+            {
+                "id": "moved",
+                "label": "If orders moves later",
+                "tone": "pending",
+                "steps": [
+                    {"from": "w2", "to": "phys-split", "say": "Orders moves to another writer"},
+                    {"from": "w2", "to": "phys-split", "mark": "risk", "say": "Two-writer commit is open"},
+                ],
+            },
+        ],
+    }
+
+    def readout(dom: str) -> str:
+        match = re.search(r'<div class="smap-readout"[^>]*>.*?</div>(?=\s*</div>)', dom, re.S)
+        assert match is not None
+        return match.group(0)
+
+    out_stories = await picture.draw("arch", json.dumps(base), pics)
+    assert out_stories.is_file() and png_box(out_stories) == drawn_box(drawn[0])
+    ro_stories = readout(drawn[0])
+    assert 'data-story="placed"' in ro_stories and 'data-story="moved"' in ro_stories
+    assert 'class="smap-story-dot ok"' in ro_stories and 'class="smap-story-dot pending"' in ro_stories
+    assert "Write reaches logical db writer" in ro_stories and "Two-writer commit is open" in ro_stories
+    assert '<li class="risk">' in ro_stories
+
+    out_start = await picture.draw("arch", json.dumps(base | {"start": {"story": "placed"}}), pics)
+    assert out_start.is_file() and png_box(out_start) == drawn_box(drawn[1])
+    ro_start = readout(drawn[1])
+    assert ro_start.count("Write reaches logical db writer") == 1
+    assert 'data-story="placed"' not in ro_start and 'data-story="moved"' in ro_start
+    assert "Two-writer commit is open" in ro_start
+
+    with_path = base | {
+        "path": {
+            "title": "Normal write",
+            "steps": [{"from": "caller", "to": "w1", "say": "Send write"}],
+        }
+    }
+    out_both = await picture.draw("arch", json.dumps(with_path), pics)
+    assert out_both.is_file() and png_box(out_both) == drawn_box(drawn[2])
+    ro_both = readout(drawn[2])
+    assert 'class="smap-pathline"' in ro_both and "Normal write" in ro_both
+    assert 'data-story="placed"' in ro_both and 'data-story="moved"' in ro_both
+
+    out_node = await picture.draw("arch", json.dumps(base | {"start": {"story": "placed", "node": "w1"}}), pics)
+    assert out_node.is_file() and png_box(out_node) == drawn_box(drawn[3])
+    ro_node = readout(drawn[3])
+    assert "Writer" in ro_node and ro_node.count("Write reaches logical db writer") == 1
+    assert 'data-story="placed"' in ro_node and 'data-story="moved"' in ro_node
+
+    tall = {
+        "arch": 1,
+        "name": "tall-pipeline",
+        "title": "Ten-stage vertical pipeline",
+        "nodes": [
+            {
+                "id": f"n{i}",
+                "kind": "actor" if i == 0 else ("store" if i == 9 else "service"),
+                **({"medium": "disk"} if i == 9 else {}),
+                "name": f"Stage {i}",
+                "role": f"Performs stage {i} validation and handoff",
+                **({"lane": "background"} if i % 2 == 1 else {}),
+            }
+            for i in range(10)
+        ],
+        "edges": [{"from": f"n{i}", "to": f"n{i + 1}", "label": f"step {i + 1}"} for i in range(9)],
+        "stories": [
+            {
+                "id": "happy",
+                "label": "Happy path",
+                "tone": "ok",
+                "steps": [{"from": "n0", "to": "n1", "say": "Accept request"}],
+            },
+            {
+                "id": "retry",
+                "label": "Retry path",
+                "tone": "fail",
+                "steps": [{"from": "n3", "to": "n4", "mark": "stop", "say": "Abort batch"}],
+            },
+        ],
+    }
+    monkeypatch.setattr(
+        picture,
+        "PAGE",
+        picture.PAGE.replace(
+            "#visual[data-kind=arch]{display:block;width:960px}",
+            "#visual[data-kind=arch]{display:block;width:480px}",
+        ),
+    )
+    out_tall = await picture.draw("arch", json.dumps(tall), pics)
+    tall_w, tall_h = png_box(out_tall)
+    assert (tall_w, tall_h) == drawn_box(drawn[4]) and tall_w == 992 and tall_h > 2000
+    ro_tall = readout(drawn[4])
+    assert 'data-story="happy"' in ro_tall and 'data-story="retry"' in ro_tall and '<li class="stop">' in ro_tall
+
+
 async def test_dashboard_kit_pages_render_unclipped_past_720px_on_short_and_long_layouts(
     tmp_path: Path, drawn: list[str]
 ) -> None:
