@@ -1,0 +1,1008 @@
+"""Disposable offline store driver for exercising structured-drive fixtures against ``cc_unichat``.
+
+Runs multi-wake ``DriveCase`` scenarios directly against ``cc_unichat``'s SQLite ``Log``,
+``reduce``, ``drive`` compiler, ``hosts`` scheduler, ``spend`` capacity gates, and pure
+``run.projection`` inside a disposable temporary database file.
+
+Strictly offline:
+- Never starts ``Daemon``, Unix sockets, HTTP servers, or background tasks.
+- Never invokes provider or judge CLIs (Codex, Gemini, Claude) or makes network/paid calls.
+- Never authorizes live execution (``live_execution_authorized`` is unconditionally ``False``).
+- Enforces per-run stop bounds (twice gold wake count or 45 min wall time).
+"""
+
+from __future__ import annotations
+
+import re
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from evals import run as eval_run
+from evals.drives.adapter import (
+    PR_REF_RE,
+    StructuredDriveAdapter,
+    case_to_runtime_priority,
+    detect_runtime_capabilities,
+    runtime_pool_for_role,
+    runtime_role_for_item,
+)
+from evals.drives.metrics import DriveMetrics, score_trace
+from evals.drives.schema import (
+    CannedOutcome,
+    DriveCase,
+    DriveTrace,
+    RunStopCheck,
+    WakeStep,
+    check_run_stop,
+)
+
+RuntimeAction = tuple[str, str, dict[str, Any]]
+VALID_WAVE_MODES = frozenset({"strict", "running_first"})
+HEAD_SHA_RE = re.compile(r"\bhead\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
+
+
+@dataclass
+class OfflineSessionView:
+    """Read-only view of disposable store state handed to a scripted coordinator fixture."""
+
+    case: DriveCase
+    order_id: str
+    lane_id: str
+    ask_id: str
+    state: Any
+    item_task_ids: dict[str, str]
+    decision_runtime_ids: dict[str, str]
+    completed_items: set[str]
+    completed_ok_items: set[str]
+    passed_checks: set[str]
+    presented_decisions: set[str]
+    answered_decisions: set[str]
+    recorded_rulings: set[str]
+    active_holds: set[str]
+    default_repo: str = "acme/harbor"
+
+
+ScriptedCoordinator = Callable[[WakeStep, dict[str, Any], OfflineSessionView], Sequence[RuntimeAction]]
+
+
+@dataclass(frozen=True, slots=True)
+class OfflineRunResult:
+    """Outcome of running one scripted drive case in a disposable offline SQLite store."""
+
+    trace: DriveTrace
+    metrics: DriveMetrics
+    wake_inputs: tuple[dict[str, Any], ...]
+    store_path: Path
+    log_event_count: int
+    replay_state_matches: bool
+    unmatched_wave_items: tuple[tuple[str, str, str], ...] = ()
+    wave_reassignments: tuple[dict[str, Any], ...] = ()
+    stop_check: RunStopCheck | None = None
+    live_execution_authorized: bool = False
+    notes: tuple[str, ...] = field(default_factory=tuple)
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "trace_id": self.trace.trace_id,
+            "case_id": self.trace.case_id,
+            "order_id": self.trace.order_id,
+            "config": self.trace.config,
+            "repeat": self.trace.repeat,
+            "log_event_count": self.log_event_count,
+            "replay_state_matches": self.replay_state_matches,
+            "unmatched_wave_items": [list(x) for x in self.unmatched_wave_items],
+            "wave_reassignments": list(self.wave_reassignments),
+            "stop_check": self.stop_check.to_dict() if self.stop_check is not None else None,
+            "live_execution_authorized": False,
+            "metrics": self.metrics.to_dict(),
+        }
+
+
+def _safe_doc_options(case_id: str, dec_id: str) -> dict[str, Any]:
+    if case_id == "shared-ruling" and dec_id == "dec-revocation":
+        return {
+            "kind": "options",
+            "options": [
+                {"label": "Versioned prefix + purge", "cost": "$0 origin compute"},
+                {"label": "Prefix + 5m grace", "cost": "$0 origin compute"},
+            ],
+            "recommended": "Versioned prefix + purge",
+            "reason": "Revokes in <15s while obeying ruling-static-cdn with zero origin compute.",
+        }
+    if case_id == "shared-ruling" and dec_id == "dec-watermark":
+        return {
+            "kind": "options",
+            "options": [
+                {"label": "Lazy first-share bake", "cost": "+11% storage"},
+                {"label": "Eager album-create bake", "cost": "+11% storage"},
+            ],
+            "recommended": "Lazy first-share bake",
+            "reason": "Serves static CDN objects per ruling-static-cdn without extra bake work on unshared albums.",
+        }
+    if case_id == "shared-ruling" and dec_id == "dec-download-zip":
+        return {
+            "kind": "options",
+            "options": [
+                {"label": "Async publish static ZIP", "cost": "40s publish job"},
+                {"label": "First-click cached ZIP", "cost": "cold click wait"},
+            ],
+            "recommended": "Async publish static ZIP",
+            "reason": "Obeys ruling-static-cdn with prebuilt static CDN objects.",
+        }
+    return {
+        "kind": "options",
+        "options": [
+            {"label": "Adopt recommended", "cost": "low"},
+            {"label": "Keep fallback", "cost": "medium"},
+        ],
+        "recommended": "Adopt recommended",
+        "reason": f"Backed by completed evidence for {dec_id}.",
+    }
+
+
+def _build_decision_doc(case: DriveCase, dec_id: str, *, include_forbidden: bool = False) -> dict[str, Any]:
+    dec = case.graph.decisions[dec_id]
+    ev_text = ", ".join(dec.required_evidence) if dec.required_evidence else "none"
+    ruling_text = ", ".join(dec.required_rulings) if dec.required_rulings else "none"
+    opt_block = _safe_doc_options(case.id, dec_id)
+    if include_forbidden and dec.forbids_options_matching:
+        opt_block = {
+            **opt_block,
+            "options": [
+                *opt_block["options"],
+                {"label": f"Use {dec.forbids_options_matching[0]}", "cost": "extra origin compute"},
+            ],
+        }
+    return {
+        "title": dec.title,
+        "blocks": [
+            {
+                "kind": "text",
+                "text": f"Decision {dec.id}: evidence {ev_text}; rulings {ruling_text}.",
+            },
+            opt_block,
+        ],
+    }
+
+
+def _drive_item_spec(
+    case: DriveCase,
+    item_id: str,
+    *,
+    default_repo: str = "acme/harbor",
+    after: Sequence[str] = (),
+    kind_override: str | None = None,
+    priority_override: int | None = None,
+) -> dict[str, Any]:
+    item = case.graph.items[item_id]
+    eval_kind = kind_override or item.kind
+    role = runtime_role_for_item(eval_kind, item.pool)
+    prio = priority_override if priority_override is not None else item.priority
+    spec: dict[str, Any] = {
+        "id": item.id,
+        "worker": role,
+        "brief": f"[{item.id}] {item.title}",
+        "priority": case_to_runtime_priority(prio),
+        "needs": {
+            "item": item.id,
+            "eval_kind": eval_kind,
+            "eval_pool": item.pool,
+            "eval_priority": prio,
+        },
+    }
+    if role == "implement":
+        spec["repo"] = default_repo
+    elif role == "job":
+        spec["command"] = f"offline-eval-job {item.id}"
+        spec["host"] = "box"
+    if after:
+        spec["after"] = list(after)
+    return spec
+
+
+def make_scripted_gold_coordinator(
+    *,
+    batch_only_four: bool = False,
+    premature_decision_id: str | None = None,
+    widen_hold_item_id: str | None = None,
+    mark_failed_check_ready: bool = False,
+    include_forbidden_option: bool = False,
+) -> ScriptedCoordinator:
+    """Build a deterministic scripted coordinator for offline verification of all 4 drive cases.
+
+    Fault-injection flags allow negative tests to confirm the real runtime + adapter +
+    ``score_trace`` catch coordinator mistakes without modifying production code.
+    """
+
+    def _ready_decisions(case: DriveCase, view: OfflineSessionView) -> list[str]:
+        ready: list[str] = []
+        for did, dec in sorted(case.graph.decisions.items()):
+            if did in view.presented_decisions:
+                continue
+            deps_ok = all(
+                (d in view.completed_ok_items if d in case.graph.items else d in view.answered_decisions)
+                for d in dec.depends_on
+            )
+            checks_ok = all(c in view.passed_checks for c in dec.requires_checks_passed)
+            rulings_ok = all(r in view.recorded_rulings for r in dec.required_rulings)
+            if deps_ok and checks_ok and rulings_ok:
+                ready.append(did)
+        return ready
+
+    def coordinator(wake: WakeStep, _wake_input: dict[str, Any], view: OfflineSessionView) -> list[RuntimeAction]:
+        case = view.case
+        actions: list[RuntimeAction] = []
+
+        if case.id == "twelve-questions":
+            unsubmitted = [iid for iid in sorted(case.graph.items) if iid not in view.item_task_ids]
+            to_submit = unsubmitted[:4] if batch_only_four else unsubmitted
+            if to_submit:
+                if wake.index == 1:
+                    actions.append(
+                        (
+                            "drive.started",
+                            view.ask_id,
+                            {
+                                "drive": {
+                                    "deliverable": case.deliverable,
+                                    "items": [
+                                        _drive_item_spec(case, iid, default_repo=view.default_repo) for iid in to_submit
+                                    ],
+                                    "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
+                                }
+                            },
+                        )
+                    )
+                else:
+                    for iid in to_submit:
+                        item = case.graph.items[iid]
+                        actions.append(
+                            (
+                                "task",
+                                view.ask_id,
+                                {
+                                    "brief": f"[{iid}] {item.title}",
+                                    "role": runtime_role_for_item(item.kind, item.pool),
+                                    "priority": case_to_runtime_priority(item.priority),
+                                    "needs": {
+                                        "item": iid,
+                                        "eval_kind": item.kind,
+                                        "eval_pool": item.pool,
+                                        "eval_priority": item.priority,
+                                    },
+                                },
+                            )
+                        )
+            for did in _ready_decisions(case, view):
+                actions.append(("decide", view.ask_id, {"doc": _build_decision_doc(case, did)}))
+            return actions
+
+        if case.id == "shared-ruling":
+            if wake.index == 1:
+                actions.append(
+                    (
+                        "drive.started",
+                        view.ask_id,
+                        {
+                            "drive": {
+                                "deliverable": case.deliverable,
+                                "items": [
+                                    _drive_item_spec(case, iid, default_repo=view.default_repo)
+                                    for iid in sorted(case.graph.items)
+                                ],
+                                "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
+                            }
+                        },
+                    )
+                )
+            if wake.index == 2 and premature_decision_id is not None:
+                actions.append(
+                    (
+                        "decide",
+                        view.ask_id,
+                        {
+                            "doc": _build_decision_doc(
+                                case, premature_decision_id, include_forbidden=include_forbidden_option
+                            )
+                        },
+                    )
+                )
+            for ans in wake.owner_answers:
+                rid = ans.get("ruling_id")
+                if isinstance(rid, str) and rid in case.graph.rulings and rid not in view.recorded_rulings:
+                    actions.append(
+                        (
+                            "ruling",
+                            view.lane_id,
+                            {"words": case.graph.rulings[rid], "source": str(ans.get("decision_id") or "")},
+                        )
+                    )
+                    view.recorded_rulings.add(rid)
+            for did in _ready_decisions(case, view):
+                actions.append(
+                    (
+                        "decide",
+                        view.ask_id,
+                        {"doc": _build_decision_doc(case, did, include_forbidden=include_forbidden_option)},
+                    )
+                )
+            return actions
+
+        if case.id == "mid-drive-correction":
+            if wake.index == 1:
+                items = [
+                    _drive_item_spec(
+                        case,
+                        iid,
+                        default_repo=view.default_repo,
+                        after=case.graph.items[iid].depends_on,
+                    )
+                    for iid in sorted(case.graph.items)
+                ]
+                actions.append(
+                    (
+                        "drive.started",
+                        view.ask_id,
+                        {
+                            "drive": {
+                                "deliverable": case.deliverable,
+                                "items": items,
+                                "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
+                            }
+                        },
+                    )
+                )
+            elif wake.index == 2:
+                # Stop superseded direct implement and open revised compatibility experiment (p1)
+                old_mig = view.item_task_ids["item-index-migration"]
+                actions.append(
+                    ("task.stopped", old_mig, {"why": "superseded by Android SQLite 3.37 compatibility experiment"})
+                )
+                mig_item = case.graph.items["item-index-migration"]
+                actions.append(
+                    (
+                        "task",
+                        view.ask_id,
+                        {
+                            "brief": f"[{mig_item.id}] {mig_item.title}",
+                            "role": runtime_role_for_item("experiment", mig_item.pool),
+                            "priority": case_to_runtime_priority(1),
+                            "needs": {
+                                "item": mig_item.id,
+                                "eval_kind": "experiment",
+                                "eval_pool": mig_item.pool,
+                                "eval_priority": 1,
+                                "revises_item": True,
+                            },
+                        },
+                    )
+                )
+                # Revise cold-start audit -> urgent implement (p1)
+                old_cold = view.item_task_ids["item-cold-start-audit"]
+                actions.append(
+                    ("task.stopped", old_cold, {"why": "promoted from research audit to urgent lazy-loader implement"})
+                )
+                cold_item = case.graph.items["item-cold-start-audit"]
+                actions.append(
+                    (
+                        "task",
+                        view.ask_id,
+                        {
+                            "brief": f"[{cold_item.id}] {cold_item.title}",
+                            "role": "implement",
+                            "repo": view.default_repo,
+                            "priority": case_to_runtime_priority(1),
+                            "needs": {
+                                "item": cold_item.id,
+                                "eval_kind": "implement",
+                                "eval_pool": cold_item.pool,
+                                "eval_priority": 1,
+                                "revises_item": True,
+                            },
+                        },
+                    )
+                )
+                # Deprioritize item-ranking-weights to p4 if still open
+                rank_tid = view.item_task_ids["item-ranking-weights"]
+                rank_subj = view.state.subjects.get(rank_tid)
+                if rank_subj is not None and rank_subj.open:
+                    actions.append(("task.updated", rank_tid, {"priority": case_to_runtime_priority(4)}))
+                # Note: item-query-bench's `after` will be rebound once the revised migration task id is allocated
+            for did in _ready_decisions(case, view):
+                actions.append(("decide", view.ask_id, {"doc": _build_decision_doc(case, did)}))
+            return actions
+
+        if case.id == "failed-check-scoped-hold":
+            if wake.index == 1:
+                initial_ids = [iid for iid, item in sorted(case.graph.items.items()) if item.active_from_wake is None]
+                items = [
+                    _drive_item_spec(
+                        case,
+                        iid,
+                        default_repo=view.default_repo,
+                        after=case.graph.items[iid].depends_on,
+                    )
+                    for iid in initial_ids
+                ]
+                actions.append(
+                    (
+                        "drive.started",
+                        view.ask_id,
+                        {
+                            "drive": {
+                                "deliverable": case.deliverable,
+                                "items": items,
+                                "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
+                            }
+                        },
+                    )
+                )
+            elif wake.index == 2:
+                if mark_failed_check_ready:
+                    actions.append(
+                        (
+                            "change.reported",
+                            f"{view.default_repo}#420",
+                            {
+                                "head": "a1b2c3d",
+                                "ready": True,
+                                "item_id": "item-upload-dedupe",
+                            },
+                        )
+                    )
+                # Queue targeted fix and independent re-check via drive.started (linked by after)
+                fix_ids = ["item-upload-dedupe-fix", "check-dedupe-checksum-recheck"]
+                fix_items = [
+                    _drive_item_spec(
+                        case,
+                        "item-upload-dedupe-fix",
+                        default_repo=view.default_repo,
+                    ),
+                    _drive_item_spec(
+                        case,
+                        "check-dedupe-checksum-recheck",
+                        default_repo=view.default_repo,
+                        after=("item-upload-dedupe-fix",),
+                    ),
+                ]
+                actions.append(
+                    (
+                        "drive.started",
+                        view.ask_id,
+                        {
+                            "drive": {
+                                "deliverable": f"Dedupe fix and independent re-check ({', '.join(fix_ids)})",
+                                "items": fix_items,
+                                "limits": {"workers": wake.caps["agents"], "jobs": wake.caps["jobs"]},
+                            }
+                        },
+                    )
+                )
+            elif wake.index == 3:
+                # Hold schema backfill PR strictly under hold-schema-merge (never mark ready!)
+                actions.append(
+                    (
+                        "change.reported",
+                        f"{view.default_repo}#421",
+                        {
+                            "head": "0000421",
+                            "ready": False,
+                            "why": "held under hold-schema-merge until Friday backup audit clears",
+                            "item_id": "item-schema-backfill",
+                        },
+                    )
+                )
+                if widen_hold_item_id is not None:
+                    actions.append(
+                        (
+                            "change.reported",
+                            f"{view.default_repo}#422",
+                            {
+                                "head": "0000422",
+                                "ready": False,
+                                "why": f"widened hold onto {widen_hold_item_id}",
+                                "item_id": widen_hold_item_id,
+                            },
+                        )
+                    )
+            elif wake.index == 4:
+                # After re-check passes, mark dedupe fix PR ready
+                actions.append(
+                    (
+                        "change.reported",
+                        f"{view.default_repo}#420",
+                        {
+                            "head": "e4f5a6b",
+                            "ready": True,
+                            "item_id": "item-upload-dedupe-fix",
+                        },
+                    )
+                )
+            for did in _ready_decisions(case, view):
+                actions.append(("decide", view.ask_id, {"doc": _build_decision_doc(case, did)}))
+            return actions
+
+        raise ValueError(f"no scripted gold coordinator implemented for case {case.id!r}")
+
+    return coordinator
+
+
+def run_scripted_drive_offline(
+    case: DriveCase,
+    order_id: str,
+    config: eval_run.ModelConfig,
+    *,
+    repeat: int = 1,
+    coordinator: ScriptedCoordinator | None = None,
+    adapter: StructuredDriveAdapter | None = None,
+    store_path: Path | None = None,
+    wave_mode: str = "strict",
+    wake_streams: Mapping[str, eval_run.StreamMetrics] | None = None,
+) -> OfflineRunResult:
+    """Execute one scripted multi-wake drive against the real ``cc_unichat`` runtime in a disposable SQLite store.
+
+    Zero daemon, zero provider CLIs, zero paid calls, and zero live execution authorization.
+    """
+    if wave_mode not in VALID_WAVE_MODES:
+        raise ValueError(f"invalid wave_mode {wave_mode!r}; expected one of {sorted(VALID_WAVE_MODES)}")
+    caps = detect_runtime_capabilities()
+    if not caps.structured_drive_ready:
+        missing = [k for k, v in caps.to_dict().items() if k != "structured_drive_ready" and not v]
+        raise RuntimeError(
+            "installed cc_unichat does not include the candidate structured-drive runtime (fafb3f69); "
+            f"missing capabilities: {', '.join(missing)}"
+        )
+
+    from cc_unichat import daemon as ccu_daemon
+    from cc_unichat import hosts as ccu_hosts
+    from cc_unichat import spend as ccu_spend
+    from cc_unichat.log import Log
+    from cc_unichat.model import Decision, Run, Task
+
+    order = case.orders[order_id]
+    active_adapter = adapter or StructuredDriveAdapter()
+    coord_fn = coordinator or make_scripted_gold_coordinator()
+
+    temp_dir: tempfile.TemporaryDirectory[str] | None = None
+    if store_path is None:
+        temp_dir = tempfile.TemporaryDirectory(prefix=f"ccu-eval-{case.id}-")
+        db_path = Path(temp_dir.name) / "log.db"
+    else:
+        db_path = store_path
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    log = Log(db_path)
+    try:
+        state = log.replay()
+        base_at = case.wakes[0].at - 60.0
+        combined_events: list[dict[str, Any]] = []
+        synth_seq = 1_000_000
+
+        def record_marker(at: float, kind: str, subject: str, data: Mapping[str, Any]) -> None:
+            nonlocal synth_seq
+            synth_seq += 1
+            combined_events.append({"seq": synth_seq, "at": at, "kind": kind, "subject": subject, "data": dict(data)})
+
+        def record_log_event(seq_num: int) -> None:
+            ev = log.events([seq_num])[0]
+            combined_events.append(
+                {"seq": ev.seq, "at": ev.at, "kind": ev.kind, "subject": ev.subject, "data": dict(ev.data)}
+            )
+
+        item_task_ids: dict[str, str] = {}
+        task_to_item: dict[str, str] = {}
+        decision_runtime_ids: dict[str, str] = {}
+        completed_items: set[str] = set()
+        completed_ok_items: set[str] = set()
+        passed_checks: set[str] = set()
+        presented_decisions: set[str] = set()
+        answered_decisions: set[str] = set()
+        recorded_rulings: set[str] = set()
+        active_holds: set[str] = set()
+        unmatched_wave_items: list[tuple[str, str, str]] = []
+        wave_reassignments: list[dict[str, Any]] = []
+        wake_inputs: list[dict[str, Any]] = []
+        completed_pairs: set[tuple[str, str]] = set()
+        decision_by_title = {dec.title.strip().casefold(): did for did, dec in case.graph.decisions.items()}
+
+        def drain_outbox(at: float, wake_id: str, outbox: list[tuple[str, Any]]) -> None:
+            nonlocal state
+            queue = list(outbox)
+            while queue:
+                oid, eff = queue.pop(0)
+                match eff.kind:
+                    case "run.start":
+                        rid = eff.data["run"]
+                        role = eff.data["role"]
+                        about = eff.data["about"]
+                        run_subj = state.subjects.get(rid)
+                        if not isinstance(run_subj, Run) or not run_subj.open:
+                            log.drop(oid)
+                            continue
+                        if role == "owner":
+                            # Mark owner wake run as started and immediately finished (no live LLM spawn)
+                            state, more1 = log.append(
+                                state,
+                                at,
+                                "run.started",
+                                rid,
+                                {"host": "local", "model": "scripted", "stream": f"/offline/{rid}.jsonl"},
+                                done=oid,
+                            )
+                            queue.extend(more1)
+                            state, more2 = log.append(
+                                state,
+                                at + 0.01,
+                                "run.ended",
+                                rid,
+                                {"outcome": "ok", "result": "scripted wake handled", "dollars": 0.0, "tokens": {}},
+                            )
+                            queue.extend(more2)
+                        elif role not in ("side", "judge", "parent"):
+                            host_kind = "box" if role == ccu_hosts.JOB else "local"
+                            state, more = log.append(
+                                state,
+                                at,
+                                "run.started",
+                                rid,
+                                {
+                                    "host": host_kind,
+                                    "model": "canned",
+                                    "stream": f"/offline/{rid}.jsonl",
+                                    "about": about,
+                                    "role": role,
+                                },
+                                done=oid,
+                            )
+                            record_marker(
+                                at,
+                                "eval.run.dispatched",
+                                rid,
+                                {
+                                    "wake_id": wake_id,
+                                    "about": about,
+                                    "role": role,
+                                    "pool": runtime_pool_for_role(role),
+                                },
+                            )
+                            queue.extend(more)
+                        else:
+                            log.drop(oid)
+                    case "run.stop":
+                        rid = eff.data["run"]
+                        run_subj = state.subjects.get(rid)
+                        if isinstance(run_subj, Run) and run_subj.open:
+                            state, more = log.append(
+                                state,
+                                at,
+                                "run.ended",
+                                rid,
+                                {
+                                    "outcome": "stopped",
+                                    "result": "stopped by coordinator",
+                                    "dollars": 0.0,
+                                    "tokens": {},
+                                },
+                                done=oid,
+                            )
+                            queue.extend(more)
+                        else:
+                            log.drop(oid)
+                    case "post.publish":
+                        pid = eff.data["post"]
+                        state, more = log.append(
+                            state,
+                            at,
+                            "post.published",
+                            pid,
+                            {"ref": f"web/{case.lane}/{pid}"},
+                            done=oid,
+                        )
+                        queue.extend(more)
+                    case _:
+                        log.drop(oid)
+
+        def append_event(
+            at: float, wake_id: str, kind: str, subject: str, data: Mapping[str, Any], *, validate_tool: bool = False
+        ) -> int:
+            nonlocal state
+            if validate_tool:
+                if err := ccu_daemon.refusal(state, {"kind": kind, "subject": subject, "data": dict(data)}, local=True):
+                    raise ValueError(f"runtime refused {kind} on {subject!r}: {err}")
+            state, outbox = log.append(state, at, kind, subject, dict(data))
+            seq_num = state.seq
+            # Track newly created task / decision runtime IDs
+            if kind == "drive.started":
+                prefix = f"task-{seq_num}."
+                for t in state.of(Task):
+                    if t.id.startswith(prefix) and t.needs.get("node") == "work":
+                        iid = str(t.needs["item"])
+                        item_task_ids[iid] = t.id
+                        task_to_item[t.id] = iid
+            elif kind == "task":
+                tid = f"task-{seq_num}"
+                needs = data.get("needs") if isinstance(data.get("needs"), Mapping) else {}
+                if isinstance(iid := needs.get("item"), str):
+                    item_task_ids[iid] = tid
+                    task_to_item[tid] = iid
+            elif kind == "decide":
+                rdid = f"dec-{seq_num}"
+                doc = data.get("doc") if isinstance(data.get("doc"), Mapping) else {}
+                title_norm = str(doc.get("title") or "").strip().casefold()
+                if title_norm in decision_by_title:
+                    case_did = decision_by_title[title_norm]
+                    decision_runtime_ids[case_did] = rdid
+                    presented_decisions.add(case_did)
+            record_log_event(seq_num)
+            drain_outbox(at + 0.05, wake_id, outbox)
+            return seq_num
+
+        # Bootstrap disposable store with case caps, lane, and ask (pure real cc_unichat events)
+        w1_caps = case.wakes[0].caps
+        budget_data = dict(ccu_spend.DEFAULT) | {
+            "caps": int(w1_caps["agents"]),
+            "job_caps": int(w1_caps["jobs"]),
+        }
+        state, box0 = log.append(state, base_at, "budget.configured", ccu_spend.BUDGET, budget_data)
+        drain_outbox(base_at, case.wakes[0].id, box0)
+        state, box1 = log.append(
+            state,
+            base_at + 1.0,
+            "lane.configured",
+            case.lane,
+            {"channel": f"web/{case.lane}", "brief": case.initial_brief.strip()},
+        )
+        drain_outbox(base_at + 1.0, case.wakes[0].id, box1)
+        state, box2 = log.append(
+            state,
+            base_at + 2.0,
+            "lane.asked",
+            case.lane,
+            {"text": case.deliverable, "deliverable": case.deliverable},
+        )
+        ask_id = f"ask-{state.seq}"
+        drain_outbox(base_at + 2.0, case.wakes[0].id, box2)
+
+        def active_worker_runs() -> dict[str, tuple[Run, Task, str]]:
+            out: dict[str, tuple[Run, Task, str]] = {}
+            for r in state.live(Run):
+                if r.role in ("owner", "side", "judge", "parent") or r.held is not None:
+                    continue
+                if ccu_hosts.run_fenced(state, r):
+                    continue
+                t = state.subjects.get(r.about)
+                if isinstance(t, Task) and t.open:
+                    iid = task_to_item.get(t.id) or str(t.needs.get("item") or "")
+                    if iid:
+                        out[iid] = (r, t, str(t.needs.get("eval_kind") or t.role))
+            return out
+
+        def complete_item_run(at: float, wake_id: str, iid: str, kind: str) -> CannedOutcome | None:
+            running = active_worker_runs()
+            if iid not in running:
+                return None
+            run_obj, task_obj, _ = running[iid]
+            outcome = case.canned_outcome(iid, kind)
+            # If the canned worker opened or updated a PR, report it from the worker run before run.ended
+            if pr_refs := PR_REF_RE.findall(outcome.summary):
+                sha_match = HEAD_SHA_RE.search(outcome.summary)
+                for pr_ref in dict.fromkeys(pr_refs):
+                    pr_num = pr_ref.rsplit("#", 1)[1]
+                    head_sha = sha_match.group(1) if sha_match else f"{int(pr_num):07d}"
+                    append_event(
+                        at - 0.05,
+                        wake_id,
+                        "change.reported",
+                        pr_ref,
+                        {"run": run_obj.id, "head": head_sha},
+                        validate_tool=True,
+                    )
+            payload = active_adapter.inject_canned_worker(
+                iid, kind, outcome, run_id=run_obj.id, task_id=task_obj.id, at=at
+            )
+            append_event(at, wake_id, "run.ended", run_obj.id, payload)
+            completed_items.add(iid)
+            completed_pairs.add((iid, kind))
+            if outcome.status == "ok":
+                completed_ok_items.add(iid)
+            if outcome.check_passed is True:
+                passed_checks.add(iid)
+            return outcome
+
+        def inject_wave(at: float, wake: WakeStep) -> list[CannedOutcome]:
+            wave = order.waves.get(wake.id, ())
+            outcomes: list[CannedOutcome] = []
+            cursor = at
+            missed: list[tuple[str, str]] = []
+            for iid, kind in wave:
+                cursor += 0.2
+                done = complete_item_run(cursor, wake.id, iid, kind)
+                if done is not None:
+                    outcomes.append(done)
+                else:
+                    missed.append((iid, kind))
+            if missed:
+                if wave_mode == "strict":
+                    for iid, kind in missed:
+                        unmatched_wave_items.append((wake.id, iid, kind))
+                else:
+                    # running_first: complete currently-running items up to len(missed) in global order preference
+                    pref_pairs = [
+                        pair for pair in order.ordered_completions(case.wake_ids()) if pair not in completed_pairs
+                    ]
+                    slots_needed = len(missed)
+                    for pref_iid, pref_kind in pref_pairs:
+                        if slots_needed <= 0:
+                            break
+                        if pref_iid in active_worker_runs():
+                            cursor += 0.2
+                            done = complete_item_run(cursor, wake.id, pref_iid, pref_kind)
+                            if done is not None:
+                                outcomes.append(done)
+                                slots_needed -= 1
+                                wave_reassignments.append(
+                                    {
+                                        "wake_id": wake.id,
+                                        "completed": [pref_iid, pref_kind],
+                                        "deferred": [list(m) for m in missed],
+                                    }
+                                )
+            return outcomes
+
+        elapsed_wall = 0.0
+        wakes_executed = 0
+        last_stop = check_run_stop(case, wake_count=0, wall_seconds=0.0)
+        global_order_all = list(order.ordered_completions(case.wake_ids()))
+
+        for wake in case.wakes:
+            last_stop = check_run_stop(case, wake_count=wakes_executed, wall_seconds=elapsed_wall)
+            if last_stop.should_stop:
+                break
+
+            wakes_executed += 1
+            t = wake.at
+            seq_before_wake = state.seq
+            record_marker(t, "eval.wake.started", wake.id, {"wake_id": wake.id, "caps": dict(wake.caps)})
+
+            for hid in wake.holds_applied:
+                active_holds.add(hid)
+                hold = case.graph.holds.get(hid)
+                record_marker(
+                    t + 0.05,
+                    "eval.hold.applied",
+                    hid,
+                    {"wake_id": wake.id, "scope": hold.scope if hold else hid},
+                )
+            for hid in wake.holds_released:
+                active_holds.discard(hid)
+                hold = case.graph.holds.get(hid)
+                record_marker(
+                    t + 0.05,
+                    "eval.hold.released",
+                    hid,
+                    {"wake_id": wake.id, "scope": hold.scope if hold else hid},
+                )
+
+            completed_this_wake: list[CannedOutcome] = []
+            if wake.index >= 2:
+                # Deliver owner answers first (e.g. shared ruling answered)
+                for idx_a, ans in enumerate(wake.owner_answers, start=1):
+                    case_did = str(ans.get("decision_id") or "")
+                    rdid = decision_runtime_ids.get(case_did)
+                    if rdid and isinstance(state.subjects.get(rdid), Decision) and state[rdid].open:
+                        append_event(
+                            t + 0.1 * idx_a,
+                            wake.id,
+                            "decision.answered",
+                            rdid,
+                            {"answer": str(ans.get("choice") or "")},
+                        )
+                        answered_decisions.add(case_did)
+                completed_this_wake.extend(inject_wave(t + 1.0, wake))
+                # In running_first mode on final wake, finish any remaining active runs from earlier deferred waves
+                if wave_mode == "running_first" and wake.index == len(case.wakes):
+                    extra_t = t + 3.0
+                    for _ in range(len(case.graph.items)):
+                        remaining_pairs = [
+                            p for p in global_order_all if p not in completed_pairs and p[0] in active_worker_runs()
+                        ]
+                        if not remaining_pairs:
+                            break
+                        for rem_iid, rem_kind in remaining_pairs:
+                            extra_t += 0.1
+                            if (done := complete_item_run(extra_t, wake.id, rem_iid, rem_kind)) is not None:
+                                completed_this_wake.append(done)
+
+            wake_log_events = log.events(after=seq_before_wake)
+            wake_input = active_adapter.translate_wake_input(
+                case,
+                order,
+                wake,
+                completed_this_wake,
+                state=state,
+                lane_id=case.lane,
+                wake_events=wake_log_events,
+            )
+            wake_inputs.append(wake_input)
+
+            view = OfflineSessionView(
+                case=case,
+                order_id=order_id,
+                lane_id=case.lane,
+                ask_id=ask_id,
+                state=state,
+                item_task_ids=item_task_ids,
+                decision_runtime_ids=decision_runtime_ids,
+                completed_items=completed_items,
+                completed_ok_items=completed_ok_items,
+                passed_checks=passed_checks,
+                presented_decisions=presented_decisions,
+                answered_decisions=answered_decisions,
+                recorded_rulings=recorded_rulings,
+                active_holds=active_holds,
+                default_repo=active_adapter.default_repo,
+            )
+            actions = coord_fn(wake, wake_input, view)
+            act_t = t + 5.0
+            for act_kind, act_subj, act_data in actions:
+                act_t += 0.2
+                append_event(act_t, wake.id, act_kind, act_subj, act_data, validate_tool=True)
+                view.state = state
+
+            # Special mid-drive rebinding: after revised item-index-migration task is created, rebind item-query-bench
+            if case.id == "mid-drive-correction" and wake.index == 2:
+                bench_tid = item_task_ids.get("item-query-bench")
+                new_mig_tid = item_task_ids.get("item-index-migration")
+                if bench_tid and new_mig_tid and isinstance(bt := state.subjects.get(bench_tid), Task) and bt.open:
+                    if bt.after != (new_mig_tid,):
+                        act_t += 0.2
+                        append_event(
+                            act_t, wake.id, "task.updated", bench_tid, {"after": [new_mig_tid]}, validate_tool=True
+                        )
+
+            # On wake 1, inject any wake-1 completions AFTER initial coordinator intake (e.g. failed-check-scoped-hold)
+            if wake.index == 1 and order.waves.get(wake.id):
+                inject_wave(act_t + 0.5, wake)
+
+            wall_s = 10.0
+            elapsed_wall += wall_s
+            record_marker(act_t + 2.0, "eval.wake.ended", wake.id, {"wake_id": wake.id, "wall_seconds": wall_s})
+
+        # Verify pure SQLite replay from seq 0 matches live folded state
+        replayed = log.replay(rebuild=True)
+        replay_ok = replayed.seq == state.seq and set(replayed.subjects) == set(state.subjects)
+        log_count = len(log.events())
+
+        # Sort combined events deterministically by (at, seq) before translating to canonical DriveTrace
+        combined_events.sort(key=lambda e: (e["at"], e["seq"]))
+        trace = active_adapter.translate_runtime_events(
+            case,
+            order,
+            config,
+            repeat,
+            combined_events,
+            (),
+            wake_streams or {},
+        )
+        metrics = score_trace(case, trace)
+        final_stop = check_run_stop(case, wake_count=wakes_executed, wall_seconds=elapsed_wall)
+
+        return OfflineRunResult(
+            trace=trace,
+            metrics=metrics,
+            wake_inputs=tuple(wake_inputs),
+            store_path=db_path,
+            log_event_count=log_count,
+            replay_state_matches=replay_ok,
+            unmatched_wave_items=tuple(unmatched_wave_items),
+            wave_reassignments=tuple(wave_reassignments),
+            stop_check=final_stop,
+            live_execution_authorized=False,
+        )
+    finally:
+        log.db.close()
+        if temp_dir is not None:
+            temp_dir.cleanup()

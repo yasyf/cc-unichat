@@ -68,6 +68,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if sys.path[:1] != [_REPO_ROOT]:
+    sys.path.insert(0, _REPO_ROOT)
+
 from cc_unichat import codex, picture
 
 EVALS_DIR = Path(__file__).resolve().parent
@@ -2643,10 +2647,50 @@ def cmd_drives_blind(args: argparse.Namespace) -> int:
 
 
 def cmd_drives_seams(_args: argparse.Namespace) -> int:
-    """Print the remaining runtime adapter seams separating the offline harness from live execution."""
+    """Print the runtime adapter seams separating the offline harness from live execution."""
     drives = load_drives_module()
     print(json.dumps([s.to_dict() for s in drives.REMAINING_SEAMS], indent=2, ensure_ascii=False))
     return 0
+
+
+def cmd_drives_gaps(_args: argparse.Namespace) -> int:
+    """Print detected runtime capabilities and verified integration gaps (offline only)."""
+    drives = load_drives_module()
+    payload = {
+        "capabilities": drives.detect_runtime_capabilities().to_dict(),
+        "live_execution_authorized": False,
+        "integration_gaps": [g.to_dict() for g in drives.INTEGRATION_GAPS],
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_drives_check_gold(args: argparse.Namespace) -> int:
+    """Run scripted gold fixtures against the candidate runtime in disposable offline SQLite stores."""
+    drives = load_drives_module()
+    selected = [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
+    cases = drives.load_drive_cases(selected)
+    resolved = drives.resolve_target_configs((drives.TARGET_CONFIGS[0],))
+    cfg = resolved[0].config
+    results = []
+    for case in cases:
+        res = drives.run_scripted_drive_offline(
+            case,
+            args.order,
+            cfg,
+            repeat=1 if args.order == "order-a" else 2,
+            wave_mode=args.wave_mode,
+        )
+        results.append(res.to_summary_dict())
+    payload = {
+        "ok": all(r["replay_state_matches"] and not r["unmatched_wave_items"] for r in results),
+        "order": args.order,
+        "wave_mode": args.wave_mode,
+        "live_execution_authorized": False,
+        "runs": results,
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0 if payload["ok"] else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2720,6 +2764,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     dseams_p = drives_sub.add_parser("seams", help="List remaining runtime adapter seams before live execution.")
     dseams_p.set_defaults(func=cmd_drives_seams)
+
+    dgaps_p = drives_sub.add_parser("gaps", help="Inspect runtime capabilities and verified integration gaps offline.")
+    dgaps_p.set_defaults(func=cmd_drives_gaps)
+
+    dgold_p = drives_sub.add_parser(
+        "check-gold",
+        help="Run scripted gold checks against the candidate runtime in disposable offline SQLite stores.",
+    )
+    dgold_p.add_argument("--cases", help="Optional comma-separated drive case ids.")
+    dgold_p.add_argument("--order", default="order-a", choices=["order-a", "order-b"], help="Completion order.")
+    dgold_p.add_argument(
+        "--wave-mode",
+        default="strict",
+        choices=["strict", "running_first"],
+        help="Wave completion matching mode against the real deterministic scheduler.",
+    )
+    dgold_p.set_defaults(func=cmd_drives_check_gold)
 
     return parser
 

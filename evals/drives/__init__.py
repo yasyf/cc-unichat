@@ -39,6 +39,13 @@ from evals.drives.metrics import (
     TimeCostMetrics,
     score_trace,
 )
+from evals.drives.offline_driver import (
+    OfflineRunResult,
+    OfflineSessionView,
+    ScriptedCoordinator,
+    make_scripted_gold_coordinator,
+    run_scripted_drive_offline,
+)
 from evals.drives.schema import (
     ACTOR_EVENT_KINDS,
     DEFAULT_SMOKE_CASE,

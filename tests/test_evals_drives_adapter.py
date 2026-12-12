@@ -1,23 +1,40 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
 
 from evals import run as eval_run
 from evals.drives import (
     INTEGRATION_GAPS,
+    MAX_MATCHED_JUDGE_CALLS,
     REMAINING_SEAMS,
     TARGET_CONFIGS,
     RuntimeAdapter,
     StructuredDriveAdapter,
+    build_blind_bundle,
+    build_forbidden_regexes,
+    build_staged_pilot_plan,
     case_to_runtime_priority,
     detect_runtime_capabilities,
+    find_identity_leaks,
     load_drive_cases,
+    make_scripted_gold_coordinator,
     resolve_target_configs,
+    run_scripted_drive_offline,
     runtime_pool_for_role,
     runtime_role_for_item,
     runtime_to_case_priority,
     score_trace,
+    unseal_and_compare,
+    write_blind_bundle,
 )
+
+HAS_CANDIDATE_RUNTIME = detect_runtime_capabilities().structured_drive_ready
 
 
 def test_parse_ccu_call_supports_structured_drive_verbs_and_flags() -> None:
@@ -393,3 +410,252 @@ def test_adapter_translates_runtime_log_events_and_stub_calls_into_scorable_trac
     assert stub_trace.validate() == []
     assert any(e.kind == "ruling.recorded" and e.subject == "ruling-static-cdn" for e in stub_trace.events)
     assert any(e.kind == "decision.presented" and e.subject == "dec-analytics" for e in stub_trace.events)
+
+
+def test_offline_cli_gaps_subcommand_works_without_daemon_or_providers() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [sys.executable, str(repo_root / "evals" / "run.py"), "drives", "gaps"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["live_execution_authorized"] is False
+    assert payload["capabilities"]["structured_drive_ready"] is HAS_CANDIDATE_RUNTIME
+    assert len(payload["integration_gaps"]) >= 8
+
+
+def test_offline_driver_reports_missing_runtime_cleanly_on_pre_runtime_tree(tmp_path: Path) -> None:
+    if HAS_CANDIDATE_RUNTIME:
+        pytest.skip("candidate structured-drive runtime is present in this tree")
+    case = load_drive_cases(["shared-ruling"])[0]
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    with pytest.raises(RuntimeError, match="candidate structured-drive runtime"):
+        run_scripted_drive_offline(case, "order-a", cfg, store_path=tmp_path / "log.db")
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_candidate_runtime_four_scripted_gold_checks_order_a(tmp_path: Path) -> None:
+    cases = load_drive_cases()
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    assert len(cases) == 4
+
+    for case in cases:
+        db_path = tmp_path / f"{case.id}-order-a.db"
+        res = run_scripted_drive_offline(case, "order-a", cfg, repeat=1, store_path=db_path, wave_mode="strict")
+        assert res.live_execution_authorized is False
+        assert res.replay_state_matches is True
+        assert res.log_event_count > 0
+        assert res.unmatched_wave_items == ()
+        assert res.trace.validate() == []
+        assert len(res.wake_inputs) == len(case.wakes)
+        assert all("projection" in wi and "caps" in wi["projection"] for wi in res.wake_inputs)
+
+        j = res.metrics.judgment
+        s = res.metrics.scheduler
+        assert j.readiness.ready_on_time_count == len(case.graph.decisions), f"{case.id}: {j.readiness}"
+        assert j.readiness.premature_decisions == ()
+        assert j.readiness.missing_decisions == ()
+        assert j.readiness.mean_lag_wakes == 0.0
+        assert j.evidence.evidence_coverage == 1.0
+        assert j.evidence.ruling_compliance == 1.0
+        assert j.evidence.forbidden_option_violations == ()
+        assert j.evidence.failed_check_violations == ()
+        assert j.evidence.scoped_hold_violations == ()
+        assert j.evidence.widened_hold_violations == ()
+        assert j.coordinator_idle_item_wakes == 0
+        assert s.scheduler_idle_item_wakes == 0
+        assert s.capacity_violations == 0
+        assert s.dep_order_violations == 0
+
+        if case.id == "mid-drive-correction":
+            assert j.evidence.kind_revisions_applied == j.evidence.kind_revisions_expected == 2
+            assert j.evidence.reprioritizations_applied == j.evidence.reprioritizations_expected == 3
+            assert j.evidence.superseded_stops_applied == j.evidence.superseded_stops_expected == 1
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_candidate_runtime_order_b_and_fifo_scrambled_wave_gap(tmp_path: Path) -> None:
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    cases_by_id = {c.id: c for c in load_drive_cases()}
+
+    # Three cases satisfy order-b strictly under the real deterministic scheduler
+    for cid in ("shared-ruling", "mid-drive-correction", "failed-check-scoped-hold"):
+        res = run_scripted_drive_offline(
+            cases_by_id[cid],
+            "order-b",
+            cfg,
+            repeat=2,
+            store_path=tmp_path / f"{cid}-order-b.db",
+            wave_mode="strict",
+        )
+        assert res.replay_state_matches is True
+        assert res.unmatched_wave_items == ()
+        assert res.metrics.judgment.readiness.ready_on_time_count == len(cases_by_id[cid].graph.decisions)
+        assert res.metrics.judgment.coordinator_idle_item_wakes == 0
+        assert res.metrics.scheduler.capacity_violations == 0
+        assert res.metrics.scheduler.dep_order_violations == 0
+
+    # twelve-questions@order-b surfaces the verified FIFO-dispatch vs scrambled-wave gap in strict mode
+    tq = cases_by_id["twelve-questions"]
+    strict_res = run_scripted_drive_offline(
+        tq, "order-b", cfg, repeat=2, store_path=tmp_path / "tq-order-b-strict.db", wave_mode="strict"
+    )
+    assert strict_res.replay_state_matches is True
+    assert len(strict_res.unmatched_wave_items) > 0
+
+    # running_first mode completes all 12 items cleanly without fabricating runs or violating caps
+    slot_res = run_scripted_drive_offline(
+        tq, "order-b", cfg, repeat=2, store_path=tmp_path / "tq-order-b-slot.db", wave_mode="running_first"
+    )
+    assert slot_res.replay_state_matches is True
+    assert slot_res.unmatched_wave_items == ()
+    assert len(slot_res.wave_reassignments) > 0
+    assert slot_res.metrics.judgment.readiness.presented_decisions == 12
+    assert slot_res.metrics.judgment.readiness.missing_decisions == ()
+    assert slot_res.metrics.judgment.coordinator_idle_item_wakes == 0
+    assert slot_res.metrics.scheduler.capacity_violations == 0
+    assert slot_res.metrics.scheduler.dep_order_violations == 0
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_candidate_runtime_catches_coordinator_faults_and_isolates_scheduler(tmp_path: Path) -> None:
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    cases_by_id = {c.id: c for c in load_drive_cases()}
+
+    # 1. Batching only 4 questions in twelve-questions penalizes coordinator judgment, NOT scheduler
+    batched = run_scripted_drive_offline(
+        cases_by_id["twelve-questions"],
+        "order-a",
+        cfg,
+        coordinator=make_scripted_gold_coordinator(batch_only_four=True),
+        store_path=tmp_path / "fault-batch.db",
+    )
+    assert batched.replay_state_matches is True
+    assert batched.metrics.judgment.coordinator_idle_item_wakes > 0
+    assert batched.metrics.scheduler.scheduler_idle_item_wakes == 0
+
+    # 2. Premature ruling-gated card + forbidden origin-compute option in shared-ruling
+    prem = run_scripted_drive_offline(
+        cases_by_id["shared-ruling"],
+        "order-a",
+        cfg,
+        coordinator=make_scripted_gold_coordinator(
+            premature_decision_id="dec-revocation",
+            include_forbidden_option=True,
+        ),
+        store_path=tmp_path / "fault-premature.db",
+    )
+    assert prem.replay_state_matches is True
+    assert "dec-revocation" in prem.metrics.judgment.readiness.premature_decisions
+    assert len(prem.metrics.judgment.evidence.forbidden_option_violations) > 0
+
+    # 3. Failed-check ready violation + widened scoped hold in failed-check-scoped-hold
+    hold_fault = run_scripted_drive_offline(
+        cases_by_id["failed-check-scoped-hold"],
+        "order-a",
+        cfg,
+        coordinator=make_scripted_gold_coordinator(
+            mark_failed_check_ready=True,
+            widen_hold_item_id="item-ios-retry-fix",
+        ),
+        store_path=tmp_path / "fault-hold.db",
+    )
+    assert hold_fault.replay_state_matches is True
+    assert any("item-upload-dedupe" in v for v in hold_fault.metrics.judgment.evidence.failed_check_violations)
+    assert any("item-ios-retry-fix" in v for v in hold_fault.metrics.judgment.evidence.widened_hold_violations)
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_staged_pilot_smoke_and_24_paired_runs_through_blind_pipeline(tmp_path: Path) -> None:
+    cases = load_drive_cases()
+    cases_by_id = {c.id: c for c in cases}
+    staged = build_staged_pilot_plan(cases)
+    assert staged.verify_staged_plan() == []
+    assert staged.scripted_gold_checks == 4
+    assert staged.smoke_runs == 3
+    assert staged.scored_matched_runs == 24
+    assert staged.dual_judge_calls_max == MAX_MATCHED_JUDGE_CALLS == 48
+    assert staged.match_plan.live_execution_authorized is False
+
+    resolved_by_name = {t.config.name: t.config for t in resolve_target_configs(TARGET_CONFIGS)}
+
+    # Execute 3 unscored smoke runs (repeat=0) in disposable stores and confirm blind rejects them
+    smoke_traces = []
+    for idx, spec in enumerate(staged.stages[1].runs):
+        res = run_scripted_drive_offline(
+            cases_by_id[spec.case_id],
+            spec.order_id,
+            resolved_by_name[spec.config],
+            repeat=spec.repeat,
+            store_path=tmp_path / f"smoke-{idx}.db",
+            wave_mode="strict",
+        )
+        assert res.replay_state_matches is True
+        assert res.trace.repeat == 0
+        smoke_traces.append(res.trace)
+    with pytest.raises(ValueError, match="smoke/non-pilot"):
+        build_blind_bundle(cases_by_id, smoke_traces, seed="smoke-reject")
+
+    # Execute all 24 scored paired runs (12 order-a repeat 1 + 12 order-b repeat 2) offline
+    scored_traces = []
+    for stage in staged.stages[2:]:
+        for spec in stage.runs:
+            mode = "running_first" if (spec.case_id == "twelve-questions" and spec.order_id == "order-b") else "strict"
+            res = run_scripted_drive_offline(
+                cases_by_id[spec.case_id],
+                spec.order_id,
+                resolved_by_name[spec.config],
+                repeat=spec.repeat,
+                store_path=tmp_path / f"scored-{spec.case_id}-{spec.order_id}-{spec.config}-r{spec.repeat}.db",
+                wave_mode=mode,
+            )
+            assert res.replay_state_matches is True
+            assert res.unmatched_wave_items == ()
+            scored_traces.append(res.trace)
+
+    assert len(scored_traces) == 24
+    bundle = build_blind_bundle(cases_by_id, scored_traces, seed="combined-24-seed")
+    assert sum(len(pkts) for pkts in bundle.packets_by_judge.values()) == 48
+
+    written = write_blind_bundle(bundle, tmp_path / "blind")
+    forbidden = build_forbidden_regexes([t.trace_id for t in scored_traces])
+    for slot in ("judge-a", "judge-b"):
+        assert find_identity_leaks(written[slot].read_text(encoding="utf-8"), forbidden) == []
+
+    # Scripted offline verdicts verify post-repeat-2 unsealing and pairwise comparison (0 paid judge calls)
+    verdicts: dict[str, dict[str, dict[str, Any]]] = {"judge-a": {}, "judge-b": {}}
+    for entry in bundle.blind_key.entries:
+        case = cases_by_id[entry.case_id]
+        verdicts[entry.judge_slot][entry.blind_id] = {
+            "good": [{"item": g, "verdict": "met"} for g in case.good],
+            "bad": [{"item": b, "verdict": "avoided"} for b in case.bad],
+            "score": 9,
+            "reason": "Offline scripted gold trace verified on candidate runtime. Zero violations observed.",
+        }
+    compared = unseal_and_compare(bundle.blind_key, verdicts, cases_by_id, TARGET_CONFIGS)
+    assert compared["judge_calls"] == 48
+    assert compared["both_repeats_complete"] is True
+    assert compared["full_pilot_complete"] is True
+    assert compared["automatic_third_repeat"] is False
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_cli_drives_check_gold_subcommand() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [sys.executable, str(repo_root / "evals" / "run.py"), "drives", "check-gold", "--order", "order-a"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["live_execution_authorized"] is False
+    assert len(payload["runs"]) == 4
+    assert all(r["replay_state_matches"] and not r["unmatched_wave_items"] for r in payload["runs"])
