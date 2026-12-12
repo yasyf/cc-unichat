@@ -175,8 +175,9 @@ def place(state: State, about: str, to: str | None = None, apart: bool = False) 
     own = {t for t in (about, under) if t and not isinstance(get(t), Lane)} - ({ask.id} if ask else set())
     if found := next((p.ref for p in roots if p.about in own), None):
         return found
-    fb = s if ok and permalink(s) in (None, permalink(s, True)) else None
-    return fb or next((p.ref for p in roots if ask and p.about == ask.id), None)
+    if ok and permalink(s) in (None, permalink(s, True)):
+        return s
+    return next((p.ref for p in roots if ask and p.about == ask.id), None)
 
 
 def addressed(
