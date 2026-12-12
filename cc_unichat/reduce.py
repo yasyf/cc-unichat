@@ -1036,13 +1036,8 @@ def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, 
         rid, raw_for, yld = data.get("run"), needs.get("for"), bool(needs.get("yield"))
         run = subjects.get(rid) if isinstance(rid, str) else None
         ok_run = isinstance(run, Run) and run.open
-        caller = (
-            subjects.get(run.about)
-            if yld and ok_run
-            else subjects.get(raw_for)
-            if not yld and isinstance(raw_for, str)
-            else None
-        )
+        cid = run.about if yld and ok_run else raw_for if not yld and isinstance(raw_for, str) else ""
+        caller = subjects.get(cid)
         if not (isinstance(caller, Task) and caller.open and caller.role not in (JOB, "parent")):
             return "--yield requires an open worker task run" if yld else f"{raw_for!r} is not an open worker task"
         if raw_for is not None and raw_for != caller.id:
@@ -1355,24 +1350,21 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
 
     lane = state.subjects.get(lane_id)
     owner = surviving_owner(state, lane_id, lane.cleanup_owner) if isinstance(lane, Lane) else None
-    runs = sorted(
-        (r for r in state.of(Run) if r.role != "judge" and lane_of_run(state, r) == lane_id), key=lambda r: seq(r.id)
-    )
     rels = {rel.id.removeprefix("release-") for rel in state.live(model.Release)}
     groups: dict[tuple[str, str], list[Run]] = defaultdict(list)
     other_by: dict[tuple[str, str], list[Run]] = defaultdict(list)
-    for r in runs:
+    runs: list[Run] = []
+    for r in sorted((r for r in state.of(Run) if r.role != "judge"), key=lambda r: seq(r.id)):
+        same = lane_of_run(state, r) == lane_id
+        if same:
+            runs.append(r)
         if k := res_key(r):
-            groups[k].append(r)
-    for r in state.live(Run):
-        if (
-            r.role != "judge"
-            and lane_of_run(state, r) != lane_id
-            and (k := res_key(r))
-            and k[0] in ("workspace", "cursor")
-        ):
-            other_by[k].append(r)
+            if same:
+                groups[k].append(r)
+            elif r.open and k[0] in ("workspace", "cursor"):
+                other_by[k].append(r)
 
+    done_states = ("local_stopped", "shared_elsewhere", "released_recorded", "unstarted", "released_unconfirmed")
     resources, unresolved = [], []
     for (kind, rid), grp in sorted(groups.items()):
         lh, last, others = [r.id for r in grp if r.open], grp[-1], other_by.get((kind, rid), [])
@@ -1390,15 +1382,7 @@ def lane_resources(state: State, lane_id: str, released_ids: Collection[str] = (
             (True, "released_unconfirmed" if last.released is None and last.outcome == "ok" else "stopped_unverified"),
         )
         st = next(name for ok, name in states if ok)
-        absent = st == "released_recorded"
-        unres = st in (
-            "launch_in_flight",
-            "stopping",
-            "releasing",
-            "retained",
-            "stopped_unverified",
-            "stop_unconfirmed",
-        )
+        absent, unres = st == "released_recorded", st not in done_states
         ol = lane_of_run(state, others[0]) if others and not lh else lane_id
         co = ol if others and not lh else (owner or ("daemon" if unres else None))
         own = {"lane": ol, "cleanup_owner": co, "held_by": [*lh, *(r.id for r in others)]}
@@ -1440,11 +1424,7 @@ def assign_cleanup(state: State, event: Event, lane_id: str, why: str, owner: st
     for old in [t for t in state.live(Task) if t.needs.get("cleanup_for") == lane_id and t.lane != owner]:
         why_re = f"reassigned to {owner or 'operator'}"
         state, more = fence_task(state, event, old, close="stopped", why=why_re)
-        if (
-            isinstance(oa := state.subjects.get(old.ask), Ask)
-            and oa.open
-            and oa.id == f"ask-cleanup-{lane_id}.{old.lane}"
-        ):
+        if isinstance(oa := state.subjects.get(f"ask-cleanup-{lane_id}.{old.lane}"), Ask) and oa.open:
             state = state.put(replace(oa, wait=None, stopped=why_re))
         state, sw = settle(state, old.lane, event)
         effects += [*more, *sw]
@@ -1494,10 +1474,9 @@ def stop_lane(state: State, event: Event) -> Result:
                 undo_decs.append(did)
             case Run() if lane_of_run(state, s) == lane_id:
                 if s.role == "judge" or (s.held is not None and s.stream is None):
-                    done = replace(
-                        s, wait=None, held=None, outcome="stopped", result=f"stopped: {why}", finished=event.at
+                    updates.append(
+                        replace(s, wait=None, held=None, outcome="stopped", result=f"stopped: {why}", finished=event.at)
                     )
-                    updates.append(done)
                     if s.id == lane.run:
                         lane = updates[0] = replace(lane, run=None)
                 else:
@@ -1509,31 +1488,23 @@ def stop_lane(state: State, event: Event) -> Result:
                 updates.append(replace(s, wait=None))
     state = state.put(*updates)
     for did in undo_decs:
-        state, more = sync_posts(
-            state, event, [p for p in decision_cards(state.subjects, state[did]) if p.ref and not p.draft]
-        )
+        cards = [p for p in decision_cards(state.subjects, state[did]) if p.ref and not p.draft]
+        state, more = sync_posts(state, event, cards)
         effects += more
     for d in [d for d in state.live(Decision) if d.lane == lane_id]:
         state, more = withdraw(state, event, d.id, f"lane stopped: {why}")
         effects += more
     state, clean_eff = assign_cleanup(state, event, lane_id, why, eff_owner)
     effects += clean_eff
-    for dep in [
+    deps_ln = [
         ln for ln in state.of(Lane) if ln.id != lane_id and ln.stopped is not None and ln.cleanup_owner == lane_id
-    ]:
+    ]
+    for dep in deps_ln:
         nxt = surviving_owner(state, dep.id, owner)
         state = state.put(replace(dep, cleanup_owner=nxt))
         tail = f"reassigned to {nxt}." if nxt else "reassignment required."
-        effects.append(
-            Effect(
-                "operator.tell",
-                {
-                    "about": dep.id,
-                    "lane": dep.id,
-                    "text": f"Cleanup owner {lane_id} for stopped {dep.id} stopped; {tail}",
-                },
-            )
-        )
+        msg = f"Cleanup owner {lane_id} for stopped {dep.id} stopped; {tail}"
+        effects.append(Effect("operator.tell", {"about": dep.id, "lane": dep.id, "text": msg}))
         state, re_eff = assign_cleanup(state, event, dep.id, dep.stopped, nxt)
         effects += re_eff
     state, more = schedule(state, event)
