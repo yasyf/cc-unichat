@@ -1044,11 +1044,21 @@ def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, 
     return None
 
 
+def open_children(subjects: Mapping[str, Subject], task: Task) -> list[Task]:
+    if task.needs.get("node") != "work":
+        return []
+    return [c for i in task.needs.get("children") or () if isinstance(c := subjects.get(i), Task) and c.open]
+
+
 def task_updated_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
     if not isinstance(t := subjects.get(subject), Task):
         return f"{subject} is not a task"
-    if not t.open or t.role == "parent" or t.wait.deadline is not None:
-        return f"{subject} is already closed" if not t.open else f"{subject} is not schedulable work"
+    if t.role == "parent" or (t.open and t.wait.deadline is not None):
+        return f"{subject} is not schedulable work"
+    if not t.open:
+        prio_only = set(data) - {"run", "ledger"} == {"priority"}
+        if not (t.outcome == "ok" and prio_only and open_children(subjects, t)):
+            return f"{subject} is already closed"
     if "priority" not in data and "after" not in data:
         return "pass --priority, --after, or --clear-after"
     if "priority" in data and type(data["priority"]) is not int:
@@ -1103,10 +1113,14 @@ def task(state: State, event: Event) -> Result:
 
 @on("task.updated")
 def update_task(state: State, event: Event) -> Result:
-    data = event.data
+    t, data = state[event.subject], event.data
+    kids = open_children(state.subjects, t) if "priority" in data else []
+    if not t.open and not (t.outcome == "ok" and set(data) - {"run", "ledger"} == {"priority"} and kids):
+        return state, []
     fields = {k: data[k] for k in ("priority",) if k in data}
     fields |= {"after": tuple(dict.fromkeys(data["after"]))} if "after" in data else {}
-    return schedule(state.put(replace(state[event.subject], **fields)), event)
+    updated = [replace(t, **fields), *(replace(c, priority=data["priority"]) for c in kids)]
+    return schedule(state.put(*updated), event)
 
 
 @on("task.stopped")
