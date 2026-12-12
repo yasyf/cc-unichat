@@ -573,7 +573,7 @@ def rework_or_fail(
             "history": hist,
         }
         state, effects = state.put(replace(work, wait=OWNER, outcome=None, why=None, needs=wn)), []
-        for child in item_nodes(state, work) if is_work else [node, *item_nodes(state, work, node.id)]:
+        for child in item_nodes(state, work):
             state, more = fence_task(state, event, state[child.id])
             state, effects = (
                 state.put(replace(state[child.id], needs={**state[child.id].needs, "round": rnd + 1})),

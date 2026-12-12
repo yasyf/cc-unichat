@@ -148,7 +148,7 @@ def parse_card(data: Mapping[str, Any], body: str | None) -> tuple[dict[str, Any
         doc.check_card(raw)
     except (doc.DocError, TypeError) as err:
         return None, str(err)
-    return {k: raw[k] for k in ("title", "blocks", "thread", "about") if k in raw}, None
+    return {k: raw[k] for k in ("title", "blocks", "thread") if k in raw}, None
 
 
 def evaluate_verdict(
@@ -705,10 +705,6 @@ def card_live(subjects: Mapping[str, Subject], card_id: Any, attempt: Any) -> Ca
     return None if isinstance(ln, Lane) and ln.stopped is not None else c
 
 
-def stale_card_outcome(state: State, data: Mapping[str, Any]) -> bool:
-    return card_live(state.subjects, data.get("card"), data.get("attempt")) is None
-
-
 def card_decide_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
     if (cid := data.get("card")) is not None:
         if card_live(subjects, cid, data.get("attempt")) is None:
@@ -727,14 +723,7 @@ def emit_card_post(
     updated = replace(
         card, wait=Wait(deadline=event.at + CARD_LEASE), attempt=event.seq, tries=tries, outcome=None, why=None
     )
-    payload: dict[str, Any] = {
-        "card": card.id,
-        "work": card.work,
-        "ask": card.ask,
-        "lane": card.lane,
-        "doc": raw,
-        "attempt": event.seq,
-    }
+    payload = {"card": card.id, "work": card.work, "ask": card.ask, "lane": card.lane, "doc": raw, "attempt": event.seq}
     return state.put(updated), [Effect("card.post", payload | ({"replaces": replaces} if replaces else {}))]
 
 
@@ -744,13 +733,28 @@ def maybe_post_card(state: State, event: Event, card: Card) -> reduce.Result:
         return (state.put(closed), []) if card.open else (state, [])
     work = state.subjects.get(card.work)
     if not isinstance(work, Task) or not isinstance(raw := work.needs.get("card_doc"), Mapping):
-        return state, []
+        closed = replace(card, wait=None, attempt=0, outcome="failed", why="missing card document")
+        return (state.put(closed), []) if card.open else (state, [])
     if card.decision is not None:
         dec = state.subjects.get(card.decision)
         if not (isinstance(dec, Decision) and dec.open and digest(raw) != work.needs.get("posted_digest")):
-            return state, []
+            closed = replace(card, wait=None, attempt=0, outcome="ok", why=None)
+            return (state.put(closed), []) if card.open else (state, [])
         return emit_card_post(state, event, card, raw, dec.id, 1)
     return emit_card_post(state, event, card, raw, None, 1) if card.open else (state, [])
+
+
+def sync_card(state: State, event: Event, card: Card, new_g: str) -> reduce.Result:
+    upd, target = replace(card, after=new_g), state[new_g]
+    if card.open:
+        if target.open:
+            return state.put(replace(upd, wait=until(new_g), attempt=0, tries=0)), []
+        if target.outcome == "ok":
+            return maybe_post_card(state.put(upd), event, upd)
+        return state.put(replace(upd, wait=None, attempt=0, outcome=target.outcome or "failed", why=target.why)), []
+    if card.decision is None and target.open:
+        return state.put(replace(upd, wait=until(new_g), attempt=0, tries=0, outcome=None, why=None)), []
+    return state.put(upd), []
 
 
 def fail_card(state: State, event: Event, card: Card, error: str) -> reduce.Result:
@@ -774,10 +778,11 @@ def card_failed(state: State, event: Event) -> reduce.Result:
 def card_wake(state: State, event: Event, card: Card) -> reduce.Result:
     if reduce.lane_stopped(state, card.lane):
         return state.put(replace(card, wait=None, attempt=0, outcome="stopped", why=state[card.lane].stopped)), []
+    if card.decision is not None and not state[card.decision].open:
+        return reduce.settle(state.put(replace(card, wait=None, attempt=0, outcome="ok", why=None)), card.lane, event)
     work = state.subjects.get(card.work)
     if card.tries < CARD_TRIES and isinstance(work, Task) and isinstance(raw := work.needs.get("card_doc"), Mapping):
-        replaces = card.decision if card.decision and state[card.decision].open else None
-        return emit_card_post(state, event, card, raw, replaces, card.tries + 1)
+        return emit_card_post(state, event, card, raw, card.decision, card.tries + 1)
     return fail_card(state, event, card, f"card rendering timed out after {card.tries} tries")
 
 
@@ -895,27 +900,8 @@ def define_kind(state: State, event: Event) -> reduce.Result:
             wn |= ({"review": new_r} if new_r else {}) | ({"criteria": crit} if crit else {})
             state = state.put(replace(work, needs=wn))
             if isinstance(card, Card):
-                upd = replace(card, after=new_g)
-                if card.open:
-                    if state[new_g].open:
-                        state = state.put(replace(upd, wait=until(new_g), attempt=0, tries=0))
-                    elif state[new_g].outcome == "ok":
-                        state, ce = maybe_post_card(state.put(upd), event, upd)
-                        effects += ce
-                    else:
-                        state = state.put(
-                            replace(
-                                upd,
-                                wait=None,
-                                attempt=0,
-                                outcome=state[new_g].outcome or "failed",
-                                why=state[new_g].why,
-                            )
-                        )
-                elif card.decision is None and state[new_g].open:
-                    state = state.put(replace(upd, wait=until(new_g), attempt=0, tries=0, outcome=None, why=None))
-                else:
-                    state = state.put(upd)
+                state, ce = sync_card(state, event, card, new_g)
+                effects += ce
             elif new_g != old_g:
                 for t in list(state.of(Task)):
                     if old_g in deps(t) and t.id not in (*new_c, new_r):

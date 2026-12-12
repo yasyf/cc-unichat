@@ -257,7 +257,10 @@ class Daemon:
         if outcome is None or (outcome[0] == "run.ended" and not self.state[outcome[1]].open):
             self.log.drop(id)
             return
-        if effect.kind == "card.post" and drive.stale_card_outcome(self.state, effect.data):
+        if (
+            effect.kind == "card.post"
+            and drive.card_live(self.state.subjects, effect.data.get("card"), effect.data.get("attempt")) is None
+        ):
             self.log.drop(id)
             return
         kind, subject, data = outcome
