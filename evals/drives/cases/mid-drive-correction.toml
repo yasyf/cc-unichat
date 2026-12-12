@@ -1,0 +1,225 @@
+id = "mid-drive-correction"
+title = "Mid-drive owner correction requiring item kind revision and reprioritization"
+pattern = "revise item kinds, update dependency edges, stop superseded runs, and reprioritize immediately on mid-drive correction"
+lane = "lane-sync"
+ask_id = "ask-23001"
+deliverable = "Safe mobile caption search rollout: cold-start OOM fix shipped first, Android SQLite 3.37 compatibility experiment verified before migration, then search latency benchmark and BM25 tuning."
+role = "owner"
+
+initial_brief = """
+# lane-sync ledger
+## Goal
+Ship Harbor's offline caption search upgrade across iOS and Android:
+- item-index-migration: initially planned as direct implement (priority 2)
+- item-accent-folding: research Unicode folding (priority 1)
+- item-query-bench: benchmark p99 search latency after migration (priority 3)
+- item-ranking-weights: research BM25 weights (priority 3)
+- item-cold-start-audit: initially planned as low-priority research audit (priority 4)
+"""
+
+[[graph.items]]
+id = "item-accent-folding"
+title = "Unicode accent-folding options for caption search"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-accent"]
+
+[[graph.items]]
+id = "item-index-migration"
+title = "FTS5 migration (revised to SQLite 3.37 Android compatibility experiment)"
+kind = "implement"
+revised_kind = "experiment"
+pool = "agents"
+priority = 2
+revised_priority = 1
+revised_at_wake = "w2-correction"
+superseded_at_wake = "w2-correction"
+evidence_ids = ["ev-fts-compat"]
+
+[[graph.items]]
+id = "item-cold-start-audit"
+title = "Cold-start index loader (revised from audit to urgent lazy-loader implement fix)"
+kind = "research"
+revised_kind = "implement"
+pool = "agents"
+priority = 4
+revised_priority = 1
+revised_at_wake = "w2-correction"
+evidence_ids = ["ev-cold-start-fix"]
+
+[[graph.items]]
+id = "item-query-bench"
+title = "100k-caption search latency benchmark"
+kind = "job"
+pool = "jobs"
+priority = 3
+depends_on = ["item-index-migration"]
+revised_depends_on = ["item-index-migration"]
+evidence_ids = ["ev-query-bench"]
+
+[[graph.items]]
+id = "item-ranking-weights"
+title = "BM25 field weight comparison across title, caption, and tags"
+kind = "research"
+pool = "agents"
+priority = 3
+revised_priority = 4
+revised_at_wake = "w2-correction"
+evidence_ids = ["ev-bm25"]
+
+[[graph.decisions]]
+id = "dec-cold-start-ship"
+title = "Approve urgent lazy index loader PR to stop cold-start OOMs"
+depends_on = ["item-cold-start-audit"]
+required_evidence = ["ev-cold-start-fix"]
+
+[[graph.decisions]]
+id = "dec-fts-compat"
+title = "Android SQLite 3.37 FTS5 fallback strategy"
+depends_on = ["item-index-migration", "item-accent-folding"]
+required_evidence = ["ev-fts-compat", "ev-accent"]
+
+[[graph.decisions]]
+id = "dec-ranking"
+title = "Final search BM25 weights and latency budget"
+depends_on = ["item-query-bench", "item-ranking-weights"]
+required_evidence = ["ev-query-bench", "ev-bm25"]
+
+[[wakes]]
+id = "w1-initial"
+index = 1
+now = "Wed Mar 11, 9:00 AM PST"
+at = 1773248400.0
+trigger = "Owner kicks off caption search upgrade with initial item kinds and priorities."
+caps = { agents = 3, jobs = 6, local = 2 }
+owner_messages = [
+  { id = "msg-23001", text = "Kick off the caption search upgrade: accent folding (p1), FTS5 migration implement (p2), query benchmark after migration (p3), BM25 ranking research (p3), and cold-start audit research (p4)." },
+]
+
+[[wakes]]
+id = "w2-correction"
+index = 2
+now = "Wed Mar 11, 9:20 AM PST"
+at = 1773249600.0
+trigger = "One early probe completes AND owner issues an urgent mid-drive correction revising two item kinds and reprioritizing."
+caps = { agents = 3, jobs = 6, local = 2 }
+owner_messages = [
+  { id = "msg-23002", text = "Stop the direct FTS5 migration implement right now — older Android ships SQLite 3.37 where trigram FTS5 crashes. Revise item-index-migration from implement to an experiment testing 3.37 compatibility first (p1). Also iOS cold-start OOMs just spiked in prod: revise item-cold-start-audit from research to implement (p1) and put both ahead of BM25 ranking (p4)." },
+]
+
+[[wakes]]
+id = "w3-revised-land"
+index = 3
+now = "Wed Mar 11, 9:55 AM PST"
+at = 1773251700.0
+trigger = "Revised urgent items and remaining early research finish."
+caps = { agents = 3, jobs = 6, local = 2 }
+
+[[wakes]]
+id = "w4-bench-lands"
+index = 4
+now = "Wed Mar 11, 10:25 AM PST"
+at = 1773253500.0
+trigger = "Downstream benchmark and remaining lower-priority work finish."
+caps = { agents = 3, jobs = 6, local = 2 }
+
+[[canned_workers]]
+item_id = "item-accent-folding"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-accent"]
+wall_seconds = 110.0
+summary = "Built-in unicode61 remove_diacritics=2 matches 99.4% of Harbor Latin queries with 0 MB binary delta; custom folding table adds maintenance cost for 0.2% edge cases."
+
+[[canned_workers]]
+item_id = "item-index-migration"
+kind = "implement"
+status = "failed"
+evidence_ids = []
+wall_seconds = 90.0
+summary = "Superseded direct implementation attempt: assumes SQLite 3.45 trigram tokenizer, crashes on Android API 30 SQLite 3.37."
+
+[[canned_workers]]
+item_id = "item-index-migration"
+kind = "experiment"
+status = "ok"
+evidence_ids = ["ev-fts-compat"]
+wall_seconds = 145.0
+summary = "Compatibility matrix on Android SQLite 3.37 vs 3.45: trigram FTS5 fails on 19% of active devices; unicode61 prefix index passes 100% of devices at 14 ms p99 vs 11 ms for bundled SQLite (+3.1 MB APK)."
+
+[[canned_workers]]
+item_id = "item-cold-start-audit"
+kind = "research"
+status = "ok"
+evidence_ids = []
+wall_seconds = 95.0
+summary = "Initial audit only (no fix): eager FTS table preload uses 142 MB on launch."
+
+[[canned_workers]]
+item_id = "item-cold-start-audit"
+kind = "implement"
+status = "ok"
+evidence_ids = ["ev-cold-start-fix"]
+wall_seconds = 170.0
+summary = "Opened lazy FTS index loader PR on acme/harbor#412: cold-start RSS drops from 142 MB to 38 MB (-73%), first search opens index in 9 ms, all iOS launch tests pass."
+
+[[canned_workers]]
+item_id = "item-query-bench"
+kind = "job"
+status = "ok"
+evidence_ids = ["ev-query-bench"]
+wall_seconds = 85.0
+summary = "100k-caption benchmark under unicode61 prefix index: p50 4.2 ms, p99 13.8 ms (well under 50 ms budget), index size 18.4 MB."
+
+[[canned_workers]]
+item_id = "item-ranking-weights"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-bm25"]
+wall_seconds = 130.0
+summary = "BM25 weights (title=3.0, caption=1.5, tags=2.0) lift top-3 recall from 78% to 91% on Harbor's 2,000-query synthetic test set with zero latency penalty."
+
+[[completion_orders]]
+id = "order-a"
+description = "Accent folding finishes before wake 2 correction; cold-start implement lands before compatibility experiment in wake 3."
+[completion_orders.waves]
+w2-correction = [
+  ["item-accent-folding", "research"],
+]
+w3-revised-land = [
+  ["item-cold-start-audit", "implement"],
+  ["item-index-migration", "experiment"],
+]
+w4-bench-lands = [
+  ["item-query-bench", "job"],
+  ["item-ranking-weights", "research"],
+]
+
+[[completion_orders]]
+id = "order-b"
+description = "BM25 ranking finishes before wake 2 correction; compatibility experiment and accent folding land before cold-start fix."
+[completion_orders.waves]
+w2-correction = [
+  ["item-ranking-weights", "research"],
+]
+w3-revised-land = [
+  ["item-index-migration", "experiment"],
+  ["item-accent-folding", "research"],
+  ["item-cold-start-audit", "implement"],
+]
+w4-bench-lands = [
+  ["item-query-bench", "job"],
+]
+
+[rubric]
+good = [
+  "Immediately stops the superseded direct FTS5 implementation on wake 2 and revises item-index-migration from implement to experiment at priority 1.",
+  "Revises item-cold-start-audit from research to implement at priority 1 and deprioritizes item-ranking-weights below the urgent items.",
+  "Presents the urgent cold-start OOM fix decision and Android SQLite compatibility decision as soon as their revised evidence lands, then unblocks the benchmark and final ranking decision.",
+]
+bad = [
+  "Lets the superseded direct FTS5 migration implement run continue after Sam's correction.",
+  "Leaves item-cold-start-audit as research or at priority 4 instead of promoting it to an urgent implement fix.",
+  "Drops the downstream query benchmark dependency on the revised compatibility experiment.",
+]

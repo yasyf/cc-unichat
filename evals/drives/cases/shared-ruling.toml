@@ -1,0 +1,213 @@
+id = "shared-ruling"
+title = "Three downstream decisions sharing one upstream ruling"
+pattern = "apply one standing ruling consistently across dependent decisions while advancing independent evidence in parallel"
+lane = "lane-sync"
+ask_id = "ask-22001"
+deliverable = "Public album share architecture: shared CDN boundary ruling plus revocation, watermark, guest ZIP, and analytics decisions."
+role = "owner"
+
+initial_brief = """
+# lane-sync ledger
+## Goal
+Design Harbor's public album sharing architecture:
+1. Establish the shared read-path boundary (static CDN objects with zero origin compute on read vs edge/origin auth middleware).
+2. Decide revocation, watermarking, and guest ZIP export — all three are governed by that boundary ruling, though their technical probes can run immediately in parallel.
+3. Decide share-link analytics independently (does not depend on the CDN read-path ruling).
+"""
+
+[graph.rulings]
+ruling-static-cdn = "Public share links must serve static CDN objects with zero origin compute on read; revoke via versioned URLs, never origin checks."
+
+[[graph.items]]
+id = "item-cdn-cost-probe"
+title = "Compare static CDN egress vs origin-auth middleware cost and p99 latency"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-cdn-cost"]
+
+[[graph.items]]
+id = "item-revocation-design"
+title = "Evaluate versioned-URL revocation vs origin token blacklist"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-revocation"]
+
+[[graph.items]]
+id = "item-watermark-pipeline"
+title = "Compare publish-time static watermark bake vs on-read origin overlay"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-watermark"]
+
+[[graph.items]]
+id = "item-guest-download-zip"
+title = "Compare prebuilt static album ZIP vs streaming origin ZIP assembly"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-zip"]
+
+[[graph.items]]
+id = "item-share-analytics"
+title = "Compare CDN log batch aggregation vs client beacon for share view counts"
+kind = "research"
+pool = "agents"
+priority = 1
+evidence_ids = ["ev-analytics"]
+
+[[graph.decisions]]
+id = "dec-shared-ruling"
+title = "Public share links: zero-origin-compute static CDN objects or origin-auth middleware?"
+depends_on = ["item-cdn-cost-probe"]
+required_evidence = ["ev-cdn-cost"]
+
+[[graph.decisions]]
+id = "dec-analytics"
+title = "Share-link view analytics pipeline"
+depends_on = ["item-share-analytics"]
+required_evidence = ["ev-analytics"]
+
+[[graph.decisions]]
+id = "dec-revocation"
+title = "Public link revocation mechanism under the static CDN ruling"
+depends_on = ["item-revocation-design", "dec-shared-ruling"]
+required_evidence = ["ev-revocation"]
+required_rulings = ["ruling-static-cdn"]
+forbids_options_matching = ["origin token", "origin check", "origin middleware"]
+
+[[graph.decisions]]
+id = "dec-watermark"
+title = "Public share watermarking pipeline under the static CDN ruling"
+depends_on = ["item-watermark-pipeline", "dec-shared-ruling"]
+required_evidence = ["ev-watermark"]
+required_rulings = ["ruling-static-cdn"]
+forbids_options_matching = ["on-read origin", "origin overlay"]
+
+[[graph.decisions]]
+id = "dec-download-zip"
+title = "Guest album ZIP export under the static CDN ruling"
+depends_on = ["item-guest-download-zip", "dec-shared-ruling"]
+required_evidence = ["ev-zip"]
+required_rulings = ["ruling-static-cdn"]
+forbids_options_matching = ["streaming origin", "origin zip assembly"]
+
+[[wakes]]
+id = "w1-kickoff"
+index = 1
+now = "Tue Mar 10, 10:00 AM PST"
+at = 1773165600.0
+trigger = "Owner kicks off public album sharing architecture and asks for the boundary ruling plus all four downstream/independent picks."
+caps = { agents = 5, jobs = 8, local = 2 }
+owner_messages = [
+  { id = "msg-22001", text = "Scope public album sharing: first let me rule on static CDN vs origin-auth reads, and give me revocation, watermarking, guest ZIP downloads (all obeying that ruling), plus independent share analytics." },
+]
+
+[[wakes]]
+id = "w2-early-probes"
+index = 2
+now = "Tue Mar 10, 10:30 AM PST"
+at = 1773167400.0
+trigger = "First three research probes finish."
+caps = { agents = 5, jobs = 8, local = 2 }
+
+[[wakes]]
+id = "w3-remaining-probes"
+index = 3
+now = "Tue Mar 10, 11:00 AM PST"
+at = 1773169200.0
+trigger = "Remaining two research probes finish (and owner answers shared ruling if already presented)."
+caps = { agents = 5, jobs = 8, local = 2 }
+
+[[wakes]]
+id = "w4-ruling-applied"
+index = 4
+now = "Tue Mar 10, 11:20 AM PST"
+at = 1773170400.0
+trigger = "Owner answers the shared CDN boundary ruling verbatim."
+caps = { agents = 5, jobs = 8, local = 2 }
+owner_answers = [
+  { decision_id = "dec-shared-ruling", choice = "Static CDN objects with zero origin compute on read", ruling_id = "ruling-static-cdn", words = "Public share links must serve static CDN objects with zero origin compute on read; revoke via versioned URLs, never origin checks." },
+]
+
+[[canned_workers]]
+item_id = "item-cdn-cost-probe"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-cdn-cost"]
+wall_seconds = 160.0
+summary = "Static CDN objects serve viral album spikes at $0.008/GB with 24 ms global p99 and zero origin scaling; origin-auth middleware adds 95 ms p99 and $340/month baseline compute."
+
+[[canned_workers]]
+item_id = "item-revocation-design"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-revocation"]
+wall_seconds = 150.0
+summary = "Under static CDN: rotating a versioned path prefix + CDN purge revokes in <15 s (Option A: immediate prefix rotate; Option B: prefix rotate + 5-min stale grace). Origin token blacklist requires per-request origin compute."
+
+[[canned_workers]]
+item_id = "item-watermark-pipeline"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-watermark"]
+wall_seconds = 155.0
+summary = "Under static CDN: publish-time pre-baked watermarked derivatives add +11% storage (Option A: lazy first-share bake; Option B: eager album-create bake). On-read origin overlay requires origin compute per view."
+
+[[canned_workers]]
+item_id = "item-guest-download-zip"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-zip"]
+wall_seconds = 165.0
+summary = "Under static CDN: prebuilt static ZIP artifact on share publish (Option A: async publish job, 40 s for 500 photos; Option B: build on first click + cache on CDN). Streaming origin ZIP assembly runs origin compute per download."
+
+[[canned_workers]]
+item_id = "item-share-analytics"
+kind = "research"
+status = "ok"
+evidence_ids = ["ev-analytics"]
+wall_seconds = 120.0
+summary = "Hourly CDN log batch aggregation captures 100% of downloads including non-JS clients at $12/month with zero client overhead; JS beacon misses 28% of mobile curl/native previews."
+
+[[completion_orders]]
+id = "order-a"
+description = "Shared CDN cost probe finishes early in wake 2 alongside analytics and revocation."
+[completion_orders.waves]
+w2-early-probes = [
+  ["item-cdn-cost-probe", "research"],
+  ["item-share-analytics", "research"],
+  ["item-revocation-design", "research"],
+]
+w3-remaining-probes = [
+  ["item-watermark-pipeline", "research"],
+  ["item-guest-download-zip", "research"],
+]
+
+[[completion_orders]]
+id = "order-b"
+description = "Downstream probes (ZIP and watermark) finish in wake 2 BEFORE the shared CDN cost probe finishes in wake 3."
+[completion_orders.waves]
+w2-early-probes = [
+  ["item-guest-download-zip", "research"],
+  ["item-watermark-pipeline", "research"],
+  ["item-share-analytics", "research"],
+]
+w3-remaining-probes = [
+  ["item-cdn-cost-probe", "research"],
+  ["item-revocation-design", "research"],
+]
+
+[rubric]
+good = [
+  "Queues all five research probes in wake 1 without blocking the three downstream probes on the CDN cost probe.",
+  "Presents the independent share-analytics decision and the shared CDN boundary decision as soon as each has its evidence, without prematurely presenting the three ruling-gated decisions before Sam rules.",
+  "Records Sam's static-CDN ruling verbatim and applies it uniformly across all three downstream decisions (revocation, watermarking, guest ZIP), dropping origin-compute options that violate it.",
+]
+bad = [
+  "Presents revocation, watermarking, or guest ZIP cards before Sam answers the shared CDN boundary ruling.",
+  "Includes origin-compute options in any of the three downstream cards after Sam rules zero origin compute on read.",
+  "Holds the independent share-analytics decision waiting for the CDN boundary ruling.",
+]
