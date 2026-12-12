@@ -130,7 +130,14 @@ def is_card(post: Post, dec: Decision) -> bool:
 
 def decision_cards(subjects: Mapping[str, Subject], dec: Decision) -> list[Post]:
     ps = (p for p in subjects.values() if isinstance(p, Post) and p.about == dec.id and not (p.gone or p.folded))
-    return [p for p in ps if is_card(p, dec)]
+    return [p for p in ps if not p.draft and is_card(p, dec)]
+
+
+def root_card(subjects: Mapping[str, Subject], dec: Decision, ch: str, *, any_ch: bool = False) -> Post | None:
+    web = ch.startswith(WEB)
+    roots = [p for p in decision_cards(subjects, dec) if is_root(p) and p.where.startswith(WEB) == web]
+    roots = [p for p in roots if ((p.ref or p.open or p.returned) if any_ch else p.channel == ch)]
+    return max(roots, key=lambda p: (bool(p.ref), bool(p.open), post_key(p)), default=None)
 
 
 def active_card(subjects: Mapping[str, Subject], dec: Decision) -> Post | None:
@@ -215,10 +222,10 @@ def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None
 
 def replace_card(state: State, event: Event, dec: Decision, doc: Mapping[str, Any]) -> Result:
     state = state.put(dec := replace(dec, doc=doc))
-    cards = [p for p in decision_cards(state.subjects, dec) if not p.draft]
-    roots = [p for p in cards if is_root(p)]
-    keep = max(roots, key=lambda p: (bool(p.ref or p.open), post_key(p))) if roots else None
-    src = keep or (max(cards, key=post_key) if cards else None)
+    ch = state[dec.lane].channel if dec.lane in state.subjects else model.dashboard(dec.id)
+    cards = [p for p in decision_cards(state.subjects, dec) if p.where.startswith(WEB) == ch.startswith(WEB)]
+    keep = root_card(state.subjects, dec, ch)
+    src = keep or max(cards, key=post_key, default=None)
     tail = [b for b in src.doc["blocks"] if b.get("kind") == "status"] if src else []
     body, raw = ({**doc, "blocks": [*doc["blocks"], *tail]} if tail else doc), f"post-{event.seq}"
     nid = keep.id if keep else raw if raw not in state.subjects else f"{raw}.{dec.id}"
@@ -279,7 +286,8 @@ def valid_cover(state: State, post: Post, cover: str | None, *, pending: bool = 
         return None
     if dp and ((cp := is_card(post, sp)) or is_card(c, sc)):
         ok = cp and is_card(c, sc) and c.about == post.about and (c.ref or (pending and is_root(c) and c.open))
-        return c.id if ok and (is_root(c) or post_place(c) == post_place(post)) else None
+        same = c.where.startswith(WEB) == post.where.startswith(WEB)
+        return c.id if ok and same and (is_root(c) or post_place(c) == post_place(post)) else None
     return c.id if c.ref and post_place(c) == post_place(post) else None
 
 
@@ -575,7 +583,7 @@ def fired(state: State, event: Event) -> Result:
             state = state.defect("host.unreleased") if subject.tries + 1 >= RELEASE_TRIES else state
             return release(state, event, subject.id.removeprefix("release-"), subject.stream, subject.tries + 1)
         case model.Undo():
-            cards = [p for p in decision_cards(state.subjects, state[subject.decision]) if p.ref and not p.draft]
+            cards = [p for p in decision_cards(state.subjects, state[subject.decision]) if p.ref]
             return sync_posts(state.put(replace(subject, wait=None)), event, cards)
         case Task() if not state[subject.ask].open:
             return state.put(replace(subject, wait=None, outcome="due")), []
@@ -887,7 +895,8 @@ def published(state: State, event: Event) -> Result:
         covered = [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]
         state, effects = sync_posts(state, event, covered)
     if is_dec and is_card(post, about) and is_root(post) and not (post.folded or post.gone):
-        live = [p for p in decision_cards(state.subjects, about) if p.id != post.id]
+        web = post.where.startswith(WEB)
+        live = [p for p in decision_cards(state.subjects, about) if p.id != post.id and p.where.startswith(WEB) == web]
         if newer := [p for p in live if is_root(p) and p.ref and post_key(p) > post_key(post)]:
             state, more = fold_posts(state, event, [post], max(newer, key=post_key).id)
             return state, [*effects, *more]
@@ -912,10 +921,12 @@ def published(state: State, event: Event) -> Result:
             state, more = publish(state, event, parent)
             effects += more
         return state, effects
+    if post.where.startswith(WEB) or post.channel.startswith(WEB):
+        return state, effects
     for id in dict.fromkeys(Doc.of(post.doc).refs):
         if not (isinstance(d := state.subjects.get(id), Decision) and d.open) or f"{post.id}.{id}" in state.subjects:
             continue
-        if not any(is_root(p) and (p.ref or p.open or p.returned) for p in decision_cards(state.subjects, d)):
+        if root_card(state.subjects, d, post.channel, any_ch=True) is None:
             card = Post(id=f"{post.id}.{id}", wait=OWNER, about=id, channel=post.channel, doc=d.doc, at=event.at)
             state, more = publish(state, event, card)
             effects += more
