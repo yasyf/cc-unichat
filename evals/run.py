@@ -215,6 +215,7 @@ class Price:
     long_context_threshold: int | None = None
     long_input: float | None = None
     long_cached_input: float | None = None
+    long_cache_write: float | None = None
     long_output: float | None = None
 
 
@@ -321,6 +322,7 @@ def load_models(path: Path = MODELS_FILE) -> tuple[dict[str, ModelConfig], Model
             long_context_threshold=int(tbl["long_context_threshold"]) if "long_context_threshold" in tbl else None,
             long_input=float(tbl["long_input"]) if "long_input" in tbl else None,
             long_cached_input=float(tbl["long_cached_input"]) if "long_cached_input" in tbl else None,
+            long_cache_write=float(tbl["long_cache_write"]) if "long_cache_write" in tbl else None,
             long_output=float(tbl["long_output"]) if "long_output" in tbl else None,
         )
     return configs, default_judge, prices
@@ -841,11 +843,12 @@ def compute_dollars(
     )
     in_rate = price.long_input if use_long and price.long_input is not None else price.input
     cache_rate = price.long_cached_input if use_long and price.long_cached_input is not None else price.cached_input
+    write_rate = price.long_cache_write if use_long and price.long_cache_write is not None else price.cache_write
     out_rate = price.long_output if use_long and price.long_output is not None else price.output
     total = (
         uncached * in_rate
         + cached_input_tokens * cache_rate
-        + cache_write_tokens * price.cache_write
+        + cache_write_tokens * write_rate
         + output_tokens * out_rate
     ) / 1_000_000.0
     return round(total, 6)
@@ -994,6 +997,15 @@ def parse_codex_stream(raw: bytes, model: str, prices: dict[str, Price]) -> Stre
             dollars = round(sum(float(v.get("costUSD", 0.0)) for v in mu.values()), 6)
 
     first_ctx = input_tokens if turns == 1 and tool_calls == 0 and input_tokens > 0 else None
+    if (
+        first_ctx is not None
+        and (price := prices.get(model)) is not None
+        and price.long_context_threshold is not None
+        and first_ctx > price.long_context_threshold
+    ):
+        dollars = compute_dollars(
+            model, prices, input_tokens, cached_tokens, cache_write_tokens, output_tokens, first_ctx
+        )
     return StreamMetrics(
         tool_calls=tool_calls,
         builtin_reads=builtin_reads,

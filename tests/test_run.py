@@ -1254,9 +1254,9 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
     assert profile["effort"] in ("high", "medium")
     assert "--advisor" not in argv
     if codex.is_codex(profile["model"]):
-        assert profile["model"] == "gpt-6.2-astra" and profile["effort"] == "medium"
+        assert profile["model"] == "gpt-6.3-astra" and profile["effort"] == "medium"
         assert "advisor" not in profile
-        assert argv[:2] == ["codex", "exec"] and argv[argv.index("-m") + 1] == "gpt-6.2-astra"
+        assert argv[:2] == ["codex", "exec"] and argv[argv.index("-m") + 1] == "gpt-6.3-astra"
         overrides = codex_overrides(argv)
         want = [
             "model_reasoning_effort=medium",
@@ -1591,8 +1591,8 @@ async def test_a_real_secret_command_recovers_without_leaking_its_value_or_block
 def test_roles_get_the_models_the_owner_set() -> None:
     picked = {role: (p["model"], p["effort"], p["host"]) for role, p in PROFILES["role"].items()}
     assert picked == {
-        "owner": ("gpt-6.2-astra", "medium", "local"),
-        "side": ("gpt-6.2-astra", "medium", "local"),
+        "owner": ("gpt-6.3-astra", "medium", "local"),
+        "side": ("gpt-6.3-astra", "medium", "local"),
         "builder": ("opus", "high", "remote"),
         "rote": ("sonnet", "medium", "remote"),
         "operator": ("opus", "high", "local"),
@@ -1667,7 +1667,7 @@ def test_a_turn_resumes_only_while_the_cache_is_warm_and_always_gets_the_project
     state = State().put(lane, ended)
     assert warm(state, "lane-a", 100.0 + run.WARM - 1) == "s-1"
     assert warm(state, "lane-a", 100.0 + run.WARM + 1) is None
-    gpt = state.put(replace(ended, model="gpt-6.2-astra"))
+    gpt = state.put(replace(ended, model="gpt-6.3-astra"))
     assert warm(gpt, "lane-a", 100.0 + codex.WARM - 1) == "s-1"
     assert warm(gpt, "lane-a", 100.0 + codex.WARM + 1) is None
     assert warm(state.put(Run(**{**ended.__dict__, "outcome": "failed"})), "lane-a", 101.0) is None
