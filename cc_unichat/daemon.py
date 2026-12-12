@@ -22,9 +22,9 @@ SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell".split()
+    "lane.asked ask.deliverable curated problem tell budget.ceiling".split()
 )
-MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
+MAKES = frozenset("change.reported lane.configured lane.asked ruling context.put problem budget.ceiling".split())
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
 
 
@@ -35,10 +35,12 @@ def normalize_change(subject: Any, data: Mapping[str, Any]) -> tuple[Any, Mappin
     return subject, data
 
 
-def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) -> str | None:
+def refusal(state: State, request: Mapping[str, Any], *, local: bool = False, at: float | None = None) -> str | None:
     if (kind := request["kind"]) not in TOOLS:
         return kind
     subject, data, subjects = request["subject"], request["data"], state.subjects
+    if kind == "budget.ceiling":
+        return spend.ceiling_refusal(state, subject, data, time.time() if at is None else at, local)
     run, lane = (r := subjects.get(data.get("run"))), r.lane if isinstance(r, Run) else None
     if local and isinstance(run, Run) and hosts.host(run) == "remote":
         return f"{run.id} is a remote run and must call the daemon over the tailnet"
@@ -339,7 +341,8 @@ class Daemon:
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
             subject = found
-        if (why := refusal(self.state, {**request, "subject": subject, "data": data}, local=local)) is not None:
+        req = {**request, "subject": subject, "data": data}
+        if (why := refusal(self.state, req, local=local, at=self.now())) is not None:
             return {"refused": why}
         trial = Event(self.state.seq + 1, self.now(), kind, subject, json.loads(json.dumps(data)))
         try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
