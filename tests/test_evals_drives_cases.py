@@ -9,6 +9,8 @@ import pytest
 from cc_unichat import codex
 from evals import run as eval_run
 from evals.drives import (
+    MAX_MATCHED_JUDGE_CALLS,
+    PER_RUN_MAX_WALL_SECONDS,
     PRICED_FAMILY_EFFORTS,
     REMAINING_SEAMS,
     REQUIRED_ORDERS,
@@ -22,6 +24,7 @@ from evals.drives import (
     StagedPilotPlan,
     build_match_plan,
     build_staged_pilot_plan,
+    check_run_stop,
     load_drive_cases,
     resolve_target_configs,
 )
@@ -96,10 +99,27 @@ def test_match_plan_enforces_identical_inputs_and_priced_efforts_across_contesta
     assert TARGET_CONFIGS == ("astra-medium", "carbon-xhigh", "fable-high")
     assert plan.configs == TARGET_CONFIGS
     assert plan.orders == REQUIRED_ORDERS
-    assert len(plan.runs) == 4 * 2 * 3 * 2
+    assert len(plan.runs) == 4 * 3 * 2
+    assert plan.dual_judge_calls_max == MAX_MATCHED_JUDGE_CALLS == 48
     assert plan.verify_matched_inputs() == []
     assert plan.verify_priced_efforts() == []
     assert plan.verify_priced_protocol(require_full_pilot=True) == []
+
+    # Repeat 1 uses order-a only (12 runs); repeat 2 uses order-b only (12 runs)
+    rep1_runs = [r for r in plan.runs if r.repeat == 1]
+    rep2_runs = [r for r in plan.runs if r.repeat == 2]
+    assert len(rep1_runs) == 12
+    assert len(rep2_runs) == 12
+    assert {r.order_id for r in rep1_runs} == {"order-a"}
+    assert {r.order_id for r in rep2_runs} == {"order-b"}
+    assert all(r.gold_wake_count == 4 and r.max_wakes == 8 for r in plan.runs)
+    assert all(r.max_wall_seconds == PER_RUN_MAX_WALL_SECONDS == 2700 for r in plan.runs)
+
+    # Single-repeat plan schedules order-a only (12 runs)
+    rep1_only = build_match_plan(cases, repeats=1)
+    assert rep1_only.orders == ("order-a",)
+    assert len(rep1_only.runs) == 12
+    assert rep1_only.verify_priced_protocol(require_full_pilot=False) == []
 
     by_family = {t.family: t for t in plan.resolved_targets}
     assert set(by_family) == {"astra", "fable", "carbon"}
@@ -240,6 +260,8 @@ def test_match_plan_flags_extra_runs_double_counting_and_pilot_widening() -> Non
         build_match_plan(cases, orders=("order-a", "order-a"), repeats=2)
     with pytest.raises(ValueError, match="duplicate drive cases"):
         build_match_plan([cases[0], cases[0]], repeats=2)
+    with pytest.raises(ValueError, match="pilot widened"):
+        build_match_plan(cases, repeats=3)
 
     plan = build_match_plan(cases, repeats=2)
     doubled = replace(plan, runs=(*plan.runs, plan.runs[0]))
@@ -247,12 +269,35 @@ def test_match_plan_flags_extra_runs_double_counting_and_pilot_widening() -> Non
     assert any("duplicate run cell" in err for err in dup_errors)
     assert any("run count mismatch" in err for err in dup_errors)
 
+    # Extra repeat/order cross-product (old 48-run doubled matrix) must fail loudly
+    cross_product_runs = (
+        *plan.runs,
+        *(replace(r, repeat=1) for r in plan.runs if r.repeat == 2),
+        *(replace(r, repeat=2) for r in plan.runs if r.repeat == 1),
+    )
+    cross_product_plan = replace(plan, runs=cross_product_runs)
+    cp_errors = cross_product_plan.verify_priced_protocol(require_full_pilot=True)
+    assert any("extra repeat/order cross-product" in err for err in cp_errors)
+    assert any("exceeds priced 24 runs" in err for err in cp_errors)
+    assert any("exceeds max 48" in err for err in cp_errors)
+
+    # Swapped repeat/order pairing (repeat 1 with order-b) must fail
+    swapped_run = replace(plan.runs[0], order_id="order-b")
+    swapped_plan = replace(plan, runs=(swapped_run, *plan.runs[1:]))
+    assert any("repeat 1 must use 'order-a'" in err for err in swapped_plan.verify_matched_inputs())
+
+    # Wrong per-run stop limits must fail
+    bad_stop = replace(plan.runs[0], max_wakes=12, max_wall_seconds=3600)
+    bad_stop_errors = replace(plan, runs=(bad_stop, *plan.runs[1:])).verify_matched_inputs()
+    assert any("twice gold wake count" in err for err in bad_stop_errors)
+    assert any("45 min" in err for err in bad_stop_errors)
+
     extra_run = replace(plan.runs[0], repeat=3)
     with_extra = replace(plan, runs=(*plan.runs, extra_run))
     extra_errors = with_extra.verify_matched_inputs()
     assert any("extra run outside planned matrix" in err for err in extra_errors)
 
-    widened_repeats = build_match_plan(cases, repeats=3)
+    widened_repeats = replace(plan, repeats=3)
     assert any("pilot widened: 3 repeats" in err for err in widened_repeats.verify_priced_protocol())
 
     widened_configs = build_match_plan(
@@ -266,48 +311,98 @@ def test_match_plan_flags_extra_runs_double_counting_and_pilot_widening() -> Non
 def test_staged_pilot_plan_prevents_double_counting_and_flags_smoke_runs() -> None:
     cases = load_drive_cases()
 
-    separate = build_staged_pilot_plan(cases, reuse_smoke_in_repeat_1=False)
-    assert separate.verify_staged_plan() == []
-    assert [s.id for s in separate.stages] == [
+    staged = build_staged_pilot_plan(cases)
+    assert staged.verify_staged_plan() == []
+    assert [s.id for s in staged.stages] == [
         "stage-0-offline",
         "stage-1-smoke",
         "stage-2-repeat-1",
         "stage-3-repeat-2",
     ]
-    assert [len(s.runs) for s in separate.stages] == [0, 3, 24, 24]
-    assert separate.extra_smoke_runs == 3
-    assert separate.scored_matched_runs == 48
-    assert separate.total_planned_runs == 51
-    assert separate.stages[1].counts_toward_matched_scores is False
+    assert [len(s.scripted_checks) for s in staged.stages] == [4, 0, 0, 0]
+    assert [len(s.runs) for s in staged.stages] == [0, 3, 12, 12]
+    assert staged.scripted_gold_checks == 4
+    assert staged.smoke_runs == 3
+    assert staged.extra_smoke_runs == 3
+    assert staged.scored_matched_runs == 24
+    assert staged.total_model_runs == 27
+    assert staged.total_planned_runs == 27
+    assert staged.total_runs_including_scripted == 31
+    assert staged.dual_judge_calls_max == 48
+    assert staged.stages[0].counts_toward_matched_scores is False
+    assert staged.stages[1].counts_toward_matched_scores is False
+    assert {r.case_id for r in staged.stages[1].runs} == {"shared-ruling"}
+    assert {r.order_id for r in staged.stages[1].runs} == {"order-a"}
+    assert {r.repeat for r in staged.stages[1].runs} == {0}
+    assert {r.order_id for r in staged.stages[2].runs} == {"order-a"}
+    assert {r.repeat for r in staged.stages[2].runs} == {1}
+    assert {r.order_id for r in staged.stages[3].runs} == {"order-b"}
+    assert {r.repeat for r in staged.stages[3].runs} == {2}
 
-    reused = build_staged_pilot_plan(cases, reuse_smoke_in_repeat_1=True)
-    assert reused.verify_staged_plan() == []
-    assert [len(s.runs) for s in reused.stages] == [0, 3, 21, 24]
-    assert reused.extra_smoke_runs == 0
-    assert reused.scored_matched_runs == 48
-    assert reused.total_planned_runs == 48
-    assert reused.stages[1].counts_toward_matched_scores is True
+    # Smoke reuse is strictly forbidden
+    with pytest.raises(ValueError, match="smoke reuse is forbidden"):
+        build_staged_pilot_plan(cases, reuse_smoke_in_repeat_1=True)
 
-    # Synthetic double counting: smoke cells left inside stage-2-repeat-1 must fail loudly
-    bad_reused = StagedPilotPlan(
-        match_plan=reused.match_plan,
+    with pytest.raises(ValueError, match="smoke_case must be 'shared-ruling'"):
+        build_staged_pilot_plan(cases, smoke_case="twelve-questions")
+
+    with pytest.raises(ValueError, match="pilot widened"):
+        build_staged_pilot_plan(cases, repeats=3)
+
+    # Synthetic smoke reuse into matched scores must fail loudly
+    bad_smoke_scored = StagedPilotPlan(
+        match_plan=staged.match_plan,
         stages=(
-            reused.stages[0],
-            reused.stages[1],
-            PilotStage(
-                id="stage-2-repeat-1",
-                kind="repeat",
-                description="bad duplicate repeat 1",
-                gate="none",
+            staged.stages[0],
+            replace(
+                staged.stages[1],
                 counts_toward_matched_scores=True,
-                runs=tuple(r for r in reused.match_plan.runs if r.repeat == 1),
+                runs=tuple(replace(r, repeat=1) for r in staged.stages[1].runs),
             ),
-            reused.stages[3],
+            staged.stages[2],
+            staged.stages[3],
         ),
         reuse_smoke_in_repeat_1=True,
         extra_smoke_runs=0,
     )
-    assert any("double-counted run cell across stages" in err for err in bad_reused.verify_staged_plan())
+    bad_errors = bad_smoke_scored.verify_staged_plan()
+    assert any("smoke reuse is forbidden" in err for err in bad_errors)
+    assert any("must NOT count toward matched pilot scores" in err for err in bad_errors)
+    assert any("double-counted run cell across stages" in err for err in bad_errors)
+
+    # Optional stage 4 / third repeat must be rejected
+    stage_4 = PilotStage(
+        id="stage-4-repeat-3",
+        kind="repeat",
+        description="unauthorized third repeat",
+        gate="none",
+        counts_toward_matched_scores=True,
+        runs=tuple(replace(r, repeat=3) for r in staged.stages[2].runs),
+    )
+    with_stage_4 = replace(staged, stages=(*staged.stages, stage_4))
+    assert any("third repeat is not authorized" in err for err in with_stage_4.verify_staged_plan())
+
+
+def test_per_run_stop_rule_triggers_at_twice_gold_wakes_or_45_min() -> None:
+    case = load_drive_cases(["shared-ruling"])[0]
+    assert case.gold_wake_count == 4
+    assert case.max_wakes == 8
+
+    under = check_run_stop(case, wake_count=7, wall_seconds=2699.9)
+    assert under.should_stop is False
+    assert under.reasons == ()
+
+    at_wake_cap = check_run_stop(case, wake_count=8, wall_seconds=120.0)
+    assert at_wake_cap.should_stop is True
+    assert at_wake_cap.reasons == ("max_wakes",)
+
+    at_wall_cap = check_run_stop(case, wake_count=3, wall_seconds=2700.0)
+    assert at_wall_cap.should_stop is True
+    assert at_wall_cap.reasons == ("max_wall_seconds",)
+
+    at_both = check_run_stop(case, wake_count=9, wall_seconds=3000.0)
+    assert at_both.should_stop is True
+    assert at_both.reasons == ("max_wakes", "max_wall_seconds")
 
 
 def test_validation_catches_cycle_and_out_of_order_completion() -> None:

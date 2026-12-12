@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,12 @@ PRICED_FAMILY_EFFORTS: Mapping[str, str] = {
 REQUIRED_ORDERS: tuple[str, ...] = ("order-a", "order-b")
 PRICED_PILOT_CASE_COUNT = 4
 PRICED_PILOT_REPEATS = 2
+PRICED_SCRIPTED_CHECKS = PRICED_PILOT_CASE_COUNT
+PRICED_SMOKE_RUNS = 3
+PRICED_SCORED_RUNS = PRICED_PILOT_CASE_COUNT * PRICED_SMOKE_RUNS * PRICED_PILOT_REPEATS
+MAX_MATCHED_JUDGE_CALLS = PRICED_SCORED_RUNS * 2
+PER_RUN_WAKE_LIMIT_MULTIPLIER = 2
+PER_RUN_MAX_WALL_SECONDS = 45 * 60
 DEFAULT_SMOKE_CASE = "shared-ruling"
 DEFAULT_SMOKE_ORDER = "order-a"
 
@@ -299,6 +305,14 @@ class DriveCase:
 
     def wake_ids(self) -> tuple[str, ...]:
         return tuple(w.id for w in self.wakes)
+
+    @property
+    def gold_wake_count(self) -> int:
+        return len(self.wakes)
+
+    @property
+    def max_wakes(self) -> int:
+        return self.gold_wake_count * PER_RUN_WAKE_LIMIT_MULTIPLIER
 
     def wake_index(self, wake_id: str) -> int:
         for w in self.wakes:
@@ -658,6 +672,70 @@ def resolve_target_configs(
     return tuple(resolved), tuple(deps)
 
 
+def order_for_repeat(repeat: int, orders: Sequence[str] = REQUIRED_ORDERS) -> str:
+    """Return the single paired completion order for ``repeat`` (1=order-a, 2=order-b)."""
+    if repeat < 1 or repeat > len(orders):
+        raise ValueError(
+            f"repeat {repeat} out of range for paired completion orders {list(orders)} "
+            "(no extra repeat/order cross-product or automatic third repeat)"
+        )
+    return orders[repeat - 1]
+
+
+@dataclass(frozen=True, slots=True)
+class RunStopCheck:
+    """Result of evaluating per-run stop bounds (twice gold wake count or 45 min wall time)."""
+
+    gold_wake_count: int
+    max_wakes: int
+    max_wall_seconds: float
+    wake_count: int
+    wall_seconds: float
+    should_stop: bool
+    reasons: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "gold_wake_count": self.gold_wake_count,
+            "max_wakes": self.max_wakes,
+            "max_wall_seconds": self.max_wall_seconds,
+            "wake_count": self.wake_count,
+            "wall_seconds": self.wall_seconds,
+            "should_stop": self.should_stop,
+            "reasons": list(self.reasons),
+        }
+
+
+def check_run_stop(
+    case: DriveCase,
+    *,
+    wake_count: int,
+    wall_seconds: float,
+    max_wall_seconds: float = PER_RUN_MAX_WALL_SECONDS,
+) -> RunStopCheck:
+    """Evaluate per-run stop bounds: stop at twice gold wake count or 45 min wall time."""
+    if wake_count < 0:
+        raise ValueError(f"wake_count must be >= 0, got {wake_count}")
+    if wall_seconds < 0:
+        raise ValueError(f"wall_seconds must be >= 0, got {wall_seconds}")
+    gold_wakes = case.gold_wake_count
+    max_wakes = case.max_wakes
+    reasons: list[str] = []
+    if wake_count >= max_wakes:
+        reasons.append("max_wakes")
+    if wall_seconds >= max_wall_seconds:
+        reasons.append("max_wall_seconds")
+    return RunStopCheck(
+        gold_wake_count=gold_wakes,
+        max_wakes=max_wakes,
+        max_wall_seconds=float(max_wall_seconds),
+        wake_count=wake_count,
+        wall_seconds=round(float(wall_seconds), 3),
+        should_stop=bool(reasons),
+        reasons=tuple(reasons),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class MatchRunSpec:
     """One planned matched run cell ``(case, order, config, repeat)``."""
@@ -673,6 +751,9 @@ class MatchRunSpec:
     family: str = ""
     source_config: str = ""
     effort_binding: str = ""
+    gold_wake_count: int = 0
+    max_wakes: int = 0
+    max_wall_seconds: int = PER_RUN_MAX_WALL_SECONDS
 
     @property
     def cell_key(self) -> tuple[str, str, str, int]:
@@ -691,12 +772,15 @@ class MatchRunSpec:
             "effort_binding": self.effort_binding,
             "repeat": self.repeat,
             "input_digest": self.input_digest,
+            "gold_wake_count": self.gold_wake_count,
+            "max_wakes": self.max_wakes,
+            "max_wall_seconds": self.max_wall_seconds,
         }
 
 
 @dataclass(frozen=True, slots=True)
 class MatchPlan:
-    """Matched evaluation matrix across Astra, Carbon, and Fable with identical inputs per cell."""
+    """Matched evaluation matrix across Astra, Carbon, and Fable with repeat-paired orders."""
 
     cases: tuple[str, ...]
     orders: tuple[str, ...]
@@ -706,8 +790,12 @@ class MatchPlan:
     resolved_targets: tuple[ResolvedTargetConfig, ...] = ()
     integration_dependencies: tuple[str, ...] = ()
 
+    @property
+    def dual_judge_calls_max(self) -> int:
+        return len(self.runs) * 2
+
     def verify_matched_inputs(self) -> list[str]:
-        """Verify matched input digests, exact cell coverage, and zero duplicate or extra runs."""
+        """Verify repeat-paired orders, matched digests, per-run stop limits, and zero cross-product or duplicates."""
         errors: list[str] = []
         expected_cases = set(self.cases)
         expected_orders = set(self.orders)
@@ -720,8 +808,14 @@ class MatchPlan:
             errors.append(f"duplicate orders in plan: {list(self.orders)}")
         if len(expected_configs) != len(self.configs):
             errors.append(f"duplicate configs in plan: {list(self.configs)}")
+        if len(self.orders) != self.repeats:
+            errors.append(
+                f"repeat/order pairing mismatch: {self.repeats} repeats requires exactly {self.repeats} "
+                f"paired completion orders, got {list(self.orders)}"
+            )
 
         seen_cells: set[tuple[str, str, str, int]] = set()
+        seen_case_order_cfg: set[tuple[str, str, str]] = set()
         by_group: dict[tuple[str, str, int], set[str]] = {}
         configs_by_group: dict[tuple[str, str, int], set[str]] = {}
         for spec in self.runs:
@@ -729,6 +823,10 @@ class MatchPlan:
             if cell in seen_cells:
                 errors.append(f"duplicate run cell (double counting): {cell}")
             seen_cells.add(cell)
+            case_order_cfg = (spec.case_id, spec.order_id, spec.config)
+            if case_order_cfg in seen_case_order_cfg:
+                errors.append(f"duplicate (case, order, config) across repeats (doubled repeat): {case_order_cfg}")
+            seen_case_order_cfg.add(case_order_cfg)
             if (
                 spec.case_id not in expected_cases
                 or spec.order_id not in expected_orders
@@ -737,12 +835,33 @@ class MatchPlan:
             ):
                 errors.append(f"extra run outside planned matrix: {cell}")
                 continue
+            if spec.repeat <= len(self.orders):
+                paired_order = self.orders[spec.repeat - 1]
+                if spec.order_id != paired_order:
+                    errors.append(
+                        f"extra repeat/order cross-product or wrong order pairing: cell {cell} uses "
+                        f"{spec.order_id!r}, repeat {spec.repeat} must use {paired_order!r}"
+                    )
+                    continue
+            if spec.gold_wake_count > 0:
+                want_max_wakes = spec.gold_wake_count * PER_RUN_WAKE_LIMIT_MULTIPLIER
+                if spec.max_wakes != want_max_wakes:
+                    errors.append(
+                        f"run {cell}: max_wakes={spec.max_wakes} != {want_max_wakes} "
+                        f"(twice gold wake count {spec.gold_wake_count})"
+                    )
+            if spec.max_wall_seconds != PER_RUN_MAX_WALL_SECONDS:
+                errors.append(
+                    f"run {cell}: max_wall_seconds={spec.max_wall_seconds} != {PER_RUN_MAX_WALL_SECONDS} (45 min)"
+                )
             key = (spec.case_id, spec.order_id, spec.repeat)
             by_group.setdefault(key, set()).add(spec.input_digest)
             configs_by_group.setdefault(key, set()).add(spec.config)
 
         expected_groups = {
-            (cid, oid, rep) for cid in self.cases for oid in self.orders for rep in range(1, self.repeats + 1)
+            (cid, self.orders[rep - 1], rep)
+            for cid in self.cases
+            for rep in range(1, min(self.repeats, len(self.orders)) + 1)
         }
         if missing_groups := sorted(expected_groups - set(by_group)):
             errors.append(f"missing matched groups: {missing_groups}")
@@ -753,7 +872,7 @@ class MatchPlan:
             if configs_by_group[key] != expected_configs:
                 errors.append(f"cell {key}: incomplete config coverage {sorted(configs_by_group[key])}")
 
-        expected_total = len(expected_cases) * len(expected_orders) * len(expected_configs) * self.repeats
+        expected_total = len(expected_cases) * len(expected_configs) * self.repeats
         if len(self.runs) != expected_total:
             errors.append(f"run count mismatch: got {len(self.runs)}, expected {expected_total}")
         return errors
@@ -834,27 +953,43 @@ class MatchPlan:
             )
         elif require_full_pilot and len(self.cases) != PRICED_PILOT_CASE_COUNT:
             errors.append(f"incomplete pilot: got {len(self.cases)} cases, expected {PRICED_PILOT_CASE_COUNT}")
-        if tuple(self.orders) != REQUIRED_ORDERS:
-            errors.append(f"orders {list(self.orders)} do not match required {list(REQUIRED_ORDERS)}")
+        if self.repeats > PRICED_PILOT_REPEATS:
+            errors.append(
+                f"pilot widened: {self.repeats} repeats exceeds priced {PRICED_PILOT_REPEATS} repeats "
+                "(no automatic third repeat)"
+            )
+        elif require_full_pilot and self.repeats != PRICED_PILOT_REPEATS:
+            errors.append(f"incomplete pilot: got {self.repeats} repeats, expected {PRICED_PILOT_REPEATS}")
+        expected_orders = REQUIRED_ORDERS if require_full_pilot else REQUIRED_ORDERS[: min(self.repeats, len(REQUIRED_ORDERS))]
+        if tuple(self.orders) != expected_orders:
+            errors.append(f"orders {list(self.orders)} do not match required {list(expected_orders)}")
         if len(self.configs) > len(expected_efforts):
             errors.append(
                 f"pilot widened: {len(self.configs)} configs exceeds priced {len(expected_efforts)} contestants"
             )
-        if self.repeats > PRICED_PILOT_REPEATS:
+        if len(self.runs) > PRICED_SCORED_RUNS:
             errors.append(
-                f"pilot widened: {self.repeats} repeats exceeds priced {PRICED_PILOT_REPEATS} repeats"
+                f"pilot widened: {len(self.runs)} matched runs exceeds priced {PRICED_SCORED_RUNS} runs"
             )
-        elif require_full_pilot and self.repeats != PRICED_PILOT_REPEATS:
-            errors.append(f"incomplete pilot: got {self.repeats} repeats, expected {PRICED_PILOT_REPEATS}")
+        if self.dual_judge_calls_max > MAX_MATCHED_JUDGE_CALLS:
+            errors.append(
+                f"pilot widened: {self.dual_judge_calls_max} matched judging calls exceeds max {MAX_MATCHED_JUDGE_CALLS}"
+            )
         return errors
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "cases": list(self.cases),
             "orders": list(self.orders),
+            "repeat_orders": {str(i): oid for i, oid in enumerate(self.orders, start=1)},
             "configs": list(self.configs),
             "repeats": self.repeats,
             "total_runs": len(self.runs),
+            "dual_judge_calls_max": self.dual_judge_calls_max,
+            "per_run_stop_rule": {
+                "wake_limit_multiplier": PER_RUN_WAKE_LIMIT_MULTIPLIER,
+                "max_wall_seconds": PER_RUN_MAX_WALL_SECONDS,
+            },
             "resolved_targets": [t.to_dict() for t in self.resolved_targets],
             "integration_dependencies": list(self.integration_dependencies),
             "runs": [r.to_dict() for r in self.runs],
@@ -871,6 +1006,7 @@ class PilotStage:
     gate: str
     counts_toward_matched_scores: bool
     runs: tuple[MatchRunSpec, ...]
+    scripted_checks: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -879,6 +1015,8 @@ class PilotStage:
             "description": self.description,
             "gate": self.gate,
             "counts_toward_matched_scores": self.counts_toward_matched_scores,
+            "scripted_check_count": len(self.scripted_checks),
+            "scripted_checks": list(self.scripted_checks),
             "run_count": len(self.runs),
             "runs": [r.to_dict() for r in self.runs],
         }
@@ -886,34 +1024,85 @@ class PilotStage:
 
 @dataclass(frozen=True, slots=True)
 class StagedPilotPlan:
-    """Staged pilot workload (offline -> smoke -> repeat 1 + early stop -> repeat 2) with double-count checks."""
+    """Staged pilot workload (4 scripted gold -> 3 unscored smoke -> 12 order-a -> 12 order-b)."""
 
     match_plan: MatchPlan
     stages: tuple[PilotStage, ...]
-    reuse_smoke_in_repeat_1: bool
-    extra_smoke_runs: int
+    reuse_smoke_in_repeat_1: bool = False
+    extra_smoke_runs: int = PRICED_SMOKE_RUNS
     accounting_notes: tuple[str, ...] = ()
 
     @property
-    def total_planned_runs(self) -> int:
+    def scripted_gold_checks(self) -> int:
+        return sum(len(stage.scripted_checks) for stage in self.stages)
+
+    @property
+    def smoke_runs(self) -> int:
+        return sum(len(stage.runs) for stage in self.stages if stage.kind == "smoke")
+
+    @property
+    def total_model_runs(self) -> int:
         return sum(len(stage.runs) for stage in self.stages)
+
+    @property
+    def total_planned_runs(self) -> int:
+        return self.total_model_runs
+
+    @property
+    def total_runs_including_scripted(self) -> int:
+        return self.scripted_gold_checks + self.total_model_runs
 
     @property
     def scored_matched_runs(self) -> int:
         return sum(len(stage.runs) for stage in self.stages if stage.counts_toward_matched_scores)
 
+    @property
+    def dual_judge_calls_max(self) -> int:
+        return self.scored_matched_runs * 2
+
     def verify_staged_plan(self) -> list[str]:
-        """Verify protocol compliance, stage boundaries, and zero duplicate or double-counted runs."""
+        """Verify protocol compliance, stage boundaries, and zero smoke reuse or double-counted runs."""
         errors = self.match_plan.verify_priced_protocol(require_full_pilot=True)
+        if self.reuse_smoke_in_repeat_1:
+            errors.append(
+                "smoke reuse is forbidden: smoke runs must remain unscored (repeat=0) and never enter repeat 1"
+            )
+
+        expected_stage_kinds = ("offline", "smoke", "repeat", "repeat")
+        actual_stage_kinds = tuple(stage.kind for stage in self.stages)
+        if actual_stage_kinds != expected_stage_kinds:
+            errors.append(
+                f"staged pilot must have exactly 4 stages {list(expected_stage_kinds)} "
+                f"(optional stage 4 / third repeat is not authorized), got {list(actual_stage_kinds)}"
+            )
+
         seen_all: set[tuple[str, str, str, int]] = set()
         scored_cells: list[tuple[str, str, str, int]] = []
+        offline_stage: PilotStage | None = None
         smoke_stage: PilotStage | None = None
+        repeat_stages: list[PilotStage] = []
 
         for stage in self.stages:
-            if stage.kind == "offline" and stage.runs:
-                errors.append(f"offline stage {stage.id!r} must have 0 runs, got {len(stage.runs)}")
-            if stage.kind == "smoke":
+            if stage.kind == "offline":
+                offline_stage = stage
+                if stage.runs:
+                    errors.append(f"offline stage {stage.id!r} must have 0 model runs, got {len(stage.runs)}")
+                if stage.counts_toward_matched_scores:
+                    errors.append(f"offline stage {stage.id!r} must not count toward matched scores")
+                if len(stage.scripted_checks) != PRICED_SCRIPTED_CHECKS or set(stage.scripted_checks) != set(
+                    self.match_plan.cases
+                ):
+                    errors.append(
+                        f"offline stage {stage.id!r} expected {PRICED_SCRIPTED_CHECKS} scripted gold checks "
+                        f"matching cases {list(self.match_plan.cases)}, got {list(stage.scripted_checks)}"
+                    )
+            elif stage.kind == "smoke":
                 smoke_stage = stage
+            elif stage.kind == "repeat":
+                repeat_stages.append(stage)
+            else:
+                errors.append(f"unexpected stage kind {stage.kind!r} in stage {stage.id!r}")
+
             for run in stage.runs:
                 cell = run.cell_key
                 if cell in seen_all:
@@ -922,30 +1111,46 @@ class StagedPilotPlan:
                 if stage.counts_toward_matched_scores:
                     scored_cells.append(cell)
 
+        if offline_stage is None:
+            errors.append("staged pilot plan missing offline scripted-gold stage")
+
         if smoke_stage is None:
             errors.append("staged pilot plan missing smoke stage")
         else:
             expected_smoke_count = len(self.match_plan.configs)
             if len(smoke_stage.runs) != expected_smoke_count:
                 errors.append(
-                    f"smoke stage expected {expected_smoke_count} runs (1 case x 1 order x 3 contestants), "
-                    f"got {len(smoke_stage.runs)}"
+                    f"smoke stage expected {expected_smoke_count} runs ({DEFAULT_SMOKE_CASE}@{DEFAULT_SMOKE_ORDER}, "
+                    f"one per model), got {len(smoke_stage.runs)}"
                 )
-            if self.reuse_smoke_in_repeat_1:
-                if not smoke_stage.counts_toward_matched_scores:
-                    errors.append("reuse_smoke_in_repeat_1=True requires smoke stage to count toward matched scores")
-                if any(r.repeat != 1 for r in smoke_stage.runs):
-                    errors.append("reused smoke runs must carry repeat=1 so they deduplicate repeat-1 cells")
-                if self.extra_smoke_runs != 0:
-                    errors.append(f"reused smoke should have extra_smoke_runs=0, got {self.extra_smoke_runs}")
-            else:
-                if smoke_stage.counts_toward_matched_scores:
-                    errors.append("separate smoke stage must NOT count toward matched pilot scores (double counting)")
-                if any(r.repeat != 0 for r in smoke_stage.runs):
-                    errors.append("separate smoke runs must use repeat=0 so they never collide with repeat 1/2")
-                if self.extra_smoke_runs != len(smoke_stage.runs):
+            if smoke_stage.counts_toward_matched_scores:
+                errors.append("smoke stage must NOT count toward matched pilot scores (no smoke reuse)")
+            if any(r.repeat != 0 for r in smoke_stage.runs):
+                errors.append("smoke runs must use repeat=0 so they never collide with repeat 1/2")
+            if any(r.case_id != DEFAULT_SMOKE_CASE for r in smoke_stage.runs):
+                errors.append(f"smoke runs must all target {DEFAULT_SMOKE_CASE!r}")
+            if any(r.order_id != DEFAULT_SMOKE_ORDER for r in smoke_stage.runs):
+                errors.append(f"smoke runs must all target {DEFAULT_SMOKE_ORDER!r}")
+            if {r.config for r in smoke_stage.runs} != set(self.match_plan.configs):
+                errors.append("smoke stage must cover each contestant model exactly once")
+            if self.extra_smoke_runs != len(smoke_stage.runs):
+                errors.append(
+                    f"extra_smoke_runs={self.extra_smoke_runs} does not match smoke count {len(smoke_stage.runs)}"
+                )
+
+        if len(repeat_stages) == PRICED_PILOT_REPEATS:
+            expected_per_repeat = len(self.match_plan.cases) * len(self.match_plan.configs)
+            for idx, (stage, expected_order) in enumerate(zip(repeat_stages, REQUIRED_ORDERS), start=1):
+                if not stage.counts_toward_matched_scores:
+                    errors.append(f"repeat stage {stage.id!r} must count toward matched scores")
+                if len(stage.runs) != expected_per_repeat:
                     errors.append(
-                        f"extra_smoke_runs={self.extra_smoke_runs} does not match smoke count {len(smoke_stage.runs)}"
+                        f"repeat {idx} stage {stage.id!r} expected {expected_per_repeat} runs, got {len(stage.runs)}"
+                    )
+                if any(r.repeat != idx or r.order_id != expected_order for r in stage.runs):
+                    errors.append(
+                        f"repeat {idx} stage {stage.id!r} must contain only repeat={idx} runs with "
+                        f"order_id={expected_order!r}"
                     )
 
         expected_matched = {r.cell_key for r in self.match_plan.runs}
@@ -957,26 +1162,51 @@ class StagedPilotPlan:
         if extra := sorted(scored_set - expected_matched):
             errors.append(f"staged plan has extra matched-score cells outside match_plan: {extra[:5]}")
 
-        expected_total = len(self.match_plan.runs) + self.extra_smoke_runs
-        if self.total_planned_runs != expected_total:
+        if self.scored_matched_runs != PRICED_SCORED_RUNS:
+            errors.append(f"scored matched runs {self.scored_matched_runs} != priced {PRICED_SCORED_RUNS}")
+        if self.dual_judge_calls_max > MAX_MATCHED_JUDGE_CALLS:
             errors.append(
-                f"total planned runs {self.total_planned_runs} != matched ({len(self.match_plan.runs)}) "
-                f"+ extra_smoke ({self.extra_smoke_runs})"
+                f"dual_judge_calls_max {self.dual_judge_calls_max} exceeds max {MAX_MATCHED_JUDGE_CALLS}"
+            )
+        expected_model_total = len(self.match_plan.runs) + self.extra_smoke_runs
+        if self.total_model_runs != expected_model_total:
+            errors.append(
+                f"total model runs {self.total_model_runs} != matched ({len(self.match_plan.runs)}) "
+                f"+ smoke ({self.extra_smoke_runs})"
             )
         return errors
 
     def to_dict(self) -> dict[str, Any]:
+        repeat_1_runs = sum(len(s.runs) for s in self.stages if s.kind == "repeat" and all(r.repeat == 1 for r in s.runs))
+        repeat_2_runs = sum(len(s.runs) for s in self.stages if s.kind == "repeat" and all(r.repeat == 2 for r in s.runs))
         return {
             "cases": list(self.match_plan.cases),
             "orders": list(self.match_plan.orders),
+            "repeat_orders": {str(i): oid for i, oid in enumerate(self.match_plan.orders, start=1)},
             "configs": list(self.match_plan.configs),
             "repeats": self.match_plan.repeats,
-            "matched_pilot_runs": len(self.match_plan.runs),
-            "reuse_smoke_in_repeat_1": self.reuse_smoke_in_repeat_1,
+            "scripted_gold_checks": self.scripted_gold_checks,
+            "smoke_runs": self.smoke_runs,
             "extra_smoke_runs": self.extra_smoke_runs,
+            "repeat_1_runs": repeat_1_runs,
+            "repeat_2_runs": repeat_2_runs,
+            "matched_pilot_runs": len(self.match_plan.runs),
+            "scored_matched_runs": self.scored_matched_runs,
+            "total_model_runs": self.total_model_runs,
             "total_planned_runs": self.total_planned_runs,
-            "dual_judge_calls_max": len(self.match_plan.runs) * 2,
-            "early_stop_gate": "top_gap > 2 * judge_noise after stage-2-repeat-1",
+            "total_runs_including_scripted": self.total_runs_including_scripted,
+            "reuse_smoke_in_repeat_1": False,
+            "dual_judge_calls_max": self.dual_judge_calls_max,
+            "automatic_third_repeat": False,
+            "stop_rule": (
+                "Only after BOTH repeats (12 order-a + 12 order-b), compare each pair's per-scenario mean gap "
+                "with 2 * (judge_abs_disagreement + run_spread); report undecided if within noise; "
+                "no automatic third repeat."
+            ),
+            "per_run_stop_rule": {
+                "wake_limit_multiplier": PER_RUN_WAKE_LIMIT_MULTIPLIER,
+                "max_wall_seconds": PER_RUN_MAX_WALL_SECONDS,
+            },
             "resolved_targets": [t.to_dict() for t in self.match_plan.resolved_targets],
             "integration_dependencies": list(self.match_plan.integration_dependencies),
             "accounting_notes": list(self.accounting_notes),
@@ -1128,11 +1358,12 @@ def build_match_plan(
     models_file: Path = eval_run.MODELS_FILE,
     profiles_file: Path = PROFILES_FILE,
 ) -> MatchPlan:
-    """Build the matched offline evaluation matrix across configs and fixed completion orders.
+    """Build the matched offline evaluation matrix with repeat-paired completion orders.
 
-    Reuses ``evals.run.load_models`` so config metadata comes from ``evals/models.toml`` while
-    resolving actual effective effort per contestant. Performs zero model calls, zero judge calls,
-    and zero subprocess execution.
+    Repeat 1 runs ``orders[0]`` (``order-a``) and repeat 2 runs ``orders[1]`` (``order-b``) with
+    no extra repeat/order cross-product. Reuses ``evals.run.load_models`` so config metadata comes
+    from ``evals/models.toml`` while resolving actual effective effort per contestant. Performs
+    zero model calls, zero judge calls, and zero subprocess execution.
     """
     if repeats < 1:
         raise ValueError(f"repeats must be >= 1, got {repeats}")
@@ -1143,6 +1374,11 @@ def build_match_plan(
     order_list = tuple(orders)
     if len(set(order_list)) != len(order_list):
         raise ValueError(f"duplicate completion orders in match plan: {list(order_list)}")
+    if repeats > len(order_list):
+        raise ValueError(
+            f"pilot widened: {repeats} repeats exceeds {len(order_list)} paired completion orders "
+            "(no extra repeat/order cross-product or automatic third repeat)"
+        )
     config_list = tuple(configs)
     if len(set(config_list)) != len(config_list):
         raise ValueError(f"duplicate configs in match plan: {list(config_list)}")
@@ -1151,33 +1387,38 @@ def build_match_plan(
         config_list, models_file=models_file, profiles_file=profiles_file
     )
 
+    active_orders = order_list[:repeats]
     runs: list[MatchRunSpec] = []
-    for case in case_list:
-        for oid in order_list:
+    for rep, oid in enumerate(active_orders, start=1):
+        for case in case_list:
             if oid not in case.orders:
                 raise ValueError(f"case {case.id!r} has no completion order {oid!r}")
             digest = case.input_digest(oid)
-            for rep in range(1, repeats + 1):
-                for resolved in resolved_targets:
-                    cfg = resolved.config
-                    runs.append(
-                        MatchRunSpec(
-                            case_id=case.id,
-                            order_id=oid,
-                            config=cfg.name,
-                            model=cfg.model,
-                            cli=cfg.cli,
-                            effort=cfg.effort,
-                            repeat=rep,
-                            input_digest=digest,
-                            family=resolved.family,
-                            source_config=resolved.source_config,
-                            effort_binding=resolved.effort_binding,
-                        )
+            gold_wakes = case.gold_wake_count
+            max_wakes = case.max_wakes
+            for resolved in resolved_targets:
+                cfg = resolved.config
+                runs.append(
+                    MatchRunSpec(
+                        case_id=case.id,
+                        order_id=oid,
+                        config=cfg.name,
+                        model=cfg.model,
+                        cli=cfg.cli,
+                        effort=cfg.effort,
+                        repeat=rep,
+                        input_digest=digest,
+                        family=resolved.family,
+                        source_config=resolved.source_config,
+                        effort_binding=resolved.effort_binding,
+                        gold_wake_count=gold_wakes,
+                        max_wakes=max_wakes,
+                        max_wall_seconds=PER_RUN_MAX_WALL_SECONDS,
                     )
+                )
     return MatchPlan(
         cases=case_ids,
-        orders=order_list,
+        orders=active_orders,
         configs=config_list,
         repeats=repeats,
         runs=tuple(runs),
@@ -1198,11 +1439,30 @@ def build_staged_pilot_plan(
     models_file: Path = eval_run.MODELS_FILE,
     profiles_file: Path = PROFILES_FILE,
 ) -> StagedPilotPlan:
-    """Build the staged pilot workload (offline -> smoke -> repeat 1 + early stop -> repeat 2).
+    """Build the verified priced staged pilot workload.
 
-    Explicitly separates or deduplicates smoke runs so no ``(case, order, config, repeat)`` cell
-    is ever double-counted into matched pilot scoring or executed twice silently.
+    Stage 0: 4 scripted gold checks (offline, 0 model runs).
+    Stage 1: 3 unscored ``shared-ruling`` smoke runs (one per model, repeat=0, never reused in scores).
+    Stage 2: 12 matched runs with ``order-a`` for repeat 1.
+    Stage 3: 12 matched runs with ``order-b`` for repeat 2.
+    Max 48 matched judging calls; pairwise comparison runs ONLY after both repeats with no automatic third repeat.
     """
+    if reuse_smoke_in_repeat_1:
+        raise ValueError(
+            "smoke reuse is forbidden: smoke runs must remain unscored (repeat=0) and never enter matched scores"
+        )
+    if smoke_case != DEFAULT_SMOKE_CASE:
+        raise ValueError(f"smoke_case must be {DEFAULT_SMOKE_CASE!r}, got {smoke_case!r}")
+    if smoke_order != DEFAULT_SMOKE_ORDER:
+        raise ValueError(f"smoke_order must be {DEFAULT_SMOKE_ORDER!r}, got {smoke_order!r}")
+    if repeats > PRICED_PILOT_REPEATS:
+        raise ValueError(
+            f"pilot widened: {repeats} repeats exceeds priced {PRICED_PILOT_REPEATS} repeats "
+            "(optional stage 4 / third repeat is not authorized)"
+        )
+    if repeats != PRICED_PILOT_REPEATS:
+        raise ValueError(f"incomplete pilot: staged pilot requires {PRICED_PILOT_REPEATS} repeats, got {repeats}")
+
     plan = build_match_plan(
         cases,
         configs=configs,
@@ -1216,94 +1476,93 @@ def build_staged_pilot_plan(
     if smoke_order not in plan.orders:
         raise ValueError(f"smoke_order {smoke_order!r} is not in planned orders {list(plan.orders)}")
 
-    repeat_1_all = tuple(r for r in plan.runs if r.repeat == 1)
-    repeat_2_all = tuple(r for r in plan.runs if r.repeat == 2)
-    smoke_source = tuple(r for r in repeat_1_all if r.case_id == smoke_case and r.order_id == smoke_order)
-
-    if reuse_smoke_in_repeat_1:
-        smoke_runs = smoke_source
-        smoke_keys = {r.cell_key for r in smoke_runs}
-        repeat_1_runs = tuple(r for r in repeat_1_all if r.cell_key not in smoke_keys)
-        extra_smoke_runs = 0
-        smoke_scored = True
-        smoke_note = (
-            f"smoke reuses {len(smoke_runs)} repeat-1 cells ({smoke_case}@{smoke_order}) and "
-            "deduplicates them out of stage-2-repeat-1 (0 extra runs, 0 double counting)"
+    repeat_1_runs = tuple(r for r in plan.runs if r.repeat == 1)
+    repeat_2_runs = tuple(r for r in plan.runs if r.repeat == 2)
+    smoke_source = tuple(r for r in repeat_1_runs if r.case_id == smoke_case and r.order_id == smoke_order)
+    smoke_runs = tuple(
+        MatchRunSpec(
+            case_id=r.case_id,
+            order_id=r.order_id,
+            config=r.config,
+            model=r.model,
+            cli=r.cli,
+            effort=r.effort,
+            repeat=0,
+            input_digest=r.input_digest,
+            family=r.family,
+            source_config=r.source_config,
+            effort_binding=r.effort_binding,
+            gold_wake_count=r.gold_wake_count,
+            max_wakes=r.max_wakes,
+            max_wall_seconds=r.max_wall_seconds,
         )
-    else:
-        smoke_runs = tuple(
-            MatchRunSpec(
-                case_id=r.case_id,
-                order_id=r.order_id,
-                config=r.config,
-                model=r.model,
-                cli=r.cli,
-                effort=r.effort,
-                repeat=0,
-                input_digest=r.input_digest,
-                family=r.family,
-                source_config=r.source_config,
-                effort_binding=r.effort_binding,
-            )
-            for r in smoke_source
-        )
-        repeat_1_runs = repeat_1_all
-        extra_smoke_runs = len(smoke_runs)
-        smoke_scored = False
-        smoke_note = (
-            f"smoke adds {extra_smoke_runs} separate pre-pilot runs ({smoke_case}@{smoke_order}, repeat=0) "
-            "excluded from matched pilot scoring (set reuse_smoke_in_repeat_1=True to deduplicate into repeat 1)"
-        )
+        for r in smoke_source
+    )
+    extra_smoke_runs = len(smoke_runs)
 
     stages = (
         PilotStage(
             id="stage-0-offline",
             kind="offline",
-            description="Validate 4 graphs, 2 fixed completion orders, matched digests, and resolved efforts.",
-            gate="All offline checks green; merged runtime installed and tested (ruling 108086).",
+            description=(
+                "Run 4 scripted gold checks (one per case) and validate graphs, fixed completion orders, "
+                "matched digests, and resolved efforts."
+            ),
+            gate="All 4 scripted gold checks and offline validations green; merged runtime installed and tested (ruling 108086).",
             counts_toward_matched_scores=False,
             runs=(),
+            scripted_checks=plan.cases,
         ),
         PilotStage(
             id="stage-1-smoke",
             kind="smoke",
-            description=f"Minimal 1-cell smoke check ({smoke_case}@{smoke_order}) across all 3 contestants.",
-            gate="Smoke traces validate cleanly with expected CLI effort bindings and zero identity leaks.",
-            counts_toward_matched_scores=smoke_scored,
+            description=f"3 unscored smoke runs ({smoke_case}@{smoke_order}, one per model), excluded from matched scores.",
+            gate=(
+                "All 3 smoke traces validate cleanly with expected effort bindings and zero identity leaks; "
+                "smoke runs are never reused in repeat 1 or matched scores."
+            ),
+            counts_toward_matched_scores=False,
             runs=smoke_runs,
         ),
         PilotStage(
             id="stage-2-repeat-1",
             kind="repeat",
-            description="First matched repeat across all 4 cases x 2 completion orders x 3 contestants.",
-            gate="Unseal blinded dual-judge scores; stop early ONLY if top_gap > 2 * judge_noise.",
+            description="Repeat 1: 12 matched runs (4 cases x order-a x 3 contestants).",
+            gate="Proceed directly to stage-3-repeat-2; no premature early stop after repeat 1.",
             counts_toward_matched_scores=True,
             runs=repeat_1_runs,
         ),
         PilotStage(
             id="stage-3-repeat-2",
             kind="repeat",
-            description="Second matched repeat across all 4 cases x 2 completion orders x 3 contestants.",
-            gate="Run only if stage-2-repeat-1 did not satisfy early-stop (top_gap <= 2 * judge_noise).",
+            description="Repeat 2: 12 matched runs (4 cases x order-b x 3 contestants).",
+            gate=(
+                "After BOTH repeats complete, unseal dual-judge verdicts (max 48 matched judging calls) and "
+                "compare each pair's per-scenario mean gap with 2 * (judge_abs_disagreement + run_spread); "
+                "report undecided if within noise; no automatic third repeat."
+            ),
             counts_toward_matched_scores=True,
-            runs=repeat_2_all,
+            runs=repeat_2_runs,
         ),
     )
 
     notes = (
-        smoke_note,
         (
-            f"matched matrix has {len(plan.runs)} runs "
-            f"({len(plan.cases)} cases x {len(plan.orders)} orders x {len(plan.configs)} contestants "
-            f"x {plan.repeats} repeats = {len(plan.orders) * plan.repeats} runs per (case, contestant)); "
-            "confirm against private plan 107473 before live launch that 2 repeats per (case, order) (48 runs) "
-            "was priced rather than 1 run per (case, order) paired as 2 repeats (24 runs)"
+            f"verified priced plan (111464): {len(plan.cases)} scripted gold checks + {extra_smoke_runs} unscored "
+            f"{smoke_case}@{smoke_order} smoke runs (repeat=0) + {len(repeat_1_runs)} repeat-1 (order-a) + "
+            f"{len(repeat_2_runs)} repeat-2 (order-b) = {len(plan.cases) + extra_smoke_runs + len(plan.runs)} total "
+            f"incl. scripted ({extra_smoke_runs + len(plan.runs)} model runs, {len(plan.runs)} scored, "
+            f"max {len(plan.runs) * 2} matched judging calls)"
+        ),
+        (
+            f"per-run stop bounds: {PER_RUN_WAKE_LIMIT_MULTIPLIER}x gold wake count or "
+            f"{PER_RUN_MAX_WALL_SECONDS // 60} min ({PER_RUN_MAX_WALL_SECONDS}s) wall time"
         ),
     )
     return StagedPilotPlan(
         match_plan=plan,
         stages=stages,
-        reuse_smoke_in_repeat_1=reuse_smoke_in_repeat_1,
+        reuse_smoke_in_repeat_1=False,
         extra_smoke_runs=extra_smoke_runs,
         accounting_notes=notes,
     )
