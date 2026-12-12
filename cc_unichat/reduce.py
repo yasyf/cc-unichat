@@ -8,7 +8,7 @@ from typing import Any
 
 from . import model, prcard
 from .doc import Change, Doc
-from .hosts import CURSOR, JOB, capped, holds, host, queued, running, seq
+from .hosts import BOX, CURSOR, JOB, capped, holds, host, queued, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
 JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
@@ -82,9 +82,10 @@ def workspace_held(s: State, ws: str | None) -> bool:
 
 
 def release(state: State, event: Event, id: str, stream: str, tries: int = 0, ws: str | None = None) -> Result:
-    if not tries and (f"release-{id}" in state.subjects or workspace_held(state, ws)):
+    rid = id if id.startswith("release-") else f"release-{id}"
+    if not tries and (rid in state.subjects or workspace_held(state, ws)):
         return state, []
-    held = model.Release(id=f"release-{id}", wait=Wait(deadline=event.at + RELEASE_LEASE), stream=stream, tries=tries)
+    held = model.Release(id=rid, wait=Wait(deadline=event.at + RELEASE_LEASE), stream=stream, tries=tries, workspace=ws)
     return state.put(held), [Effect("host.release", {"release": held.id, "stream": stream})]
 
 
@@ -492,6 +493,14 @@ def retried(state: State, event: Event, run: Run) -> State:
 
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data = event.data
+    stream, ws = data.get("stream"), data.get("workspace")
+    ok = run.stream is None and host(run) in ("remote", BOX)
+    claimed = (stream, ws) if ok and isinstance(stream, str) and stream and isinstance(ws, str) and ws else None
+    if not run.open:
+        if not claimed:
+            return state, []
+        return release(state.put(replace(run, stream=claimed[0])), event, run.id, claimed[0], ws=claimed[1])
+    run = replace(run, stream=claimed[0]) if claimed else run
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
@@ -523,7 +532,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             state, more = schedule(state, event)
             busy = state[t.id].open or any(r.about == t.id and r.role != "judge" for r in state.live(Run))
             r = run if run.stream and holds(run) and not kept else None if busy else retained(state, t.id)
-            state, rel = release(state, event, r.id, r.stream, ws=r.workspace) if r else (state, [])
+            rel_ws = claimed[1] if r is run and claimed else r.workspace if r else None
+            state, rel = release(state, event, r.id, r.stream, ws=rel_ws) if r else (state, [])
             return state, [*effects, *more, *rel]
 
 
@@ -579,7 +589,7 @@ def fired(state: State, event: Event) -> Result:
             return returned(state, event, subject, [f"it could not be delivered after {subject.tries} tries"])
         case model.Release():
             state = state.defect("host.unreleased") if subject.tries + 1 >= RELEASE_TRIES else state
-            return release(state, event, subject.id.removeprefix("release-"), subject.stream, subject.tries + 1)
+            return release(state, event, subject.id, subject.stream, subject.tries + 1, subject.workspace)
         case model.Undo():
             return sync_posts(state.put(replace(subject, wait=None)), event, live_cards(state, subject.decision))
         case Task() if not state[subject.ask].open:
@@ -661,7 +671,7 @@ def alive(state: State, event: Event) -> Result:
 
 
 HANDLERS["box.ran"] = lambda s, e: (s.defect("box.failed") if e.data["exit"] is None else s, [])
-HANDLERS["run.ended"] = lambda s, e: ended(s, e, r, e.data["outcome"]) if (r := s[e.subject]).open else (s, [])
+HANDLERS["run.ended"] = lambda s, e: ended(s, e, s[e.subject], e.data["outcome"])
 
 
 def label(state: State, doc: Mapping[str, Any]) -> str:
