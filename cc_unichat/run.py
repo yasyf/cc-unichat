@@ -15,7 +15,7 @@ import tarfile
 import time
 import tomllib
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, suppress
 from dataclasses import asdict
@@ -114,21 +114,17 @@ def subject_row(s: Subject) -> dict[str, Any]:
 
 
 def lineage_set(edges: Sequence[tuple[str, str]], *seeds: str) -> set[str]:
-    if not seeds:
-        return set()
-    up: dict[str, set[str]] = {}
-    down: dict[str, set[str]] = {}
+    up: dict[str, set[str]] = defaultdict(set)
+    down: dict[str, set[str]] = defaultdict(set)
     for parent, child in edges:
-        up.setdefault(child, set()).add(parent)
-        down.setdefault(parent, set()).add(child)
+        up[child].add(parent)
+        down[parent].add(child)
 
     def walk(adj: Mapping[str, set[str]]) -> set[str]:
-        found, todo = set(seeds), list(seeds)
+        found, todo = set(seeds), list(set(seeds))
         while todo:
-            for nxt in adj.get(todo.pop(), ()):
-                if nxt not in found:
-                    found.add(nxt)
-                    todo.append(nxt)
+            todo.extend(fresh := adj[todo.pop()] - found)
+            found |= fresh
         return found
 
     return walk(up) | walk(down)
@@ -176,9 +172,9 @@ def projection(state: State, about: str) -> dict[str, Any]:
         {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
         | {k: v for k, v in (("advances", t.advances), ("pick", t.pick)) if v}
         | ({"wakes": spend.clock(state, t.wait.deadline)} if t.open and t.wait.deadline else {})
+        | ({"slots_all_busy": n} if (n := len(slotless(state, t))) else {})
         for t in tasks
     ]
-    told = [t | ({"slots_all_busy": n} if (n := len(slotless(state, s))) else {}) for t, s in zip(told, tasks)]
     slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
     out |= {"open": rows, "tasks": told, "runs": slim} | ({"caps": lane_caps(state, subject)} if is_lane else {})
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None and isinstance(subject, Task)]
@@ -625,7 +621,7 @@ async def start_job(
 @executor("run.start")
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
-    gate, head = stream.with_suffix(".pid"), header(stream)[0] if stream.exists() else {}
+    gate, head = stream.with_suffix(".pid"), header(stream)[0]
     if not gate.exists() and not head.get("agent_id") and spend.stopped(state, state[data["run"]], time.time()):
         return "run.held", data["run"], dict(data)
     stream.parent.mkdir(parents=True, exist_ok=True)
