@@ -32,7 +32,15 @@ CARD_WORDS, DEFAULT_REWORK, MAX_REWORK = frozenset(("card", "decision", "decisio
 VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n```", re.S)
 CODE_ROLES = frozenset(("implement", "builder", "rote"))
 FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
-REV_LINE_RE = re.compile(r"^\s*(repo|branch|head)\s*:\s*(\S+)\s*$", re.I)
+REV_EM = r"_\*\*|\*\*_|\*{1,3}|_{1,2}"
+REV_KEY = r"repo|branch|head(?:[_ ]sha)?"
+REV_ITEM_RE = re.compile(
+    rf"^(?:(?P<em1>{REV_EM})(?P<ek>{REV_KEY})(?:(?P<em2>{REV_EM})\s*:\s*|\s*:\s*(?P<em3>{REV_EM})(?:\s+|(?=`)))"
+    rf"|(?P<k>{REV_KEY})\s*:\s*)(?P<v>`[^\s`]+`|\S+)$",
+    re.I,
+)
+REV_SEP_RE = re.compile(r"\s*(?:[,;]\s*(?:and\s+)?|\s+and\s+)\s*", re.I)
+REV_PAREN_RE = re.compile(r"\s*\(\s*(?:and\s+)?([^()]+?)\s*\)$", re.I)
 PIN_KEYS = frozenset(("repo", "ref", "branch", "rev_error"))
 ARTIFACT_KEYS = frozenset("path ref uri digest content text data files format produces media_type".split())
 FORBIDDEN_VERIFIER = frozenset(
@@ -93,20 +101,46 @@ def validate_revision(
     return {"repo": rp, "sha": raw_sha.lower()} | ({"branch": br} if br else {}), None
 
 
+def strip_code(v: str) -> str:
+    return v[1:-1].strip() if len(v) > 2 and v[0] == v[-1] == "`" and "`" not in v[1:-1] else v
+
+
+def parse_rev_line(line: str) -> list[tuple[str, str]]:
+    s = re.sub(r"^[-*]\s+", "", line.strip())
+    if len(s) > 2 and (
+        (s[0] == s[-1] == "_" and not s.startswith("__") and not s.endswith("__"))
+        or (s[0] == s[-1] == "*" and not s.endswith("**") and (not s.startswith("**") or s.startswith("***")))
+    ):
+        s = s[1:-1].strip()
+    if s.endswith(("`.", ").")):
+        s = s[:-1]
+    parts = [s[: pm.start()], pm.group(1)] if (pm := REV_PAREN_RE.search(s)) else [s]
+    items: list[tuple[str, str]] = []
+    for raw_part in (p for part in parts for p in REV_SEP_RE.split(part)):
+        if not (m := REV_ITEM_RE.match(strip_code(raw_part))):
+            return []
+        if (em1 := m.group("em1")) is not None and (m.group("em2") or m.group("em3")) != em1[::-1]:
+            return []
+        k = (m.group("ek") or m.group("k")).lower()
+        items.append(("head" if k.startswith("head") else k, strip_code(m.group("v"))))
+    return items
+
+
 def parse_revision(raw: Any) -> tuple[dict[str, str], str | None]:
     if not isinstance(raw, str):
         return {}, None
     found: dict[str, str] = {}
     for line in raw.splitlines():
-        if m := REV_LINE_RE.match(line):
-            k, val = m.group(1).lower(), m.group(2)
+        for k, val in parse_rev_line(line):
             if (prev := found.get(k)) is not None and (prev.lower() != val.lower() if k != "branch" else prev != val):
                 return found, f"ambiguous pushed work {k}: {prev!r} vs {val!r}"
             found[k] = val
     return found, None
 
 
-def change_evidence(state: State, work: Task, work_run: Run) -> tuple[dict[str, Any] | None, str | None]:
+def change_evidence(
+    state: State, work: Task, work_run: Run
+) -> tuple[list[tuple[str, dict[str, str]]] | None, str | None]:
     rec = work.needs.get("reported")
     if not (isinstance(rec, Mapping) and rec.get("run") == work_run.id and (raw := rec.get("changes"))):
         return None, None
@@ -119,11 +153,7 @@ def change_evidence(state: State, work: Task, work_run: Run) -> tuple[dict[str, 
         if err or rev is None:
             return None, err
         rows.append((cid, rev))
-    if len({(r["repo"].lower(), r["sha"]) for _, r in rows}) > 1:
-        prs = ", ".join(c for c, _ in rows)
-        return None, f"ambiguous pushed work revision for {work.id}: multiple PRs ({prs})"
-    branches = {r["branch"] for _, r in rows if "branch" in r}
-    return {"repo": rows[0][1]["repo"], "sha": rows[0][1]["sha"], "branches": branches}, None
+    return rows, None
 
 
 def work_check_repos(state: State, work: Task) -> set[str]:
@@ -136,23 +166,34 @@ def resolve_revision(state: State, work: Task, work_run: Run) -> tuple[bool, dic
     check_repos = work_check_repos(state, work)
     required = work.role == "implement" or bool(work.repo or check_repos)
     found, err = parse_revision(work_run.result)
-    chg, chg_err = change_evidence(state, work, work_run) if not err else (None, None)
+    rows, chg_err = change_evidence(state, work, work_run) if not err else (None, None)
     if err := err or chg_err:
         return True, None, err
-    if not found and chg is None:
+    if not found and not rows:
         msg = f"missing pushed work revision (40-char head sha) for {work.id} ({work_run.id})"
         return (True, None, msg) if required else (False, None, None)
-    if chg is not None:
-        if "head" in found and found["head"].lower() != chg["sha"]:
-            return True, None, f"mismatched pushed work head for {work.id}: {found['head'].lower()} != {chg['sha']}"
-        if "repo" in found and found["repo"].lower() != chg["repo"].lower():
-            return True, None, f"mismatched pushed work repo for {work.id}: {found['repo']} != {chg['repo']}"
-        if "branch" in found and chg["branches"] and found["branch"] not in chg["branches"]:
+    matched, branches = rows or [], set()
+    if rows:
+        if "head" in found:
+            if not FULL_SHA.fullmatch(found["head"]):
+                return True, None, f"invalid pushed work head sha {found['head']!r} (expected 40-char hex)"
+            matched = [(c, r) for c, r in rows if r["sha"] == found["head"].lower()]
+            if not matched:
+                return True, None, f"mismatched pushed work head for {work.id}: {found['head'].lower()}"
+        if "repo" in found and ("head" in found or len({(r["repo"].lower(), r["sha"]) for _, r in matched}) == 1):
+            matched = [(c, r) for c, r in matched if r["repo"].lower() == found["repo"].lower()]
+            if not matched:
+                return True, None, f"mismatched pushed work repo for {work.id}: {found['repo']}"
+        if len({(r["repo"].lower(), r["sha"]) for _, r in matched}) > 1:
+            prs = ", ".join(c for c, _ in matched)
+            return True, None, f"ambiguous pushed work revision for {work.id}: multiple PRs ({prs})"
+        branches = {r["branch"] for _, r in matched if "branch" in r}
+        if "branch" in found and branches and found["branch"] not in branches:
             return True, None, f"mismatched pushed work branch for {work.id}: {found['branch']}"
     default_repo = work.repo or (next(iter(check_repos)) if len(check_repos) == 1 else None)
-    rp = found.get("repo") or (chg["repo"] if chg else None) or default_repo
-    br = found.get("branch") or (next(iter(chg["branches"])) if chg and len(chg["branches"]) == 1 else None)
-    return True, *validate_revision(rp, found.get("head") or (chg["sha"] if chg else None), br, work.id)
+    rp = found.get("repo") or (matched[0][1]["repo"] if matched else None) or default_repo
+    br = found.get("branch") or (next(iter(branches)) if len(branches) == 1 else None)
+    return True, *validate_revision(rp, found.get("head") or (matched[0][1]["sha"] if matched else None), br, work.id)
 
 
 def apply_pin(task: Task, pin: Mapping[str, Any]) -> Task:
