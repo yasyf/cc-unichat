@@ -35,11 +35,13 @@ def shown(state: State, lane: str, *, folded: bool = False) -> list[Post]:
 
 
 def picks(state: State, posts: list[Post]) -> Questions:
+    def ok(p: Post, q: Post) -> bool:
+        return bool(reduce.valid_cover(state, p, q.id)) and not reduce.fold_blocked(state.subjects, p, (), q.id)
+
     return {
         p.id: Pick(ASK.format(id=p.id), {"keep": KEEP} | {q.id: f"Fold it as replaced by `posts.{q.id}`." for q in ls})
         for i, p in enumerate(posts[:-1])
-        if not (p.kept or reduce.fold_blocked(state.subjects, p))
-        and (ls := [q for q in posts[i + 1 :] if reduce.valid_cover(state, p, q.id)])
+        if not p.kept and (ls := [q for q in posts[i + 1 :] if ok(p, q)])
     }
 
 
@@ -53,18 +55,20 @@ def known_cover(state: State, post: Post, explicit: Mapping[str, str] | None = N
     return None
 
 
-def refused(subjects: Mapping[str, Subject], lane: str, data: Mapping[str, Any]) -> str | None:
-    fold = tuple(data.get("fold", ()))
+def refused(s: Mapping[str, Subject], lane: str, data: Mapping[str, Any]) -> str | None:
+    state, fold = State(subjects=s), tuple(data.get("fold", ()))
     for id in (*fold, *data.get("keep", ())):
-        if isinstance(post := subjects.get(id), Decision):
+        if isinstance(post := s.get(id), Decision):
             return f"{id} is a decision; its card keeps its card form"
         if not isinstance(post, Post) or post.gone or not post.ref:
             return f"{id} is no post the owner can see"
-        if isinstance(card := subjects.get(post.about), Decision):
+        if isinstance(card := s.get(post.about), Decision):
             return f"{id} is the card for {card.id}, which keeps its card form"
-        if lane_of(State(subjects=subjects), post.about) != lane:
+        if lane_of(state, post.about) != lane:
             return f"{id} is not in {lane}"
-        if id in fold and (why := reduce.fold_blocked(subjects, post, fold)):
+    covers = {id: c for id in fold if (c := known_cover(state, s[id], data.get("covers")))}
+    for id in fold:
+        if why := reduce.fold_blocked(s, s[id], fold, reduce.follow_cover(state, id, covers.get(id), covers)):
             return why
     return None
 
@@ -149,5 +153,5 @@ def ask(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Question
 @on("judge:curate")
 def judged(state: State, event: Event) -> Result:
     cur, s = state[event.subject], state.subjects
-    fold = tuple(i for i in event.data.get("fold", ()) if not (refused(s, cur.lane, {"fold": [i]}) or state[i].kept))
+    fold = tuple(i for i in event.data.get("fold", ()) if not (refused(s, cur.lane, {"keep": [i]}) or state[i].kept))
     return reduce.tidy(state.put(replace(cur, wait=None)), event, fold, event.data.get("covers"))

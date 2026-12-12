@@ -147,21 +147,24 @@ def thread_key(p: Post) -> str:
     return permalink(p.to if (p.to or "").startswith("https://") else p.ref, True) or ""
 
 
-def fold_blocked(subjects: Mapping[str, Subject], post: Post, folding: Collection[str] = ()) -> str | None:
-    refs = (*Doc.of(post.doc).refs, paged(subjects.get(post.about)) or "")
-    if cid := next((t for t in refs if isinstance(d := subjects.get(t), Decision) and d.open), None):
-        return f"{post.id} carries open decision {cid}'s buttons"
-    if not (is_root(post) and (k := thread_key(post))):
+def fold_blocked(s: Mapping[str, Subject], p: Post, fold: Collection[str] = (), cover: str | None = None) -> str | None:
+    if isinstance(d := s.get(p.about), Decision) and d.open and is_card(p, d):
+        return f"{p.id} is the card for {d.id}, which keeps its card form"
+    live = [q for q in s.values() if isinstance(q, Post) and q.ref and not (q.gone or q.folded)]
+    live = [q for q in live if q.channel == p.channel and q.id not in fold and q.id != p.id]
+    roots = {q.about for q in live if is_root(q) and isinstance(d := s.get(q.about), Decision) and is_card(q, d)}
+    c = s[cover] if cover and s.get(cover) in live and valid_cover(State(subjects=s), p, cover) else None
+    kept = roots | ({t for t in (*Doc.of(c.doc).refs, paged(s.get(c.about)) or "") if t != c.about} if c else set())
+    refs = (t for t in (*Doc.of(p.doc).refs, paged(s.get(p.about)) or "") if t not in kept and t != p.about)
+    if cid := next((t for t in refs if isinstance(d := s.get(t), Decision) and d.open), None):
+        return f"{p.id} carries open decision {cid}'s buttons"
+    k = thread_key(p) if is_root(p) else ""
+    if not (k and (under := [q for q in live if not is_root(q) and thread_key(q) == k])):
         return None
-    live = [p for p in subjects.values() if isinstance(p, Post) and p.ref and not (p.gone or p.folded)]
-    live = [p for p in live if p.channel == post.channel and p.id not in folding]
-    if not (under := [q for q in live if not is_root(q) and thread_key(q) == k]):
-        return None
-    decs = {d.id for q in under if isinstance(d := subjects.get(q.about), Decision) and d.open}
-    hidden = any(not any(p.about == id and is_root(p) and is_card(p, subjects[id]) for p in live) for id in decs)
-    later = any(is_root(q) and q.about == post.about and post_key(q) > post_key(post) for q in live)
-    blocked = hidden or (any(q.about == post.about for q in under) and not later)
-    return f"{post.id} is a thread root whose only covering post is in its own thread" if blocked else None
+    decs = {d.id for q in under if isinstance(d := s.get(q.about), Decision) and d.open}
+    later = any(is_root(q) and q.about == p.about and post_key(q) > post_key(p) for q in live)
+    blocked = bool(decs - roots) or (any(q.about == p.about for q in under) and not later)
+    return f"{p.id} is a thread root whose only covering post is in its own thread" if blocked else None
 
 
 def place(state: State, about: str, to: str | None = None, apart: bool = False) -> str | None:
@@ -237,10 +240,6 @@ def put_decision(state: State, event: Event, decision: Decision) -> State:
     return state.put(decision, model.Undo(id=uid, wait=Wait(deadline=event.at + UNDO_WINDOW), decision=decision.id))
 
 
-def live_cards(state: State, about: str) -> list[Post]:
-    return [p for p in state.of(Post) if p.about == about and p.ref and not (p.draft or p.gone or p.folded)]
-
-
 def sync_posts(state: State, event: Event, posts: Collection[Post]) -> Result:
     effects: list[Effect] = []
     for post in posts:
@@ -298,10 +297,10 @@ def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str,
     plan, cmap, ids = {}, covers or {}, list(dict.fromkeys(fold))
     for id in sorted(ids, key=lambda i: post_key(state[i]), reverse=True):
         p = state[id]
-        if p.gone or (p.folded and valid_cover(state, p, p.cover)) or fold_blocked(state.subjects, p, {*plan, id}):
-            continue
-        if live := valid_cover(state, p, follow_cover(state, id, cmap.get(id), plan)):
-            plan[id] = live
+        if not (p.gone or (p.folded and valid_cover(state, p, p.cover))):
+            live = valid_cover(state, p, follow_cover(state, id, cmap.get(id), plan))
+            if live and not fold_blocked(state.subjects, p, {*plan, id}, live):
+                plan[id] = live
     folded = [replace(state[i], folded=True, cover=plan[i], kept=False) for i in ids if i in plan]
     return sync_posts(state, event, folded)
 
@@ -576,7 +575,8 @@ def fired(state: State, event: Event) -> Result:
             state = state.defect("host.unreleased") if subject.tries + 1 >= RELEASE_TRIES else state
             return release(state, event, subject.id.removeprefix("release-"), subject.stream, subject.tries + 1)
         case model.Undo():
-            return sync_posts(state.put(replace(subject, wait=None)), event, live_cards(state, subject.decision))
+            cards = [p for p in decision_cards(state.subjects, state[subject.decision]) if p.ref and not p.draft]
+            return sync_posts(state.put(replace(subject, wait=None)), event, cards)
         case Task() if not state[subject.ask].open:
             return state.put(replace(subject, wait=None, outcome="due")), []
         case Task():
@@ -884,9 +884,8 @@ def published(state: State, event: Event) -> Result:
     withdrawn, no_undo = is_dec and about.closed is not None, is_dec and undo_until(state, about.id) is None
     stale = no_undo and (post.drawn or "").endswith(":undo")
     if not was.ref:
-        for covered in [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]:
-            state, more = publish(state, event, covered)
-            effects += more
+        covered = [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]
+        state, effects = sync_posts(state, event, covered)
     if is_dec and is_card(post, about) and is_root(post) and not (post.folded or post.gone):
         live = [p for p in decision_cards(state.subjects, about) if p.id != post.id]
         if newer := [p for p in live if is_root(p) and p.ref and post_key(p) > post_key(post)]:
@@ -973,9 +972,7 @@ def closed_child(before: State, state: State, event: Event, effects: list[Effect
         for post in state.of(Post):
             if not post.ref or post.draft or post.gone or post.id in already:
                 continue
-            sub = state.subjects.get(post.about)
-            under = None if sub is None or isinstance(sub, Ask | Post | Run) else getattr(sub, "about", None)
-            owner = owning(state, post.about) or (owning(state, under) if under else None)
+            owner = owning(state, post.about) or owning(state, paged(state.subjects.get(post.about)) or "")
             if owner and owner.id == old.id and any(b.get("kind") == "status" for b in post.doc.get("blocks", ())):
                 state, more = publish(state, event, post)
                 effects, _ = [*effects, *more], already.add(post.id)
