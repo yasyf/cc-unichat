@@ -82,6 +82,10 @@
       "default": false,
       "type": "str"
     },
+    "kinds": {
+      "default": true,
+      "type": "Mapping[str, Mapping[str, Any]]"
+    },
     "lane": {
       "default": true,
       "type": "str | None"

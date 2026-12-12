@@ -48,6 +48,7 @@ USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cach
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
 LANE_QUIET = frozenset({"pending", "held", "run", "wait", "asks"})
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
+WORK_DROP = frozenset(("spec", "criteria", "resources", "teardown"))
 ROW_FIELDS = tuple("id kind role status outcome title words supersedes head ready queued checks".split())
 PLUGIN = Path(__file__).with_name("plugin")
 VERIFY_RULES = "Verify the artifact strictly against the provided criteria and return only a json:ccu-verdict block."
@@ -111,9 +112,14 @@ def open_row(state: State, s: Subject, show_run: bool, summaries: Mapping[str, A
     return short_row(raw) | (ask_facts(state, s) if show_run else {})
 
 
-def subject_row(s: Subject) -> dict[str, Any]:
-    skip = ("brief", "ledger", "briefed") if isinstance(s, Lane) else ()
-    return {k: v for k, v in asdict(s).items() if k not in skip}
+def subject_row(s: Subject, *, lineage: bool = False) -> dict[str, Any]:
+    skip = (
+        ("brief", "ledger", "briefed") if isinstance(s, Lane) else ("kinds",) if lineage and isinstance(s, Ask) else ()
+    )
+    row = {k: v for k, v in asdict(s).items() if k not in skip}
+    if isinstance(s, Task) and s.needs.get("node") == "work":
+        row["needs"] = {k: v for k, v in row["needs"].items() if k not in WORK_DROP}
+    return row
 
 
 def lineage_set(edges: Sequence[tuple[str, str]], *seeds: str) -> set[str]:
@@ -172,7 +178,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     scopes, rulings = ruling_scopes(state, subject, seen, lane), list(state.of(Ruling))
     sup = {s for r in rulings if (s := r.supersedes) and s != r.id and re.fullmatch(r"ruling-[0-9]+", s)}
     applying = [r for r in rulings if r.id not in sup and (r.scope in scopes or r.scope not in state.subjects)]
-    out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
+    out = {"subject": subject_row(subject), "lineage": [subject_row(s, lineage=True) for s in line[1:]]}
     is_lane, summaries = isinstance(subject, Lane), ask_summaries(state, runs_by(state))
     rows = [open_row(state, s, is_lane, summaries) for s in work if s.id not in seen and not isinstance(s, Task | Run)]
     gens = hosts.generations(state)
@@ -193,14 +199,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     ev = hosts.dep_evidence(state, subject) if isinstance(subject, Task) else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
     if isinstance(subject, Task) and subject.needs.get("node") == "work":
-        if crit := subject.needs.get("criteria"):
-            out["criteria"] = list(crit)
-        if chks := [
-            {"id": c.needs.get("check_id", c.id), "command": c.needs["command"], "host": c.needs.get("host", BOX)}
-            for c in reduce.child_nodes(state, subject)
-            if c.needs.get("node") == "check" and "command" in c.needs
-        ]:
-            out["checks"] = chks
+        out |= drive.work_projection(state, subject)
     if isinstance(subject, Task) and (subject.needs.get("failures") or subject.needs.get("history")):
         n = subject.needs
         r = n.get("reworks", 0)
