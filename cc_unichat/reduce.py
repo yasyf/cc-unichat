@@ -1751,6 +1751,7 @@ def notify_cleanup(state: State, event: Event, lane_id: str, owner: str | None, 
 def declared_obligations(state: State, lane_id: str) -> list[dict[str, Any]]:
     resolved_keys: set[str] = set()
     elsewhere_held: set[str] = set()
+    claimed_here: set[str] = set()
     for t in state.of(Task):
         if cf := t.needs.get("cleanup_for"):
             keys = {
@@ -1758,6 +1759,10 @@ def declared_obligations(state: State, lane_id: str) -> list[dict[str, Any]]:
                 for o in (t.needs.get("declared_obligations") or ())
                 if isinstance(o, Mapping) and o.get("handoff_of")
             }
+            if cf == lane_id:
+                claimed_here |= keys
+            if ro := t.needs.get("resolved_obligations"):
+                resolved_keys |= {k for k in ro if isinstance(k, str)}
             if not t.open and t.outcome == "ok":
                 resolved_keys |= keys
             elif t.open and cf != lane_id and not lane_stopped(state, t.lane):
@@ -1834,7 +1839,12 @@ def declared_obligations(state: State, lane_id: str) -> list[dict[str, Any]]:
 
     td_cands: dict[str, Task] = {}
     for t in ordered:
-        if t.lane != lane_id:
+        if (
+            t.lane != lane_id
+            or t.needs.get("cleanup_handoff")
+            or t.needs.get("handoff_of")
+            or t.needs.get("cleanup_for")
+        ):
             continue
         if t.needs.get("node", "work") == "work" and hosts.teardown_creators(t):
             td_cands[t.id] = t
@@ -1850,7 +1860,7 @@ def declared_obligations(state: State, lane_id: str) -> list[dict[str, Any]]:
         if ht is not None and (
             (not ht.open and ht.outcome == "ok")
             or (ht.open and not lane_stopped(state, ht.lane))
-            or (ht.lane != lane_id and lane_stopped(state, ht.lane))
+            or (ht.lane != lane_id and lane_stopped(state, ht.lane) and td_id not in claimed_here)
         ):
             continue
         since = td_since(state, td)
@@ -1875,6 +1885,9 @@ def declared_obligations(state: State, lane_id: str) -> list[dict[str, Any]]:
         if (
             c.lane != lane_id
             or not c.needs.get("resources")
+            or c.needs.get("cleanup_handoff")
+            or c.needs.get("handoff_of")
+            or c.needs.get("cleanup_for")
             or c.id in by_key
             or c.id in resolved_keys
             or c.id in elsewhere_held
@@ -2072,6 +2085,22 @@ def assign_cleanup(state: State, event: Event, lane_id: str, why: str, owner: st
         if obs:
             needs["declared_obligations"] = obs
         cur = state.subjects.get(tid)
+        prev_res = (
+            sorted(
+                {
+                    *(k for k in (cur.needs.get("resolved_obligations") or ()) if isinstance(k, str)),
+                    *(
+                        o["handoff_of"]
+                        for o in (cur.needs.get("declared_obligations") or ())
+                        if isinstance(o, Mapping) and o.get("handoff_of") and not cur.open and cur.outcome == "ok"
+                    ),
+                }
+            )
+            if isinstance(cur, Task)
+            else []
+        )
+        if prev_res:
+            needs["resolved_obligations"] = prev_res
         task = (
             replace(cur, brief=note, needs={k: v for k, v in cur.needs.items() if k != "declared_obligations"} | needs)
             if isinstance(cur, Task) and cur.open
