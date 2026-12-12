@@ -21,7 +21,7 @@ from typing import IO, Any
 import click
 import httpx
 
-from . import cci, changes, config, context, drive, hosts, intake, pages, spend, web, webhook
+from . import cci, changes, config, context, hosts, intake, pages, spend, web, webhook
 from .daemon import Daemon
 from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
@@ -555,46 +555,34 @@ def check(kind: str, doc: str) -> None:
     click.echo(json.dumps({"ok": True, "kind": kind}))
 
 
-def load_spec(raw: str, hint: str = "DEFINITION") -> Any:
+def load_json(raw: str, hint: str = "DEFINITION") -> Any:
     if raw == "-":
-        txt, is_toml = click.open_file("-").read(), False
-    elif raw.lstrip()[:1] in ("{", "["):
-        txt, is_toml = raw, False
-    elif (path := Path(raw)).is_file():
-        txt, is_toml = path.read_text(), path.suffix.lower() == ".toml"
+        txt = click.open_file("-").read()
     else:
-        raise click.BadParameter(f"expected JSON/TOML, '-', or file path: {raw}", param_hint=hint)
+        try:
+            ok = (path := Path(raw)).is_file()
+        except OSError:
+            ok = False
+        if not ok:
+            raise click.BadParameter(f"expected JSON file path or '-': {raw}", param_hint=hint)
+        txt = path.read_text()
     try:
-        return tomllib.loads(txt) if is_toml else json.loads(txt)
+        return json.loads(txt)
     except ValueError as err:
         raise click.BadParameter(str(err), param_hint=hint) from None
 
 
-def load_drive(raw: str) -> tuple[Any, dict[str, Any]]:
-    parsed = load_spec(raw)
-    try:
-        return parsed, drive.compile_drive(parsed)
-    except drive.DriveError as err:
-        raise click.BadParameter(str(err), param_hint="DEFINITION") from None
-
-
 @main.group(name="drive")
 def drive_group() -> None:
-    """Validate, start, revise, and stop drives through one compiler."""
+    """Validate, start, revise, and stop drives through one daemon compiler."""
 
 
 @drive_group.command(name="check")
+@click.argument("target")
 @click.argument("definition")
-def drive_check(definition: str) -> None:
-    """Validate DEFINITION (JSON, TOML, file path, or `-`) offline without creating runnable work."""
-    _, plan = load_drive(definition)
-    out = {
-        "ok": True,
-        "deliverable": plan["deliverable"],
-        "kinds": sorted(plan["kinds"]),
-        "items": [i["id"] for i in plan["items"]],
-    }
-    click.echo(json.dumps(out | {"first_generation": list(plan["first_generation"]), "limits": dict(plan["limits"])}))
+def drive_check(target: str, definition: str) -> None:
+    """Dry-run drive start for DEFINITION (JSON file or `-`) against TARGET with no side effects."""
+    click.echo(rpc("drive.check", target, drive=load_json(definition))["text"])
 
 
 @drive_group.command(name="start")
@@ -602,19 +590,17 @@ def drive_check(definition: str) -> None:
 @click.argument("definition")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def drive_start(target: str, definition: str, ledger: str | None) -> None:
-    """Validate DEFINITION with the drive compiler, then atomically dispatch its tasks on TARGET (lane or ask)."""
-    send("drive.started", target, drive=load_drive(definition)[0], **({"ledger": ledger} if ledger is not None else {}))
+    """Compile DEFINITION (JSON file or `-`) on the daemon and atomically dispatch its tasks on TARGET."""
+    send("drive.started", target, drive=load_json(definition), **({"ledger": ledger} if ledger is not None else {}))
 
 
 @drive_group.command(name="revise")
-@click.argument("lane")
+@click.argument("target")
 @click.argument("spec")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
-def drive_revise(lane: str, spec: str, ledger: str | None) -> None:
-    """Revise one kind definition on LANE from JSON/TOML/file/`-` and deterministically recompile affected nodes."""
-    if not isinstance(parsed := load_spec(spec, "SPEC"), Mapping):
-        raise click.BadParameter("expected a JSON/TOML object with 'name' and kind fields", param_hint="SPEC")
-    send("kind.defined", lane, **parsed, **({"ledger": ledger} if ledger is not None else {}))
+def drive_revise(target: str, spec: str, ledger: str | None) -> None:
+    """Apply partial drive revision SPEC (JSON file or `-`) to TARGET without disturbing active work."""
+    send("drive.revised", target, revise=load_json(spec, "SPEC"), **({"ledger": ledger} if ledger is not None else {}))
 
 
 drive_group.add_command(stop_lane, name="stop")

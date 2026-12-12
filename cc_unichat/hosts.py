@@ -27,26 +27,6 @@ VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
 SSE = tuple[str | None, str, dict[str, Any]]
 
 
-def valid_job(
-    command: Any, host_kind: Any = None, *, repo: Any = None, ref: Any = None, local: bool = True
-) -> list[str]:
-    errs: list[str] = []
-    if not isinstance(command, str) or not command.strip():
-        errs.append("a job needs a command")
-    hk = BOX if host_kind is None else host_kind
-    if hk not in (BOX, "local"):
-        errs.append(f"unknown job host {hk}: expected box or local")
-    elif hk == "local" and not local:
-        errs.append("a remote run may schedule only box jobs")
-    if repo is not None and (not isinstance(repo, str) or not VALID_REPO.fullmatch(repo)):
-        errs.append(f"invalid --repo {repo!r}: expected owner/repo")
-    if ref is not None and (not isinstance(ref, str) or not VALID_REF.fullmatch(ref)):
-        errs.append(f"invalid --ref {ref!r}")
-    if hk == "local" and ref and not repo:
-        errs.append("--ref with --host local requires --repo")
-    return errs
-
-
 def valid_work(
     role: Any,
     *,
@@ -58,21 +38,33 @@ def valid_work(
     local: bool = True,
     roles: Collection[str] | None = None,
 ) -> list[str]:
-    if role == JOB:
-        errs = valid_job(command, host_kind, repo=repo, ref=ref, local=local)
-        return [*errs, *(("job cannot set effort",) if effort is not None else ())]
-    allowed = PROFILES["role"] if roles is None else roles
-    if not isinstance(role, str) or role not in allowed:
-        return [f"unknown role {role}: expected one of {', '.join(allowed)}"]
     errs: list[str] = []
-    if role == "implement" and not (isinstance(repo, str) and repo.strip()):
-        errs.append("--role implement needs --repo")
-    elif repo is not None and (not isinstance(repo, str) or not VALID_REPO.fullmatch(repo)):
+    if role == JOB:
+        if not isinstance(command, str) or not command.strip():
+            errs.append("a job needs a command")
+        hk = BOX if host_kind is None else host_kind
+        if hk not in (BOX, "local"):
+            errs.append(f"unknown job host {hk}: expected box or local")
+        elif hk == "local" and not local:
+            errs.append("a remote run may schedule only box jobs")
+        if ref is not None and (not isinstance(ref, str) or not VALID_REF.fullmatch(ref)):
+            errs.append(f"invalid --ref {ref!r}")
+        if hk == "local" and ref and not repo:
+            errs.append("--ref with --host local requires --repo")
+        errs += ["job cannot set effort"] if effort is not None else []
+    else:
+        allowed = PROFILES["role"] if roles is None else roles
+        if not isinstance(role, str) or role not in allowed:
+            return [f"unknown role {role}: expected one of {', '.join(allowed)}"]
+        if role == "implement" and not (isinstance(repo, str) and repo.strip()):
+            errs.append("--role implement needs --repo")
+        if effort is not None and effort not in ("high", "xhigh"):
+            errs.append(f"invalid effort {effort!r}: expected high or xhigh")
+        if bad := [k for k, v in (("command", command), ("host", host_kind), ("ref", ref)) if v is not None]:
+            errs.append(f"{role} worker cannot set {', '.join(bad)}")
+    bad_repo = repo is not None and (not isinstance(repo, str) or not VALID_REPO.fullmatch(repo))
+    if bad_repo and not (role == "implement" and not (isinstance(repo, str) and repo.strip())):
         errs.append(f"invalid --repo {repo!r}: expected owner/repo")
-    if effort is not None and effort not in ("high", "xhigh"):
-        errs.append(f"invalid effort {effort!r}: expected high or xhigh")
-    if bad := [k for k, v in (("command", command), ("host", host_kind), ("ref", ref)) if v is not None]:
-        errs.append(f"{role} worker cannot set {', '.join(bad)}")
     return errs
 
 
