@@ -8,22 +8,10 @@ from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from . import hosts as pool
 from . import reduce
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import (
-    META,
-    PROFILES,
-    blocked_by,
-    capped,
-    generations,
-    holds,
-    local,
-    queued,
-    runnable,
-    running,
-    seq,
-    task_order,
-)
+from .hosts import META, PROFILES
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
@@ -140,12 +128,12 @@ def stopped(state: State, run: Run, at: float) -> tuple[str, Wait] | None:
     for key in (rank(state, run), *(("meta",) if lane_of(state, run.id) == META else ())):
         if used(state, key, at) >= ceiling(state, key, at):
             return key, until(BUDGET)
-    live = (r for r in state.live(Run) if r.held is None and r.id != run.id and local(r))
+    live = (r for r in state.live(Run) if r.held is None and r.id != run.id and pool.local(r))
     locals = [r.id for r in live if run.role not in ("owner", "side") or r.role in ("owner", "side")]
-    if local(run) and len(locals) >= PROFILES["hosts"]["local"] and not answers_owner(state, run):
+    if pool.local(run) and len(locals) >= PROFILES["hosts"]["local"] and not answers_owner(state, run):
         return "local", until(*locals)
-    if capped(run.role) and isinstance(task := state.subjects.get(run.about), Task):
-        held, cap = running(state, task, exclude=run.id)
+    if pool.capped(run.role) and isinstance(task := state.subjects.get(run.about), Task):
+        held, cap = pool.running(state, task, exclude=run.id)
         if len(held) >= cap:
             return "host", until(*held)
     return None
@@ -181,7 +169,7 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
 
 def run_order(state: State, gens: Mapping[str, int], r: Run) -> tuple[str, bool, int, int, int, int, str]:
     t = state.subjects.get(r.about)
-    order = task_order(gens, t) if isinstance(t, Task) else (0, 0, seq(r.id), 0)
+    order = pool.task_order(gens, t) if isinstance(t, Task) else (0, 0, pool.seq(r.id), 0)
     return (rank(state, r), lane_of(state, r.id) == META, *order, r.id)
 
 
@@ -200,13 +188,13 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
             effects = [e for e in effects if e is not effect]
     if not (held := [r for r in state.live(Run) if r.held is not None]):
         return state, effects
-    stopping, released, gens = set(), [], generations(state)
+    stopping, released, gens = set(), [], pool.generations(state)
     for run in sorted(held, key=lambda r: run_order(state, gens, r)):
         if reduce.lane_stopped(state, lid := reduce.lane_of_run(state, run)):
             done = replace(run, wait=None, held=None, outcome="stopped", result=f"stopped: {state[lid].stopped}")
             state, stopping = state.put(replace(done, finished=event.at)), stopping | {run.id}
             continue
-        if isinstance(t := state.subjects.get(run.about), Task) and not runnable(state, t):
+        if isinstance(t := state.subjects.get(run.about), Task) and not pool.runnable(state, t):
             state, stopping = reduce.sync_waits(state.drop(run.id))[0], stopping | {run.id}
             continue
         if (why := stopped(state, run, event.at)) is None:
@@ -231,7 +219,7 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
 
 def tell(state: State, event: Event, run: Run, key: str) -> Result:
     day, plan = today(event.at, budget(state).zone), budget(state)
-    ask = ask_of(state, run.id) or max((a.id for a in state.of(Ask) if a.lane == run.lane), key=seq, default=None)
+    ask = ask_of(state, run.id) or max((a.id for a in state.of(Ask) if a.lane == run.lane), key=pool.seq, default=None)
     if not run.lane or run.lane not in state.subjects or any(r.key == key and r.day == day for r in state.of(Raise)):
         return state, []
     if not isinstance(state.subjects.get(ask or ""), Ask):
@@ -319,9 +307,9 @@ def hosts(state: State, at: float) -> dict[str, Any]:
     loc = [
         {"run": r.id, "role": r.role, "about": r.about, "started": r.started, "finished": r.finished}
         for r in state.of(Run)
-        if local(r) and r.started is not None and r.started < end and (r.finished or end) >= start
+        if pool.local(r) and r.started is not None and r.started < end and (r.finished or end) >= start
     ]
-    rel = sum(1 for r in runs if r.finished is not None and r.stream and holds(r))
+    rel = sum(1 for r in runs if r.finished is not None and r.stream and pool.holds(r))
     return {"released": rel, "held": sorted(r.id for r in state.live(Run) if r.held is not None), "local": loc}
 
 
@@ -352,10 +340,10 @@ def live(state: State, at: float) -> str:
         box = f"{r.host} ({r.workspace})" if r.host and r.workspace and r.workspace != r.host else r.host or r.workspace
         tail = f"  {box}" if box else ""
         runs.append(f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}{tail}")
-    gens = generations(state)
+    gens = pool.generations(state)
     queue = [
         f"  {t.id}  {t.role}  {t.lane}  {(t.title or t.brief.strip().split('\n', 1)[0] or t.id)[:60]}"
-        for t in queued(state)
+        for t in pool.queued(state)
     ] + [
         f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  "
         f"held ({'spend' if r.wait and BUDGET in r.wait.until else 'slot'}, {r.about})"
@@ -363,8 +351,8 @@ def live(state: State, at: float) -> str:
     ]
     blocked = [
         f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
-        for t in sorted(state.live(Task), key=lambda t: seq(t.id))
-        if (blk := blocked_by(state, t))
+        for t in sorted(state.live(Task), key=lambda t: pool.seq(t.id))
+        if (blk := pool.blocked_by(state, t))
     ]
     cards = []
     for d in sorted(state.live(Decision), key=lambda d: (d.lane, d.id)):

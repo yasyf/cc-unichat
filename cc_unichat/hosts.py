@@ -196,10 +196,15 @@ def pool_cap(state: State, task: Task, pool: str) -> int:
     return caps if isinstance(caps, int) else int(caps[str(task.rank)]) if caps else CAPS[task.rank]
 
 
-def drive_key(task: Task) -> Any:
-    if (d := task.needs.get("drive")) is not None:
-        return d
-    return seq(task.id) if task.needs.get("node") and "." in task.id else None
+def drive_key(task: Task) -> int | None:
+    return seq(task.id) if task.needs.get("node") in ("work", "check", "review") and "." in task.id else None
+
+
+def drive_limit(state: State, task: Task) -> int | None:
+    work = task if task.needs.get("node") == "work" else state.subjects.get(task.needs.get("work") or "")
+    lims = work.needs.get("limits") if isinstance(work, Task) else None
+    lim = lims.get("jobs" if task.role == JOB else "workers") if isinstance(lims, Mapping) else None
+    return int(lim) if lim else None
 
 
 def running(state: State, task: Task, *, exclude: str | None = None) -> tuple[list[str], int]:
@@ -210,10 +215,8 @@ def running(state: State, task: Task, *, exclude: str | None = None) -> tuple[li
         pool = {t.id for t in state.of(Task) if t.lane == task.lane and t.role != JOB}
         held = [r.id for r in live if r.about in pool and capped(r.role)]
         cap = pool_cap(state, task, "agents")
-    if lim := task.needs.get("pool_limit"):
-        dlim = min(cap, int(lim))
-        if (drive := drive_key(task)) is None:
-            return held, dlim
+    if (drive := drive_key(task)) is not None and (lim := drive_limit(state, task)):
+        dlim = min(cap, lim)
         dheld = [
             r
             for r in held

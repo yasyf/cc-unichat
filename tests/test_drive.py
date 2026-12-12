@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -12,7 +13,7 @@ from click.testing import CliRunner
 from cc_unichat import cli, drive, hosts, pages, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
-from cc_unichat.log import Log
+from cc_unichat.log import UPSERT_SUB, Log, row
 from cc_unichat.model import Ask, Decision, Effect, Run, State, Task, until
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_reduce import ASKED, Story
@@ -1255,7 +1256,8 @@ def test_revise_edge_cases_teardown_cycles_limits_role_verify_block_successors_a
     assert "unused" not in story.state["lane-a"].kinds
 
     story("drive.revised", ask1, revise={"limits": {"workers": None}})
-    assert "pool_limit" not in story.state[plain].needs
+    assert "pool_limit" not in story.state[plain].needs and "limits" not in story.state[plain].needs
+    assert hosts.drive_limit(story.state, story.state[plain]) is None
 
     story("task", ask1, brief="External watcher", after=[f"task-{s}.td"])
     ext_t = f"task-{story.state.seq}"
@@ -1552,10 +1554,12 @@ def test_revised_kind_new_check_retains_drive_limit_with_two_drives_unrelated_wo
         {"revise": {"kinds": {"research": {"checks": [{"id": "c_new", "command": "pytest -q"}]}}}},
     )
     c1, c2 = f"{r1}.check.c_new", f"{r2}.check.c_new"
-    assert state[c1].needs["pool_limit"] == 1 and hosts.drive_key(state[c1]) == s1
-    assert state[c2].needs["pool_limit"] == 1 and hosts.drive_key(state[c2]) == s1
+    assert state[r1].needs["limits"] == {"workers": 2, "jobs": 1}
+    assert "pool_limit" not in state[r1].needs and "pool_limit" not in state[c1].needs
+    assert hosts.drive_limit(state, state[c1]) == 1 and hosts.drive_key(state[c1]) == s1
+    assert hosts.drive_limit(state, state[c2]) == 1 and hosts.drive_key(state[c2]) == s1
     assert state[r1].needs["children"] == [c1, f"{r1}.review"]
-    assert state[f"{r1}.review"].needs["pool_limit"] == 2
+    assert hosts.drive_limit(state, state[f"{r1}.review"]) == 2
 
     _, eff_r1 = step(11.0, "run.ended", live_run(state, r1), {"outcome": "ok", "result": "res 1"})
     assert [e.data["about"] for e in eff_r1 if e.kind == "run.start" and e.data["role"] == hosts.JOB] == [c1]
@@ -2138,3 +2142,381 @@ async def test_review_118032_malformed_kind_list_readable_refusal_and_invalid_la
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+def test_drive_pool_identity_from_seq_ignores_needs_drive_and_drops_duplicate_pool_limit(tmp_path: Path) -> None:
+    db = tmp_path / "drive_identity.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> tuple[State, list[Effect]]:
+        nonlocal state
+        state, out = log.append(state, at, kind, subject, data)
+        return state, [e for _, e in out]
+
+    verdict_ok = {"passed": True, "criteria": {"c1": {"passed": True, "evidence": "verified clean"}}}
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    step(3.0, "lane.configured", "lane-b", {"channel": "C2"})
+    step(4.0, "lane.asked", "lane-a", {"text": "ordinary lane-a work"})
+    ask_a = f"ask-{state.seq}"
+    step(5.0, "run.ended", state["lane-a"].run, {"outcome": "ok"})
+    step(6.0, "lane.asked", "lane-b", {"text": "ordinary lane-b job"})
+    ask_b = f"ask-{state.seq}"
+    step(7.0, "run.ended", state["lane-b"].run, {"outcome": "ok"})
+
+    # Ordinary tasks carrying spoofed needs.drive/node/limits/pool_limit never have a drive_key or affect drive pools.
+    spoof = {"drive": "shared-label", "node": "work", "pool_limit": 1, "limits": {"workers": 1, "jobs": 1}}
+    step(8.0, "task", ask_a, {"brief": "ordinary worker", "role": "builder", "needs": spoof})
+    ord_w = f"task-{state.seq}"
+    step(9.0, "task", ask_b, {"brief": "ordinary job", "role": hosts.JOB, "needs": spoof | {"command": "echo b"}})
+    ord_j = f"task-{state.seq}"
+    assert hosts.drive_key(state[ord_w]) is None and hosts.drive_key(state[ord_j]) is None
+    assert live_run(state, ord_w) and live_run(state, ord_j)
+
+    # Single-form compiler rejects reserved needs.drive / needs.limits / needs.pool_limit on drive items.
+    for key, val in (("drive", "shared"), ("limits", {"workers": 1}), ("pool_limit", 1)):
+        bad = {
+            "deliverable": "Bad needs",
+            "items": [{"id": "a", "worker": "builder", "brief": "a", "needs": {key: val}}],
+        }
+        why = drive.drive_rule(state.subjects, "lane-a", {"drive": bad})
+        assert why is not None and f"reserved needs: {key}" in why
+
+    # Drive 1: workers=1, jobs=1 with verified items and a verified root job.
+    d1 = {
+        "deliverable": "Drive 1 pool identity and root job",
+        "limits": {"workers": 1, "jobs": 1},
+        "kinds": {
+            "verified": {
+                "worker": "builder",
+                "criteria": [{"text": "Verified output"}],
+                "checks": [{"id": "c1", "command": "pytest -q"}],
+                "verify": True,
+            }
+        },
+        "items": [
+            {"id": "a", "kind": "verified", "brief": "item a"},
+            {"id": "b", "kind": "verified", "brief": "item b"},
+            {
+                "id": "rj",
+                "worker": "job",
+                "brief": "root job",
+                "command": "echo root",
+                "criteria": [{"text": "Root ok"}],
+                "verify": True,
+            },
+        ],
+    }
+    _, eff_d1 = step(10.0, "drive.started", "lane-a", {"drive": d1})
+    s1 = state.seq
+    ask_d1 = f"ask-{s1}"
+    a, b, rj = f"task-{s1}.a", f"task-{s1}.b", f"task-{s1}.rj"
+    a_c1, a_rev = f"{a}.check.c1", f"{a}.review"
+    b_c1, b_rev = f"{b}.check.c1", f"{b}.review"
+    rj_rev = f"{rj}.review"
+    for tid in (a, b, rj, a_c1, a_rev, b_c1, b_rev, rj_rev):
+        assert hosts.drive_key(state[tid]) == s1
+        assert "pool_limit" not in state[tid].needs
+        assert hosts.drive_key(replace(state[tid], needs={**state[tid].needs, "drive": "other-label"})) == s1
+    assert {e.data["about"] for e in eff_d1 if e.kind == "run.start"} == {a, rj}
+    r_a, r_rj = live_run(state, a), live_run(state, rj)
+    assert state[b].wait == until(r_a)
+
+    # Editing `b` via task.updated keeps its shared event identity and drive limit intact.
+    _, eff_edit = step(11.0, "task.updated", b, {"priority": 2})
+    assert eff_edit == [] and hosts.drive_key(state[b]) == s1 and state[b].wait == until(r_a)
+
+    # Simultaneous Drive 2 on the same lane (on a second ask): with workers=1 and two verified items,
+    # first review must NEVER run beside second work.
+    step(11.5, "lane.asked", "lane-a", {"text": "Drive 2 ask"})
+    ask_d2 = f"ask-{state.seq}"
+    step(11.6, "run.ended", state["lane-a"].run, {"outcome": "ok"})
+    d2 = {
+        "deliverable": "Drive 2 workers=1 review shares pool with work",
+        "limits": {"workers": 1},
+        "items": [
+            {"id": "x", "worker": "builder", "brief": "d2 item x", "criteria": [{"text": "Clean"}], "verify": True},
+            {"id": "y", "worker": "builder", "brief": "d2 item y", "criteria": [{"text": "Clean"}], "verify": True},
+        ],
+    }
+    _, eff_d2 = step(12.0, "drive.started", ask_d2, {"drive": d2})
+    s2 = state.seq
+    assert s2 != s1
+    x, y = f"task-{s2}.x", f"task-{s2}.y"
+    x_rev, y_rev = f"{x}.review", f"{y}.review"
+    for tid in (x, y, x_rev, y_rev):
+        assert hosts.drive_key(state[tid]) == s2 and "pool_limit" not in state[tid].needs
+    assert [e.data["about"] for e in eff_d2 if e.kind == "run.start"] == [x]
+    r_x = live_run(state, x)
+    assert state[y].wait == until(r_x)
+
+    # Drive 2 `x` finishes -> `x.review` starts; `y` MUST wait on `x.review` (never runs beside it!).
+    _, eff_x_done = step(13.0, "run.ended", r_x, {"outcome": "ok", "result": "x artifact"})
+    assert [e.data["about"] for e in eff_x_done if e.kind == "run.start" and e.data["role"] != "owner"] == [x_rev]
+    r_x_rev = live_run(state, x_rev)
+    assert state[y].wait == until(r_x_rev)
+    assert [r.id for r in pages.slotless(state, state[y])] == [r_x_rev]
+    assert not any(r.about == y for r in state.live(Run))
+    _, eff_x_rev = step(14.0, "run.ended", r_x_rev, {"outcome": "ok", "verdict": verdict_ok})
+    assert [e.data["about"] for e in eff_x_rev if e.kind == "run.start" and e.data["role"] != "owner"] == [y]
+    assert dangling(state) == [] and stalled(state) == []
+
+    # Drive 1: `a` finishes -> `b` takes Drive 1's worker slot, while `a.check.c1` waits on root job `rj` (jobs=1).
+    _, eff_a_done = step(15.0, "run.ended", r_a, {"outcome": "ok", "result": "a artifact"})
+    assert [e.data["about"] for e in eff_a_done if e.kind == "run.start" and e.data["role"] != "owner"] == [b]
+    r_b = live_run(state, b)
+    assert state[a_c1].wait == until(r_rj)
+
+    # Root job `rj` finishes -> `a.check.c1` takes Drive 1's job slot, while `rj.review` waits on `b` (workers=1).
+    _, eff_rj_done = step(16.0, "run.ended", r_rj, {"outcome": "ok", "result": "root job out"})
+    assert [e.data["about"] for e in eff_rj_done if e.kind == "run.start" and e.data["role"] != "owner"] == [a_c1]
+    r_a_c1 = live_run(state, a_c1)
+    assert state[rj_rev].wait == until(r_b)
+
+    # Revising `verified` kind via drive.revised adds check `c2` with the same event identity `s1` and jobs=1 limit.
+    _, eff_krev = step(
+        17.0,
+        "drive.revised",
+        ask_d1,
+        {
+            "revise": {
+                "kinds": {
+                    "verified": {
+                        "checks": [{"id": "c1", "command": "pytest -q"}, {"id": "c2", "command": "ruff check"}]
+                    }
+                }
+            }
+        },
+    )
+    a_c2, b_c2 = f"{a}.check.c2", f"{b}.check.c2"
+    assert hosts.drive_key(state[a_c2]) == s1 and hosts.drive_key(state[b_c2]) == s1
+    assert hosts.drive_limit(state, state[a_c2]) == 1 and "pool_limit" not in state[a_c2].needs
+    assert not any(e.kind == "run.start" and e.data["about"] in (a_c2, b_c2) for e in eff_krev)
+
+    # `b` finishes -> `rj.review` starts (gen 1 in worker pool); `b.check.c1` waits on `a.check.c1` (jobs=1).
+    _, eff_b_done = step(18.0, "run.ended", r_b, {"outcome": "ok", "result": "b artifact"})
+    assert [e.data["about"] for e in eff_b_done if e.kind == "run.start" and e.data["role"] != "owner"] == [rj_rev]
+    r_rj_rev = live_run(state, rj_rev)
+    assert state[b_c1].wait == until(r_a_c1)
+
+    # `a.check.c1` finishes -> revised `a.check.c2` (gen 2) starts ahead of `b.check.c1` (gen 1) within jobs=1.
+    _, eff_ac1_done = step(19.0, "run.ended", r_a_c1, {"outcome": "ok", "result": "c1 green"})
+    assert [e.data["about"] for e in eff_ac1_done if e.kind == "run.start" and e.data["role"] != "owner"] == [a_c2]
+    r_a_c2 = live_run(state, a_c2)
+    assert state[b_c1].wait == until(r_a_c2)
+
+    # `a.check.c2` finishes -> `b.check.c1` takes jobs=1, while `a.review` waits on `rj.review` in workers=1!
+    _, eff_ac2_done = step(20.0, "run.ended", r_a_c2, {"outcome": "ok", "result": "c2 green"})
+    assert [e.data["about"] for e in eff_ac2_done if e.kind == "run.start" and e.data["role"] != "owner"] == [b_c1]
+    assert state[a_rev].wait == until(r_rj_rev)
+
+    # Another unrelated ordinary worker on lane-a still starts freely even while Drive 1 & Drive 2 are at their caps.
+    _, eff_ord2 = step(21.0, "task", ask_a, {"brief": "ordinary worker 2", "role": "builder"})
+    ord_w2 = f"task-{state.seq}"
+    assert [e.data["about"] for e in eff_ord2 if e.kind == "run.start"] == [ord_w2]
+    assert dangling(state) == [] and stalled(state) == []
+
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
+
+
+async def test_limits_local_rejected_on_check_start_and_revise_without_altering_historical_replay(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "limits_local.db"
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "host.woke", effect.data.get("run", id), {}
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    d = Daemon(Log(db), execs, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+
+        base_drive = {
+            "deliverable": "Reject limits.local everywhere",
+            "items": [{"id": "a", "worker": "builder", "brief": "item a"}],
+        }
+        seq0, evs0 = d.state.seq, len(d.log.events())
+        for bad_limits in ({"local": 1}, {"workers": 2, "local": 1}, {"local": None}):
+            cand = base_drive | {"limits": bad_limits}
+            for kind in ("drive.check", "drive.started"):
+                rep = d.answer({"kind": kind, "subject": "lane-a", "data": {"drive": cand}}, local=True)
+                assert "refused" in rep and "unknown limit(s): local" in rep["refused"], (kind, bad_limits, rep)
+            assert d.state.seq == seq0 and len(d.log.events()) == evs0
+
+        # Start an unlimited drive, then test drive.revised rejects limits.local (both int and None).
+        ok = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": base_drive}}, local=True)
+        assert "refused" not in ok
+        ask_id = ok["ask"]
+        seq1, evs1 = d.state.seq, len(d.log.events())
+        for bad_limits in ({"local": 1}, {"workers": 2, "local": 1}, {"local": None}):
+            rep = d.answer(
+                {"kind": "drive.revised", "subject": ask_id, "data": {"revise": {"limits": bad_limits}}}, local=True
+            )
+            assert "refused" in rep and "unknown limit(s): local" in rep["refused"], (bad_limits, rep)
+            assert d.state.seq == seq1 and len(d.log.events()) == evs1
+
+        # Set valid limits, then verify limits.local (int or None) is STILL rejected on revision without mutating state.
+        ok2 = d.answer(
+            {"kind": "drive.revised", "subject": ask_id, "data": {"revise": {"limits": {"workers": 2, "jobs": 1}}}},
+            local=True,
+        )
+        assert "refused" not in ok2
+        seq2, state2 = d.state.seq, d.state
+        for bad_limits in ({"local": 1}, {"workers": 1, "local": 1}, {"local": None}):
+            rep = d.answer(
+                {"kind": "drive.revised", "subject": ask_id, "data": {"revise": {"limits": bad_limits}}}, local=True
+            )
+            assert "refused" in rep and "unknown limit(s): local" in rep["refused"], (bad_limits, rep)
+            assert d.state.seq == seq2 and d.state == state2
+
+        assert Log(db).replay(rebuild=True) == d.state
+    finally:
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+    # Historical saved state carrying a legacy `limits.local` entry loads unaltered via Log.replay(),
+    # and unrelated revisions succeed while any new `limits.local` revision is rejected.
+    legacy_db = tmp_path / "legacy_local.db"
+    log = Log(legacy_db)
+    try:
+        st, _ = log.append(
+            State(), 1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10}
+        )
+        st, _ = log.append(st, 2.0, "lane.configured", "lane-a", {"channel": "C1"})
+        st, _ = log.append(
+            st,
+            3.0,
+            "drive.started",
+            "lane-a",
+            {
+                "drive": {
+                    "deliverable": "Saved state legacy check",
+                    "limits": {"workers": 2},
+                    "items": [{"id": "a", "worker": "builder", "brief": "item a"}],
+                }
+            },
+        )
+        wid = f"task-{st.seq}.a"
+        legacy_w = replace(st[wid], needs={**st[wid].needs, "limits": {"workers": 2, "local": 1}})
+        with log.db:
+            log.db.execute(UPSERT_SUB, row(legacy_w))
+        loaded = Log(legacy_db).replay()
+        assert loaded[wid].needs["limits"] == {"workers": 2, "local": 1}
+        assert hosts.drive_limit(loaded, loaded[wid]) == 2
+        assert (
+            drive.revise_rule(loaded.subjects, loaded[wid].ask, {"revise": {"items": [{"id": "a", "priority": 3}]}})
+            is None
+        )
+        bad = drive.revise_rule(loaded.subjects, loaded[wid].ask, {"revise": {"limits": {"local": 2}}})
+        assert bad is not None and "unknown limit(s): local" in bad
+    finally:
+        log.db.close()
+
+
+def test_partial_revisions_cannot_split_drive_limits_across_items_drops_and_children(tmp_path: Path) -> None:
+    db = tmp_path / "partial_limits.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> tuple[State, list[Effect]]:
+        nonlocal state
+        state, out = log.append(state, at, kind, subject, data)
+        return state, [e for _, e in out]
+
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    defn = {
+        "deliverable": "Partial revisions keep one shared limit across all items",
+        "limits": {"workers": 2, "jobs": 1},
+        "items": [
+            {"id": "d", "worker": "builder", "brief": "drop me", "after": ["c"]},
+            {
+                "id": "a",
+                "worker": "builder",
+                "brief": "item a",
+                "criteria": [{"text": "A verified"}],
+                "checks": [{"id": "c1", "command": "echo a"}],
+                "verify": True,
+            },
+            {"id": "b", "worker": "builder", "brief": "item b"},
+            {"id": "c", "worker": "builder", "brief": "item c"},
+        ],
+    }
+    step(3.0, "drive.started", "lane-a", {"drive": defn})
+    s = state.seq
+    ask_id = f"ask-{s}"
+    da, db_item, dc, dd = (f"task-{s}.{k}" for k in ("a", "b", "c", "d"))
+    a_c1, a_rev = f"{da}.check.c1", f"{da}.review"
+    assert live_run(state, da) and live_run(state, db_item)
+    assert state[dc].wait == until(live_run(state, da), live_run(state, db_item))
+
+    # Finish `a` so `a` is started/finished ok with active `a_c1` and pending `a_rev`, while `b` runs and `c` starts.
+    step(4.0, "run.ended", live_run(state, da), {"outcome": "ok", "result": "a out"})
+    assert live_run(state, a_c1) and live_run(state, dc)
+
+    # Drop `d` (index 0 in works) and tighten only `workers: 1` (omitting `jobs`).
+    # `d` is dropped with old limits; live items (finished `a`, running `b`/`c`) keep `jobs: 1` and get `workers: 1`.
+    step(5.0, "drive.revised", ask_id, {"revise": {"drop": ["d"], "limits": {"workers": 1}}})
+    for tid in (da, db_item, dc):
+        assert state[tid].needs["limits"] == {"workers": 1, "jobs": 1}
+        assert "pool_limit" not in state[tid].needs
+    assert hosts.drive_limit(state, state[a_c1]) == 1 and hosts.drive_limit(state, state[a_rev]) == 1
+
+    # Partial revision adding `e` and editing `a`'s priority WITHOUT passing `limits`:
+    # must NOT resurrect dropped `d`'s old `workers: 2` or split limits between existing and newly added items.
+    step(
+        6.0,
+        "drive.revised",
+        ask_id,
+        {
+            "revise": {
+                "items": [
+                    {"id": "a", "priority": 5},
+                    {"id": "e", "worker": "builder", "brief": "item e", "checks": [{"id": "e1", "command": "echo e"}]},
+                ]
+            }
+        },
+    )
+    de, e_c1 = f"task-{s}.e", f"task-{s}.e.check.e1"
+    for tid in (da, db_item, dc, de):
+        assert state[tid].needs["limits"] == {"workers": 1, "jobs": 1}
+        assert hosts.drive_key(state[tid]) == s
+        assert "pool_limit" not in state[tid].needs
+    assert hosts.drive_key(state[e_c1]) == s and hosts.drive_limit(state, state[e_c1]) == 1
+    assert not any(r.about == de for r in state.live(Run))
+
+    # Finish `b`, `c`, and `a_c1` -> `a_rev` runs in workers=1 and `e` MUST wait on `a_rev` (shared pool!).
+    step(7.0, "run.ended", live_run(state, db_item), {"outcome": "ok", "result": "b out"})
+    step(8.0, "run.ended", live_run(state, a_c1), {"outcome": "ok", "result": "a c1 ok"})
+    assert state[a_rev].wait == until(live_run(state, dc)) and state[de].wait == until(live_run(state, dc))
+    _, eff_c = step(9.0, "run.ended", live_run(state, dc), {"outcome": "ok", "result": "c out"})
+    assert [e.data["about"] for e in eff_c if e.kind == "run.start" and e.data["role"] != "owner"] == [a_rev]
+    r_arev = live_run(state, a_rev)
+    assert state[de].wait == until(r_arev)
+
+    # Clear ONLY `workers` via partial revision: `jobs: 1` stays shared, and `e` immediately dispatches!
+    _, eff_clear_w = step(10.0, "drive.revised", ask_id, {"revise": {"limits": {"workers": None}}})
+    assert [e.data["about"] for e in eff_clear_w if e.kind == "run.start"] == [de]
+    for tid in (da, db_item, dc, de):
+        assert state[tid].needs["limits"] == {"jobs": 1}
+        assert hosts.drive_limit(state, state[tid]) is None
+    assert hosts.drive_limit(state, state[e_c1]) == 1
+
+    # Clear `jobs` too, then add `f` without `limits`: dropped `d`'s old limits stay dead.
+    step(11.0, "drive.revised", ask_id, {"revise": {"limits": {"jobs": None}}})
+    step(12.0, "drive.revised", ask_id, {"revise": {"items": [{"id": "f", "worker": "builder", "brief": "item f"}]}})
+    df = f"task-{s}.f"
+    for tid in (da, db_item, dc, de, df):
+        assert "limits" not in state[tid].needs and "pool_limit" not in state[tid].needs
+        assert hosts.drive_limit(state, state[tid]) is None
+    assert hosts.drive_limit(state, state[e_c1]) is None
+    assert dangling(state) == [] and stalled(state) == []
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()

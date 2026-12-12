@@ -6,7 +6,7 @@ import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any
+from typing import Any, TypeIs
 
 from . import hosts, reduce
 from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, latest_run, parse_json, seq
@@ -41,7 +41,7 @@ FORBIDDEN_VERIFIER = frozenset(
     "deliverables advances pick words".split()
 )
 RUNTIME_NEEDS = ("reworks", "failures", "history", "fence_seq", "stale_upstreams", "yielded_run")
-MUTABLE_NEEDS = ("criteria", "pool_limit", "limits", "spec")
+MUTABLE_NEEDS = ("criteria", "limits", "spec")
 Chk = Callable[..., bool]
 
 
@@ -85,8 +85,12 @@ def work_gate(work: Task) -> str:
     return kids[-1] if kids else work.id
 
 
+def is_work(s: Subject) -> TypeIs[Task]:
+    return isinstance(s, Task) and s.needs.get("node") == "work" and "." in s.id
+
+
 def ask_works(subjects: Mapping[str, Subject], ask_id: str) -> list[Task]:
-    ws = [t for t in subjects.values() if isinstance(t, Task) and t.ask == ask_id and t.needs.get("node") == "work"]
+    ws = [t for t in subjects.values() if is_work(t) and t.ask == ask_id]
     return sorted(ws, key=lambda t: (t.needs.get("order", 0), seq(t.id), t.id))
 
 
@@ -373,7 +377,6 @@ def compile_drive(
         meta = dict(item=iid, node="work", order=idx, reworks=0, max_rework=kf["mr"], block_successors=kf["bs"])
         opt = dict(
             criteria=kf["crit"] or None,
-            pool_limit=limits.get("jobs" if role == JOB else "workers"),
             limits=dict(limits) or None,
             resources=kf["resources"] or None,
             teardown=td if isinstance(td := eff.get("teardown"), str) else None,
@@ -448,21 +451,16 @@ def compile_drive(
 
 
 def plan_children(
-    subjects: Mapping[str, Subject],
-    work: Task,
-    sp: Mapping[str, Any],
-    limits: Mapping[str, int],
-    old_kids: Sequence[str],
+    subjects: Mapping[str, Subject], work: Task, sp: Mapping[str, Any], old_kids: Sequence[str]
 ) -> tuple[list[tuple[bool, str, str, str, str | None, dict[str, Any]]], list[Task], bool, str]:
     item = work.needs["item"]
-    jlim, wlim = ({"pool_limit": limits[s]} if s in limits else {} for s in ("jobs", "workers"))
     desired: list[tuple[str, str, str, str | None, dict[str, Any]]] = []
     for c in sp["checks"]:
-        ex = dict(node="check", check_id=c["id"], command=c["command"], host=c["host"], fp=c["fp"]) | jlim
+        ex = dict(node="check", check_id=c["id"], command=c["command"], host=c["host"], fp=c["fp"])
         ex |= {"ref": c["ref"]} if c.get("ref") else {}
         desired.append((f"{work.id}.check.{c['id']}", JOB, f"Check {item}:{c['id']}: {c['command']}", c["repo"], ex))
     if rev := sp["review"]:
-        rx = dict(node="review", criteria=[dict(c) for c in rev["criteria"]], fp=rev["fp"], isolated=True) | wlim
+        rx = dict(node="review", criteria=[dict(c) for c in rev["criteria"]], fp=rev["fp"], isolated=True)
         desired.append((f"{work.id}.review", rev["role"], f"Review {item} against criteria", None, rx))
     steps, dirty, prev, wanted = [], False, work.id, {nid for nid, *_ in desired}
     for nid, role, brief, repo, ex in desired:
@@ -482,7 +480,6 @@ def sync_nodes(
     event: Event,
     work: Task,
     sp: Mapping[str, Any],
-    limits: Mapping[str, int] = (),
     *,
     fencing: bool = False,
     old_kids: Sequence[str] | None = None,
@@ -490,25 +487,21 @@ def sync_nodes(
     effects, item, prev = [], work.needs["item"], work.id
     base = {"item": item, "order": work.needs.get("order", 0), "work": work.id}
     base_kw = dict(ask=work.ask, lane=work.lane, rank=work.rank, priority=work.priority)
-    steps, removed, dirty, new_g = plan_children(
-        state.subjects, work, sp, dict(limits), work_kids(work) if old_kids is None else old_kids
-    )
+    kids = work_kids(work) if old_kids is None else old_kids
+    steps, removed, dirty, new_g = plan_children(state.subjects, work, sp, kids)
     children = [nid for _, nid, *_ in steps]
     for keep, nid, role, brief, repo, raw_ex in steps:
         ex = raw_ex | ({"fence_seq": event.seq} if fencing else {})
         cur = state.subjects.get(nid)
-        if keep and isinstance(cur, Task) and cur.open:
-            nn = {k: v for k, v in cur.needs.items() if k != "pool_limit"}
-            nn |= {"pool_limit": ex["pool_limit"]} if "pool_limit" in ex else {}
-            if cur.priority != work.priority or nn != cur.needs:
-                state = state.put(replace(cur, priority=work.priority, needs=nn))
+        if keep and isinstance(cur, Task) and cur.open and cur.priority != work.priority:
+            state = state.put(replace(cur, priority=work.priority))
         elif not keep:
             w = until(prev) if state[prev].open else OWNER
             if isinstance(cur, Task):
                 state, e1 = reduce.fence_task(state, event, cur, after=(prev,))
                 effects += e1
                 t = state[nid]
-                nn = {k: v for k, v in t.needs.items() if k not in ("pool_limit", "ref")} | ex
+                nn = {k: v for k, v in t.needs.items() if k != "ref"} | ex
                 state = state.put(
                     replace(t, wait=w, role=role, repo=repo, brief=brief, priority=work.priority, needs=nn)
                 )
@@ -529,7 +522,7 @@ def sync_nodes(
 
 
 def drive_asks(subjects: Mapping[str, Subject], lane_id: str) -> list[str]:
-    ts = (t for t in subjects.values() if isinstance(t, Task) and t.lane == lane_id and t.needs.get("node") == "work")
+    ts = (t for t in subjects.values() if is_work(t) and t.lane == lane_id)
     return sorted({t.ask for t in ts if t.open or (isinstance(a := subjects.get(t.ask), Ask) and a.open)}, key=seq)
 
 
@@ -696,11 +689,12 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
         if issues:
             raise DriveError(issues)
 
-        cur_lim = next((dict(w.needs["limits"]) for w in works if w.needs.get("limits")), {})
+        raw_cur = next((w.needs["limits"] for w in (live.values() if live else works) if w.needs.get("limits")), {})
+        cur_lim = {k: v for k, v in raw_cur.items() if k in LIMIT_KEYS}
         rl = raw["limits"] if primary and "limits" in raw else cur_lim
         new_lim: Any = {} if rl is None else rl
         if isinstance(rl, Mapping):
-            new_lim = {k: v for k, v in (cur_lim | dict(rl)).items() if v is not None}
+            new_lim = {k: v for k, v in (cur_lim | dict(rl)).items() if v is not None or k not in LIMIT_KEYS}
         deliv = raw["deliverable"] if primary and "deliverable" in raw else (a_obj.deliverable or a_obj.words)
         cand: dict[str, Any] = dict(deliverable=deliv, items=merged_items)
         if new_lim or (primary and "limits" in raw and rl is not None and not isinstance(rl, Mapping)):
@@ -716,7 +710,7 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
                 continue
             work = kept_live[iid]
             old_kids, old_g = work_kids(work), work_gate(work)
-            steps, removed, dirty, new_g = plan_children(subjects, work, sp, compiled["limits"], old_kids)
+            steps, removed, dirty, new_g = plan_children(subjects, work, sp, old_kids)
             affected = [
                 *(("edit", cur) for keep, nid, *_ in steps if not keep and isinstance(cur := subjects.get(nid), Task)),
                 *(("remove", dt) for dt in removed),
@@ -799,7 +793,7 @@ def apply_plans(state: State, event: Event, doc: Mapping[str, Any], *, fencing: 
                     kept |= {k: new_n[k] for k in MUTABLE_NEEDS if k in new_n}
                     updated = replace(cur, priority=sp["task"]["priority"], needs=kept | rt)
             skw = dict(fencing=fencing and iid in live, old_kids=old_kids)
-            state, e1, dirty, new_g = sync_nodes(state.put(updated), event, updated, sp, compiled["limits"], **skw)
+            state, e1, dirty, new_g = sync_nodes(state.put(updated), event, updated, sp, **skw)
             effects += e1
             if old_g is not None and new_g != old_g:
                 gate_changes[old_g] = (wid, new_g)
