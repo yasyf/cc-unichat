@@ -27,7 +27,7 @@ from typing import Any, BinaryIO
 import httpx
 
 from . import codex, config, context, effects, hosts, reduce, spend
-from .changes import CHANGE_ID, REPOS, Approval, Change, identities, repo, spawned
+from .changes import CHANGE_ID, REPOS, Approval, Change, identities, push_guard, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
@@ -295,14 +295,14 @@ async def remember_secrets(*, fresh: bool = False) -> list[str]:
     return missing
 
 
-async def inherited_env() -> dict[str, str]:
+async def inherited_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     await remember_secrets()
     blocked, prefixes = config.kept(), ("CLAUDE_CODE_SESSION", "CLAUDECODE")
-    return {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)}
+    env = {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)} | dict(extra or ())
+    return env | {"GIT_CONFIG_PARAMETERS": push_guard(HOME, env.get("GIT_CONFIG_PARAMETERS", ""))}
 
 
 async def environment(run: str, role: str) -> dict[str, str]:
-    inherited = await inherited_env()
     session, profile = PROFILES["session"], PROFILES["role"][role]
     packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
     repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
@@ -314,7 +314,7 @@ async def environment(run: str, role: str) -> dict[str, str]:
         "CAPT_HOOK_PACKS": packs,
     }
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if codex.is_codex(profile["model"]) else {}
-    return inherited | session["env"] | profile.get("env", {}) | {"CCU_RUN": run} | hooks | extra
+    return await inherited_env(session["env"] | profile.get("env", {}) | {"CCU_RUN": run} | hooks | extra)
 
 
 def returned(state: State, event: Event) -> dict[str, Any]:
@@ -597,7 +597,7 @@ async def start_job(
             head = {"type": "ccu.start", "host": "local"}
             if not gate.exists():
                 stream.write_text(json.dumps(head) + "\n")
-            env = (await inherited_env()) | {"CCU_RUN": data["run"]}
+            env = await inherited_env({"CCU_RUN": data["run"]})
             pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
         if not head:

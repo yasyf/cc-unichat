@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shlex
 import tomllib
@@ -32,14 +33,14 @@ shallow=$(git rev-parse --path-format=absolute --git-path shallow)
 tips=$(while read -r _ sha _ _; do case $sha in (*[!0]*) echo "$sha" ;; esac; done)
 roots=$(echo "$tips" | git rev-list --max-parents=0 --stdin | grep -vxFf "$shallow")
 [ -n "$roots" ] || exit 0
-git fetch -q --no-tags --no-write-fetch-head "$2" +HEAD:refs/ccu/push-check </dev/null 2>/dev/null || {
+git fetch -q --no-tags --no-write-fetch-head "$2" "+HEAD:refs/ccu/push-check-$$" </dev/null 2>/dev/null || {
   heads=$(git ls-remote --heads "$2" </dev/null) && [ -z "$heads" ] && exit 0
   echo "ccu: refusing to push to $2: its default branch could not be fetched to check this push's history." >&2
   exit 1
 }
-trap 'git update-ref -d refs/ccu/push-check' EXIT
+trap 'git update-ref -d "refs/ccu/push-check-$$"' EXIT
 for root in $roots; do
-  git merge-base --is-ancestor "$root" refs/ccu/push-check && continue
+  git merge-base --is-ancestor "$root" "refs/ccu/push-check-$$" && continue
   echo "ccu: refusing to push to $2: this push's history starts at $root, which that remote's default branch \
 does not hold. Branch from a fresh fetch of it instead." >&2
   exit 1
@@ -235,14 +236,29 @@ def setting(name: str, key: str, default: bool) -> bool:
     return bool(next(found, default))
 
 
+def push_guard(home: Path | None = None, prior: str = "") -> str:
+    cmd = "~/.config/ccu/pre-push"
+    if home is not None:
+        path = home.resolve() / "pre-push"
+        if not (path.is_file() and path.stat().st_mode & 0o100 and path.read_bytes() == PRE_PUSH.encode()):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.{os.getpid()}")
+            tmp.write_text(PRE_PUSH)
+            tmp.chmod(0o755)
+            tmp.replace(path)
+        cmd = shlex.quote(str(path))
+    quoted = "'" + cmd.replace("'", r"'\''") + "'"
+    return f"{prior.strip()} 'hook.ccu-history.event'='pre-push' 'hook.ccu-history.command'={quoted}".strip()
+
+
 def identities() -> tuple[str, dict[str, str]]:
     # The host's keys set user.email in git's command-line scope, so the includes ride that scope after them.
     repos = [(glob, c["email"]) for glob, c in PROFILES.get("repos", {}).items() if c.get("email")]
     found = [(glob, email, f"~/.config/ccu/identity-{i}.gitconfig") for i, (glob, email) in enumerate(repos)]
     remotes = ("https://github.com/{}", "git@github.com:{}", "ssh://git@github.com/{}")
     urls = [(u.format(glob) + end, path) for glob, _, path in found for u in remotes for end in ("", ".git")]
-    hook = ["'hook.ccu-history.event'='pre-push'", "'hook.ccu-history.command'='~/.config/ccu/pre-push'"]
-    reads = " ".join([*hook, *(f"'includeIf.hasconfig:remote.*.url:{url}.path'='{path}'" for url, path in urls)])
+    hook = push_guard()
+    reads = " ".join([hook, *(f"'includeIf.hasconfig:remote.*.url:{url}.path'='{path}'" for url, path in urls)])
     writes = [f"git config --file {path} user.email {shlex.quote(email)}" for _, email, path in found]
     script = " ".join(map(shlex.quote, PRE_PUSH.splitlines()))
     guard = f"printf '%s\\n' {script} > ~/.config/ccu/pre-push && chmod +x ~/.config/ccu/pre-push"
