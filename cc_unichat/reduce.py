@@ -305,16 +305,33 @@ def tidy(state: State, event: Event, fold: tuple[str, ...], covers: Mapping[str,
     return sync_posts(state, event, folded)
 
 
+def has_work(state: State, lane: str | None, ignore: str | None = None, skip: tuple[type, ...] = (Post,)) -> bool:
+    work = lane_work(state)[2].get(lane or "", set()) - ({ignore} if ignore else set())
+    return lane in state.subjects and any(type(state[i]) not in skip for i in work)
+
+
+def notify(state: State, lane: str | None, event: Event, ask: str | None = None, *, wake: bool = True) -> Result:
+    if lane not in state.subjects:
+        return state, []
+    if wake:
+        return settle(deliver(state, lane, event, ask), lane, event)
+    return (deliver(state, lane, event, wake=False, live=True), []) if state[lane].run else (state, [])
+
+
 def returned(state: State, event: Event, post: Post, why: list[str]) -> Result:
+    if post.folded or post.gone:
+        return state.put(replace(post, wait=None)), []
     state = state.put(replace(post, wait=None, returned=tuple(why) if not post.ref else post.returned))
-    ask, lane = owning(state, post.about), lane_of(state, post.about)
-    if ask and ask.lane in state.subjects and (ask.open or (post.done and not post.ref)):
+    ask, lane, about = owning(state, post.about), lane_of(state, post.about), state[post.about]
+    t = state.subjects.get(paged(about) or "") or about
+    wake = not post.ref or (has_work(state, t.id, t.run, (Post, Ask)) if isinstance(t, Lane) else t.open)
+    if wake and ask and ask.lane in state.subjects and (ask.open or (post.done and not post.ref)):
         return reopen(state, event, ask)
-    return settle(deliver(state, lane, event), lane, event) if lane and lane in state.subjects else (state, [])
+    return notify(state, lane, event, wake=wake)
 
 
 def reopen(state: State, event: Event, ask: Ask) -> Result:
-    return settle(deliver(state.put(replace(ask, front=None, wait=OWNER)), ask.lane, event, ask.id), ask.lane, event)
+    return notify(state.put(replace(ask, front=None, wait=OWNER)), ask.lane, event, ask.id)
 
 
 def deliver(state: State, lane: str, ev: Event, ask: str | None = None, wake: bool = True, live: bool = False) -> State:
@@ -567,10 +584,8 @@ def fired(state: State, event: Event) -> Result:
         case Post() if subject.draft or subject.tries < PUBLISH_TRIES:
             return publish(state, event, replace(subject, draft=False, tries=subject.tries + 1))
         case Post():
-            state, about = state.put(replace(subject, wait=None)).defect("post.lost"), state[subject.about]
-            if subject.folded or subject.gone or (subject.ref and not about.open):
-                return state, []
-            return returned(state, event, subject, [f"it could not be delivered after {subject.tries} tries"])
+            why = f"it could not be delivered after {subject.tries} tries"
+            return returned(state.defect("post.lost"), event, subject, [why])
         case model.Release():
             state = state.defect("host.unreleased") if subject.tries + 1 >= RELEASE_TRIES else state
             return release(state, event, subject.id.removeprefix("release-"), subject.stream, subject.tries + 1)
@@ -580,8 +595,7 @@ def fired(state: State, event: Event) -> Result:
         case Task() if not state[subject.ask].open:
             return state.put(replace(subject, wait=None, outcome="due")), []
         case Task():
-            state = deliver(state.put(replace(subject, wait=None, outcome="due")), subject.lane, event, subject.ask)
-            return settle(state, subject.lane, event)
+            return notify(state.put(replace(subject, wait=None, outcome="due")), subject.lane, event, subject.ask)
         case _ if wake := next((WAKE[t] for t in type(subject).__mro__ if t in WAKE), None):
             return wake(state, event, subject)
     raise model.Stall(subject.id)
@@ -646,9 +660,8 @@ def alive(state: State, event: Event) -> Result:
         lane = state.subjects.get(run.lane or "")
         target = lane.parent if isinstance(lane, Lane) and run.role == "owner" else run.lane
         warned = state.put(replace(run, warned=True))
-        if target and target in state.subjects:
-            ask = owning(state, run.about)
-            state, woken = settle(deliver(warned, target, event, ask.id if ask else None), target, event)
+        if target in state.subjects:
+            state, woken = notify(warned, target, event, ask.id if (ask := owning(state, run.about)) else None)
             return state, [*effects, *woken]
         return warned.defect("run.long"), effects
     return state.put(run), effects
