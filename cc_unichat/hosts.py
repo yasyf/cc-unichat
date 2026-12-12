@@ -227,7 +227,7 @@ class CursorCloud:
         hdrs = {"Authorization": f"Bearer {self.api_key}", "Accept": "text/event-stream"}
         hdrs |= {"Last-Event-ID": last_event_id} if last_event_id else {}
         async with httpx.AsyncClient(base_url=CURSOR_API, headers=hdrs, transport=self.transport) as c:
-            async with c.stream("GET", f"/v1/agents/{aid}/stream", timeout=None) as r:
+            async with c.stream("GET", f"/v1/agents/{aid}/stream", timeout=httpx.Timeout(30.0, read=None)) as r:
                 if r.status_code in (409, 410):
                     return
                 r.raise_for_status()

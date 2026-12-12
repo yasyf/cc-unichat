@@ -3,13 +3,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import math
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 from weakref import WeakKeyDictionary
@@ -22,7 +20,7 @@ from spawnllm.backends.openai_endpoint import OpenAiEndpointBackend
 from . import config, context, hosts, spend
 from .changes import Approval, Change
 from .doc import Doc, clean_title, title_rules, usable_title
-from .effects import Outcome, executor, wait
+from .effects import Outcome, executor, retry_after, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, dashboard, until
 from .pages import Page, answered_card, option_labels, page_title, run_titled
 from .reduce import AFTER, MAIN, Result, on, owning, unanswered
@@ -413,18 +411,6 @@ def titling(before: State, after: State, event: Event, effects: list[Effect]) ->
 
 
 AFTER.append(titling)
-
-
-def retry_after(raw: str | None) -> float | None:
-    if not (val := (raw or "").strip()):
-        return None
-    try:
-        return max(0.0, s) if math.isfinite(s := float(val)) else None
-    except ValueError:
-        try:
-            return max(0.0, dt.timestamp() - time.time()) if (dt := parsedate_to_datetime(val)).tzinfo else None
-        except (TypeError, ValueError):
-            return None
 
 
 async def call_title(name: str, key: str, prompt: str) -> str:
