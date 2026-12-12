@@ -505,7 +505,10 @@ def test_stopping_a_task_closes_it_and_emits_run_stop_only_for_its_live_runs() -
     story("task", "ask-1", brief="rename it")
     story("task", "ask-1", brief="keep going")
     story("task", "ask-3", brief="other lane work")
-    extra = Run(id="run-5b", wait=Wait(deadline=100.0), role="builder", about="task-5", lane="lane-a")
+    story("run.started", "run-5", host="m-1", workspace="w-5", stream="/s/5.jsonl", pid=7)
+    extra = Run(
+        id="run-5b", wait=Wait(deadline=100.0), role="builder", about="task-5", lane="lane-a", stream="/s/5b.jsonl"
+    )
     done = Run(id="run-5old", wait=None, role="builder", about="task-5", lane="lane-a", outcome="unstarted")
     story.state = story.state.put(extra, done)
 
@@ -520,6 +523,11 @@ def test_stopping_a_task_closes_it_and_emits_run_stop_only_for_its_live_runs() -
     assert story.state["task-6"].open and story.state["run-6"].open
     assert story.state["task-7"].open and story.state["run-7"].open
     assert story("task.stopped", "task-5", run="run-2", why="again") == []
+
+    # Stopping while launch is still in flight keeps the launch lease and emits no premature run.stop.
+    launch_deadline = story.state["run-6"].wait.deadline
+    assert [e for e in story("task.stopped", "task-6", run="run-2", why="early cancel") if e.kind == "run.stop"] == []
+    assert story.state["run-6"].open and story.state["run-6"].wait == Wait(deadline=launch_deadline)
 
 
 def test_a_stopped_task_that_had_not_started_never_starts() -> None:
@@ -569,14 +577,18 @@ def test_late_run_events_after_task_stopped_keep_stopped_outcome_and_release_hos
     assert [e for e in ended if e.kind == "run.start"] == []
     assert Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"}) in ended
 
-    story("task", "ask-1", brief="early stop")
+    story("task", "ask-1", brief="early stop held")
     tid, rid = f"task-{story.state.seq}", f"run-{story.state.seq}"
     story("task.stopped", tid, run="run-2", why="changed mind")
     assert story("run.held", rid, run=rid, role="builder", about=tid, lane="lane-a") == []
-    assert story.state[rid].held is None
-    late = story("run.started", rid, host="m-2", workspace="w-2", stream="/s/late.jsonl", pid=8)
-    assert late == [Effect("run.stop", {"run": rid})]
-    assert story.state[rid].stream == "/s/late.jsonl"
+    assert not story.state[rid].open and story.state[rid].outcome == "stopped" and story.state[rid].held is None
+
+    story("task", "ask-1", brief="early stop started")
+    tid2, rid2 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("task.stopped", tid2, run="run-2", why="changed mind")
+    late = story("run.started", rid2, host="m-2", workspace="w-2", stream="/s/late.jsonl", pid=8)
+    assert late == [Effect("run.stop", {"run": rid2})]
+    assert story.state[rid2].open and story.state[rid2].stream == "/s/late.jsonl" and story.state[rid2].lapses == 1
 
 
 def test_replacing_a_decision_keeps_its_id_updates_its_doc_and_redraws_in_place() -> None:
@@ -2210,15 +2222,17 @@ def test_lost_remote_workspace_is_kept_only_while_retry_can_use_it_and_released_
     ]
     assert s4a("task.stopped", t1, run="run-3", why="again") == []
 
-    # 4b. task.stopped while retry is live with stream=None -> waits until retry ends, then releases run-3 once.
+    # 4b. task.stopped while retry is launching (stream=None) keeps launch lease, then releases run-3 once on exit.
     s4b = routed()
     s4b("task", "ask-1", brief="stop live unstarted retry")
     s4b("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=7)
     s4b.at = 10.0
     s4b("run.ended", "run-3", outcome="lost")
     [r2] = [r for r in s4b.state.live(Run) if r.about == "task-3"]
+    launch_dl = s4b.state[r2.id].wait.deadline
     stop_effs = s4b("task.stopped", "task-3", run="run-2", why="stop")
-    assert releases(stop_effs) == [] and Effect("run.stop", {"run": r2.id}) in stop_effs
+    assert releases(stop_effs) == [] and [e for e in stop_effs if e.kind == "run.stop"] == []
+    assert s4b.state[r2.id].open and s4b.state[r2.id].wait == Wait(deadline=launch_dl)
     assert releases(s4b("run.ended", r2.id, outcome="stopped")) == [
         Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
     ]
@@ -2625,7 +2639,7 @@ def test_headerless_start_failure_and_held_workspace_release_semantics() -> None
         ]
         assert sh.state[rel_id].workspace == "w-held" and sh.state[f"release-{r1.id}"].workspace == "w-2"
 
-    # 5. Stopped task before run.held releases claimed workspace without re-holding; non-box roles release nothing.
+    # 5. Stopped task before run.held ends run and releases claimed workspace once; non-box roles release nothing.
     st = routed()
     st("task", "ask-1", brief="stop before hold")
     st("task.stopped", "task-3", run="run-2", why="cancel")
@@ -2639,9 +2653,11 @@ def test_headerless_start_failure_and_held_workspace_release_semantics() -> None
         stream="/s/hs.jsonl",
         workspace="w-stop",
     )
-    rel_stop = f"release-run-3.{st.state.seq}"
-    assert held_stop == [Effect("host.release", {"release": rel_stop, "stream": "/s/hs.jsonl"})]
-    assert st.state["run-3"].held is None and st.state[rel_stop].workspace == "w-stop"
+    assert held_stop == [Effect("host.release", {"release": "release-run-3", "stream": "/s/hs.jsonl"})]
+    assert not st.state["run-3"].open and st.state["run-3"].outcome == "stopped" and st.state["run-3"].held is None
+    assert st.state["run-3"].stream == "/s/hs.jsonl" and st.state["run-3"].workspace is None
+    assert list(st.state.of(Release)) == [st.state["release-run-3"]]
+    assert st.state["release-run-3"].workspace == "w-stop"
 
     for role, extra in (
         ("operator", {}),

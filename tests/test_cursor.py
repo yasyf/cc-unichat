@@ -579,25 +579,14 @@ async def test_late_cursor_start_orders_cancel_before_spaced_archive_and_protect
     await asyncio.wait_for(started.wait(), 5.0)
 
     daemon.submit("task.stopped", tid, {"why": "superseded"})
-    while daemon.state[rid].open:
-        await asyncio.sleep(0.01)
-    assert [e.data["outcome"] for e in daemon.log.events() if e.kind == "run.ended" and e.subject == rid] == ["stopped"]
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert daemon.state[rid].open and calls == [("POST", "/v1/agents")]
 
     gate.set()
     await settle(daemon)
 
-    # Cancel + usage ran immediately; archive is spaced by RELEASE_LEASE (never concurrent with cancel).
-    assert calls == [
-        ("POST", "/v1/agents"),
-        ("POST", "/v1/agents/bc-late/runs/cr-late/cancel"),
-        ("GET", "/v1/agents/bc-late/usage"),
-    ]
-    assert daemon.state[f"release-{rid}"].wait.deadline == 1000.0 + RELEASE_LEASE
-    assert [e.data["outcome"] for e in daemon.log.events() if e.kind == "run.ended" and e.subject == rid] == ["stopped"]
-
-    clock[0] = 1000.0 + RELEASE_LEASE
-    daemon.drain()
-    await settle(daemon)
+    # Once the in-flight launch reports run.started, cancel + usage run first and archive runs only after exit.
     assert calls == [
         ("POST", "/v1/agents"),
         ("POST", "/v1/agents/bc-late/runs/cr-late/cancel"),
@@ -605,6 +594,7 @@ async def test_late_cursor_start_orders_cancel_before_spaced_archive_and_protect
         ("POST", "/v1/agents/bc-late/archive"),
     ]
     assert f"release-{rid}" not in daemon.state.subjects
+    assert [e.data["outcome"] for e in daemon.log.events() if e.kind == "run.ended" and e.subject == rid] == ["stopped"]
 
     # Shared Cursor agent: a late start on a shared agent never archives while a sibling is live,
     # cancels only its own distinct run_id, and never cancels the live sibling's run_id.

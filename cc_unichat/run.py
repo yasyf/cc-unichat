@@ -184,6 +184,13 @@ def projection(state: State, about: str) -> dict[str, Any]:
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None and isinstance(subject, Task)]
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     out |= ({"earlier_runs": earlier} if tries else {}) | {"rulings": [asdict(r) for r in applying]}
+    if isinstance(subject, Task) and isinstance(tgt := state.subjects.get(subject.needs.get("stop") or ""), Task):
+        tr = sorted((r for r in state.of(Run) if r.about == tgt.id and r.role != "judge"), key=lambda r: seq(r.id))
+        trows = [{k: getattr(r, k) for k in ("id", "outcome", "host", "workspace", "result")} for r in tr]
+        base = {"task": tgt.id, "why": tgt.why, "outcome": (tr[-1].outcome or tgt.outcome) if tr else tgt.outcome}
+        picked = {k: next((v for r in reversed(tr) if (v := getattr(r, k))), None) for k in ("host", "workspace")}
+        unc = tgt.outcome == "lost" or any(r.outcome == "lost" or r.open for r in tr)
+        out["stop_target"] = base | picked | {"uncertain": unc, "runs": trows}
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
@@ -593,9 +600,12 @@ def box_claim(head: Mapping[str, Any], state: State, run: Run, found: Any = None
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream, me = effect.data, HOME / "runs" / f"{id}.jsonl", state[effect.data["run"]]
     gate, head = stream.with_suffix(".pid"), header(stream)[0]
-    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, me, time.time()):
-        ws, _ = box_claim(head, state, me)
-        return "run.held", me.id, dict(data) | ({"stream": str(stream), "workspace": ws} if ws else {})
+    if not gate.exists() and not head.get("agent_id"):
+        claim = {"stream": str(stream), "workspace": ws} if (ws := box_claim(head, state, me)[0]) else {}
+        if not me.open or reduce.task_stopped(state, me):
+            return "run.ended", me.id, {"outcome": "stopped", **reduce.stopped_outcome(state, me), **claim}
+        if spend.stopped(state, me, time.time()):
+            return "run.held", me.id, dict(data) | claim
     stream.parent.mkdir(parents=True, exist_ok=True)
     is_job, step, had_head = me.role == JOB, "ccu-" + id.replace(".", "-"), bool(head)
     profile = None if is_job else PROFILES["role"][me.role]
