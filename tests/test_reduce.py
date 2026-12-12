@@ -2667,3 +2667,144 @@ def test_headerless_start_failure_and_held_workspace_release_semantics() -> None
             == []
         )
         assert not list(sn.state.of(Release))
+
+
+def test_overlapping_release_claims_deduplicate_in_either_order_and_preserve_new_lifetimes_and_transfers() -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    # 1. release-{run}.{seq} first, then overlapping run.ended / run.held / closed run.started while open or dropped.
+    for after_drop in (False, True):
+        s = Story()
+        s("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 1.0}, meta=0.15, zone=DEFAULT["zone"])
+        s("owner.said", "C1/1.0", text="ship", channel="C1")
+        s("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
+        s("task", "ask-2", brief="overlap held->ended")
+        tid = f"task-{s.state.seq}"
+        [r1] = [r for r in s.state.live(Run) if r.about == tid]
+        s("run.ended", "run-3", outcome="ok", dollars=1.0)
+        base = {"run": r1.id, "role": "builder", "about": tid, "lane": "lane-a"}
+        held_effs = s("run.held", r1.id, **base, stream="/s/h.jsonl", workspace="w-1")
+        rel_seq = f"release-{r1.id}.{s.state.seq}"
+        assert releases(held_effs) == [Effect("host.release", {"release": rel_seq, "stream": "/s/h.jsonl"})]
+        assert s.state[rel_seq].seq == s.state.seq
+        if after_drop:
+            s("host.released", rel_seq, host="m-1", workspace="w-1")
+            assert rel_seq not in s.state.subjects
+        # Duplicate run.held, overlapping run.ended (stream/headerless), and closed late run.started do not re-release.
+        assert releases(s("run.held", r1.id, **base, stream="/s/h.jsonl", workspace="w-1")) == []
+        assert releases(s("run.ended", r1.id, outcome="unstarted", stream="", workspace="w-1")) == []
+        assert releases(s("run.ended", r1.id, outcome="unstarted", stream="/s/h.jsonl", workspace="w-1")) == []
+        assert releases(s("run.started", r1.id, host="m-1", workspace="w-1", stream="/s/h.jsonl", pid=9)) == []
+        assert f"release-{r1.id}" not in s.state.subjects
+
+    # 2. Reverse order: release-{run} first (both open and after drop), then run.held never adds release-{run}.{seq}.
+    for after_drop in (False, True):
+        sr = routed()
+        sr("task", "ask-1", brief="overlap ended->held")
+        [r1] = [r for r in sr.state.live(Run) if r.about == "task-3"]
+        effs = sr("run.ended", r1.id, outcome="unstarted", stream="/s/1.jsonl", workspace="w-1")
+        assert releases(effs) == [Effect("host.release", {"release": f"release-{r1.id}", "stream": "/s/1.jsonl"})]
+        if after_drop:
+            sr("host.released", f"release-{r1.id}", host="m-1", workspace="w-1")
+        held = sr(
+            "run.held",
+            r1.id,
+            run=r1.id,
+            role="builder",
+            about="task-3",
+            lane="lane-a",
+            stream="/s/1.jsonl",
+            workspace="w-1",
+        )
+        assert releases(held) == []
+        assert [rel.id for rel in sr.state.of(Release)] == ([] if after_drop else [f"release-{r1.id}"])
+
+    # 3. Another run claiming the same workspace while a Release is already open does not open a second Release,
+    # and releasing either member of an existing overlapping pair drops both for w-1 without touching w-2.
+    for winner in ("release-run-3", "release-run-3.10"):
+        sp = routed()
+        sp("task", "ask-1", brief="pair")
+        rel_a = Release(id="release-run-3", wait=Wait(deadline=120.0), stream="/s/3.jsonl", workspace="w-1", seq=3)
+        rel_b = Release(id="release-run-3.10", wait=Wait(deadline=120.0), stream="/s/3.jsonl", workspace="w-1", seq=10)
+        rel_other = Release(id="release-run-9", wait=Wait(deadline=120.0), stream="/s/9.jsonl", workspace="w-2", seq=9)
+        sp.state = sp.state.put(rel_a, rel_b, rel_other)
+        sp("host.released", winner, host="m-1", workspace="w-1")
+        assert "release-run-3" not in sp.state.subjects and "release-run-3.10" not in sp.state.subjects
+        assert sp.state["release-run-9"].open and sp.state["release-run-9"].workspace == "w-2"
+
+    # 4. Stale host.released (including shared=True) is a strict no-op and never touches a newer lifetime's Release.
+    ss = routed()
+    ss("task", "ask-1", brief="first life")
+    ss("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=7)
+    ss("run.ended", "run-3", outcome="ok")
+    rel3_seq = ss.state["release-run-3"].seq
+    ss.at = ss.state["release-run-3"].wait.deadline
+    ss("deadline.fired", "release-run-3", deadline=ss.at)
+    assert ss.state["release-run-3"].seq > rel3_seq and ss.state["release-run-3"].tries == 1
+    ss("host.released", "release-run-3", host="m-1", workspace="w-1")
+    assert "release-run-3" not in ss.state.subjects
+    ss("task", "ask-1", brief="second life")
+    t2 = f"task-{ss.state.seq}"
+    [r2] = [r for r in ss.state.live(Run) if r.about == t2]
+    ss("run.started", r2.id, host="m-1", workspace="w-1", stream="/s/new.jsonl", pid=8)
+    ss("run.ended", r2.id, outcome="ok")
+    before_stale = ss.state
+    assert ss("host.released", "release-run-3", host="m-1", workspace="w-1", shared=True) == []
+    assert ss.state.subjects == before_stale.subjects
+    assert ss.state[f"release-{r2.id}"].open and ss.state[f"release-{r2.id}"].workspace == "w-1"
+
+    # 5. Legitimate new lifetime after unhold: recycled w-1 name still releases on end, headerless fail, or second hold.
+    for mode in ("normal", "headerless-fail", "second-hold"):
+        sl = Story()
+        sl("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 1.0}, meta=0.15, zone=DEFAULT["zone"])
+        sl("owner.said", "C1/1.0", text="ship", channel="C1")
+        sl("judge.answered", "ask-2", question="route", lane="lane-a", channel="C1")
+        sl("task", "ask-2", brief=f"new life {mode}")
+        tid = f"task-{sl.state.seq}"
+        [r1] = [r for r in sl.state.live(Run) if r.about == tid]
+        sl("run.ended", "run-3", outcome="ok", dollars=1.0)
+        base = {"run": r1.id, "role": "builder", "about": tid, "lane": "lane-a"}
+        sl("run.held", r1.id, **base, stream="/s/h1.jsonl", workspace="w-1")
+        first_rel = f"release-{r1.id}.{sl.state.seq}"
+        sl("host.released", first_rel, host="m-1", workspace="w-1")
+        # Raise ceiling -> unholds r1 and starts a new launch lifetime.
+        sl("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 10.0}, meta=0.15, zone=DEFAULT["zone"])
+        assert sl.state[r1.id].held is None and sl.state[r1.id].released == frozenset()
+        if mode == "normal":
+            sl("run.started", r1.id, host="m-1", workspace="w-1", stream="/s/h2.jsonl", pid=8)
+            assert releases(sl("run.ended", r1.id, outcome="ok")) == [
+                Effect("host.release", {"release": f"release-{r1.id}", "stream": "/s/h2.jsonl"})
+            ]
+        elif mode == "headerless-fail":
+            assert releases(sl("run.ended", r1.id, outcome="unstarted", stream="", workspace="w-1")) == [
+                Effect("host.release", {"release": f"release-{r1.id}", "stream": ""})
+            ]
+        else:
+            sl("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 1.0}, meta=0.15, zone=DEFAULT["zone"])
+            effs2 = sl("run.held", r1.id, **base, stream="/s/h2.jsonl", workspace="w-1")
+            second_rel = f"release-{r1.id}.{sl.state.seq}"
+            assert second_rel != first_rel
+            assert releases(effs2) == [Effect("host.release", {"release": second_rel, "stream": "/s/h2.jsonl"})]
+
+    # 6. Ownership transfer: live run starting on w-1 retires open Release for w-1 without disturbing w-2,
+    # and the new live owner releases w-1 when it ends.
+    st = routed()
+    st("task", "ask-1", brief="first owner")
+    st("run.started", "run-3", host="m-1", workspace="w-1", stream="/s/3.jsonl", pid=7)
+    st("run.ended", "run-3", outcome="ok")
+    st("task", "ask-1", brief="other ws")
+    t_other = f"task-{st.state.seq}"
+    [r_other] = [r for r in st.state.live(Run) if r.about == t_other]
+    st("run.started", r_other.id, host="m-2", workspace="w-2", stream="/s/other.jsonl", pid=8)
+    st("run.ended", r_other.id, outcome="ok")
+    st("task", "ask-1", brief="new owner")
+    t_new = f"task-{st.state.seq}"
+    [r_new] = [r for r in st.state.live(Run) if r.about == t_new]
+    assert st.state["release-run-3"].open and st.state[f"release-{r_other.id}"].open
+    st("run.started", r_new.id, host="m-1", workspace="w-1", stream="/s/new.jsonl", pid=9)
+    assert "release-run-3" not in st.state.subjects
+    assert st.state[f"release-{r_other.id}"].open and st.state[f"release-{r_other.id}"].workspace == "w-2"
+    assert releases(st("run.ended", r_new.id, outcome="ok")) == [
+        Effect("host.release", {"release": f"release-{r_new.id}", "stream": "/s/new.jsonl"})
+    ]

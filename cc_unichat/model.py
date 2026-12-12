@@ -170,6 +170,7 @@ class Run(Subject):
     read: int = 0
     wakes: frozenset[int] = frozenset()
     warned: bool = False
+    released: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -177,6 +178,7 @@ class Release(Subject):
     stream: str
     tries: int = 0
     workspace: str | None = None
+    seq: int = 0
 
 
 @dataclass(frozen=True, kw_only=True)

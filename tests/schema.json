@@ -1084,6 +1084,10 @@
       "default": false,
       "type": "str"
     },
+    "seq": {
+      "default": true,
+      "type": "int"
+    },
     "stream": {
       "default": false,
       "type": "str"
@@ -1215,6 +1219,10 @@
     "read": {
       "default": true,
       "type": "int"
+    },
+    "released": {
+      "default": true,
+      "type": "frozenset[str]"
     },
     "result": {
       "default": true,
