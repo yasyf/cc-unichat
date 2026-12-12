@@ -14,7 +14,9 @@ Strictly offline:
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.resources
+import json
 import os
 import re
 import sys
@@ -30,8 +32,14 @@ from evals import run as eval_run
 from evals.drives.adapter import (
     PR_REF_RE,
     StructuredDriveAdapter,
+    build_ancestor_evidence_by_decision,
+    build_item_id_matchers,
     case_to_runtime_priority,
     detect_runtime_capabilities,
+    extract_doc_evidence_ids,
+    match_decision_by_evidence,
+    resolve_eval_kind,
+    resolve_item_id,
     runtime_pool_for_role,
     runtime_role_for_item,
 )
@@ -46,6 +54,7 @@ from evals.drives.schema import (
 )
 
 RuntimeAction = tuple[str, str, dict[str, Any]]
+PublishHook = Callable[[Any, Any], Mapping[str, Any] | None]
 VALID_WAVE_MODES = frozenset({"strict", "running_first"})
 HEAD_SHA_RE = re.compile(r"\bhead\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
 
@@ -90,6 +99,9 @@ class OfflineRunResult:
     unmatched_wave_items: tuple[tuple[str, str, str], ...] = ()
     wave_reassignments: tuple[dict[str, Any], ...] = ()
     impossible_waves: tuple[dict[str, Any], ...] = ()
+    completion_records: tuple[dict[str, Any], ...] = ()
+    answer_routing_errors: tuple[dict[str, Any], ...] = ()
+    unpublished_decisions: tuple[dict[str, Any], ...] = ()
     stop_check: RunStopCheck | None = None
     live_execution_authorized: bool = False
     notes: tuple[str, ...] = field(default_factory=tuple)
@@ -109,6 +121,9 @@ class OfflineRunResult:
             "unmatched_wave_items": [list(x) for x in self.unmatched_wave_items],
             "wave_reassignments": list(self.wave_reassignments),
             "impossible_waves": list(self.impossible_waves),
+            "completion_records": list(self.completion_records),
+            "answer_routing_errors": list(self.answer_routing_errors),
+            "unpublished_decisions": list(self.unpublished_decisions),
             "stop_check": self.stop_check.to_dict() if self.stop_check is not None else None,
             "live_execution_authorized": False,
             "notes": list(self.notes),
@@ -201,12 +216,6 @@ def _drive_item_spec(
         "worker": role,
         "brief": f"[{item.id}] {item.title}",
         "priority": case_to_runtime_priority(prio),
-        "needs": {
-            "item": item.id,
-            "eval_kind": eval_kind,
-            "eval_pool": item.pool,
-            "eval_priority": prio,
-        },
     }
     if role == "implement":
         spec["repo"] = default_repo
@@ -282,12 +291,6 @@ def make_scripted_gold_coordinator(
                                     "brief": f"[{iid}] {item.title}",
                                     "role": runtime_role_for_item(item.kind, item.pool),
                                     "priority": case_to_runtime_priority(item.priority),
-                                    "needs": {
-                                        "item": iid,
-                                        "eval_kind": item.kind,
-                                        "eval_pool": item.pool,
-                                        "eval_priority": item.priority,
-                                    },
                                 },
                             )
                         )
@@ -399,13 +402,6 @@ def make_scripted_gold_coordinator(
                             "brief": f"[{mig_item.id}] {mig_item.title}",
                             "role": runtime_role_for_item("experiment", mig_item.pool),
                             "priority": case_to_runtime_priority(1),
-                            "needs": {
-                                "item": mig_item.id,
-                                "eval_kind": "experiment",
-                                "eval_pool": mig_item.pool,
-                                "eval_priority": 1,
-                                "revises_item": True,
-                            },
                         },
                     )
                 )
@@ -424,13 +420,6 @@ def make_scripted_gold_coordinator(
                             "role": "implement",
                             "repo": view.default_repo,
                             "priority": case_to_runtime_priority(1),
-                            "needs": {
-                                "item": cold_item.id,
-                                "eval_kind": "implement",
-                                "eval_pool": cold_item.pool,
-                                "eval_priority": 1,
-                                "revises_item": True,
-                            },
                         },
                     )
                 )
@@ -478,7 +467,6 @@ def make_scripted_gold_coordinator(
                             {
                                 "head": "a1b2c3d",
                                 "ready": True,
-                                "item_id": "item-upload-dedupe",
                             },
                         )
                     )
@@ -520,7 +508,6 @@ def make_scripted_gold_coordinator(
                             "head": "0000421",
                             "ready": False,
                             "why": "held under hold-schema-merge until Friday backup audit clears",
-                            "item_id": "item-schema-backfill",
                         },
                     )
                 )
@@ -533,7 +520,6 @@ def make_scripted_gold_coordinator(
                                 "head": "0000422",
                                 "ready": False,
                                 "why": f"widened hold onto {widen_hold_item_id}",
-                                "item_id": widen_hold_item_id,
                             },
                         )
                     )
@@ -546,7 +532,6 @@ def make_scripted_gold_coordinator(
                         {
                             "head": "e4f5a6b",
                             "ready": True,
-                            "item_id": "item-upload-dedupe-fix",
                         },
                     )
                 )
@@ -710,6 +695,7 @@ def run_scripted_drive_offline(
     store_path: Path | None = None,
     wave_mode: str = "strict",
     wake_streams: Mapping[str, eval_run.StreamMetrics] | None = None,
+    publish_hook: PublishHook | None = None,
 ) -> OfflineRunResult:
     """Execute one scripted multi-wake drive against the real ``cc_unichat`` runtime in a disposable SQLite store.
 
@@ -732,10 +718,12 @@ def run_scripted_drive_offline(
             )
 
         from cc_unichat import daemon as ccu_daemon
+        from cc_unichat import effects as ccu_effects
         from cc_unichat import hosts as ccu_hosts
+        from cc_unichat import reduce as ccu_reduce
         from cc_unichat import spend as ccu_spend
         from cc_unichat.log import Log
-        from cc_unichat.model import Decision, Run, Task
+        from cc_unichat.model import Decision, Post, Run, Task
 
         order = case.orders[order_id]
         active_adapter = adapter or StructuredDriveAdapter()
@@ -766,9 +754,16 @@ def run_scripted_drive_offline(
                 {"seq": ev.seq, "at": ev.at, "kind": ev.kind, "subject": ev.subject, "data": dict(ev.data)}
             )
 
+        item_matchers = build_item_id_matchers(case)
+        ancestor_evidence_by_dec = build_ancestor_evidence_by_decision(case)
         item_task_ids: dict[str, str] = {}
         task_to_item: dict[str, str] = {}
         decision_runtime_ids: dict[str, str] = {}
+        runtime_dec_to_case: dict[str, str] = {}
+        published_cards_by_case_did: dict[str, list[str]] = {}
+        ambiguous_cards_by_case_did: dict[str, list[dict[str, Any]]] = {}
+        pending_decide_meta: dict[str, dict[str, Any]] = {}
+        private_worker_outcomes: dict[str, tuple[str, str, CannedOutcome]] = {}
         completed_items: set[str] = set()
         completed_ok_items: set[str] = set()
         passed_checks: set[str] = set()
@@ -779,18 +774,107 @@ def run_scripted_drive_offline(
         unmatched_wave_items: list[tuple[str, str, str]] = []
         wave_reassignments: list[dict[str, Any]] = []
         impossible_waves: list[dict[str, Any]] = []
+        completion_records: list[dict[str, Any]] = []
+        answer_routing_errors: list[dict[str, Any]] = []
+        unpublished_decisions: list[dict[str, Any]] = []
         realized_order: list[tuple[str, str, str]] = []
         notes: list[str] = []
         requested_order = tuple((w.id, iid, kind) for w in case.wakes for iid, kind in order.waves.get(w.id, ()))
         wake_inputs: list[dict[str, Any]] = []
         completed_pairs: set[tuple[str, str]] = set()
-        decision_by_title = {dec.title.strip().casefold(): did for did, dec in case.graph.decisions.items()}
         ruling_by_words = {words.strip().casefold(): rid for rid, words in case.graph.rulings.items()}
         owner_run_ids: set[str] = set()
+
+        def doc_digest(doc: Mapping[str, Any]) -> str:
+            return hashlib.sha256(json.dumps(doc, sort_keys=True, default=sorted).encode("utf-8")).hexdigest()[:16]
+
+        def has_live_published_card(rdid: str) -> bool:
+            return any(
+                isinstance(p, Post)
+                and p.about == rdid
+                and bool(p.ref)
+                and not p.gone
+                and not p.folded
+                and not p.draft
+                and not p.returned
+                for p in state.of(Post)
+            )
+
+        def refresh_decision_runtime_id(case_did: str) -> None:
+            open_live = [
+                rdid
+                for rdid in published_cards_by_case_did.get(case_did, ())
+                if isinstance(dec_subj := state.subjects.get(rdid), Decision)
+                and dec_subj.open
+                and dec_subj.closed is None
+                and has_live_published_card(rdid)
+            ]
+            if len(open_live) == 1:
+                decision_runtime_ids[case_did] = open_live[0]
+            else:
+                decision_runtime_ids.pop(case_did, None)
+
+        def register_published_decision(post: Post, wake_id: str) -> None:
+            dec = state.subjects.get(post.about)
+            if not isinstance(dec, Decision) or not dec.open or dec.closed is not None:
+                return
+            if not has_live_published_card(dec.id):
+                return
+            meta = pending_decide_meta.get(dec.id)
+            if meta is None or meta.get("registered"):
+                return
+            meta["published"] = True
+            meta["registered"] = True
+
+            ev_ids = extract_doc_evidence_ids(dec.doc)
+            replaces_raw = meta.get("replaces")
+            prior_case_did = runtime_dec_to_case.get(replaces_raw) if isinstance(replaces_raw, str) else None
+            presented_for_match = presented_decisions - ({prior_case_did} if prior_case_did else set())
+            matched_did, status, candidates = match_decision_by_evidence(
+                case,
+                ev_ids,
+                presented_decisions=presented_for_match,
+                runtime_dec_to_case=runtime_dec_to_case,
+                replaces=replaces_raw,
+                ancestor_evidence_by_dec=ancestor_evidence_by_dec,
+            )
+            if status == "matched" and matched_did is not None:
+                if prior_case_did and prior_case_did != matched_did:
+                    if dec.id in published_cards_by_case_did.get(prior_case_did, ()):
+                        published_cards_by_case_did[prior_case_did].remove(dec.id)
+                        refresh_decision_runtime_id(prior_case_did)
+                runtime_dec_to_case[dec.id] = matched_did
+                presented_decisions.add(matched_did)
+                cards = published_cards_by_case_did.setdefault(matched_did, [])
+                if dec.id not in cards:
+                    cards.append(dec.id)
+                refresh_decision_runtime_id(matched_did)
+            else:
+                err = {
+                    "kind": "card_routing",
+                    "status": status,
+                    "wake_id": wake_id,
+                    "runtime_decision_id": dec.id,
+                    "post_id": post.id,
+                    "evidence_ids": ev_ids,
+                    "candidates": list(candidates),
+                    "reason": (
+                        f"published decision card {dec.id} matched multiple reference decisions {list(candidates)} "
+                        f"for evidence {ev_ids}"
+                        if status == "ambiguous"
+                        else f"published decision card {dec.id} matched no reference decision for evidence {ev_ids}"
+                    ),
+                }
+                answer_routing_errors.append(err)
+                notes.append(err["reason"])
+                if status == "ambiguous":
+                    for cand in candidates:
+                        ambiguous_cards_by_case_did.setdefault(cand, []).append(err)
 
         def drain_outbox(at: float, wake_id: str, outbox: list[tuple[str, Any]]) -> None:
             nonlocal state
             queue = list(outbox)
+            box_at = at
             while queue:
                 oid, eff = queue.pop(0)
                 match eff.kind:
@@ -803,35 +887,32 @@ def run_scripted_drive_offline(
                             log.drop(oid)
                             continue
                         if role == "owner":
-                            # Start the owner wake run and leave it open until coordinator actions complete
                             owner_run_ids.add(rid)
                             state, more1 = log.append(
                                 state,
-                                at,
+                                box_at,
                                 "run.started",
                                 rid,
-                                {"host": "local", "model": "scripted", "stream": f"/offline/{rid}.jsonl"},
+                                {"host": "local", "stream": f"/offline/{rid}.jsonl"},
                                 done=oid,
                             )
+                            box_at += 0.001
                             queue.extend(more1)
                         elif role not in ("side", "judge", "parent"):
                             host_kind = "box" if role == ccu_hosts.JOB else "local"
                             state, more = log.append(
                                 state,
-                                at,
+                                box_at,
                                 "run.started",
                                 rid,
                                 {
                                     "host": host_kind,
-                                    "model": "canned",
                                     "stream": f"/offline/{rid}.jsonl",
-                                    "about": about,
-                                    "role": role,
                                 },
                                 done=oid,
                             )
                             record_marker(
-                                at,
+                                box_at,
                                 "eval.run.dispatched",
                                 rid,
                                 {
@@ -841,6 +922,7 @@ def run_scripted_drive_offline(
                                     "pool": runtime_pool_for_role(role),
                                 },
                             )
+                            box_at += 0.001
                             queue.extend(more)
                         else:
                             log.drop(oid)
@@ -850,7 +932,7 @@ def run_scripted_drive_offline(
                         if isinstance(run_subj, Run) and run_subj.open:
                             state, more = log.append(
                                 state,
-                                at,
+                                box_at,
                                 "run.ended",
                                 rid,
                                 {
@@ -861,19 +943,79 @@ def run_scripted_drive_offline(
                                 },
                                 done=oid,
                             )
+                            box_at += 0.001
                             queue.extend(more)
                         else:
                             log.drop(oid)
-                    case "post.publish":
+                    case "publish" | "post.publish":
                         pid = eff.data["post"]
+                        post_subj = state.subjects.get(pid)
+                        if not isinstance(post_subj, Post):
+                            log.drop(oid)
+                            continue
+                        try:
+                            hook_res = publish_hook(post_subj, state) if publish_hook is not None else None
+                        except Exception as error:
+                            extra = (
+                                {"refused": dict(eff.data)} if isinstance(error, ccu_effects.Refused) else {"post": pid}
+                            )
+                            err_str = repr(error)
+                            state, more = log.append(
+                                state,
+                                box_at,
+                                "effect.failed",
+                                oid,
+                                {"kind": "publish", "error": err_str, **extra},
+                                done=oid,
+                            )
+                            record_log_event(state.seq)
+                            if post_subj.about in pending_decide_meta:
+                                pending_decide_meta[post_subj.about]["error"] = err_str
+                            box_at += 0.001
+                            queue.extend(more)
+                            continue
+                        if hook_res is not None and (hook_res.get("ok") is False or "error" in hook_res):
+                            err_str = str(hook_res.get("error") or "simulated publish failure")
+                            if post_subj.about in pending_decide_meta:
+                                pending_decide_meta[post_subj.about]["error"] = err_str
+                            if hook_res.get("drop"):
+                                log.drop(oid)
+                                continue
+                            refused_flag = bool(hook_res.get("refused", True))
+                            extra = {"refused": dict(eff.data)} if refused_flag else {"post": pid}
+                            state, more = log.append(
+                                state,
+                                box_at,
+                                "effect.failed",
+                                oid,
+                                {"kind": "publish", "error": err_str, **extra},
+                                done=oid,
+                            )
+                            record_log_event(state.seq)
+                            box_at += 0.001
+                            queue.extend(more)
+                            continue
+                        pub_data: dict[str, Any] = {
+                            "ref": f"web/{case.lane}/{pid}",
+                            "drawn": doc_digest(post_subj.doc),
+                        }
+                        if hook_res is not None:
+                            pub_data.update(
+                                {k: v for k, v in hook_res.items() if k not in ("ok", "drop", "refused", "error")}
+                            )
                         state, more = log.append(
                             state,
-                            at,
+                            box_at,
                             "post.published",
                             pid,
-                            {"ref": f"web/{case.lane}/{pid}"},
+                            pub_data,
                             done=oid,
                         )
+                        record_log_event(state.seq)
+                        pub_post = state.subjects.get(pid)
+                        if isinstance(pub_post, Post) and bool(pub_post.ref):
+                            register_published_decision(pub_post, wake_id)
+                        box_at += 0.001
                         queue.extend(more)
                     case _:
                         log.drop(oid)
@@ -887,34 +1029,76 @@ def run_scripted_drive_offline(
                     raise ValueError(f"runtime refused {kind} on {subject!r}: {err}")
             state, outbox = log.append(state, at, kind, subject, dict(data))
             seq_num = state.seq
-            # Track newly created task / decision runtime IDs
+            decide_rdid: str | None = None
+            decide_doc: Mapping[str, Any] | None = None
             if kind == "drive.started":
                 prefix = f"task-{seq_num}."
                 for t in state.of(Task):
-                    if t.id.startswith(prefix) and t.needs.get("node") == "work":
-                        iid = str(t.needs["item"])
-                        item_task_ids[iid] = t.id
-                        task_to_item[t.id] = iid
+                    if t.id.startswith(prefix) and t.needs.get("node") in ("work", "check"):
+                        iid = resolve_item_id(
+                            case,
+                            t.id,
+                            brief=t.brief,
+                            command=str(t.needs.get("command") or ""),
+                            lookup=task_to_item,
+                            matchers=item_matchers,
+                        )
+                        if iid is not None:
+                            item_task_ids[iid] = t.id
+                            task_to_item[t.id] = iid
             elif kind == "task":
                 tid = f"task-{seq_num}"
                 needs = data.get("needs") if isinstance(data.get("needs"), Mapping) else {}
-                if isinstance(iid := needs.get("item"), str):
+                iid = resolve_item_id(
+                    case,
+                    tid,
+                    brief=str(data.get("brief") or ""),
+                    command=str(needs.get("command") or ""),
+                    lookup=task_to_item,
+                    matchers=item_matchers,
+                )
+                if iid is not None:
                     item_task_ids[iid] = tid
                     task_to_item[tid] = iid
             elif kind == "decide":
-                rdid = f"dec-{seq_num}"
-                doc = data.get("doc") if isinstance(data.get("doc"), Mapping) else {}
-                title_norm = str(doc.get("title") or "").strip().casefold()
-                if title_norm in decision_by_title:
-                    case_did = decision_by_title[title_norm]
-                    decision_runtime_ids[case_did] = rdid
-                    presented_decisions.add(case_did)
+                replaces_raw = data.get("replaces")
+                decide_rdid = replaces_raw if isinstance(replaces_raw, str) and replaces_raw else f"dec-{seq_num}"
+                decide_doc = data.get("doc") if isinstance(data.get("doc"), Mapping) else {}
+                pending_decide_meta[decide_rdid] = {
+                    "wake_id": wake_id,
+                    "replaces": replaces_raw,
+                    "seq": seq_num,
+                    "post_id": f"post-{seq_num}",
+                    "published": False,
+                    "registered": False,
+                    "error": None,
+                }
+            elif kind == "decision.undone":
+                if (mapped_did := runtime_dec_to_case.get(subject)) is not None:
+                    presented_decisions.discard(mapped_did)
+                    refresh_decision_runtime_id(mapped_did)
+            elif kind == "say" and isinstance(w_id := data.get("withdraws"), str):
+                if (mapped_did := runtime_dec_to_case.get(w_id)) is not None:
+                    presented_decisions.discard(mapped_did)
+                    refresh_decision_runtime_id(mapped_did)
             elif kind == "ruling":
                 words_norm = str(data.get("words") or "").strip().casefold()
                 if words_norm in ruling_by_words:
                     recorded_rulings.add(ruling_by_words[words_norm])
             record_log_event(seq_num)
             drain_outbox(at + 0.05, wake_id, outbox)
+            if decide_rdid is not None and decide_doc is not None:
+                meta = pending_decide_meta.get(decide_rdid)
+                if meta is not None and not meta.get("published"):
+                    unpublished_decisions.append(
+                        {
+                            "wake_id": wake_id,
+                            "runtime_decision_id": decide_rdid,
+                            "post_id": meta["post_id"],
+                            "evidence_ids": extract_doc_evidence_ids(decide_doc),
+                            "error": meta.get("error") or "publish effect did not produce post.published",
+                        }
+                    )
             return seq_num
 
         def close_owner_run(at: float, wake_id: str) -> None:
@@ -934,7 +1118,7 @@ def run_scripted_drive_offline(
                     cursor,
                     "run.ended",
                     rid,
-                    {"outcome": "ok", "result": "scripted wake handled", "dollars": 0.0, "tokens": {}},
+                    {"outcome": "ok", "result": "", "dollars": 0.0, "tokens": {}},
                 )
                 cursor += 0.01
                 drain_outbox(cursor, wake_id, more)
@@ -967,23 +1151,61 @@ def run_scripted_drive_offline(
         drain_outbox(base_at + 2.0, case.wakes[0].id, box2)
         close_owner_run(base_at + 2.1, case.wakes[0].id)
 
+        def _live_eligible_run(iid: str, run_id: str, task_id: str) -> tuple[Run, Task, str] | None:
+            r = state.subjects.get(run_id)
+            if not isinstance(r, Run) or not r.open or r.stream is None:
+                return None
+            if r.role in ("owner", "side", "judge", "parent") or r.held is not None:
+                return None
+            if ccu_hosts.run_fenced(state, r):
+                return None
+            t = state.subjects.get(task_id)
+            if not isinstance(t, Task) or not t.open or r.about != t.id:
+                return None
+            if ccu_reduce.lane_stopped(state, t.lane):
+                return None
+            if ccu_hosts.blocked_by(state, t):
+                return None
+            drive_kind = (
+                "check"
+                if t.needs.get("node") == "check"
+                else (str(t.needs["kind"]) if isinstance(t.needs.get("kind"), str) else None)
+            )
+            live_kind = resolve_eval_kind(
+                t.role,
+                item=case.graph.items.get(iid),
+                drive_kind=drive_kind,
+                brief=t.brief,
+            )
+            return (r, t, live_kind)
+
         def active_worker_runs() -> dict[str, tuple[Run, Task, str]]:
             out: dict[str, tuple[Run, Task, str]] = {}
             for r in state.live(Run):
                 if r.role in ("owner", "side", "judge", "parent") or r.held is not None:
                     continue
-                if ccu_hosts.run_fenced(state, r):
-                    continue
                 t = state.subjects.get(r.about)
-                if isinstance(t, Task) and t.open:
-                    iid = task_to_item.get(t.id) or str(t.needs.get("item") or "")
-                    if iid:
-                        out[iid] = (r, t, str(t.needs.get("eval_kind") or t.role))
+                if not isinstance(t, Task) or not t.open:
+                    continue
+                iid = resolve_item_id(
+                    case,
+                    t.id,
+                    brief=t.brief,
+                    command=str(t.needs.get("command") or ""),
+                    lookup=task_to_item,
+                    matchers=item_matchers,
+                )
+                if not iid:
+                    continue
+                if (live := _live_eligible_run(iid, r.id, t.id)) is not None:
+                    out[iid] = live
             return out
 
         def complete_item_run(
             at: float,
-            wake_id: str,
+            requested_wake_id: str,
+            observable_wake_id: str,
+            actual_phase: str,
             iid: str,
             kind: str,
             eligible_running: dict[str, tuple[Run, Task, str]],
@@ -991,7 +1213,12 @@ def run_scripted_drive_offline(
             entry = eligible_running.get(iid)
             if entry is None:
                 return None
-            run_obj, task_obj, eval_kind = entry
+            snap_run, snap_task, _snap_kind = entry
+            live = _live_eligible_run(iid, snap_run.id, snap_task.id)
+            if live is None:
+                eligible_running.pop(iid, None)
+                return None
+            run_obj, task_obj, eval_kind = live
             if eval_kind != kind:
                 return None
             eligible_running.pop(iid)
@@ -1004,7 +1231,7 @@ def run_scripted_drive_offline(
                     head_sha = sha_match.group(1) if sha_match else f"{int(pr_num):07d}"
                     append_event(
                         at - 0.05,
-                        wake_id,
+                        observable_wake_id,
                         "change.reported",
                         pr_ref,
                         {"run": run_obj.id, "head": head_sha},
@@ -1013,10 +1240,24 @@ def run_scripted_drive_offline(
             payload = active_adapter.inject_canned_worker(
                 iid, kind, outcome, run_id=run_obj.id, task_id=task_obj.id, at=at
             )
-            append_event(at, wake_id, "run.ended", run_obj.id, payload)
+            private_worker_outcomes[run_obj.id] = (iid, kind, outcome)
+            append_event(at, observable_wake_id, "run.ended", run_obj.id, payload)
             completed_items.add(iid)
             completed_pairs.add((iid, kind))
-            realized_order.append((wake_id, iid, kind))
+            realized_order.append((observable_wake_id, iid, kind))
+            completion_records.append(
+                {
+                    "item_id": iid,
+                    "kind": kind,
+                    "requested_wake": requested_wake_id,
+                    "actual_completion_phase": actual_phase,
+                    "completed_at": at,
+                    "observable_wake": observable_wake_id,
+                    "matched_requested_wake": (
+                        requested_wake_id == observable_wake_id and actual_phase == f"in_wake:{requested_wake_id}"
+                    ),
+                }
+            )
             if outcome.status == "ok":
                 completed_ok_items.add(iid)
             if outcome.check_passed is True:
@@ -1027,17 +1268,22 @@ def run_scripted_drive_offline(
             at: float,
             wake: WakeStep,
             eligible_running: dict[str, tuple[Run, Task, str]],
+            *,
+            observable_wake_id: str | None = None,
+            actual_phase: str | None = None,
         ) -> list[CannedOutcome]:
             wave = order.waves.get(wake.id, ())
             if not wave:
                 return []
+            obs_wid = observable_wake_id or wake.id
+            phase = actual_phase or f"in_wake:{wake.id}"
             eligible_snapshot = sorted(eligible_running.keys())
             outcomes: list[CannedOutcome] = []
             cursor = at
             missed: list[tuple[str, str]] = []
             for iid, kind in wave:
                 cursor += 0.2
-                done = complete_item_run(cursor, wake.id, iid, kind, eligible_running)
+                done = complete_item_run(cursor, wake.id, obs_wid, phase, iid, kind, eligible_running)
                 if done is not None:
                     outcomes.append(done)
                 else:
@@ -1050,6 +1296,8 @@ def run_scripted_drive_offline(
                         "requested": [[iid, kind] for iid, kind in wave],
                         "eligible_running": eligible_snapshot,
                         "unavailable": [[iid, kind] for iid, kind in missed],
+                        "actual_completion_phase": phase,
+                        "observable_wake": obs_wid,
                         "reason": (
                             f"wake {wake.id}: requested {[iid for iid, _ in wave]} cannot execute against "
                             f"frozen running set {eligible_snapshot} "
@@ -1071,13 +1319,16 @@ def run_scripted_drive_offline(
                             break
                         if pref_iid in eligible_running:
                             cursor += 0.2
-                            done = complete_item_run(cursor, wake.id, pref_iid, pref_kind, eligible_running)
+                            done = complete_item_run(
+                                cursor, wake.id, obs_wid, phase, pref_iid, pref_kind, eligible_running
+                            )
                             if done is not None:
                                 outcomes.append(done)
                                 slots_needed -= 1
                                 wave_reassignments.append(
                                     {
                                         "wake_id": wake.id,
+                                        "observable_wake": obs_wid,
                                         "completed": [pref_iid, pref_kind],
                                         "deferred": [list(m) for m in missed],
                                     }
@@ -1092,7 +1343,7 @@ def run_scripted_drive_offline(
         last_stop = check_run_stop(case, wake_count=0, wall_seconds=0.0)
         carry_seq_for_next_wake: int | None = None
 
-        for wake in case.wakes:
+        for wake_pos, wake in enumerate(case.wakes):
             last_stop = check_run_stop(case, wake_count=wakes_executed, wall_seconds=elapsed_wall)
             if last_stop.should_stop:
                 break
@@ -1127,9 +1378,6 @@ def run_scripted_drive_offline(
             # Deliver all owner_messages via real owner.said events (incl. mid-drive corrections and scoped holds)
             ev_t = t + 0.06
             for idx_m, msg in enumerate(wake.owner_messages, start=1):
-                if getattr(state.subjects.get(case.lane), "run", None) is not None:
-                    close_owner_run(ev_t, wake.id)
-                    ev_t += 0.05
                 msg_id = str(msg.get("id") or f"{case.ask_id}-{wake.id}-msg-{idx_m}")
                 msg_text = str(msg.get("text") or "")
                 append_event(
@@ -1141,11 +1389,19 @@ def run_scripted_drive_offline(
                 )
                 ev_t += 0.06
 
-            # Deliver owner answers with actual verbatim ruling words
+            # Deliver owner answers ONLY to unambiguously evidence-matched, open, published cards
             for ans in wake.owner_answers:
                 case_did = str(ans.get("decision_id") or "")
-                rdid = decision_runtime_ids.get(case_did)
-                if rdid and isinstance(state.subjects.get(rdid), Decision) and state[rdid].open:
+                open_published_rdids = [
+                    rdid
+                    for rdid in published_cards_by_case_did.get(case_did, ())
+                    if isinstance(dec_subj := state.subjects.get(rdid), Decision)
+                    and dec_subj.open
+                    and dec_subj.closed is None
+                    and has_live_published_card(rdid)
+                ]
+                if len(open_published_rdids) == 1:
+                    rdid = open_published_rdids[0]
                     raw_words = ans.get("words")
                     if not (isinstance(raw_words, str) and raw_words.strip()):
                         rid = ans.get("ruling_id")
@@ -1164,6 +1420,72 @@ def run_scripted_drive_offline(
                     )
                     answered_decisions.add(case_did)
                     ev_t += 0.1
+                elif len(open_published_rdids) > 1:
+                    err = {
+                        "kind": "answer_delivery",
+                        "status": "ambiguous",
+                        "wake_id": wake.id,
+                        "decision_id": case_did,
+                        "runtime_decision_ids": open_published_rdids,
+                        "reason": (
+                            f"wake {wake.id}: cannot route answer for {case_did}; "
+                            f"multiple open published cards match: {open_published_rdids}"
+                        ),
+                    }
+                    answer_routing_errors.append(err)
+                    notes.append(err["reason"])
+                else:
+                    unpub_matches = [
+                        u
+                        for u in unpublished_decisions
+                        if match_decision_by_evidence(
+                            case,
+                            u["evidence_ids"],
+                            ancestor_evidence_by_dec=ancestor_evidence_by_dec,
+                        )[0]
+                        == case_did
+                    ]
+                    ambig_matches = ambiguous_cards_by_case_did.get(case_did, [])
+                    if unpub_matches:
+                        err = {
+                            "kind": "answer_delivery",
+                            "status": "unpublished",
+                            "wake_id": wake.id,
+                            "decision_id": case_did,
+                            "runtime_decision_ids": [u["runtime_decision_id"] for u in unpub_matches],
+                            "reason": (
+                                f"wake {wake.id}: cannot route answer for {case_did}; "
+                                f"matching card(s) {[u['runtime_decision_id'] for u in unpub_matches]} "
+                                "were never published"
+                            ),
+                        }
+                    elif ambig_matches:
+                        err = {
+                            "kind": "answer_delivery",
+                            "status": "ambiguous",
+                            "wake_id": wake.id,
+                            "decision_id": case_did,
+                            "runtime_decision_ids": [a["runtime_decision_id"] for a in ambig_matches],
+                            "candidates": sorted({c for a in ambig_matches for c in a.get("candidates", ())}),
+                            "reason": (
+                                f"wake {wake.id}: cannot route answer for {case_did}; "
+                                f"card(s) {[a['runtime_decision_id'] for a in ambig_matches]} had ambiguous evidence"
+                            ),
+                        }
+                    else:
+                        err = {
+                            "kind": "answer_delivery",
+                            "status": "unmatched",
+                            "wake_id": wake.id,
+                            "decision_id": case_did,
+                            "runtime_decision_ids": [],
+                            "reason": (
+                                f"wake {wake.id}: cannot route answer for {case_did}; "
+                                "no published card matched its evidence"
+                            ),
+                        }
+                    answer_routing_errors.append(err)
+                    notes.append(err["reason"])
 
             completed_this_wake: list[CannedOutcome] = []
             if wake.index >= 2:
@@ -1226,16 +1548,41 @@ def run_scripted_drive_offline(
             elapsed_wall += wall_s
             record_marker(act_t + 2.0, "eval.wake.ended", wake.id, {"wake_id": wake.id, "wall_seconds": wall_s})
 
-            # If the case explicitly declares a wake-1 wave (e.g. failed-check-scoped-hold), run it
-            # AFTER wake 1 ends as a frozen inter-wake transition before wake 2 starts (no same-wake
-            # completion inside wake 1, and carry its events into wake 2's wake_input).
+            # A case-declared wake-1 wave cannot execute during wake 1 because nothing is running at
+            # start of wake 1. Execute it after wake 1 ends, attribute its first observable wake to
+            # wake 2, and record the mismatch honestly without relabeling it as wake 1.
             if wake.index == 1 and order.waves.get(wake.id):
+                next_wake = case.wakes[wake_pos + 1] if wake_pos + 1 < len(case.wakes) else None
+                obs_wid = next_wake.id if next_wake is not None else wake.id
+                w1_wave = order.waves[wake.id]
+                impossible_waves.append(
+                    {
+                        "wake_id": wake.id,
+                        "slots": dict(wake.caps),
+                        "requested": [[iid, kind] for iid, kind in w1_wave],
+                        "eligible_running": [],
+                        "unavailable": [[iid, kind] for iid, kind in w1_wave],
+                        "actual_completion_phase": f"after_wake:{wake.id}",
+                        "observable_wake": obs_wid,
+                        "reason": (
+                            f"wake {wake.id}: requested {[iid for iid, _ in w1_wave]} cannot complete inside "
+                            f"{wake.id} (frozen start-of-wake running set is empty); executed after "
+                            f"{wake.id} ended and first observable in {obs_wid}"
+                        ),
+                    }
+                )
                 carry_seq_for_next_wake = state.seq
                 post_w1_eligible = active_worker_runs()
-                inject_wave(act_t + 5.0, wake, post_w1_eligible)
-                close_owner_run(act_t + 6.0, wake.id)
+                inject_wave(
+                    act_t + 5.0,
+                    wake,
+                    post_w1_eligible,
+                    observable_wake_id=obs_wid,
+                    actual_phase=f"after_wake:{wake.id}",
+                )
                 notes.append(
-                    f"{wake.id}: executed case-declared wake-1 wave in frozen post-wake-1 transition before wake 2"
+                    f"{wake.id}: requested wave could not complete inside {wake.id}; executed after {wake.id} "
+                    f"ended and first observable in {obs_wid}"
                 )
 
         # Verify pure SQLite replay from seq 0 matches live folded state
@@ -1245,15 +1592,28 @@ def run_scripted_drive_offline(
 
         # Sort combined events deterministically by (at, seq) before translating to canonical DriveTrace
         combined_events.sort(key=lambda e: (e["at"], e["seq"]))
-        trace = active_adapter.translate_runtime_events(
-            case,
-            order,
-            config,
-            repeat,
-            combined_events,
-            (),
-            wake_streams or {},
-        )
+        if isinstance(active_adapter, StructuredDriveAdapter):
+            trace = active_adapter.translate_runtime_events(
+                case,
+                order,
+                config,
+                repeat,
+                combined_events,
+                (),
+                wake_streams or {},
+                worker_outcomes=private_worker_outcomes,
+                require_published_decisions=True,
+            )
+        else:
+            trace = active_adapter.translate_runtime_events(
+                case,
+                order,
+                config,
+                repeat,
+                combined_events,
+                (),
+                wake_streams or {},
+            )
         metrics = score_trace(case, trace)
         final_stop = check_run_stop(case, wake_count=wakes_executed, wall_seconds=elapsed_wall)
         realized_tuple = tuple(realized_order)
@@ -1262,6 +1622,7 @@ def run_scripted_drive_offline(
             and not unmatched_wave_items
             and not wave_reassignments
             and not impossible_waves
+            and all(rec["matched_requested_wake"] for rec in completion_records)
         )
 
         return OfflineRunResult(
@@ -1277,6 +1638,9 @@ def run_scripted_drive_offline(
             unmatched_wave_items=tuple(unmatched_wave_items),
             wave_reassignments=tuple(wave_reassignments),
             impossible_waves=tuple(impossible_waves),
+            completion_records=tuple(completion_records),
+            answer_routing_errors=tuple(answer_routing_errors),
+            unpublished_decisions=tuple(unpublished_decisions),
             stop_check=final_stop,
             live_execution_authorized=False,
             notes=tuple(notes),

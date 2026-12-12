@@ -2689,6 +2689,8 @@ def cmd_drives_check_gold(args: argparse.Namespace) -> int:
             and not r["unmatched_wave_items"]
             and not r["wave_reassignments"]
             and not r["impossible_waves"]
+            and not r["answer_routing_errors"]
+            and not r["unpublished_decisions"]
             for r in results
         ),
         "order": args.order,
