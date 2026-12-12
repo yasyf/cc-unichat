@@ -647,7 +647,7 @@ def heard(state: State, event: Event, change: Change) -> Result:
 
 
 def apply_read(
-    state: State, event: Event, change: Change, data: Mapping[str, Any], *, head_seq: int | None = None
+    event: Event, change: Change, data: Mapping[str, Any], *, head_seq: int | None = None
 ) -> tuple[Change, list[Effect]]:
     effects: list[Effect] = []
     if data["head"] != change.head:
@@ -670,30 +670,26 @@ def reopened(state: State, event: Event, old: Change, data: Mapping[str, Any]) -
     live, closed = by_number(state, old.repo, old.number)
     if stale_run(report.get("run"), live, closed):
         return state, []
-    at_seq = report.get("seq", event.seq)
+    at_seq, effects = report.get("seq", event.seq), []
     if live is not None:
         if live.node and live.node != node or hold_refusal(state, live, report):
             return state, []
-        effects, before = [], live.head
-        if rhead != live.head:
-            if at_seq < live.head_seq:
-                return state, []
-            live, effects = apply_read(state, event, live, data, head_seq=at_seq)
-            effects = [*effects, grade(live)] if live.status == "open" else effects
-        elif data["state"] != live.status:
-            live, effects = apply_read(state, event, live, data, head_seq=at_seq)
-        state, more = apply_report(state, event, live, report, before=before, at_seq=at_seq)
-        return state, [*effects, *more]
-    if any(c.node == node for c in state.of(Change)) or any(not c.node for c in closed) and data["state"] != "open":
-        return state, []
-    if not (task := task_of(state.subjects, r := report.get("run"))):
-        return state, []
-    kw = {"id": f"{old.repo}#{old.number}.{event.seq}", "wait": None, "repo": old.repo, "number": old.number}
-    kw |= {"ask": task.ask, "lane": task.lane, "head": rhead, "active": event.at, "run": r}
-    change = Change(**kw, port_of=report.get("port_of"), head_seq=at_seq)
-    change, effects = apply_read(state, event, change, data, head_seq=at_seq)
-    effects = [*effects, grade(change)] if change.status == "open" else effects
-    state, more = apply_report(state, event, change, report, at_seq=at_seq)
+        if rhead != live.head and at_seq < live.head_seq:
+            return state, []
+        target, before, do_grade = live, live.head, rhead != live.head
+        do_read = do_grade or data["state"] != live.status
+    else:
+        if any(c.node == node for c in state.of(Change)) or any(not c.node for c in closed) and data["state"] != "open":
+            return state, []
+        if not (task := task_of(state.subjects, r := report.get("run"))):
+            return state, []
+        kw = {"id": f"{old.repo}#{old.number}.{event.seq}", "wait": None, "repo": old.repo, "number": old.number}
+        kw |= {"ask": task.ask, "lane": task.lane, "head": rhead, "active": event.at, "run": r}
+        target, before, do_read, do_grade = Change(**kw, port_of=report.get("port_of"), head_seq=at_seq), "", True, True
+    if do_read:
+        target, effects = apply_read(event, target, data, head_seq=at_seq)
+        effects = [*effects, grade(target)] if do_grade and target.status == "open" else effects
+    state, more = apply_report(state, event, target, report, before=before, at_seq=at_seq)
     return state, [*effects, *more]
 
 
@@ -706,7 +702,7 @@ def was_read(state: State, event: Event) -> Result:
         return state, []
     if data.get("gone"):
         return advance(state, event, replace(change, status="closed"), [])
-    change, effects = apply_read(state, event, change, data)
+    change, effects = apply_read(event, change, data)
     return advance(state, event, change, [*effects, grade(change)])
 
 
@@ -936,7 +932,7 @@ async def reading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapp
 
 @executor("change.grade")
 async def grading(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
-    c, plug = (s := state[effect.data["change"]]), REPOS.get(s.repo) or repo(s.repo)
+    c, plug = (s := state[effect.data["change"]]), repo(s.repo)
     kind = plug.classify(c) or ("no approval" if not setting(c.repo, "approval", True) else None)
     return "change.graded", c.id, {"head": c.head, "read": c.read, "kind": kind, "verdict": plug.gate(c)}
 
@@ -979,7 +975,7 @@ def patch(title: str, side: Mapping[str, Any]) -> dict[str, Any] | None:
 async def enqueuing(id: str, effect: Effect, state: State) -> tuple[str, str, Mapping[str, Any]]:
     c, head, land = state[effect.data["change"]], effect.data["head"], effect.kind == "enqueue"
     kind = "change.landing" if land else "change.withdrawn"
-    plug = REPOS.get(c.repo) or repo(c.repo)
+    plug = repo(c.repo)
     if land and not (c.open and c.head == c.queued == head and c.fresh and c.verdict == "green" and landable(state, c)):
         return kind, c.id, {"head": head, "stale": True}
     try:
