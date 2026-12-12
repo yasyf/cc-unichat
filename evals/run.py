@@ -2683,7 +2683,14 @@ def cmd_drives_check_gold(args: argparse.Namespace) -> int:
         )
         results.append(res.to_summary_dict())
     payload = {
-        "ok": all(r["replay_state_matches"] and not r["unmatched_wave_items"] for r in results),
+        "ok": all(
+            r["replay_state_matches"]
+            and r["order_matched"]
+            and not r["unmatched_wave_items"]
+            and not r["wave_reassignments"]
+            and not r["impossible_waves"]
+            for r in results
+        ),
         "order": args.order,
         "wave_mode": args.wave_mode,
         "live_execution_authorized": False,

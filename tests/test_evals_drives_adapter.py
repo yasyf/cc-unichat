@@ -449,7 +449,11 @@ def test_combined_candidate_runtime_four_scripted_gold_checks_order_a(tmp_path: 
         assert res.live_execution_authorized is False
         assert res.replay_state_matches is True
         assert res.log_event_count > 0
+        assert res.order_matched is True
+        assert res.realized_order == res.requested_order
         assert res.unmatched_wave_items == ()
+        assert res.wave_reassignments == ()
+        assert res.impossible_waves == ()
         assert res.trace.validate() == []
         assert len(res.wake_inputs) == len(case.wakes)
         assert all("projection" in wi and "caps" in wi["projection"] for wi in res.wake_inputs)
@@ -493,27 +497,83 @@ def test_combined_candidate_runtime_order_b_and_fifo_scrambled_wave_gap(tmp_path
             wave_mode="strict",
         )
         assert res.replay_state_matches is True
+        assert res.order_matched is True
+        assert res.realized_order == res.requested_order
         assert res.unmatched_wave_items == ()
+        assert res.wave_reassignments == ()
+        assert res.impossible_waves == ()
         assert res.metrics.judgment.readiness.ready_on_time_count == len(cases_by_id[cid].graph.decisions)
         assert res.metrics.judgment.coordinator_idle_item_wakes == 0
         assert res.metrics.scheduler.capacity_violations == 0
         assert res.metrics.scheduler.dep_order_violations == 0
 
-    # twelve-questions@order-b surfaces the verified FIFO-dispatch vs scrambled-wave gap in strict mode
+    # twelve-questions@order-b explicitly exposes impossible B (4 slots, q12/q07/q03/q09 unavailable)
     tq = cases_by_id["twelve-questions"]
     strict_res = run_scripted_drive_offline(
         tq, "order-b", cfg, repeat=2, store_path=tmp_path / "tq-order-b-strict.db", wave_mode="strict"
     )
     assert strict_res.replay_state_matches is True
-    assert len(strict_res.unmatched_wave_items) > 0
+    assert strict_res.order_matched is False
+    assert strict_res.realized_order != strict_res.requested_order
+    assert len(strict_res.unmatched_wave_items) == 5
+    assert len(strict_res.impossible_waves) == 3
+    w2_imp = strict_res.impossible_waves[0]
+    assert w2_imp["wake_id"] == "w2-wave-one"
+    assert w2_imp["slots"]["agents"] == 4
+    assert w2_imp["eligible_running"] == [
+        "q01-sqlite-wal",
+        "q02-delta-encoding",
+        "q03-thumbnail-cache",
+        "q04-retry-backoff",
+    ]
+    assert [iid for iid, _ in w2_imp["requested"]] == [
+        "q12-telemetry-sample",
+        "q07-conflict-log",
+        "q03-thumbnail-cache",
+        "q09-index-fts",
+    ]
+    assert [iid for iid, _ in w2_imp["unavailable"]] == [
+        "q12-telemetry-sample",
+        "q07-conflict-log",
+        "q09-index-fts",
+    ]
 
-    # running_first mode completes all 12 items cleanly without fabricating runs or violating caps
+    # running_first ranks ONLY the frozen running set at start of each wake (zero same-wake dispatch/completion),
+    # records realized_order + wave_reassignments + impossible_waves, and marks order_matched=False
     slot_res = run_scripted_drive_offline(
         tq, "order-b", cfg, repeat=2, store_path=tmp_path / "tq-order-b-slot.db", wave_mode="running_first"
     )
     assert slot_res.replay_state_matches is True
+    assert slot_res.order_matched is False
+    assert slot_res.realized_order != slot_res.requested_order
+    assert len(slot_res.realized_order) == 12
     assert slot_res.unmatched_wave_items == ()
-    assert len(slot_res.wave_reassignments) > 0
+    assert len(slot_res.wave_reassignments) == 9
+    assert len(slot_res.impossible_waves) == 3
+    assert slot_res.impossible_waves[0]["wake_id"] == "w2-wave-one"
+    assert slot_res.impossible_waves[0]["slots"]["agents"] == 4
+    # Wave 2 must only complete items from the 4 frozen slots (q01..q04), never newly dispatched q05..q12
+    w2_realized_ids = [iid for wid, iid, _ in slot_res.realized_order if wid == "w2-wave-one"]
+    assert set(w2_realized_ids) == {
+        "q01-sqlite-wal",
+        "q02-delta-encoding",
+        "q03-thumbnail-cache",
+        "q04-retry-backoff",
+    }
+    w3_realized_ids = [iid for wid, iid, _ in slot_res.realized_order if wid == "w3-wave-two"]
+    assert set(w3_realized_ids) == {
+        "q05-exif-strip",
+        "q06-hash-algo",
+        "q07-conflict-log",
+        "q08-push-coalesce",
+    }
+    w4_realized_ids = [iid for wid, iid, _ in slot_res.realized_order if wid == "w4-wave-three"]
+    assert set(w4_realized_ids) == {
+        "q09-index-fts",
+        "q10-media-transcode",
+        "q11-cursor-paging",
+        "q12-telemetry-sample",
+    }
     assert slot_res.metrics.judgment.readiness.presented_decisions == 12
     assert slot_res.metrics.judgment.readiness.missing_decisions == ()
     assert slot_res.metrics.judgment.coordinator_idle_item_wakes == 0
@@ -658,7 +718,86 @@ def test_combined_cli_drives_check_gold_subcommand() -> None:
     assert payload["ok"] is True
     assert payload["live_execution_authorized"] is False
     assert len(payload["runs"]) == 4
-    assert all(r["replay_state_matches"] and not r["unmatched_wave_items"] for r in payload["runs"])
+    assert all(
+        r["replay_state_matches"]
+        and r["order_matched"]
+        and r["realized_order"] == r["requested_order"]
+        and not r["unmatched_wave_items"]
+        and not r["wave_reassignments"]
+        and not r["impossible_waves"]
+        for r in payload["runs"]
+    )
+
+    # check-gold MUST fail on order-b in BOTH strict and running_first modes (no silent reassignment!)
+    for mode in ("strict", "running_first"):
+        proc_b = subprocess.run(
+            [
+                sys.executable,
+                str(repo_root / "evals" / "run.py"),
+                "drives",
+                "check-gold",
+                "--order",
+                "order-b",
+                "--wave-mode",
+                mode,
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert proc_b.returncode == 1, f"expected check-gold failure on order-b ({mode}): {proc_b.stdout}"
+        payload_b = json.loads(proc_b.stdout)
+        assert payload_b["ok"] is False
+        assert payload_b["live_execution_authorized"] is False
+        tq_run = next(r for r in payload_b["runs"] if r["case_id"] == "twelve-questions")
+        assert tq_run["order_matched"] is False
+        assert tq_run["realized_order"] != tq_run["requested_order"]
+        assert len(tq_run["impossible_waves"]) >= 1
+        assert tq_run["impossible_waves"][0]["wake_id"] == "w2-wave-one"
+        assert tq_run["impossible_waves"][0]["slots"]["agents"] == 4
+        if mode == "running_first":
+            assert len(tq_run["wave_reassignments"]) > 0
+        else:
+            assert len(tq_run["unmatched_wave_items"]) > 0
+
+
+@pytest.mark.skipif(not HAS_CANDIDATE_RUNTIME, reason="requires candidate structured-drive runtime (fafb3f69)")
+def test_combined_offline_driver_forbids_same_wake_dispatch_and_completion(tmp_path: Path) -> None:
+    cfg = resolve_target_configs((TARGET_CONFIGS[0],))[0].config
+    for case in load_drive_cases():
+        for oid in ("order-a", "order-b"):
+            for mode in ("strict", "running_first"):
+                res = run_scripted_drive_offline(
+                    case,
+                    oid,
+                    cfg,
+                    store_path=tmp_path / f"nosame-{case.id}-{oid}-{mode}.db",
+                    wave_mode=mode,
+                )
+                assert res.replay_state_matches is True
+                in_wake: str | None = None
+                dispatched_in_wake: dict[str, set[str]] = {}
+                for ev in res.trace.events:
+                    if ev.kind == "wake.started":
+                        in_wake = ev.wake_id
+                        dispatched_in_wake[in_wake] = set()
+                    elif ev.kind == "wake.ended":
+                        in_wake = None
+                    elif ev.kind == "item.dispatched" and in_wake is not None:
+                        dispatched_in_wake[in_wake].add(ev.subject)
+                    elif ev.kind == "item.completed" and in_wake is not None:
+                        assert ev.subject not in dispatched_in_wake.get(in_wake, set()), (
+                            f"{case.id}@{oid} ({mode}): same-wake dispatch+completion of {ev.subject} in {in_wake}"
+                        )
+                if case.id == "failed-check-scoped-hold":
+                    # Inter-wake completion of item-upload-dedupe is carried into wake 2's wake_input
+                    w2_ended_items = {
+                        ev["data"].get("item_id") for ev in res.wake_inputs[1]["events"] if ev["kind"] == "run.ended"
+                    }
+                    assert "item-upload-dedupe" in w2_ended_items
+                    assert "check-dedupe-checksum" in w2_ended_items
 
 
 def test_offline_driver_isolates_packaged_settings_from_host_config(
