@@ -72,7 +72,7 @@ CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL = "1"
 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
 
 [role.owner]
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 effort = "medium"
 host = "local"
 resume = true
@@ -90,7 +90,7 @@ codex_config = [
 ]
 
 [role.side]
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 effort = "medium"
 host = "local"
 resume = false
@@ -175,6 +175,7 @@ haiku = { input_tokens = 0.1, output_tokens = 0.5, cache_read_input_tokens = 0.0
 gemini = { input_tokens = 3.0, output_tokens = 15.0, cache_read_input_tokens = 0.15, ephemeral_5m_input_tokens = 0.0, ephemeral_1h_input_tokens = 0.0 }
 "gpt-6.2-sol" = { input_tokens = 2.0, output_tokens = 10.0, cache_read_input_tokens = 0.1, cache_write_input_tokens = 2.5 }
 "gpt-6.2-astra" = { input_tokens = 8.0, output_tokens = 40.0, cache_read_input_tokens = 0.4, cache_write_input_tokens = 10.0 }
+"gpt-6.3-astra" = { input_tokens = 8.0, output_tokens = 40.0, cache_read_input_tokens = 0.4, cache_write_input_tokens = 10.0 }
 
 [repos."yasyf/*"]
 approval = false
