@@ -342,3 +342,150 @@ def test_free_text_answers_show_picked_option_or_answered_in_deliverables_and_pa
 
     drawn = slack.layout(slack.Doc.of(card_doc), slack.View(dec_id, answer=secret))
     assert secret in json.dumps(drawn.blocks)
+
+
+@pytest.mark.anyio
+async def test_rejected_items_never_inflate_done_total_and_show_consistently_across_views(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat import mcp
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    monkeypatch.delenv("CCU_RUN", raising=False)
+
+    async def noop(id: str, effect: Any, state: State) -> Any:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish rewrite operator.tell".split(), noop)
+    d = Daemon(Log(tmp_path / "rej.db"), execs, now=lambda: 1000.0)
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit(
+            "page", "lane-a", {"page": "page-lane-a", "title": "Lane A", "blocks": [{"kind": "text", "text": "x"}]}
+        )
+
+        defn = {
+            "deliverable": "Ship verified engine",
+            "items": [
+                {
+                    "id": "rej_chk",
+                    "worker": "builder",
+                    "brief": "Fails check",
+                    "max_rework": 0,
+                    "criteria": [{"text": "Unit passes", "check": "c1"}, {"text": "Clean diff"}],
+                    "checks": [{"id": "c1", "command": "pytest"}],
+                },
+                {
+                    "id": "rej_rev",
+                    "worker": "builder",
+                    "brief": "Passes check then fails review",
+                    "max_rework": 0,
+                    "criteria": [{"text": "Smoke passes", "check": "c1"}, {"text": "Meets spec"}],
+                    "checks": [{"id": "c1", "command": "pytest smoke"}],
+                },
+                {
+                    "id": "good",
+                    "worker": "builder",
+                    "brief": "Verified item",
+                    "criteria": [{"text": "Passes", "check": "c1"}],
+                    "checks": [{"id": "c1", "command": "true"}],
+                },
+                {"id": "down", "worker": "builder", "brief": "Blocked downstream", "after": ["rej_chk"]},
+                {"id": "active", "worker": "builder", "brief": "Still running"},
+            ],
+        }
+        st = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        ask_id, t = st["ask"], st["tasks"]
+
+        def live_r(tid: str) -> str:
+            return next(r.id for r in d.state.live(Run) if r.about == tid and r.role != "judge")
+
+        # rej_chk: work ok -> check c1 fails -> rejected (review also closed rejected).
+        d.submit("run.ended", live_r(t["rej_chk"]), {"outcome": "ok", "result": "built"})
+        d.submit("run.ended", live_r(f"{t['rej_chk']}.check.c1"), {"outcome": "failed", "result": "pytest red"})
+        assert d.state[f"{t['rej_chk']}.check.c1"].outcome == "rejected"
+        assert d.state[f"{t['rej_chk']}.review"].outcome == "rejected"
+
+        # rej_rev: work ok -> check c1 ok -> review fails -> rejected.
+        d.submit("run.ended", live_r(t["rej_rev"]), {"outcome": "ok", "result": "built 2"})
+        d.submit("run.ended", live_r(f"{t['rej_rev']}.check.c1"), {"outcome": "ok", "result": "smoke ok"})
+        d.submit(
+            "run.ended",
+            live_r(f"{t['rej_rev']}.review"),
+            {"outcome": "ok", "result": '{"verdict": "fail", "reasons": ["missed edge case"]}'},
+        )
+        assert d.state[f"{t['rej_rev']}.review"].outcome == "rejected"
+
+        # good: work ok -> check c1 ok (genuinely verified done!).
+        d.submit("run.ended", live_r(t["good"]), {"outcome": "ok", "result": "good work"})
+        d.submit("run.ended", live_r(f"{t['good']}.check.c1"), {"outcome": "ok", "result": "good check"})
+
+        # 1. deliverable_items: only good + good.check.c1 count in done_total (never rejected items).
+        [item] = pages.deliverable_items(d.state, "lane-a")
+        assert item["done_total"] == 2
+        assert all(x.startswith(t["good"]) for x in item["done"])
+        assert len(item["rejected"]) == 2
+        assert any(t["rej_chk"] in x and "pytest red" in x for x in item["rejected"])
+        assert any(t["rej_rev"] in x and "missed edge case" in x for x in item["rejected"])
+
+        # 2. pages.deliverable_blocks & lane page view stay consistent.
+        view = pages.view(d.state, "page-lane-a", 1000.0)
+        deliv_text = view["blocks"][0]["text"]
+        assert "**Done (2):**" in deliv_text and "**Rejected (2):**" in deliv_text
+        assert t["rej_chk"] not in deliv_text.split("**Done (2):**")[1]
+        assert t["rej_rev"] not in deliv_text.split("**Done (2):**")[1]
+
+        # 3. pages.task_info, task_counts, and web.project never report rejected work/check nodes as "done".
+        for tid in (t["rej_chk"], t["rej_rev"], f"{t['rej_rev']}.check.c1"):
+            info = pages.task_info(d.state, d.state[tid], ())
+            assert info[0] == "failed" and "rejected" in (info[1] or "")
+        all_tids = [x.id for x in d.state.of(pages.Task) if x.ask == ask_id]
+        counts = pages.task_counts(d.state, all_tids)
+        assert counts["done"] == 2 and counts["working"] == 2 and counts["failed"] == 6
+
+        # 4. Default ccu show ASK, MCP show, and run.projection show BOTH open tasks AND rejected work identically.
+        shown = d.answer({"kind": "show", "subject": ask_id, "data": {}})
+        assert [r["task"] for r in shown["running"]] == [t["down"], t["active"]]
+        assert shown["running"][0]["status"] == "blocked"
+        assert shown["running"][0]["blocked_by"] == {f"{t['rej_chk']}.review": "rejected"}
+        assert shown["running"][1]["status"] == "running"
+        assert shown["rejected"] == [
+            {
+                "task": t["rej_chk"],
+                "role": "builder",
+                "title": "Fails check",
+                "status": "rejected",
+                "gate": f"{t['rej_chk']}.review",
+                "by": f"{t['rej_chk']}.check.c1",
+                "why": "pytest red",
+            },
+            {
+                "task": t["rej_rev"],
+                "role": "builder",
+                "title": "Passes check then fails review",
+                "status": "rejected",
+                "gate": f"{t['rej_rev']}.review",
+                "why": "missed edge case",
+            },
+        ]
+        proj = run.projection(d.state, "lane-a")
+        [proj_ask] = [row for row in proj["open"] if row["id"] == ask_id]
+        assert proj_ask["running"] == shown["running"] and proj_ask["rejected"] == shown["rejected"]
+
+        async with await d.listen(tmp_path / "ccu.sock"):
+            res = await asyncio.to_thread(CliRunner().invoke, main, ["show", ask_id])
+            assert res.exit_code == 0, res.output
+            cli_shown = json.loads(res.output)
+            assert cli_shown["running"] == shown["running"] and cli_shown["rejected"] == shown["rejected"]
+            mcp_text = await asyncio.to_thread(mcp.run_show, ask_id)
+            assert "rejected:" in mcp_text and t["rej_chk"] in mcp_text and t["rej_rev"] in mcp_text
+    finally:
+        for task in list(d.running):
+            task.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
