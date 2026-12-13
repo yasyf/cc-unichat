@@ -172,7 +172,9 @@ def projection(state: State, about: str) -> dict[str, Any]:
     seen, lane = {s.id for s in line}, next((s.id for s in line if isinstance(s, Lane)), None)
     work = [s for s in state.subjects.values() if s.open and lane and getattr(s, "lane", None) == lane]
     asks = {a.id for a in state.live(Ask) if a.lane == lane}
-    all_tasks = [t for t in state.of(Task) if t.ask in asks and t.id not in seen]
+    all_tasks = [
+        t for t in state.of(Task) if (t.ask in asks or (t.lane == lane and t.needs.get("stop"))) and t.id not in seen
+    ]
     owners = [r for r in state.of(Run) if r.about == lane and r.role == "owner" and r.outcome == "ok"]
     last = max(owners, key=lambda r: r.finished or 0.0) if owners else None
     after = (last.started or 0.0) if last else 0.0
@@ -226,6 +228,22 @@ def projection(state: State, about: str) -> dict[str, Any]:
         out["rework"] = {"round": (r := n.get("reworks", 0)), "reworks": r, "max_rework": n.get("max_rework", 2)}
         out["rework"] |= {k: list(n.get(k) or ()) for k in ("failures", "history")}
     out |= {"rulings": [asdict(r) for r in applying]}
+    if is_task and isinstance(tgt := state.subjects.get(subject.needs.get("stop") or ""), Task):
+        tr = sorted((r for r in state.of(Run) if r.about == tgt.id and r.role != "judge"), key=lambda r: seq(r.id))
+        sub = state.subjects.get
+        rels = [
+            (x, getattr(sub(x.id.removeprefix("release-")), "workspace", None))
+            for x in hosts.stop_releases(state, tgt.id)
+        ]
+        unrel = [{"id": x.id, "workspace": w, "tries": x.tries} for x, w in rels]
+        picked = {k: next((v for r in reversed(tr) if (v := getattr(r, k))), None) for k in ("host", "workspace")}
+        picked["workspace"] = picked["workspace"] or next((w for _, w in reversed(rels) if w), None)
+        held_u = any(hosts.holds(r) and r.released is not True and r.outcome != "unstarted" for r in tr)
+        bad = any(r.open or r.outcome == "lost" or r.released is False for r in tr)
+        unc = bool(unrel) or tgt.outcome == "lost" or held_u or bad
+        rows = [{k: getattr(r, k) for k in ("id", "outcome", "host", "workspace", "result")} for r in tr]
+        base = {"task": tgt.id, "why": tgt.why, "outcome": (tr[-1].outcome or tgt.outcome) if tr else tgt.outcome}
+        out["stop_target"] = base | picked | {"uncertain": unc, "runs": rows} | ({"unreleased": unrel} if unrel else {})
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
@@ -774,12 +792,14 @@ async def start_job(
                     raise RuntimeError(NO_CLONE.format(task.repo))
                 trees = [await checkout(id, clone, task.repo, ref)]
             if not gate.exists():
+                guard_stopped(state, state[data["run"]])
                 write_private(stream, json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
             pid = detach([sys.executable, "-c", JOB_PY, cmd, *(["check"] * check)], stream, stdin, gate, env, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
         prep = box_script(None, ref=ref, repo=task.repo) if check else ""
         head = head or await claim_box(step, driver=BOX)
         if not gate.exists():
+            guard_stopped(state, state[data["run"]])
             write_private(stream, json.dumps(head) + "\n")
             await keyed(head["host"], scope(head))
         step_cmd = remote("step", "--id", head["step"], *(["--stdin"] * check), head["host"])
@@ -799,13 +819,16 @@ def guard_stopped(state: State, run: Run) -> None:
     now = get() if (get := CURRENT.get()) is not None else state
     if why := reduce.stopped_msg(now.subjects, reduce.lane_of_run(now, run)):
         raise RuntimeError(why)
+    if reduce.task_stopped(now, run) or (run.id in now.subjects and not now[run.id].open):
+        raise RuntimeError(reduce.stopped_outcome(now, run).get("result", f"{run.about} is stopped"))
 
 
 @executor("run.start")
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
     gate, head, cur = stream.with_suffix(".pid"), header(stream)[0], state[data["run"]]
-    if not gate.exists() and not head.get("agent_id") and (not cur.open or reduce.task_stopped(state, cur)):
+    cold = not (gate.exists() or head.get("agent_id") or head.get("workspace"))
+    if cold and (not cur.open or reduce.task_stopped(state, cur)):
         extra = reduce.stopped_outcome(state, cur) or {"outcome": "stopped", "result": "stopped before start"}
         return "run.ended", data["run"], extra
     if not gate.exists() and not head.get("agent_id") and spend.stopped(state, cur, time.time()):
@@ -908,8 +931,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             head["step"] = found["step"] or step
         elif not had_head:
             head = await claim_box(step)
-            guard_stopped(state, cur)
         if not gate.exists():
+            guard_stopped(state, cur)
             write_private(stream, json.dumps(head) + "\n")
         if sprite:
             await keyed(head["host"])
