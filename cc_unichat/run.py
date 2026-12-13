@@ -59,6 +59,7 @@ PLUGIN = Path(__file__).with_name("plugin")
 MAC_GIT, GUARD_TIMEOUT = "/usr/bin/git", 10.0
 GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
 PRIVATE = partial(os.open, mode=0o600)
+SHA40 = re.compile(r"^[0-9a-f]{40}$")
 PUBLIC_GIT = "https://github.com"
 PUBLIC_ENV = (
     "PATH TMPDIR SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE LANG LC_ALL LC_CTYPE "
@@ -652,16 +653,20 @@ async def fetched(tree: Path) -> str:
     return "origin/HEAD"
 
 
+def public_git_env(empty: str = os.devnull) -> dict[str, str]:
+    env = {k: v for k in PUBLIC_ENV if (v := os.environ.get(k)) is not None}
+    env |= {"HOME": empty, "XDG_CONFIG_HOME": empty, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    return env | {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
+
+
 async def checkout(id: str, clone: Path | None, name: str, ref: str | None = None) -> Path:
     tree = HOME / "checkouts" / id / name.rpartition("/")[2]
     if clone is None:
         if tree.exists():
             shutil.rmtree(tree)
-        empty = str(tree.parent / ".empty")
-        env = {k: v for k in PUBLIC_ENV if (v := os.environ.get(k)) is not None}
-        env |= {"HOME": empty, "XDG_CONFIG_HOME": empty, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
-        env |= {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
-        code, said = await spawned("sh", "-c", box_script(None, ref, name, at=tree), stdin="", env=env)
+        code, said = await spawned(
+            "sh", "-c", box_script(None, ref, name, at=tree), stdin="", env=public_git_env(str(tree.parent / ".empty"))
+        )
         if code:
             raise RuntimeError(f"public HTTPS checkout of {name} failed: {said.strip() or f'exit {code}'}")
         return tree
@@ -796,6 +801,12 @@ async def start_job(
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"]} | extra
 
 
+def work_head(state: State, task: Task) -> str | None:
+    work = state.subjects.get(task.needs.get("work") or "")
+    wrun = hosts.latest_run(state, work.id) if isinstance(work, Task) else None
+    return wrun.head if wrun else None
+
+
 def guard_stopped(state: State, run: Run) -> None:
     now = get() if (get := CURRENT.get()) is not None else state
     if why := reduce.stopped_msg(now.subjects, reduce.lane_of_run(now, run)):
@@ -897,6 +908,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         argv, lead = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
         want_trees = not sprite and profile.get("checkout") and not gate.exists()
         repo_name, ref = (sub.repo, sub.needs.get("ref")) if isinstance(sub, Task) else (None, None)
+        if node == "review" and isinstance(sub, Task) and (wh := work_head(state, sub)):
+            if repo_name or (sprite and PROFILES["hosts"].get("box_checkout")):
+                ref = wh
         trees = await checkouts(id, repo_name, ref) if want_trees else []
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
@@ -917,8 +931,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
                 await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
                 await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
-                if not baked:
-                    prep = f"[ -d {at}/.git ] || ({box_script(None, ref, repo_name)})"
+                if tree and (not baked or ref):
+                    script = box_script(None, ref, repo_name)
+                    prep = script if baked else f"[ -d {at}/.git ] || ({script})"
                     await output(*remote("step", head["host"]), "--", "sh", "-c", prep)
             extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
@@ -1161,7 +1176,8 @@ def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | N
         return None
     out = ending(result, exited["code"], size, exited.get("why"), stream)
     out |= {"context": spent(paid)["context"]} if result and paid else {}
-    out |= {"head": h} if out["outcome"] != "unstarted" and (h := exited.get("head")) else {}
+    if out["outcome"] != "unstarted":
+        out |= {k: v for k in ("head", "head_error") if (v := exited.get(k))}
     review = out["outcome"] == "ok" and (run.role == "review" or run.about.endswith(".review"))
     if review and stream and not drive.verdict_marked(out["result"]) and (picked := review_verdict(stream, size)):
         out["result"] = picked
@@ -1175,9 +1191,71 @@ async def cursor_paid(client: CursorCloud, head: Mapping[str, Any], rid: str | N
     return {"total_cost_usd": usd, "modelUsage": {model: mu | {"costUSD": usd}}, "session_id": aid, "scoped": scoped}
 
 
-async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any], run: Run, **kw: Any) -> Outcome:
+def cursor_branch(repo_name: str, git_meta: Any) -> tuple[str | None, str | None]:
+    if git_meta in (None, {}):
+        return None, None
+    if not isinstance(git_meta, Mapping) or (
+        (raw := git_meta.get("branches")) not in (None, []) and not isinstance(raw, list)
+    ):
+        return None, "malformed cursor git metadata"
+    if not raw:
+        return None, None
+    want, branches, others = hosts.repo_key(f"github.com/{repo_name}"), [], []
+    for entry in raw:
+        if not isinstance(entry, Mapping):
+            return None, "malformed cursor git.branches entry"
+        if not isinstance(rurl := entry.get("repoUrl"), str) or not rurl.strip():
+            return None, "ambiguous cursor git metadata: branch entry missing repoUrl"
+        if (key := hosts.repo_key(rurl)) != want:
+            others.append(key)
+            continue
+        if not isinstance(rb := entry.get("branch"), str) or not (b := rb.strip().removeprefix("refs/heads/")):
+            return None, f"cursor git metadata for {repo_name} missing branch"
+        bad = any(x in b for x in ("..", "@{", "~", "^")) or b.startswith(("/", "-", "refs/"))
+        if not hosts.VALID_REF.fullmatch(b) or bad or b.endswith(("/", ".", ".lock")):
+            return None, f"invalid cursor branch {rb!r} for {repo_name}"
+        branches.append(b)
+    if not branches:
+        return None, f"cursor pushed only to {', '.join(dict.fromkeys(others))}, not {repo_name}"
+    if len(uniq := list(dict.fromkeys(branches))) > 1:
+        return None, f"ambiguous cursor branches for {repo_name}: {', '.join(uniq)}"
+    return uniq[0], None
+
+
+async def cursor_head(repo_name: str, git_meta: Any) -> tuple[str | None, str | None]:
+    branch, err = cursor_branch(repo_name, git_meta)
+    if branch is None:
+        return None, err
+    ref, clone = f"refs/heads/{branch}", repo(repo_name).clone
+    base = (
+        ("-C", str(clone), "ls-remote", "--heads", "--", "origin")
+        if clone
+        else ("ls-remote", "--heads", "--", f"{PUBLIC_GIT}/{repo_name}.git")
+    )
+    env = (os.environ | {"GIT_TERMINAL_PROMPT": "0"}) if clone else public_git_env()
+    try:
+        code, said = await asyncio.wait_for(spawned("git", *base, ref, stdin="", env=env), 30.0)
+    except (OSError, TimeoutError, UnicodeError) as error:
+        return None, f"could not resolve {repo_name}@{branch}: {type(error).__name__}"
+    if code:
+        return None, f"could not resolve {repo_name}@{branch}: {' '.join(said.split())[:200] or f'exit {code}'}"
+    rows = [p for line in said.splitlines() if len(p := line.strip().split("\t", 1)) == 2 and p[1] == ref]
+    if not rows:
+        return None, f"cursor branch {branch} not found on {repo_name}"
+    if len(rows) > 1 or not SHA40.fullmatch(sha := rows[0][0].lower()):
+        return None, f"ambiguous remote ref {branch} on {repo_name}"
+    return sha, None
+
+
+async def cursor_settle(
+    client: CursorCloud, path: Path, head: Mapping[str, Any], run: Run, state: State | None = None, **kw: Any
+) -> Outcome:
     aid, rid, status, res = head["agent_id"], head.get("run_id"), kw.get("status"), kw.get("result")
-    if status is None or (res is None and status == "FINISHED"):
+    task = state.subjects.get(run.about) if state is not None else None
+    ok_work = isinstance(task, Task) and task.needs.get("node") == "work" and state is not None
+    head_repo = task.repo if ok_work and not reduce.task_stopped(state, run) else None
+    info: Mapping[str, Any] = {}
+    if status is None or (status == "FINISHED" and (res is None or (head_repo and kw.get("git") is None))):
         try:
             info = await client.status(aid, rid)
         except httpx.HTTPStatusError as err:
@@ -1191,11 +1269,18 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
         return done
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
     why = None if code is not None else (res or f"lost: cursor run {rid or aid} ended with status {status}")
+    git_meta = info.get("git") if kw.get("git") is None else kw["git"]
+    sha, head_err = await cursor_head(head_repo, git_meta) if head_repo and code == 0 else (None, None)
+    if head_err:
+        print(f"ccu: warning: {run.id}: {head_err}", file=sys.stderr, flush=True)
     rec = {"type": "result", "subtype": "success" if code == 0 else "error", "is_error": code != 0}
     rec |= {"result": res or why} | await cursor_paid(client, head, rid)
+    meta = {"head": sha} if sha else {"error": head_err} if head_err else {}
+    hline = f"{json.dumps({'type': 'ccu.head'} | meta)}\n" if meta else ""
     exit_line = json.dumps({"type": "ccu.exit", "code": code, "why": why}) if why else EXIT + f"{json.dumps(code)}}}"
-    write_private(path, json.dumps(rec) + "\n" + exit_line + "\n", "a")
-    return "run.ended", run.id, ending(rec, code, path.stat().st_size, why)
+    write_private(path, json.dumps(rec) + "\n" + hline + exit_line + "\n", "a")
+    extra = {"head": sha} if sha else {"head_error": head_err} if head_err else {}
+    return "run.ended", run.id, ending(rec, code, path.stat().st_size, why) | extra
 
 
 STEP_PROBE_TIMEOUT = 30.0
@@ -1376,7 +1461,7 @@ class BoxHost(Host):
 
 class CursorHost(Host):
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
-        return await cursor_settle(cursor_client(), stream, info[0], run, progress=info[4], found=info[2])
+        return await cursor_settle(cursor_client(), stream, info[0], run, state, progress=info[4], found=info[2])
 
     async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome | None:
         head, prog, last_id = info[0], info[4], info[7]
@@ -1427,6 +1512,7 @@ class CursorHost(Host):
                                     st = "ERROR" if kind == "error" else data.get("status", "FINISHED")
                                     err_txt = data.get("message") or data.get("code")
                                     term = {"status": st, "result": err_txt if kind == "error" else data.get("text")}
+                                    term |= {"git": data["git"]} if kind == "result" and "git" in data else {}
                                     break
                         finally:
                             if pending is not None:
@@ -1440,7 +1526,7 @@ class CursorHost(Host):
                 since, waited, delay = loop.time(), 0.0, 1.0
             reset = False
             try:
-                res = await cursor_settle(client, stream, head, run, **(term or {"progress": prog}))
+                res = await cursor_settle(client, stream, head, run, state, **(term or {"progress": prog}))
             except httpx.HTTPError as e:
                 st = e.response if isinstance(e, httpx.HTTPStatusError) else None
                 c = st.status_code if st is not None else 500
@@ -1600,8 +1686,8 @@ def inspect_stream(stream: Path) -> Spool:
     rev = list(reversed(events))
     result = next((e for e in rev if e.get("type") == "result"), None)
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
-    if exited and (at := next((e.get("head") for e in rev if e.get("type") == "ccu.head"), None)):
-        exited = {"head": at} | exited
+    if exited and (hd := next((e for e in rev if e.get("type") == "ccu.head"), None)):
+        exited = {k: v for k, v in (("head", hd.get("head")), ("head_error", hd.get("error"))) if v} | exited
     progress = next((s for s in map(summary, rev) if s), None)
     last_id = next((e["event_id"] for e in rev if e.get("event_id")), None)
     return head, skip, result, exited, progress, paid_map(events), len(raw), last_id

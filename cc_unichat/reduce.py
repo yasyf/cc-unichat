@@ -745,7 +745,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
-    state = state.put(replace(run, finished=event.at, context=data.get("context", run.context), head=data.get("head")))
+    head = None if outcome in ("stopped", "unstarted") else data.get("head")
+    state = state.put(replace(run, finished=event.at, context=data.get("context", run.context), head=head))
     match run.role:
         case "side":
             ask = state[run.about]

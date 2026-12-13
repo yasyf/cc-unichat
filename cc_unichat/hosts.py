@@ -180,7 +180,8 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
                     "run": last.id if last else None,
                     "result": last.result if last else src.why,
                 }
-                extra |= ({"repo": src.repo} if src.repo else {}) | ({"ref": r} if (r := src.needs.get("ref")) else {})
+                ref = (last.head if last else None) or src.needs.get("ref")
+                extra |= ({"repo": src.repo} if src.repo else {}) | ({"ref": ref} if ref else {})
                 if chks := [
                     {"id": c.needs.get("check_id", c.id), "outcome": c.outcome, "result": gate_result(state, c)}
                     | ({"repo": c.repo} if c.repo else {})
