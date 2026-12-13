@@ -907,6 +907,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             head["step"] = found["step"] or step
         elif not had_head:
             head = await claim_box(step)
+            guard_stopped(state, cur)
         if not gate.exists():
             write_private(stream, json.dumps(head) + "\n")
         if sprite:
