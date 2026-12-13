@@ -260,6 +260,9 @@ class Daemon:
         kind, subject, data = outcome
         if kind == "run.ended":
             data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+        elif kind == "run.alive" and "offset" in data:
+            if any(pid != id and e.data["run"] == subject for pid, e in self.log.pending("run.follow")):
+                data = {k: v for k, v in data.items() if k != "offset"}
         elif kind == "run.alive" and "offset" not in data and effect.kind == "run.check":
             r = self.state.subjects.get(subject)
             if isinstance(r, Run) and r.open and r.stream and not reduce.task_stopped(self.state, r):
