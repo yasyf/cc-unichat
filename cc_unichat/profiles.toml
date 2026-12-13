@@ -140,6 +140,8 @@ help = "reading and checks, no code"
 
 [role.review]
 model = "opus"
+checkout = true
+resume = false
 effort = "high"
 host = "local"
 help = "a challenge of a plan or diff"

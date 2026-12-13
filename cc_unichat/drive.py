@@ -13,7 +13,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from . import hosts, reduce
-from .hosts import BOX, JOB, PROFILES, gate_result, latest_run, parse_json, seq
+from .hosts import BOX, JOB, PROFILES, parse_json, seq
 from .model import OWNER, Ask, Event, Lane, Run, State, Subject, Task, until
 
 SCHEMA = json.loads(files(__package__).joinpath("drive.schema.json").read_text())
@@ -25,12 +25,6 @@ SPEC_KEYS = KIND_KEYS | frozenset(("kind", "after", "needs"))
 STARTED_KIND_KEYS = frozenset(("criteria", "checks", "verify"))
 STARTED_EDIT_KEYS = STARTED_KIND_KEYS | frozenset(("id", "priority"))
 DEFAULT_REWORK, DEAD = 2, frozenset(("stopped", "failed", "rejected"))
-ARTIFACT_KEYS = frozenset("path ref uri digest content text data files format media_type".split())
-FORBIDDEN_VERIFIER = frozenset(
-    "thought_trail reasoning chain_of_thought scratchpad transcript stream earlier_runs progress result session "
-    "brief ledger editorial instructions coordinator_notes notes events projection rulings lineage open tasks runs "
-    "deliverables advances pick words".split()
-)
 RUNTIME_NEEDS = ("reworks", "failures", "history", "fence_seq", "stale_upstreams", "yielded_run")
 MUTABLE_NEEDS = ("criteria", "pool_limit", "limits", "spec")
 Chk = Callable[..., bool]
@@ -85,10 +79,10 @@ def validate_schema(raw: Any, root: str, fallback: str) -> None:
         raise DriveError([schema_issue(raw, err, fallback) for err in errs])
 
 
-def walk(v: Any, skip: frozenset[str] = frozenset()) -> Any:
+def walk(v: Any) -> Any:
     if isinstance(v, Mapping):
-        return {str(k): walk(x, skip) for k, x in sorted(v.items(), key=lambda kv: str(kv[0])) if str(k) not in skip}
-    return [walk(x, skip) for x in v] if isinstance(v, list | tuple) else v
+        return {str(k): walk(x) for k, x in sorted(v.items(), key=lambda kv: str(kv[0]))}
+    return [walk(x) for x in v] if isinstance(v, list | tuple) else v
 
 
 def digest(v: Any) -> str:
@@ -114,25 +108,6 @@ def ask_works(subjects: Mapping[str, Subject], ask_id: str) -> list[Task]:
     return sorted(ws, key=lambda t: (t.needs.get("order", 0), seq(t.id), t.id))
 
 
-def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
-    """Build isolated reviewer input: artifact, criteria, and check results only."""
-    wid = review_task.needs.get("work") or ""
-    work, last = state.subjects.get(wid), latest_run(state, wid)
-    raw: Any = parse_json(s) or s if isinstance(s := last.result if last else None, str) else s
-    if isinstance(raw, Mapping):
-        raw = {str(k): walk(v, FORBIDDEN_VERIFIER) for k, v in raw.items() if str(k) in ARTIFACT_KEYS} or walk(
-            raw, FORBIDDEN_VERIFIER
-        )
-    chks = [
-        {"id": c.needs.get("check_id", c.id), "outcome": c.outcome, "result": gate_result(state, c)}
-        for c in (reduce.child_nodes(state, work) if isinstance(work, Task) else ())
-        if c.needs.get("node") == "check"
-    ]
-    fmt = {"passed": True, "criteria": {"<id>": {"passed": True, "evidence": "<concrete evidence>"}}}
-    crit = walk(review_task.needs.get("criteria") or [], FORBIDDEN_VERIFIER)
-    return {"artifact": raw, "criteria": crit, "verdict_format": fmt} | ({"checks": chks} if chks else {})
-
-
 def substantive(v: Any) -> bool:
     return bool((s := text(v)) and sum(any(c.isalnum() for c in w) for w in s.split()) >= 2)
 
@@ -140,52 +115,35 @@ def substantive(v: Any) -> bool:
 def evaluate_verdict(
     review_task: Task, data: Mapping[str, Any], body: str | None
 ) -> tuple[bool, str, list[dict[str, Any]]]:
-    """Validate structured independent reviewer verdict; never treat plain, malformed, or thin output as passing."""
+    """Validate reviewer pass/fail verdict with reasons; never treat plain, malformed, or thin output as passing."""
 
-    def row(cid: str, st: str, d: str) -> dict[str, Any]:
-        return {"id": cid, "kind": "review", "status": st, "detail": d}
+    def bad(status: str, detail: str) -> tuple[bool, str, list[dict[str, Any]]]:
+        return False, detail[:500], [{"id": "review", "kind": "review", "status": status, "detail": detail}]
 
     v = data.get("verdict") if isinstance(data.get("verdict"), Mapping) else None
     if v is None and "verdict" not in data and body:
         if len(blocks := VERDICT_RE.findall(body)) > 1:
-            msg = "ambiguous review output: multiple verdict blocks"
-            return False, msg, [row("review", "missing_evidence", msg)]
+            return bad("missing_evidence", "ambiguous review output: multiple verdict blocks")
         p = parse_json(blocks[0].strip() if blocks else body.strip())
-        v = p if isinstance(p.get("criteria"), Mapping) or "passed" in p else None
-    crit = review_task.needs.get("criteria") or ()
+        v = p if "verdict" in p else None
+    crit = ", ".join(c["id"] for c in review_task.needs.get("criteria") or ()) or "review"
     if not isinstance(v, Mapping):
-        base = f"missing verdict for {', '.join(c['id'] for c in crit) or 'review'}"
         excerpt = " ".join((body or "").split())[:200]
-        msg = f"{base}: {excerpt}" if excerpt else f"{base} (empty review output)"
-        return False, msg, [row("review", "missing_evidence", msg)]
-    fails, passed, raw_got = [], v.get("passed"), v.get("criteria")
-    if type(passed) is not bool:
-        fails.append(row("review", "missing_evidence", "missing boolean passed verdict"))
-    if raw_got is not None and not isinstance(raw_got, Mapping):
-        fails.append(row("review", "missing_evidence", "verdict criteria must be an object"))
-    got, summary = raw_got if isinstance(raw_got, Mapping) else {}, text(v.get("summary"))
-    need = {c["id"] for c in crit}
-    extras = [(str(k), e) for k, e in got.items() if str(k) not in need]
-    fallback = [("review", {"passed": passed, "evidence": summary or text(v.get("evidence"))})]
-    entries = (
-        [(c["id"], got.get(c["id"])) for c in crit] + extras
-        if crit
-        else extras or (fallback if type(passed) is bool else [])
-    )
-    for cid, e in entries:
-        ev = text(e.get("evidence")) if isinstance(e, Mapping) else None
-        if not isinstance(e, Mapping) or type(e.get("passed")) is not bool:
-            fails.append(row(cid, "missing_evidence", f"missing verdict for {cid}"))
-        elif not e["passed"]:
-            fails.append(row(cid, "failed", ev or "review rejected without evidence"))
-        elif not substantive(ev):
-            detail = f"thin evidence for {cid}: {ev}" if ev else f"missing evidence for {cid}"
-            fails.append(row(cid, "missing_evidence", detail))
-    if not fails and passed is False:
-        fails.append(row("review", "failed", summary or "review rejected"))
-    if not fails:
-        return True, summary or "review passed", []
-    return False, "; ".join(f"{f['id']} ({f['status']}): {f['detail']}" for f in fails)[:500], fails
+        base = f"missing verdict for {crit}"
+        return bad("missing_evidence", f"{base}: {excerpt}" if excerpt else f"{base} (empty review output)")
+    if type(v.get("verdict")) is not str or v["verdict"] not in ("pass", "fail"):
+        return bad("missing_evidence", f"invalid verdict {v.get('verdict')!r}")
+    raw = v.get("reasons")
+    reasons = [s for r in raw if (s := text(r))] if isinstance(raw, list) else []
+    if v["verdict"] == "fail":
+        if not reasons:
+            return bad("failed", "review failed without reasons")
+        fails = [{"id": "review", "kind": "review", "status": "failed", "detail": r} for r in reasons]
+        return False, "; ".join(reasons)[:500], fails
+    if not isinstance(raw, list) or not raw or len(reasons) != len(raw) or not all(substantive(r) for r in reasons):
+        detail = f"thin or missing reasons for {crit}: {raw!r}" if raw is not None else f"missing reasons for {crit}"
+        return bad("missing_evidence", detail)
+    return True, "; ".join(reasons)[:500], []
 
 
 def parse_items(raw_items: Sequence[Mapping[str, Any]], chk: Chk) -> list[tuple[str, Mapping[str, Any]]]:
@@ -236,8 +194,11 @@ def validate_fields(
     )
     review = None
     if want_rev and chk(rrole in PROFILES["role"] and rrole not in FORBIDDEN_REV, loc, f"invalid reviewer {rrole!r}"):
-        fp = digest(dict(role=rrole, criteria=unchecked, checks=[j["fp"] for j in jobs]))
-        review = dict(role=rrole, criteria=unchecked, fp=fp)
+        if rrole == "implement" and not partial:
+            report(hosts.valid_work(rrole, {"repo": repo}, local=local, roles=TASK_ROLES), "verify: ")
+        extra = {k: v for k, v in (("repo", repo), ("ref", ref)) if v}
+        fp = digest(dict(role=rrole, criteria=unchecked, checks=[j["fp"] for j in jobs]) | extra)
+        review = dict(role=rrole, criteria=unchecked, fp=fp) | extra
     mr = DEFAULT_REWORK if (v := eff.get("max_rework")) is None else int(v)
     bs = True if (v := eff.get("block_successors")) is None else v
     res = [r.strip() for r in eff.get("resources") or ()]
@@ -447,8 +408,12 @@ def plan_children(
         ex |= {"ref": c["ref"]} if c.get("ref") else {}
         desired.append((f"{work.id}.check.{c['id']}", JOB, f"Check {item}:{c['id']}: {c['command']}", c["repo"], ex))
     if rev := sp.get("review"):
-        rx = dict(node="review", criteria=[dict(c) for c in rev["criteria"]], fp=rev["fp"], isolated=True) | wlim
-        desired.append((f"{work.id}.review", rev["role"], f"Review {item} against criteria", None, rx))
+        crit = [dict(c) for c in rev["criteria"]]
+        lines = [f"- {c['id']}: {c['text']}" for c in crit]
+        head = f"Review {item} against criteria:\n" + "\n".join(lines) if lines else f"Review {item} result and checks."
+        fmt = 'End with one ```json:ccu-verdict block: {"verdict": "pass"|"fail", "reasons": ["<concrete evidence>"]}.'
+        rx = dict(node="review", criteria=crit, fp=rev["fp"]) | wlim | ({"ref": r} if (r := rev.get("ref")) else {})
+        desired.append((f"{work.id}.review", rev["role"], f"{head}\n\n{fmt}", rev.get("repo"), rx))
     steps, dirty, prev, wanted = [], False, work.id, {nid for nid, *_ in desired}
     for nid, role, brief, repo, ex in desired:
         cur = subjects.get(nid)
