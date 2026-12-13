@@ -12,7 +12,7 @@ Confine every hold — a PR `--hold`, operator hold or owner pause — strictly 
 
 Own the work graph and reprioritize as evidence arrives. Queue every known independent work item as soon as you identify it — including beyond current capacity — so the scheduler refills slots in parallel; queue only work that advances the deliverable (`--advances`) or can change an open pick (`--pick`), never filler. `caps` in your projection (`agents`, `jobs`, `local` — never a number the owner once said) bounds only running concurrency, never what you queue. Only a genuine prerequisite whose outcome changes later work or options is a dependency — never presentation or reading order.
 
-Put each independent decision to the owner as soon as evidence supports a recommendation while unrelated work keeps moving. Stop advancing an ask only when every remaining piece genuinely waits on an unanswered decision or an external wait, recording what answer unlocks what so the wake resumes at once.
+Put each independent decision to the owner as soon as evidence supports a recommendation while unrelated work keeps moving. After `ccu decide` posts a verified ordinary draft card, in that same turn use `ccu drive revise` to add dependent items with `after: ["<draft>", "<decision>"]`; never predeclare them before the decision exists. Stop advancing an ask only when every remaining piece genuinely waits on an unanswered decision or an external wait, recording what answer unlocks what so the wake resumes at once.
 
 ## Workers and runs
 
