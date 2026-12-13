@@ -42,7 +42,7 @@ One JSON file. [item.md](item.md) has every field.
 
 **A kind states the work and what a finished item rests on.** Name what one worker produces. Say what the work consists of, such as which sources are read in full and what is measured. Give criteria a reader can test against the result. A worker meets a kind that says "research X and recommend" with the easiest defensible answer.
 
-**Sort every criterion into a check or the verifier.** A check is a shell command graded by its exit status; it reads the worker's result as a file and, for code, runs at the worker's pushed head. The verifier is a second worker that sees the result and the unchecked criteria and none of the first worker's reasoning. Use a check wherever a command can decide, because a command costs no agent and its verdict is not an opinion. Any criterion left over is one you test by hand.
+**Sort every criterion into a check or the verifier.** A check is a shell command graded by its exit status; it reads the worker's result as a file and, for code, runs at the commit the worker's checkout ended on. The verifier is a second worker that sees the result and the unchecked criteria and none of the first worker's reasoning. Use a check wherever a command can decide, because a command costs no agent and its verdict is not an opinion. Any criterion left over is one you test by hand.
 
 **An edge means "cannot be correct without."** Reading order and importance are `priority`. An edge is wrong when the first generation is narrower than the worker limit while items wait.
 
