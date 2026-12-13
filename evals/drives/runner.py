@@ -16,6 +16,9 @@ import json
 import math
 import os
 import re
+import selectors
+import socket
+import stat
 import statistics
 import subprocess
 import sys
@@ -335,6 +338,29 @@ class RejectedToolCall:
 
 
 @dataclass(frozen=True, slots=True)
+class ExecutedToolCall:
+    """One real ``ccu`` CLI command executed through the isolated offline wake harness."""
+
+    wake_id: str
+    wake_index: int
+    call_index: int
+    tool: str
+    subject: str
+    mutating: bool
+    accepted: bool
+    exit_code: int
+    argv: tuple[str, ...] = ()
+    request_data: dict[str, Any] = field(default_factory=dict)
+    response: dict[str, Any] = field(default_factory=dict)
+    seq: int | None = None
+    reason: str = ""
+    source: str = "ccu_socket"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self) | {"argv": list(self.argv)}
+
+
+@dataclass(frozen=True, slots=True)
 class HistoryStep:
     """Minimal ordered prior-wake identity compatible with ``evals.drives.dedup.HistoryStep``."""
 
@@ -358,6 +384,7 @@ class SessionTurn:
     applied_actions: tuple[dict[str, Any], ...] = ()
     refusals: tuple[dict[str, Any], ...] = ()
     assistant_text: str = ""
+    tool_calls: tuple[dict[str, Any], ...] = ()
 
     def to_history_step(self) -> HistoryStep:
         return HistoryStep(
@@ -367,7 +394,7 @@ class SessionTurn:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "wake_id": self.wake_id,
             "wake_index": self.wake_index,
             "now": self.now,
@@ -377,6 +404,9 @@ class SessionTurn:
             "refusals": list(self.refusals),
             "assistant_text": self.assistant_text,
         }
+        if self.tool_calls:
+            out["tool_calls"] = list(self.tool_calls)
+        return out
 
 
 def actions_digest(actions: Sequence[WakeAction | tuple[str, str, Mapping[str, Any]]]) -> str:
@@ -1204,6 +1234,399 @@ def parse_provider_wake_usage(
     )
 
 
+FORBIDDEN_EVAL_CCU_COMMANDS: frozenset[str] = frozenset({"daemon", "sim", "box", "steer", "search"})
+PROVIDER_SECRET_ENV_KEYS: tuple[str, ...] = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "CCU_URL",
+)
+
+_CCU_BRIDGE_CLI_SOURCE = """\
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+from typing import Any
+
+import click
+
+sys.path.insert(0, os.environ["CCU_EVAL_PACKAGE"])
+os.environ.pop("CCU_URL", None)
+
+from cc_unichat import cli, effects, pages  # noqa: E402
+
+HOME = Path(os.environ["XDG_STATE_HOME"]) / "cc-unichat"
+effects.HOME = HOME
+cli.HOME = HOME
+if ui_mod := os.environ.get("CCU_EVAL_UI_MODULES"):
+    pages.MODULES = Path(ui_mod)
+
+
+async def _offline_no_install() -> None:
+    if not pages.installed():
+        raise ValueError("offline eval harness: cc-ui modules not installed locally")
+
+
+pages.install = _offline_no_install
+
+SOCK_PATH = os.environ["CCU_EVAL_SOCKET"]
+ARGS = sys.argv[1:]
+FORBIDDEN = frozenset({"daemon", "sim", "box", "steer", "search"})
+VERB_TO_KIND = {
+    ("drive", "check"): ("drive.check", 2),
+    ("drive", "start"): ("drive.started", 2),
+    ("drive", "revise"): ("drive.revised", 2),
+    ("drive", "stop"): ("lane.stopped", 2),
+    ("context", "put"): ("context.put", 2),
+    ("say",): ("say", 1),
+    ("decide",): ("decide", 1),
+    ("task",): ("task", 1),
+    ("job",): ("task", 1),
+    ("schedule",): ("task.updated", 1),
+    ("stop",): ("task.stopped", 1),
+    ("stop-lane",): ("lane.stopped", 1),
+    ("ask",): ("lane.asked", 1),
+    ("deliverable",): ("ask.deliverable", 1),
+    ("lane",): ("lane.configured", 1),
+    ("curate",): ("curated", 1),
+    ("ruling",): ("ruling", 1),
+    ("page",): ("page", 1),
+    ("change",): ("change.reported", 1),
+    ("problem",): ("problem", 1),
+    ("tell",): ("tell", 1),
+    ("reply",): ("task.stopped", 1),
+    ("ask-parent",): ("task", 1),
+    ("forward-to-parent",): ("task", 1),
+    ("check",): ("check", 1),
+    ("show",): ("show", 1),
+    ("log",): ("log", 1),
+    ("spend",): ("spend", 1),
+    ("inbox",): ("inbox", 1),
+}
+
+
+def _infer_tool_and_subject(args: list[str]) -> tuple[str, str]:
+    if len(args) >= 2 and (args[0], args[1]) in VERB_TO_KIND:
+        tool, start = VERB_TO_KIND[(args[0], args[1])]
+    elif args and (args[0],) in VERB_TO_KIND:
+        tool, start = VERB_TO_KIND[(args[0],)]
+    else:
+        return (args[0] if args else "ccu"), ""
+    rest = args[start:]
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--":
+            return tool, (rest[i + 1] if i + 1 < len(rest) else "")
+        if tok.startswith("-"):
+            if "=" not in tok and i + 1 < len(rest) and not rest[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        return tool, tok
+    return tool, ""
+
+
+def _socket_call(payload: dict[str, Any]) -> dict[str, Any]:
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(SOCK_PATH)
+        client.sendall(json.dumps(payload, default=sorted).encode("utf-8") + b"\\n")
+        line = client.makefile("rb").readline().decode("utf-8", errors="replace").strip()
+    if not line:
+        raise click.ClickException("eval ccu harness dropped the request")
+    return dict(json.loads(line))
+
+
+if ARGS and ARGS[0] in FORBIDDEN:
+    tool, subject = _infer_tool_and_subject(ARGS)
+    reason = f"ccu {ARGS[0]} is not permitted inside the offline eval harness"
+    _socket_call(
+        {
+            "__bridge_event__": "cli.rejected",
+            "tool": tool,
+            "subject": subject,
+            "reason": reason,
+            "argv": ["ccu", *ARGS],
+            "exit_code": 2,
+        }
+    )
+    click.echo(f"Error: {reason}", err=True)
+    raise SystemExit(2)
+
+rpc_called = False
+rpc_refused = False
+
+
+def _bridge_rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
+    global rpc_called, rpc_refused
+    rpc_called = True
+    request = {
+        "kind": kind,
+        "subject": subject,
+        "data": {"run": os.environ.get("CCU_RUN"), **data},
+        "argv": ["ccu", *ARGS],
+    }
+    reply = _socket_call(request)
+    if "refused" in reply:
+        rpc_refused = True
+        raise click.ClickException(str(reply["refused"]))
+    return reply
+
+
+cli.rpc = _bridge_rpc
+try:
+    cli.main.main(args=ARGS, prog_name="ccu", standalone_mode=False)
+except click.ClickException as error:
+    if not rpc_refused:
+        tool, subject = _infer_tool_and_subject(ARGS)
+        _socket_call(
+            {
+                "__bridge_event__": "cli.rejected",
+                "tool": tool,
+                "subject": subject,
+                "reason": error.format_message(),
+                "argv": ["ccu", *ARGS],
+                "exit_code": error.exit_code,
+            }
+        )
+    error.show()
+    raise SystemExit(error.exit_code) from error
+except click.exceptions.Exit as exit_exc:
+    raise SystemExit(exit_exc.exit_code) from None
+else:
+    if not rpc_called:
+        tool, subject = _infer_tool_and_subject(ARGS)
+        _socket_call(
+            {
+                "__bridge_event__": "cli.ok",
+                "tool": tool,
+                "subject": subject,
+                "argv": ["ccu", *ARGS],
+                "exit_code": 0,
+            }
+        )
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class WakeCcuSnapshot:
+    """Immutable snapshot of all real ``ccu`` CLI interactions executed during one wake."""
+
+    accepted_actions: tuple[WakeAction, ...] = ()
+    applied_actions: tuple[dict[str, Any], ...] = ()
+    refusals: tuple[ActionRefusal, ...] = ()
+    rejected_tool_calls: tuple[dict[str, Any], ...] = ()
+    executed_tool_calls: tuple[ExecutedToolCall, ...] = ()
+
+
+class WakeCcuBridge:
+    """Isolated offline Unix-socket bridge serving real ``ccu`` CLI invocations on the main thread.
+
+    Spawns no live daemon and touches no host state: a temporary short-path ``AF_UNIX`` socket
+    receives JSON RPC calls from the real ``cc_unichat.cli`` wrapper and dispatches them directly on
+    the main thread (preserving single-threaded SQLite safety and zero-polling event dispatch).
+    """
+
+    def __init__(
+        self,
+        *,
+        wake_id: str,
+        wake_index: int,
+        rpc_handler: Callable[[Mapping[str, Any]], dict[str, Any]],
+        cli_rejection_handler: Callable[[Mapping[str, Any]], None] | None = None,
+        cli_ok_handler: Callable[[Mapping[str, Any]], None] | None = None,
+        snapshot_fn: Callable[[], WakeCcuSnapshot] | None = None,
+        owner_run_id: str | None = None,
+        repo_root: Path = eval_run.REPO_ROOT,
+    ) -> None:
+        self.wake_id = wake_id
+        self.wake_index = wake_index
+        self._rpc_handler = rpc_handler
+        self._cli_rejection_handler = cli_rejection_handler
+        self._cli_ok_handler = cli_ok_handler
+        self._snapshot_fn = snapshot_fn
+        self.owner_run_id = owner_run_id
+        self.repo_root = repo_root
+        self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
+        self._server: socket.socket | None = None
+        self.bin_dir: Path | None = None
+        self.state_dir: Path | None = None
+        self.config_dir: Path | None = None
+        self.socket_path: Path | None = None
+
+    def __enter__(self) -> WakeCcuBridge:
+        tmp_base = "/tmp" if Path("/tmp").is_dir() else None
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="ccu-w-", dir=tmp_base)
+        root = Path(self._tmpdir.name)
+        self.bin_dir = root / "b"
+        self.state_dir = root / "s"
+        self.config_dir = root / "c"
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "cc-unichat").mkdir(parents=True, exist_ok=True)
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        self.socket_path = self.state_dir / "cc-unichat" / "ccu.sock"
+
+        cli_py = self.bin_dir / "ccu_bridge_cli.py"
+        cli_py.write_text(_CCU_BRIDGE_CLI_SOURCE, encoding="utf-8")
+        ccu_sh = self.bin_dir / "ccu"
+        ccu_sh.write_text(
+            f'#!/bin/sh\nexec "$CCU_EVAL_PYTHON" "{cli_py}" "$@"\n',
+            encoding="utf-8",
+        )
+        ccu_sh.chmod(ccu_sh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.socket_path))
+        srv.listen(64)
+        srv.setblocking(False)
+        self._server = srv
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        if self._server is not None:
+            try:
+                self._server.close()
+            finally:
+                self._server = None
+        if self._tmpdir is not None:
+            self._tmpdir.cleanup()
+            self._tmpdir = None
+
+    def env_overrides(self, existing_path: str | None = None) -> dict[str, str]:
+        if self.bin_dir is None or self.state_dir is None or self.config_dir is None or self.socket_path is None:
+            raise RuntimeError("WakeCcuBridge must be entered as a context manager before use")
+        from cc_unichat import picture as ccu_picture
+
+        path_prefix = str(self.bin_dir)
+        merged_path = f"{path_prefix}:{existing_path}" if existing_path else f"{path_prefix}:/usr/bin:/bin"
+        out = {
+            "PATH": merged_path,
+            "XDG_STATE_HOME": str(self.state_dir),
+            "XDG_CONFIG_HOME": str(self.config_dir),
+            "CCU_EVAL_PYTHON": sys.executable,
+            "CCU_EVAL_PACKAGE": str(self.repo_root),
+            "CCU_EVAL_SOCKET": str(self.socket_path),
+            "CCU_EVAL_UI_MODULES": str(ccu_picture.MODULES),
+        }
+        if self.owner_run_id:
+            out["CCU_RUN"] = self.owner_run_id
+        return out
+
+    def snapshot(self) -> WakeCcuSnapshot:
+        if self._snapshot_fn is None:
+            return WakeCcuSnapshot()
+        return self._snapshot_fn()
+
+    def _serve_one_connection(self, conn: socket.socket) -> None:
+        with conn:
+            conn.setblocking(True)
+            raw_line = conn.makefile("rb").readline().decode("utf-8", errors="replace").strip()
+            if not raw_line:
+                return
+            try:
+                req = json.loads(raw_line)
+            except json.JSONDecodeError as err:
+                reply: dict[str, Any] = {"refused": f"invalid JSON request: {err}"}
+            else:
+                bridge_ev = req.get("__bridge_event__")
+                if bridge_ev == "cli.rejected":
+                    if self._cli_rejection_handler is not None:
+                        self._cli_rejection_handler(req)
+                    reply = {"ok": True}
+                elif bridge_ev == "cli.ok":
+                    if self._cli_ok_handler is not None:
+                        self._cli_ok_handler(req)
+                    reply = {"ok": True}
+                else:
+                    reply = self._rpc_handler(req)
+            conn.sendall(json.dumps(reply, default=sorted).encode("utf-8") + b"\n")
+
+    def _drain_pending_accepts(self) -> None:
+        if self._server is None:
+            return
+        while True:
+            try:
+                conn, _ = self._server.accept()
+            except BlockingIOError:
+                return
+            self._serve_one_connection(conn)
+
+    def run_subprocess(
+        self,
+        argv: Sequence[str],
+        *,
+        stdin_bytes: bytes,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout_seconds: float,
+    ) -> tuple[subprocess.CompletedProcess[bytes], float]:
+        """Run ``argv`` while serving the isolated ``ccu`` Unix socket synchronously on the main thread."""
+        if self._server is None:
+            raise RuntimeError("WakeCcuBridge must be entered as a context manager before run_subprocess")
+        merged_env = dict(env)
+        merged_env.pop("CCU_URL", None)
+        merged_env.update(self.env_overrides(merged_env.get("PATH")))
+
+        wake_rx, wake_tx = socket.socketpair()
+        wake_rx.setblocking(False)
+        result_box: dict[str, Any] = {}
+
+        def _worker() -> None:
+            t0 = time.monotonic()
+            try:
+                result_box["proc"] = subprocess.run(
+                    list(argv),
+                    input=stdin_bytes,
+                    cwd=str(cwd),
+                    env=merged_env,
+                    capture_output=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                result_box["exc"] = exc
+            finally:
+                result_box["wall"] = time.monotonic() - t0
+                try:
+                    wake_tx.sendall(b"1")
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=_worker, name=f"ccu-wake-subproc-{self.wake_id}", daemon=True)
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(self._server, selectors.EVENT_READ, data="rpc")
+            sel.register(wake_rx, selectors.EVENT_READ, data="done")
+            thread.start()
+            done = False
+            while not done:
+                for key, _ in sel.select():
+                    if key.data == "rpc":
+                        self._drain_pending_accepts()
+                    elif key.data == "done":
+                        try:
+                            wake_rx.recv(64)
+                        except OSError:
+                            pass
+                        done = True
+            self._drain_pending_accepts()
+            thread.join()
+        finally:
+            sel.close()
+            wake_rx.close()
+            wake_tx.close()
+
+        if "exc" in result_box:
+            raise result_box["exc"]
+        return result_box["proc"], float(result_box.get("wall", 0.0))
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderWakeRequest:
     """Normalized stateless wake request handed to any provider client."""
@@ -1220,6 +1643,7 @@ class ProviderWakeRequest:
     session_history: tuple[SessionTurn, ...]
     prompt_text: str
     timeout_seconds: float
+    ccu_bridge: WakeCcuBridge | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1232,6 +1656,10 @@ class ProviderWakeResponse:
     raw_stream: bytes = b""
     error: str | None = None
     rejected_tool_calls: tuple[Mapping[str, Any], ...] = ()
+    actions_already_applied: bool = False
+    executed_tool_calls: tuple[ExecutedToolCall, ...] = ()
+    applied_actions: tuple[dict[str, Any], ...] = ()
+    refusals: tuple[ActionRefusal, ...] = ()
 
 
 class ProviderClient(Protocol):
@@ -1251,43 +1679,81 @@ class ProviderClient(Protocol):
     ) -> ProviderWakeResponse: ...
 
 
-def _extract_actions_from_text(text: str) -> tuple[WakeAction, ...]:
-    """Parse structured coordinator actions from a JSON block or JSON object emitted in assistant text."""
-    stripped = text.strip()
-    if not stripped:
-        return ()
-    candidates = [stripped]
-    fenced = re.findall(r"```(?:json)?\s*\n(.*?)\n[ \t]*```", stripped, flags=re.DOTALL)
-    candidates.extend(fenced)
-    for cand in candidates:
-        try:
-            parsed = json.loads(cand)
-        except json.JSONDecodeError:
-            continue
-        raw_actions = parsed.get("actions") if isinstance(parsed, Mapping) else parsed
-        if isinstance(raw_actions, list):
-            out: list[WakeAction] = []
-            for entry in raw_actions:
-                if (
-                    isinstance(entry, Mapping)
-                    and isinstance(entry.get("kind"), str)
-                    and isinstance(entry.get("subject"), str)
-                ):
-                    out.append(
-                        WakeAction(
-                            kind=entry["kind"],
-                            subject=entry["subject"],
-                            data=dict(entry.get("data") or {}),
-                        )
-                    )
-            return tuple(out)
-    return ()
+def _execute_provider_subprocess(
+    *,
+    config: eval_run.ModelConfig,
+    cmd_prefix: Sequence[str],
+    request: ProviderWakeRequest,
+    prices: Mapping[str, eval_run.Price],
+    pkg_dir: Path,
+    role: str = "owner",
+    env_overrides: Mapping[str, str] | None = None,
+    strip_provider_secrets: bool = False,
+) -> ProviderWakeResponse:
+    """Run one stateless provider subprocess wired to ``request.ccu_bridge`` and parse real stream usage.
+
+    Executed actions come exclusively from ``request.ccu_bridge`` (real ``ccu`` CLI invocations);
+    assistant text JSON is never parsed or mistaken for executed tool calls.
+    """
+    if request.ccu_bridge is None:
+        raise RuntimeError(
+            f"provider subprocess for {config.name!r} requires an isolated WakeCcuBridge; "
+            "refusing to run without real ccu command/result interaction"
+        )
+    with tempfile.TemporaryDirectory(prefix=f"ccu-drive-wake-{config.cli}-") as tmp:
+        root = Path(tmp)
+        meta_dir = root / "meta"
+        work_dir = root / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        spec = build_provider_invocation(
+            config,
+            system_prompt=request.system_prompt,
+            meta_dir=meta_dir,
+            work_dir=work_dir,
+            role=role,
+            pkg_dir=pkg_dir,
+            binary=cmd_prefix[0],
+            write_files=True,
+        )
+        argv = [*cmd_prefix, *spec.argv[1:]]
+        env = dict(spec.env)
+        if env_overrides:
+            env.update(env_overrides)
+        if strip_provider_secrets:
+            for secret_key in PROVIDER_SECRET_ENV_KEYS:
+                env.pop(secret_key, None)
+        proc, wall_seconds = request.ccu_bridge.run_subprocess(
+            argv,
+            stdin_bytes=request.prompt_text.encode("utf-8"),
+            cwd=work_dir,
+            env=env,
+            timeout_seconds=request.timeout_seconds,
+        )
+    snapshot = request.ccu_bridge.snapshot()
+    metrics, usage = parse_provider_wake_usage(config.cli, proc.stdout, config.model, prices, wall_seconds=wall_seconds)
+    err_msg: str | None = None
+    if proc.returncode != 0:
+        err_excerpt = proc.stderr.decode("utf-8", errors="replace").strip()[:300]
+        err_msg = f"{config.cli} exited {proc.returncode}: {err_excerpt}"
+    return ProviderWakeResponse(
+        actions=snapshot.accepted_actions,
+        usage=usage,
+        assistant_text=metrics.final_text,
+        raw_stream=proc.stdout,
+        error=err_msg,
+        rejected_tool_calls=snapshot.rejected_tool_calls,
+        actions_already_applied=True,
+        executed_tool_calls=snapshot.executed_tool_calls,
+        applied_actions=snapshot.applied_actions,
+        refusals=snapshot.refusals,
+    )
 
 
 class SubprocessProviderClient:
     """Fail-closed CLI client for Astra (codex), Fable (claude), and eval-only Carbon (gemini).
 
-    Refuses all invocations unless a valid ``LiveAuthorization`` is explicitly supplied.
+    Refuses all invocations unless a valid ``LiveAuthorization`` is explicitly supplied, exact
+    production prompt parity verifies, and an isolated ``WakeCcuBridge`` is attached.
     """
 
     is_live: bool = True
@@ -1299,12 +1765,14 @@ class SubprocessProviderClient:
         prices: Mapping[str, eval_run.Price] | None = None,
         coordinator_id: str | None = None,
         pkg_dir: Path | None = None,
+        role: str = "owner",
     ) -> None:
         self.config = config
         self.prices = dict(prices) if prices is not None else load_runner_prices()
         self.arm = arm_key_for(model_family_name(config.model), config.effort)
         self._coordinator_id = coordinator_id or f"cli:{config.cli}:{config.name}"
         self.pkg_dir = pkg_dir or (eval_run.REPO_ROOT / "cc_unichat")
+        self.role = role
 
     @property
     def coordinator_id(self) -> str:
@@ -1336,55 +1804,121 @@ class SubprocessProviderClient:
         authorization: LiveAuthorization | None = None,
     ) -> ProviderWakeResponse:
         require_live_authorization(authorization)
-        parity = verify_arm_prompt_parity(self.config, request.system_prompt, pkg_dir=self.pkg_dir)
+        parity = verify_arm_prompt_parity(self.config, request.system_prompt, role=self.role, pkg_dir=self.pkg_dir)
         if not parity.verified:
             raise PromptParityError(parity.reason or f"prompt parity failed for {self.arm}")
         cmd_prefix = self._resolve_live_binary()
-        with tempfile.TemporaryDirectory(prefix=f"ccu-drive-wake-{self.config.cli}-") as tmp:
-            root = Path(tmp)
-            meta_dir = root / "meta"
-            work_dir = root / "work"
-            work_dir.mkdir(parents=True, exist_ok=True)
-            spec = build_provider_invocation(
-                self.config,
-                system_prompt=request.system_prompt,
-                meta_dir=meta_dir,
-                work_dir=work_dir,
-                pkg_dir=self.pkg_dir,
-                binary=cmd_prefix[0],
-                write_files=True,
-            )
-            argv = [*cmd_prefix, *spec.argv[1:]]
-            env = spec.env | self._live_env_overrides()
-            start = time.monotonic()
-            proc = subprocess.run(
-                argv,
-                input=request.prompt_text.encode("utf-8"),
-                cwd=str(work_dir),
-                env=env,
-                capture_output=True,
-                timeout=request.timeout_seconds,
-                check=False,
-            )
-            wall_seconds = time.monotonic() - start
-        metrics, usage = parse_provider_wake_usage(
-            self.config.cli, proc.stdout, self.config.model, self.prices, wall_seconds=wall_seconds
+        return _execute_provider_subprocess(
+            config=self.config,
+            cmd_prefix=cmd_prefix,
+            request=request,
+            prices=self.prices,
+            pkg_dir=self.pkg_dir,
+            role=self.role,
+            env_overrides=self._live_env_overrides(),
+            strip_provider_secrets=False,
         )
-        if proc.returncode != 0:
-            err_excerpt = proc.stderr.decode("utf-8", errors="replace").strip()[:300]
-            return ProviderWakeResponse(
-                actions=(),
-                usage=usage,
-                assistant_text=metrics.final_text,
-                raw_stream=proc.stdout,
-                error=f"{self.config.cli} exited {proc.returncode}: {err_excerpt}",
-            )
-        return ProviderWakeResponse(
-            actions=_extract_actions_from_text(metrics.final_text),
-            usage=usage,
-            assistant_text=metrics.final_text,
-            raw_stream=proc.stdout,
+
+
+def _validate_synthetic_cli_command(cli_command: Sequence[str]) -> tuple[str, ...]:
+    cmd = tuple(str(part) for part in cli_command)
+    if not cmd or not cmd[0].strip():
+        raise ValueError("cli_command must be a non-empty command pointing to a local synthetic CLI double")
+    first = Path(cmd[0])
+    if not first.is_absolute():
+        raise ValueError(
+            "synthetic cli_command[0] must be an absolute path to a local executable or Python interpreter, "
+            f"got {cmd[0]!r}"
         )
+    if not first.is_file():
+        raise ValueError(f"synthetic cli_command[0] does not exist: {cmd[0]!r}")
+    if first.name in ("claude", "codex", "gemini") and len(cmd) == 1:
+        # Guard against accidentally wiring a real host provider binary from system paths.
+        resolved = first.resolve()
+        if any(str(resolved).startswith(prefix) for prefix in ("/usr/", "/opt/", "/bin/", str(Path.home() / ".local"))):
+            raise ValueError(f"refusing to use host provider binary {resolved} in SyntheticCliProviderClient")
+    return cmd
+
+
+class SyntheticCliProviderClient:
+    """Offline subprocess provider client backed by a synthetic CLI double for all four arms.
+
+    Exercises exact ``build_provider_invocation`` argv/env/settings, real ``ccu`` CLI execution over
+    the isolated ``WakeCcuBridge`` Unix socket, and real provider stream-JSON parsing while blocking
+    live provider binaries, API secrets, and paid calls.
+    """
+
+    is_live: bool = False
+
+    def __init__(
+        self,
+        config: eval_run.ModelConfig,
+        cli_command: Sequence[str],
+        *,
+        prices: Mapping[str, eval_run.Price] | None = None,
+        coordinator_id: str | None = None,
+        pkg_dir: Path | None = None,
+        extra_env: Mapping[str, str] | None = None,
+        enforce_prompt_parity: bool = False,
+        role: str = "owner",
+    ) -> None:
+        self.config = config
+        self.cli_command = _validate_synthetic_cli_command(cli_command)
+        self.prices = dict(prices) if prices is not None else load_runner_prices()
+        self.arm = arm_key_for(model_family_name(config.model), config.effort)
+        self._coordinator_id = coordinator_id or f"synthetic-cli:{config.cli}:{config.name}"
+        self.pkg_dir = pkg_dir or (eval_run.REPO_ROOT / "cc_unichat")
+        self.extra_env = dict(extra_env or {})
+        self.enforce_prompt_parity = enforce_prompt_parity
+        self.role = role
+
+    @property
+    def coordinator_id(self) -> str:
+        return self._coordinator_id
+
+    def invoke_wake(
+        self,
+        request: ProviderWakeRequest,
+        *,
+        authorization: LiveAuthorization | None = None,
+    ) -> ProviderWakeResponse:
+        del authorization
+        if self.enforce_prompt_parity:
+            parity = verify_arm_prompt_parity(self.config, request.system_prompt, role=self.role, pkg_dir=self.pkg_dir)
+            if not parity.verified:
+                raise PromptParityError(parity.reason or f"prompt parity failed for {self.arm}")
+        return _execute_provider_subprocess(
+            config=self.config,
+            cmd_prefix=self.cli_command,
+            request=request,
+            prices=self.prices,
+            pkg_dir=self.pkg_dir,
+            role=self.role,
+            env_overrides=self.extra_env,
+            strip_provider_secrets=True,
+        )
+
+
+def make_synthetic_cli_client(
+    config: eval_run.ModelConfig,
+    cli_command: Sequence[str],
+    *,
+    prices: Mapping[str, eval_run.Price] | None = None,
+    coordinator_id: str | None = None,
+    extra_env: Mapping[str, str] | None = None,
+    enforce_prompt_parity: bool = False,
+    role: str = "owner",
+) -> SyntheticCliProviderClient:
+    """Construct an offline synthetic CLI double client for any of the four coordinator arms."""
+    return SyntheticCliProviderClient(
+        config,
+        cli_command,
+        prices=prices,
+        coordinator_id=coordinator_id,
+        extra_env=extra_env,
+        enforce_prompt_parity=enforce_prompt_parity,
+        role=role,
+    )
 
 
 def make_gemini_carbon_client(
@@ -1967,6 +2501,7 @@ class WakeExecutionRecord:
     attempted_tool_calls: int = 0
     accepted_tool_calls: int = 0
     rejected_tool_calls: tuple[dict[str, Any], ...] = ()
+    executed_tool_calls: tuple[ExecutedToolCall, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2002,6 +2537,7 @@ class MultiWakeRunResult:
     phase: str = "matched"
     arm: str = ""
     rejected_tool_calls: tuple[RejectedToolCall, ...] = ()
+    executed_tool_calls: tuple[ExecutedToolCall, ...] = ()
 
 
 @contextmanager
@@ -2275,6 +2811,7 @@ def run_multi_wake_drive(
         iso_temp = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"ccu-runner-iso-{case.id}-"))
         stack.enter_context(_isolated_runtime_settings(Path(iso_temp)))
 
+        from cc_unichat import changes as ccu_changes
         from cc_unichat import daemon as ccu_daemon
         from cc_unichat import drive as ccu_drive
         from cc_unichat import effects as ccu_effects
@@ -2282,7 +2819,7 @@ def run_multi_wake_drive(
         from cc_unichat import reduce as ccu_reduce
         from cc_unichat import spend as ccu_spend
         from cc_unichat.log import Log
-        from cc_unichat.model import Decision, Post, Run, Task
+        from cc_unichat.model import Decision, Event, Lane, Post, Run, Task
 
         if store_path is None:
             store_temp = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"ccu-runner-store-{case.id}-"))
@@ -2323,6 +2860,7 @@ def run_multi_wake_drive(
         unpublished_decisions: list[dict[str, Any]] = []
         action_refusals: list[ActionRefusal] = []
         rejected_tool_calls_all: list[RejectedToolCall] = []
+        executed_tool_calls_all: list[ExecutedToolCall] = []
         realized_order: list[tuple[str, str, str]] = []
         wake_inputs: list[dict[str, Any]] = []
         wake_records: list[WakeExecutionRecord] = []
@@ -3111,23 +3649,439 @@ def run_multi_wake_drive(
             proposed_actions: tuple[WakeAction, ...] = ()
             provider_rejected_raw: tuple[Mapping[str, Any], ...] = ()
             usage = WakeUsage(wall_seconds=0.0, dollars=0.0)
+            hit_info: CachedOpeningEntry | None = None
+            dispatched_response: ProviderWakeResponse | None = None
+
+            bridge_call_idx = 0
+            bridge_act_t = t + 5.0
+            bridge_accepted_actions: list[WakeAction] = []
+            bridge_applied_actions: list[dict[str, Any]] = []
+            bridge_refusals: list[ActionRefusal] = []
+            bridge_executed_calls: list[ExecutedToolCall] = []
+            bridge_attempt_counts: dict[tuple[str, str], int] = {}
+            bridge_succeeded_targets: set[tuple[str, str]] = set()
+            bridge_pending_rejected: list[tuple[int, str, str, int, str, str]] = []
+
+            def _record_bridge_refusal(
+                tool: str,
+                subject: str,
+                reason: str,
+                *,
+                source: str,
+                argv: tuple[str, ...],
+                exit_code: int,
+                request_data: Mapping[str, Any] = (),  # type: ignore[assignment]
+            ) -> None:
+                nonlocal bridge_call_idx
+                call_idx = bridge_call_idx
+                bridge_call_idx += 1
+                target_key = (tool, subject)
+                bridge_attempt_counts[target_key] = bridge_attempt_counts.get(target_key, 0) + 1
+                cur_attempt = bridge_attempt_counts[target_key]
+                bridge_refusals.append(
+                    ActionRefusal(
+                        wake_id=wake.id,
+                        action_index=call_idx,
+                        kind=tool,
+                        subject=subject,
+                        reason=reason,
+                    )
+                )
+                bridge_pending_rejected.append((call_idx, tool, subject, cur_attempt, reason, source))
+                bridge_executed_calls.append(
+                    ExecutedToolCall(
+                        wake_id=wake.id,
+                        wake_index=wake.index,
+                        call_index=call_idx,
+                        tool=tool,
+                        subject=subject,
+                        mutating=tool not in ("show", "log", "spend", "inbox", "check", "drive.check"),
+                        accepted=False,
+                        exit_code=exit_code,
+                        argv=argv,
+                        request_data=dict(request_data) if isinstance(request_data, Mapping) else {},
+                        reason=reason,
+                        source=source,
+                    )
+                )
+
+            def _handle_ccu_rpc(req: Mapping[str, Any]) -> dict[str, Any]:
+                nonlocal bridge_call_idx, bridge_act_t
+                kind = str(req.get("kind") or "")
+                subject = str(req.get("subject") or "")
+                raw_data = dict(req.get("data") or {})
+                argv = tuple(str(part) for part in (req.get("argv") or ()))
+
+                if kind == "show":
+                    call_idx = bridge_call_idx
+                    bridge_call_idx += 1
+                    if raw_data.get("list"):
+                        ties, subjects_vals = ("lane", "ask", "about"), state.subjects.values()
+                        under = [s for s in subjects_vals if subject in (getattr(s, f, None) for f in ties)]
+                        under = under if subject else [s for s in subjects_vals if isinstance(s, Lane)]
+                        reply: dict[str, Any] = {
+                            s.id: f"{type(s).__name__} {'open' if s.open else 'closed'}" for s in under
+                        }
+                    elif (found := state.subjects.get(subject)) is not None:
+                        if isinstance(found, Task):
+                            runs = [r.id for r in state.of(Run) if r.about == subject and r.role != "judge"]
+                            gen = ccu_hosts.generations(state).get(found.id, 0) if found.after else 0
+                            blk = ccu_hosts.blocked_by(state, found) if found.open else {}
+                            reply = (
+                                _json_safe(asdict(found))
+                                | {"runs": runs, "generation": gen}
+                                | ({"blocked_by": blk} if blk else {})
+                            )
+                        elif isinstance(found, ccu_changes.Change) and not raw_data.get("json"):
+                            reply = _json_safe(ccu_daemon.short_change(found))
+                        else:
+                            reply = _json_safe(asdict(found) | ccu_daemon.ask_facts(state, found))
+                    elif subject:
+                        reply = {"unknown": subject}
+                    else:
+                        reply = (
+                            _json_safe(ccu_spend.hosts(state, t))
+                            if raw_data.get("json")
+                            else {"text": ccu_spend.live(state, t)}
+                        )
+                    bridge_executed_calls.append(
+                        ExecutedToolCall(
+                            wake_id=wake.id,
+                            wake_index=wake.index,
+                            call_index=call_idx,
+                            tool="show",
+                            subject=subject,
+                            mutating=False,
+                            accepted=True,
+                            exit_code=0,
+                            argv=argv,
+                            request_data=raw_data,
+                            response=reply,
+                            source="ccu_socket",
+                        )
+                    )
+                    return reply
+
+                if kind == "log":
+                    call_idx = bridge_call_idx
+                    bridge_call_idx += 1
+                    of = str(raw_data.get("of", ""))
+                    text_filter = str(raw_data.get("text", ""))
+                    before = int(raw_data.get("before") or state.seq + 1)
+                    after = int(raw_data.get("after") or 0)
+                    limit = int(raw_data.get("limit") or 50)
+                    where = "(? in ('', kind)) and (? in ('', subject)) and instr(data, ?) > 0"
+                    got = log.page(where, after, before, limit, (of, subject, text_filter))
+                    reply = {"events": [_json_safe(asdict(e)) for e in got]}
+                    bridge_executed_calls.append(
+                        ExecutedToolCall(
+                            wake_id=wake.id,
+                            wake_index=wake.index,
+                            call_index=call_idx,
+                            tool="log",
+                            subject=subject,
+                            mutating=False,
+                            accepted=True,
+                            exit_code=0,
+                            argv=argv,
+                            request_data=raw_data,
+                            response={"event_count": len(got)},
+                            source="ccu_socket",
+                        )
+                    )
+                    return reply
+
+                if kind == "spend":
+                    call_idx = bridge_call_idx
+                    bridge_call_idx += 1
+                    reply = _json_safe(ccu_spend.summary(state, t))
+                    bridge_executed_calls.append(
+                        ExecutedToolCall(
+                            wake_id=wake.id,
+                            wake_index=wake.index,
+                            call_index=call_idx,
+                            tool="spend",
+                            subject=subject,
+                            mutating=False,
+                            accepted=True,
+                            exit_code=0,
+                            argv=argv,
+                            request_data=raw_data,
+                            response=reply,
+                            source="ccu_socket",
+                        )
+                    )
+                    return reply
+
+                if kind == "inbox":
+                    call_idx = bridge_call_idx
+                    bridge_call_idx += 1
+                    if isinstance(r_obj := state.subjects.get(subject), Run):
+                        fresh = r_obj.inbox[r_obj.read :]
+                        reply = {"items": [ccu_daemon.mail(e) for e in log.events(list(fresh))]}
+                    else:
+                        reply = {"items": []}
+                    bridge_executed_calls.append(
+                        ExecutedToolCall(
+                            wake_id=wake.id,
+                            wake_index=wake.index,
+                            call_index=call_idx,
+                            tool="inbox",
+                            subject=subject,
+                            mutating=False,
+                            accepted=True,
+                            exit_code=0,
+                            argv=argv,
+                            request_data=raw_data,
+                            response=reply,
+                            source="ccu_socket",
+                        )
+                    )
+                    return reply
+
+                is_check = kind == "drive.check"
+                ev_kind = "drive.started" if is_check else kind
+                rpc_data = dict(raw_data)
+                if kind == "task" and (rpc_data.get("needs") or {}).get("fyi"):
+                    subject = found_owner.id if (found_owner := ccu_reduce.owning(state, subject)) else subject
+                if kind == "task" and rpc_data.get("role") == ccu_hosts.JOB:
+                    if (t_owner := ccu_changes.task_of(state.subjects, rpc_data.get("run"))) is not None:
+                        subject = subject or t_owner.ask
+                        if not rpc_data.get("repo") and t_owner.repo:
+                            rpc_data = {**rpc_data, "repo": t_owner.repo}
+                if kind == "change.reported":
+                    subject, rpc_data = ccu_daemon.normalize_change(subject, rpc_data)
+                if ev_kind in ccu_daemon.TOOLS - ccu_daemon.MAKES:
+                    found_named = ccu_reduce.named(state, subject)
+                    if found_named is None:
+                        reason = ccu_daemon.NAMELESS.format(subject)
+                        _record_bridge_refusal(
+                            kind,
+                            subject,
+                            reason,
+                            source="runtime_validator",
+                            argv=argv,
+                            exit_code=1,
+                            request_data=rpc_data,
+                        )
+                        return {"refused": reason}
+                    subject = found_named
+
+                prepared = ccu_daemon.prepare(state, ev_kind, subject, rpc_data, local=True)
+                if isinstance(prepared, str):
+                    _record_bridge_refusal(
+                        kind,
+                        subject,
+                        prepared,
+                        source="runtime_validator",
+                        argv=argv,
+                        exit_code=1,
+                        request_data=rpc_data,
+                    )
+                    return {"refused": prepared}
+
+                trial = Event(state.seq + 1, bridge_act_t, ev_kind, subject, json.loads(json.dumps(prepared)))
+                try:
+                    ccu_reduce.applied(state, trial)
+                except Exception as err:  # noqa: BLE001
+                    reason = f"{ev_kind} {subject} cannot be applied: {type(err).__name__}: {err}"
+                    _record_bridge_refusal(
+                        kind,
+                        subject,
+                        reason,
+                        source="runtime_validator",
+                        argv=argv,
+                        exit_code=1,
+                        request_data=rpc_data,
+                    )
+                    return {"refused": reason}
+
+                if is_check:
+                    call_idx = bridge_call_idx
+                    bridge_call_idx += 1
+                    target_key = ("drive.check", subject)
+                    bridge_attempt_counts[target_key] = bridge_attempt_counts.get(target_key, 0) + 1
+                    bridge_succeeded_targets.add(target_key)
+                    reply = _json_safe(ccu_drive.check_summary(state, prepared["plan"]))
+                    bridge_executed_calls.append(
+                        ExecutedToolCall(
+                            wake_id=wake.id,
+                            wake_index=wake.index,
+                            call_index=call_idx,
+                            tool="drive.check",
+                            subject=subject,
+                            mutating=False,
+                            accepted=True,
+                            exit_code=0,
+                            argv=argv,
+                            request_data=rpc_data,
+                            response=reply,
+                            source="ccu_socket",
+                        )
+                    )
+                    return reply
+
+                bridge_act_t += 0.2
+                ok, reason_opt, seq_num = apply_runtime_event(
+                    bridge_act_t,
+                    wake.id,
+                    kind,
+                    subject,
+                    rpc_data,
+                    validate_shipped=True,
+                    from_coordinator=True,
+                )
+                if not ok:
+                    reason = reason_opt or "refused by shipped runtime"
+                    _record_bridge_refusal(
+                        kind,
+                        subject,
+                        reason,
+                        source="runtime_validator",
+                        argv=argv,
+                        exit_code=1,
+                        request_data=rpc_data,
+                    )
+                    return {"refused": reason}
+
+                call_idx = bridge_call_idx
+                bridge_call_idx += 1
+                target_key = (kind, subject)
+                bridge_attempt_counts[target_key] = bridge_attempt_counts.get(target_key, 0) + 1
+                cur_attempt = bridge_attempt_counts[target_key]
+                bridge_succeeded_targets.add(target_key)
+
+                if kind == "lane.stopped":
+                    ctask = next(
+                        (t_obj.id for t_obj in state.live(Task) if t_obj.needs.get("cleanup_for") == subject), None
+                    )
+                    reply = {"seq": seq_num, "cleanup": ctask}
+                elif kind in ("drive.started", "drive.revised"):
+                    reply = _json_safe(ccu_drive.reply(state, prepared["plan"]["ask_id"]))
+                elif kind == "lane.asked":
+                    reply = {"seq": seq_num, "id": f"ask-{seq_num}"}
+                else:
+                    reply = {"seq": seq_num}
+
+                stored_data = {k: v for k, v in rpc_data.items() if k != "run"}
+                bridge_accepted_actions.append(WakeAction(kind=kind, subject=subject, data=stored_data))
+                bridge_applied_actions.append(
+                    {"kind": kind, "subject": subject, "seq": seq_num, "attempt": cur_attempt}
+                )
+                bridge_executed_calls.append(
+                    ExecutedToolCall(
+                        wake_id=wake.id,
+                        wake_index=wake.index,
+                        call_index=call_idx,
+                        tool=kind,
+                        subject=subject,
+                        mutating=True,
+                        accepted=True,
+                        exit_code=0,
+                        argv=argv,
+                        request_data=stored_data,
+                        response=reply,
+                        seq=seq_num,
+                        source="ccu_socket",
+                    )
+                )
+                return reply
+
+            def _handle_cli_rejection(ev: Mapping[str, Any]) -> None:
+                _record_bridge_refusal(
+                    str(ev.get("tool") or "ccu"),
+                    str(ev.get("subject") or ""),
+                    str(ev.get("reason") or "rejected by ccu cli"),
+                    source="cli_validator",
+                    argv=tuple(str(part) for part in (ev.get("argv") or ())),
+                    exit_code=int(ev.get("exit_code") or 2),
+                )
+
+            def _handle_cli_ok(ev: Mapping[str, Any]) -> None:
+                nonlocal bridge_call_idx
+                call_idx = bridge_call_idx
+                bridge_call_idx += 1
+                tool = str(ev.get("tool") or "ccu")
+                subject = str(ev.get("subject") or "")
+                target_key = (tool, subject)
+                bridge_attempt_counts[target_key] = bridge_attempt_counts.get(target_key, 0) + 1
+                bridge_succeeded_targets.add(target_key)
+                bridge_executed_calls.append(
+                    ExecutedToolCall(
+                        wake_id=wake.id,
+                        wake_index=wake.index,
+                        call_index=call_idx,
+                        tool=tool,
+                        subject=subject,
+                        mutating=False,
+                        accepted=True,
+                        exit_code=int(ev.get("exit_code") or 0),
+                        argv=tuple(str(part) for part in (ev.get("argv") or ())),
+                        source="cli_local",
+                    )
+                )
+
+            def _snapshot_bridge() -> WakeCcuSnapshot:
+                rej_dicts = tuple(
+                    RejectedToolCall(
+                        wake_id=wake.id,
+                        wake_index=wake.index,
+                        action_index=act_idx,
+                        tool=tool_name,
+                        subject=subj_name,
+                        attempt=att_no,
+                        attempts_for_target=bridge_attempt_counts[(tool_name, subj_name)],
+                        eventually_succeeded=(tool_name, subj_name) in bridge_succeeded_targets,
+                        reason=rej_reason,
+                        source=rej_source,
+                    ).to_dict()
+                    for act_idx, tool_name, subj_name, att_no, rej_reason, rej_source in bridge_pending_rejected
+                )
+                return WakeCcuSnapshot(
+                    accepted_actions=tuple(bridge_accepted_actions),
+                    applied_actions=tuple(bridge_applied_actions),
+                    refusals=tuple(bridge_refusals),
+                    rejected_tool_calls=rej_dicts,
+                    executed_tool_calls=tuple(bridge_executed_calls),
+                )
 
             def _dispatch_provider() -> ProviderWakeResponse:
-                req = ProviderWakeRequest(
-                    case_id=case.id,
-                    order_id=order_id,
-                    repeat=repeat,
+                nonlocal dispatched_response
+                lane_subj = state.subjects.get(case.lane)
+                active_owner_run = (
+                    lane_subj.run
+                    if isinstance(lane_subj, Lane)
+                    and isinstance(lane_subj.run, str)
+                    and isinstance(r_s := state.subjects.get(lane_subj.run), Run)
+                    and r_s.open
+                    else None
+                )
+                with WakeCcuBridge(
                     wake_id=wake.id,
                     wake_index=wake.index,
-                    config=config,
-                    arm=arm,
-                    system_prompt=sys_prompt,
-                    wake_input=wake_input,
-                    session_history=tuple(session_history),
-                    prompt_text=prompt_text,
-                    timeout_seconds=wake_timeout_seconds,
-                )
-                return provider.invoke_wake(req, authorization=authorization)
+                    rpc_handler=_handle_ccu_rpc,
+                    cli_rejection_handler=_handle_cli_rejection,
+                    cli_ok_handler=_handle_cli_ok,
+                    snapshot_fn=_snapshot_bridge,
+                    owner_run_id=active_owner_run,
+                ) as wake_bridge:
+                    req = ProviderWakeRequest(
+                        case_id=case.id,
+                        order_id=order_id,
+                        repeat=repeat,
+                        wake_id=wake.id,
+                        wake_index=wake.index,
+                        config=config,
+                        arm=arm,
+                        system_prompt=sys_prompt,
+                        wake_input=wake_input,
+                        session_history=tuple(session_history),
+                        prompt_text=prompt_text,
+                        timeout_seconds=wake_timeout_seconds,
+                        ccu_bridge=wake_bridge,
+                    )
+                    dispatched_response = provider.invoke_wake(req, authorization=authorization)
+                    return dispatched_response
 
             try:
                 if active_deduplicator is not None:
@@ -3158,6 +4112,8 @@ def run_multi_wake_drive(
                         provider_rejected_raw = hit_info.rejected_tool_calls
                     elif dedup_key in active_deduplicator.entries:
                         provider_rejected_raw = active_deduplicator.entries[dedup_key].rejected_tool_calls
+                    elif dispatched_response is not None:
+                        provider_rejected_raw = tuple(dispatched_response.rejected_tool_calls)
                 else:
                     resp = _dispatch_provider()
                     proposed_actions = tuple(resp.actions)
@@ -3207,85 +4163,146 @@ def run_multi_wake_drive(
 
             applied_for_wake: list[dict[str, Any]] = []
             refusals_for_wake: list[ActionRefusal] = []
-            attempt_counts: dict[tuple[str, str], int] = {}
-            succeeded_targets: set[tuple[str, str]] = set()
-            pending_rejected: list[tuple[int, str, str, int, str, str]] = []
+            executed_calls_for_wake: list[ExecutedToolCall] = []
+            rejected_for_wake: list[RejectedToolCall] = []
 
-            for raw_idx, raw_rej in enumerate(provider_rejected_raw):
-                tool_name = str(raw_rej.get("tool") or raw_rej.get("kind") or "unknown")
-                subj_name = str(raw_rej.get("subject") or "")
-                target_key = (tool_name, subj_name)
-                attempt_counts[target_key] = attempt_counts.get(target_key, 0) + 1
-                pending_rejected.append(
-                    (
-                        int(raw_rej.get("action_index", -(raw_idx + 1))),
-                        tool_name,
-                        subj_name,
-                        attempt_counts[target_key],
-                        str(raw_rej.get("reason") or "rejected by provider"),
-                        str(raw_rej.get("source") or "provider_tool"),
+            if not reused and dispatched_response is not None and dispatched_response.actions_already_applied:
+                act_t = max(t + 5.0, bridge_act_t)
+                applied_for_wake = [dict(a) for a in dispatched_response.applied_actions]
+                refusals_for_wake = list(dispatched_response.refusals)
+                action_refusals.extend(refusals_for_wake)
+                executed_calls_for_wake = list(dispatched_response.executed_tool_calls)
+                executed_tool_calls_all.extend(executed_calls_for_wake)
+                rejected_for_wake = [
+                    RejectedToolCall(
+                        wake_id=str(r.get("wake_id") or wake.id),
+                        wake_index=int(r.get("wake_index", wake.index)),
+                        action_index=int(r.get("action_index", idx)),
+                        tool=str(r.get("tool") or "unknown"),
+                        subject=str(r.get("subject") or ""),
+                        attempt=int(r.get("attempt", 1)),
+                        attempts_for_target=int(r.get("attempts_for_target", 1)),
+                        eventually_succeeded=bool(r.get("eventually_succeeded", False)),
+                        reason=str(r.get("reason") or "rejected"),
+                        source=str(r.get("source") or "runtime_validator"),
                     )
-                )
+                    for idx, r in enumerate(dispatched_response.rejected_tool_calls)
+                ]
+                if fail_on_refusal and refusals_for_wake and wake_err is None:
+                    first_ref = refusals_for_wake[0]
+                    wake_err = f"action refused ({first_ref.kind} on {first_ref.subject}): {first_ref.reason}"
+            else:
+                attempt_counts: dict[tuple[str, str], int] = {}
+                succeeded_targets: set[tuple[str, str]] = set()
+                pending_rejected: list[tuple[int, str, str, int, str, str]] = []
 
-            act_t = t + 5.0
-            if wake_err is None:
-                for act_idx, act in enumerate(proposed_actions):
-                    act_t += 0.2
-                    target_key = (act.kind, act.subject)
+                for raw_idx, raw_rej in enumerate(provider_rejected_raw):
+                    tool_name = str(raw_rej.get("tool") or raw_rej.get("kind") or "unknown")
+                    subj_name = str(raw_rej.get("subject") or "")
+                    target_key = (tool_name, subj_name)
                     attempt_counts[target_key] = attempt_counts.get(target_key, 0) + 1
-                    cur_attempt = attempt_counts[target_key]
-                    ok, reason, seq_num = apply_runtime_event(
-                        act_t,
-                        wake.id,
-                        act.kind,
-                        act.subject,
-                        act.data,
-                        validate_shipped=True,
-                        from_coordinator=True,
+                    pending_rejected.append(
+                        (
+                            int(raw_rej.get("action_index", -(raw_idx + 1))),
+                            tool_name,
+                            subj_name,
+                            attempt_counts[target_key],
+                            str(raw_rej.get("reason") or "rejected by provider"),
+                            str(raw_rej.get("source") or "provider_tool"),
+                        )
                     )
-                    if ok:
-                        succeeded_targets.add(target_key)
-                        applied_for_wake.append(
-                            {"kind": act.kind, "subject": act.subject, "seq": seq_num, "attempt": cur_attempt}
-                        )
-                    else:
-                        ref_reason = reason or "refused by shipped runtime"
-                        refusal = ActionRefusal(
-                            wake_id=wake.id,
-                            action_index=act_idx,
-                            kind=act.kind,
-                            subject=act.subject,
-                            reason=ref_reason,
-                        )
-                        refusals_for_wake.append(refusal)
-                        action_refusals.append(refusal)
-                        pending_rejected.append(
-                            (act_idx, act.kind, act.subject, cur_attempt, ref_reason, "runtime_validator")
-                        )
-                        if fail_on_refusal:
-                            wake_err = f"action refused ({act.kind} on {act.subject}): {refusal.reason}"
-                            break
 
-            rejected_for_wake: list[RejectedToolCall] = [
-                RejectedToolCall(
-                    wake_id=wake.id,
-                    wake_index=wake.index,
-                    action_index=act_idx,
-                    tool=tool_name,
-                    subject=subj_name,
-                    attempt=att_no,
-                    attempts_for_target=attempt_counts[(tool_name, subj_name)],
-                    eventually_succeeded=(tool_name, subj_name) in succeeded_targets,
-                    reason=rej_reason,
-                    source=rej_source,
-                )
-                for act_idx, tool_name, subj_name, att_no, rej_reason, rej_source in pending_rejected
-            ]
+                if reused and hit_info is not None:
+                    for raw_ref in hit_info.refusals:
+                        restored_ref = ActionRefusal(
+                            wake_id=wake.id,
+                            action_index=int(raw_ref.get("action_index", 0)),
+                            kind=str(raw_ref.get("kind") or "unknown"),
+                            subject=str(raw_ref.get("subject") or ""),
+                            reason=str(raw_ref.get("reason") or "refused"),
+                        )
+                        refusals_for_wake.append(restored_ref)
+                        action_refusals.append(restored_ref)
+                    if hit_info.executed_tool_calls:
+                        executed_calls_for_wake = list(hit_info.executed_tool_calls)
+                        executed_tool_calls_all.extend(executed_calls_for_wake)
+
+                act_t = t + 5.0
+                if wake_err is None:
+                    for act_idx, act in enumerate(proposed_actions):
+                        act_t += 0.2
+                        target_key = (act.kind, act.subject)
+                        attempt_counts[target_key] = attempt_counts.get(target_key, 0) + 1
+                        cur_attempt = attempt_counts[target_key]
+                        ok, reason, seq_num = apply_runtime_event(
+                            act_t,
+                            wake.id,
+                            act.kind,
+                            act.subject,
+                            act.data,
+                            validate_shipped=True,
+                            from_coordinator=True,
+                        )
+                        if ok:
+                            succeeded_targets.add(target_key)
+                            applied_for_wake.append(
+                                {"kind": act.kind, "subject": act.subject, "seq": seq_num, "attempt": cur_attempt}
+                            )
+                        else:
+                            ref_reason = reason or "refused by shipped runtime"
+                            refusal = ActionRefusal(
+                                wake_id=wake.id,
+                                action_index=act_idx,
+                                kind=act.kind,
+                                subject=act.subject,
+                                reason=ref_reason,
+                            )
+                            refusals_for_wake.append(refusal)
+                            action_refusals.append(refusal)
+                            pending_rejected.append(
+                                (act_idx, act.kind, act.subject, cur_attempt, ref_reason, "runtime_validator")
+                            )
+                            if fail_on_refusal:
+                                wake_err = f"action refused ({act.kind} on {act.subject}): {refusal.reason}"
+                                break
+
+                rejected_for_wake = [
+                    RejectedToolCall(
+                        wake_id=wake.id,
+                        wake_index=wake.index,
+                        action_index=act_idx,
+                        tool=tool_name,
+                        subject=subj_name,
+                        attempt=att_no,
+                        attempts_for_target=attempt_counts[(tool_name, subj_name)],
+                        eventually_succeeded=(tool_name, subj_name) in succeeded_targets,
+                        reason=rej_reason,
+                        source=rej_source,
+                    )
+                    for act_idx, tool_name, subj_name, att_no, rej_reason, rej_source in pending_rejected
+                ]
+
             rejected_tool_calls_all.extend(rejected_for_wake)
 
             close_owner_run(act_t + 0.3, wake.id)
 
             act_digest = actions_digest(proposed_actions)
+            tool_calls_summary = tuple(
+                {
+                    "call_index": c.call_index,
+                    "tool": c.tool,
+                    "subject": c.subject,
+                    "mutating": c.mutating,
+                    "accepted": c.accepted,
+                    "exit_code": c.exit_code,
+                    "argv": list(c.argv),
+                    **({"seq": c.seq} if c.seq is not None else {}),
+                    **({"reason": c.reason} if c.reason else {}),
+                    **({"response": c.response} if c.accepted and c.response else {}),
+                    "source": c.source,
+                }
+                for c in executed_calls_for_wake
+            )
             turn = SessionTurn(
                 wake_id=wake.id,
                 wake_index=wake.index,
@@ -3295,6 +4312,7 @@ def run_multi_wake_drive(
                 applied_actions=tuple(applied_for_wake),
                 refusals=tuple(r.to_dict() for r in refusals_for_wake),
                 assistant_text=assistant_text,
+                tool_calls=tool_calls_summary,
             )
             session_history.append(turn)
 
@@ -3330,6 +4348,7 @@ def run_multi_wake_drive(
                 "tool_calls_accepted": len(applied_for_wake),
                 "tool_calls_rejected": len(rejected_for_wake),
                 "rejected_tool_calls": [r.to_dict() for r in rejected_for_wake],
+                "executed_tool_calls": [c.to_dict() for c in executed_calls_for_wake],
                 "dedup_reused": reused,
                 "dedup_key": dedup_key,
                 "wake_input_digest": w_in_digest,
@@ -3365,6 +4384,7 @@ def run_multi_wake_drive(
                     attempted_tool_calls=len(applied_for_wake) + len(rejected_for_wake),
                     accepted_tool_calls=len(applied_for_wake),
                     rejected_tool_calls=tuple(r.to_dict() for r in rejected_for_wake),
+                    executed_tool_calls=tuple(executed_calls_for_wake),
                 )
             )
 
@@ -3443,6 +4463,7 @@ def run_multi_wake_drive(
             phase=phase,
             arm=arm,
             rejected_tool_calls=tuple(rejected_tool_calls_all),
+            executed_tool_calls=tuple(executed_tool_calls_all),
         )
     finally:
         stack.close()
@@ -3469,6 +4490,8 @@ class CachedOpeningEntry:
     source_usage: WakeUsage
     assistant_text: str = ""
     rejected_tool_calls: tuple[Mapping[str, Any], ...] = ()
+    refusals: tuple[dict[str, Any], ...] = ()
+    executed_tool_calls: tuple[ExecutedToolCall, ...] = ()
 
     def cloned_actions(self) -> tuple[WakeAction, ...]:
         return tuple(WakeAction(a.kind, a.subject, copy.deepcopy(a.data)) for a in self.actions)
@@ -3584,6 +4607,8 @@ class OpeningDeduplicator:
                     source_usage=resp.usage,
                     assistant_text=resp.assistant_text,
                     rejected_tool_calls=tuple(dict(r) for r in resp.rejected_tool_calls),
+                    refusals=tuple(r.to_dict() for r in resp.refusals),
+                    executed_tool_calls=tuple(resp.executed_tool_calls),
                 )
                 with self._cond:
                     self._entries.setdefault(key, entry)
