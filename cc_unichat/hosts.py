@@ -54,7 +54,7 @@ def valid_work(
             (effort is not None, "job cannot set effort"),
         ]
     else:
-        allowed = PROFILES["role"] if roles is None else roles
+        allowed = sorted((PROFILES["role"].keys() | {JOB}) if roles is None else roles)
         if not isinstance(role, str) or role not in allowed:
             return [f"unknown role {role}: expected one of {', '.join(allowed)}"]
         bad = [k for k in ("command", "host", "ref") if opts.get(k) is not None]

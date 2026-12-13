@@ -6758,3 +6758,121 @@ async def test_drive_events_canonicalize_subject_to_lane_across_all_target_alias
         if d2.timer:
             d2.timer.cancel()
         d2.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_validation_dedup_daemon_absent_check_unknown_kind_single_kind_error_job_listed_and_noop_revise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    monkeypatch.delenv("CCU_RUN", raising=False)
+
+    # 1. Daemon absent: ccu drive check TARGET FILE fails cleanly with no traceback, TARGET first.
+    jpath = tmp_path / "d.json"
+    jpath.write_text(json.dumps({"deliverable": "D", "items": [{"id": "a", "worker": "builder", "brief": "A"}]}))
+    res = CliRunner().invoke(cli.main, ["drive", "check", "lane-a", str(jpath)])
+    assert res.exit_code == 1
+    assert res.exception is None or isinstance(res.exception, SystemExit)
+    assert "Traceback" not in res.output and "daemon is not reachable" in res.output
+    for sub in ("check", "start", "revise"):
+        assert cli.drive_group.commands[sub].params[0].name == "target"
+
+    # 2. Unknown kind reports ONLY unknown kind (no spurious "missing worker role").
+    with pytest.raises(drive.DriveError) as unk_exc:
+        drive.compile_drive({"deliverable": "D", "items": [{"id": "a", "kind": "ghost", "brief": "Uses unknown kind"}]})
+    assert unk_exc.value.issues == (("a", "schema", "unknown kind 'ghost'"),)
+    assert not any("missing worker role" in m for _, _, m in unk_exc.value.issues)
+
+    # 3. Kind error reported ONCE (not repeated on items using it), and unknown worker role lists job.
+    with pytest.raises(drive.DriveError) as kind_exc:
+        drive.compile_drive(
+            {
+                "deliverable": "D",
+                "kinds": {"bad": {"worker": "bogus"}},
+                "items": [
+                    {"id": "a", "kind": "bad", "brief": "A"},
+                    {"id": "b", "kind": "bad", "brief": "B"},
+                    {"id": "c", "kind": "bad", "brief": "C"},
+                ],
+            }
+        )
+    assert len(kind_exc.value.issues) == 1
+    loc, code, msg = kind_exc.value.issues[0]
+    assert (loc, code) == ("kinds.bad", "schema")
+    assert "unknown role bogus: expected one of " in msg and "job" in msg
+
+    with pytest.raises(drive.DriveError) as null_kind_exc:
+        drive.compile_drive(
+            {
+                "deliverable": "D",
+                "kinds": {"empty": {"worker": None}},
+                "items": [{"id": "a", "kind": "empty", "brief": "A"}, {"id": "b", "kind": "empty", "brief": "B"}],
+            }
+        )
+    assert null_kind_exc.value.issues == (("kinds.empty", "schema", "kind must have at least one non-null field"),)
+
+    # Item-level unknown role also lists job.
+    with pytest.raises(drive.DriveError) as item_role_exc:
+        drive.compile_drive({"deliverable": "D", "items": [{"id": "a", "worker": "bogus", "brief": "A"}]})
+    assert len(item_role_exc.value.issues) == 1 and "job" in item_role_exc.value.issues[0][2]
+
+    # 4. Identical revise appends NO event across deliverable/items/limits/kinds; atomic refusal stands.
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    db = tmp_path / "noop_rev.db"
+    d = Daemon(Log(db), execs, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 1, "job_caps": 10})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        defn = {
+            "deliverable": "No-op revise check",
+            "limits": {"workers": 2},
+            "kinds": {"res": {"worker": "research"}},
+            "items": [
+                {"id": "a", "kind": "res", "brief": "Started A", "priority": 5},
+                {"id": "b", "worker": "builder", "brief": "Queued B", "after": ["a"], "priority": 1},
+                {"id": "c", "worker": "builder", "brief": "Queued C", "priority": 0},
+            ],
+        }
+        st = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        ask_id = st["ask"]
+        seq0, evs0 = d.state.seq, len(d.log.events())
+
+        for identical in (
+            {"deliverable": "No-op revise check"},
+            {"limits": {"workers": 2}},
+            {"kinds": {"res": {"worker": "research"}}},
+            {"items": [{"id": "a", "priority": 5, "brief": "Started A"}]},
+            {"items": [{"id": "b", "after": ["a"], "priority": 1, "worker": "builder", "brief": "Queued B"}]},
+            {"items": [{"id": "c", "priority": 0}]},
+        ):
+            rep = d.answer({"kind": "drive.revised", "subject": ask_id, "data": {"revise": identical}})
+            assert rep == {"seq": seq0, "ask": ask_id, "tasks": st["tasks"]}
+            assert d.state.seq == seq0 and len(d.log.events()) == evs0
+
+        # Started brief/worker/after edits and removal remain atomically refused alongside valid sibling edits.
+        for bad in (
+            {"items": [{"id": "b", "priority": 9}, {"id": "a", "brief": "Mutated"}]},
+            {"items": [{"id": "b", "priority": 9}, {"id": "a", "worker": "find"}]},
+            {"items": [{"id": "b", "priority": 9}, {"id": "a", "after": ["c"]}]},
+            {"drop": ["a"], "items": [{"id": "b", "priority": 9}]},
+        ):
+            ref = d.answer({"kind": "drive.revised", "subject": ask_id, "data": {"revise": bad}})
+            assert "refused" in ref and "(started)" in ref["refused"]
+            assert d.state[st["tasks"]["b"]].priority == 1
+            assert d.state.seq == seq0 and len(d.log.events()) == evs0
+
+        # Scheduling order preserves generation before priority.
+        d.submit("run.ended", live_run(d.state, st["tasks"]["a"]), {"outcome": "ok", "result": "done"})
+        assert live_run(d.state, st["tasks"]["b"])  # gen 1 beats gen 0 even with higher priority on c
+    finally:
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()

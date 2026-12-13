@@ -171,7 +171,7 @@ def validate_fields(
         r_eff = role or (JOB if any(eff.get(k) is not None for k in ("command", "host", "ref")) else "builder")
         opts = dict(eff) | ({"command": "ok"} if partial and r_eff == JOB and eff.get("command") is None else {})
         opts |= {"repo": "a/b"} if partial and r_eff == "implement" and repo is None else {}
-        report(hosts.valid_work(r_eff, opts, local=local, roles=TASK_ROLES))
+        report(hosts.valid_work(r_eff, opts, local=local, roles=TASK_ROLES | {JOB}))
 
     crit = [
         {"id": f"c{i}", "text": e["text"].strip()} | ({"check": e["check"].strip()} if "check" in e else {})
@@ -197,7 +197,7 @@ def validate_fields(
     review = None
     if want_rev and chk(rrole in TASK_ROLES, loc, f"invalid reviewer {rrole!r}"):
         if rrole == "implement" and not partial:
-            report(hosts.valid_work(rrole, {"repo": repo}, local=local, roles=TASK_ROLES), "verify: ")
+            chk(isinstance(repo, str) and bool(repo.strip()), loc, "verify: --role implement needs --repo")
         extra = {k: v for k, v in (("repo", repo), ("ref", ref)) if v}
         fp = digest(dict(role=rrole, criteria=unchecked, checks=[j["fp"] for j in jobs]) | extra)
         review = dict(role=rrole, criteria=unchecked, fp=fp) | extra
@@ -208,8 +208,8 @@ def validate_fields(
 
 def merge_kinds(
     base: Mapping[str, Mapping[str, Any]], raw_kinds: Mapping[str, Any], chk: Chk, *, local: bool = True
-) -> tuple[dict[str, dict[str, Any]], set[str]]:
-    kinds, deleted = {k: dict(v) for k, v in base.items()}, set()
+) -> tuple[dict[str, dict[str, Any]], set[str], set[str]]:
+    kinds, deleted, bad = {k: dict(v) for k, v in base.items()}, set(), set()
     for name, spec in raw_kinds.items():
         loc = f"kinds.{name}"
         if spec is None:
@@ -219,9 +219,17 @@ def merge_kinds(
         else:
             merged = {k: v for k, v in (kinds.get(name, {}) | spec).items() if v is not None}
             if chk(name in kinds or bool(merged), loc, "kind must have at least one non-null field"):
-                validate_fields(merged, loc, chk, local=local, partial=True)
+                sub, sub_chk = checker()
+                validate_fields(merged, loc, sub_chk, local=local, partial=True)
+                for i, c, m in sub:
+                    chk(False, i, m, c)
+                if sub:
+                    bad.add(name)
                 kinds[name] = merged
-    return kinds, deleted
+            else:
+                bad.add(name)
+                kinds[name] = {}
+    return kinds, deleted, bad
 
 
 def compile_drive(
@@ -239,7 +247,9 @@ def compile_drive(
     issues, chk = checker()
     deliverable = raw["deliverable"].strip()
     limits = {k: int(v) for k, v in raw.get("limits", {}).items()}
-    kmap = kinds if kinds is not None else merge_kinds({}, raw.get("kinds") or {}, chk, local=local)[0]
+    kmap, _, bad_kinds = (
+        (kinds, set(), set()) if kinds is not None else merge_kinds({}, raw.get("kinds") or {}, chk, local=local)
+    )
     entries, own_prefix = parse_items(raw["items"], chk), f"task-{base_seq}." if base_seq else ""
     subs, ex_map = subjects or {}, existing or {}
     gates = {i: work_gate(w) for i, w in ex_map.items() if w.outcome in DEAD}
@@ -272,12 +282,13 @@ def compile_drive(
                 deps_i.append(d)
         brief, kname = e["brief"].strip(), e.get("kind")
         kspec = kmap.get(kname) if kname is not None else None
-        chk(kname is None or kspec is not None, iid, f"unknown kind {kname!r}")
-        eff = dict(kspec or ()) | {k: e[k] for k in e.keys() & KIND_KEYS}
+        missing_kind, bad_kind = kname is not None and kspec is None, kname in bad_kinds
+        chk(not missing_kind, iid, f"unknown kind {kname!r}")
+        eff = ({} if bad_kind else dict(kspec or ())) | {k: e[k] for k in e.keys() & KIND_KEYS}
         user_needs = dict(e.get("needs") or {})
         if "eta" in user_needs and not math.isfinite(user_needs["eta"]):
             chk(False, iid, "bad eta")
-        kf = validate_fields(eff, iid, chk, local=local)
+        kf = validate_fields(eff, iid, chk, local=local, partial=missing_kind or bad_kind)
         role, cjobs, rev = kf["role"], kf["checks"], kf["review"]
         wid, lw = f"task-{base_seq}.{iid}", ex_map.get(iid)
         want_kids = (*(f"{wid}.check.{c['id']}" for c in cjobs), *((f"{wid}.review",) * bool(rev)))
@@ -529,12 +540,11 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
         fail(ask.id, "schema", f"{ask.id} has no drive; use ccu drive start")
 
     issues, chk = checker()
-    new_kinds, deleted_kinds = merge_kinds(ask.kinds, raw.get("kinds") or {}, chk, local=local)
+    new_kinds, deleted_kinds, _ = merge_kinds(ask.kinds, raw.get("kinds") or {}, chk, local=local)
 
     base_state = State(subjects=subjects)
     runs = [r for r in base_state.of(Run) if r.role != "judge"]
     started_about = {r.about for r in runs if r.held is None or r.started or r.finished}
-    held_about = {r.about for r in runs if r.open and r.held}
     running = active_runs(base_state)
     by_dep: dict[str, list[str]] = {}
     for t in base_state.of(Task):
@@ -632,7 +642,7 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
                     for tid in hit
                 ]
                 chk(False, iid, f"cannot edit item {iid!r}: affects running successor(s) {', '.join(names)}", "running")
-        if (iid not in started and work.id in held_about) or ns.subjects != base_state.subjects:
+        if ns.subjects != base_state.subjects:
             changed.append(pack_item(sp))
     if issues:
         raise DriveError(issues)

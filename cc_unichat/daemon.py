@@ -405,6 +405,8 @@ class Daemon:
             return {"refused": f"{ev_kind} {subject} cannot be applied: {detail}"}
         if check:
             return drive.check_summary(self.state, ev_data["plan"])
+        if kind == "drive.revised" and "ledger" not in ev_data and ev_data["plan"].keys() <= {"lane_id", "ask_id"}:
+            return drive.reply(self.state, ev_data["plan"]["ask_id"])
         state = self.append(kind, subject, ev_data, None, None)
         if kind == "lane.stopped":
             ctask = next((t.id for t in state.live(Task) if t.needs.get("cleanup_for") == subject), None)

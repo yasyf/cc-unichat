@@ -90,14 +90,17 @@ class Eta(click.ParamType):
 
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
     request = {"kind": kind, "subject": subject, "data": {"run": os.environ.get("CCU_RUN"), **data}}
-    if url := os.environ.get("CCU_URL"):
-        r = httpx.post(f"{url.rstrip('/')}/ccu", json=request, timeout=30.0)
-        line = (r if r.status_code == 403 else r.raise_for_status()).text.strip()
-    else:
-        with socket.socket(socket.AF_UNIX) as client:
-            client.connect(str(HOME / "ccu.sock"))
-            client.sendall(json.dumps(request).encode() + b"\n")
-            line = client.makefile().readline().strip()
+    try:
+        if url := os.environ.get("CCU_URL"):
+            r = httpx.post(f"{url.rstrip('/')}/ccu", json=request, timeout=30.0)
+            line = (r if r.status_code == 403 else r.raise_for_status()).text.strip()
+        else:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(HOME / "ccu.sock"))
+                client.sendall(json.dumps(request).encode() + b"\n")
+                line = client.makefile().readline().strip()
+    except (OSError, httpx.HTTPError) as error:
+        raise click.ClickException(f"ccu daemon is not reachable: {error}") from None
     if not line:
         raise click.ClickException("daemon dropped the request")
     if "refused" in (reply := json.loads(line)):
