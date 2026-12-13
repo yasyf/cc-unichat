@@ -1312,11 +1312,23 @@ VERB_TO_KIND = {
 
 def _infer_tool_and_subject(args: list[str]) -> tuple[str, str]:
     if len(args) >= 2 and (args[0], args[1]) in VERB_TO_KIND:
-        tool, start = VERB_TO_KIND[(args[0], args[1])]
+        cmd_words = (args[0], args[1])
+        tool, start = VERB_TO_KIND[cmd_words]
     elif args and (args[0],) in VERB_TO_KIND:
-        tool, start = VERB_TO_KIND[(args[0],)]
+        cmd_words = (args[0],)
+        tool, start = VERB_TO_KIND[cmd_words]
     else:
         return (args[0] if args else "ccu"), ""
+    cmd: Any = cli.main
+    for word in cmd_words:
+        if isinstance(cmd, click.Group) and word in cmd.commands:
+            cmd = cmd.commands[word]
+    flag_opts = {
+        opt
+        for param in getattr(cmd, "params", ())
+        if isinstance(param, click.Option) and param.is_flag
+        for opt in (*param.opts, *param.secondary_opts)
+    }
     rest = args[start:]
     i = 0
     while i < len(rest):
@@ -1324,7 +1336,9 @@ def _infer_tool_and_subject(args: list[str]) -> tuple[str, str]:
         if tok == "--":
             return tool, (rest[i + 1] if i + 1 < len(rest) else "")
         if tok.startswith("-"):
-            if "=" not in tok and i + 1 < len(rest) and not rest[i + 1].startswith("-"):
+            if tok in flag_opts or "=" in tok:
+                i += 1
+            elif i + 1 < len(rest) and not rest[i + 1].startswith("-"):
                 i += 2
             else:
                 i += 1
@@ -1722,13 +1736,30 @@ def _execute_provider_subprocess(
         if strip_provider_secrets:
             for secret_key in PROVIDER_SECRET_ENV_KEYS:
                 env.pop(secret_key, None)
-        proc, wall_seconds = request.ccu_bridge.run_subprocess(
-            argv,
-            stdin_bytes=request.prompt_text.encode("utf-8"),
-            cwd=work_dir,
-            env=env,
-            timeout_seconds=request.timeout_seconds,
-        )
+        t_start = time.monotonic()
+        try:
+            proc, wall_seconds = request.ccu_bridge.run_subprocess(
+                argv,
+                stdin_bytes=request.prompt_text.encode("utf-8"),
+                cwd=work_dir,
+                env=env,
+                timeout_seconds=request.timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            wall_seconds = time.monotonic() - t_start
+            snapshot = request.ccu_bridge.snapshot()
+            return ProviderWakeResponse(
+                actions=snapshot.accepted_actions,
+                usage=WakeUsage(wall_seconds=round(wall_seconds, 6), dollars=None, usage_source="unreported"),
+                assistant_text="",
+                raw_stream=b"",
+                error=f"{config.cli} timed out after {request.timeout_seconds}s",
+                rejected_tool_calls=snapshot.rejected_tool_calls,
+                actions_already_applied=True,
+                executed_tool_calls=snapshot.executed_tool_calls,
+                applied_actions=snapshot.applied_actions,
+                refusals=snapshot.refusals,
+            )
     snapshot = request.ccu_bridge.snapshot()
     metrics, usage = parse_provider_wake_usage(config.cli, proc.stdout, config.model, prices, wall_seconds=wall_seconds)
     err_msg: str | None = None
