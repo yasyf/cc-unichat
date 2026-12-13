@@ -9,13 +9,14 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import time
 import tomllib
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -6396,3 +6397,310 @@ async def test_stream_append_restart_reattach_and_closed_preserve_existing_files
         replay_stream.with_suffix(".pid"),
     ):
         assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600, sidecar.name
+
+
+async def cleanup_pid(path: Path) -> None:
+    if not (pid := run.read_pid(path)):
+        return
+    with suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGTERM)
+    await until_true(lambda: not run.living(pid))
+
+
+def synthetic_stray_cmd(pid_file: Path, *, spam: bool = False) -> str:
+    py = shlex.quote(sys.executable)
+    body = f"import os, pathlib, time; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); " + (
+        "end = time.monotonic() + 10; exec('while time.monotonic() < end: print(\"spam\", flush=True)')"
+        if spam
+        else "time.sleep(10)"
+    )
+    return f"{py} -c {shlex.quote(body)}"
+
+
+async def test_local_job_finishes_without_waiting_on_stray_child_holding_output_pipe(
+    fakes: Path, tmp_path: Path
+) -> None:
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+    ask = Ask(id="ask-1", wait=OWNER, words="stray pipe", source="C1/1", lane="lane-a")
+
+    async def run_local_job(eid: str, cmd: str) -> tuple[Outcome, Path, float]:
+        tid, rid = f"task-{eid}", f"run-{eid}"
+        task = Task(
+            id=tid,
+            wait=OWNER,
+            ask="ask-1",
+            lane="lane-a",
+            brief=eid,
+            role=run.JOB,
+            needs={"command": cmd, "host": "local"},
+        )
+        job_run = Run(id=rid, wait=OWNER, about=tid, lane="lane-a", role=run.JOB)
+        state = State().put(lane, ask, task, job_run)
+        eff = Effect("run.start", {"run": rid, "about": tid, "role": run.JOB, "lane": "lane-a"})
+        t0 = time.monotonic()
+        with permissive_umask():
+            sk, _, sd = await run.start(eid, eff, state)
+        assert sk == "run.started" and sd["host"] == "local"
+        live = replace(job_run, stream=sd["stream"], pid=sd["pid"], host="local")
+        outcome = await follow_ended(f"{eid}.f", live, state, timeout=4.0)
+        return outcome, Path(sd["stream"]), time.monotonic() - t0
+
+    # 1. Subshell killed by trap leaves an orphaned child inheriting stdout/stderr (exit 0 + partial final line).
+    orphan_pid = tmp_path / "orphan.pid"
+    orphan_cmd = (
+        "echo before-stdout; echo before-stderr >&2; "
+        f"({synthetic_stray_cmd(orphan_pid)}; :) & sub=$!; "
+        f"while [ ! -s {shlex.quote(str(orphan_pid))} ]; do :; done; "
+        'kill "$sub" 2>/dev/null || true; wait "$sub" 2>/dev/null || true; '
+        "echo after-line; printf 'final-no-nl'"
+    )
+    try:
+        (kind, _, data), stream, elapsed = await run_local_job("jp-ok", orphan_cmd)
+        assert kind == "run.ended" and data["outcome"] == "ok" and elapsed < 4.0
+        assert data["result"] == "before-stdout\nbefore-stderr\nafter-line\nfinal-no-nl"
+        events = [json.loads(line) for line in stream.read_text().splitlines()]
+        results = [e for e in events if e.get("type") == "result"]
+        exits = [e for e in events if e.get("type") == "ccu.exit"]
+        outs = [e["text"] for e in events if e.get("type") == "job.out"]
+        assert len(results) == 1 and results[0]["exit"] == 0 and not results[0]["is_error"]
+        assert len(exits) == 1 and exits[0]["code"] == 0
+        assert outs == ["before-stdout", "before-stderr", "after-line", "final-no-nl"]
+        for sidecar in (stream, stream.with_suffix(".in"), stream.with_suffix(".log"), stream.with_suffix(".pid")):
+            assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600, sidecar.name
+        # JOB_PY does not blanket-kill an unproved silent child; the test cleans its synthetic fixture cleanly.
+        assert (pid := run.read_pid(orphan_pid)) is not None and run.living(pid)
+    finally:
+        await cleanup_pid(orphan_pid)
+    assert not run.living(run.read_pid(orphan_pid))
+
+    # 2. Non-zero exit code and complete output preserved once when a background child inherits the pipe.
+    fail_pid = tmp_path / "fail.pid"
+    fail_cmd = (
+        "echo failing-output; "
+        f"{synthetic_stray_cmd(fail_pid)} & "
+        f"while [ ! -s {shlex.quote(str(fail_pid))} ]; do :; done; "
+        "echo real-exit; exit 7"
+    )
+    try:
+        (fk, _, fd), fstream, felapsed = await run_local_job("jp-fail", fail_cmd)
+        assert fk == "run.ended" and fd["outcome"] == "failed" and felapsed < 4.0
+        assert fd["result"] == "failing-output\nreal-exit\n"
+        fevents = [json.loads(line) for line in fstream.read_text().splitlines()]
+        fresults = [e for e in fevents if e.get("type") == "result"]
+        fexits = [e for e in fevents if e.get("type") == "ccu.exit"]
+        assert len(fresults) == 1 and fresults[0]["exit"] == 7 and fresults[0]["is_error"]
+        assert len(fexits) == 1 and fexits[0]["code"] == 7
+    finally:
+        await cleanup_pid(fail_pid)
+    assert not run.living(run.read_pid(fail_pid))
+
+    # 3. Large (>pipe buffer) output before exit with a stray child is streamed completely and preserves the tail.
+    big_pid = tmp_path / "big.pid"
+    py = shlex.quote(sys.executable)
+    big_cmd = (
+        f"{synthetic_stray_cmd(big_pid)} & "
+        f"while [ ! -s {shlex.quote(str(big_pid))} ]; do :; done; "
+        f"""{py} -c 'print(("x" * 99 + "\\n") * 2000 + "tail-marker-200k", end="")'"""
+    )
+    try:
+        (bk, _, bd), bstream, belapsed = await run_local_job("jp-big", big_cmd)
+        assert bk == "run.ended" and bd["outcome"] == "ok" and belapsed < 4.0
+        assert bd["result"].endswith("tail-marker-200k") and len(bd["result"]) == 32000
+        bevents = [json.loads(line) for line in bstream.read_text().splitlines()]
+        assert len([e for e in bevents if e.get("type") == "result"]) == 1
+        assert len([e for e in bevents if e.get("type") == "job.out"]) == 2001
+    finally:
+        await cleanup_pid(big_pid)
+    assert not run.living(run.read_pid(big_pid))
+
+    # 4. A stray child continuously spamming stdout after shell exit cannot pin post-exit drain and exits on SIGPIPE.
+    spam_pid = tmp_path / "spam.pid"
+    spam_cmd = (
+        "echo shell-done; "
+        f"{synthetic_stray_cmd(spam_pid, spam=True)} & "
+        f"while [ ! -s {shlex.quote(str(spam_pid))} ]; do :; done; "
+        "exit 0"
+    )
+    try:
+        (sk, _, sd), sstream, selapsed = await run_local_job("jp-spam", spam_cmd)
+        assert sk == "run.ended" and sd["outcome"] == "ok" and selapsed < 4.0
+        sevents = [json.loads(line) for line in sstream.read_text().splitlines()]
+        sresults = [e for e in sevents if e.get("type") == "result"]
+        assert len(sresults) == 1 and sresults[0]["exit"] == 0
+        assert any(e.get("type") == "job.out" and e.get("text") == "shell-done" for e in sevents)
+        await until_true(lambda: not run.living(run.read_pid(spam_pid)))
+    finally:
+        await cleanup_pid(spam_pid)
+
+
+async def test_local_job_cancellation_stop_and_restart_replay_leave_no_leftover(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_git = shutil.which("git")
+    assert real_git is not None
+    bare, seed, clone = tmp_path / "bare.git", tmp_path / "seed", tmp_path / "clone"
+    subprocess.run([real_git, "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    subprocess.run([real_git, "clone", "-q", str(bare), str(seed)], check=True)
+    subprocess.run([real_git, "-C", str(seed), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run([real_git, "-C", str(seed), "config", "user.name", "Test"], check=True)
+    (seed / "f.txt").write_text("hi\n")
+    subprocess.run([real_git, "-C", str(seed), "add", "f.txt"], check=True)
+    subprocess.run([real_git, "-C", str(seed), "commit", "-q", "-m", "init"], check=True)
+    subprocess.run([real_git, "-C", str(seed), "push", "-q", "origin", "HEAD:main"], check=True)
+    subprocess.run([real_git, "clone", "-q", str(bare), str(clone)], check=True)
+    monkeypatch.setitem(REPOS, "o/jobdemo", Repo("o/jobdemo", {}, clone))
+
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+    ask = Ask(id="ask-1", wait=OWNER, words="stop and restart", source="C1/1", lane="lane-a")
+
+    # Part A: Stop cancels the local job, cleans its worktree and job-owned children, emits no result, keeps 0600.
+    shell_pid_file, child_pid_file = tmp_path / "shell.pid", tmp_path / "child.pid"
+    py = shlex.quote(sys.executable)
+    stop_cmd = (
+        f"echo $$ > {shlex.quote(str(shell_pid_file))}; "
+        f"{synthetic_stray_cmd(child_pid_file)} & "
+        f"exec {py} -c 'import time; time.sleep(20)'"
+    )
+    stop_task = Task(
+        id="task-stop",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="stop me",
+        role=run.JOB,
+        repo="o/jobdemo",
+        needs={"command": stop_cmd, "host": "local"},
+    )
+    stop_run = Run(id="run-stop", wait=OWNER, about="task-stop", lane="lane-a", role=run.JOB)
+    state = State().put(lane, ask, stop_task, stop_run)
+    stop_eff = Effect("run.start", {"run": "run-stop", "about": "task-stop", "role": run.JOB, "lane": "lane-a"})
+    try:
+        with permissive_umask():
+            sk, _, sd = await run.start("stop-1", stop_eff, state)
+        assert sk == "run.started" and sd["host"] == "local"
+        stream = Path(sd["stream"])
+        await until_true(
+            lambda: stream.with_suffix(".pid").exists() and shell_pid_file.exists() and child_pid_file.exists()
+        )
+        assert await run.ours(sd["pid"], stream)
+        stopped_task = replace(stop_task, wait=None, outcome="stopped", why="operator cancelled")
+        live_run = replace(stop_run, stream=str(stream), pid=sd["pid"], host="local")
+        stop_state = State().put(lane, ask, stopped_task, live_run)
+        with permissive_umask():
+            ek, _, ed = await run.stop("stop-2", Effect("run.stop", {"run": "run-stop"}), stop_state)
+        assert ek == "run.ended" and ed["outcome"] == "stopped" and "operator cancelled" in ed["result"]
+        await until_true(
+            lambda: (
+                not run.living(sd["pid"])
+                and not run.living(run.read_pid(shell_pid_file))
+                and not run.living(run.read_pid(child_pid_file))
+            )
+        )
+        await until_true(lambda: not (run.HOME / "checkouts" / "stop-1").exists())
+        events = [json.loads(line) for line in stream.read_text().splitlines()]
+        assert not any(e.get("type") == "result" for e in events)
+        assert any(e.get("type") == "ccu.exit" and e.get("code") is None for e in events)
+        for sidecar in (stream, stream.with_suffix(".in"), stream.with_suffix(".log"), stream.with_suffix(".pid")):
+            assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600, sidecar.name
+    finally:
+        await cleanup_pid(child_pid_file)
+        await cleanup_pid(shell_pid_file)
+
+    # Part B: Restart/check settles a detached local job that exited with a stray child; start replay is idempotent.
+    restart_pid = tmp_path / "restart.pid"
+    restart_cmd = (
+        "echo offline-final; "
+        f"{synthetic_stray_cmd(restart_pid)} & "
+        f"while [ ! -s {shlex.quote(str(restart_pid))} ]; do :; done; "
+        "exit 0"
+    )
+    r_task = Task(
+        id="task-rst",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="restart job",
+        role=run.JOB,
+        needs={"command": restart_cmd, "host": "local"},
+    )
+    r_run = Run(id="run-rst", wait=OWNER, about="task-rst", lane="lane-a", role=run.JOB)
+    r_state = State().put(lane, ask, r_task, r_run)
+    r_eff = Effect("run.start", {"run": "run-rst", "about": "task-rst", "role": run.JOB, "lane": "lane-a"})
+    try:
+        with permissive_umask():
+            rk, _, rd = await run.start("rst-1", r_eff, r_state)
+        assert rk == "run.started"
+        rstream = Path(rd["stream"])
+        await until_true(lambda: rstream.with_suffix(".pid").exists() and "ccu.exit" in rstream.read_text())
+        before = rstream.read_bytes()
+        checked_run = replace(r_run, stream=str(rstream), pid=rd["pid"], host="local")
+        ck, _, cd = await run.check("rst-2", Effect("run.check", {"run": "run-rst"}), r_state.put(checked_run))
+        assert ck == "run.ended" and cd["outcome"] == "ok" and cd["result"] == "offline-final\n"
+        with permissive_umask():
+            again = await run.start("rst-1", r_eff, r_state)
+        assert again == ("run.started", "run-rst", {"stream": str(rstream), "pid": rd["pid"], "host": "local"})
+        assert rstream.read_bytes() == before
+        assert stat.S_IMODE(rstream.stat().st_mode) == 0o600
+        revents = [json.loads(line) for line in rstream.read_text().splitlines()]
+        assert len([e for e in revents if e.get("type") == "result"]) == 1
+    finally:
+        await cleanup_pid(restart_pid)
+    assert not run.living(run.read_pid(restart_pid))
+
+
+async def test_local_check_job_preserves_ccu_result_handoff_and_cleanup_with_stray_child(
+    fakes: Path, tmp_path: Path
+) -> None:
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+    ask = Ask(id="ask-1", wait=OWNER, words="check handoff", source="C1/1", lane="lane-a")
+    reply = "Verdict line 1 $(id) 'q' \"dq\"\nVerdict line 2"
+    work_task = Task(
+        id="task-w", wait=None, ask="ask-1", lane="lane-a", brief="work", role="builder", outcome="ok", why=reply
+    )
+    work_run = Run(
+        id="run-w", wait=None, about="task-w", lane="lane-a", role="builder", outcome="ok", result=reply, finished=1.0
+    )
+    res_path_file, mode_file, stray_pid = tmp_path / "res.path", tmp_path / "res.mode", tmp_path / "chk.pid"
+    probe = (
+        f"{shlex.quote(sys.executable)} -c "
+        + shlex.quote(
+            "import os, pathlib, stat; "
+            'p = pathlib.Path(os.environ["CCU_RESULT"]); '
+            f"pathlib.Path({str(res_path_file)!r}).write_text(str(p)); "
+            f"pathlib.Path({str(mode_file)!r}).write_text(oct(stat.S_IMODE(p.stat().st_mode))); "
+            'print("checked:" + p.read_text(), end="")'
+        )
+        + f"; {synthetic_stray_cmd(stray_pid)} & "
+        + f"while [ ! -s {shlex.quote(str(stray_pid))} ]; do :; done; exit 0"
+    )
+    chk_task = Task(
+        id="task-c",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="check work",
+        role=run.JOB,
+        needs={"node": "check", "work": "task-w", "command": probe, "host": "local"},
+    )
+    chk_run = Run(id="run-c", wait=OWNER, about="task-c", lane="lane-a", role=run.JOB)
+    state = State().put(lane, ask, work_task, work_run, chk_task, chk_run)
+    eff = Effect("run.start", {"run": "run-c", "about": "task-c", "role": run.JOB, "lane": "lane-a"})
+    try:
+        t0 = time.monotonic()
+        with permissive_umask():
+            sk, _, sd = await run.start("chk-stray", eff, state)
+        assert sk == "run.started" and sd["host"] == "local"
+        live = replace(chk_run, stream=sd["stream"], pid=sd["pid"], host="local")
+        ek, _, ed = await follow_ended("chk-stray.f", live, state, timeout=4.0)
+        assert ek == "run.ended" and ed["outcome"] == "ok" and time.monotonic() - t0 < 4.0
+        assert ed["result"] == f"checked:{reply}"
+        assert mode_file.read_text() == "0o600"
+        assert not Path(res_path_file.read_text()).exists()
+        stream = Path(sd["stream"])
+        events = [json.loads(line) for line in stream.read_text().splitlines()]
+        assert len([e for e in events if e.get("type") == "result"]) == 1
+        for sidecar in (stream, stream.with_suffix(".in"), stream.with_suffix(".log"), stream.with_suffix(".pid")):
+            assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600, sidecar.name
+    finally:
+        await cleanup_pid(stray_pid)
+    assert not run.living(run.read_pid(stray_pid))
