@@ -757,11 +757,7 @@ async def _run_trial_async(
                 ) -> bool:
                     nonlocal total_wall, unknown, any_turn_failed
                     assert daemon is not None
-                    ln = daemon.state[lane_id]
-                    if not (isinstance(ln, Lane) and ln.run and ln.run in pending_owner):
-                        return True
                     wid, widx = str(wake["id"]), int(wake["index"])
-                    owner_rid, owner_data = ln.run, pending_owner.pop(ln.run)
                     if budget is not None:
                         budget.check_before_launch()
                     elif is_drain and drain_ceiling is not None:
@@ -772,6 +768,10 @@ async def _run_trial_async(
                             raise BudgetCeilingError(
                                 f"pilot spend ${cur_spent:.6f} reached ${drain_ceiling:.2f} ceiling before {wid}"
                             )
+                    ln = daemon.state[lane_id]
+                    if not (isinstance(ln, Lane) and ln.run and ln.run in pending_owner):
+                        return True
+                    owner_rid, owner_data = ln.run, pending_owner.pop(ln.run)
                     read_len = (
                         len(cur_run.inbox) if isinstance(cur_run := daemon.state.subjects.get(owner_rid), Run) else 0
                     )

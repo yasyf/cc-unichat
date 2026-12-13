@@ -449,7 +449,7 @@ def _role_ok(kind: str, task: Task) -> bool:
 
 def is_card_draft_task(task: Task) -> bool:
     """True when a work task is a delegated decision-card draft rather than a primary work item."""
-    if task.role == "parent" or task.needs.get("node") in ("check", "review"):
+    if task.role in ("parent", "review") or task.needs.get("node") in ("check", "review"):
         return False
     item_id = str(task.needs.get("item") or task.id.split(".", 1)[-1])
     spec = task.needs.get("spec")
