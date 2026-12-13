@@ -265,15 +265,19 @@ def configured(state: State, event: Event) -> Result:
 
 @on("run.held")
 def unlaunched(state: State, event: Event) -> Result:
-    r = state[event.subject]
+    r, rel = state[event.subject], []
+    if c := reduce.claimed_ws(state, r, event.data):
+        state, rel = reduce.release(state, event, f"{r.id}.{event.seq}", c[0], ws=c[1])
+        state = state.put(r := replace(r, handed=r.handed | {c[1]}))
     if (
         not r.open
         or r.held is not None
         or not state[r.about].open
         or reduce.lane_stopped(state, reduce.lane_of_run(state, r))
     ):
-        return state, []
-    return state.put(replace(r, held=dict(event.data), started=None)), []
+        return state, rel
+    held = {k: v for k, v in event.data.items() if k not in ("stream", "workspace", "kept")}
+    return state.put(replace(r, held=held, started=None)), rel
 
 
 HANDLERS["run.usage"] = lambda s, _: (s, [])
