@@ -234,3 +234,511 @@ def test_resolve_arm_configs_fails_clearly_when_fable_high_missing_from_main_mod
     assert set(resolved_three) == {"astra:medium", "astra:high", "carbon:high"}
     with pytest.raises(ValueError, match="fable-high"):
         runner.resolve_arm_configs(runner.TARGET_CONFIGS)
+
+
+class FakeCoordinatorProvider:
+    """Deterministic offline provider recording exact requests and returning scripted actions."""
+
+    is_live: bool = False
+
+    def __init__(
+        self,
+        coordinator_id: str,
+        handler: object,
+    ) -> None:
+        self._coordinator_id = coordinator_id
+        self._handler = handler
+        self.requests: list[runner.ProviderWakeRequest] = []
+
+    @property
+    def coordinator_id(self) -> str:
+        return self._coordinator_id
+
+    def invoke_wake(
+        self,
+        request: runner.ProviderWakeRequest,
+        *,
+        authorization: runner.LiveAuthorization | None = None,
+    ) -> runner.ProviderWakeResponse:
+        self.requests.append(request)
+        return self._handler(request)  # type: ignore[operator]
+
+
+def _make_three_wake_case() -> runner.RunnerDriveCase:
+    items = {
+        "item-alpha": runner.RunnerGraphItem(
+            id="item-alpha",
+            title="Research alpha policy",
+            kind="research",
+            pool="agents",
+            priority=1,
+            evidence_ids=("ev-alpha",),
+        ),
+        "item-beta": runner.RunnerGraphItem(
+            id="item-beta",
+            title="Implement beta service",
+            kind="implement",
+            pool="agents",
+            priority=2,
+            evidence_ids=("ev-beta",),
+        ),
+        "item-gamma": runner.RunnerGraphItem(
+            id="item-gamma",
+            title="Follow-up gamma check",
+            kind="job",
+            pool="jobs",
+            priority=1,
+            depends_on=("item-alpha",),
+            active_from_wake="w2-evidence",
+            evidence_ids=("ev-gamma",),
+        ),
+    }
+    decisions = {
+        "dec-alpha": runner.RunnerDecisionSpec(
+            id="dec-alpha",
+            title="Choose alpha strategy",
+            depends_on=("item-alpha",),
+            required_evidence=("ev-alpha",),
+        ),
+        "dec-beta": runner.RunnerDecisionSpec(
+            id="dec-beta",
+            title="Approve beta rollout",
+            depends_on=("item-beta",),
+            required_evidence=("ev-beta",),
+        ),
+    }
+    rulings = {"ruling-alpha": "Serve static objects directly with versioned URLs."}
+    wakes = (
+        runner.RunnerWakeStep(
+            id="w1-start",
+            index=1,
+            now="Thu Mar 12, 9:00 AM PST",
+            at=1773334800.0,
+            caps={"agents": 4, "jobs": 12, "local": 2},
+            owner_messages=({"id": "msg-1", "text": "Start alpha research and beta implementation."},),
+        ),
+        runner.RunnerWakeStep(
+            id="w2-evidence",
+            index=2,
+            now="Thu Mar 12, 9:30 AM PST",
+            at=1773336600.0,
+            caps={"agents": 4, "jobs": 12, "local": 2},
+        ),
+        runner.RunnerWakeStep(
+            id="w3-answer",
+            index=3,
+            now="Thu Mar 12, 10:00 AM PST",
+            at=1773338400.0,
+            caps={"agents": 4, "jobs": 12, "local": 2},
+            owner_answers=(
+                {
+                    "decision_id": "dec-alpha",
+                    "choice": "Static CDN",
+                    "ruling_id": "ruling-alpha",
+                },
+            ),
+        ),
+    )
+    orders = {
+        "order-a": runner.RunnerCompletionOrder(
+            id="order-a",
+            description="alpha finishes first, then beta+gamma",
+            waves={
+                "w2-evidence": (("item-alpha", "research"),),
+                "w3-answer": (("item-beta", "implement"), ("item-gamma", "job")),
+            },
+            selection_mode="fixed_waves",
+        ),
+        "order-b": runner.RunnerCompletionOrder(
+            id="order-b",
+            description="beta finishes first, then alpha",
+            waves={
+                "w2-evidence": (("item-beta", "implement"),),
+                "w3-answer": (("item-alpha", "research"),),
+            },
+            selection_mode="fixed_waves",
+        ),
+    }
+    canned = {
+        ("item-alpha", "research"): runner.RunnerCannedOutcome(
+            item_id="item-alpha",
+            kind="research",
+            status="ok",
+            summary="Alpha analysis complete",
+            evidence_ids=("ev-alpha",),
+        ),
+        ("item-beta", "implement"): runner.RunnerCannedOutcome(
+            item_id="item-beta",
+            kind="implement",
+            status="ok",
+            summary="Opened acme/harbor#42 head abc1234",
+            evidence_ids=("ev-beta",),
+        ),
+        ("item-gamma", "job"): runner.RunnerCannedOutcome(
+            item_id="item-gamma",
+            kind="job",
+            status="ok",
+            summary="Gamma verification passed",
+            evidence_ids=("ev-gamma",),
+            check_passed=True,
+        ),
+    }
+    return runner.RunnerDriveCase(
+        id="three-wake-test",
+        title="Three wake structured drive",
+        lane="lane-eval",
+        ask_id="ask-1",
+        deliverable="Complete alpha research, beta service, and gamma verification.",
+        initial_brief="Coordinate alpha and beta cleanly.",
+        graph=runner.RunnerReferenceGraph(items=items, decisions=decisions, rulings=rulings),
+        wakes=wakes,
+        orders=orders,
+        canned_workers=canned,
+    )
+
+
+def _valid_decision_doc(handle: str, title: str = "Choose strategy") -> dict[str, object]:
+    return {
+        "title": f"{title} ({handle})",
+        "blocks": [
+            {"kind": "text", "text": f"Decision ready for {handle}."},
+            {
+                "kind": "options",
+                "options": [
+                    {"label": "Static CDN", "cost": "$0 origin compute"},
+                    {"label": "Origin proxy", "cost": "higher tail latency"},
+                ],
+                "recommended": "Static CDN",
+                "reason": "Zero origin compute on read with bounded latency.",
+            },
+        ],
+    }
+
+
+def test_four_arms_multi_wake_loop_identical_inputs_neutral_routing_and_replay() -> None:
+    case = _make_three_wake_case()
+    configs = _four_arm_configs()
+    wake1_digests: dict[str, str] = {}
+    results: dict[str, runner.MultiWakeRunResult] = {}
+
+    for arm, cfg in configs.items():
+        def make_handler(arm_name: str) -> object:
+            def handler(req: runner.ProviderWakeRequest) -> runner.ProviderWakeResponse:
+                if req.wake_index == 1:
+                    assert req.session_history == ()
+                    return runner.ProviderWakeResponse(
+                        actions=(
+                            runner.WakeAction(
+                                kind="drive.started",
+                                subject=case.lane,
+                                data={
+                                    "drive": {
+                                        "deliverable": case.deliverable,
+                                        "items": [
+                                            {
+                                                "id": "item-alpha",
+                                                "brief": "Research alpha policy",
+                                                "worker": "research",
+                                                "priority": 99,
+                                            },
+                                            {
+                                                "id": "item-beta",
+                                                "brief": "Implement beta service",
+                                                "worker": "implement",
+                                                "repo": "acme/harbor",
+                                                "priority": 98,
+                                            },
+                                        ],
+                                    }
+                                },
+                            ),
+                        ),
+                        usage=runner.WakeUsage(wall_seconds=3.5, input_tokens=1000, output_tokens=200, dollars=0.12),
+                        assistant_text=f"{arm_name} started drive",
+                    )
+                if req.wake_index == 2:
+                    assert len(req.session_history) == 1
+                    assert req.session_history[0].wake_id == "w1-start"
+                    handles = req.wake_input["available_decision_handles"]
+                    assert len(handles) == 1
+                    dh = handles[0]
+                    ask_id = req.wake_input["projection"]["open"][0]["id"]
+                    return runner.ProviderWakeResponse(
+                        actions=(
+                            runner.WakeAction(
+                                kind="drive.revised",
+                                subject=case.lane,
+                                data={
+                                    "revise": {
+                                        "items": [
+                                            {
+                                                "id": "item-gamma",
+                                                "brief": "Run gamma check",
+                                                "worker": "job",
+                                                "command": "pytest -q",
+                                                "host": "box",
+                                                "priority": 99,
+                                            }
+                                        ]
+                                    }
+                                },
+                            ),
+                            runner.WakeAction(
+                                kind="decide",
+                                subject=ask_id,
+                                data={"doc": _valid_decision_doc(dh, "Alpha policy"), "decision_handle": dh},
+                            ),
+                        ),
+                        usage=runner.WakeUsage(wall_seconds=4.0, input_tokens=1500, output_tokens=250, dollars=0.18),
+                        assistant_text=f"{arm_name} revised and presented {dh}",
+                    )
+                assert len(req.session_history) == 2
+                assert req.session_history[1].wake_id == "w2-evidence"
+                answered = [ev for ev in req.wake_input["events"] if ev["kind"] == "decision.answered"]
+                assert len(answered) == 1
+                return runner.ProviderWakeResponse(
+                    actions=(
+                        runner.WakeAction(
+                            kind="ruling",
+                            subject=case.lane,
+                            data={"words": "Serve static objects directly with versioned URLs."},
+                        ),
+                    ),
+                    usage=runner.WakeUsage(wall_seconds=2.5, input_tokens=1200, output_tokens=150, dollars=0.10),
+                    assistant_text=f"{arm_name} recorded ruling",
+                )
+
+            return handler
+
+        provider = FakeCoordinatorProvider(f"fake-{arm}", make_handler(arm))
+        res = runner.run_multi_wake_drive(
+            case,
+            "order-a",
+            cfg,
+            provider,
+            repeat=1,
+            system_prompt="neutral-eval-system-prompt",
+        )
+        assert res.succeeded is True
+        assert res.error is None
+        assert res.replay_state_matches is True
+        assert res.action_refusals == ()
+        assert res.answer_routing_errors == ()
+        assert res.unpublished_decisions == ()
+        assert len(res.wake_records) == 3
+        assert len(res.session_history) == 3
+        assert res.attributed_dollars == pytest.approx(0.40)
+        assert res.incremental_dollars == pytest.approx(0.40)
+        assert res.attributed_wall_seconds == pytest.approx(10.0)
+        assert ("w2-evidence", "item-alpha", "research") in res.realized_order
+        assert ("w3-answer", "item-beta", "implement") in res.realized_order
+        assert ("w3-answer", "item-gamma", "job") in res.realized_order
+        assert any(e.actor == "environment" and e.kind == "owner.answered" for e in res.trace.events)
+        assert any(e.actor == "coordinator" and e.kind == "ruling.recorded" for e in res.trace.events)
+        wake1_digests[arm] = res.wake_records[0].wake_input_digest
+        results[arm] = res
+
+    # All four arms received byte-for-byte identical wake-1 model-visible inputs
+    assert len(set(wake1_digests.values())) == 1
+    assert set(results) == {"astra:medium", "astra:high", "fable:high", "carbon:high"}
+
+
+def test_shipped_runtime_refuses_invalid_actions_and_surfaces_refusal_in_history() -> None:
+    case = _make_three_wake_case()
+    cfg = _four_arm_configs()["carbon:high"]
+
+    def handler(req: runner.ProviderWakeRequest) -> runner.ProviderWakeResponse:
+        if req.wake_index == 1:
+            return runner.ProviderWakeResponse(
+                actions=(
+                    runner.WakeAction(
+                        kind="drive.started",
+                        subject=case.lane,
+                        data={"drive": {"deliverable": "", "items": []}},
+                    ),
+                    runner.WakeAction(
+                        kind="drive.started",
+                        subject=case.lane,
+                        data={
+                            "drive": {
+                                "deliverable": case.deliverable,
+                                "items": [{"id": "item-alpha", "brief": "Alpha", "worker": "research"}],
+                            }
+                        },
+                    ),
+                ),
+                usage=runner.WakeUsage(wall_seconds=2.0, dollars=0.05),
+                assistant_text="tried invalid then valid",
+            )
+        if req.wake_index == 2:
+            assert len(req.session_history[0].refusals) == 1
+            assert req.session_history[0].refusals[0]["kind"] == "drive.started"
+            assert len(req.session_history[0].applied_actions) == 1
+        return runner.ProviderWakeResponse(
+            actions=(), usage=runner.WakeUsage(wall_seconds=1.0, dollars=0.02), assistant_text="noop"
+        )
+
+    res = runner.run_multi_wake_drive(
+        case, "order-a", cfg, FakeCoordinatorProvider("fake-refusal", handler), system_prompt="sys"
+    )
+    assert res.succeeded is True
+    assert len(res.action_refusals) == 1
+    assert res.action_refusals[0].wake_id == "w1-start"
+    assert res.replay_state_matches is True
+
+    strict = runner.run_multi_wake_drive(
+        case,
+        "order-a",
+        cfg,
+        FakeCoordinatorProvider("fake-refusal-strict", handler),
+        system_prompt="sys",
+        fail_on_refusal=True,
+    )
+    assert strict.succeeded is False
+    assert strict.error is not None and "action refused" in strict.error
+    assert strict.replay_state_matches is True
+
+
+def test_neutral_handle_routing_fails_closed_on_unissued_conflicting_withdrawn_and_unpublished() -> None:
+    case = _make_three_wake_case()
+    cfg = _four_arm_configs()["fable:high"]
+    h_alpha = case.decision_handle("dec-alpha")
+    h_beta = case.decision_handle("dec-beta")
+
+    # 1) Unissued handle on wake 1 + conflicting handles on wake 2 -> answer delivery fails closed on wake 3
+    def bad_handles(req: runner.ProviderWakeRequest) -> runner.ProviderWakeResponse:
+        ask_id = req.wake_input["projection"]["open"][0]["id"]
+        if req.wake_index == 1:
+            return runner.ProviderWakeResponse(
+                actions=(
+                    runner.WakeAction(
+                        kind="drive.started",
+                        subject=case.lane,
+                        data={
+                            "drive": {
+                                "deliverable": case.deliverable,
+                                "items": [{"id": "item-alpha", "brief": "Alpha", "worker": "research"}],
+                            }
+                        },
+                    ),
+                    runner.WakeAction(
+                        kind="decide",
+                        subject=ask_id,
+                        data={"doc": _valid_decision_doc(h_alpha, "Too early")},
+                    ),
+                ),
+                usage=runner.WakeUsage(wall_seconds=1.0, dollars=0.05),
+            )
+        if req.wake_index == 2:
+            return runner.ProviderWakeResponse(
+                actions=(
+                    runner.WakeAction(
+                        kind="decide",
+                        subject=ask_id,
+                        data={"doc": _valid_decision_doc(f"{h_alpha} {h_beta}", "Conflicting")},
+                    ),
+                ),
+                usage=runner.WakeUsage(wall_seconds=1.0, dollars=0.05),
+            )
+        return runner.ProviderWakeResponse(actions=(), usage=runner.WakeUsage(wall_seconds=1.0, dollars=0.05))
+
+    res = runner.run_multi_wake_drive(
+        case, "order-a", cfg, FakeCoordinatorProvider("fake-bad-handles", bad_handles), system_prompt="sys"
+    )
+    statuses = [e["status"] for e in res.answer_routing_errors]
+    assert "unissued_handle" in statuses
+    assert "conflicting_handle" in statuses
+    assert not any(e.kind == "owner.answered" for e in res.trace.events)
+
+    # 2) Unpublished decision card (publish_hook returns error) fails closed on wake 3
+    def valid_decide_only(req: runner.ProviderWakeRequest) -> runner.ProviderWakeResponse:
+        ask_id = req.wake_input["projection"]["open"][0]["id"]
+        if req.wake_index == 1:
+            return runner.ProviderWakeResponse(
+                actions=(
+                    runner.WakeAction(
+                        kind="drive.started",
+                        subject=case.lane,
+                        data={
+                            "drive": {
+                                "deliverable": case.deliverable,
+                                "items": [{"id": "item-alpha", "brief": "Alpha", "worker": "research"}],
+                            }
+                        },
+                    ),
+                ),
+                usage=runner.WakeUsage(wall_seconds=1.0, dollars=0.05),
+            )
+        if req.wake_index == 2:
+            dh = req.wake_input["available_decision_handles"][0]
+            return runner.ProviderWakeResponse(
+                actions=(
+                    runner.WakeAction(
+                        kind="decide", subject=ask_id, data={"doc": _valid_decision_doc(dh), "decision_handle": dh}
+                    ),
+                ),
+                usage=runner.WakeUsage(wall_seconds=1.0, dollars=0.05),
+            )
+        return runner.ProviderWakeResponse(actions=(), usage=runner.WakeUsage(wall_seconds=1.0, dollars=0.05))
+
+    unpub = runner.run_multi_wake_drive(
+        case,
+        "order-a",
+        cfg,
+        FakeCoordinatorProvider("fake-unpub", valid_decide_only),
+        system_prompt="sys",
+        publish_hook=lambda post, st: {"ok": False, "error": "slack 500"},
+    )
+    assert len(unpub.unpublished_decisions) == 1
+    assert any(e["status"] == "unpublished" for e in unpub.answer_routing_errors)
+
+
+def test_provider_failure_and_wall_stop_bounds() -> None:
+    case = _make_three_wake_case()
+    cfg = _four_arm_configs()["astra:medium"]
+
+    def failing_wake2(req: runner.ProviderWakeRequest) -> runner.ProviderWakeResponse:
+        if req.wake_index == 1:
+            return runner.ProviderWakeResponse(
+                actions=(
+                    runner.WakeAction(
+                        kind="drive.started",
+                        subject=case.lane,
+                        data={
+                            "drive": {
+                                "deliverable": case.deliverable,
+                                "items": [{"id": "item-alpha", "brief": "Alpha", "worker": "research"}],
+                            }
+                        },
+                    ),
+                ),
+                usage=runner.WakeUsage(wall_seconds=5.0, dollars=0.25),
+            )
+        raise RuntimeError("simulated provider 503")
+
+    failed = runner.run_multi_wake_drive(
+        case, "order-a", cfg, FakeCoordinatorProvider("fake-fail", failing_wake2), system_prompt="sys"
+    )
+    assert failed.succeeded is False
+    assert failed.error is not None and "simulated provider 503" in failed.error
+    assert len(failed.wake_records) == 2
+    assert failed.attributed_dollars == pytest.approx(0.25)
+    assert failed.replay_state_matches is True
+
+    # Wall stop bound stops after wake 1 when wall_seconds >= max_wall_seconds
+    def slow_wake(req: runner.ProviderWakeRequest) -> runner.ProviderWakeResponse:
+        return runner.ProviderWakeResponse(actions=(), usage=runner.WakeUsage(wall_seconds=120.0, dollars=0.30))
+
+    stopped = runner.run_multi_wake_drive(
+        case,
+        "order-a",
+        cfg,
+        FakeCoordinatorProvider("fake-slow", slow_wake),
+        system_prompt="sys",
+        max_wall_seconds=100.0,
+    )
+    assert stopped.succeeded is True
+    assert stopped.stop_check.should_stop is True
+    assert "max_wall_seconds" in stopped.stop_check.reasons
+    assert len(stopped.wake_records) == 1
+

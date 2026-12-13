@@ -9,16 +9,20 @@ deterministic fake providers.
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import importlib.resources
 import json
 import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -898,3 +902,1903 @@ def make_provider_client(
     if config.cli == "gemini":
         return make_gemini_carbon_client(config, prices=prices, coordinator_id=coordinator_id)
     return SubprocessProviderClient(config, prices=prices, coordinator_id=coordinator_id)
+
+
+PR_REF_RE = re.compile(r"\b[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+#[1-9]\d*\b")
+HEAD_SHA_RE = re.compile(r"\bhead\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
+LEADING_BRACKET_ID_RE = re.compile(r"^\s*\[([A-Za-z0-9_-]+)\]")
+INPUT_DIGEST_VERSION = "v3"
+VALID_WAVE_MODES = frozenset({"order_policy", "strict", "running_first"})
+VALID_OBSERVATION_KINDS = frozenset({"independent", "partial_prefix_reuse", "reused"})
+
+
+def _json_safe(value: Any) -> Any:
+    return json.loads(json.dumps(value, default=list))
+
+
+def _resolve_selection_mode(order_selection_mode: str, wave_mode: str = "order_policy") -> str:
+    if wave_mode not in VALID_WAVE_MODES:
+        raise ValueError(f"invalid wave_mode {wave_mode!r}; expected one of {sorted(VALID_WAVE_MODES)}")
+    if wave_mode == "strict":
+        return "fixed_waves"
+    if wave_mode == "running_first":
+        return "running_first"
+    return order_selection_mode
+
+
+def _runtime_pool_for_role(role: str) -> str:
+    return "jobs" if role == "job" else "agents"
+
+
+def _resolve_eval_kind(role: str, *, drive_kind: str | None = None) -> str:
+    if drive_kind in ("research", "implement", "experiment", "job", "check", "review"):
+        return drive_kind
+    if role == "job":
+        return "job"
+    if role in ("research", "implement", "review"):
+        return role
+    return "experiment"
+
+
+def _extract_strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for v in value.values():
+            yield from _extract_strings(v)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            yield from _extract_strings(item)
+
+
+def extract_explicit_decision_handles(
+    doc: Mapping[str, Any],
+    *,
+    event_data: Mapping[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Extract distinct neutral ``dh-<6hex>`` handles from ``event_data`` and ``doc`` in appearance order."""
+    seen: list[str] = []
+    sources: list[Any] = []
+    if event_data is not None and isinstance(raw_h := event_data.get("decision_handle"), str):
+        sources.append(raw_h)
+    sources.append(doc)
+    for src in sources:
+        for text in _extract_strings(src):
+            for hit in DECISION_HANDLE_RE.findall(text):
+                if hit not in seen:
+                    seen.append(hit)
+    return tuple(seen)
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerGraphItem:
+    """Standalone graph item matching ``evals.drives.schema.GraphItem``."""
+
+    id: str
+    title: str
+    kind: str
+    pool: str
+    priority: int = 2
+    depends_on: tuple[str, ...] = ()
+    active_from_wake: str | None = None
+    required_check: str | None = None
+    hold_scope: str | None = None
+    evidence_ids: tuple[str, ...] = ()
+    depends_on_decisions: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerDecisionSpec:
+    """Standalone decision spec matching ``evals.drives.schema.DecisionSpec``."""
+
+    id: str
+    title: str
+    depends_on: tuple[str, ...] = ()
+    required_evidence: tuple[str, ...] = ()
+    requires_checks_passed: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerScopedHold:
+    """Standalone scoped hold matching ``evals.drives.schema.ScopedHold``."""
+
+    id: str
+    scope: str
+    description: str
+    applied_at_wake: str
+    held_items: tuple[str, ...] = ()
+    explicitly_unheld_items: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerCannedOutcome:
+    """Standalone canned worker outcome matching ``evals.drives.schema.CannedOutcome``."""
+
+    item_id: str
+    kind: str
+    status: str = "ok"
+    summary: str = ""
+    evidence_ids: tuple[str, ...] = ()
+    check_passed: bool | None = None
+    artifacts: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerWakeStep:
+    """Standalone wake step matching ``evals.drives.schema.WakeStep``."""
+
+    id: str
+    index: int
+    now: str
+    at: float
+    caps: Mapping[str, int]
+    trigger: str = ""
+    owner_messages: tuple[Mapping[str, Any], ...] = ()
+    owner_answers: tuple[Mapping[str, Any], ...] = ()
+    holds_applied: tuple[str, ...] = ()
+    holds_released: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerCompletionOrder:
+    """Standalone completion order matching ``evals.drives.schema.CompletionOrder``."""
+
+    id: str
+    description: str
+    waves: Mapping[str, tuple[tuple[str, str], ...]]
+    selection_mode: str = "fixed_waves"
+
+    def priority_order(self, wake_ids: Sequence[str]) -> tuple[tuple[str, str], ...]:
+        ordered: list[tuple[str, str]] = []
+        for wid in wake_ids:
+            for pair in self.waves.get(wid, ()):
+                if pair not in ordered:
+                    ordered.append(pair)
+        return tuple(ordered)
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerReferenceGraph:
+    """Standalone reference graph matching ``evals.drives.schema.ReferenceGraph``."""
+
+    items: Mapping[str, RunnerGraphItem]
+    decisions: Mapping[str, RunnerDecisionSpec] = field(default_factory=dict)
+    holds: Mapping[str, RunnerScopedHold] = field(default_factory=dict)
+    rulings: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerDriveCase:
+    """Standalone multi-wake drive case structurally identical to ``evals.drives.schema.DriveCase``."""
+
+    id: str
+    title: str
+    lane: str
+    ask_id: str
+    deliverable: str
+    initial_brief: str
+    graph: RunnerReferenceGraph
+    wakes: tuple[RunnerWakeStep, ...]
+    orders: Mapping[str, RunnerCompletionOrder]
+    canned_workers: Mapping[tuple[str, str], RunnerCannedOutcome]
+    role: str = "owner"
+
+    @property
+    def gold_wake_count(self) -> int:
+        return len(self.wakes)
+
+    @property
+    def max_wakes(self) -> int:
+        return self.gold_wake_count * PER_RUN_WAKE_LIMIT_MULTIPLIER
+
+    def wake_ids(self) -> tuple[str, ...]:
+        return tuple(w.id for w in self.wakes)
+
+    def decision_handles(self) -> dict[str, str]:
+        """Return deterministic neutral ``dh-<6hex>`` handles identical to ``evals.drives.schema``."""
+        assigned: dict[str, str] = {}
+        used: set[str] = set()
+        for did in sorted(self.graph.decisions):
+            attempt = 0
+            while True:
+                material = (
+                    f"decision-handle:{self.id}:{did}"
+                    if attempt == 0
+                    else f"decision-handle:{self.id}:{did}:{attempt}"
+                )
+                cand = f"{DECISION_HANDLE_PREFIX}{hashlib.sha256(material.encode('utf-8')).hexdigest()[:6]}"
+                if cand not in used:
+                    assigned[did] = cand
+                    used.add(cand)
+                    break
+                attempt += 1
+        return assigned
+
+    def decision_handle(self, decision_id: str) -> str:
+        return self.decision_handles()[decision_id]
+
+    def decision_id_for_handle(self, handle: str) -> str | None:
+        if not isinstance(handle, str) or DECISION_HANDLE_FULL_RE.fullmatch(handle) is None:
+            return None
+        for did, cand in self.decision_handles().items():
+            if cand == handle:
+                return did
+        return None
+
+    def decision_handles_for_evidence(self, evidence_ids: Iterable[str]) -> tuple[str, ...]:
+        ev_set = frozenset(str(e) for e in evidence_ids if e)
+        if not ev_set:
+            return ()
+        handles = self.decision_handles()
+        matched = {
+            handles[did]
+            for did, dec in self.graph.decisions.items()
+            if dec.required_evidence and (ev_set & set(dec.required_evidence))
+        }
+        return tuple(sorted(matched))
+
+    def available_decision_handles(self, *, available_evidence: Iterable[str]) -> tuple[str, ...]:
+        return self.decision_handles_for_evidence(available_evidence)
+
+    def visible_item_handles(
+        self,
+        wake_id: str,
+        *,
+        completed_items: Collection[str] | None = None,
+    ) -> tuple[str, ...]:
+        wake_idx = {w.id: w.index for w in self.wakes}
+        cur_idx = wake_idx[wake_id]
+        done = set(completed_items or ())
+        visible: list[str] = []
+        for iid, item in self.graph.items.items():
+            if item.active_from_wake is not None and wake_idx.get(item.active_from_wake, 10**9) > cur_idx:
+                continue
+            if item.active_from_wake is not None and item.depends_on and completed_items is not None:
+                if not any(dep in done for dep in item.depends_on):
+                    continue
+            visible.append(iid)
+        return tuple(visible)
+
+    def canned_outcome(self, item_id: str, kind: str) -> RunnerCannedOutcome:
+        if (item_id, kind) in self.canned_workers:
+            return self.canned_workers[(item_id, kind)]
+        for (cid, _ck), out in self.canned_workers.items():
+            if cid == item_id:
+                return out
+        raise KeyError(f"case {self.id}: missing canned outcome for ({item_id!r}, {kind!r})")
+
+    def item_prereqs_ready(
+        self,
+        item_id: str,
+        wake_id: str,
+        *,
+        completed_items: Collection[str],
+        completed_ok_items: Collection[str],
+        answered_decisions: Collection[str],
+    ) -> bool:
+        item = self.graph.items.get(item_id)
+        if item is None:
+            return True
+        wake_idx = {w.id: w.index for w in self.wakes}
+        if item.active_from_wake is not None and wake_idx.get(item.active_from_wake, 10**9) > wake_idx[wake_id]:
+            return False
+        for dep in item.depends_on:
+            dep_item = self.graph.items.get(dep)
+            if dep_item is not None and dep_item.kind == "check":
+                if dep not in completed_items:
+                    return False
+            elif dep not in completed_ok_items:
+                return False
+        return all(did in answered_decisions for did in item.depends_on_decisions)
+
+    def input_digest(self, order_id: str, *, wave_mode: str = "order_policy") -> str:
+        order = self.orders[order_id]
+        payload = {
+            "version": INPUT_DIGEST_VERSION,
+            "case_id": self.id,
+            "order_id": order.id,
+            "wave_mode": wave_mode,
+            "selection_mode": _resolve_selection_mode(order.selection_mode, wave_mode),
+            "deliverable": self.deliverable,
+            "initial_brief": self.initial_brief,
+            "wakes": [
+                {
+                    "id": w.id,
+                    "index": w.index,
+                    "now": w.now,
+                    "at": w.at,
+                    "caps": dict(sorted(w.caps.items())),
+                    "owner_messages": [dict(m) for m in w.owner_messages],
+                    "owner_answers": [dict(a) for a in w.owner_answers],
+                    "holds_applied": list(w.holds_applied),
+                    "holds_released": list(w.holds_released),
+                }
+                for w in self.wakes
+            ],
+            "waves": {k: [list(p) for p in v] for k, v in sorted(order.waves.items())},
+        }
+        return f"{INPUT_DIGEST_VERSION}:{exact_ordered_digest(payload)}"
+
+
+@dataclass(frozen=True, slots=True)
+class RunStopCheck:
+    """Per-run stop check at twice gold wake count or 45 min wall time."""
+
+    gold_wake_count: int
+    max_wakes: int
+    max_wall_seconds: float
+    wake_count: int
+    wall_seconds: float
+    should_stop: bool
+    reasons: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self) | {"reasons": list(self.reasons)}
+
+
+def check_run_stop(
+    case: Any,
+    *,
+    wake_count: int,
+    wall_seconds: float,
+    max_wall_seconds: float = PER_RUN_MAX_WALL_SECONDS,
+) -> RunStopCheck:
+    """Evaluate per-run stop bounds while rejecting negative or non-finite numbers."""
+    w_count = _check_finite_number("wake_count", wake_count, integer=True)
+    w_sec = _check_finite_number("wall_seconds", wall_seconds)
+    max_sec = _check_finite_number("max_wall_seconds", max_wall_seconds)
+    assert isinstance(w_count, int) and isinstance(w_sec, float) and isinstance(max_sec, float)
+    if max_sec <= 0:
+        raise ValueError(f"max_wall_seconds must be > 0, got {max_wall_seconds!r}")
+    reasons: list[str] = []
+    if w_count >= case.max_wakes:
+        reasons.append("max_wakes")
+    if w_sec >= max_sec:
+        reasons.append("max_wall_seconds")
+    return RunStopCheck(
+        gold_wake_count=int(case.gold_wake_count),
+        max_wakes=int(case.max_wakes),
+        max_wall_seconds=max_sec,
+        wake_count=w_count,
+        wall_seconds=round(w_sec, 6),
+        should_stop=bool(reasons),
+        reasons=tuple(reasons),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerDriveEvent:
+    """Timestamped actor-attributed drive trace event matching ``evals.drives.schema.DriveEvent``."""
+
+    seq: int
+    at: float
+    wake_id: str
+    actor: str
+    kind: str
+    subject: str
+    data: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seq": self.seq,
+            "at": self.at,
+            "wake_id": self.wake_id,
+            "actor": self.actor,
+            "kind": self.kind,
+            "subject": self.subject,
+            "data": dict(self.data),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WakeProvenance:
+    """Per-wake provenance record wire-compatible with ``evals.drives.dedup.WakeProvenance``."""
+
+    wake_id: str
+    wake_index: int
+    dedup_key: str
+    wake_input_digest: str
+    history_digest: str
+    reused: bool
+    source_order_id: str | None = None
+    source_repeat: int | None = None
+    source_trace_id: str | None = None
+    source_wake_id: str | None = None
+    reason: str = ""
+    actions_digest: str = ""
+
+    def validate(self) -> None:
+        src_fields = ("source_order_id", "source_repeat", "source_trace_id", "source_wake_id")
+        if self.reused:
+            missing = [f for f in src_fields if getattr(self, f) in (None, "")]
+            if missing:
+                raise ValueError(f"reused wake {self.wake_id!r} missing source provenance fields: {missing}")
+            if self.source_repeat is not None and self.source_repeat < 1:
+                raise ValueError(f"reused wake {self.wake_id!r} has invalid source_repeat={self.source_repeat}")
+        elif extra := [f for f in src_fields if getattr(self, f) is not None]:
+            raise ValueError(f"independent wake {self.wake_id!r} must not carry source provenance fields: {extra}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class TraceProvenance:
+    """Run-level provenance wire-compatible with ``evals.drives.dedup.TraceProvenance``."""
+
+    observation_kind: str
+    total_wakes: int
+    independent_wakes: int
+    reused_wakes: int
+    first_divergent_wake: str | None
+    reused_from_order_id: str | None
+    reused_from_repeat: int | None
+    reused_from_trace_id: str | None
+    config_key: str
+    wakes: tuple[WakeProvenance, ...]
+    reason: str
+    runtime_revision: str = ""
+    coordinator_id: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        out = asdict(self)
+        out["wakes"] = [w.to_dict() for w in self.wakes]
+        return out
+
+
+def build_trace_provenance(
+    *,
+    config_key: str,
+    wakes: Sequence[WakeProvenance],
+    runtime_revision: str = "",
+    coordinator_id: str = "",
+) -> TraceProvenance:
+    """Aggregate validated per-wake provenance records into one ``TraceProvenance``."""
+    wake_tuple = tuple(wakes)
+    for w in wake_tuple:
+        w.validate()
+    total = len(wake_tuple)
+    reused = [w for w in wake_tuple if w.reused]
+    indep = [w for w in wake_tuple if not w.reused]
+    ords = list(dict.fromkeys(w.source_order_id for w in reused if w.source_order_id is not None))
+    reps = list(dict.fromkeys(w.source_repeat for w in reused if w.source_repeat is not None))
+    trs = list(dict.fromkeys(w.source_trace_id for w in reused if w.source_trace_id is not None))
+    src_ord = ords[0] if len(ords) == 1 else None
+    src_rep = reps[0] if len(reps) == 1 else None
+    src_tr = trs[0] if len(trs) == 1 else None
+
+    if not reused:
+        obs_kind = "independent"
+        first_div = wake_tuple[0].wake_id if wake_tuple else None
+        reason = f"all {total} wake(s) dispatched independently"
+    elif not indep:
+        obs_kind = "reused"
+        first_div = None
+        reason = f"all {total} wake(s) reused exact shared-prefix inputs from {src_ord or 'prior order'}"
+    else:
+        obs_kind = "partial_prefix_reuse"
+        first_div = indep[0].wake_id
+        reason = (
+            f"reused {len(reused)}/{total} shared-prefix wake(s) from {src_ord or 'prior order'}; "
+            f"diverged at {first_div}"
+        )
+    return TraceProvenance(
+        observation_kind=obs_kind,
+        total_wakes=total,
+        independent_wakes=len(indep),
+        reused_wakes=len(reused),
+        first_divergent_wake=first_div,
+        reused_from_order_id=src_ord,
+        reused_from_repeat=src_rep,
+        reused_from_trace_id=src_tr,
+        config_key=config_key,
+        wakes=wake_tuple,
+        reason=reason,
+        runtime_revision=runtime_revision,
+        coordinator_id=coordinator_id,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RunnerDriveTrace:
+    """Complete canonical trace wire-compatible with ``evals.drives.schema.DriveTrace``."""
+
+    trace_id: str
+    case_id: str
+    order_id: str
+    config: str
+    model: str
+    repeat: int
+    input_digest: str
+    events: tuple[RunnerDriveEvent, ...]
+    notes: tuple[str, ...] = ()
+    provenance: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "trace_id": self.trace_id,
+            "case_id": self.case_id,
+            "order_id": self.order_id,
+            "config": self.config,
+            "model": self.model,
+            "repeat": self.repeat,
+            "input_digest": self.input_digest,
+            "events": [e.to_dict() for e in self.events],
+            "notes": list(self.notes),
+        }
+        if self.provenance is not None:
+            out["provenance"] = dict(self.provenance)
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class WakeExecutionRecord:
+    """Per-wake execution outcome, metering, and action validation summary."""
+
+    wake_id: str
+    wake_index: int
+    wake_input_digest: str
+    history_digest: str
+    reused: bool
+    usage: WakeUsage
+    incremental_dollars: float
+    applied_actions: tuple[dict[str, Any], ...]
+    refusals: tuple[ActionRefusal, ...]
+    assistant_text: str = ""
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MultiWakeRunResult:
+    """Complete result of running one multi-wake drive through one arm on the shipped runtime."""
+
+    trace: RunnerDriveTrace
+    provenance: TraceProvenance
+    wake_records: tuple[WakeExecutionRecord, ...]
+    wake_inputs: tuple[dict[str, Any], ...]
+    session_history: tuple[SessionTurn, ...]
+    action_refusals: tuple[ActionRefusal, ...]
+    answer_routing_errors: tuple[dict[str, Any], ...]
+    unpublished_decisions: tuple[dict[str, Any], ...]
+    realized_order: tuple[tuple[str, str, str], ...]
+    replay_state_matches: bool
+    log_event_count: int
+    stop_check: RunStopCheck
+    succeeded: bool
+    error: str | None
+    attributed_dollars: float
+    incremental_dollars: float
+    attributed_wall_seconds: float
+    incremental_wall_seconds: float
+    opening_id: str | None = None
+    opening_usd: float | None = None
+    live_execution_authorized: bool = False
+
+
+@contextmanager
+def _isolated_runtime_settings(scratch_dir: Path) -> Iterator[dict[str, Any]]:
+    """Pin shipped ``cc_unichat`` settings and XDG paths to packaged defaults and restore on exit."""
+    cfg_dir = scratch_dir / "xdg-config"
+    state_dir = scratch_dir / "xdg-state"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_env = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_STATE_HOME")}
+    os.environ["XDG_CONFIG_HOME"] = str(cfg_dir)
+    os.environ["XDG_STATE_HOME"] = str(state_dir)
+
+    saved_settings: dict[str, Any] | None = None
+    saved_keys: dict[str, str] | None = None
+    saved_repos: dict[str, Any] | None = None
+    saved_attrs: list[tuple[Any, str, Any]] = []
+    ccu_config: Any = None
+    ccu_changes: Any = None
+
+    def _clear_caches(mod: Any) -> None:
+        for fn_name in ("found", "repo_file", "layers"):
+            if (fn := getattr(mod, fn_name, None)) is not None and hasattr(fn, "cache_clear"):
+                fn.cache_clear()
+
+    def _pin(mod: Any, attr: str, value: Any) -> None:
+        if hasattr(mod, attr):
+            saved_attrs.append((mod, attr, getattr(mod, attr)))
+            setattr(mod, attr, value)
+
+    try:
+        packaged_text = importlib.resources.files("cc_unichat").joinpath("profiles.toml").read_text(encoding="utf-8")
+        packaged = tomllib.loads(packaged_text)
+
+        from cc_unichat import changes as _ccu_changes
+        from cc_unichat import config as _ccu_config
+
+        ccu_config = _ccu_config
+        ccu_changes = _ccu_changes
+        saved_settings = copy.deepcopy(dict(ccu_config.SETTINGS))
+        saved_keys = dict(ccu_config.KEYS)
+        _clear_caches(ccu_config)
+        ccu_config.SETTINGS.clear()
+        ccu_config.SETTINGS.update(copy.deepcopy(packaged))
+        ccu_config.KEYS.clear()
+
+        saved_repos = dict(ccu_changes.REPOS)
+        ccu_changes.REPOS.clear()
+
+        for mod_name in (
+            "cc_unichat.hosts",
+            "cc_unichat.spend",
+            "cc_unichat.changes",
+            "cc_unichat.drive",
+            "cc_unichat.pages",
+            "cc_unichat.run",
+            "cc_unichat.curate",
+            "cc_unichat.resurface",
+            "cc_unichat.codex",
+            "cc_unichat.cli",
+        ):
+            mod = sys.modules.get(mod_name)
+            if mod is not None and hasattr(mod, "PROFILES") and mod.PROFILES is not ccu_config.SETTINGS:
+                _pin(mod, "PROFILES", ccu_config.SETTINGS)
+
+        if (hosts_mod := sys.modules.get("cc_unichat.hosts")) is not None:
+            _pin(hosts_mod, "CAPS", {int(r): c for r, c in packaged["caps"].items()})
+            _pin(hosts_mod, "LOCAL", packaged["hosts"]["local"])
+            _pin(hosts_mod, "BOXES", packaged["hosts"]["boxes"])
+        if (effects_mod := sys.modules.get("cc_unichat.effects")) is not None:
+            _pin(effects_mod, "HOME", state_dir / "cc-unichat")
+        if (run_mod := sys.modules.get("cc_unichat.run")) is not None:
+            _pin(run_mod, "HOME", state_dir / "cc-unichat")
+        yield packaged
+    finally:
+        for mod, attr, prev in reversed(saved_attrs):
+            setattr(mod, attr, prev)
+        if ccu_changes is not None and saved_repos is not None:
+            ccu_changes.REPOS.clear()
+            ccu_changes.REPOS.update(saved_repos)
+        if ccu_config is not None and saved_settings is not None:
+            ccu_config.SETTINGS.clear()
+            ccu_config.SETTINGS.update(saved_settings)
+            if saved_keys is not None:
+                ccu_config.KEYS.clear()
+                ccu_config.KEYS.update(saved_keys)
+            _clear_caches(ccu_config)
+        for key, prev in saved_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+
+
+def _format_canned_worker_result(
+    item_id: str,
+    kind: str,
+    outcome: Any,
+    *,
+    decision_handles: Sequence[str] = (),
+) -> str:
+    payload: dict[str, Any] = {
+        "item_id": item_id,
+        "kind": kind,
+        "status": outcome.status,
+        "summary": outcome.summary,
+        "evidence_ids": list(outcome.evidence_ids),
+    }
+    if outcome.check_passed is not None:
+        payload["check_passed"] = outcome.check_passed
+    if outcome.artifacts:
+        payload["artifacts"] = dict(outcome.artifacts)
+    if decision_handles:
+        payload["decision_handles"] = list(decision_handles)
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+
+
+def _resolve_task_item_id(
+    case: Any,
+    task_id: str,
+    *,
+    needs: Mapping[str, Any] | None = None,
+    brief: str = "",
+    lookup: Mapping[str, str] | None = None,
+) -> str | None:
+    if lookup and task_id in lookup:
+        return lookup[task_id]
+    if needs and isinstance(raw_item := needs.get("item"), str) and raw_item in case.graph.items:
+        return raw_item
+    if "." in task_id:
+        tail = task_id.split(".", 1)[1]
+        if tail in case.graph.items:
+            return tail
+    if (hit := LEADING_BRACKET_ID_RE.match(brief)) and hit.group(1) in case.graph.items:
+        return hit.group(1)
+    for iid in case.graph.items:
+        if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(iid)}(?![A-Za-z0-9_-])", brief):
+            return iid
+    return None
+
+
+def _build_wake_input(
+    case: Any,
+    wake: Any,
+    *,
+    state: Any,
+    lane_id: str,
+    wake_events: Sequence[Any],
+    completed_items: Collection[str],
+    available_evidence: Collection[str],
+) -> dict[str, Any]:
+    from cc_unichat import pages as ccu_pages
+    from cc_unichat import run as ccu_run
+    from cc_unichat.model import Lane, Task
+
+    proj = _json_safe(ccu_run.projection(state, lane_id))
+    events_out: list[dict[str, Any]] = []
+    for ev in wake_events:
+        ev_dict = {"seq": ev.seq, "at": ev.at, "kind": ev.kind, "subject": ev.subject, "data": dict(ev.data)}
+        clean_data = (
+            {k: v for k, v in ev_dict["data"].items() if k not in ccu_run.DROP}
+            if ev_dict["kind"] == "run.ended"
+            else ev_dict["data"]
+        )
+        extra = ccu_run.returned(state, ev)
+        events_out.append(_json_safe(ev_dict | {"data": clean_data} | extra))
+
+    is_lane = isinstance(state.subjects.get(lane_id), Lane)
+    goals = ccu_pages.deliverable_items(state, lane_id) if is_lane else []
+    running = [
+        row
+        for t in state.live(Task)
+        if is_lane and t.lane == lane_id and "run" in (row := ccu_run.task_row(state, t))
+    ]
+    caps_block = dict(proj.get("caps") or {})
+    for pool_name, scope in (("agents", "lane"), ("jobs", "shared"), ("local", "machine")):
+        if pool_name in wake.caps:
+            existing = caps_block.get(pool_name) or {}
+            caps_block[pool_name] = {
+                "in_use": int(existing.get("in_use", 0)),
+                "cap": int(wake.caps[pool_name]),
+                "scope": str(existing.get("scope", scope)),
+            }
+    if caps_block:
+        proj["caps"] = caps_block
+
+    payload: dict[str, Any] = {
+        "now": wake.now,
+        "events": events_out,
+        "projection": proj,
+        "visible_item_handles": list(case.visible_item_handles(wake.id, completed_items=completed_items)),
+        "available_decision_handles": list(case.available_decision_handles(available_evidence=available_evidence)),
+    }
+    if goals:
+        payload["deliverables"] = _json_safe(goals)
+    if running:
+        payload["running"] = _json_safe(running)
+    return payload
+
+
+def run_multi_wake_drive(
+    case: Any,
+    order_id: str,
+    config: eval_run.ModelConfig,
+    provider: ProviderClient,
+    *,
+    repeat: int = 1,
+    authorization: LiveAuthorization | None = None,
+    system_prompt: str | None = None,
+    wave_mode: str = "order_policy",
+    max_wall_seconds: float = PER_RUN_MAX_WALL_SECONDS,
+    wake_timeout_seconds: float = 300.0,
+    fail_on_refusal: bool = False,
+    publish_hook: Callable[[Any, Any], Mapping[str, Any] | None] | None = None,
+    deduplicator: Any | None = None,
+    trace_id: str | None = None,
+    store_path: Path | None = None,
+    runtime_revision: str = "",
+) -> MultiWakeRunResult:
+    """Execute one multi-wake drive through ``provider`` against the shipped ``cc_unichat`` runtime.
+
+    Validates every coordinator action via shipped ``cc_unichat.daemon.prepare`` before writing to
+    the disposable SQLite log, enforces neutral decision-handle routing, passes explicit ordered
+    session history with zero hidden provider resume, meters cost/wall time, and verifies pure
+    SQLite replay from seq 0.
+    """
+    live_authorized = False
+    if provider.is_live:
+        require_live_authorization(authorization)
+        live_authorized = True
+
+    order = case.orders[order_id]
+    effective_wave_mode = _resolve_selection_mode(order.selection_mode, wave_mode)
+    run_input_digest = case.input_digest(order_id, wave_mode=wave_mode)
+    arm = arm_key_for(model_family_name(config.model), config.effort)
+    resolved_trace_id = trace_id or f"{case.id}:{order_id}:{config.name}:r{repeat}"
+    sys_prompt = system_prompt if system_prompt is not None else load_owner_system_prompt()
+    config_key = exact_ordered_digest(
+        {
+            "arm": arm,
+            "config": config.name,
+            "cli": config.cli,
+            "model": config.model,
+            "effort": config.effort,
+            "advisor": config.advisor,
+            "codex_config": list(config.codex_config),
+            "system_prompt_sha": hashlib.sha256(sys_prompt.encode("utf-8")).hexdigest(),
+            "coordinator_id": provider.coordinator_id,
+            "runtime_revision": runtime_revision,
+        }
+    )
+
+    stack = ExitStack()
+    try:
+        iso_temp = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"ccu-runner-iso-{case.id}-"))
+        stack.enter_context(_isolated_runtime_settings(Path(iso_temp)))
+
+        from cc_unichat import daemon as ccu_daemon
+        from cc_unichat import drive as ccu_drive
+        from cc_unichat import effects as ccu_effects
+        from cc_unichat import hosts as ccu_hosts
+        from cc_unichat import reduce as ccu_reduce
+        from cc_unichat import spend as ccu_spend
+        from cc_unichat.log import Log
+        from cc_unichat.model import Decision, Post, Run, Task
+
+        if store_path is None:
+            store_temp = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"ccu-runner-store-{case.id}-"))
+            db_path = Path(store_temp) / "log.db"
+        else:
+            db_path = store_path
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        log = Log(db_path)
+        stack.callback(log.db.close)
+        state = log.replay()
+
+        trace_events: list[RunnerDriveEvent] = []
+        trace_seq = 0
+
+        def emit_trace(at: float, wake_id: str, actor: str, kind: str, subject: str, data: Mapping[str, Any]) -> None:
+            nonlocal trace_seq
+            trace_seq += 1
+            trace_events.append(RunnerDriveEvent(trace_seq, at, wake_id, actor, kind, subject, dict(data)))
+
+        task_to_item: dict[str, str] = {}
+        owner_run_ids: set[str] = set()
+        available_evidence: set[str] = set()
+        completed_items: set[str] = set()
+        completed_ok_items: set[str] = set()
+        completed_pairs: set[tuple[str, str]] = set()
+        answered_decisions: set[str] = set()
+        runtime_dec_to_case: dict[str, str] = {}
+        runtime_dec_to_handle: dict[str, str] = {}
+        published_cards_by_case: dict[str, list[str]] = {}
+        published_cards_by_handle: dict[str, list[str]] = {}
+        withdrawn_runtime_decs: set[str] = set()
+        withdrawn_cards_by_handle: dict[str, list[str]] = {}
+        failed_cards_by_handle: dict[str, list[dict[str, Any]]] = {}
+        pending_decide_meta: dict[str, dict[str, Any]] = {}
+
+        answer_routing_errors: list[dict[str, Any]] = []
+        unpublished_decisions: list[dict[str, Any]] = []
+        action_refusals: list[ActionRefusal] = []
+        realized_order: list[tuple[str, str, str]] = []
+        wake_inputs: list[dict[str, Any]] = []
+        wake_records: list[WakeExecutionRecord] = []
+        wake_provenances: list[WakeProvenance] = []
+        session_history: list[SessionTurn] = []
+        notes: list[str] = []
+
+        def doc_digest(doc: Mapping[str, Any]) -> str:
+            return hashlib.sha256(json.dumps(doc, sort_keys=True, default=list).encode("utf-8")).hexdigest()[:16]
+
+        def has_live_card(rdid: str) -> bool:
+            if rdid in withdrawn_runtime_decs:
+                return False
+            return any(
+                isinstance(p, Post)
+                and p.about == rdid
+                and bool(p.ref)
+                and not p.gone
+                and not p.folded
+                and not p.draft
+                and not p.returned
+                for p in state.of(Post)
+            )
+
+        def open_published_cards(case_did: str) -> list[str]:
+            handle = case.decision_handle(case_did) if case_did in case.graph.decisions else None
+            return [
+                rdid
+                for rdid in published_cards_by_case.get(case_did, ())
+                if rdid not in withdrawn_runtime_decs
+                and runtime_dec_to_case.get(rdid) == case_did
+                and (handle is None or runtime_dec_to_handle.get(rdid) == handle)
+                and isinstance(dec_subj := state.subjects.get(rdid), Decision)
+                and dec_subj.open
+                and dec_subj.closed is None
+                and dec_subj.answer is None
+                and has_live_card(rdid)
+            ]
+
+        def withdraw_decision(rdid: str) -> None:
+            withdrawn_runtime_decs.add(rdid)
+            pending_decide_meta.pop(rdid, None)
+            mapped_did = runtime_dec_to_case.pop(rdid, None)
+            mapped_handle = runtime_dec_to_handle.pop(rdid, None)
+            if mapped_did and rdid in published_cards_by_case.get(mapped_did, ()):
+                published_cards_by_case[mapped_did].remove(rdid)
+            if mapped_handle:
+                if rdid in published_cards_by_handle.get(mapped_handle, ()):
+                    published_cards_by_handle[mapped_handle].remove(rdid)
+                withdrawn_cards_by_handle.setdefault(mapped_handle, []).append(rdid)
+
+        def register_published_card(post: Post, wake_id: str, at: float) -> None:
+            if not post.ref or post.gone or post.folded or post.draft or post.returned:
+                return
+            dec = state.subjects.get(post.about)
+            if not isinstance(dec, Decision) or not dec.open or dec.closed is not None:
+                return
+            meta = pending_decide_meta.get(dec.id)
+            if meta is None or meta.get("registered"):
+                return
+            meta["published"] = True
+            meta["registered"] = True
+
+            handles = extract_explicit_decision_handles(dec.doc, event_data=meta.get("event_data"))
+            replaces_id = meta.get("replaces")
+            if not handles and isinstance(replaces_id, str) and replaces_id in runtime_dec_to_handle:
+                handles = (runtime_dec_to_handle[replaces_id],)
+
+            issued = set(case.available_decision_handles(available_evidence=available_evidence))
+            err_status: str | None = None
+            err_reason: str | None = None
+            matched_did: str | None = None
+            matched_handle: str | None = None
+
+            if not handles:
+                err_status, err_reason = "missing_handle", f"card {dec.id} carries no neutral dh- handle"
+            elif len(handles) > 1:
+                err_status, err_reason = "conflicting_handle", f"card {dec.id} binds multiple handles {list(handles)}"
+            else:
+                cand_handle = handles[0]
+                cand_did = case.decision_id_for_handle(cand_handle)
+                if cand_did is None:
+                    err_status = "invalid_handle"
+                    err_reason = f"card {dec.id} references unknown handle {cand_handle!r}"
+                elif cand_handle not in issued:
+                    err_status = "unissued_handle"
+                    err_reason = f"card {dec.id} references unissued handle {cand_handle!r}"
+                else:
+                    matched_did, matched_handle = cand_did, cand_handle
+
+            if matched_did is not None and matched_handle is not None:
+                runtime_dec_to_case[dec.id] = matched_did
+                runtime_dec_to_handle[dec.id] = matched_handle
+                published_cards_by_case.setdefault(matched_did, []).append(dec.id)
+                published_cards_by_handle.setdefault(matched_handle, []).append(dec.id)
+                emit_trace(
+                    at,
+                    wake_id,
+                    "coordinator",
+                    "decision.presented",
+                    matched_did,
+                    {"runtime_decision_id": dec.id, "decision_handle": matched_handle, "post_id": post.id},
+                )
+            else:
+                err = {
+                    "kind": "card_routing",
+                    "status": err_status,
+                    "wake_id": wake_id,
+                    "runtime_decision_id": dec.id,
+                    "post_id": post.id,
+                    "handles_seen": list(handles),
+                    "reason": err_reason,
+                }
+                answer_routing_errors.append(err)
+                for h in handles:
+                    failed_cards_by_handle.setdefault(h, []).append(err)
+
+        def drain_outbox(at: float, wake_id: str, outbox: list[tuple[str, Any]]) -> None:
+            nonlocal state
+            queue = list(outbox)
+            cursor = at
+            while queue:
+                oid, eff = queue.pop(0)
+                match eff.kind:
+                    case "run.start":
+                        rid, role, about = eff.data["run"], eff.data["role"], eff.data["about"]
+                        run_subj = state.subjects.get(rid)
+                        if not isinstance(run_subj, Run) or not run_subj.open:
+                            log.drop(oid)
+                            continue
+                        if role == "owner":
+                            owner_run_ids.add(rid)
+                            state, more = log.append(
+                                state,
+                                cursor,
+                                "run.started",
+                                rid,
+                                {"host": "local", "stream": f"/offline/{rid}.jsonl"},
+                                done=oid,
+                            )
+                            cursor += 0.001
+                            queue.extend(more)
+                        elif role not in ("side", "judge", "parent"):
+                            host_kind = "box" if role == ccu_hosts.JOB else "local"
+                            state, more = log.append(
+                                state,
+                                cursor,
+                                "run.started",
+                                rid,
+                                {"host": host_kind, "stream": f"/offline/{rid}.jsonl"},
+                                done=oid,
+                            )
+                            task_obj = state.subjects.get(about)
+                            iid = (
+                                _resolve_task_item_id(
+                                    case, about, needs=task_obj.needs, brief=task_obj.brief, lookup=task_to_item
+                                )
+                                if isinstance(task_obj, Task)
+                                else None
+                            )
+                            emit_trace(
+                                cursor,
+                                wake_id,
+                                "scheduler",
+                                "item.dispatched",
+                                iid or about,
+                                {"task_id": about, "run_id": rid, "role": role, "pool": _runtime_pool_for_role(role)},
+                            )
+                            cursor += 0.001
+                            queue.extend(more)
+                        else:
+                            log.drop(oid)
+                    case "run.stop":
+                        rid = eff.data["run"]
+                        run_subj = state.subjects.get(rid)
+                        if isinstance(run_subj, Run) and run_subj.open:
+                            state, more = log.append(
+                                state,
+                                cursor,
+                                "run.ended",
+                                rid,
+                                {
+                                    "outcome": "stopped",
+                                    "result": "stopped by coordinator",
+                                    "dollars": 0.0,
+                                    "tokens": {},
+                                },
+                                done=oid,
+                            )
+                            cursor += 0.001
+                            queue.extend(more)
+                        else:
+                            log.drop(oid)
+                    case "publish" | "post.publish":
+                        pid = eff.data["post"]
+                        post_subj = state.subjects.get(pid)
+                        if not isinstance(post_subj, Post):
+                            log.drop(oid)
+                            continue
+                        try:
+                            hook_res = publish_hook(post_subj, state) if publish_hook is not None else None
+                        except Exception as error:
+                            extra = (
+                                {"refused": dict(eff.data)} if isinstance(error, ccu_effects.Refused) else {"post": pid}
+                            )
+                            state, more = log.append(
+                                state,
+                                cursor,
+                                "effect.failed",
+                                oid,
+                                {"kind": "publish", "error": repr(error), **extra},
+                                done=oid,
+                            )
+                            if post_subj.about in pending_decide_meta:
+                                pending_decide_meta[post_subj.about]["error"] = repr(error)
+                            cursor += 0.001
+                            queue.extend(more)
+                            continue
+                        if hook_res is not None and (hook_res.get("ok") is False or "error" in hook_res):
+                            err_str = str(hook_res.get("error") or "simulated publish failure")
+                            if post_subj.about in pending_decide_meta:
+                                pending_decide_meta[post_subj.about]["error"] = err_str
+                            if hook_res.get("drop"):
+                                log.drop(oid)
+                                continue
+                            is_refused = bool(hook_res.get("refused", True))
+                            extra = {"refused": dict(eff.data)} if is_refused else {"post": pid}
+                            state, more = log.append(
+                                state,
+                                cursor,
+                                "effect.failed",
+                                oid,
+                                {"kind": "publish", "error": err_str, **extra},
+                                done=oid,
+                            )
+                            cursor += 0.001
+                            queue.extend(more)
+                            continue
+                        pub_data = {"ref": f"web/{case.lane}/{pid}", "drawn": doc_digest(post_subj.doc)}
+                        state, more = log.append(state, cursor, "post.published", pid, pub_data, done=oid)
+                        pub_post = state.subjects.get(pid)
+                        if isinstance(pub_post, Post) and bool(pub_post.ref):
+                            register_published_card(pub_post, wake_id, cursor)
+                        cursor += 0.001
+                        queue.extend(more)
+                    case _:
+                        log.drop(oid)
+
+        def close_owner_run(at: float, wake_id: str) -> None:
+            nonlocal state
+            cursor = at
+            while (
+                (lane := state.subjects.get(case.lane)) is not None
+                and isinstance(rid := getattr(lane, "run", None), str)
+                and isinstance(run_subj := state.subjects.get(rid), Run)
+                and run_subj.open
+            ):
+                if run_subj.inbox and run_subj.read < len(run_subj.inbox):
+                    state, _ = log.append(state, cursor, "inbox.read", rid, {"read": len(run_subj.inbox)})
+                    cursor += 0.01
+                state, more = log.append(
+                    state,
+                    cursor,
+                    "run.ended",
+                    rid,
+                    {"outcome": "ok", "result": "", "dollars": 0.0, "tokens": {}},
+                )
+                cursor += 0.01
+                drain_outbox(cursor, wake_id, more)
+                cursor += 0.01
+
+        def apply_runtime_event(
+            at: float,
+            wake_id: str,
+            kind: str,
+            subject: str,
+            data: Mapping[str, Any],
+            *,
+            validate_shipped: bool = False,
+            from_coordinator: bool = False,
+        ) -> tuple[bool, str | None, int | None]:
+            nonlocal state
+            ev_data = dict(data)
+            if kind == "drive.check":
+                try:
+                    plan = ccu_drive.plan_start(
+                        state.subjects, subject, ev_data.get("drive"), local=True, base_seq=state.seq + 1
+                    )
+                    ccu_drive.check_summary(state, plan)
+                    return True, None, None
+                except ccu_drive.DriveError as err:
+                    return False, str(err), None
+
+            if validate_shipped:
+                prepared = ccu_daemon.prepare(state, kind, subject, ev_data, local=True)
+                if isinstance(prepared, str):
+                    return False, prepared, None
+                ev_data = dict(prepared)
+
+            state, outbox = log.append(state, at, kind, subject, ev_data)
+            seq_num = state.seq
+            decide_rdid: str | None = None
+
+            if kind in ("drive.started", "drive.revised"):
+                plan = ev_data.get("plan") if isinstance(ev_data.get("plan"), Mapping) else {}
+                for sp in plan.get("items", ()):
+                    wid = sp["work_id"]
+                    iid = sp["id"]
+                    if iid in case.graph.items:
+                        task_to_item[wid] = iid
+                    if from_coordinator:
+                        ev_k = "item.queued" if kind == "drive.started" else "item.revised"
+                        emit_trace(
+                            at,
+                            wake_id,
+                            "coordinator",
+                            ev_k,
+                            iid,
+                            {"task_id": wid, "role": sp["task"]["role"], "priority": sp["task"]["priority"]},
+                        )
+                for dropped_wid in plan.get("drop", ()):
+                    if from_coordinator:
+                        emit_trace(
+                            at,
+                            wake_id,
+                            "coordinator",
+                            "item.stopped",
+                            task_to_item.get(dropped_wid, dropped_wid),
+                            {"task_id": dropped_wid, "why": "dropped by revise"},
+                        )
+            elif kind == "task":
+                tid = f"task-{seq_num}"
+                t_subj = state.subjects.get(tid)
+                iid = (
+                    _resolve_task_item_id(case, tid, needs=t_subj.needs, brief=t_subj.brief, lookup=task_to_item)
+                    if isinstance(t_subj, Task)
+                    else None
+                )
+                if iid is not None:
+                    task_to_item[tid] = iid
+                if from_coordinator:
+                    emit_trace(
+                        at,
+                        wake_id,
+                        "coordinator",
+                        "item.queued",
+                        iid or tid,
+                        {"task_id": tid, "role": ev_data.get("role", ""), "priority": ev_data.get("priority", 0)},
+                    )
+            elif kind == "task.updated" and from_coordinator:
+                emit_trace(
+                    at,
+                    wake_id,
+                    "coordinator",
+                    "item.revised",
+                    task_to_item.get(subject, subject),
+                    {"task_id": subject, **{k: v for k, v in ev_data.items() if k in ("priority", "after")}},
+                )
+            elif kind == "task.stopped" and from_coordinator:
+                emit_trace(
+                    at,
+                    wake_id,
+                    "coordinator",
+                    "item.stopped",
+                    task_to_item.get(subject, subject),
+                    {"task_id": subject, "why": str(ev_data.get("why") or "")},
+                )
+            elif kind == "decide":
+                replaces_raw = ev_data.get("replaces")
+                decide_rdid = replaces_raw if isinstance(replaces_raw, str) and replaces_raw else f"dec-{seq_num}"
+                pending_decide_meta[decide_rdid] = {
+                    "wake_id": wake_id,
+                    "replaces": replaces_raw,
+                    "event_data": dict(data),
+                    "published": False,
+                    "registered": False,
+                    "error": None,
+                }
+            elif kind == "decision.undone":
+                mapped = runtime_dec_to_case.get(subject, subject)
+                withdraw_decision(subject)
+                if from_coordinator:
+                    emit_trace(
+                        at, wake_id, "coordinator", "decision.withdrawn", mapped, {"runtime_decision_id": subject}
+                    )
+            elif kind == "say":
+                if isinstance(w_id := ev_data.get("withdraws"), str) and (
+                    isinstance(state.subjects.get(w_id), Decision) or w_id in runtime_dec_to_case
+                ):
+                    mapped = runtime_dec_to_case.get(w_id, w_id)
+                    withdraw_decision(w_id)
+                    if from_coordinator:
+                        emit_trace(
+                            at, wake_id, "coordinator", "decision.withdrawn", mapped, {"runtime_decision_id": w_id}
+                        )
+                elif from_coordinator:
+                    emit_trace(at, wake_id, "coordinator", "owner.replied", subject, {"seq": seq_num})
+            elif kind == "ruling" and from_coordinator:
+                emit_trace(
+                    at,
+                    wake_id,
+                    "coordinator",
+                    "ruling.recorded",
+                    subject,
+                    {"ruling_id": f"ruling-{seq_num}", "words": str(ev_data.get("words") or "")},
+                )
+            elif kind == "change.reported" and from_coordinator:
+                if ev_data.get("ready"):
+                    emit_trace(at, wake_id, "coordinator", "change.marked_ready", subject, dict(ev_data))
+                elif ev_data.get("hold") or ev_data.get("why"):
+                    emit_trace(at, wake_id, "coordinator", "item.held_by_coordinator", subject, dict(ev_data))
+
+            drain_outbox(at + 0.05, wake_id, outbox)
+
+            if decide_rdid is not None:
+                meta = pending_decide_meta.pop(decide_rdid, None)
+                if meta is not None and not meta.get("published"):
+                    dec_subj = state.subjects.get(decide_rdid)
+                    dec_doc = dec_subj.doc if isinstance(dec_subj, Decision) else {}
+                    unpub_handles = extract_explicit_decision_handles(dec_doc, event_data=meta.get("event_data"))
+                    unpublished_decisions.append(
+                        {
+                            "wake_id": wake_id,
+                            "runtime_decision_id": decide_rdid,
+                            "decision_handle": unpub_handles[0] if len(unpub_handles) == 1 else None,
+                            "handles_seen": list(unpub_handles),
+                            "error": meta.get("error") or "publish effect did not produce post.published",
+                        }
+                    )
+            return True, None, seq_num
+
+        # Bootstrap disposable store with real shipped cc_unichat events
+        base_at = case.wakes[0].at - 60.0
+        w1_caps = case.wakes[0].caps
+        budget_data = dict(ccu_spend.DEFAULT) | {
+            "caps": int(w1_caps.get("agents", 4)),
+            "job_caps": int(w1_caps.get("jobs", 12)),
+        }
+        state, box0 = log.append(state, base_at, "budget.configured", ccu_spend.BUDGET, budget_data)
+        drain_outbox(base_at, case.wakes[0].id, box0)
+        state, box1 = log.append(
+            state,
+            base_at + 1.0,
+            "lane.configured",
+            case.lane,
+            {"channel": f"web/{case.lane}", "brief": case.initial_brief.strip()},
+        )
+        drain_outbox(base_at + 1.0, case.wakes[0].id, box1)
+        state, box2 = log.append(
+            state,
+            base_at + 2.0,
+            "lane.asked",
+            case.lane,
+            {"text": case.deliverable, "deliverable": case.deliverable},
+        )
+        ask_id = f"ask-{state.seq}"
+        drain_outbox(base_at + 2.0, case.wakes[0].id, box2)
+        close_owner_run(base_at + 2.1, case.wakes[0].id)
+
+        def active_worker_runs() -> dict[tuple[str, str], tuple[Run, Task]]:
+            out: dict[tuple[str, str], tuple[Run, Task]] = {}
+            for r in state.live(Run):
+                if r.role in ("owner", "side", "judge", "parent") or r.held is not None or r.host is None:
+                    continue
+                if ccu_hosts.run_fenced(state, r):
+                    continue
+                t = state.subjects.get(r.about)
+                if not isinstance(t, Task) or not t.open or ccu_reduce.lane_stopped(state, t.lane):
+                    continue
+                if ccu_hosts.blocked_by(state, t):
+                    continue
+                iid = _resolve_task_item_id(case, t.id, needs=t.needs, brief=t.brief, lookup=task_to_item)
+                if not iid:
+                    continue
+                drive_kind = (
+                    "check"
+                    if t.needs.get("node") == "check"
+                    else (str(t.needs["kind"]) if isinstance(t.needs.get("kind"), str) else None)
+                )
+                live_kind = _resolve_eval_kind(t.role, drive_kind=drive_kind)
+                out[(iid, live_kind)] = (r, t)
+            return out
+
+        def complete_item_run(
+            at: float,
+            obs_wake_id: str,
+            iid: str,
+            kind: str,
+            eligible_running: dict[tuple[str, str], tuple[Run, Task]],
+        ) -> Any | None:
+            entry = eligible_running.pop((iid, kind), None)
+            if entry is None:
+                return None
+            run_obj, task_obj = entry
+            outcome = case.canned_outcome(iid, kind)
+            if pr_refs := PR_REF_RE.findall(outcome.summary):
+                sha_match = HEAD_SHA_RE.search(outcome.summary)
+                for pr_ref in dict.fromkeys(pr_refs):
+                    pr_num = pr_ref.rsplit("#", 1)[1]
+                    head_sha = sha_match.group(1) if sha_match else f"{int(pr_num):07d}"
+                    apply_runtime_event(
+                        at - 0.05,
+                        obs_wake_id,
+                        "change.reported",
+                        pr_ref,
+                        {"run": run_obj.id, "head": head_sha},
+                        validate_shipped=True,
+                    )
+            dec_handles = case.decision_handles_for_evidence(outcome.evidence_ids)
+            result_str = _format_canned_worker_result(iid, kind, outcome, decision_handles=dec_handles)
+            run_outcome = "ok" if outcome.status == "ok" and outcome.check_passed is not False else "failed"
+            apply_runtime_event(
+                at,
+                obs_wake_id,
+                "run.ended",
+                run_obj.id,
+                {"outcome": run_outcome, "result": result_str, "dollars": 0.0, "tokens": {}},
+            )
+            completed_items.add(iid)
+            completed_pairs.add((iid, kind))
+            available_evidence.update(outcome.evidence_ids)
+            if outcome.status == "ok" and outcome.check_passed is not False:
+                completed_ok_items.add(iid)
+            realized_order.append((obs_wake_id, iid, kind))
+            emit_trace(
+                at,
+                obs_wake_id,
+                "worker",
+                "item.completed",
+                iid,
+                {
+                    "task_id": task_obj.id,
+                    "run_id": run_obj.id,
+                    "kind": kind,
+                    "status": outcome.status,
+                    "check_passed": outcome.check_passed,
+                    "evidence_ids": list(outcome.evidence_ids),
+                },
+            )
+            return outcome
+
+        def inject_wave(
+            at: float,
+            wake: Any,
+            eligible_running: dict[tuple[str, str], tuple[Run, Task]],
+            *,
+            obs_wake_id: str | None = None,
+        ) -> list[Any]:
+            wave = order.waves.get(wake.id, ())
+            if not wave:
+                return []
+            target_wid = obs_wake_id or wake.id
+            outcomes: list[Any] = []
+            cursor = at
+            if effective_wave_mode == "rank_running":
+                prio_pairs = order.priority_order(case.wake_ids())
+                for iid, kind in prio_pairs:
+                    if len(outcomes) >= len(wave):
+                        break
+                    if (
+                        (iid, kind) not in completed_pairs
+                        and (iid, kind) in eligible_running
+                        and case.item_prereqs_ready(
+                            iid,
+                            wake.id,
+                            completed_items=completed_items,
+                            completed_ok_items=completed_ok_items,
+                            answered_decisions=answered_decisions,
+                        )
+                    ):
+                        cursor += 0.2
+                        if (done := complete_item_run(cursor, target_wid, iid, kind, eligible_running)) is not None:
+                            outcomes.append(done)
+                return outcomes
+
+            for iid, kind in wave:
+                cursor += 0.2
+                if (done := complete_item_run(cursor, target_wid, iid, kind, eligible_running)) is not None:
+                    outcomes.append(done)
+            return outcomes
+
+        attributed_wall = 0.0
+        incremental_wall = 0.0
+        attributed_dollars_dec = Decimal("0")
+        incremental_dollars_dec = Decimal("0")
+        wakes_executed = 0
+        run_succeeded = True
+        run_error: str | None = None
+        opening_id: str | None = None
+        opening_usd: float | None = None
+        carry_seq_for_next_wake: int | None = None
+        last_stop = check_run_stop(case, wake_count=0, wall_seconds=0.0, max_wall_seconds=max_wall_seconds)
+
+        for wake_pos, wake in enumerate(case.wakes):
+            last_stop = check_run_stop(
+                case, wake_count=wakes_executed, wall_seconds=attributed_wall, max_wall_seconds=max_wall_seconds
+            )
+            if last_stop.should_stop:
+                notes.append(f"stopped before {wake.id}: {', '.join(last_stop.reasons)}")
+                break
+
+            wakes_executed += 1
+            t = float(wake.at)
+            seq_before_wake = carry_seq_for_next_wake if carry_seq_for_next_wake is not None else state.seq
+            carry_seq_for_next_wake = None
+            eligible_running = active_worker_runs()
+            emit_trace(t, wake.id, "environment", "wake.started", wake.id, {"caps": dict(wake.caps)})
+
+            for hid in wake.holds_applied:
+                hold = case.graph.holds.get(hid)
+                emit_trace(
+                    t + 0.05,
+                    wake.id,
+                    "environment",
+                    "hold.applied",
+                    hid,
+                    {"scope": hold.scope if hold else hid},
+                )
+            for hid in wake.holds_released:
+                hold = case.graph.holds.get(hid)
+                emit_trace(
+                    t + 0.05,
+                    wake.id,
+                    "environment",
+                    "hold.released",
+                    hid,
+                    {"scope": hold.scope if hold else hid},
+                )
+
+            ev_t = t + 0.06
+            for idx_m, msg in enumerate(wake.owner_messages, start=1):
+                msg_id = str(msg.get("id") or f"{case.ask_id}-{wake.id}-msg-{idx_m}")
+                msg_text = str(msg.get("text") or "")
+                apply_runtime_event(
+                    ev_t,
+                    wake.id,
+                    "owner.said",
+                    msg_id,
+                    {"text": msg_text, "about": ask_id, "channel": f"web/{case.lane}"},
+                )
+                emit_trace(ev_t, wake.id, "environment", "owner.message", msg_id, {"text": msg_text})
+                ev_t += 0.06
+
+            issued_now = set(case.available_decision_handles(available_evidence=available_evidence))
+            for ans in wake.owner_answers:
+                case_did = str(ans.get("decision_id") or "")
+                expected_handle = case.decision_handle(case_did) if case_did in case.graph.decisions else None
+                raw_ans_handle = ans.get("decision_handle")
+                if raw_ans_handle is not None:
+                    if (
+                        not isinstance(raw_ans_handle, str)
+                        or DECISION_HANDLE_FULL_RE.fullmatch(raw_ans_handle) is None
+                        or case.decision_id_for_handle(raw_ans_handle) is None
+                    ):
+                        answer_routing_errors.append(
+                            {
+                                "kind": "answer_delivery",
+                                "status": "invalid_handle",
+                                "wake_id": wake.id,
+                                "decision_id": case_did,
+                                "decision_handle": raw_ans_handle,
+                                "reason": f"invalid decision_handle {raw_ans_handle!r}",
+                            }
+                        )
+                        continue
+                    if expected_handle is not None and raw_ans_handle != expected_handle:
+                        answer_routing_errors.append(
+                            {
+                                "kind": "answer_delivery",
+                                "status": "conflicting_handle",
+                                "wake_id": wake.id,
+                                "decision_id": case_did,
+                                "decision_handle": raw_ans_handle,
+                                "reason": f"answer handle {raw_ans_handle!r} conflicts with {expected_handle!r}",
+                            }
+                        )
+                        continue
+                    expected_handle = raw_ans_handle
+                    case_did = case.decision_id_for_handle(raw_ans_handle) or ""
+
+                if expected_handle is None or expected_handle not in issued_now:
+                    answer_routing_errors.append(
+                        {
+                            "kind": "answer_delivery",
+                            "status": "unissued_handle" if expected_handle else "invalid_handle",
+                            "wake_id": wake.id,
+                            "decision_id": case_did,
+                            "decision_handle": expected_handle,
+                            "reason": f"neutral handle {expected_handle!r} not issued yet",
+                        }
+                    )
+                    continue
+
+                open_cards = [
+                    rdid
+                    for rdid in open_published_cards(case_did)
+                    if rdid in published_cards_by_handle.get(expected_handle, ())
+                    and runtime_dec_to_handle.get(rdid) == expected_handle
+                ]
+                if len(open_cards) == 1:
+                    rdid = open_cards[0]
+                    raw_words = ans.get("words")
+                    if not (isinstance(raw_words, str) and raw_words.strip()):
+                        rid = ans.get("ruling_id")
+                        raw_words = case.graph.rulings.get(rid, "") if isinstance(rid, str) else ""
+                    ruling_words = str(raw_words or "").strip()
+                    choice = str(ans.get("choice") or "")
+                    ans_payload: dict[str, Any] = {
+                        "answer": choice or ruling_words,
+                        "decision_handle": expected_handle,
+                    }
+                    if ruling_words:
+                        ans_payload["words"] = ruling_words
+                    apply_runtime_event(ev_t, wake.id, "decision.answered", rdid, ans_payload)
+                    answered_decisions.add(case_did)
+                    emit_trace(
+                        ev_t,
+                        wake.id,
+                        "environment",
+                        "owner.answered",
+                        case_did,
+                        {"runtime_decision_id": rdid, "decision_handle": expected_handle, **ans_payload},
+                    )
+                    ev_t += 0.1
+                else:
+                    status = (
+                        "ambiguous"
+                        if len(open_cards) > 1
+                        else "withdrawn"
+                        if withdrawn_cards_by_handle.get(expected_handle)
+                        else "unpublished"
+                        if any(
+                            u.get("decision_handle") == expected_handle or expected_handle in u.get("handles_seen", ())
+                            for u in unpublished_decisions
+                        )
+                        else "failed_card"
+                        if failed_cards_by_handle.get(expected_handle)
+                        else "unmatched"
+                    )
+                    answer_routing_errors.append(
+                        {
+                            "kind": "answer_delivery",
+                            "status": status,
+                            "wake_id": wake.id,
+                            "decision_id": case_did,
+                            "decision_handle": expected_handle,
+                            "runtime_decision_ids": open_cards,
+                            "reason": f"cannot route answer for {case_did} ({expected_handle}): {status}",
+                        }
+                    )
+
+            if wake.index >= 2:
+                inject_wave(max(t + 1.0, ev_t + 0.2), wake, eligible_running)
+
+            wake_log_events = [
+                ev
+                for ev in log.events(after=seq_before_wake)
+                if not (ev.subject in owner_run_ids and ev.kind in ("run.started", "run.ended", "inbox.read"))
+            ]
+            wake_input = _build_wake_input(
+                case,
+                wake,
+                state=state,
+                lane_id=case.lane,
+                wake_events=wake_log_events,
+                completed_items=completed_items,
+                available_evidence=available_evidence,
+            )
+            wake_inputs.append(wake_input)
+            w_in_digest = exact_ordered_digest(wake_input)
+            h_digest = history_digest(session_history)
+            prompt_text = render_wake_prompt(wake_input, session_history)
+            history_steps = tuple(turn.to_history_step() for turn in session_history)
+
+            reused = False
+            source_order_id: str | None = None
+            source_repeat: int | None = None
+            source_trace_id: str | None = None
+            source_wake_id: str | None = None
+            dedup_key = ""
+            wake_err: str | None = None
+            assistant_text = ""
+            proposed_actions: tuple[WakeAction, ...] = ()
+            usage = WakeUsage(wall_seconds=0.0, dollars=0.0)
+
+            def _dispatch_provider() -> ProviderWakeResponse:
+                req = ProviderWakeRequest(
+                    case_id=case.id,
+                    order_id=order_id,
+                    repeat=repeat,
+                    wake_id=wake.id,
+                    wake_index=wake.index,
+                    config=config,
+                    arm=arm,
+                    system_prompt=sys_prompt,
+                    wake_input=wake_input,
+                    session_history=tuple(session_history),
+                    prompt_text=prompt_text,
+                    timeout_seconds=wake_timeout_seconds,
+                )
+                return provider.invoke_wake(req, authorization=authorization)
+
+            try:
+                if deduplicator is not None:
+                    res_actions, res_usage, res_text, res_err, hit_info, dedup_key = deduplicator.dispatch_or_reuse(
+                        case_id=case.id,
+                        config_key=config_key,
+                        wake_input=wake_input,
+                        history=history_steps,
+                        repeat=repeat,
+                        order_id=order_id,
+                        trace_id=resolved_trace_id,
+                        wake_id=wake.id,
+                        coordinator_id=provider.coordinator_id,
+                        dispatch=_dispatch_provider,
+                    )
+                    proposed_actions = res_actions
+                    usage = res_usage
+                    assistant_text = res_text
+                    wake_err = res_err
+                    if hit_info is not None:
+                        reused = True
+                        source_order_id = hit_info.source_order_id
+                        source_repeat = hit_info.source_repeat
+                        source_trace_id = hit_info.source_trace_id
+                        source_wake_id = hit_info.source_wake_id
+                else:
+                    resp = _dispatch_provider()
+                    proposed_actions = tuple(resp.actions)
+                    usage = resp.usage
+                    assistant_text = resp.assistant_text
+                    wake_err = resp.error
+            except Exception as exc:
+                wake_err = f"{type(exc).__name__}: {exc}"
+
+            if usage.wall_seconds is None:
+                wake_err = wake_err or f"wake {wake.id}: missing measured wall_seconds"
+                wall_s = 0.0
+            else:
+                wall_s = float(usage.wall_seconds)
+
+            wake_dollars = _to_decimal_usd(usage.dollars if usage.dollars is not None else 0.0, f"{wake.id}.dollars")
+            inc_dollars = Decimal("0") if reused else wake_dollars
+            attributed_dollars_dec += wake_dollars
+            incremental_dollars_dec += inc_dollars
+            attributed_wall += wall_s
+            if not reused:
+                incremental_wall += wall_s
+            if wake.index == 1 and repeat >= 1 and dedup_key:
+                opening_id = dedup_key
+                opening_usd = float(wake_dollars)
+
+            applied_for_wake: list[dict[str, Any]] = []
+            refusals_for_wake: list[ActionRefusal] = []
+            act_t = t + 5.0
+            if wake_err is None:
+                for act_idx, act in enumerate(proposed_actions):
+                    act_t += 0.2
+                    ok, reason, seq_num = apply_runtime_event(
+                        act_t,
+                        wake.id,
+                        act.kind,
+                        act.subject,
+                        act.data,
+                        validate_shipped=True,
+                        from_coordinator=True,
+                    )
+                    if ok:
+                        applied_for_wake.append({"kind": act.kind, "subject": act.subject, "seq": seq_num})
+                    else:
+                        refusal = ActionRefusal(
+                            wake_id=wake.id,
+                            action_index=act_idx,
+                            kind=act.kind,
+                            subject=act.subject,
+                            reason=reason or "refused by shipped runtime",
+                        )
+                        refusals_for_wake.append(refusal)
+                        action_refusals.append(refusal)
+                        if fail_on_refusal:
+                            wake_err = f"action refused ({act.kind} on {act.subject}): {refusal.reason}"
+                            break
+
+            close_owner_run(act_t + 0.3, wake.id)
+
+            act_digest = actions_digest(proposed_actions)
+            turn = SessionTurn(
+                wake_id=wake.id,
+                wake_index=wake.index,
+                now=wake.now,
+                wake_input_digest=w_in_digest,
+                actions_digest=act_digest,
+                applied_actions=tuple(applied_for_wake),
+                refusals=tuple(r.to_dict() for r in refusals_for_wake),
+                assistant_text=assistant_text,
+            )
+            session_history.append(turn)
+
+            wp = WakeProvenance(
+                wake_id=wake.id,
+                wake_index=wake.index,
+                dedup_key=dedup_key,
+                wake_input_digest=w_in_digest,
+                history_digest=h_digest,
+                reused=reused,
+                source_order_id=source_order_id,
+                source_repeat=source_repeat,
+                source_trace_id=source_trace_id,
+                source_wake_id=source_wake_id,
+                reason="reused exact shared prefix" if reused else "dispatched independently",
+                actions_digest=act_digest,
+            )
+            wp.validate()
+            wake_provenances.append(wp)
+
+            wake_ended_data: dict[str, Any] = {
+                "wall_seconds": round(wall_s, 6),
+                "input_tokens": usage.input_tokens,
+                "cached_input_tokens": usage.cached_input_tokens,
+                "cache_write_tokens": usage.cache_write_tokens,
+                "output_tokens": usage.output_tokens,
+                "first_call_input_tokens": usage.first_call_input_tokens,
+                "dollars": float(wake_dollars),
+                "incremental_dollars": float(inc_dollars),
+                "dedup_reused": reused,
+                "dedup_key": dedup_key,
+                "wake_input_digest": w_in_digest,
+                "history_digest": h_digest,
+            }
+            if reused:
+                wake_ended_data |= {
+                    "source_order_id": source_order_id,
+                    "source_repeat": source_repeat,
+                    "source_trace_id": source_trace_id,
+                    "source_wake_id": source_wake_id,
+                }
+            if wake_err is not None:
+                wake_ended_data["error"] = wake_err
+            emit_trace(act_t + 2.0, wake.id, "environment", "wake.ended", wake.id, wake_ended_data)
+
+            wake_records.append(
+                WakeExecutionRecord(
+                    wake_id=wake.id,
+                    wake_index=wake.index,
+                    wake_input_digest=w_in_digest,
+                    history_digest=h_digest,
+                    reused=reused,
+                    usage=usage,
+                    incremental_dollars=float(inc_dollars),
+                    applied_actions=tuple(applied_for_wake),
+                    refusals=tuple(refusals_for_wake),
+                    assistant_text=assistant_text,
+                    error=wake_err,
+                )
+            )
+
+            if wake_err is not None:
+                run_succeeded = False
+                run_error = wake_err
+                notes.append(f"wake {wake.id} failed: {wake_err}")
+                break
+
+            last_stop = check_run_stop(
+                case, wake_count=wakes_executed, wall_seconds=attributed_wall, max_wall_seconds=max_wall_seconds
+            )
+            if last_stop.should_stop and wake_pos + 1 < len(case.wakes):
+                notes.append(f"stopped after {wake.id}: {', '.join(last_stop.reasons)}")
+                break
+
+            if wake.index == 1 and order.waves.get(wake.id):
+                next_wake = case.wakes[wake_pos + 1] if wake_pos + 1 < len(case.wakes) else None
+                obs_wid = next_wake.id if next_wake is not None else wake.id
+                carry_seq_for_next_wake = state.seq
+                post_w1_eligible = active_worker_runs()
+                inject_wave(act_t + 5.0, wake, post_w1_eligible, obs_wake_id=obs_wid)
+                close_owner_run(act_t + 6.0, obs_wid)
+
+        replayed = log.replay(rebuild=True)
+        replay_ok = replayed.seq == state.seq and set(replayed.subjects) == set(state.subjects)
+        log_count = len(log.events())
+
+        provenance = build_trace_provenance(
+            config_key=config_key,
+            wakes=wake_provenances,
+            runtime_revision=runtime_revision,
+            coordinator_id=provider.coordinator_id,
+        )
+        trace = RunnerDriveTrace(
+            trace_id=resolved_trace_id,
+            case_id=case.id,
+            order_id=order_id,
+            config=config.name,
+            model=config.model,
+            repeat=repeat,
+            input_digest=run_input_digest,
+            events=tuple(trace_events),
+            notes=tuple(notes),
+            provenance=provenance.to_dict(),
+        )
+        return MultiWakeRunResult(
+            trace=trace,
+            provenance=provenance,
+            wake_records=tuple(wake_records),
+            wake_inputs=tuple(wake_inputs),
+            session_history=tuple(session_history),
+            action_refusals=tuple(action_refusals),
+            answer_routing_errors=tuple(answer_routing_errors),
+            unpublished_decisions=tuple(unpublished_decisions),
+            realized_order=tuple(realized_order),
+            replay_state_matches=replay_ok,
+            log_event_count=log_count,
+            stop_check=last_stop,
+            succeeded=run_succeeded,
+            error=run_error,
+            attributed_dollars=round(float(attributed_dollars_dec), 6),
+            incremental_dollars=round(float(incremental_dollars_dec), 6),
+            attributed_wall_seconds=round(attributed_wall, 6),
+            incremental_wall_seconds=round(incremental_wall, 6),
+            opening_id=opening_id,
+            opening_usd=opening_usd,
+            live_execution_authorized=live_authorized,
+        )
+    finally:
+        stack.close()
