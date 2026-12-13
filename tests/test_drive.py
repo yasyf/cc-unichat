@@ -3360,7 +3360,18 @@ def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
         (
             [{"id": "c1", "text": "x"}],
             f"{_verdict(True, 'c1', 'first block fake')}\n{_verdict(False, 'c1', 'second block real')}",
-            "multiple verdict blocks",
+            "second block real",
+        ),
+        (
+            [{"id": "c1", "text": "x"}],
+            f"{_verdict(True, 'c1', 'earlier pass')}\n```json:ccu-verdict\n{{broken\n```",
+            "missing verdict for c1",
+        ),
+        (
+            [{"id": "c1", "text": "x"}],
+            f"{_verdict(True, 'c1', 'earlier pass')}\n"
+            '```json:ccu-verdict\n{"verdict": "pass", "reasons": ["unclosed"]}',
+            "missing verdict for c1",
         ),
         ([{"id": "c1", "text": "x"}], json.dumps({"reasons": ["measured 11ms p99"]}), "missing verdict for c1"),
         (
@@ -7261,3 +7272,296 @@ async def test_unstarted_check_neither_passes_nor_reworks_and_revise_recovers(
         if d.timer:
             d.timer.cancel()
         d.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_mixed_review_filters_by_structured_criterion_verdict_and_preserves_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    review_prompt = run.config.text("roles/review.md")
+    assert "```json:ccu-verdict" in review_prompt and '"criteria"' in review_prompt
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    db = tmp_path / "log.db"
+    d = Daemon(Log(db), execs, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        st = d.answer(
+            {
+                "kind": "drive.started",
+                "subject": "lane-a",
+                "data": {
+                    "drive": {
+                        "deliverable": "Mixed review returns only failed criteria to worker",
+                        "items": [
+                            {
+                                "id": "impl",
+                                "worker": "builder",
+                                "brief": "Implement change",
+                                "criteria": [
+                                    {"text": "Lint clean", "check": "lint"},
+                                    {"text": "Latency budget met"},
+                                    {"text": "Rollback verified"},
+                                    {"text": "Docs updated"},
+                                ],
+                                "checks": [{"id": "lint", "command": "ruff check"}],
+                                "max_rework": 1,
+                            },
+                            {"id": "plain_rev", "worker": "builder", "brief": "Criteria-less review", "verify": True},
+                            {"id": "ship", "worker": "rote", "brief": "Ship verified build", "after": ["impl"]},
+                        ],
+                    }
+                },
+            }
+        )
+        w, chk, rev, ship = (
+            st["tasks"]["impl"],
+            f"{st['tasks']['impl']}.check.lint",
+            f"{st['tasks']['impl']}.review",
+            st["tasks"]["ship"],
+        )
+        assert '"criteria"' in d.state[rev].brief and '"reasons"' in d.state[f"{st['tasks']['plain_rev']}.review"].brief
+
+        # Round 0: c2 and c4 pass (with fail-like wording), c3 fails (with pass-like wording), plus noisy reasons.
+        d.submit("run.ended", live_run(d.state, w), {"outcome": "ok", "result": "artifact v0"})
+        d.submit("run.ended", live_run(d.state, chk), {"outcome": "ok", "result": "lint ok"})
+        mixed_payload = {
+            "verdict": "fail",
+            "criteria": {
+                "c2": {"verdict": "pass", "reason": "no failures observed; p99=8ms under 10ms"},
+                "c3": {"verdict": "fail", "reason": "rollback did not pass smoke check"},
+                "c4": {"verdict": "pass", "reason": "fail-closed flags documented cleanly"},
+            },
+            "reasons": [
+                "c2 pass: no failures observed; p99=8ms under 10ms",
+                "c3 fail: rollback did not pass smoke check",
+                "c4 pass: fail-closed flags documented cleanly",
+            ],
+        }
+        mixed_body = f"Mixed review.\n```json:ccu-verdict\n{json.dumps(mixed_payload)}\n```"
+        rev_r0 = live_run(d.state, rev)
+        d.submit("run.ended", rev_r0, {"outcome": "ok", "result": mixed_body})
+
+        expected_fail = [
+            {"id": "c3", "kind": "review", "status": "failed", "detail": "rollback did not pass smoke check"}
+        ]
+        assert d.state[w].open and d.state[w].needs["reworks"] == 1
+        assert d.state[w].needs["failures"] == expected_fail
+        assert d.state[w].needs["history"] == [{"round": 0, "node": rev, "failures": expected_fail}]
+        assert "no failures observed; p99=8ms under 10ms" in (d.state[rev_r0].result or "")
+        assert "fail-closed flags documented cleanly" in (d.state[rev_r0].result or "")
+
+        w_r1 = live_run(d.state, w)
+        proj = json.loads(run.prompt(d.state, {"run": w_r1, "about": w, "role": "builder"}).decode())["projection"]
+        assert proj["rework"]["failures"] == expected_fail
+        assert proj["rework"]["history"] == [{"round": 0, "node": rev, "failures": expected_fail}]
+        rework_dump = json.dumps(proj["rework"])
+        assert "c2" not in rework_dump and "c4" not in rework_dump
+
+        # Round 1: structured all-pass verdict preserves passed evidence and advances downstream.
+        d.submit("run.ended", w_r1, {"outcome": "ok", "result": "artifact v1"})
+        d.submit("run.ended", live_run(d.state, chk), {"outcome": "ok", "result": "lint ok v1"})
+        pass_payload = {
+            "verdict": "pass",
+            "criteria": {
+                "c2": {"verdict": "pass", "reason": "measured p99=7ms across 10k ops"},
+                "c3": {"verdict": "pass", "reason": "rollback smoke check succeeded"},
+                "c4": {"verdict": "pass", "reason": "docs match final flags"},
+            },
+        }
+        pass_body = f"All criteria verified.\n```json:ccu-verdict\n{json.dumps(pass_payload)}\n```"
+        d.submit("run.ended", live_run(d.state, rev), {"outcome": "ok", "result": pass_body})
+        assert d.state[rev].outcome == "ok" and any(r.about == ship for r in d.state.live(Run))
+        gate = hosts.gate_result(d.state, d.state[rev]) or ""
+        assert "measured p99=7ms across 10k ops" in gate and "rollback smoke check succeeded" in gate
+
+        assert Log(db).replay() == d.state
+        assert Log(db).replay(rebuild=True) == d.state
+    finally:
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+
+def test_last_marked_verdict_block_handles_corrections_trailing_ack_and_fails_closed() -> None:
+    def block(payload: dict[str, Any] | str) -> str:
+        raw = payload if isinstance(payload, str) else json.dumps(payload)
+        return f"```json:ccu-verdict\n{raw}\n```"
+
+    rt = Task(
+        id="task-1.impl.review",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="Review impl",
+        role="review",
+        needs={
+            "node": "review",
+            "criteria": [
+                {"id": "c2", "text": "Latency budget met"},
+                {"id": "c3", "text": "Rollback verified"},
+                {"id": "c4", "text": "Docs updated"},
+            ],
+        },
+    )
+    plain_rt = replace(rt, needs={"node": "review", "criteria": []})
+
+    pass_crit = {
+        "c2": {"verdict": "pass", "reason": "measured p99=7ms across 10k ops"},
+        "c3": {"verdict": "pass", "reason": "rollback smoke check succeeded"},
+        "c4": {"verdict": "pass", "reason": "docs match final flags"},
+    }
+    mixed_crit = {
+        "c2": {"verdict": "pass", "reason": "measured p99=8ms under 10ms"},
+        "c3": {"verdict": "fail", "reason": "rollback smoke check failed"},
+        "c4": {"verdict": "pass", "reason": "docs updated cleanly"},
+    }
+    only_c3 = [{"id": "c3", "kind": "review", "status": "failed", "detail": "rollback smoke check failed"}]
+
+    # 1. Corrections: last marked block wins in both directions (pass -> fail, fail -> pass).
+    pass_then_fail = (
+        f"Initial read looked green.\n{block({'verdict': 'pass', 'criteria': pass_crit})}\n"
+        f"Correction: rollback smoke failed on rerun.\n{block({'verdict': 'fail', 'criteria': mixed_crit})}\n"
+    )
+    ok_pf, sum_pf, fails_pf = drive.evaluate_verdict(rt, pass_then_fail)
+    assert ok_pf is False and sum_pf == "c3: rollback smoke check failed" and fails_pf == only_c3
+
+    fail_then_pass = (
+        f"Initial failure.\n{block({'verdict': 'fail', 'criteria': mixed_crit})}\n"
+        f"Correction: re-ran against fixed head.\n{block({'verdict': 'pass', 'criteria': pass_crit})}\n"
+    )
+    ok_fp, sum_fp, fails_fp = drive.evaluate_verdict(rt, fail_then_pass)
+    assert ok_fp is True and fails_fp == []
+    assert sum_fp == (
+        "c2: measured p99=7ms across 10k ops; c3: rollback smoke check succeeded; c4: docs match final flags"
+    )
+
+    # 2. Trailing acknowledgment after findings (notice BEFORE findings, then system init and acknowledgment).
+    notice_before_findings_then_ack = (
+        "<task-notification><task-id>bg_1</task-id>background Chrome server exited 0</task-notification>\n"
+        "Checked Chrome and rollback against the criteria.\n"
+        f"{block({'verdict': 'fail', 'criteria': mixed_crit})}\n"
+        '{"type": "system", "subtype": "init", "cwd": "/tmp/work"}\n'
+        "Noted — background Chrome server exited cleanly; findings above stand.\n"
+        "Reminder: reviewers end with one ```json:ccu-verdict block.\n"
+        '```json\n{"verdict": "pass", "note": "plain json fence ignored"}\n```'
+    )
+    ok_ack, sum_ack, fails_ack = drive.evaluate_verdict(rt, notice_before_findings_then_ack)
+    assert ok_ack is False and sum_ack == "c3: rollback smoke check failed" and fails_ack == only_c3
+
+    pass_with_trailing_ack = (
+        "<task-notification>watcher completed</task-notification>\n"
+        f"Verified all criteria.\n{block({'verdict': 'pass', 'criteria': pass_crit})}\n"
+        '{"type": "system", "subtype": "init"}\n'
+        "Noted — background watcher exited cleanly."
+    )
+    ok_pa, _, fails_pa = drive.evaluate_verdict(rt, pass_with_trailing_ack)
+    assert ok_pa is True and fails_pa == []
+
+    # 3. Never fall back to an earlier passing block when the final marked block is malformed or invalid.
+    valid_pass = block({"verdict": "pass", "criteria": pass_crit})
+    malformed_finals = [
+        block("{broken"),
+        f"```json:ccu-verdict\n{json.dumps({'verdict': 'pass', 'criteria': pass_crit})}",
+        "```json:ccu-verdict\n```",
+        block({"criteria": pass_crit}),
+        block({"verdict": "maybe", "criteria": pass_crit}),
+        block({"verdict": "pass", "criteria": ["c2"]}),
+        block({"verdict": "pass", "criteria": {"c2": pass_crit["c2"], "c3": pass_crit["c3"]}}),
+        block({"verdict": "pass", "criteria": pass_crit | {"c4": {"verdict": "pass", "reason": "ok"}}}),
+    ]
+    for bad_final in malformed_finals:
+        ok_m, _, fails_m = drive.evaluate_verdict(rt, f"{valid_pass}\nCorrection:\n{bad_final}")
+        assert ok_m is False and fails_m
+
+    # 4. Contradictions, invalid criteria shapes, and missing criteria fail closed.
+    ok_contra, sum_contra, fails_contra = drive.evaluate_verdict(rt, block({"verdict": "pass", "criteria": mixed_crit}))
+    assert ok_contra is False and sum_contra == "c3: rollback smoke check failed" and fails_contra == only_c3
+
+    ok_miss_pass, _, fails_mp = drive.evaluate_verdict(
+        rt,
+        block(
+            {
+                "verdict": "pass",
+                "criteria": {
+                    "c2": {"verdict": "pass", "reason": "ok"},
+                    "c3": {"verdict": "pass", "reason": "rollback verified cleanly"},
+                },
+            }
+        ),
+    )
+    assert ok_miss_pass is False and [(f["id"], f["status"]) for f in fails_mp] == [
+        ("c2", "missing_evidence"),
+        ("c4", "missing_evidence"),
+    ]
+
+    ok_miss_fail, _, fails_mf = drive.evaluate_verdict(
+        rt,
+        block(
+            {
+                "verdict": "fail",
+                "criteria": {
+                    "c2": {"verdict": "pass", "reason": "measured p99=8ms under 10ms"},
+                    "c3": {"verdict": "fail", "reason": "rollback smoke check failed"},
+                },
+            }
+        ),
+    )
+    assert ok_miss_fail is False and [(f["id"], f["status"]) for f in fails_mf] == [
+        ("c3", "failed"),
+        ("c4", "missing_evidence"),
+    ]
+
+    ok_empty_crit, _, fails_ec = drive.evaluate_verdict(plain_rt, block({"verdict": "pass", "criteria": {}}))
+    assert ok_empty_crit is False and fails_ec[0]["status"] == "missing_evidence"
+
+    ok_fail_empty_reason, _, fails_fer = drive.evaluate_verdict(
+        rt,
+        block(
+            {
+                "verdict": "fail",
+                "criteria": pass_crit | {"c3": {"verdict": "fail", "reason": ""}},
+            }
+        ),
+    )
+    assert ok_fail_empty_reason is False and fails_fer == [
+        {"id": "c3", "kind": "review", "status": "failed", "detail": "criterion c3 failed without reason"}
+    ]
+
+    ok_all_pass_fail, _, fails_apf = drive.evaluate_verdict(rt, block({"verdict": "fail", "criteria": pass_crit}))
+    assert ok_all_pass_fail is False and fails_apf == [
+        {"id": "review", "kind": "review", "status": "failed", "detail": "review failed without reasons"}
+    ]
+
+    ok_all_pass_reason, _, fails_apr = drive.evaluate_verdict(
+        rt, block({"verdict": "fail", "criteria": pass_crit, "reasons": ["overall regression detected"]})
+    )
+    assert ok_all_pass_reason is False and fails_apr == [
+        {"id": "review", "kind": "review", "status": "failed", "detail": "overall regression detected"}
+    ]
+
+    for bad_payload in (
+        {"verdict": "fail", "criteria": None},
+        {"verdict": "fail", "criteria": ["c2"]},
+        {"verdict": "fail", "criteria": "c2"},
+    ):
+        ok_b, _, fails_b = drive.evaluate_verdict(rt, block(bad_payload))
+        assert ok_b is False and fails_b[0]["status"] == "missing_evidence"
+
+    for bad_entry in ("fail", None, {"verdict": True, "reason": "good"}, {"verdict": "ok", "reason": "good"}):
+        ok_e, _, fails_e = drive.evaluate_verdict(rt, block({"verdict": "fail", "criteria": {"c2": bad_entry}}))
+        assert ok_e is False and fails_e[0]["id"] == "c2" and fails_e[0]["status"] == "missing_evidence"
+
+    ok_blank_key, _, fails_bk = drive.evaluate_verdict(
+        plain_rt, block({"verdict": "pass", "criteria": {" ": {"verdict": "pass", "reason": "blank criterion key"}}})
+    )
+    assert ok_blank_key is False and fails_bk[0]["id"] == "review" and fails_bk[0]["status"] == "missing_evidence"
