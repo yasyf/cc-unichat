@@ -22,21 +22,39 @@ payload = json.loads(sys.stdin.read())
 log_path = Path(os.environ["FAKE_CODEX_LOG"])
 mode = os.environ.get("FAKE_CODEX_MODE", "success")
 
-ask = next(r["id"] for r in payload["projection"]["open"] if r.get("kind") == "ask")
-ready = set()
-for t in payload["projection"].get("tasks") or ():
-    if t.get("outcome") == "ok":
-        ready.add(t["id"])
-        if "." in t["id"]:
-            ready.add(t["id"].split(".", 1)[1])
-
 state_file = Path.cwd() / ".fake_codex_state.json"
-st = json.loads(state_file.read_text(encoding="utf-8")) if state_file.is_file() else {{"wake": 0, "done": []}}
+st = (
+    json.loads(state_file.read_text(encoding="utf-8"))
+    if state_file.is_file()
+    else {{"wake": 0, "done": [], "ask": None, "sessions": {{}}}}
+)
 st["wake"] += 1
 widx = st["wake"]
 done = set(st["done"])
+resumed_from = argv[argv.index("resume") + 1] if "resume" in argv else None
+
+if "projection" in payload:
+    ask = next(r["id"] for r in payload["projection"]["open"] if r.get("kind") == "ask")
+    st["ask"] = ask
+else:
+    ask = st["ask"]
+
+ready = set()
+if "projection" in payload:
+    for t in payload["projection"].get("tasks") or ():
+        if t.get("outcome") == "ok":
+            ready.add(t["id"])
+            if "." in t["id"]:
+                ready.add(t["id"].split(".", 1)[1])
 
 events = payload.get("events") or []
+for ev in events:
+    if ev.get("kind") == "run.ended" and ev.get("task"):
+        tid = str(ev["task"])
+        ready.add(tid)
+        if "." in tid:
+            ready.add(tid.split(".", 1)[1])
+
 ruling_msgs = [
     ev for ev in events
     if ev.get("kind") == "owner.said"
@@ -47,6 +65,10 @@ answered_msgs = [ev for ev in events if ev.get("kind") == "decision.answered"]
 rec = {{
     "wake": widx,
     "argv": argv,
+    "resumed_from": resumed_from,
+    "has_projection": "projection" in payload,
+    "has_changed": "changed" in payload,
+    "has_session": "session" in payload,
     "has_openai_key": bool(os.environ.get("OPENAI_API_KEY")),
     "has_exa_key": bool(os.environ.get("EXA_API_KEY")),
     "has_kept_secret": "CEREBRAS_API_KEY" in os.environ,
@@ -217,11 +239,15 @@ if widx == 4:
             assert p.returncode == 0, p.stderr
             done.add(did)
 
+tid = resumed_from or f"t-synth-w{{widx}}"
+prev = st["sessions"].get(tid, {{"in": 0, "out": 0}})
+cum_in, cum_out = prev["in"] + 1200, prev["out"] + 250
+st["sessions"][tid] = {{"in": cum_in, "out": cum_out}}
 st["done"] = sorted(done)
 state_file.write_text(json.dumps(st), encoding="utf-8")
 
 print(f"synthetic codex stderr wake {{widx}} {{os.environ.get('OPENAI_API_KEY', '')}}", file=sys.stderr)
-print(json.dumps({{"type": "thread.started", "thread_id": f"t-synth-w{{widx}}"}}))
+print(json.dumps({{"type": "thread.started", "thread_id": tid}}))
 msg_item = {{"id": f"m{{widx}}", "type": "agent_message", "text": f"wake {{widx}} done"}}
 print(json.dumps({{"type": "item.completed", "item": msg_item}}))
 print(
@@ -229,10 +255,10 @@ print(
         {{
             "type": "turn.completed",
             "usage": {{
-                "input_tokens": 1200,
+                "input_tokens": cum_in,
                 "cached_input_tokens": 0,
                 "cache_write_input_tokens": 0,
-                "output_tokens": 250,
+                "output_tokens": cum_out,
             }},
         }}
     )
@@ -379,9 +405,13 @@ def test_single_shared_ruling_order_a_astra_medium_cli_end_to_end(tmp_path: Path
     saved_fresh = load_saved_trials(fresh_out)
     assert len(saved_fresh) == 1 and saved_fresh[0]["transcript_path"] == trial["transcript_path"]
 
-    # Launch parity verified on every wake of the fake codex CLI.
+    # Launch parity verified on every wake of the fake codex CLI (w1-w3 cold at 1800s gaps, w4 resumed at 1200s).
     launches = [json.loads(ln) for ln in fake_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert [r["wake"] for r in launches] == [1, 2, 3, 4]
+    assert [r["resumed_from"] for r in launches] == [None, None, None, "t-synth-w3"]
+    assert [r["has_projection"] for r in launches] == [True, True, True, False]
+    assert [r["has_session"] for r in launches] == [False, False, False, True]
+    assert len({r["codex_home"] for r in launches}) == 1
     assert not kept_tripwire.exists()
     assert set(sec_calls.read_text(encoding="utf-8").splitlines()) == {"sec-openai", "sec-exa"}
     for r in launches:
