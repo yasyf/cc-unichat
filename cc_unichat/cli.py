@@ -427,9 +427,9 @@ def stop(task: str, why: str) -> None:
 @main.command("stop-lane")
 @click.argument("lane")
 @click.argument("why")
-@click.option("--owner", help="Named surviving owner outside LANE for cleanup (e.g. operator or a surviving lane id).")
+@click.option("--owner", help="Live lane outside LANE to own the cleanup task (defaults to lane-main).")
 def stop_lane(lane: str, why: str, owner: str | None) -> None:
-    """Stop a lane durably, cancel work and check-backs, withdraw open cards, and assign cleanup."""
+    """Permanently stop the whole LANE (blocks all new work), cancel work, withdraw open cards, and assign cleanup."""
     send("lane.stopped", lane, why=why, **({"owner": owner} if owner is not None else {}))
 
 
@@ -569,7 +569,7 @@ def load_json(raw: str, hint: str = "DEFINITION") -> Any:
 
 @main.group(name="drive")
 def drive_group() -> None:
-    """Validate, start, revise, and stop drives through one daemon compiler."""
+    """Validate, start, and revise drives, or permanently stop a whole lane."""
 
 
 @drive_group.command(name="check")

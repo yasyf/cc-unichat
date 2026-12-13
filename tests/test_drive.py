@@ -1187,8 +1187,9 @@ async def test_disposable_offline_store_cli_check_start_mid_run_revise_and_stop(
             )
             assert sp.exit_code == 0, sp.output
             stopped_out = json.loads(sp.output)
-            assert stopped_out["lane"] == "lane-drive"
-            assert stopped_out["cleanup"]["task"] == "task-cleanup-lane-drive.lane-ops"
+            assert set(stopped_out) == {"seq", "cleanup"}
+            assert stopped_out["cleanup"] == "task-cleanup-lane-drive.lane-ops"
+            assert daemon.state["lane-drive"].stopped == "operator halted starter"
 
         assert Log(tmp_path / "log.db").replay(rebuild=True) == daemon.state
     finally:

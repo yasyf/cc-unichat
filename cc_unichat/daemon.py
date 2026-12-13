@@ -386,43 +386,16 @@ class Daemon:
             return {"refused": f"{ev_kind} {subject} cannot be applied: {detail}"}
         if check:
             return drive.check_summary(self.state, doc)
-        before = self.state
         state = self.append(kind, subject, ev_data, None, None)
         if kind == "lane.stopped":
-            return self.stop_report(before, state, subject)
+            ctask = next((t.id for t in state.live(Task) if t.needs.get("cleanup_for") == subject), None)
+            return {"seq": state.seq, "cleanup": ctask}
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
         if kind in ("drive.started", "drive.revised"):
             return drive.reply(state, kind, subject, data)
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
-
-    def stop_report(self, before: State, state: State, lane_id: str) -> dict[str, Any]:
-        ln, lor = state[lane_id], reduce.lane_of_run
-        hist = [f"release-{r.id}" for r in state.of(Run) if r.released is None and hosts.holds(r)]
-        info = reduce.lane_resources(state, lane_id, self.log.last_at("host.released", hist))
-        owner = reduce.surviving_owner(state, lane_id, ln.cleanup_owner)
-        ctask = next((t.id for t in state.live(Task) if t.needs.get("cleanup_for") == lane_id), None)
-        tasks = [t for t in before.live(Task) if t.lane == lane_id and not state[t.id].open]
-        cur = f"curate-{lane_id}"
-        held = [r.id for r in before.live(Run) if lor(before, r) == lane_id and r.held and not state[r.id].open]
-        cancelled = {
-            "tasks": sorted(t.id for t in tasks if t.wait.deadline is None),
-            "checkbacks": sorted(t.id for t in tasks if t.wait.deadline is not None),
-            "asks": sorted(a.id for a in before.live(Ask) if a.lane == lane_id and not state[a.id].open),
-            "curations": [cur] if (c := before.subjects.get(cur)) and c.open and not state[cur].open else [],
-            "held_runs": sorted(held),
-        }
-        st = "assigned" if ctask else "handed_off" if owner else "owner_required"
-        cleanup = {"task": ctask, "status": st, "owner": owner, "unresolved": info["unresolved"]}
-        out = {"seq": state.seq, "lane": lane_id, "stopped": ln.stopped, "stopped_at": ln.stopped_at}
-        out |= {"cancelled": cancelled, "cleanup": cleanup}
-        out["stopping_runs"] = sorted(r.id for r in state.live(Run) if lor(state, r) == lane_id and r.role != "judge")
-        out["withdrawn_cards"] = sorted(
-            d.id for d in before.live(Decision) if d.lane == lane_id and not state[d.id].open
-        )
-        out["reconciling_changes"] = sorted(c.id for c in state.live(Change) if c.lane == lane_id and c.queued)
-        return out | {k: info[k] for k in ("resources", "confirmed_absence", "unknown_coverage")}
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
         if self.ready and request["kind"] in ("say", "decide"):
