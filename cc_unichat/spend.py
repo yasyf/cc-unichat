@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from . import reduce
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import META, PROFILES, capped, generations, holds, local, queued, runnable, running, seq, task_order
+from .hosts import CURSOR, META, PROFILES, capped, generations, holds, local, queued, runnable, running, seq, task_order
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, HANDLERS, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
@@ -145,11 +145,29 @@ def answers_owner(state: State, run: Run) -> bool:
     return any(not any(p.ref for p in reduce.told(state, ask)) for ask in said)
 
 
+def has_usage(dollars: float | None, tokens: Mapping[str, int] | None) -> bool:
+    return (dollars or 0) > 0 or any(v > 0 for v in (tokens or {}).values())
+
+
+def settled(run: Run) -> bool:
+    return run.usage in ("scoped", "cumulative") or (run.usage is None and has_usage(run.dollars, run.tokens))
+
+
+def session_of(run: Run, data: Mapping[str, Any] | None = None) -> str | None:
+    if sid := (data or {}).get("session") or run.session:
+        return sid
+    return (run.host.removeprefix(f"{CURSOR}:") or None) if run.host and run.host.startswith(f"{CURSOR}:") else None
+
+
+def cumulative(run: Run) -> bool:
+    return run.usage == "cumulative" or (run.usage is None and not run.open and has_usage(run.dollars, run.tokens))
+
+
 def late_usage(run: Run, data: Mapping[str, Any]) -> dict[str, Any]:
-    paid = (data.get("dollars") or 0) > 0 or any(v > 0 for v in (data.get("tokens") or {}).values())
-    if run.open or run.dollars > 0 or any(v > 0 for v in run.tokens.values()) or not paid:
+    if run.open or settled(run) or not has_usage(data.get("dollars"), data.get("tokens")):
         return {}
-    return {k: data[k] for k in ("dollars", "tokens", "session", "model") if data.get(k) is not None}
+    keys = ("dollars", "tokens", "session", "model", "scoped")
+    return {k: data[k] for k in keys if data.get(k) is not None and (k != "scoped" or data[k])}
 
 
 def record(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
@@ -158,14 +176,48 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
         late = event.kind == "run.usage"
         if not (cur := state.subjects.get(was.id) if (bool(late_usage(was, d)) if late else was.open) else None):
             return state, effects
-        dollars = was.dollars if d.get("dollars") is None else d["dollars"]
-        tokens = Counter(was.tokens if d.get("tokens") is None else d["tokens"])
-        session = d.get("session") if (late or event.kind == "run.ended") and d.get("tokens") else None
-        for earlier in [r for r in before.of(Run) if session is not None and r.session == session and r.id != was.id]:
-            dollars -= earlier.dollars
-            tokens.subtract(earlier.tokens)
-        extra = {k: getattr(cur, k) or d.get(k) for k in (("model", "session") if late else ())}
-        return state.put(replace(cur, dollars=dollars, tokens=dict(tokens), **extra)), effects
+        raw_usd, raw_tok = d.get("dollars"), d.get("tokens")
+        paid = has_usage(raw_usd, raw_tok)
+        take = paid and (late or event.kind in ("run.alive", "run.ended"))
+        dollars = was.dollars if not take or raw_usd is None else max(0.0, float(raw_usd))
+        tokens = dict(was.tokens if not take or raw_tok is None else {k: max(0, v) for k, v in raw_tok.items()})
+        if not (paid and (late or event.kind == "run.ended")):
+            partial = has_usage(dollars, tokens) and (event.kind == "run.alive" or not cur.open)
+            kind, sid = "partial" if partial else was.usage, cur.session or d.get("session") or was.session
+            return state.put(replace(cur, dollars=dollars, tokens=tokens, usage=kind, session=sid)), effects
+        is_scoped, sid = bool(d.get("scoped")), session_of(was, d)
+        peers = [r for r in before.of(Run) if sid is not None and r.id != was.id and session_of(r) == sid]
+        by_start = all(r.started is not None for r in (was, *peers))
+
+        def order(r: Run) -> tuple[float, int, str] | tuple[int, str]:
+            return (r.started, seq(r.id), r.id) if by_start and r.started is not None else (seq(r.id), r.id)
+
+        earlier = [r for r in peers if order(r) < order(was)]
+        later_cum = [r for r in peers if order(r) > order(was) and cumulative(r)]
+        ear_usd, ear_tok = sum(r.dollars for r in earlier), sum((Counter(r.tokens) for r in earlier), Counter())
+        if later_cum:
+            cut = order(max(later_cum, key=order))
+            covered = [r for r in peers if order(r) <= cut or (not is_scoped and (r.open or r.usage == "partial"))]
+            base_usd, base_tok = (was.dollars, dict(was.tokens)) if session_of(was) == sid else (0.0, {})
+            cov_usd = base_usd + sum(r.dollars for r in covered)
+            cov_tok = sum((Counter(r.tokens) for r in covered), Counter(base_tok))
+            if raw_usd is not None:
+                dollars = base_usd + max(0.0, (ear_usd + dollars if is_scoped else dollars) - cov_usd)
+            if raw_tok is not None:
+                tokens = base_tok | {
+                    k: base_tok.get(k, 0) + ex
+                    for k, v in tokens.items()
+                    if (ex := max(0, (ear_tok[k] + v if is_scoped else v) - cov_tok[k]))
+                }
+        elif not is_scoped and (sub := [r for r in peers if order(r) < order(was) or r.open or r.usage == "partial"]):
+            sub_usd, sub_tok = sum(r.dollars for r in sub), sum((Counter(r.tokens) for r in sub), Counter())
+            if raw_usd is not None:
+                dollars = max(0.0, dollars - sub_usd)
+            if raw_tok is not None:
+                tokens = {k: max(0, v - sub_tok[k]) for k, v in tokens.items()}
+        kind, sess = "scoped" if is_scoped else "cumulative", cur.session or d.get("session") or was.session
+        extra = {"model": cur.model or d.get("model")} if late else {}
+        return state.put(replace(cur, dollars=dollars, tokens=tokens, usage=kind, session=sess, **extra)), effects
     if event.kind in ("judge.answered", "post.rewritten") and (calls := d.get("spent")):
         lane = lane_of(state, event.subject)
         for n, call in enumerate(calls):

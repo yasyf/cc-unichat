@@ -178,6 +178,7 @@ class Run(Subject):
     wakes: frozenset[int] = frozenset()
     warned: bool = False
     released: bool | None = None
+    usage: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
