@@ -927,6 +927,7 @@ def test_pilot_loop_sums_saved_spend_and_stops_at_1250_across_invocations(
         )
 
     monkeypatch.setattr(pilot, "run_trial", offline_run_trial)
+    monkeypatch.setattr(pilot, "preflight_arms", lambda _arms, **_kw: {})
     rc_smoke = pilot.main(
         [
             "--live-paid",

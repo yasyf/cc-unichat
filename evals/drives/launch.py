@@ -4,12 +4,14 @@ import asyncio
 import copy
 import json
 import os
+import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +24,12 @@ from evals.run import GEMINI_EXCLUDED_TOOLS, RolePrompt, compute_dollars, load_m
 
 PROJECT_FILE = Path(__file__).resolve().parents[1] / "project.md"
 EVAL_RULES: tuple[str, ...] = ()
+ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:[:?+-][^}]*)?\}")
+AUTH_STATUS_TIMEOUT = 15.0
+
+
+class LaunchPreflightError(RuntimeError):
+    """Raised when required model CLI, sign-in, or Exa availability cannot be established before a trial."""
 
 
 @dataclass(frozen=True)
@@ -75,46 +83,42 @@ def _clear_config_caches() -> None:
     config.layers.cache_clear()
 
 
-def _run_coro_sync(coro: Any) -> Any:
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    try:
-        coro.send(None)
-    except StopIteration as done:
-        return done.value
-    coro.close()
-    raise RuntimeError("coroutine unexpectedly suspended inside running event loop")
+def _tooling_from_table(merged: Mapping[str, Any], *, include_secrets: bool) -> dict[str, Any]:
+    owner = merged.get("role", {}).get("owner", {})
+    session = merged.get("session", {})
+    secrets = copy.deepcopy(merged.get("secrets") or {}) if include_secrets else {}
+    return {
+        "mcp": copy.deepcopy(owner.get("mcp") or {}),
+        "strict_mcp": bool(owner.get("strict_mcp", True)),
+        "owner_env": copy.deepcopy(owner.get("env") or {}),
+        "owner_args": list(owner.get("args") or ()),
+        "codex_config": list(owner.get("codex_config") or ()),
+        "session_env": copy.deepcopy(session.get("env") or {}),
+        "session_settings": copy.deepcopy(session.get("settings") or {}),
+        "session_args": list(session.get("args") or ()),
+        "session_disallowed": list(session.get("disallowed") or ()),
+        "session_denied": list(session.get("denied") or ()),
+        "secrets": secrets,
+        "title_key_env": str((merged.get("title") or {}).get("key_env", "CEREBRAS_API_KEY")),
+    }
+
+
+def _package_owner_tooling(xdg_cfg: Path, prompt_state: Path) -> dict[str, Any]:
+    """Read package-only owner tooling without inspecting host config or state."""
+    with _isolated_prompt_env(xdg_cfg, prompt_state):
+        pkg = copy.deepcopy(config.layers()[0][0])
+    return _tooling_from_table(pkg, include_secrets=False)
 
 
 def _live_owner_tooling() -> dict[str, Any]:
-    """Read non-project coordinator tooling (MCP/Exa, session settings, kept secret names) from live config layers."""
+    """Read non-project coordinator tooling (MCP/Exa, session settings, secrets) from live config layers."""
     _clear_config_caches()
     try:
-        tables, _ = config.layers()
+        tables, problems = config.layers()
+        if problems:
+            raise LaunchPreflightError(f"live coordinator config error: {'; '.join(problems)}")
         merged = config.merged(config.merged(tables[0], tables[1]), tables[2])
-        owner = merged.get("role", {}).get("owner", {})
-        session = merged.get("session", {})
-        kept_secrets = {
-            name: copy.deepcopy(spec)
-            for name, spec in (merged.get("secrets") or {}).items()
-            if isinstance(spec, Mapping) and spec.get("inherit") is False
-        }
-        return {
-            "mcp": copy.deepcopy(owner.get("mcp") or {}),
-            "strict_mcp": bool(owner.get("strict_mcp", True)),
-            "owner_env": copy.deepcopy(owner.get("env") or {}),
-            "owner_args": list(owner.get("args") or ()),
-            "codex_config": list(owner.get("codex_config") or ()),
-            "session_env": copy.deepcopy(session.get("env") or {}),
-            "session_settings": copy.deepcopy(session.get("settings") or {}),
-            "session_args": list(session.get("args") or ()),
-            "session_disallowed": list(session.get("disallowed") or ()),
-            "session_denied": list(session.get("denied") or ()),
-            "kept_secrets": kept_secrets,
-            "title_key_env": str((merged.get("title") or {}).get("key_env", "CEREBRAS_API_KEY")),
-        }
+        return _tooling_from_table(merged, include_secrets=True)
     finally:
         _clear_config_caches()
 
@@ -215,7 +219,7 @@ def _eval_runtime_config(
     pkg["session"]["disallowed"] = list(tooling["session_disallowed"])
     pkg["session"]["denied"] = list(tooling["session_denied"])
     pkg["session"]["packs"] = []
-    pkg["secrets"] = copy.deepcopy(tooling["kept_secrets"])
+    pkg["secrets"] = copy.deepcopy(tooling["secrets"])
     pkg["title"]["key_env"] = tooling["title_key_env"]
     with (
         patch.dict(config.SETTINGS, pkg, clear=True),
@@ -250,7 +254,7 @@ def build_ccu_shim(
     return shim
 
 
-def prepare_launch(
+async def prepare_launch_async(
     arm: Arm,
     *,
     meta_dir: Path,
@@ -260,8 +264,14 @@ def prepare_launch(
     work_dir: Path | None = None,
     mcp: Mapping[str, Any] | None = None,
     strict_mcp: bool | None = None,
+    live_services: bool = False,
 ) -> LaunchSpec:
-    """Build launch argv/prefix/env via shipped daemon run.command + run.environment (plus eval-only Gemini adapter)."""
+    """Build launch argv/prefix/env via shipped daemon run.command + run.environment (plus eval-only Gemini adapter).
+
+    When ``live_services=False`` (default, used for offline proofs), host config layers and secret commands are never
+    read or executed. When ``live_services=True`` (paid execution only), live config layers and ``run.environment()``
+    (including ``run.remember_secrets()`` for inherited secrets and filtering kept secrets) are used directly.
+    """
     proj = PROJECT_FILE.read_text(encoding="utf-8") if project_rules is None else project_rules
     if EVAL_RULES:
         proj = "\n\n".join(filter(None, (proj, *EVAL_RULES)))
@@ -273,7 +283,7 @@ def prepare_launch(
     resolved_work.mkdir(parents=True, exist_ok=True)
     ccu_shim = build_ccu_shim(shim_dir, xdg_state_home=xdg_state_home, xdg_config_home=xdg_cfg)
 
-    tooling = _live_owner_tooling()
+    tooling = _live_owner_tooling() if live_services else _package_owner_tooling(xdg_cfg, prompt_state)
     effective_mcp = copy.deepcopy(dict(mcp)) if mcp is not None else copy.deepcopy(tooling["mcp"])
     effective_strict = tooling["strict_mcp"] if strict_mcp is None else bool(strict_mcp)
 
@@ -308,7 +318,7 @@ def prepare_launch(
             session_env=dict(session["env"]),
             session_settings=dict(session["settings"]),
         )
-        env = _run_coro_sync(run.environment(run_id, "owner", verify=False))
+        env = await run.environment(run_id, "owner", verify=False)
         env["PATH"] = f"{shim_dir}:{env.get('PATH', '/usr/bin:/bin')}"
         env["XDG_STATE_HOME"] = str(xdg_state_home)
         env["HOOKS_CCU"] = str(ccu_shim)
@@ -342,6 +352,282 @@ def prepare_launch(
             env |= {"GEMINI_SYSTEM_MD": str(sys_md), "GEMINI_CLI_TRUST_WORKSPACE": "true"}
             return LaunchSpec(arm, argv, b"", rules, env, rp, daemon_argv=False, work_dir=resolved_work)
     raise ValueError(f"unsupported arm cli: {arm.cli}")
+
+
+def prepare_launch(
+    arm: Arm,
+    *,
+    meta_dir: Path,
+    xdg_state_home: Path,
+    run_id: str,
+    project_rules: str | None = None,
+    work_dir: Path | None = None,
+    mcp: Mapping[str, Any] | None = None,
+    strict_mcp: bool | None = None,
+    live_services: bool = False,
+) -> LaunchSpec:
+    """Synchronous wrapper around ``prepare_launch_async``."""
+    coro = prepare_launch_async(
+        arm,
+        meta_dir=meta_dir,
+        xdg_state_home=xdg_state_home,
+        run_id=run_id,
+        project_rules=project_rules,
+        work_dir=work_dir,
+        mcp=mcp,
+        strict_mcp=strict_mcp,
+        live_services=live_services,
+    )
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    try:
+        coro.send(None)
+    except StopIteration as done:
+        return done.value
+    coro.close()
+    raise RuntimeError("use prepare_launch_async() inside a running event loop")
+
+
+def _find_exa_mcp(mcp: Mapping[str, Any]) -> tuple[str, Mapping[str, Any]] | None:
+    for name, spec in mcp.items():
+        if not isinstance(spec, Mapping):
+            continue
+        haystack = " ".join(
+            str(x)
+            for x in (
+                name,
+                spec.get("url", ""),
+                spec.get("command", ""),
+                *(spec.get("args") or ()),
+            )
+        ).lower()
+        if "exa" in haystack:
+            return str(name), spec
+    return None
+
+
+def _mcp_env_refs(spec: Mapping[str, Any]) -> list[str]:
+    refs: set[str] = set()
+
+    def _scan(val: Any) -> None:
+        if isinstance(val, str):
+            refs.update(ENV_REF_RE.findall(val))
+        elif isinstance(val, Mapping):
+            for v in val.values():
+                _scan(v)
+        elif isinstance(val, list | tuple):
+            for item in val:
+                _scan(item)
+
+    _scan(spec)
+    if isinstance(bearer := spec.get("bearer_token_env_var"), str) and bearer.strip():
+        refs.add(bearer.strip())
+    if isinstance(env_headers := spec.get("env_http_headers"), Mapping):
+        for var in env_headers.values():
+            if isinstance(var, str) and var.strip():
+                refs.add(var.strip())
+    return sorted(refs)
+
+
+def _exa_wired_into_spec(spec: LaunchSpec, exa_name: str) -> bool:
+    if spec.arm.cli == "claude":
+        if "--mcp-config" not in spec.argv:
+            return False
+        raw = spec.argv[spec.argv.index("--mcp-config") + 1]
+        cfg = json.loads(raw)
+        return isinstance(cfg.get("mcpServers"), Mapping) and exa_name in cfg["mcpServers"]
+    if spec.arm.cli == "codex":
+        return any(a.startswith(f"mcp_servers.{exa_name}=") for a in spec.argv)
+    if spec.arm.cli == "gemini":
+        if spec.work_dir is None:
+            return False
+        g_path = spec.work_dir / ".gemini" / "settings.json"
+        if not g_path.is_file():
+            return False
+        cfg = json.loads(g_path.read_text(encoding="utf-8"))
+        return isinstance(cfg.get("mcpServers"), Mapping) and exa_name in cfg["mcpServers"]
+    return False
+
+
+def _verify_exa_ready(spec: LaunchSpec) -> tuple[str, str]:
+    mcp = spec.role_prompt.profile.get("mcp") or {}
+    found = _find_exa_mcp(mcp) if isinstance(mcp, Mapping) else None
+    if found is None:
+        raise LaunchPreflightError(f"{spec.arm.name}: required Exa MCP server is not configured on role.owner.mcp")
+    exa_name, exa_spec = found
+    if not _exa_wired_into_spec(spec, exa_name):
+        raise LaunchPreflightError(f"{spec.arm.name}: Exa MCP server {exa_name!r} is missing from launch configuration")
+    if "url" in exa_spec:
+        url = str(exa_spec.get("url") or "").strip()
+        if not (url.startswith("http://") or url.startswith("https://")):
+            raise LaunchPreflightError(f"{spec.arm.name}: Exa MCP server {exa_name!r} has invalid HTTP(S) url")
+        headers = exa_spec.get("headers")
+        if isinstance(headers, Mapping):
+            for hname, hval in headers.items():
+                if not str(hval or "").strip():
+                    raise LaunchPreflightError(
+                        f"{spec.arm.name}: Exa MCP server {exa_name!r} has empty header {hname!r}"
+                    )
+        transport = "http"
+    elif "command" in exa_spec:
+        cmd = str(exa_spec.get("command") or "").strip()
+        if not cmd or shutil.which(cmd, path=spec.env.get("PATH", "")) is None:
+            raise LaunchPreflightError(
+                f"{spec.arm.name}: Exa MCP stdio command {cmd!r} is not available on launch PATH"
+            )
+        transport = "stdio"
+    else:
+        raise LaunchPreflightError(f"{spec.arm.name}: Exa MCP server {exa_name!r} defines neither url nor command")
+    for var in _mcp_env_refs(exa_spec):
+        if not str(spec.env.get(var, "")).strip():
+            raise LaunchPreflightError(
+                f"{spec.arm.name}: Exa MCP server {exa_name!r} requires non-empty {var} in launch environment"
+            )
+    return exa_name, transport
+
+
+def _check_claude_auth(
+    cli_bin: str,
+    env: Mapping[str, str],
+    work_dir: Path | None,
+    *,
+    timeout: float = AUTH_STATUS_TIMEOUT,
+) -> None:
+    cwd = work_dir if work_dir is not None and work_dir.is_dir() else None
+    try:
+        proc = subprocess.run(
+            [cli_bin, "auth", "status"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=dict(env),
+            cwd=cwd,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise LaunchPreflightError(f"claude auth status check failed ({type(err).__name__})") from None
+    if proc.returncode != 0:
+        raise LaunchPreflightError(f"claude auth status exited {proc.returncode}; Claude CLI is not signed in")
+    try:
+        payload = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError:
+        raise LaunchPreflightError("claude auth status returned non-JSON output; sign-in unverified") from None
+    if not isinstance(payload, Mapping) or payload.get("loggedIn") is not True:
+        raise LaunchPreflightError("claude auth status did not confirm loggedIn=true; Claude CLI is not signed in")
+
+
+def verify_launch_ready(spec: LaunchSpec, *, auth_timeout: float = AUTH_STATUS_TIMEOUT) -> dict[str, Any]:
+    """Fail closed unless CLI, required model sign-in/auth, and Exa MCP availability are established."""
+    path = spec.env.get("PATH", "")
+    cli_bin = shutil.which(spec.arm.cli, path=path)
+    if cli_bin is None:
+        raise LaunchPreflightError(f"{spec.arm.name}: required CLI {spec.arm.cli!r} not found on launch PATH")
+
+    if spec.arm.cli == "codex":
+        if "model_provider=oaiapi" not in spec.argv:
+            raise LaunchPreflightError(f"{spec.arm.name}: codex launch argv missing model_provider=oaiapi")
+        if not str(spec.env.get("OPENAI_API_KEY", "")).strip():
+            raise LaunchPreflightError(
+                f"{spec.arm.name}: OPENAI_API_KEY is missing from launch environment (required by codex oaiapi)"
+            )
+        model_auth = "openai_api_key"
+    elif spec.arm.cli == "claude":
+        try:
+            _check_claude_auth(cli_bin, spec.env, spec.work_dir, timeout=auth_timeout)
+        except LaunchPreflightError as err:
+            raise LaunchPreflightError(f"{spec.arm.name}: {err}") from None
+        model_auth = "claude_auth_status"
+    elif spec.arm.cli == "gemini":
+        if not any(str(spec.env.get(k, "")).strip() for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY")):
+            raise LaunchPreflightError(
+                f"{spec.arm.name}: GEMINI_API_KEY/GOOGLE_API_KEY is missing from launch environment; "
+                "Gemini CLI has no non-model auth status probe"
+            )
+        model_auth = "gemini_api_key"
+    else:
+        raise LaunchPreflightError(f"{spec.arm.name}: unsupported arm cli {spec.arm.cli!r}")
+
+    exa_name, exa_transport = _verify_exa_ready(spec)
+    return {
+        "arm": spec.arm.name,
+        "cli": spec.arm.cli,
+        "cli_available": True,
+        "model_auth": model_auth,
+        "exa_server": exa_name,
+        "exa_transport": exa_transport,
+        "exa_ready": True,
+    }
+
+
+async def preflight_arm_async(
+    arm: Arm,
+    *,
+    run_id: str = "preflight",
+    live_services: bool = True,
+    mcp: Mapping[str, Any] | None = None,
+    strict_mcp: bool | None = None,
+    auth_timeout: float = AUTH_STATUS_TIMEOUT,
+) -> dict[str, Any]:
+    """Prepare one arm via the live coordinator launch interface and fail closed if unready."""
+    with tempfile.TemporaryDirectory(prefix=f"ccu-preflight-{arm.name}-") as tmp:
+        tmp_dir = Path(tmp)
+        spec = await prepare_launch_async(
+            arm,
+            meta_dir=tmp_dir / "meta",
+            xdg_state_home=tmp_dir,
+            run_id=run_id,
+            work_dir=tmp_dir / "work",
+            mcp=mcp,
+            strict_mcp=strict_mcp,
+            live_services=live_services,
+        )
+        return await asyncio.to_thread(verify_launch_ready, spec, auth_timeout=auth_timeout)
+
+
+def preflight_arm(
+    arm: Arm,
+    *,
+    run_id: str = "preflight",
+    live_services: bool = True,
+    mcp: Mapping[str, Any] | None = None,
+    strict_mcp: bool | None = None,
+    auth_timeout: float = AUTH_STATUS_TIMEOUT,
+) -> dict[str, Any]:
+    """Synchronous preflight check for one arm."""
+    return asyncio.run(
+        preflight_arm_async(
+            arm,
+            run_id=run_id,
+            live_services=live_services,
+            mcp=mcp,
+            strict_mcp=strict_mcp,
+            auth_timeout=auth_timeout,
+        )
+    )
+
+
+def preflight_arms(
+    arms: Sequence[Arm],
+    *,
+    live_services: bool = True,
+    auth_timeout: float = AUTH_STATUS_TIMEOUT,
+) -> dict[str, dict[str, Any]]:
+    """Fail closed before trial 1 unless every selected arm has required model and Exa availability."""
+
+    async def _all() -> dict[str, dict[str, Any]]:
+        results: dict[str, dict[str, Any]] = {}
+        for arm in dict.fromkeys(arms):
+            results[arm.name] = await preflight_arm_async(
+                arm,
+                run_id=f"preflight-{arm.name}",
+                live_services=live_services,
+                auth_timeout=auth_timeout,
+            )
+        return results
+
+    return asyncio.run(_all())
 
 
 def parse_gemini_usage(raw: bytes, model: str, exit_code: int, wall_seconds: float) -> TurnUsage:

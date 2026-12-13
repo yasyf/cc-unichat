@@ -41,8 +41,12 @@ from evals.drives.launch import (
     build_ccu_shim,
     gemini_mcp_servers,
     isolated_prompt,
+    preflight_arm_async,
+    preflight_arms,
     prepare_launch,
+    prepare_launch_async,
     run_arm_turn,
+    verify_launch_ready,
 )
 from evals.run import GEMINI_EXCLUDED_TOOLS
 
@@ -435,6 +439,14 @@ async def _run_trial_async(
     require_tokens: bool = True,
 ) -> TrialGrade:
     order = next(o for o in case["completion_orders"] if o["id"] == order_id)
+    if turn_fn is None:
+        if not allow_paid:
+            raise RuntimeError("paid live model launches are disabled (pass allow_paid=True only when authorized)")
+        await preflight_arm_async(
+            arm,
+            run_id=f"preflight-{case['id']}-{order_id}-{arm.name}-r{repeat}",
+            live_services=True,
+        )
     wakes, lane_id = list(case["wakes"]), str(case["lane"])
     cur_at, refusals, total_wall, unknown = [float(wakes[0]["at"])], 0, 0.0, False
     pending_owner, snaps = dict[str, Mapping[str, Any]](), list[WakeSnapshot]()
@@ -505,13 +517,15 @@ async def _run_trial_async(
                             u = turn_fn(wake, payload, rpc_call)
                         else:
                             work_dir = tmp_dir / "work"
-                            spec = prepare_launch(
+                            spec = await prepare_launch_async(
                                 arm,
                                 meta_dir=tmp_dir / f"meta-w{widx}",
                                 xdg_state_home=tmp_dir,
                                 run_id=owner_rid,
                                 work_dir=work_dir,
+                                live_services=True,
                             )
+                            await asyncio.to_thread(verify_launch_ready, spec)
                             stream = home / "runs" / f"{owner_rid}.jsonl"
                             u = await asyncio.to_thread(
                                 run_arm_turn,
@@ -615,6 +629,13 @@ def run_pilot(
     require_tokens: bool = True,
 ) -> list[TrialGrade]:
     """Run pilot trials, checking saved spend before each and appending each completed trial immediately."""
+    if turn_fn_for is None:
+        if not allow_paid:
+            raise RuntimeError("paid live model launches are disabled (pass allow_paid=True only when authorized)")
+        spent0 = saved_spend(out_path)
+        if not (spent0 < ceiling):
+            raise BudgetCeilingError(f"saved pilot spend ${spent0:.2f} reached ${ceiling:.2f} ceiling")
+        preflight_arms(arms, live_services=True)
     grades: list[TrialGrade] = []
     for r in range(1, max(1, repeat) + 1):
         for c in cases:
