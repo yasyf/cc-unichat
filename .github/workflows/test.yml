@@ -2,8 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
-  pull_request:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -59,7 +57,7 @@ jobs:
           .wheel-smoke/bin/ccu --help
 
   macos:
-    if: github.event_name == 'push'
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
