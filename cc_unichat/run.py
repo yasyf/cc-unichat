@@ -172,7 +172,9 @@ def projection(state: State, about: str) -> dict[str, Any]:
     seen, lane = {s.id for s in line}, next((s.id for s in line if isinstance(s, Lane)), None)
     work = [s for s in state.subjects.values() if s.open and lane and getattr(s, "lane", None) == lane]
     asks = {a.id for a in state.live(Ask) if a.lane == lane}
-    all_tasks = [t for t in state.of(Task) if t.ask in asks and t.id not in seen]
+    all_tasks = [
+        t for t in state.of(Task) if (t.ask in asks or (t.lane == lane and t.needs.get("stop"))) and t.id not in seen
+    ]
     owners = [r for r in state.of(Run) if r.about == lane and r.role == "owner" and r.outcome == "ok"]
     last = max(owners, key=lambda r: r.finished or 0.0) if owners else None
     after = (last.started or 0.0) if last else 0.0
@@ -226,6 +228,27 @@ def projection(state: State, about: str) -> dict[str, Any]:
         out["rework"] = {"round": (r := n.get("reworks", 0)), "reworks": r, "max_rework": n.get("max_rework", 2)}
         out["rework"] |= {k: list(n.get(k) or ()) for k in ("failures", "history")}
     out |= {"rulings": [asdict(r) for r in applying]}
+    if is_task and isinstance(tgt := state.subjects.get(subject.needs.get("stop") or ""), Task):
+        tr = sorted((r for r in state.of(Run) if r.about == tgt.id and r.role != "judge"), key=lambda r: seq(r.id))
+        trows = [{k: getattr(r, k) for k in ("id", "outcome", "host", "workspace", "result")} for r in tr]
+        rels = hosts.stop_releases(state, tgt.id)
+        ws_of = {r.id: getattr(state.subjects.get(r.id.removeprefix("release-")), "workspace", None) for r in rels}
+        unrel = [{"id": r.id, "workspace": ws_of[r.id], "tries": r.tries} for r in rels]
+        base = {"task": tgt.id, "why": tgt.why, "outcome": (tr[-1].outcome or tgt.outcome) if tr else tgt.outcome}
+        picked = {k: next((v for r in reversed(tr) if (v := getattr(r, k))), None) for k in ("host", "workspace")}
+        picked["workspace"] = picked["workspace"] or next(
+            (u["workspace"] for u in reversed(unrel) if u["workspace"]), None
+        )
+        held_u = any(hosts.holds(r) and r.released is not True and r.outcome != "unstarted" for r in tr)
+        unc = (
+            tgt.outcome == "lost"
+            or bool(unrel)
+            or held_u
+            or any(r.outcome == "lost" or r.open or r.released is False for r in tr)
+        )
+        out["stop_target"] = (
+            base | picked | {"uncertain": unc, "runs": trows} | ({"unreleased": unrel} if unrel else {})
+        )
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
         out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]

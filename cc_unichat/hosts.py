@@ -12,12 +12,12 @@ from typing import Any
 import httpx
 
 from . import config
-from .model import Decision, Lane, Run, State, Task
+from .model import Decision, Lane, Release, Run, State, Task
 
 PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
 LOCAL, BOXES = PROFILES["hosts"]["local"], PROFILES["hosts"]["boxes"]
-META, CURSOR, CURSOR_API, JOB, BOX = "lane-meta", "cursor", "https://api.cursor.com", "job", "box"
+META, CURSOR, CURSOR_API, JOB, BOX, RELEASE_TRIES = "lane-meta", "cursor", "https://api.cursor.com", "job", "box", 3
 TERMINAL = frozenset({"FINISHED", "ERROR", "CANCELLED", "EXPIRED", "ARCHIVED"})
 CURSOR_OWNERS = frozenset(o.lower() for o in PROFILES["hosts"].get("cursor_owners", ()))
 CURSOR_ENVS: dict[str, dict[str, str]] = {}
@@ -151,8 +151,36 @@ def failed_ancestor(state: State, task: Task) -> bool:
     return any(blockers(state, s)[1] for i in nodes if isinstance(s := state.subjects.get(i), Task))
 
 
+def stop_followup(state: State, tid: str) -> Task | None:
+    return next((t for t in state.of(Task) if t.needs.get("stop") == tid and (t.open or t.outcome == "ok")), None)
+
+
+def stop_releases(state: State, tid: str) -> list[Release]:
+    runs = [r for r in state.of(Run) if r.about == tid and r.role != "judge"]
+    rids, wss = {r.id for r in runs}, {r.workspace for r in runs if r.released is not True and r.workspace}
+    out = [
+        rel
+        for rel in state.live(Release)
+        if (rid := rel.id.removeprefix("release-")) in rids
+        or (wss and getattr(state.subjects.get(rid), "workspace", None) in wss)
+    ]
+    return sorted(out, key=lambda r: r.id)
+
+
+def stop_blockers(state: State, tid: str) -> list[str]:
+    seen, cur, out = set(), tid, []
+    while cur and cur not in seen:
+        seen.add(cur)
+        runs = [r.id for r in state.live(Run) if r.about == cur and r.role != "judge"]
+        out += [*runs, *(r.id for r in stop_releases(state, cur) if r.tries < RELEASE_TRIES)]
+        cur = t.needs.get("stop") if isinstance(t := state.subjects.get(cur), Task) else None
+    return list(dict.fromkeys(out))
+
+
 def runnable(state: State, task: Task) -> bool:
-    return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
+    if not (task.open and task.wait.deadline is None and task.role != "parent") or any(blockers(state, task)):
+        return False
+    return not ((st := task.needs.get("stop")) and stop_blockers(state, st))
 
 
 def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]:

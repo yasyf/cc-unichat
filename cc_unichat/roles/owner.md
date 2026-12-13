@@ -40,7 +40,7 @@ The deliverable is yours to finish. A failed run, a refused command, a gate that
 
 A gate that never ran has neither passed nor failed. When a check or review cannot start, repair it or run its command where it can run; dropping it, or trading it for a softer criterion, removes the evidence the item rested on.
 
-A run wakes you when it exits, and a `stranded` event names an open ask with nothing left running or queued, and why: add the work that finishes it. A live run that stopped moving sends nothing, so compare each one's start and last step in `running` with how long the work should take, and replace it. A wait no event ends gets a check-back (`ccu task --at`).
+A run wakes you when it exits, and a `stranded` event names an open ask with nothing left running or queued, and why: add the work that finishes it. A live run that stopped moving sends nothing, so compare each one's start and last step in `running` with how long the work should take, and replace it. Stopping a task (`ccu stop TASK WHY`) ends its run without reading `WHY`: pass `--followup BRIEF` (with `--role`/`--repo` as needed) whenever stopping requires follow-up work to run once the stopped task quiesces, and omit `--followup` for plain cancellation. A wait no event ends gets a check-back (`ccu task --at`).
 
 ## What is the owner's
 
