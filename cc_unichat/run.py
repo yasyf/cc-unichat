@@ -29,7 +29,7 @@ from typing import Any, BinaryIO
 
 import httpx
 
-from . import codex, config, context, effects, hosts, reduce, spend
+from . import codex, config, context, drive, effects, hosts, reduce, spend
 from .changes import CHANGE_ID, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
@@ -1103,6 +1103,23 @@ def ending(
     return out | {"session": sid, "result": text, "offset": offset}
 
 
+def review_verdict(stream: Path, end: int) -> str | None:
+    raw = stream.read_bytes()[:end] if stream.is_file() else b""
+    while (pos := raw.rfind(b"verdict", 0, end)) != -1:
+        end, stop = raw.rfind(b"\n", 0, pos) + 1, raw.find(b"\n", pos)
+        ev = codex.Translator().translate(parse_json(raw[end : None if stop < 0 else stop]))
+        if ev.get("type") != "assistant" or ev.get("parent_tool_use_id") or ev.get("isSidechain") or ev.get("isMeta"):
+            continue
+        if not isinstance(msg := ev.get("message"), Mapping) or msg.get("role", "assistant") != "assistant":
+            continue
+        blocks = msg.get("content") if isinstance(msg.get("content"), list) else ()
+        texts = (b.get("text") for b in blocks if isinstance(b, Mapping) and b.get("type") == "text")
+        if drive.verdict_marked(body := "\n".join(t for t in texts if isinstance(t, str)).strip()):
+            ok, _, fails = drive.evaluate_verdict(None, body)
+            return body if ok or fails[0]["status"] == "failed" else None
+    return None
+
+
 def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | None:
     _, _, result, exited, _, paid, size, _ = info
     if exited is None:
@@ -1110,6 +1127,9 @@ def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | N
     out = ending(result, exited["code"], size, exited.get("why"), stream)
     out |= {"context": spent(paid)["context"]} if result and paid else {}
     out |= {"head": h} if out["outcome"] != "unstarted" and (h := exited.get("head")) else {}
+    review = out["outcome"] == "ok" and (run.role == "review" or run.about.endswith(".review"))
+    if review and stream and not drive.verdict_marked(out["result"]) and (picked := review_verdict(stream, size)):
+        out["result"] = picked
     return "run.ended", run.id, out
 
 
