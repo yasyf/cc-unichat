@@ -7261,3 +7261,354 @@ async def test_unstarted_check_neither_passes_nor_reworks_and_revise_recovers(
         if d.timer:
             d.timer.cancel()
         d.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_named_drive_item_checkout_isolation_overrides_zero_checkout_missing_clone_and_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import shutil
+    import subprocess
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    bin_dir, capture, home = tmp_path / "bin", tmp_path / "capture", tmp_path / "home"
+    for d in (bin_dir, capture, home):
+        d.mkdir(parents=True)
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run.effects, "HOME", home)
+    monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("CAPTURE_DIR", str(capture))
+    for k, v in (
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@t"),
+        ("GIT_COMMITTER_NAME", "t"),
+        ("GIT_COMMITTER_EMAIL", "t@t"),
+    ):
+        monkeypatch.setenv(k, v)
+    Log(home / "log.db").db.close()
+
+    def git(*argv: str) -> str:
+        return subprocess.run(
+            [real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def wt_count(clone: Path) -> int:
+        return len(git("-C", str(clone), "worktree", "list").splitlines())
+
+    # Register o/mono FIRST to catch any accidental default-first-repo or copy-every-clone fallback.
+    clones: dict[str, Path] = {}
+    pushers: dict[str, Path] = {}
+    bares: dict[str, Path] = {}
+    for name in ("mono", "docs", "other"):
+        bare, clone, pusher = tmp_path / f"{name}.git", tmp_path / name, tmp_path / f"{name}-pusher"
+        git("init", "-q", "--bare", "-b", "main", str(bare))
+        git("clone", "-q", str(bare), str(pusher))
+        (pusher / "marker.txt").write_text(f"{name}-main\n")
+        git("-C", str(pusher), "add", "marker.txt")
+        git("-C", str(pusher), "commit", "-q", "-m", f"{name} init")
+        git("-C", str(pusher), "push", "-q", "origin", "main")
+        git("clone", "-q", str(bare), str(clone))
+        git("-C", str(clone), "checkout", "-q", "-b", f"{name}-local-branch")
+        clones[name], pushers[name], bares[name] = clone, pusher, bare
+        monkeypatch.setitem(changes.REPOS, f"o/{name}", changes.Repo(f"o/{name}", {}, clone))
+
+    fake_claude = bin_dir / "claude"
+    fake_claude.write_text(
+        """#!/bin/sh
+tag="${CAPTURE_TAG}"
+cat > /dev/null
+pwd -P > "$CAPTURE_DIR/${tag}.cwd"
+(unset CLICOLOR_FORCE CLICOLOR; ls ..) > "$CAPTURE_DIR/${tag}.siblings"
+if [ -f marker.txt ]; then cat marker.txt > "$CAPTURE_DIR/${tag}.marker"; fi
+if [ -n "${FAKE_EDIT:-}" ]; then
+  printf '%s\\n' "$FAKE_EDIT" > marker.txt
+fi
+if [ -n "${FAKE_COMMIT:-}" ]; then
+  git add marker.txt && git commit -q -m "$FAKE_COMMIT"
+fi
+if [ -n "${FAKE_READY:-}" ]; then
+  touch "$FAKE_READY"
+fi
+if [ -n "${FAKE_GATE:-}" ]; then
+  while [ ! -e "$FAKE_GATE" ]; do sleep 0.02; done
+fi
+if [ -f marker.txt ]; then cat marker.txt > "$CAPTURE_DIR/${tag}.marker_after"; fi
+cat "$FAKE_STREAM"
+"""
+    )
+    fake_claude.chmod(0o755)
+
+    def make_stream(tag: str, reply: str) -> Path:
+        p = tmp_path / f"{tag}.stream.jsonl"
+        rec = {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": reply,
+            "session_id": f"sess-{tag}",
+            "modelUsage": {"opus": {"inputTokens": 5, "outputTokens": 5, "costUSD": 0.01}},
+        }
+        p.write_text(json.dumps(rec) + "\n")
+        return p
+
+    async def wait_done(stream: Path, r: Run) -> tuple[str, dict[str, Any]]:
+        for _ in range(400):
+            info = run.inspect_stream(stream)
+            if info[3] is not None:
+                ended = run.ended_from(r, info, stream)
+                assert ended is not None
+                return ended[0], ended[2]
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"{r.id} did not exit")
+
+    async def launch_item(
+        st: State,
+        eff: Effect,
+        tag: str,
+        *,
+        reply: str = "ok",
+        edit: str = "",
+        commit: str = "",
+        ready: Path | None = None,
+        gate: Path | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        monkeypatch.setenv("CAPTURE_TAG", tag)
+        monkeypatch.setenv("FAKE_STREAM", str(make_stream(tag, reply)))
+        monkeypatch.setenv("FAKE_EDIT", edit)
+        monkeypatch.setenv("FAKE_COMMIT", commit)
+        monkeypatch.setenv("FAKE_READY", str(ready) if ready else "")
+        monkeypatch.setenv("FAKE_GATE", str(gate) if gate else "")
+        kind, subj, data = await run.start(tag, eff, st)
+        if kind == "run.ended":
+            return kind, data
+        assert kind == "run.started"
+        return await wait_done(Path(data["stream"]), st[subj])
+
+    # 1. Named drive items for find, research, and operator each get ONLY one isolated checkout of o/docs.
+    for role in ("find", "research", "operator"):
+        st = setup_lane_story()
+        effs = st(
+            "drive.started",
+            "lane-a",
+            drive={
+                "deliverable": f"Named {role}",
+                "items": [{"id": "w", "worker": role, "repo": "o/docs", "brief": f"Inspect in {role}"}],
+            },
+        )
+        start_eff = next(e for e in effs if e.kind == "run.start" and e.data["role"] == role)
+        k, d = await launch_item(st.state, start_eff, f"named-{role}")
+        assert k == "run.ended" and d["outcome"] == "ok" and d.get("head")
+        cwd = Path((capture / f"named-{role}.cwd").read_text().strip())
+        assert cwd == (home / "checkouts" / f"named-{role}" / "docs").resolve()
+        assert (capture / f"named-{role}.siblings").read_text().split() == ["docs"]
+        assert (capture / f"named-{role}.marker").read_text().strip() == "docs-main"
+        assert not (home / "checkouts" / f"named-{role}").exists()
+        assert wt_count(clones["mono"]) == 1 and wt_count(clones["docs"]) == 1 and wt_count(clones["other"]) == 1
+
+    # 2. Zero-checkout when no repo and no explicit profile default (even if legacy checkout=True is present).
+    monkeypatch.setitem(run.PROFILES["role"], "research", run.PROFILES["role"]["research"] | {"checkout": True})
+    for role in ("find", "research", "review", "operator"):
+        st = setup_lane_story()
+        effs = st(
+            "drive.started",
+            "lane-a",
+            drive={
+                "deliverable": f"No-repo {role}",
+                "items": [{"id": "w", "worker": role, "brief": f"Zero checkout {role}"}],
+            },
+        )
+        start_eff = next(e for e in effs if e.kind == "run.start" and e.data["role"] == role)
+        k, d = await launch_item(st.state, start_eff, f"zero-{role}")
+        assert k == "run.ended" and d["outcome"] == "ok" and "head" not in d
+        assert Path((capture / f"zero-{role}.cwd").read_text().strip()) == (home / "runs").resolve()
+        assert not (home / "checkouts" / f"zero-{role}").exists()
+        assert all(wt_count(c) == 1 for c in clones.values())
+
+    # 3. Explicit profile default repo applies when item has no repo, and item repo overrides both profile and kind.
+    monkeypatch.setitem(run.PROFILES["role"], "research", run.PROFILES["role"]["research"] | {"repo": "o/docs"})
+    st_over = setup_lane_story()
+    effs_over = st_over(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Repo overrides",
+            "kinds": {"fk": {"worker": "find", "repo": "o/docs"}},
+            "items": [
+                {"id": "prof_def", "worker": "research", "brief": "Use explicit profile default"},
+                {"id": "item_wins", "worker": "research", "repo": "o/other", "brief": "Override profile default"},
+                {"id": "kind_def", "kind": "fk", "brief": "Use kind repo"},
+                {"id": "kind_over", "kind": "fk", "repo": "o/other", "brief": "Override kind repo"},
+                {"id": "kind_clear", "kind": "fk", "repo": None, "brief": "Clear kind repo to zero checkout"},
+            ],
+        },
+    )
+    by_item = {st_over.state[e.data["about"]].needs["item"]: e for e in effs_over if e.kind == "run.start"}
+    for iid, want_repo, want_marker in (
+        ("prof_def", "docs", "docs-main"),
+        ("item_wins", "other", "other-main"),
+        ("kind_def", "docs", "docs-main"),
+        ("kind_over", "other", "other-main"),
+        ("kind_clear", None, None),
+    ):
+        tag = f"ov-{iid}"
+        k, d = await launch_item(st_over.state, by_item[iid], tag)
+        assert k == "run.ended" and d["outcome"] == "ok"
+        got_cwd = Path((capture / f"{tag}.cwd").read_text().strip())
+        if want_repo is None:
+            assert got_cwd == (home / "runs").resolve() and "head" not in d
+            assert not (home / "checkouts" / tag).exists()
+        else:
+            assert got_cwd == (home / "checkouts" / tag / want_repo).resolve()
+            assert (capture / f"{tag}.siblings").read_text().split() == [want_repo]
+            assert (capture / f"{tag}.marker").read_text().strip() == want_marker
+            assert not (home / "checkouts" / tag).exists()
+    assert all(wt_count(c) == 1 for c in clones.values())
+
+    # 4. Unconfigured named repo fails closed (unstarted), never falling back to o/mono or a shared clone.
+    for role in ("find", "research"):
+        st_miss = setup_lane_story()
+        effs_miss = st_miss(
+            "drive.started",
+            "lane-a",
+            drive={
+                "deliverable": "Missing clone",
+                "items": [{"id": "m", "worker": role, "repo": "o/missing", "brief": "Needs missing clone"}],
+            },
+        )
+        start_miss = next(e for e in effs_miss if e.kind == "run.start")
+        k, d = await launch_item(st_miss.state, start_miss, f"miss-{role}")
+        assert k == "run.ended" and d["outcome"] == "unstarted"
+        assert "o/missing has no clone under [repos]" in d["result"]
+        assert not (capture / f"miss-{role}.cwd").exists()
+        assert not (home / "checkouts" / f"miss-{role}").exists()
+        assert all(wt_count(c) == 1 for c in clones.values())
+
+    # 5. Concurrent isolation: two live workers on the same repo get separate checkouts and clean up independently.
+    st_conc = setup_lane_story()
+    effs_conc = st_conc(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Concurrent isolation",
+            "items": [
+                {"id": "c1", "worker": "find", "repo": "o/docs", "brief": "Concurrent find"},
+                {"id": "c2", "worker": "research", "repo": "o/docs", "brief": "Concurrent research"},
+            ],
+        },
+    )
+    conc_effs = {st_conc.state[e.data["about"]].needs["item"]: e for e in effs_conc if e.kind == "run.start"}
+    r1_ready, r1_gate = tmp_path / "r1.ready", tmp_path / "r1.gate"
+    r2_ready, r2_gate = tmp_path / "r2.ready", tmp_path / "r2.gate"
+
+    monkeypatch.setenv("CAPTURE_TAG", "conc-1")
+    monkeypatch.setenv("FAKE_STREAM", str(make_stream("conc-1", "from-1")))
+    monkeypatch.setenv("FAKE_EDIT", "edit-from-1")
+    monkeypatch.setenv("FAKE_COMMIT", "commit-1")
+    monkeypatch.setenv("FAKE_READY", str(r1_ready))
+    monkeypatch.setenv("FAKE_GATE", str(r1_gate))
+    k1, s1, d1 = await run.start("conc-1", conc_effs["c1"], st_conc.state)
+    assert k1 == "run.started"
+    for _ in range(200):
+        if r1_ready.exists():
+            break
+        await asyncio.sleep(0.02)
+    assert r1_ready.exists()
+
+    monkeypatch.setenv("CAPTURE_TAG", "conc-2")
+    monkeypatch.setenv("FAKE_STREAM", str(make_stream("conc-2", "from-2")))
+    monkeypatch.setenv("FAKE_EDIT", "edit-from-2")
+    monkeypatch.setenv("FAKE_COMMIT", "")
+    monkeypatch.setenv("FAKE_READY", str(r2_ready))
+    monkeypatch.setenv("FAKE_GATE", str(r2_gate))
+    k2, s2, d2 = await run.start("conc-2", conc_effs["c2"], st_conc.state)
+    assert k2 == "run.started"
+    for _ in range(200):
+        if r2_ready.exists():
+            break
+        await asyncio.sleep(0.02)
+    assert r2_ready.exists()
+
+    cwd1 = Path((capture / "conc-1.cwd").read_text().strip())
+    cwd2 = Path((capture / "conc-2.cwd").read_text().strip())
+    assert cwd1 != cwd2 and cwd1.parent != cwd2.parent
+    assert cwd1 != clones["docs"].resolve() and cwd2 != clones["docs"].resolve()
+    assert (capture / "conc-1.siblings").read_text().split() == ["docs"]
+    assert (capture / "conc-2.siblings").read_text().split() == ["docs"]
+    assert (cwd1 / "marker.txt").read_text().strip() == "edit-from-1"
+    assert (cwd2 / "marker.txt").read_text().strip() == "edit-from-2"
+    assert (clones["docs"] / "marker.txt").read_text().strip() == "docs-main"
+    assert wt_count(clones["docs"]) == 3 and wt_count(clones["mono"]) == 1
+
+    # Release conc-1 first while conc-2 stays alive; conc-1 cleans up without disturbing conc-2.
+    r1_gate.touch()
+    ek1, ed1 = await wait_done(Path(d1["stream"]), st_conc.state[s1])
+    assert ek1 == "run.ended" and ed1["outcome"] == "ok" and ed1.get("head")
+    assert not cwd1.parent.exists()
+    assert cwd2.exists() and (cwd2 / "marker.txt").read_text().strip() == "edit-from-2"
+
+    r2_gate.touch()
+    ek2, ed2 = await wait_done(Path(d2["stream"]), st_conc.state[s2])
+    assert ek2 == "run.ended" and ed2["outcome"] == "ok"
+    assert (capture / "conc-2.marker_after").read_text().strip() == "edit-from-2"
+    assert not cwd2.parent.exists()
+    assert wt_count(clones["docs"]) == 1 and wt_count(clones["mono"]) == 1
+    assert git("-C", str(clones["docs"]), "branch", "--show-current") == "docs-local-branch"
+
+    # 6. End-to-end #214 handoff: named find item commits in its checkout -> local check sees exact SHA + $CCU_RESULT.
+    chk_cmd = (
+        "python3 -c 'import os, pathlib, subprocess; "
+        f"d = pathlib.Path({json.dumps(str(capture))}); "
+        '(d / "ho.res").write_text(pathlib.Path(os.environ["CCU_RESULT"]).read_text()); '
+        '(d / "ho.cwd").write_text(os.getcwd()); '
+        '(d / "ho.head").write_text(subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()); '
+        '(d / "ho.marker").write_text(pathlib.Path("marker.txt").read_text().strip())\''
+    )
+    st_ho = setup_lane_story()
+    effs_ho = st_ho(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Named find handoff",
+            "items": [
+                {
+                    "id": "w",
+                    "worker": "find",
+                    "repo": "o/docs",
+                    "brief": "Produce commit and reply",
+                    "checks": [{"id": "c1", "command": chk_cmd, "host": "local"}],
+                }
+            ],
+        },
+    )
+    w_start = next(e for e in effs_ho if e.kind == "run.start" and e.data["role"] == "find")
+    wk, wd = await launch_item(
+        st_ho.state, w_start, "ho-w", reply="exact-find-deliverable", edit="find-commit-body", commit="find local"
+    )
+    assert wk == "run.ended" and wd["outcome"] == "ok" and wd["dollars"] == 0.01 and wd["tokens"]["opus/input"] == 5
+    worker_sha = wd["head"]
+    assert worker_sha and git("-C", str(bares["docs"]), "rev-parse", "refs/heads/ccu/ho-w") == worker_sha
+
+    # Advance origin/main so only exact-SHA handoff can see find-commit-body.
+    (pushers["docs"] / "marker.txt").write_text("docs-main-moved\n")
+    git("-C", str(pushers["docs"]), "commit", "-q", "-am", "advance docs main")
+    git("-C", str(pushers["docs"]), "push", "-q", "origin", "main")
+
+    effs_chk = st_ho("run.ended", w_start.data["run"], **wd)
+    chk_start = next(e for e in effs_chk if e.kind == "run.start" and e.data["role"] == hosts.JOB)
+    ck, cs, cd = await run.start("ho-chk", chk_start, st_ho.state)
+    assert ck == "run.started"
+    cek, ced = await wait_done(Path(cd["stream"]), st_ho.state[cs])
+    assert cek == "run.ended" and ced["outcome"] == "ok"
+    assert (capture / "ho.res").read_text() == "exact-find-deliverable"
+    assert (capture / "ho.head").read_text() == worker_sha
+    assert (capture / "ho.marker").read_text() == "find-commit-body"
+    assert Path((capture / "ho.cwd").read_text()) == (home / "checkouts" / "ho-chk" / "docs").resolve()
+    assert not (home / "checkouts" / "ho-chk").exists()
+    assert all(wt_count(c) == 1 for c in clones.values())
