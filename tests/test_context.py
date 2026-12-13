@@ -11,7 +11,8 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cci, cli, context, daemon as daemon_mod, pages, run, slack, threads, web, webhook
+from cc_unichat import cci, cli, context, pages, run, slack, threads, web, webhook
+from cc_unichat import daemon as daemon_mod
 from cc_unichat.changes import REPOS, Change, Repo
 from cc_unichat.daemon import TOOLS, Daemon
 from cc_unichat.effects import Outcome, Refused
@@ -2912,7 +2913,9 @@ def test_closed_unmerged_context_pr_clears_pending_records_via_webhook_and_cci(
     assert hd["error"] == "PR #15 closed without merging"
 
     rec_cci = Recorder(state)
-    cci_closed = record("pull_request", "closed", {"base": "main", "branch": "ctx", "repo": "o/docs"}, prs=("o/docs#15",))
+    cci_closed = record(
+        "pull_request", "closed", {"base": "main", "branch": "ctx", "repo": "o/docs"}, prs=("o/docs#15",)
+    )
     cci.take(rec_cci, cci_closed)
     assert rec_cci.submitted == rec_hook.submitted
 
@@ -3036,3 +3039,309 @@ async def test_missed_github_events_reconcile_closed_merged_and_open_context_prs
     assert after_out == [Effect("context.pr", {"repo": "o/docs", "number": 41})]
     assert dangling(state) == [] and stalled(state) == []
     assert log.replay() == state
+
+
+@pytest.mark.anyio
+async def test_concurrent_context_reads_after_github_missed_index_both_merged_prs_without_index_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    (clone / "context/store-v2/plans").mkdir(parents=True)
+    (clone / "context/store-v2/PRIMER.md").write_text("# Primer\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+
+    pusher = tmp_path / "pusher"
+    subprocess.run(["git", "clone", "-q", str(origin), str(pusher)], check=True)
+    git(pusher, "config", "user.email", "test@example.com")
+    git(pusher, "config", "user.name", "Test")
+    plans = pusher / "context/store-v2/plans"
+    plans.mkdir(parents=True, exist_ok=True)
+    (plans / "CH01-alpha.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# Alpha\n")
+    git(pusher, "add", ".")
+    git(pusher, "commit", "-qm", "merge PR 41")
+    sha1 = git(pusher, "rev-parse", "HEAD")
+    (plans / "CH02-beta.md").write_text("---\nid: CH02\nkind: chunk\nstatus: open\n---\n# Beta\n")
+    git(pusher, "add", ".")
+    git(pusher, "commit", "-qm", "merge PR 42")
+    sha2 = git(pusher, "rev-parse", "HEAD")
+    git(pusher, "push", "-q", "origin", "HEAD")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    log = Log(tmp_path / "log.db")
+    state, _ = replay(
+        log,
+        State(),
+        [
+            (1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}),
+            (
+                2.0,
+                "context.indexed",
+                "o/docs",
+                {"commit": sha2, "base": "context/store-v2", "project": "store-v2", "op": "ctx-op-1", "records": []},
+            ),
+            (3.0, "context.put", "lane-store", {"name": "a.md", "text": "---\nkind: chunk\n---\n# Alpha\n"}),
+            (
+                4.0,
+                "context.written",
+                "store-v2/CH01",
+                {
+                    "repo": "o/docs",
+                    "path": "context/store-v2/plans/CH01-alpha.md",
+                    "op": "ctx-op-3",
+                    "pr": "o/docs/pull/41",
+                },
+            ),
+            (5.0, "context.put", "lane-store", {"name": "b.md", "text": "---\nkind: chunk\n---\n# Beta\n"}),
+            (
+                6.0,
+                "context.written",
+                "store-v2/CH02",
+                {
+                    "repo": "o/docs",
+                    "path": "context/store-v2/plans/CH02-beta.md",
+                    "op": "ctx-op-5",
+                    "pr": "o/docs/pull/42",
+                },
+            ),
+        ],
+    )
+
+    pr_barrier = asyncio.Event()
+    pr_seen: set[str] = set()
+    states = {
+        "41": {"state": "MERGED", "mergeCommit": {"oid": sha1}},
+        "42": {"state": "MERGED", "mergeCommit": {"oid": sha2}},
+    }
+
+    async def fake_gh(*argv: str) -> str:
+        pr_seen.add(argv[2])
+        if len(pr_seen) == 2:
+            pr_barrier.set()
+        await pr_barrier.wait()
+        return json.dumps(states[argv[2]])
+
+    monkeypatch.setattr(context, "gh", fake_gh)
+
+    dest = context.checkout_dir("o/docs", tmp_path)
+    real_git = context.git
+    active_dest, max_active_dest, seen_reads = 0, 0, 0
+    read_barrier = asyncio.Event()
+
+    async def tracked_read(id: str, effect: Effect, st: State) -> Outcome:
+        nonlocal seen_reads
+        seen_reads += 1
+        if seen_reads == 2:
+            read_barrier.set()
+        await read_barrier.wait()
+        return await context.read(id, effect, st)
+
+    async def tracked_git(path: Path, *args: str) -> str:
+        nonlocal active_dest, max_active_dest
+        if path == dest:
+            active_dest += 1
+            max_active_dest = max(max_active_dest, active_dest)
+            try:
+                return await real_git(path, *args)
+            finally:
+                active_dest -= 1
+        return await real_git(path, *args)
+
+    monkeypatch.setattr(context, "git", tracked_git)
+
+    async def noop(id: str, effect: Effect, st: State) -> Outcome:
+        return None
+
+    executors = {"context.pr": context.pr_state, "context.read": tracked_read, "channel.create": noop, "title": noop}
+    daemon = Daemon(log, executors)
+    daemon.state = state
+    try:
+        daemon.submit("github.missed", "github", {})
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+
+        assert max_active_dest == 1
+        assert seen_reads == 2
+        assert not [e for e in log.page("1", 0, daemon.state.seq + 1, 200, ()) if e.kind == "context.failed"]
+        assert not list(daemon.state.of(context.Pending))
+        for rec_id in ("store-v2/CH01", "store-v2/CH02"):
+            rec = daemon.state[rec_id]
+            assert (rec.status, rec.commit, rec.pr) == ("open", sha2, None)
+        assert git(dest, "rev-parse", "HEAD") == sha2
+        assert (dest / "context/store-v2/plans/CH01-alpha.md").exists()
+        assert (dest / "context/store-v2/plans/CH02-beta.md").exists()
+        assert not (clone / "context/store-v2/plans/CH01-alpha.md").exists()
+        assert "refs/ccu/" not in git(clone, "for-each-ref")
+        assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+        assert log.replay() == daemon.state
+    finally:
+        for task in list(daemon.running):
+            task.cancel()
+        if daemon.running:
+            await asyncio.gather(*daemon.running, return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_context_read_runs_unrelated_repos_in_parallel_without_blocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clones: dict[str, tuple[Path, str]] = {}
+    for label, repo_name in (("a", "o/docs-a"), ("b", "o/docs-b")):
+        sub = tmp_path / label
+        sub.mkdir()
+        _, clone = init_docs_repo(sub)
+        (clone / f"context/p-{label}/plans").mkdir(parents=True)
+        (clone / f"context/p-{label}/plans/CH01-{label}.md").write_text(
+            f"---\nid: CH01\nkind: chunk\nstatus: open\n---\n# {label}\n"
+        )
+        git(clone, "add", ".")
+        git(clone, "commit", "-qm", f"seed {label}")
+        git(clone, "push", "-qu", "origin", "HEAD")
+        git(clone, "remote", "set-head", "origin", "-a")
+        clones[repo_name] = (clone, git(clone, "rev-parse", "HEAD"))
+        monkeypatch.setitem(REPOS, repo_name, Repo(repo_name, {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    dest_a = context.checkout_dir("o/docs-a", tmp_path)
+    real_sync = context.sync_mirror
+    a_entered, release_a = asyncio.Event(), asyncio.Event()
+
+    async def paused_sync(dest: Path, clone: Path, sha: str) -> None:
+        if dest == dest_a:
+            a_entered.set()
+            await release_a.wait()
+        await real_sync(dest, clone, sha)
+
+    monkeypatch.setattr(context, "sync_mirror", paused_sync)
+
+    eff_a = Effect("context.read", {"repo": "o/docs-a", "commit": clones["o/docs-a"][1]})
+    eff_b = Effect("context.read", {"repo": "o/docs-b", "commit": clones["o/docs-b"][1]})
+    task_a = asyncio.create_task(context.read("1.0", eff_a, State()))
+    await a_entered.wait()
+    res_b = await context.read("2.0", eff_b, State())
+    assert res_b[0] == "context.indexed" and not task_a.done()
+    release_a.set()
+    res_a = await task_a
+    assert res_a[0] == "context.indexed"
+    assert git(dest_a, "rev-parse", "HEAD") == clones["o/docs-a"][1]
+    assert git(context.checkout_dir("o/docs-b", tmp_path), "rev-parse", "HEAD") == clones["o/docs-b"][1]
+
+
+@pytest.mark.anyio
+async def test_context_read_prevents_stale_commit_regression_and_preserves_private_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    (clone / "context/store-v2/plans").mkdir(parents=True)
+    (clone / "context/store-v2/plans/CH01-a.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# A\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "c1")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    pusher = tmp_path / "pusher"
+    subprocess.run(["git", "clone", "-q", str(origin), str(pusher)], check=True)
+    git(pusher, "config", "user.email", "test@example.com")
+    git(pusher, "config", "user.name", "Test")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    dest = context.checkout_dir("o/docs", tmp_path)
+    real_sync = context.sync_mirror
+    entered_c1, release_c1 = asyncio.Event(), asyncio.Event()
+
+    async def gated_sync(d: Path, c: Path, s: str) -> None:
+        if s == sha1 and not entered_c1.is_set():
+            entered_c1.set()
+            await release_c1.wait()
+        await real_sync(d, c, s)
+
+    monkeypatch.setattr(context, "sync_mirror", gated_sync)
+
+    t1 = asyncio.create_task(context.read("1.0", Effect("context.read", {"repo": "o/docs", "commit": sha1}), State()))
+    await entered_c1.wait()
+
+    (pusher / "context/store-v2/plans/CH02-b.md").write_text("---\nid: CH02\nkind: chunk\nstatus: open\n---\n# B\n")
+    git(pusher, "add", ".")
+    git(pusher, "commit", "-qm", "c2")
+    git(pusher, "push", "-q", "origin", "HEAD")
+    sha2 = git(pusher, "rev-parse", "HEAD")
+
+    t2 = asyncio.create_task(context.read("2.0", Effect("context.read", {"repo": "o/docs", "commit": sha2}), State()))
+    release_c1.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert r1[0] == "context.indexed" and r1[2]["commit"] == sha1
+    assert r2[0] == "context.indexed" and r2[2]["commit"] == sha2
+    assert git(dest, "rev-parse", "HEAD") == sha2
+    assert (dest / "context/store-v2/plans/CH02-b.md").exists()
+
+    async def stale_fetch(c: Path, ref: str = "HEAD", *, track: bool = True, timeout: float | None = None) -> str:
+        return sha1
+
+    monkeypatch.setattr(context, "fetch", stale_fetch)
+    r3 = await context.read("3.0", Effect("context.read", {"repo": "o/docs", "commit": sha1}), State())
+    assert r3[0] == "context.indexed"
+    assert git(dest, "rev-parse", "HEAD") == sha2
+    assert (dest / "context/store-v2/plans/CH02-b.md").exists()
+    assert "refs/ccu/" not in git(clone, "for-each-ref")
+
+
+@pytest.mark.anyio
+async def test_context_read_cancellation_releases_mirror_lock_for_waiters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    (clone / "context/store-v2/plans").mkdir(parents=True)
+    (clone / "context/store-v2/plans/CH01-a.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# A\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "c1")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha = git(clone, "rev-parse", "HEAD")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+
+    real_fetch = context.fetch
+    entered, never = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def slow_first_fetch(c: Path, ref: str = "HEAD", *, track: bool = True, timeout: float | None = None) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            await never.wait()
+        return await real_fetch(c, ref, track=track, timeout=timeout)
+
+    monkeypatch.setattr(context, "fetch", slow_first_fetch)
+
+    eff = Effect("context.read", {"repo": "o/docs", "commit": sha})
+    t1 = asyncio.create_task(context.read("1.0", eff, State()))
+    await entered.wait()
+    t2 = asyncio.create_task(context.read("2.0", eff, State()))
+    t3 = asyncio.create_task(context.read("3.0", eff, State()))
+    await asyncio.sleep(0)
+
+    t2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t2
+
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+
+    kind, subject, data = await t3
+    assert (kind, subject, data["commit"]) == ("context.indexed", "o/docs", sha)
+    assert [r["id"] for r in data["records"]] == ["store-v2/CH01"]
+    assert git(context.checkout_dir("o/docs", tmp_path), "rev-parse", "HEAD") == sha
+    assert "refs/ccu/" not in git(clone, "for-each-ref")
