@@ -39,7 +39,8 @@
             "order", "round", "reworks", "max_rework", "block_successors", "gate", "children", "checks",
             "review", "criteria", "check_id", "work", "fp", "isolated", "fence_seq", "failures", "history",
             "advised", "verdict", "stale_upstreams", "kind", "kind_revision", "spec", "overrides", "resources",
-            "teardown", "produces", "card", "doc", "research", "verify", "limits", "agent_id", "steer", "dropped"
+            "teardown", "produces", "card", "doc", "research", "verify", "limits", "agent_id", "steer", "dropped",
+            "pending"
           ]
         }
       },
