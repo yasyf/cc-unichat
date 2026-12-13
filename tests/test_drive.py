@@ -7471,24 +7471,42 @@ cat "$FAKE_STREAM"
             assert not (home / "checkouts" / tag).exists()
     assert all(wt_count(c) == 1 for c in clones.values())
 
-    # 4. Unconfigured named repo fails closed (unstarted), never falling back to o/mono or a shared clone.
-    for role in ("find", "research"):
-        st_miss = setup_lane_story()
-        effs_miss = st_miss(
-            "drive.started",
-            "lane-a",
-            drive={
-                "deliverable": "Missing clone",
-                "items": [{"id": "m", "worker": role, "repo": "o/missing", "brief": "Needs missing clone"}],
-            },
-        )
-        start_miss = next(e for e in effs_miss if e.kind == "run.start")
-        k, d = await launch_item(st_miss.state, start_miss, f"miss-{role}")
-        assert k == "run.ended" and d["outcome"] == "unstarted"
-        assert "o/missing has no clone under [repos]" in d["result"]
-        assert not (capture / f"miss-{role}.cwd").exists()
-        assert not (home / "checkouts" / f"miss-{role}").exists()
-        assert all(wt_count(c) == 1 for c in clones.values())
+    # 4. Unconfigured unavailable repo fails closed (unstarted), never falling back to o/mono or a shared clone.
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _NotFound(BaseHTTPRequestHandler):
+        def log_message(self, *a: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            self.send_response(404)
+            self.end_headers()
+
+    nf_srv = ThreadingHTTPServer(("127.0.0.1", 0), _NotFound)
+    threading.Thread(target=nf_srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(run, "PUBLIC_GIT", f"http://127.0.0.1:{nf_srv.server_address[1]}")
+    try:
+        for role in ("find", "research"):
+            st_miss = setup_lane_story()
+            effs_miss = st_miss(
+                "drive.started",
+                "lane-a",
+                drive={
+                    "deliverable": "Missing clone",
+                    "items": [{"id": "m", "worker": role, "repo": "o/missing", "brief": "Needs missing clone"}],
+                },
+            )
+            start_miss = next(e for e in effs_miss if e.kind == "run.start")
+            k, d = await launch_item(st_miss.state, start_miss, f"miss-{role}")
+            assert k == "run.ended" and d["outcome"] == "unstarted"
+            assert "public HTTPS checkout of o/missing failed" in d["result"]
+            assert not (capture / f"miss-{role}.cwd").exists()
+            assert not (home / "checkouts" / f"miss-{role}").exists()
+            assert all(wt_count(c) == 1 for c in clones.values())
+    finally:
+        nf_srv.shutdown()
+        nf_srv.server_close()
 
     # 5. Concurrent isolation: two live workers on the same repo get separate checkouts and clean up independently.
     st_conc = setup_lane_story()
@@ -7612,3 +7630,480 @@ cat "$FAKE_STREAM"
     assert Path((capture / "ho.cwd").read_text()) == (home / "checkouts" / "ho-chk" / "docs").resolve()
     assert not (home / "checkouts" / "ho-chk").exists()
     assert all(wt_count(c) == 1 for c in clones.values())
+
+
+@pytest.mark.anyio
+async def test_unconfigured_public_https_checkout_isolation_ref_head_handoff_no_auth_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import shlex
+    import shutil
+    import subprocess
+    import sys
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlsplit
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    exec_path = subprocess.check_output([real_git, "--exec-path"], text=True).strip()
+    backend = str(Path(exec_path) / "git-http-backend")
+    assert Path(backend).is_file()
+
+    bin_dir, capture, home, srv_root = tmp_path / "bin", tmp_path / "capture", tmp_path / "home", tmp_path / "srv"
+    fake_user_home = tmp_path / "user-home"
+    for d in (bin_dir, capture, home, srv_root, fake_user_home):
+        d.mkdir(parents=True)
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run.effects, "HOME", home)
+    monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("CAPTURE_DIR", str(capture))
+    for k, v in (
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@t"),
+        ("GIT_COMMITTER_NAME", "t"),
+        ("GIT_COMMITTER_EMAIL", "t@t"),
+    ):
+        monkeypatch.setenv(k, v)
+    Log(home / "log.db").db.close()
+
+    def git(*argv: str) -> str:
+        return subprocess.run(
+            [real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def wt_count(clone: Path) -> int:
+        return len(git("-C", str(clone), "worktree", "list").splitlines())
+
+    # Configure ONLY two unrelated local clones (mono + docs) under [repos]; yasyf/cc-unichat has NO [repos] entry.
+    monkeypatch.setattr(changes, "REPOS", {})
+    monkeypatch.setattr(run, "REPOS", changes.REPOS)
+    clones: dict[str, Path] = {}
+    for slug in ("o/mono", "o/docs"):
+        short = slug.split("/")[1]
+        bare, clone, pusher = tmp_path / f"{short}.git", tmp_path / short, tmp_path / f"{short}-pusher"
+        git("init", "-q", "--bare", "-b", "main", str(bare))
+        git("clone", "-q", str(bare), str(pusher))
+        (pusher / "marker.txt").write_text(f"{short}-main\n")
+        git("-C", str(pusher), "add", "marker.txt")
+        git("-C", str(pusher), "commit", "-q", "-m", f"{short} init")
+        git("-C", str(pusher), "push", "-q", "origin", "main")
+        git("clone", "-q", str(bare), str(clone))
+        clones[slug] = clone
+        changes.REPOS[slug] = changes.Repo(slug, {}, clone)
+    monkeypatch.setitem(run.PROFILES["session"], "roots", {"MONO_ROOT": "o/mono", "DOCS_ROOT": "o/docs"})
+
+    # Create synthetic public yasyf/cc-unichat.git bare repo served over local smart HTTP (read-only).
+    pub_bare = srv_root / "yasyf" / "cc-unichat.git"
+    pub_pusher = tmp_path / "cc-unichat-pusher"
+    pub_bare.parent.mkdir(parents=True)
+    git("init", "-q", "--bare", "-b", "main", str(pub_bare))
+    git("-C", str(pub_bare), "config", "http.receivepack", "false")
+    git("-C", str(pub_bare), "config", "uploadpack.allowAnySHA1InWant", "true")
+    git("clone", "-q", str(pub_bare), str(pub_pusher))
+    (pub_pusher / "marker.txt").write_text("ccu-rev-1\n")
+    git("-C", str(pub_pusher), "add", "marker.txt")
+    git("-C", str(pub_pusher), "commit", "-q", "-m", "ccu rev 1")
+    git("-C", str(pub_pusher), "push", "-q", "origin", "main")
+    sha1 = git("-C", str(pub_pusher), "rev-parse", "HEAD")
+
+    requests_seen: list[tuple[str, str, str | None]] = []
+
+    class GitHTTPHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a: Any) -> None:
+            pass
+
+        def handle_git(self) -> None:
+            requests_seen.append((self.command, self.path, self.headers.get("Authorization")))
+            if self.path.startswith("/o/private"):
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="GitHub"')
+                self.end_headers()
+                return
+            if self.path.startswith("/o/missing"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            u = urlsplit(self.path)
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            cgi_env = {
+                "PATH": os.environ["PATH"],
+                "GIT_PROJECT_ROOT": str(srv_root),
+                "GIT_HTTP_EXPORT_ALL": "1",
+                "PATH_INFO": u.path,
+                "QUERY_STRING": u.query,
+                "REQUEST_METHOD": self.command,
+                "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+                "CONTENT_LENGTH": str(len(body)),
+                "HTTP_GIT_PROTOCOL": self.headers.get("Git-Protocol", ""),
+            }
+            res = subprocess.run([backend], input=body, capture_output=True, env=cgi_env, check=True)
+            hdrs, _, payload = res.stdout.partition(b"\r\n\r\n")
+            status, out_h = 200, []
+            for ln in hdrs.decode().splitlines():
+                hk, _, hv = ln.partition(":")
+                if hk.lower() == "status":
+                    status = int(hv.strip().split()[0])
+                else:
+                    out_h.append((hk, hv.strip()))
+            self.send_response(status)
+            for hk, hv in out_h:
+                self.send_header(hk, hv)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        do_GET = do_POST = handle_git
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), GitHTTPHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(run, "PUBLIC_GIT", f"http://127.0.0.1:{port}")
+
+    # Plant ambient auth, credential helpers, .netrc, insteadOf rewrite, and decoy home/archive clones.
+    trap_hit = capture / "trap-hit"
+    trap_script = bin_dir / "trap-askpass"
+    trap_script.write_text(f"#!/bin/sh\necho hit >> {shlex.quote(str(trap_hit))}\necho decoy\n")
+    trap_script.chmod(0o755)
+    (fake_user_home / ".netrc").write_text("machine 127.0.0.1 login decoy password decoy\n")
+    (fake_user_home / ".gitconfig").write_text(
+        f"[credential]\n\thelper = !{trap_script}\n"
+        "[http]\n\textraHeader = Authorization: Basic ZGVjb3k6ZGVjb3k=\n"
+        f'[url "file://{tmp_path}/trap/"]\n\tinsteadOf = http://127.0.0.1:{port}/\n'
+    )
+    for decoy in (fake_user_home / "code" / "cc-unichat", fake_user_home / "archive" / "cc-unichat"):
+        decoy.mkdir(parents=True)
+        (decoy / "marker.txt").write_text("DECOY-DO-NOT-USE\n")
+    monkeypatch.setenv("HOME", str(fake_user_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_user_home / ".config"))
+    monkeypatch.setenv("GIT_ASKPASS", str(trap_script))
+    monkeypatch.setenv("SSH_ASKPASS", str(trap_script))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "http.extraHeader")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "Authorization: Bearer decoy")
+    monkeypatch.setenv("GITHUB_TOKEN", "decoy-token")
+    monkeypatch.setenv("GH_TOKEN", "decoy-token")
+
+    fake_claude = bin_dir / "claude"
+    fake_claude.write_text(
+        """#!/bin/sh
+tag="${CAPTURE_TAG}"
+cat > /dev/null
+pwd -P > "$CAPTURE_DIR/${tag}.cwd"
+(unset CLICOLOR_FORCE CLICOLOR; ls ..) > "$CAPTURE_DIR/${tag}.siblings"
+git rev-parse HEAD > "$CAPTURE_DIR/${tag}.head"
+cat marker.txt > "$CAPTURE_DIR/${tag}.marker"
+printf '%s|%s\\n' "${MONO_ROOT:-}" "${DOCS_ROOT:-}" > "$CAPTURE_DIR/${tag}.roots"
+if [ -n "${FAKE_COMMIT:-}" ]; then
+  printf '%s\\n' "$FAKE_COMMIT" > marker.txt
+  git add marker.txt && git commit -q -m "$FAKE_COMMIT"
+fi
+if [ -n "${FAKE_READY:-}" ]; then
+  touch "$FAKE_READY"
+fi
+if [ -n "${FAKE_GATE:-}" ]; then
+  while [ ! -e "$FAKE_GATE" ]; do sleep 0.02; done
+fi
+cat "$FAKE_STREAM"
+"""
+    )
+    fake_claude.chmod(0o755)
+
+    def make_stream(tag: str, reply: str) -> Path:
+        p = tmp_path / f"{tag}.stream.jsonl"
+        rec = {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": reply,
+            "session_id": f"sess-{tag}",
+            "modelUsage": {"opus": {"inputTokens": 5, "outputTokens": 5, "costUSD": 0.01}},
+        }
+        p.write_text(json.dumps(rec) + "\n")
+        return p
+
+    async def wait_done(stream: Path, r: Run) -> tuple[str, dict[str, Any]]:
+        for _ in range(400):
+            info = run.inspect_stream(stream)
+            if info[3] is not None:
+                ended = run.ended_from(r, info, stream)
+                assert ended is not None
+                return ended[0], ended[2]
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"{r.id} did not exit")
+
+    async def launch_item(
+        st: State,
+        eff: Effect,
+        tag: str,
+        *,
+        reply: str = "ok",
+        commit: str = "",
+    ) -> tuple[str, dict[str, Any]]:
+        monkeypatch.setenv("CAPTURE_TAG", tag)
+        monkeypatch.setenv("FAKE_STREAM", str(make_stream(tag, reply)))
+        monkeypatch.setenv("FAKE_COMMIT", commit)
+        monkeypatch.setenv("FAKE_READY", "")
+        monkeypatch.setenv("FAKE_GATE", "")
+        kind, subj, data = await run.start(tag, eff, st)
+        if kind == "run.ended":
+            return kind, data
+        assert kind == "run.started"
+        return await wait_done(Path(data["stream"]), st[subj])
+
+    # Fake box runner redirects https://github.com/yasyf/cc-unichat to the local smart HTTP server (no network).
+    fake_remote = tmp_path / "fake-cc-remote"
+    fake_remote.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys, tempfile\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['pool', 'claim']:\n"
+        "    print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
+        "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']:\n"
+        "    pass\n"
+        "elif args[:1] == ['step']:\n"
+        "    cmd = args[args.index('--') + 1 :]\n"
+        "    with tempfile.TemporaryDirectory() as box_home:\n"
+        "        env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
+        "        env['HOME'] = box_home\n"
+        "        env['GIT_CONFIG_NOSYSTEM'] = '1'\n"
+        "        env['GIT_CONFIG_GLOBAL'] = os.devnull\n"
+        "        env['GIT_CONFIG_COUNT'] = '1'\n"
+        f"        env['GIT_CONFIG_KEY_0'] = 'url.http://127.0.0.1:{port}/yasyf/cc-unichat.git.insteadOf'\n"
+        "        env['GIT_CONFIG_VALUE_0'] = 'https://github.com/yasyf/cc-unichat'\n"
+        "        if cmd[0] == 'python3': cmd[0] = sys.executable\n"
+        "        raise SystemExit(subprocess.call(cmd, env=env))\n"
+    )
+    fake_remote.chmod(0o755)
+    monkeypatch.setattr(run, "remote", lambda *verb: [str(fake_remote), *verb])
+    monkeypatch.setitem(
+        run.PROFILES,
+        "hosts",
+        run.PROFILES["hosts"] | {"box_checkout": str(tmp_path / "box-mono"), "box_repo": "o/mono"},
+    )
+
+    try:
+        # 1. Local drive research & find workers naming unconfigured public yasyf/cc-unichat + #214 head/result check.
+        for role, rev_num in (("research", 1), ("find", 2)):
+            want_sha = git("-C", str(pub_pusher), "rev-parse", "HEAD")
+            want_marker = f"ccu-rev-{rev_num}"
+            chk_cmd = (
+                "python3 -c 'import os, pathlib, subprocess; "
+                f"d = pathlib.Path({json.dumps(str(capture))}); "
+                f'(d / "chk-{role}.res").write_text(pathlib.Path(os.environ["CCU_RESULT"]).read_text()); '
+                f'(d / "chk-{role}.head").write_text('
+                'subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()); '
+                f'(d / "chk-{role}.marker").write_text(pathlib.Path("marker.txt").read_text().strip())\''
+            )
+            st = setup_lane_story()
+            effs = st(
+                "drive.started",
+                "lane-a",
+                drive={
+                    "deliverable": f"Public {role}",
+                    "items": [
+                        {
+                            "id": "w",
+                            "worker": role,
+                            "repo": "yasyf/cc-unichat",
+                            "brief": f"Inspect public repo in {role}",
+                            "checks": [{"id": "c1", "command": chk_cmd}],
+                        }
+                    ],
+                },
+            )
+            w_eff = next(e for e in effs if e.kind == "run.start" and e.data["role"] == role)
+            wk, wd = await launch_item(st.state, w_eff, f"pub-{role}", reply=f"deliverable-{role}")
+            assert wk == "run.ended" and wd["outcome"] == "ok" and wd["head"] == want_sha
+            cwd = Path((capture / f"pub-{role}.cwd").read_text().strip())
+            assert cwd == (home / "checkouts" / f"pub-{role}" / "cc-unichat").resolve()
+            assert (capture / f"pub-{role}.siblings").read_text().split() == ["cc-unichat"]
+            assert (capture / f"pub-{role}.head").read_text().strip() == want_sha
+            assert (capture / f"pub-{role}.marker").read_text().strip() == want_marker
+            assert (capture / f"pub-{role}.roots").read_text().strip() == "|"
+            assert not (home / "checkouts" / f"pub-{role}").exists()
+
+            # Advance remote main before check runs; check must still see exact want_sha + $CCU_RESULT.
+            (pub_pusher / "marker.txt").write_text(f"ccu-rev-{rev_num + 1}\n")
+            git("-C", str(pub_pusher), "commit", "-q", "-am", f"ccu rev {rev_num + 1}")
+            git("-C", str(pub_pusher), "push", "-q", "origin", "main")
+            assert git("-C", str(pub_pusher), "rev-parse", "HEAD") != want_sha
+
+            chk_effs = st("run.ended", w_eff.data["run"], **wd)
+            chk_start = next(e for e in chk_effs if e.kind == "run.start" and e.data["role"] == hosts.JOB)
+            ck, cs, cd = await run.start(f"chk-{role}", chk_start, st.state)
+            assert ck == "run.started"
+            cek, ced = await wait_done(Path(cd["stream"]), st.state[cs])
+            assert cek == "run.ended" and ced["outcome"] == "ok"
+            assert (capture / f"chk-{role}.res").read_text() == f"deliverable-{role}"
+            assert (capture / f"chk-{role}.head").read_text() == want_sha
+            assert (capture / f"chk-{role}.marker").read_text() == want_marker
+
+        # 2. Exact requested ref on local review worker (main is at rev-3, review requests sha1) + no push / no head.
+        st_ref = setup_lane_story()
+        st_ref(
+            "drive.started",
+            "lane-a",
+            drive={
+                "deliverable": "Exact ref review",
+                "items": [
+                    {
+                        "id": "j",
+                        "worker": "job",
+                        "command": "echo ok",
+                        "repo": "yasyf/cc-unichat",
+                        "ref": sha1,
+                        "brief": "Job at sha1",
+                        "verify": True,
+                    }
+                ],
+            },
+        )
+        sr = st_ref.state.seq
+        eff_rev = st_ref("run.ended", live_run(st_ref.state, f"task-{sr}.j"), outcome="ok", result="done")
+        rev_eff = next(e for e in eff_rev if e.kind == "run.start" and e.data["role"] == "review")
+        rk, rd = await launch_item(st_ref.state, rev_eff, "pub-rev", reply="reviewed", commit="rev-local-only")
+        assert rk == "run.ended" and rd["outcome"] == "ok" and "head" not in rd
+        assert (capture / "pub-rev.head").read_text().strip() == sha1
+        assert (capture / "pub-rev.marker").read_text().strip() == "ccu-rev-1"
+        assert not (home / "checkouts" / "pub-rev").exists()
+
+        # 3. Ordinary non-drive local task naming yasyf/cc-unichat: fresh checkout, no head recorded, no push.
+        st_ord = setup_lane_story()
+        st_ord("lane.asked", "lane-a", text="Check public repo")
+        ord_ask = f"ask-{st_ord.state.seq}"
+        st_ord("run.ended", st_ord.state["lane-a"].run, outcome="ok")
+        eff_ord = st_ord("task", ord_ask, brief="Ordinary research", role="research", repo="yasyf/cc-unichat")
+        ord_start = next(e for e in eff_ord if e.kind == "run.start" and e.data["role"] == "research")
+        ok_k, ok_d = await launch_item(st_ord.state, ord_start, "pub-ord", reply="ord", commit="ord-local-only")
+        assert ok_k == "run.ended" and ok_d["outcome"] == "ok" and "head" not in ok_d
+        assert not (home / "checkouts" / "pub-ord").exists()
+
+        # 4. Configured clones still work locally with zero HTTP traffic.
+        before_cfg = len(requests_seen)
+        st_cfg = setup_lane_story()
+        eff_cfg = st_cfg(
+            "drive.started",
+            "lane-a",
+            drive={
+                "deliverable": "Configured clone preserved",
+                "items": [{"id": "d", "worker": "find", "repo": "o/docs", "brief": "Read docs"}],
+            },
+        )
+        cfg_start = next(e for e in eff_cfg if e.kind == "run.start")
+        ck_k, ck_d = await launch_item(st_cfg.state, cfg_start, "cfg-docs")
+        assert ck_k == "run.ended" and ck_d["outcome"] == "ok"
+        assert (capture / "cfg-docs.marker").read_text().strip() == "docs-main"
+        assert (
+            capture / "cfg-docs.roots"
+        ).read_text().strip() == f"|{(home / 'checkouts' / 'cfg-docs' / 'docs').resolve()}"
+        assert len(requests_seen) == before_cfg
+
+        # 5. #193 local job/check refusal for unconfigured yasyf/cc-unichat is preserved at submit AND launch.
+        bad_local_chk = hosts.valid_work(hosts.JOB, {"command": "true", "host": "local", "repo": "yasyf/cc-unichat"})
+        assert any("yasyf/cc-unichat has no clone under [repos]" in m for m in bad_local_chk)
+        lj_task = Task(
+            id="task-lj",
+            wait=OWNER,
+            ask="ask-1",
+            lane="lane-a",
+            brief="Local job",
+            role=hosts.JOB,
+            repo="yasyf/cc-unichat",
+            needs={"command": "true", "host": "local"},
+        )
+        lj_run = Run(id="run-lj", wait=OWNER, role=hosts.JOB, about="task-lj", lane="lane-a", host="local")
+        lj_eff = Effect("run.start", {"run": "run-lj", "role": hosts.JOB, "about": "task-lj", "lane": "lane-a"})
+        lj_k, _, lj_d = await run.start("lj-refuse", lj_eff, State().put(lj_task, lj_run))
+        assert lj_k == "run.ended" and lj_d["outcome"] == "unstarted"
+        assert "yasyf/cc-unichat has no clone under [repos]" in lj_d["result"]
+        assert not (home / "checkouts" / "lj-refuse").exists()
+
+        # 6. Unavailable/private repos fail closed without auth or prompts, and clean up; invalid repo/ref rejected.
+        for bad_repo in ("o/private", "o/missing"):
+            st_u = setup_lane_story()
+            eff_u = st_u(
+                "drive.started",
+                "lane-a",
+                drive={
+                    "deliverable": f"Unavailable {bad_repo}",
+                    "items": [{"id": "u", "worker": "research", "repo": bad_repo, "brief": "Must fail closed"}],
+                },
+            )
+            u_start = next(e for e in eff_u if e.kind == "run.start")
+            tag = f"unavail-{bad_repo.replace('/', '-')}"
+            uk, ud = await launch_item(st_u.state, u_start, tag)
+            assert uk == "run.ended" and ud["outcome"] == "unstarted"
+            assert f"public HTTPS checkout of {bad_repo} failed" in ud["result"]
+            assert not (capture / f"{tag}.cwd").exists()
+            assert not (home / "checkouts" / tag).exists()
+
+        with pytest.raises(ValueError, match="invalid repo"):
+            await run.checkout("bad-r", None, "../evil")
+        with pytest.raises(ValueError, match="invalid ref"):
+            await run.checkout("bad-f", None, "yasyf/cc-unichat", "--upload-pack=id")
+        assert not (home / "checkouts" / "bad-r").exists() and not (home / "checkouts" / "bad-f").exists()
+
+        # 7. Cleanup on post-checkout launch failure AND on SIGTERM stop during a live public checkout run.
+        st_fail = setup_lane_story()
+        eff_fail = st_fail(
+            "drive.started",
+            "lane-a",
+            drive={
+                "deliverable": "Fail after checkout",
+                "items": [{"id": "f", "worker": "find", "repo": "yasyf/cc-unichat", "brief": "Detach fails"}],
+            },
+        )
+        f_start = next(e for e in eff_fail if e.kind == "run.start")
+        orig_detach = run.detach
+        monkeypatch.setattr(run, "detach", lambda *a, **kw: (_ for _ in ()).throw(OSError("spawn failed")))
+        fk, _, fd = await run.start("fail-after", f_start, st_fail.state)
+        monkeypatch.setattr(run, "detach", orig_detach)
+        assert fk == "run.ended" and fd["outcome"] == "unstarted" and "spawn failed" in fd["result"]
+        assert not (home / "checkouts" / "fail-after").exists()
+
+        st_stop = setup_lane_story()
+        eff_stop = st_stop(
+            "drive.started",
+            "lane-a",
+            drive={
+                "deliverable": "Stop during public checkout",
+                "items": [{"id": "s", "worker": "research", "repo": "yasyf/cc-unichat", "brief": "Stop live"}],
+            },
+        )
+        s_start = next(e for e in eff_stop if e.kind == "run.start")
+        stop_ready, stop_gate = tmp_path / "stop.ready", tmp_path / "stop.gate"
+        monkeypatch.setenv("CAPTURE_TAG", "pub-stop")
+        monkeypatch.setenv("FAKE_STREAM", str(make_stream("pub-stop", "never")))
+        monkeypatch.setenv("FAKE_COMMIT", "")
+        monkeypatch.setenv("FAKE_READY", str(stop_ready))
+        monkeypatch.setenv("FAKE_GATE", str(stop_gate))
+        sk, s_run_id, sd = await run.start("pub-stop", s_start, st_stop.state)
+        assert sk == "run.started"
+        for _ in range(200):
+            if stop_ready.exists():
+                break
+            await asyncio.sleep(0.02)
+        assert stop_ready.exists() and (home / "checkouts" / "pub-stop" / "cc-unichat").is_dir()
+        st_stop("run.started", s_run_id, **sd)
+        await run.stop("stop-pub", Effect("run.stop", {"run": s_run_id}), st_stop.state)
+        for _ in range(200):
+            if not (home / "checkouts" / "pub-stop").exists():
+                break
+            await asyncio.sleep(0.02)
+        assert not (home / "checkouts" / "pub-stop").exists()
+
+        # Verify zero ambient auth, zero askpass trap hits, zero push requests, and untouched configured clones.
+        assert not trap_hit.exists()
+        assert requests_seen and all(auth is None for _, _, auth in requests_seen)
+        assert all("git-receive-pack" not in path for _, path, _ in requests_seen)
+        assert all(wt_count(c) == 1 for c in clones.values())
+    finally:
+        srv.shutdown()
+        srv.server_close()
