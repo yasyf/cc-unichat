@@ -893,7 +893,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             if at:
                 hooks = head_hooks(tree, f"refs/heads/ccu/{id}", base=not head.get("kept")) if node == "work" else None
                 cmd = f'{hooks[0]}"$@"; rc=$?; {hooks[1]}exit "$rc"' if hooks else 'exec "$@"'
-                argv = ["sh", "-c", f"cd {at} || exit $?; {cmd}", "_", *argv]
+                argv = ["sh", "-c", f"cd {at}; {cmd}", "_", *argv]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
