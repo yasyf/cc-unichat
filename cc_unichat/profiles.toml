@@ -116,7 +116,6 @@ help = "code on a cloud VM, pushed to a branch"
 
 [role.operator]
 model = "opus"
-checkout = true
 strict_mcp = false
 effort = "high"
 host = "local"
@@ -131,7 +130,6 @@ help = "a lookup of files, symbols, records or pages"
 
 [role.research]
 model = "opus"
-checkout = true
 strict_mcp = false
 plugin = true
 effort = "medium"
@@ -140,7 +138,6 @@ help = "reading and checks, no code"
 
 [role.review]
 model = "opus"
-checkout = true
 resume = false
 effort = "high"
 host = "local"
