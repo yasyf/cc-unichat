@@ -1099,3 +1099,385 @@ def test_lost_run_late_cumulative_does_not_double_charge_open_resumer_heartbeat(
         assert summary(rebuilt, 10.0)["dollars"] == pytest.approx(1.4)
     finally:
         upgraded.db.close()
+
+
+@pytest.mark.anyio
+async def test_resumed_run_records_delta_in_new_event_and_stored_row_without_double_subtraction(
+    tmp_path: Path,
+) -> None:
+    from cc_unichat import spend
+    from cc_unichat.daemon import Daemon
+    from cc_unichat.log import Log
+
+    # Reproduce seq 144804: resumed run reports $0.882 cumulative after $0.680 on same session.
+    db = tmp_path / "seq-144804.db"
+    watched: list[tuple[str, str, dict[str, object]]] = []
+    now = [1000.0]
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    execs = dict.fromkeys(("judge", "react", "loader", "title", "run.start", "run.follow", "run.check"), noop)
+    daemon = Daemon(Log(db), execs, now=lambda: now[0])
+    daemon.watchers.append(lambda _b, _a, ev: watched.append((ev.kind, ev.subject, dict(ev.data))))
+    try:
+        daemon.submit("owner.said", "C1/1.0", {"text": "turn 1", "channel": "C1"})
+        daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+        r1 = daemon.state["lane-a"].run
+        assert r1 is not None
+        t1 = {"opus/input": 6800, "opus/output": 680}
+        daemon.submit("run.ended", r1, {"outcome": "ok", "dollars": 0.680, "tokens": t1, "session": "s-144804"})
+
+        now[0] = 1010.0
+        daemon.submit("owner.said", "C1/2.0", {"text": "turn 2", "channel": "C1"})
+        daemon.submit(
+            "judge.answered", f"ask-{daemon.state.seq}", {"question": "route", "lane": "lane-a", "channel": "C1"}
+        )
+        r2 = daemon.state["lane-a"].run
+        assert r2 is not None and r2 != r1
+        t2 = {"opus/input": 8820, "opus/output": 882}
+        daemon.submit("run.ended", r2, {"outcome": "ok", "dollars": 0.882, "tokens": t2, "session": "s-144804"})
+
+        ev2 = next(e for e in daemon.log.events() if e.kind == "run.ended" and e.subject == r2)
+        assert ev2.data["dollars"] == pytest.approx(0.202)
+        assert ev2.data["tokens"] == {"opus/input": 2020, "opus/output": 202}
+        assert ev2.data["cumulative"] == {"dollars": 0.882, "tokens": t2}
+        assert daemon.state[r2].dollars == pytest.approx(0.202)
+        assert daemon.state[r2].tokens == {"opus/input": 2020, "opus/output": 202}
+        assert daemon.state[r2].usage == "cumulative"
+        assert summary(daemon.state, now[0])["dollars"] == pytest.approx(0.882)
+        # Watcher received the normalized delta event too, and usage_event is idempotent.
+        w_ev2 = next(d for k, s, d in watched if k == "run.ended" and s == r2)
+        assert w_ev2["dollars"] == pytest.approx(0.202) and w_ev2["cumulative"] == {"dollars": 0.882, "tokens": t2}
+        assert spend.usage_event(daemon.state, "run.ended", r2, ev2.data) == ev2.data
+        assert {"cumulative", "reported"} <= run.DROP
+
+        # A third resumed turn at $1.000 cumulative records $0.118 in both event and stored row.
+        now[0] = 1020.0
+        daemon.submit("owner.said", "C1/3.0", {"text": "turn 3", "channel": "C1"})
+        daemon.submit(
+            "judge.answered", f"ask-{daemon.state.seq}", {"question": "route", "lane": "lane-a", "channel": "C1"}
+        )
+        r3 = daemon.state["lane-a"].run
+        assert r3 is not None
+        t3 = {"opus/input": 10000, "opus/output": 1000}
+        daemon.submit("run.ended", r3, {"outcome": "ok", "dollars": 1.000, "tokens": t3, "session": "s-144804"})
+        ev3 = next(e for e in daemon.log.events() if e.kind == "run.ended" and e.subject == r3)
+        assert ev3.data["dollars"] == pytest.approx(0.118)
+        assert ev3.data["tokens"] == {"opus/input": 1180, "opus/output": 118}
+        assert ev3.data["cumulative"] == {"dollars": 1.000, "tokens": t3}
+        assert daemon.state[r3].dollars == pytest.approx(0.118) and daemon.state[r3].usage == "cumulative"
+
+        ended_evs = [e for e in daemon.log.events() if e.kind == "run.ended" and e.subject in (r1, r2, r3)]
+        assert sum(e.data["dollars"] for e in ended_evs) == pytest.approx(1.000)
+        assert summary(daemon.state, now[0])["dollars"] == pytest.approx(1.000)
+    finally:
+        from tests.test_daemon import settle
+
+        await settle(daemon)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+    for rebuild in (False, True):
+        replayed = Log(db)
+        try:
+            st = replayed.replay(rebuild=rebuild)
+            assert st[r1].dollars == pytest.approx(0.680) and st[r1].usage == "cumulative"
+            assert st[r2].dollars == pytest.approx(0.202) and st[r2].usage == "cumulative"
+            assert st[r2].tokens == {"opus/input": 2020, "opus/output": 202}
+            assert st[r3].dollars == pytest.approx(0.118) and st[r3].usage == "cumulative"
+            assert summary(st, now[0])["dollars"] == pytest.approx(1.000)
+        finally:
+            replayed.db.close()
+
+
+def test_old_cumulative_log_replays_cleanly_and_mixes_with_new_normalized_events(tmp_path: Path) -> None:
+    import json
+    import sqlite3
+
+    from cc_unichat.log import Log
+
+    db = tmp_path / "old-and-new.db"
+    Log(db).db.close()
+    # Raw pre-patch log: run-2 ended $0.680, run-5 resumed ended with raw cumulative $0.882 (no cumulative key).
+    rows = [
+        (1, 1.0, "owner.said", "C1/1.0", json.dumps({"text": "t1", "channel": "C1"})),
+        (2, 2.0, "judge.answered", "ask-1", json.dumps({"question": "route", "lane": "lane-a", "channel": "C1"})),
+        (
+            3,
+            3.0,
+            "run.ended",
+            "run-2",
+            json.dumps({"outcome": "ok", "dollars": 0.680, "tokens": {"opus/input": 6800}, "session": "s-old"}),
+        ),
+        (4, 4.0, "owner.said", "C1/2.0", json.dumps({"text": "t2", "channel": "C1"})),
+        (5, 5.0, "judge.answered", "ask-4", json.dumps({"question": "route", "lane": "lane-a", "channel": "C1"})),
+        (
+            6,
+            6.0,
+            "run.ended",
+            "run-5",
+            json.dumps({"outcome": "ok", "dollars": 0.882, "tokens": {"opus/input": 8820}, "session": "s-old"}),
+        ),
+        (7, 7.0, "task", "ask-4", json.dumps({"brief": "closed-no-usage"})),
+        (8, 8.0, "run.ended", "run-7", json.dumps({"outcome": "lost"})),
+        (9, 9.0, "run.ended", "run-7", json.dumps({"outcome": "lost", "dollars": 4.0, "tokens": {"opus/input": 400}})),
+    ]
+    with sqlite3.connect(db) as conn:
+        conn.executemany("insert into events values (?,?,?,?,?)", rows)
+
+    log = Log(db)
+    try:
+        st = log.replay(rebuild=True)
+        assert st["run-2"].dollars == pytest.approx(0.680) and st["run-2"].usage == "cumulative"
+        assert st["run-5"].dollars == pytest.approx(0.202) and st["run-5"].tokens == {"opus/input": 2020}
+        assert st["run-5"].usage == "cumulative"
+        # No inferred history for closed run-7 and historical seq 6 stays untouched on disk.
+        assert st["run-7"].dollars == 0.0 and st["run-7"].tokens == {}
+        old_ev = next(e for e in log.events() if e.seq == 6)
+        assert old_ev.data["dollars"] == 0.882 and "cumulative" not in old_ev.data
+
+        # Append a new resumed turn ($1.000 raw cumulative) after the historical log.
+        st, _ = log.append(st, 10.0, "owner.said", "C1/3.0", {"text": "t3", "channel": "C1"})
+        st, _ = log.append(st, 11.0, "judge.answered", f"ask-{st.seq}", {"question": "route", "lane": "lane-a"})
+        r3 = st["lane-a"].run
+        assert r3 is not None
+        st, _ = log.append(
+            st,
+            12.0,
+            "run.ended",
+            r3,
+            {"outcome": "ok", "dollars": 1.000, "tokens": {"opus/input": 10000}, "session": "s-old"},
+        )
+        new_ev = next(e for e in log.events() if e.kind == "run.ended" and e.subject == r3)
+        assert new_ev.data["dollars"] == pytest.approx(0.118)
+        assert new_ev.data["tokens"] == {"opus/input": 1180}
+        assert new_ev.data["cumulative"] == {"dollars": 1.000, "tokens": {"opus/input": 10000}}
+        assert st[r3].dollars == pytest.approx(0.118) and st[r3].usage == "cumulative"
+
+        rebuilt = log.replay(rebuild=True)
+        assert rebuilt["run-2"].dollars == pytest.approx(0.680)
+        assert rebuilt["run-5"].dollars == pytest.approx(0.202)
+        assert rebuilt[r3].dollars == pytest.approx(0.118)
+        assert rebuilt["run-7"].dollars == 0.0
+        assert summary(rebuilt, 12.0)["dollars"] == pytest.approx(1.000)
+    finally:
+        log.db.close()
+
+
+@pytest.mark.anyio
+async def test_resumed_late_scoped_covered_c1_and_partial_fields_match_events_and_rows(tmp_path: Path) -> None:
+    from cc_unichat.daemon import Daemon
+    from cc_unichat.log import Log
+
+    # 1. Retained cumulative evidence on run-c ($0.202 delta from $0.882) still covers middle run-b's late receipts
+    #    (both cumulative $0.750 and scoped $0.150) and blocks repeat $9.00 on replay.
+    for is_scoped, late_usd, late_tok, ev_key, want_usage in (
+        (False, 0.750, {"opus/input": 7500}, "cumulative", "cumulative"),
+        (True, 0.150, {"opus/input": 1500}, "reported", "scoped"),
+    ):
+        db = tmp_path / f"covered-{want_usage}.db"
+        log = Log(db)
+        try:
+            st = State()
+            st, _ = log.append(st, 0.0, "owner.said", "C1/1.0", {"text": "w", "channel": "C1"})
+            st, _ = log.append(st, 1.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-1"})
+            st, _ = log.append(
+                st,
+                2.0,
+                "run.ended",
+                "run-2",
+                {"outcome": "ok", "dollars": 0.680, "tokens": {"opus/input": 6800}, "session": "s-cov"},
+            )
+            st, _ = log.append(st, 3.0, "task", "ask-1", {"brief": "mid"})
+            mid = next(r.id for r in st.live(Run) if r.role == "builder")
+            st, _ = log.append(st, 4.0, "run.ended", mid, {"outcome": "lost"})
+            st, _ = log.append(st, 5.0, "task", "ask-1", {"brief": "later"})
+            later = next(r.id for r in st.live(Run) if r.role == "builder")
+            st, _ = log.append(
+                st,
+                6.0,
+                "run.ended",
+                later,
+                {"outcome": "ok", "dollars": 0.882, "tokens": {"opus/input": 8820}, "session": "s-cov"},
+            )
+            assert st[later].dollars == pytest.approx(0.202) and st[later].usage == "cumulative"
+
+            payload: dict[str, object] = {"dollars": late_usd, "tokens": late_tok, "session": "s-cov"}
+            if is_scoped:
+                payload["scoped"] = True
+            st, _ = log.append(st, 7.0, "run.usage", mid, payload)
+            u_ev = next(e for e in log.events() if e.kind == "run.usage" and e.subject == mid)
+            assert u_ev.data["dollars"] == 0.0 and u_ev.data["tokens"] == {}
+            assert u_ev.data[ev_key] == {"dollars": late_usd, "tokens": late_tok}
+            assert st[mid].dollars == 0.0 and st[mid].tokens == {} and st[mid].usage == want_usage
+            assert summary(st, 7.0)["dollars"] == pytest.approx(0.882)
+
+            # Repeat $9.00 must be ignored because mid is settled despite netting to $0.00.
+            st, _ = log.append(
+                st, 8.0, "run.usage", mid, {"dollars": 9.0, "tokens": {"opus/input": 90000}, "session": "s-cov"}
+            )
+            assert st[mid].dollars == 0.0 and summary(st, 8.0)["dollars"] == pytest.approx(0.882)
+
+            rebuilt = log.replay(rebuild=True)
+            assert rebuilt[mid].dollars == 0.0 and rebuilt[mid].usage == want_usage
+            assert rebuilt[later].dollars == pytest.approx(0.202) and rebuilt[later].usage == "cumulative"
+            assert summary(rebuilt, 8.0)["dollars"] == pytest.approx(0.882)
+        finally:
+            log.db.close()
+
+    # 2. Daemon.execute late stop on a closed resumed run records $0.202 in run.usage event and stored row, once.
+    replies = iter(
+        [
+            {
+                "outcome": "stopped",
+                "result": "stopped: late",
+                "dollars": 0.882,
+                "tokens": {"opus/input": 8820},
+                "session": "s-late",
+            },
+            {
+                "outcome": "stopped",
+                "result": "stopped: repeat",
+                "dollars": 9.0,
+                "tokens": {"opus/input": 90000},
+                "session": "s-late",
+            },
+        ]
+    )
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    async def stop_run(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, object]]:
+        return "run.ended", effect.data["run"], next(replies)
+
+    db_late = tmp_path / "late-daemon.db"
+    execs = {
+        **dict.fromkeys(("judge", "react", "loader", "title", "run.start", "run.follow", "run.check"), noop),
+        "run.stop": stop_run,
+    }
+    daemon = Daemon(Log(db_late), execs, now=lambda: 100.0)
+    try:
+        daemon.submit("owner.said", "C1/1.0", {"text": "w", "channel": "C1"})
+        daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-1"})
+        daemon.submit(
+            "run.ended",
+            "run-2",
+            {"outcome": "ok", "dollars": 0.680, "tokens": {"opus/input": 6800}, "session": "s-late"},
+        )
+        daemon.submit("task", "ask-1", {"brief": "resumed"})
+        r_late = next(r.id for r in daemon.state.live(Run) if r.role == "builder")
+        daemon.submit("run.ended", r_late, {"outcome": "lost"})
+
+        await daemon.execute("late.1", Effect("run.stop", {"run": r_late}))
+        await daemon.execute("late.2", Effect("run.stop", {"run": r_late}))
+        u_evs = [e for e in daemon.log.events() if e.kind == "run.usage" and e.subject == r_late]
+        assert len(u_evs) == 1
+        assert u_evs[0].data["dollars"] == pytest.approx(0.202)
+        assert u_evs[0].data["tokens"] == {"opus/input": 2020}
+        assert u_evs[0].data["cumulative"] == {"dollars": 0.882, "tokens": {"opus/input": 8820}}
+        assert daemon.state[r_late].dollars == pytest.approx(0.202) and daemon.state[r_late].usage == "cumulative"
+        assert summary(daemon.state, 100.0)["dollars"] == pytest.approx(0.882)
+    finally:
+        from tests.test_daemon import settle
+
+        await settle(daemon)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+    rebuilt_late = Log(db_late)
+    try:
+        st_l = rebuilt_late.replay(rebuild=True)
+        assert st_l[r_late].dollars == pytest.approx(0.202) and st_l[r_late].usage == "cumulative"
+    finally:
+        rebuilt_late.db.close()
+
+    # 3. Dollars-only and tokens-only resumed receipts never invent the missing field; C1 and scoped events agree.
+    db_mix = tmp_path / "mix.db"
+    log = Log(db_mix)
+    try:
+        st = State()
+        st, _ = log.append(st, 0.0, "owner.said", "C1/1.0", {"text": "w", "channel": "C1"})
+        st, _ = log.append(st, 1.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-1"})
+        st, _ = log.append(st, 2.0, "run.ended", "run-2", {"outcome": "ok", "dollars": 0.680, "session": "s-usd"})
+        st, _ = log.append(st, 3.0, "task", "ask-1", {"brief": "usd-only"})
+        ru = next(r.id for r in st.live(Run) if r.role == "builder")
+        st, _ = log.append(st, 4.0, "run.ended", ru, {"outcome": "ok", "dollars": 0.882, "session": "s-usd"})
+        ev_ru = next(e for e in log.events() if e.kind == "run.ended" and e.subject == ru)
+        assert ev_ru.data["dollars"] == pytest.approx(0.202) and "tokens" not in ev_ru.data
+        assert ev_ru.data["cumulative"] == {"dollars": 0.882}
+        assert st[ru].dollars == pytest.approx(0.202) and st[ru].tokens == {}
+
+        st, _ = log.append(st, 5.0, "task", "ask-1", {"brief": "tok-1"})
+        rt1 = next(r.id for r in st.live(Run) if r.role == "builder")
+        st, _ = log.append(
+            st, 6.0, "run.ended", rt1, {"outcome": "ok", "tokens": {"opus/input": 6800}, "session": "s-tok"}
+        )
+        st, _ = log.append(st, 7.0, "task", "ask-1", {"brief": "tok-2"})
+        rt2 = next(r.id for r in st.live(Run) if r.role == "builder")
+        st, _ = log.append(
+            st, 8.0, "run.ended", rt2, {"outcome": "ok", "tokens": {"opus/input": 8820}, "session": "s-tok"}
+        )
+        ev_rt2 = next(e for e in log.events() if e.kind == "run.ended" and e.subject == rt2)
+        assert ev_rt2.data["tokens"] == {"opus/input": 2020} and "dollars" not in ev_rt2.data
+        assert ev_rt2.data["cumulative"] == {"tokens": {"opus/input": 8820}}
+        assert st[rt2].tokens == {"opus/input": 2020} and st[rt2].dollars == 0.0
+
+        # C1 + B closing: A's run.usage records $0.90 (from $1.40) and B's run.ended records $1.10 (from $2.00).
+        st, _ = log.append(st, 9.0, "task", "ask-1", {"brief": "c1-a", "role": "implement", "repo": "o/r"})
+        ca = next(r.id for r in st.live(Run) if r.role == "implement")
+        st, _ = log.append(st, 10.0, "run.started", ca, {"host": "cursor:bc-c1-ev", "stream": "/s/ca.jsonl"})
+        st, _ = log.append(st, 11.0, "run.alive", ca, {"offset": 1, "dollars": 0.3, "tokens": {"gemini/input": 30}})
+        st, _ = log.append(st, 12.0, "run.ended", ca, {"outcome": "lost"})
+        st, _ = log.append(st, 13.0, "task", "ask-1", {"brief": "c1-b", "role": "implement", "repo": "o/r"})
+        cb = next(r.id for r in st.live(Run) if r.role == "implement")
+        st, _ = log.append(st, 14.0, "run.started", cb, {"host": "cursor:bc-c1-ev", "stream": "/s/cb.jsonl"})
+        st, _ = log.append(st, 15.0, "run.alive", cb, {"offset": 1, "dollars": 0.5, "tokens": {"gemini/input": 50}})
+        st, _ = log.append(
+            st, 16.0, "run.usage", ca, {"dollars": 1.4, "tokens": {"gemini/input": 140}, "session": "bc-c1-ev"}
+        )
+        st, _ = log.append(
+            st,
+            17.0,
+            "run.ended",
+            cb,
+            {"outcome": "ok", "dollars": 2.0, "tokens": {"gemini/input": 200}, "session": "bc-c1-ev"},
+        )
+        ev_ca = next(e for e in log.events() if e.kind == "run.usage" and e.subject == ca)
+        ev_cb = next(e for e in log.events() if e.kind == "run.ended" and e.subject == cb)
+        assert ev_ca.data["dollars"] == pytest.approx(0.9) and ev_ca.data["cumulative"]["dollars"] == 1.4
+        assert ev_cb.data["dollars"] == pytest.approx(1.1) and ev_cb.data["cumulative"]["dollars"] == 2.0
+        assert st[ca].dollars == pytest.approx(0.9) and st[cb].dollars == pytest.approx(1.1)
+
+        # Scoped peer stays untouched with no cumulative wrapper.
+        st, _ = log.append(st, 18.0, "task", "ask-1", {"brief": "sc-1"})
+        sc1 = next(r.id for r in st.live(Run) if r.role == "builder")
+        st, _ = log.append(
+            st,
+            19.0,
+            "run.ended",
+            sc1,
+            {"outcome": "ok", "dollars": 5.0, "tokens": {"gemini/input": 500}, "session": "bc-sc-ev", "scoped": True},
+        )
+        st, _ = log.append(st, 20.0, "task", "ask-1", {"brief": "sc-2"})
+        sc2 = next(r.id for r in st.live(Run) if r.role == "builder")
+        st, _ = log.append(
+            st,
+            21.0,
+            "run.ended",
+            sc2,
+            {"outcome": "ok", "dollars": 3.0, "tokens": {"gemini/input": 300}, "session": "bc-sc-ev", "scoped": True},
+        )
+        ev_sc2 = next(e for e in log.events() if e.kind == "run.ended" and e.subject == sc2)
+        assert ev_sc2.data["dollars"] == pytest.approx(3.0) and ev_sc2.data["scoped"] is True
+        assert "cumulative" not in ev_sc2.data and "reported" not in ev_sc2.data
+
+        rebuilt = log.replay(rebuild=True)
+        assert rebuilt[ru].dollars == pytest.approx(0.202) and rebuilt[rt2].tokens == {"opus/input": 2020}
+        assert rebuilt[ca].dollars == pytest.approx(0.9) and rebuilt[cb].dollars == pytest.approx(1.1)
+        assert rebuilt[sc1].dollars == pytest.approx(5.0) and rebuilt[sc2].dollars == pytest.approx(3.0)
+    finally:
+        log.db.close()

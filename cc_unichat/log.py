@@ -263,7 +263,9 @@ class Log:
         done: str | None = None,
         queued: int | None = None,
     ) -> tuple[State, Outbox]:
-        encoded = json.dumps(data)
+        from . import spend
+
+        encoded = json.dumps(spend.usage_event(state, kind, subject, data))
         self.db.execute("begin immediate")
         with self.db:
             seq = self.db.execute("insert into events values(null,?,?,?,?)", (at, kind, subject, encoded)).lastrowid

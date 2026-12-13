@@ -223,6 +223,7 @@ class Daemon:
     def append(self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None) -> State:
         self.wake()
         before, at = self.state, self.now()
+        data = spend.usage_event(before, kind, subject, data)
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
