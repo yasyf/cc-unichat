@@ -1517,7 +1517,7 @@ def _parity_entry(sp: LaunchSpec, ref: str, meta_dir: Path, xdg_state_home: Path
                 ov.get("thinkingLevel") == arm.effort.upper()
                 and g_cfg.get("tools", {}).get("exclude") == list(GEMINI_EXCLUDED_TOOLS)
                 and g_cfg.get("mcpServers") == gemini_mcp_servers(want_mcp)
-                and "security" not in g_cfg
+                and g_cfg.get("security") == {"auth": {"selectedType": "gemini-api-key"}}
             ),
         }
     return row

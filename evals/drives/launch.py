@@ -167,6 +167,7 @@ def _write_gemini_workspace_settings(
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     settings: dict[str, Any] = {
+        "security": {"auth": {"selectedType": "gemini-api-key"}},
         "general": {"enableAutoUpdate": False},
         "privacy": {"usageStatisticsEnabled": False},
         "hooksConfig": {"enabled": False},
@@ -456,6 +457,19 @@ def _mcp_env_refs(spec: Mapping[str, Any]) -> list[str]:
     return sorted(refs)
 
 
+def _gemini_workspace_settings(work_dir: Path | None) -> Mapping[str, Any]:
+    if work_dir is None:
+        return {}
+    g_path = work_dir / ".gemini" / "settings.json"
+    if not g_path.is_file():
+        return {}
+    try:
+        parsed = json.loads(g_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, Mapping) else {}
+
+
 def _exa_wired_into_spec(spec: LaunchSpec, exa_name: str) -> bool:
     if spec.arm.cli == "claude":
         if "--mcp-config" not in spec.argv:
@@ -466,12 +480,7 @@ def _exa_wired_into_spec(spec: LaunchSpec, exa_name: str) -> bool:
     if spec.arm.cli == "codex":
         return any(a.startswith(f"mcp_servers.{exa_name}=") for a in spec.argv)
     if spec.arm.cli == "gemini":
-        if spec.work_dir is None:
-            return False
-        g_path = spec.work_dir / ".gemini" / "settings.json"
-        if not g_path.is_file():
-            return False
-        cfg = json.loads(g_path.read_text(encoding="utf-8"))
+        cfg = _gemini_workspace_settings(spec.work_dir)
         return isinstance(cfg.get("mcpServers"), Mapping) and exa_name in cfg["mcpServers"]
     return False
 
@@ -565,12 +574,20 @@ def verify_launch_ready(spec: LaunchSpec, *, auth_timeout: float = AUTH_STATUS_T
             raise LaunchPreflightError(f"{spec.arm.name}: {err}") from None
         model_auth = "claude_auth_status"
     elif spec.arm.cli == "gemini":
-        if not any(str(spec.env.get(k, "")).strip() for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY")):
+        if spec.env.get("GEMINI_CLI_TRUST_WORKSPACE") != "true":
             raise LaunchPreflightError(
-                f"{spec.arm.name}: GEMINI_API_KEY/GOOGLE_API_KEY is missing from launch environment; "
-                "Gemini CLI has no non-model auth status probe"
+                f"{spec.arm.name}: GEMINI_CLI_TRUST_WORKSPACE=true is required for trial-local Gemini settings"
             )
-        model_auth = "gemini_api_key"
+        g_cfg = _gemini_workspace_settings(spec.work_dir)
+        sec = g_cfg.get("security")
+        auth = sec.get("auth") if isinstance(sec, Mapping) else None
+        selected = auth.get("selectedType") if isinstance(auth, Mapping) else None
+        has_env_key = any(str(spec.env.get(k, "")).strip() for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY"))
+        if selected != "gemini-api-key" and not has_env_key:
+            raise LaunchPreflightError(
+                f"{spec.arm.name}: trial-local Gemini settings missing security.auth.selectedType='gemini-api-key'"
+            )
+        model_auth = "gemini_api_key" if has_env_key else "gemini_cli_native"
     else:
         raise LaunchPreflightError(f"{spec.arm.name}: unsupported arm cli {spec.arm.cli!r}")
 

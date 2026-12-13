@@ -32,7 +32,15 @@ from evals.drives.launch import (
     run_arm_turn,
     verify_launch_ready,
 )
-from evals.drives.pilot import _offline_executors, _offline_proof_ok, offline_proof, run_pilot, run_trial
+from evals.drives.pilot import (
+    UnknownUsageError,
+    _offline_executors,
+    _offline_proof_ok,
+    load_saved_trials,
+    offline_proof,
+    run_pilot,
+    run_trial,
+)
 from evals.run import GEMINI_EXCLUDED_TOOLS
 
 SERVICE_ENV_VARS = (
@@ -205,6 +213,9 @@ elif mode == "codex":
         )
     )
 elif mode == "gemini":
+    if os.environ.get("DUMMY_GEMINI_AUTH_FAIL") == "1":
+        print("When using Gemini API, you must specify the GEMINI_API_KEY environment variable.", file=sys.stderr)
+        sys.exit(41)
     print(json.dumps({{"type": "message", "role": "assistant", "content": "ok", "session_id": "g-dummy"}}))
     print(json.dumps({{"type": "result", "stats": {{"input_tokens": 1000, "cached": 0, "output_tokens": 200}}}}))
 """
@@ -803,7 +814,7 @@ async def test_gemini_live_services_parity_without_prefilled_env(
         assert "CEREBRAS_API_KEY" not in obs["env"] and "CCU_URL" not in obs["env"]
 
         gs = obs["gemini_settings"]
-        assert gs is not None and "security" not in gs
+        assert gs is not None and gs.get("security") == {"auth": {"selectedType": "gemini-api-key"}}
         assert gs["tools"]["exclude"] == list(GEMINI_EXCLUDED_TOOLS)
         assert gs["mcpServers"] == {
             "exa": {
@@ -911,10 +922,32 @@ async def test_absent_dependencies_block_before_trial_never_degrade(
         await asyncio.to_thread(run_trial, case, "order-a", ARMS["fable-high"], allow_paid=True)
     assert not turn_log.exists()
 
-    # 6. Missing GEMINI_API_KEY / GOOGLE_API_KEY blocks carbon-high.
+    # 6. Absent GEMINI_API_KEY/GOOGLE_API_KEY allows native CLI sign-in; missing trial-local config fails closed.
     _setup("no-gemini", secrets_map={"EXA_API_KEY": ("synth-exa", 0)})
-    with pytest.raises(LaunchPreflightError, match="GEMINI_API_KEY"):
-        await preflight_arm_async(ARMS["carbon-high"], live_services=True)
+    g_native = await preflight_arm_async(ARMS["carbon-high"], live_services=True)
+    assert g_native["model_auth"] == "gemini_cli_native" and g_native["exa_ready"] is True
+    assert not turn_log.exists()
+    g_bad = await prepare_launch_async(
+        ARMS["carbon-high"],
+        meta_dir=tmp_path / "no-gemini" / "meta",
+        xdg_state_home=tmp_path / "no-gemini" / "state",
+        run_id="run-g-bad",
+        live_services=True,
+    )
+    assert g_bad.work_dir is not None
+    (g_bad.work_dir / ".gemini" / "settings.json").write_text(json.dumps({"mcpServers": {"exa": {}}}), encoding="utf-8")
+    with pytest.raises(LaunchPreflightError, match="selectedType"):
+        verify_launch_ready(g_bad)
+    g_untrusted = await prepare_launch_async(
+        ARMS["carbon-high"],
+        meta_dir=tmp_path / "no-gemini" / "meta2",
+        xdg_state_home=tmp_path / "no-gemini" / "state2",
+        run_id="run-g-untrusted",
+        live_services=True,
+    )
+    g_untrusted.env.pop("GEMINI_CLI_TRUST_WORKSPACE", None)
+    with pytest.raises(LaunchPreflightError, match="GEMINI_CLI_TRUST_WORKSPACE"):
+        verify_launch_ready(g_untrusted)
 
     # 7. Missing Exa MCP server blocks ALL 4 arms (including when non-Exa MCP server is present).
     _setup(
@@ -1180,3 +1213,66 @@ async def test_strict_mcp_false_stdio_mcp_and_isolated_wake_prompt(
         assert "Every post, card or page" in payload.get("posting", "")
     finally:
         log.db.close()
+
+
+def test_gemini_native_cli_signin_and_auth_failure_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Carbon runs without GEMINI_API_KEY via native CLI sign-in and fails closed with no retry on auth failure."""
+    _clear_service_env(monkeypatch)
+    dummy_bin = tmp_path / "dummy_bin"
+    _write_dummy_bins(dummy_bin)
+    host_home = tmp_path / "host_home"
+    (host_home / ".gemini").mkdir(parents=True)
+    (host_home / ".gemini" / "gemini-credentials.json").write_text('{"never":"copy"}', encoding="utf-8")
+
+    host_cfg = tmp_path / "host_cfg"
+    kept_tripwire_log = tmp_path / "kept-tripwire.log"
+    secret_call_log = tmp_path / "secret-calls.log"
+    turn_log = tmp_path / "turn.log"
+    cap_path = tmp_path / "gemini-capture.json"
+    _write_synthetic_host_config(
+        host_cfg,
+        kept_tripwire_log=kept_tripwire_log,
+        secret_call_log=secret_call_log,
+        secrets_map={"EXA_API_KEY": ("synth-exa-only", 0)},
+    )
+
+    monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(host_cfg))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "empty_host_state"))
+    monkeypatch.setenv("DUMMY_TURN_LOG", str(turn_log))
+    monkeypatch.setenv("DUMMY_CAPTURE", str(cap_path))
+    monkeypatch.setenv("DUMMY_RUN_CCU", "0")
+    monkeypatch.setenv("PATH", f"{dummy_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+
+    base_case = load_cases(["twelve-questions"])[0]
+    tiny_case = dict(base_case)
+    tiny_case["wakes"] = [base_case["wakes"][0]]
+    tiny_case["completion_orders"] = [base_case["completion_orders"][0]]
+
+    ok_out = tmp_path / "carbon-native-ok.jsonl"
+    ok_logs = tmp_path / "carbon-native-logs"
+    grades = run_pilot([tiny_case], [ARMS["carbon-high"]], ok_out, allow_paid=True, log_dir=ok_logs)
+    assert len(grades) == 1 and not grades[0].unknown_usage and grades[0].cost_dollars > 0
+    obs = json.loads(cap_path.read_text(encoding="utf-8"))
+    assert "GEMINI_API_KEY" not in obs["env"] and "GOOGLE_API_KEY" not in obs["env"]
+    assert obs["env"]["GEMINI_CLI_TRUST_WORKSPACE"] == "true"
+    assert obs["gemini_settings"]["security"] == {"auth": {"selectedType": "gemini-api-key"}}
+    assert turn_log.read_text(encoding="utf-8").splitlines() == ["gemini"]
+    assert not list(ok_logs.rglob("gemini-credentials.json"))
+    assert not kept_tripwire_log.exists()
+
+    turn_log.unlink()
+    monkeypatch.setenv("DUMMY_GEMINI_AUTH_FAIL", "1")
+    fail_out = tmp_path / "carbon-native-fail.jsonl"
+    fail_logs = tmp_path / "carbon-fail-logs"
+    with pytest.raises(UnknownUsageError):
+        run_pilot([tiny_case], [ARMS["carbon-high"]], fail_out, allow_paid=True, log_dir=fail_logs)
+    assert turn_log.read_text(encoding="utf-8").splitlines() == ["gemini"]
+    rows = load_saved_trials(fail_out)
+    assert len(rows) == 1 and rows[0]["unknown_usage"] is True
+    assert stat.S_IMODE(fail_out.stat().st_mode) == 0o600
+    tp = Path(rows[0]["transcript_path"])
+    assert stat.S_IMODE(tp.stat().st_mode) == 0o600
+    tr = json.loads(tp.read_text(encoding="utf-8"))
+    diag = tr["wakes"][0]["coordinator_turn"]["cli_diagnostics"]
+    assert diag["exit_code"] == 41 and "GEMINI_API_KEY" in diag["stderr_excerpt"]

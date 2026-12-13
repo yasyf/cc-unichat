@@ -572,7 +572,7 @@ def test_daemon_launch_parity_and_isolated_env_across_all_arms(tmp_path: Path, m
     assert Path(csp.env["GEMINI_SYSTEM_MD"]).read_text(encoding="utf-8") == csp.rules
     g_cfg = json.loads((tmp_path / "m-carbon-high" / "work" / ".gemini" / "settings.json").read_text("utf-8"))
     assert g_cfg["tools"]["exclude"] == list(GEMINI_EXCLUDED_TOOLS)
-    assert "security" not in g_cfg and g_cfg["mcpServers"] == {}
+    assert g_cfg["security"] == {"auth": {"selectedType": "gemini-api-key"}} and g_cfg["mcpServers"] == {}
 
     # Offline prelude + usage-parser check (local stub binary only; zero real model calls).
     cap_dir = tmp_path / "stub_capture"
