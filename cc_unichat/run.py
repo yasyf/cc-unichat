@@ -27,7 +27,7 @@ from typing import Any, BinaryIO
 
 import httpx
 
-from . import codex, config, context, effects, hosts, reduce, spend
+from . import codex, config, context, effects, hosts, pages, reduce, spend
 from .changes import CHANGE_ID, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
@@ -85,11 +85,18 @@ def ask_facts(state: State, ask: object) -> dict[str, Any]:
     if not (isinstance(ask, Ask) and (ask.source == ask.id or ask.source not in state.subjects)):
         return {}
     live = sorted(reduce.live_tasks(state, ask), key=lambda t: seq(t.id))
+    rej = [
+        {"task": t.id, "role": t.role, "title": t.title or t.brief[:160], "status": "rejected"}
+        | ({"gate": gate} if gate != t.id else {})
+        | ({"by": bad.id} if bad.id not in (t.id, gate) else {})
+        | ({"why": bad.why} if bad.why else {})
+        for t, bad, gate in pages.rejected_tasks(state, ask)
+    ]
     last: dict[str, Any] | None = None
     if pub := [p for p in reduce.updates_for(state, ask) if p.ref]:
         last = {"post": (p := pub[-1]).id, "at": spend.clock(state, p.at), "summary": flat(p.doc)[:200]}
         last |= {"lands": spend.clock(state, p.lands)} if p.lands is not None else {}
-    return {"running": [task_row(state, t) for t in live], "last_told": last}
+    return {"running": [task_row(state, t) for t in live], "last_told": last} | ({"rejected": rej} if rej else {})
 
 
 def short_row(item: Mapping[str, Any]) -> dict[str, Any]:

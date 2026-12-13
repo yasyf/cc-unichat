@@ -275,6 +275,40 @@ def ask_status(ask: Ask, summaries: Mapping[str, AskSummary]) -> tuple[str, str 
     return ("stopped", ask.stopped) if ask.stopped is not None else ("done", None)
 
 
+def rejected_gate(state: State, task: Task) -> Task | None:
+    if task.open:
+        return None
+    if task.outcome == "rejected":
+        return task
+    if not (node := task.needs.get("node")):
+        return None
+    work = task if node == "work" else state.subjects.get(task.needs.get("work") or "")
+    if not isinstance(work, Task):
+        return None
+    if not work.open and work.outcome == "rejected":
+        return work
+    kids = (c for cid in work.needs.get("children") or () if isinstance(c := state.subjects.get(cid), Task))
+    return next((c for c in kids if not c.open and c.outcome == "rejected"), None)
+
+
+def rejected_tasks(state: State, ask: Ask) -> list[tuple[Task, Task, str]]:
+    ids = {ask.id} | {a.id for a in state.of(Ask) if a.parent == ask.id and a.lane == ask.lane}
+    ts = sorted(
+        (t for t in state.of(Task) if t.ask in ids and t.lane == ask.lane and not t.open and t.role != "parent"),
+        key=lambda t: (seq(t.id), t.needs.get("order", 0), t.id),
+    )
+    out: list[tuple[Task, Task, str]] = []
+    for t in ts:
+        if (bad := rejected_gate(state, t)) is None:
+            continue
+        if (node := t.needs.get("node")) == "work":
+            kids = [cid for cid in t.needs.get("children") or () if isinstance(state.subjects.get(cid), Task)]
+            out.append((t, bad, kids[-1] if kids else t.id))
+        elif node not in ("check", "review") or not isinstance(state.subjects.get(t.needs.get("work") or ""), Task):
+            out.append((t, bad, t.id))
+    return out
+
+
 def task_counts(state: State, kept: Iterable[str]) -> dict[str, int]:
     tasks = (t for i in kept if isinstance(t := state.subjects.get(i), Task))
     c = Counter("working" if t.open else task_info(state, t, ())[0] for t in tasks)
@@ -294,11 +328,13 @@ def task_info(
         ]
     progress = next((r.progress for r in reversed(runs) if r.progress), None) if task.open else None
     if not task.open:
-        if task.outcome not in fine and isinstance(ask := state.subjects.get(task.ask), Ask) and not ask.open:
+        bad = rejected_gate(state, task)
+        out = "rejected" if bad is not None else task.outcome
+        if out not in fine and isinstance(ask := state.subjects.get(task.ask), Ask) and not ask.open:
             return "stopped", "Superseded by later work", None, attempts
-        said = "done" if task.outcome in OK else "stopped" if task.outcome == "stopped" else "failed"
-        reason = task.why or (runs[-1].result if runs else None)
-        return said, None if said == "done" else failure(task.outcome, reason), None, attempts
+        said = "done" if out in OK else "stopped" if out == "stopped" else "failed"
+        reason = bad.why if bad is not None and bad is not task else task.why or (runs[-1].result if runs else None)
+        return said, None if said == "done" else failure(out, reason), None, attempts
     if due := due_at(state, task, at):
         return due, None, None, attempts
     held = run_status(state, live[-1])[1] if live and all(r.held is not None for r in live) else None
@@ -659,10 +695,14 @@ def deliverable_items(state: State, lane_id: str) -> list[dict[str, Any]]:
         cs = sorted((c for c in of(Change) if c.ask == a.id), key=lambda c: c.id)
         ks = sorted((k for k in of(Ask) if k.parent == a.id), key=lambda k: seq(k.id))
         done = [
-            *(f"{t.id}: {label(t)}" for t in ts if not t.open and t.outcome in OK),
+            *(f"{t.id}: {label(t)}" for t in ts if not t.open and t.outcome in OK and rejected_gate(state, t) is None),
             *(f"{d.id}: {d.doc.get('title') or d.title or d.id} -> {answer_label(d)}" for d in ds if d.answer),
             *(f"{c.id}: {c.title or c.id} (merged)" for c in cs if c.status == "merged"),
             *(f"{k.id}: {goal_of(k)}" for k in ks if not k.open and k.stopped is None),
+        ]
+        rej = [
+            f"{t.id} ({t.role}): {label(t)}" + (f" — {short(bad.why, 120)}" if bad.why else "")
+            for t, bad, _ in rejected_tasks(state, a)
         ]
         left = [
             *(f"{d.id} (decision): {d.doc.get('title') or d.title or d.id}" for d in ds if d.open),
@@ -670,7 +710,8 @@ def deliverable_items(state: State, lane_id: str) -> list[dict[str, Any]]:
             *(f"{t.id} ({t.role}): {label(t)}" for t in ts if t.open),
             *(f"{k.id} (child): {goal_of(k)}" for k in ks if k.open),
         ]
-        out.append({"id": a.id, "deliverable": goal, "done": done[-3:], "done_total": len(done), "left": left})
+        row = {"id": a.id, "deliverable": goal, "done": done[-3:], "done_total": len(done), "left": left}
+        out.append(row | ({"rejected": rej} if rej else {}))
     return out
 
 
@@ -680,10 +721,13 @@ def deliverable_blocks(state: State, about: Lane) -> list[dict[str, Any]]:
     parts = []
     for i in items:
         a, goal, done, total, left = state[i["id"]], i["deliverable"], i["done"], i["done_total"], i["left"]
+        rej = i.get("rejected") or ()
         head = f"### {ask_heading(state, a, 72)}\n" if len(items) > 1 else ""
-        rem = "\n".join(f"- {x}" for x in left) if left else ("Waiting on final answer" if done else "Not started yet")
+        empty = "Waiting on final answer" if done or rej else "Not started yet"
+        rem = "\n".join(f"- {x}" for x in left) if left else empty
+        bad = f"\n**Rejected ({len(rej)}):** {', '.join(rej)}" if rej else ""
         tail = f"\n**Done ({total}):** {', '.join(done)}" if done else ""
-        parts.append(f"{head}**Deliverable:** {goal}\n**Left:**\n{rem}{tail}")
+        parts.append(f"{head}**Deliverable:** {goal}\n**Left:**\n{rem}{bad}{tail}")
     return [{"kind": "text", "title": "Deliverables" if len(items) > 1 else "Deliverable", "text": "\n\n".join(parts)}]
 
 
