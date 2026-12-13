@@ -2812,7 +2812,10 @@ async def test_a_late_box_start_after_stop_releases_immediately_kills_attach_and
         outcome = await EXECUTORS["run.start"](id, effect, state)
         late_info.update(outcome[2])
         started_box.set()
-        await gate.wait()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            await gate.wait()
         return outcome
 
     executors = {
@@ -2962,11 +2965,12 @@ def test_a_late_start_of_a_local_run_stops_its_process_without_a_release() -> No
 
 
 async def test_a_task_stopped_while_its_run_launches_stops_the_launched_process_and_ends_once(tmp_path: Path) -> None:
-    gate, stops = asyncio.Event(), []
+    gate, launched, stops = asyncio.Event(), [], []
 
     async def start(id: str, effect: Effect, state: State) -> Outcome:
         if effect.data["role"] != "owner":
             await gate.wait()
+            launched.append(effect.data["run"])
         return "run.started", effect.data["run"], {"stream": str(tmp_path / f"{id}.jsonl"), "pid": 4, "host": "local"}
 
     async def stop(id: str, effect: Effect, state: State) -> Outcome:
@@ -2985,14 +2989,123 @@ async def test_a_task_stopped_while_its_run_launches_stops_the_launched_process_
     for _ in range(5):
         await asyncio.sleep(0)
     server.submit("task.stopped", tid, {"why": "not needed"})
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert not server.state[rid].open and stops == [(rid, None)]
+    await settle(server)
+    # Pending launch was cancelled before launching: no run.started, no process launched, outbox empty.
+    assert not server.state[rid].open and stops == [(rid, None)] and launched == []
+    assert kinds(server, "run.started", rid) == [] and server.state[rid].stream is None
+    assert server.log.pending("run.start") == []
+
+    # A late receipt arriving after stop still reconciles cleanly via run.stop and ends only once.
     gate.set()
+    server.submit("run.started", rid, {"stream": str(tmp_path / "late.jsonl"), "pid": 4, "host": "local"})
     await settle(server)
     assert stops == [(rid, None), (rid, 4)]
     assert [e.data["outcome"] for e in kinds(server, "run.ended", rid)] == ["stopped"]
     assert server.state[rid].result == "stopped: not needed" and server.state[rid].stream is not None
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_stop_cancels_real_pending_launch_reconciles_mid_launch_cleanup_and_reports_finished_task(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1. Pending local launch blocked in verify_push_guard is cancelled by task.stopped with no run.started.
+    entered_guard, unblock_guard = asyncio.Event(), asyncio.Event()
+    block_run: list[str | None] = [None]
+    orig_guard = run.verify_push_guard
+
+    async def slow_guard(env: dict[str, str], home: Path) -> None:
+        if block_run[0] and env.get("CCU_RUN") == block_run[0]:
+            entered_guard.set()
+            await unblock_guard.wait()
+        await orig_guard(env, home)
+
+    async def fast_start(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    monkeypatch.setattr(run, "verify_push_guard", slow_guard)
+    execs = {
+        **EXECUTORS,
+        "run.start": fast_start,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "rewrite": rewrite,
+        "title": title,
+    }
+    d = Daemon(Log(run.HOME / "log.db"), execs)
+    d.submit("lane.configured", "lane-a", {"channel": "C1"})
+    d.submit("lane.asked", "lane-a", {"text": "stop pending"})
+    await settle(d)
+    ask_id = next(a.id for a in d.state.live(Ask) if a.lane == "lane-a")
+
+    block_run[0] = f"run-{d.state.seq + 1}"
+    t1 = f"task-{d.submit('task', ask_id, {'brief': 'local op', 'role': 'operator'}).seq}"
+    r1 = next(r.id for r in d.state.live(Run) if r.about == t1)
+    assert r1 == block_run[0]
+    await asyncio.wait_for(entered_guard.wait(), 5.0)
+    rep1 = d.answer({"kind": "task.stopped", "subject": t1, "data": {"why": "cancelled early"}})
+    assert "seq" in rep1
+    await settle(d)
+    assert not d.state[t1].open and d.state[t1].outcome == "stopped"
+    assert not d.state[r1].open and d.state[r1].outcome == "stopped"
+    assert kinds(d, "run.started", r1) == [] and d.log.pending("run.start") == []
+
+    # Stopping an already-finished task reports refusal instead of silent success.
+    dup = d.answer({"kind": "task.stopped", "subject": t1, "data": {"why": "again"}})
+    assert dup == {"refused": f"{t1} is already finished (stopped)"}
+
+    # 2. Mid-launch cancel AFTER pool claim destroys claimed workspace; destroy failure falls back to durable release.
+    entered_keys, release_keys = asyncio.Event(), asyncio.Event()
+    fail_destroy = [False]
+    orig_output = run.output
+
+    async def blocked_keyed(machine: str, only: list[str] | None = None) -> None:
+        entered_keys.set()
+        await release_keys.wait()
+
+    async def flaky_output(*argv: str) -> bytes:
+        if "destroy" in argv and fail_destroy[0]:
+            fail_destroy[0] = False
+            raise RuntimeError("transient destroy timeout")
+        return await orig_output(*argv)
+
+    monkeypatch.setattr(run, "keyed", blocked_keyed)
+    monkeypatch.setattr(run, "output", flaky_output)
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+
+    # 2a. Destroy succeeds immediately on cancel -> no run.started, workspace destroyed.
+    (fakes / "cc-remote").write_text("")
+    t2 = f"task-{d.submit('task', ask_id, {'brief': 'box work', 'role': 'builder'}).seq}"
+    r2 = next(r.id for r in d.state.live(Run) if r.about == t2)
+    await asyncio.wait_for(entered_keys.wait(), 5.0)
+    assert "seq" in d.answer({"kind": "task.stopped", "subject": t2, "data": {"why": "cancel mid claim"}})
+    await settle(d)
+    assert kinds(d, "run.started", r2) == []
+    assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-1 --config c.yaml") == 1
+    assert f"release-{r2}" not in d.state.subjects
+
+    # 2b. Destroy fails during cancel -> emits late run.started receipt -> durable host.release destroys workspace.
+    (fakes / "cc-remote").write_text("")
+    entered_keys.clear()
+    fail_destroy[0] = True
+    t3 = f"task-{d.submit('task', ask_id, {'brief': 'box work 2', 'role': 'builder'}).seq}"
+    r3 = next(r.id for r in d.state.live(Run) if r.about == t3)
+    await asyncio.wait_for(entered_keys.wait(), 5.0)
+    assert "seq" in d.answer({"kind": "task.stopped", "subject": t3, "data": {"why": "cancel with flaky destroy"}})
+    await settle(d)
+    assert len(kinds(d, "run.started", r3)) == 1
+    assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-1 --config c.yaml") == 1
+    assert f"release-{r3}" not in d.state.subjects and d.state[r3].released is True
+
+    # Historical duplicate task.stopped events still replay cleanly without defects.
+    d.submit("task.stopped", t1, {"why": "legacy dup"})
+    assert d.state.defects == {}
+    assert Log(run.HOME / "log.db").replay() == d.state
+    assert Log(run.HOME / "log.db").replay(rebuild=True) == d.state
+    unblock_guard.set()
+    release_keys.set()
 
 
 def test_a_failed_host_release_is_retried_on_its_deadline_until_it_is_released() -> None:

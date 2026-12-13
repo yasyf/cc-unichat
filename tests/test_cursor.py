@@ -567,7 +567,10 @@ async def test_late_cursor_start_orders_cancel_before_spaced_archive_and_protect
             return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
         outcome = await EXECUTORS["run.start"](id, effect, state)
         started.set()
-        await gate.wait()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            await gate.wait()
         return outcome
 
     configure(tmp_path, monkeypatch, handler)

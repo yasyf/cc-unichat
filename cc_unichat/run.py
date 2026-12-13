@@ -677,6 +677,54 @@ def header(stream: Path) -> tuple[dict[str, Any], int]:
     return parse_json(line) if line.endswith(b"\n") else {}, len(line)
 
 
+async def clean_checkouts(id: str) -> None:
+    if (made := HOME / "checkouts" / id).exists():
+        shutil.rmtree(made)
+        for target in (r for r in REPOS.values() if r.clone):
+            await output("git", "-C", str(target.clone), "worktree", "prune")
+
+
+def late_receipt(run_id: str, stream: Path, gate: Path, head: Mapping[str, Any]) -> Outcome:
+    if not stream.is_file() and head:
+        stream.write_text(json.dumps(head) + "\n")
+    data: dict[str, Any] = {"stream": str(stream), "pid": read_pid(gate), "host": head.get("host")}
+    data |= {k: head[k] for k in ("workspace", "model") if k in head}
+    return "run.started", run_id, data
+
+
+async def finish_cursor(coro: Awaitable[dict[str, Any]]) -> dict[str, Any]:
+    req = asyncio.create_task(coro)
+    try:
+        return await asyncio.shield(req)
+    except asyncio.CancelledError:
+        try:
+            return await req
+        except Exception:
+            raise asyncio.CancelledError from None
+
+
+async def abort_launch(
+    id: str,
+    run_id: str,
+    stream: Path,
+    gate: Path,
+    head: Mapping[str, Any],
+    *,
+    prior_ws: set[str] | None = None,
+) -> Outcome:
+    if not gate.exists():
+        with suppress(Exception):
+            await clean_checkouts(id)
+    if gate.exists() or head.get("agent_id"):
+        return late_receipt(run_id, stream, gate, head)
+    if (ws := head.get("workspace")) and ws not in (prior_ws or ()):
+        try:
+            await output(*remote("destroy", ws))
+        except Exception:
+            return late_receipt(run_id, stream, gate, head)
+    return "run.ended", run_id, {"outcome": "stopped", "result": "stopped before start"}
+
+
 async def start_job(
     id: str, data: Mapping[str, Any], state: State, stream: Path, gate: Path, head: dict[str, Any]
 ) -> Outcome:
@@ -705,9 +753,13 @@ async def start_job(
         script = box_script(cmd, ref=ref, repo=task.repo)
         argv = [*remote("step", "--id", head["step"], head["host"]), "--", "python3", "-c", JOB_PY, script]
         pid = detach(argv, stream, b"", gate)
+    except asyncio.CancelledError:
+        return await abort_launch(id, data["run"], stream, gate, head)
     except Exception as error:
         if "workspace" in head:
             await output(*remote("destroy", head["workspace"]))
+        if not gate.exists():
+            await clean_checkouts(id)
         out = "infra" if isinstance(error, GuardTimeoutError) else "unstarted"
         return "run.ended", data["run"], {"outcome": out, "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
@@ -719,7 +771,9 @@ async def start_job(
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
     gate, head, cur = stream.with_suffix(".pid"), header(stream)[0], state[data["run"]]
-    if not gate.exists() and not head.get("agent_id") and (not cur.open or reduce.task_stopped(state, cur)):
+    if not cur.open or reduce.task_stopped(state, cur):
+        if gate.exists() or head.get("agent_id") or head.get("workspace"):
+            return late_receipt(data["run"], stream, gate, head)
         extra = reduce.stopped_outcome(state, cur) or {"outcome": "stopped", "result": "stopped before start"}
         return "run.ended", data["run"], extra
     if not gate.exists() and not head.get("agent_id") and spend.stopped(state, cur, time.time()):
@@ -730,6 +784,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     profile, read = PROFILES["role"][data["role"]], len(state[data["run"]].inbox)
     bound = lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
     found: tuple[str, dict[str, Any]] | None = None
+    prior_ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
     try:
         sub = state.subjects.get(data["about"])
         fresh = isinstance(sub, Task) and sub.needs.get("node") == "review"
@@ -744,7 +799,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 text, env = prompt(state, data).decode(), None
                 if aid:
                     note = "\n\n".join(filter(None, (worker_rules(data["role"]), text)))
-                    res = await client.followup(aid, note, steer=bool(data.get("steer") or task.needs.get("steer")))
+                    steer = bool(data.get("steer") or task.needs.get("steer"))
+                    res = await finish_cursor(client.followup(aid, note, steer=steer))
                     rid, url = (res.get("run") or {}).get("id") or res.get("runId"), None
                 else:
                     target = repo(task.repo)
@@ -765,7 +821,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         cached, run_name = not named and slug in hosts.CURSOR_ENVS, f"{data['run']} {task.brief}"
                         env = {"type": "cloud", "name": named} if named else await client.environment(task.repo)
                         try:
-                            res = await client.create(full, model=model, env=env, name=run_name, agent_id=want)
+                            res = await finish_cursor(
+                                client.create(full, model=model, env=env, name=run_name, agent_id=want)
+                            )
                         except httpx.HTTPStatusError as err:
                             code, _ = hosts.cursor_error(err.response)
                             if not cached or not (err.response.status_code == 404 or code == "environment_not_found"):
@@ -773,7 +831,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                             if hosts.CURSOR_ENVS.get(slug) == env:
                                 hosts.CURSOR_ENVS.pop(slug, None)
                             env = await client.environment(task.repo)
-                            res = await client.create(full, model=model, env=env, name=run_name, agent_id=want)
+                            res = await finish_cursor(
+                                client.create(full, model=model, env=env, name=run_name, agent_id=want)
+                            )
                     aid, rid, url = res["agent"]["id"], res["run"]["id"], res["agent"].get("url")
                 head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:{aid}", "agent_id": aid}
                 head |= {"run_id": rid, "url": url, "model": profile["model"]} | ({"env": env} if env else {})
@@ -785,7 +845,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         owner = data["role"] == "owner"
         since = bound.curated if owner and bound else 0.0
         prior = warm_run(state, data["about"], time.time(), since=since) if resuming and not sprite else None
-        resume, events_only, changed = prior.session if prior else None, False, None
+        resume, events_only, changed, current = prior.session if prior else None, False, None, None
         if owner:
             current = projection(state, data["about"])
             if prior is not None:
@@ -794,8 +854,6 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     changed, events_only = projection_diff(sent, current), True
                 else:
                     resume = None
-            if not gate.exists():
-                SENT[data["about"]] = (data["run"], current)
         cold = owner and not events_only and bound and bound.context
         notes = await context.notes_for(bound.context, bound.id) if cold else None
         body = prompt(state, data, resumed=events_only, changed=changed, notes=notes)
@@ -832,17 +890,16 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
+        if owner and current is not None and not gate.exists():
+            SENT[data["about"]] = (data["run"], current)
         pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees)
+    except asyncio.CancelledError:
+        return await abort_launch(id, data["run"], stream, gate, head, prior_ws=prior_ws)
     except Exception as error:
-        prior_ws = {
-            r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace
-        }
         if "workspace" in head and head["workspace"] not in prior_ws:
             await output(*remote("destroy", head["workspace"]))
-        if not gate.exists() and (made := HOME / "checkouts" / id).exists():
-            shutil.rmtree(made)
-            for target in (r for r in REPOS.values() if r.clone):
-                await output("git", "-C", str(target.clone), "worktree", "prune")
+        if not gate.exists():
+            await clean_checkouts(id)
         outcome = (
             "lost"
             if found or head.get("workspace") in prior_ws

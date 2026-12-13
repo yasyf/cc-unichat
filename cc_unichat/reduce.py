@@ -855,8 +855,8 @@ def started(state: State, event: Event) -> Result:
     ws = ["workspace"] * (run.open or ls)
     kept = {k: data[k] for k in ("host", "attach", "model", "stream", *ws) if k in data}
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open or ls else None
-    state, rel = (state, []) if run.open or ls or not holds(run) else release(state, event, run.id, data["stream"])
     lapses, fin = (max(run.lapses, 1), None if not run.open else run.finished) if ls else (run.lapses, run.finished)
+    was_open = run.open
     run = replace(
         run,
         **kept,
@@ -866,6 +866,7 @@ def started(state: State, event: Event) -> Result:
         finished=fin,
         read=max(run.read, data.get("read", 0)),
     )
+    state, rel = (state, []) if was_open or ls or not holds(run) else release(state, event, run.id, data["stream"])
     stop = [Effect("run.stop", {"run": run.id}), *([] if ls or host(run) == CURSOR else rel)]
     state = state.put(run)
     if ls:
