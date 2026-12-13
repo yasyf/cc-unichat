@@ -16,6 +16,7 @@ from typing import Any
 from zoneinfo import available_timezones
 
 SLOT, GRAMMAR = re.compile(r"\{\{(\w+)\}\}"), re.compile(r"grammars/[\w-]+\.js")
+VALID_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 LAYERS = ("cc_unichat/profiles.toml", ".claude/unichat/config.toml")
 SECRET_TIMEOUT = 10.0
 KEYS: dict[str, str] = {}
@@ -156,6 +157,11 @@ def problems() -> list[str]:
         for r, p in every["role"].items()
         for k in keys[r]
         if not isinstance(p.get(k), str)
+    ]
+    out += [
+        f"{where('role', r)}: [role.{r}] repo {v!r} is not owner/repo"
+        for r, p in every["role"].items()
+        if (v := p.get("repo")) not in (None, "") and not (isinstance(v, str) and VALID_REPO.fullmatch(v))
     ]
     out += [f"{where('secrets', n)}: [secrets] {n} is no command" for n, s in every["secrets"].items() if not argv(s)]
     out += [
