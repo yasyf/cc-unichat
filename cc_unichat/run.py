@@ -58,6 +58,11 @@ PLUGIN = Path(__file__).with_name("plugin")
 MAC_GIT, GUARD_TIMEOUT = "/usr/bin/git", 10.0
 GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
 PRIVATE = partial(os.open, mode=0o600)
+PUBLIC_GIT = "https://github.com"
+PUBLIC_ENV = (
+    "PATH TMPDIR SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE LANG LC_ALL LC_CTYPE "
+    "HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy"
+).split()
 Spool = tuple[dict[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None]
 
 
@@ -505,15 +510,16 @@ def box_tree(repo: str | None) -> tuple[str, bool]:
     return f"~/box/{repo.rpartition('/')[2]}", False
 
 
-def box_script(command: str | None, ref: str | None = None, repo: str | None = None) -> str:
+def box_script(command: str | None, ref: str | None = None, repo: str | None = None, *, at: Path | None = None) -> str:
     if repo is None and ref is None:
         return command or ""
-    tree, baked = box_tree(repo)
+    tree, baked = (shlex.quote(str(at)), False) if at else box_tree(repo)
     if baked and not tree:
         raise RuntimeError("ccu box needs --repo or [hosts] box_checkout")
-    q, url = f"~/box/{shlex.quote(tree.removeprefix('~/box/'))}", shlex.quote(f"https://github.com/{repo}")
-    at = f"cd {tree}" if baked else f"git init -q {q} && cd {q} && git remote add origin {url}"
-    prep = f"{at} && git fetch -q --depth 1 origin {shlex.quote(ref or 'HEAD')} && git checkout -q FETCH_HEAD"
+    q = tree if at else f"~/box/{shlex.quote(tree.removeprefix('~/box/'))}"
+    url = shlex.quote(f"{PUBLIC_GIT}/{repo}.git" if at else f"https://github.com/{repo}")
+    head = f"cd {tree}" if baked else f"git init -q {q} && cd {q} && git remote add origin {url}"
+    prep = f"{head} && git fetch -q --depth 1 origin {shlex.quote(ref or 'HEAD')} && git checkout -q FETCH_HEAD"
     return f"{prep} && {command}" if command is not None else prep
 
 
@@ -645,8 +651,19 @@ async def fetched(tree: Path) -> str:
     return "origin/HEAD"
 
 
-async def checkout(id: str, clone: Path, name: str, ref: str | None = None) -> Path:
+async def checkout(id: str, clone: Path | None, name: str, ref: str | None = None) -> Path:
     tree = HOME / "checkouts" / id / name.rpartition("/")[2]
+    if clone is None:
+        if tree.exists():
+            shutil.rmtree(tree)
+        empty = str(tree.parent / ".empty")
+        env = {k: v for k in PUBLIC_ENV if (v := os.environ.get(k)) is not None}
+        env |= {"HOME": empty, "XDG_CONFIG_HOME": empty, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        env |= {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
+        code, said = await spawned("sh", "-c", box_script(None, ref, name, at=tree), stdin="", env=env)
+        if code:
+            raise RuntimeError(f"public HTTPS checkout of {name} failed: {said.strip() or f'exit {code}'}")
+        return tree
     if tree.exists():
         await output("git", "-C", str(clone), "worktree", "remove", "--force", str(tree))
     await output("git", "-C", str(clone), "worktree", "add", "-q", "--detach", "--no-checkout", str(tree))
@@ -658,7 +675,8 @@ async def checkout(id: str, clone: Path, name: str, ref: str | None = None) -> P
 
 async def checkouts(id: str, repo_name: str | None = None, ref: str | None = None) -> list[Path]:
     ordered = sorted((r for r in REPOS.values() if r.clone), key=lambda r: r.name != repo_name)
-    return [await checkout(id, r.clone, r.name, ref if r.name == repo_name else None) for r in ordered]
+    public = [await checkout(id, None, repo_name, ref)] if repo_name and not repo(repo_name).clone else []
+    return public + [await checkout(id, r.clone, r.name, ref if r.name == repo_name else None) for r in ordered]
 
 
 async def cleanup_checkouts(id: str, gate: Path) -> None:
@@ -685,11 +703,13 @@ def shell_path(path: str) -> str:
 
 def head_hooks(tree: str, ref: str, *, base: bool = True) -> tuple[str, str]:
     t = shell_path(tree)
-    pre, not_b = (f"ccu_b=$(git -C {t} rev-parse HEAD 2>/dev/null); ", '${ccu_b:+"$ccu_b"} ') if base else ("", "")
-    post = (
-        f'ccu_h=$(git -C {t} rev-parse HEAD 2>/dev/null); if [ -n "$ccu_h" ]; then '
-        f'ccu_n=$(git -C {t} rev-list --count "$ccu_h" --not {not_b}--remotes=origin 2>/dev/null); '
+    pre, nb = (f"ccu_b=$(git -C {t} rev-parse HEAD 2>/dev/null); ", '${ccu_b:+"$ccu_b"} ') if ref and base else ("", "")
+    push = (
+        f'ccu_n=$(git -C {t} rev-list --count "$ccu_h" --not {nb}--remotes=origin 2>/dev/null); '
         f'[ "${{ccu_n:-0}}" -gt 0 ] && git -C {t} push -q origin "$ccu_h":{shlex.quote(ref)} >&2; '
+    )
+    post = (
+        f'ccu_h=$(git -C {t} rev-parse HEAD 2>/dev/null); if [ -n "$ccu_h" ]; then {push if ref else ""}'
         """printf '{"type":"ccu.head","head":"%s"}\\n' "$ccu_h"; fi; """
     )
     return pre, post
@@ -708,10 +728,12 @@ def detach(
         return int(gate.read_text())
     claim = '(umask 077; set -C; echo $$ > "$0") 2> /dev/null || exit 0'
     tidy = "cd /; " * bool(trees) + "".join(
-        f"git -C {shlex.quote(str(t))} worktree remove --force {shlex.quote(str(t))}; " for t in trees
+        (f"git -C {q} worktree remove --force {q}; " if (t / ".git").is_file() else f"rm -rf {q}; ")
+        for t in trees
+        for q in (shlex.quote(str(t)),)
     )
     tidy += f"rmdir {shlex.quote(str(trees[0].parent))}; " if trees else ""
-    pre, post = head_hooks(str(trees[0]), record) if trees and record else ("", "")
+    pre, post = head_hooks(str(trees[0]), record) if trees and record is not None else ("", "")
     script = (
         f"{claim}; {pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; tidy; exit 143' TERM; "
         f"\"$@\"; rc=$?; trap '' TERM; {post}tidy >&2; printf '{EXIT}%s}}\\n' \"$rc\""
@@ -897,7 +919,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
-        rec = f"refs/heads/ccu/{id}" if node == "work" and trees and (not repo_name or repo(repo_name).clone) else None
+        ref_out = f"refs/heads/ccu/{id}" if not repo_name or repo(repo_name).clone else ""
+        rec = ref_out if node == "work" and trees else None
         pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees, rec)
     except Exception as error:
         ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
