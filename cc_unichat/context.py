@@ -293,9 +293,37 @@ RULES["lane.configured"] = lambda _s, _subject, data: (
 )
 
 
-def update_pending(state: State, ids: Iterable[str], **kw: Any) -> State:
-    recs = [replace(r, **kw) for i in ids if isinstance(r := state.subjects.get(i), Record) and r.status == "pending"]
-    return state.put(*recs) if recs else state
+def op_seq(op_id: str | None) -> int:
+    return int(tail) if (tail := (op_id or "").removeprefix("ctx-op-")).isdigit() else 0
+
+
+def update_pending(
+    state: State, ids: Iterable[str], *, op_id: str | None = None, match_pr: int | None = None, **kw: Any
+) -> tuple[State, list[Record]]:
+    newer: set[str] = set()
+    if seq := op_seq(op_id):
+        for p in state.of(Pending):
+            if p.op == "context.write" and not p.error and op_seq(p.id) > seq:
+                newer |= {i for i, _ in p.records} | ({p.record} if p.record else set())
+    recs = [
+        replace(r, **kw)
+        for i in ids
+        if isinstance(r := state.subjects.get(i), Record)
+        and r.status == "pending"
+        and (r.pr == match_pr if match_pr is not None else not (seq and (r.pr is not None or r.id in newer)))
+    ]
+    return (state.put(*recs) if recs else state), recs
+
+
+def reconcile_read(repo_name: str, paths: Iterable[str], lane: str | None = None) -> list[Effect]:
+    wanted = sorted({p for p in paths if p})
+    if not wanted:
+        return []
+    return [
+        Effect(
+            "context.read", {"repo": repo_name, "paths": wanted, "reconcile": True} | ({"lane": lane} if lane else {})
+        )
+    ]
 
 
 def next_id(state: State, project: str, prefix: str, width: int) -> str:
@@ -412,7 +440,7 @@ def written(state: State, event: Event) -> Result:
         state = state.drop(op_id)
     if raw := event.data.get("pr"):
         pr = int(str(raw).rstrip("/").rpartition("/")[2])
-        state = update_pending(state, event.data.get("ids") or (event.subject,), pr=pr)
+        state, _ = update_pending(state, event.data.get("ids") or (event.subject,), op_id=op_id, pr=pr)
     return state, []
 
 
@@ -455,8 +483,10 @@ def ctx_failed(state: State, event: Event) -> Result:
     if (op_id := data.get("op_id")) and op_id in state.subjects:
         state = state.drop(op_id)
     ids = data.get("ids") or ([data["id"]] if data.get("id") else ())
-    state = update_pending(state, ids, status="failed", pr=None)
-    return wake_lanes(state, event, affected_lanes(state, data["repo"], data.get("lane")))
+    state, failed = update_pending(state, ids, op_id=op_id, match_pr=data.get("pr"), status="failed", pr=None)
+    state, woke = wake_lanes(state, event, affected_lanes(state, data["repo"], data.get("lane")))
+    paths = () if data.get("op") == "context.read" else (r.path for r in failed)
+    return state, [*woke, *reconcile_read(data["repo"], paths, data.get("lane"))]
 
 
 prev_failed = HANDLERS["effect.failed"]
@@ -470,9 +500,10 @@ def effect_failed(state: State, event: Event) -> Result:
         return state, effects
     state = state.put(replace(op, error=str(event.data.get("error") or "")))
     ids = [r for r, _ in op.records] or ([op.record] if op.record else ())
-    state = update_pending(state, ids, status="failed", pr=None)
+    state, failed = update_pending(state, ids, op_id=op.id, status="failed", pr=None)
     state, more = wake_lanes(state, event, affected_lanes(state, op.repo, op.lane))
-    return state, [*effects, *more]
+    paths = () if op.op == "context.read" else (r.path for r in failed)
+    return state, [*effects, *more, *reconcile_read(op.repo, paths, op.lane)]
 
 
 prev_missed = HANDLERS["github.missed"]
@@ -481,7 +512,12 @@ prev_missed = HANDLERS["github.missed"]
 def missed(state: State, event: Event) -> Result:
     state, effects = prev_missed(state, event)
     prs = sorted({(r.repo, r.pr) for r in state.of(Record) if r.repo and r.status == "pending" and r.pr is not None})
-    return state, [*effects, *(Effect("context.pr", {"repo": r, "number": n}) for r, n in prs)]
+    failed: dict[str, list[str]] = {}
+    for r in state.of(Record):
+        if r.repo and r.status == "failed" and r.path:
+            failed.setdefault(r.repo, []).append(r.path)
+    reconcile = [e for r, ps in sorted(failed.items()) for e in reconcile_read(r, ps)]
+    return state, [*effects, *(Effect("context.pr", {"repo": r, "number": n}) for r, n in prs), *reconcile]
 
 
 HANDLERS["host.woke"] = HANDLERS["github.missed"] = missed
@@ -492,11 +528,11 @@ def indexed(state: State, event: Event) -> Result:
     repo_name, commit, wake = event.subject, event.data["commit"], set()
     if (op_id := event.data.get("op")) and op_id in state.subjects:
         state = state.drop(op_id)
-    base, proj = event.data.get("base"), event.data.get("project")
+    reconcile, base, proj = bool(event.data.get("reconcile")), event.data.get("base"), event.data.get("project")
     removed_paths, upserted = set(event.data.get("removed") or ()), {item["id"] for item in event.data["records"]}
     drop_ids = [
         id
-        for rec in state.of(Record)
+        for rec in (() if reconcile else state.of(Record))
         if rec.id not in upserted
         and rec.repo in ("", repo_name)
         and (rec.path in removed_paths or bool(base and rec.commit and rec.path.startswith(f"{base.strip('/')}/")))
@@ -508,6 +544,8 @@ def indexed(state: State, event: Event) -> Result:
         kind = PREFIXES.get(record_id.partition("/")[2][:2], item["kind"])
         status, cites = item["status"], tuple(item.get("cites") or ())
         lane, existing = bound_lane(state, repo_name, project, item.get("lane")), state.subjects.get(record_id)
+        if reconcile and not (isinstance(existing, Record) and existing.status == "failed"):
+            continue
         wait: Wait | None = None
         if kind == "deviation" and status == "open" and qualifies(state, cites, item.get("criterion")):
             wait = until(lane.id) if lane is not None else None
@@ -528,7 +566,7 @@ def indexed(state: State, event: Event) -> Result:
             state = state.drop(f"ruling-{record_id}")
         if wait is not None and lane is not None and not (isinstance(existing, Record) and existing.open):
             wake.add(lane.id)
-    for lane in list(state.of(Lane)):
+    for lane in () if reconcile else list(state.of(Lane)):
         if lane.context and (parts := split_context(lane.context))[0] == repo_name:
             full = (base and parts[1] == base.strip("/")) or (proj and not base and Path(parts[1]).name == proj)
             if full or (base is None and lane.indexed is not None):
@@ -735,9 +773,11 @@ async def sync_mirror(dest: Path, clone: Path, sha: str) -> None:
 async def read(id: str, effect: Effect, state: State) -> Outcome:
     data = effect.data
     repo_name, base, commit, number = data["repo"], data.get("base"), data.get("commit", ""), data.get("number")
+    reconcile, paths = bool(data.get("reconcile")), data.get("paths")
     try:
         target = repo(repo_name)
-        if target.clone is None or (base is None and not target.context()):
+        root = target.context()
+        if target.clone is None or (base is None and not root):
             raise RuntimeError(f"{repo_name} has no clone or context root")
         dest = checkout_dir(repo_name)
         lock = READ_LOCKS.setdefault(asyncio.get_running_loop(), {}).setdefault(dest.resolve(), asyncio.Lock())
@@ -746,6 +786,8 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
             if base is not None:
                 out = await git(target.clone, "ls-tree", "-r", "--name-only", sha, "--", base)
                 present, removed, prefix = [ln for ln in out.splitlines() if ln], [], f"{base.strip('/')}/"
+            elif paths is not None:
+                present, removed, prefix = list(paths), [], f"{(root or '').strip('/')}/"
             else:
                 g, s = ("git", "-C", str(target.clone)), data.get("since") or []
                 code, fork = await spawned(*g, "merge-base", "--octopus", *([s] if isinstance(s, str) else s), sha)
@@ -754,14 +796,14 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
                         await git(target.clone, "diff", "--name-status", "-M", fork.strip(), sha)
                     )
                 else:
-                    listed = await git(target.clone, "ls-tree", "-r", "--name-only", sha, "--", target.context())
+                    listed = await git(target.clone, "ls-tree", "-r", "--name-only", sha, "--", root or "")
                     present = listed.splitlines()
                     removed = [
                         r.path for r in state.of(Record) if r.repo == repo_name and r.commit and r.path not in present
                     ]
                 key = (repo_name, "pending", number)
                 present += [r.path for r in state.of(Record) if number is not None and (r.repo, r.status, r.pr) == key]
-                prefix = f"{target.context().strip('/')}/"
+                prefix = f"{(root or '').strip('/')}/"
             await sync_mirror(dest, target.clone, sha)
 
             def in_scope(p: str) -> bool:
@@ -774,11 +816,11 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
                 project = data["project"] if base is not None else path.removeprefix(prefix).split("/", 1)[0]
                 show_code, content = await spawned("git", "-C", str(target.clone), "show", f"{sha}:{path}")
                 if show_code != 0:
-                    kept_removed.append(path)
+                    kept_removed += [] if reconcile else [path]
                 elif entry := record_entry(project, path, content):
                     records.append(entry)
             out_data: dict[str, Any] = {"commit": sha, "records": records, "removed": list(dict.fromkeys(kept_removed))}
-            out_data |= {k: data[k] for k in ("base", "project", "lane", "op") if data.get(k) is not None}
+            out_data |= {k: data[k] for k in ("base", "project", "lane", "op", "reconcile") if data.get(k) is not None}
             return "context.indexed", repo_name, out_data
     except Exception as error:
         keys = (("op", "op_id"), ("lane", "lane"), ("project", "project"), ("number", "number"))
