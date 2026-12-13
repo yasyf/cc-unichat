@@ -788,6 +788,76 @@ async def test_execute_records_late_usage_once_for_closed_run_without_duplicatin
     daemon.log.db.close()
 
 
+async def test_execute_settles_lost_heartbeat_run_once_and_preserves_scoped_flag(tmp_path: Path) -> None:
+    fakes = Fakes()
+    stop_started, allow_stop = asyncio.Event(), asyncio.Event()
+    replies = iter(
+        [
+            {
+                "outcome": "stopped",
+                "result": "stopped: late",
+                "dollars": 3.0,
+                "tokens": {"opus/input": 300},
+                "scoped": True,
+            },
+            {
+                "outcome": "stopped",
+                "result": "stopped: repeat",
+                "dollars": 9.0,
+                "tokens": {"opus/input": 900},
+                "scoped": True,
+            },
+        ]
+    )
+
+    async def start_run(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "ready"}
+        return "run.started", effect.data["run"], {"host": "local", "stream": "/s/op.jsonl", "pid": 42}
+
+    async def stop_run(id: str, effect: Effect, state: State) -> Outcome:
+        stop_started.set()
+        await allow_stop.wait()
+        return "run.ended", effect.data["run"], next(replies)
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return None
+
+    daemon = fakes.daemon(
+        tmp_path, **{"run.start": start_run, "run.stop": stop_run, "run.follow": noop, "run.check": noop}
+    )
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it"})
+    await settle(daemon)
+    daemon.submit("task", "ask-1", {"brief": "work", "role": "operator"})
+    await settle(daemon)
+    run_id = next(r.id for r in daemon.state.of(Run) if r.role == "operator")
+
+    daemon.submit("run.alive", run_id, {"offset": 10, "dollars": 1.0, "tokens": {"opus/input": 100}})
+    while daemon.state[run_id].open:
+        dl = daemon.state[run_id].wait.deadline
+        assert dl is not None
+        daemon.submit("deadline.fired", run_id, {"deadline": dl})
+    await stop_started.wait()
+    assert not daemon.state[run_id].open and daemon.state[run_id].outcome == "lost"
+    assert daemon.state[run_id].dollars == pytest.approx(1.0)
+    finished_at = daemon.state[run_id].finished
+
+    allow_stop.set()
+    await settle(daemon)
+    got = daemon.state[run_id]
+    assert not got.open and got.outcome == "lost" and got.finished == finished_at
+    assert got.dollars == pytest.approx(3.0) and got.tokens == {"opus/input": 300}
+    usage_evs = [e for e in daemon.log.events() if e.subject == run_id and e.kind == "run.usage"]
+    assert len(usage_evs) == 1 and usage_evs[0].data["scoped"] is True
+
+    await daemon.execute("late.hb.2", Effect("run.stop", {"run": run_id}))
+    assert len([e for e in daemon.log.events() if e.subject == run_id and e.kind == "run.usage"]) == 1
+    assert daemon.state[run_id].dollars == pytest.approx(3.0) and daemon.state[run_id].tokens == {"opus/input": 300}
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()
+
+
 async def test_say_and_decide_refuse_invalid_visuals_without_appending_an_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

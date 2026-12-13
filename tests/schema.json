@@ -1306,6 +1306,10 @@
       "default": true,
       "type": "Mapping[str, int]"
     },
+    "usage": {
+      "default": true,
+      "type": "str | None"
+    },
     "wait": {
       "default": false,
       "type": "Wait | None"
