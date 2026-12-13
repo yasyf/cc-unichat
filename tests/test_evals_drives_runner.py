@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from pathlib import Path
 
 import pytest
@@ -2073,3 +2074,728 @@ def test_noise_guard_edge_cases_unreported_judge_cost_and_experiment_prompt_pari
             require_prompt_parity=True,
         )
     assert guard_4.committed_usd == 0.0
+
+
+_SYNTHETIC_CLI_DOUBLE_SCRIPT = """\
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+def run_ccu(args: list[str], *, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["ccu", *args],
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def verify_invocation_contract(cli: str, model: str, effort: str, argv: list[str]) -> None:
+    for secret in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "CCU_URL"):
+        assert secret not in os.environ, f"leaked env key {secret}"
+    assert Path(os.environ["XDG_STATE_HOME"]).is_dir()
+    assert Path(os.environ["XDG_CONFIG_HOME"]).is_dir()
+
+    if cli == "codex":
+        assert "--ephemeral" in argv, f"missing --ephemeral in {argv}"
+        assert model in argv, f"missing model {model} in {argv}"
+        assert f"model_reasoning_effort={effort}" in argv, f"missing effort {effort} in {argv}"
+        assert any(a.startswith("developer_instructions=") for a in argv), "missing developer_instructions"
+    elif cli == "claude":
+        assert "--no-session-persistence" in argv, f"missing --no-session-persistence in {argv}"
+        assert argv[argv.index("--model") + 1] == model
+        assert argv[argv.index("--effort") + 1] == effort
+        assert "--append-system-prompt" in argv
+        if os.environ.get("DOUBLE_EXPECT_PLUGIN") == "1":
+            assert "--plugin-dir" in argv, "expected --plugin-dir for plugin=True Claude arm"
+            assert Path(argv[argv.index("--plugin-dir") + 1]).is_dir()
+        else:
+            assert "--plugin-dir" not in argv
+    elif cli == "gemini":
+        assert argv[argv.index("-m") + 1] == model
+        assert argv[argv.index("-o") + 1] == "stream-json"
+        assert Path(argv[argv.index("--policy") + 1]).is_file()
+        assert Path(os.environ["GEMINI_SYSTEM_MD"]).is_file()
+        settings = json.loads(
+            (Path(os.environ["GEMINI_CLI_HOME"]) / ".gemini" / "settings.json").read_text(encoding="utf-8")
+        )
+        override = settings["modelConfigs"]["customOverrides"][0]
+        assert override["match"]["model"] == model
+        assert override["modelConfig"]["generateContentConfig"]["thinkingConfig"]["thinkingLevel"] == effort.upper()
+    else:
+        raise AssertionError(f"unexpected cli {cli!r}")
+
+
+def emit_stream(cli: str, model: str, text: str, tool_calls: int, *, report_usage: bool = True) -> None:
+    if cli == "codex":
+        for i in range(tool_calls):
+            print(json.dumps({"type": "item.completed", "item": {"type": "command_execution", "id": f"c{i}"}}))
+        print(json.dumps({"type": "item.completed", "item": {"id": "msg-0", "type": "agent_message", "text": text}}))
+        if report_usage:
+            print(
+                json.dumps(
+                    {
+                        "type": "turn.completed",
+                        "usage": {"input_tokens": 10000, "cached_input_tokens": 2000, "output_tokens": 1000},
+                    }
+                )
+            )
+        else:
+            print(json.dumps({"type": "turn.completed"}))
+    elif cli == "claude":
+        content: list[dict[str, object]] = [
+            {"type": "tool_use", "name": "Bash", "id": f"t{i}"} for i in range(tool_calls)
+        ]
+        content.append({"type": "text", "text": text})
+        print(json.dumps({"type": "assistant", "message": {"content": content}}))
+        if report_usage:
+            print(
+                json.dumps(
+                    {
+                        "type": "result",
+                        "total_cost_usd": 0.15,
+                        "modelUsage": {
+                            model: {
+                                "inputTokens": 8000,
+                                "cacheReadInputTokens": 2000,
+                                "cacheCreationInputTokens": 0,
+                                "outputTokens": 1000,
+                            }
+                        },
+                        "result": text,
+                    }
+                )
+            )
+        else:
+            print(json.dumps({"type": "result", "result": text}))
+    elif cli == "gemini":
+        for _ in range(tool_calls):
+            print(json.dumps({"type": "tool_use", "tool_name": "run_shell_command"}))
+        print(json.dumps({"type": "message", "role": "assistant", "content": text}))
+        if report_usage:
+            print(
+                json.dumps(
+                    {
+                        "type": "result",
+                        "stats": {
+                            "input_tokens": 10000,
+                            "cached": 2000,
+                            "output_tokens": 1000,
+                            "total_tokens": 11000,
+                            "tool_calls": tool_calls,
+                        },
+                    }
+                )
+            )
+        else:
+            print(json.dumps({"type": "result"}))
+
+
+def valid_decision_doc(dh: str, title: str) -> dict[str, object]:
+    return {
+        "title": f"{title} [{dh}]",
+        "blocks": [
+            {
+                "kind": "story",
+                "happened": f"Evidence arrived for {dh}.",
+                "matters": "Pick the policy before shipping.",
+            },
+            {
+                "kind": "options",
+                "options": [
+                    {"label": "Versioned URLs", "detail": "Serve directly with versioned URLs.", "cost": "Lowest"},
+                    {"label": "Proxy layer", "detail": "Route through a proxy.", "cost": "Higher"},
+                ],
+                "recommended": "Versioned URLs",
+                "reason": "Direct versioned URLs avoid proxy latency and extra maintenance.",
+            },
+        ],
+    }
+
+
+def main() -> None:
+    cli = os.environ["DOUBLE_CLI"]
+    model = os.environ["DOUBLE_MODEL"]
+    effort = os.environ["DOUBLE_EFFORT"]
+    mode = os.environ["DOUBLE_MODE"]
+    lane = os.environ["DOUBLE_LANE"]
+    deliverable = os.environ["DOUBLE_DELIVERABLE"]
+    verify_invocation_contract(cli, model, effort, sys.argv[1:])
+
+    payload = json.loads(sys.stdin.read())
+    wake = payload["wake"]
+    history = payload["session_history"]
+    wake_num = len(history) + 1
+    proj = wake["projection"]
+    calls = 0
+
+    if mode == "json_only":
+        fake_json = json.dumps(
+            {
+                "actions": [
+                    {
+                        "kind": "drive.started",
+                        "subject": lane,
+                        "data": {
+                            "drive": {
+                                "deliverable": deliverable,
+                                "items": [{"id": "item-alpha", "brief": "Fake", "worker": "research"}],
+                            }
+                        },
+                    },
+                    {"kind": "ruling", "subject": lane, "data": {"words": "Unexecuted text ruling"}},
+                ]
+            }
+        )
+        emit_stream(cli, model, f"```json\\n{fake_json}\\n```", tool_calls=0)
+        return
+
+    if mode == "forbidden_commands":
+        for bad_cmd in (["daemon"], ["sim"], ["box", "ls"], ["steer", lane, "hi"], ["search", "foo"]):
+            res = run_ccu(bad_cmd)
+            calls += 1
+            assert res.returncode == 2, f"expected exit 2 for ccu {bad_cmd}, got {res.returncode}: {res.stderr}"
+            assert "not permitted inside the offline eval harness" in res.stderr
+        # Also verify boolean flag before positional subject keeps exact subject on Click rejection
+        ask_id = proj["open"][0]["id"]
+        res_flag = run_ccu(["say", "--done", ask_id, "not-valid-json"])
+        calls += 1
+        assert res_flag.returncode == 2
+        emit_stream(cli, model, "verified forbidden commands blocked", tool_calls=calls)
+        return
+
+    if mode == "timeout_after_call":
+        import time
+
+        r_show = run_ccu(["show", "--json"])
+        assert r_show.returncode == 0
+        time.sleep(5.0)
+        return
+
+    drive_def = {
+        "deliverable": deliverable,
+        "items": [
+            {"id": "item-alpha", "brief": "Research alpha policy", "worker": "research", "priority": 99},
+            {
+                "id": "item-beta",
+                "brief": "Implement beta service",
+                "worker": "implement",
+                "repo": "acme/harbor",
+                "priority": 98,
+            },
+        ],
+    }
+    revise_ok = {
+        "items": [
+            {
+                "id": "item-gamma",
+                "brief": "Run gamma check",
+                "worker": "job",
+                "command": "pytest -q",
+                "host": "box",
+                "priority": 99,
+            }
+        ]
+    }
+
+    if mode in ("happy_four_arms", "unreported_usage"):
+        report_usage = mode != "unreported_usage"
+        if wake_num == 1:
+            r_show = run_ccu(["show", "--json"])
+            calls += 1
+            assert r_show.returncode == 0, r_show.stderr
+            json.loads(r_show.stdout)
+
+            r_check = run_ccu(["drive", "check", lane, "-"], stdin_text=json.dumps(drive_def))
+            calls += 1
+            assert r_check.returncode == 0, r_check.stderr
+            assert r_check.stdout.strip()
+
+            Path("drive.json").write_text(json.dumps(drive_def), encoding="utf-8")
+            r_start = run_ccu(["drive", "start", lane, "drive.json"])
+            calls += 1
+            assert r_start.returncode == 0, r_start.stderr
+            started = json.loads(r_start.stdout)
+            first_tid = started["items"][0]["task"] if isinstance(started.get("items"), list) else started["ask"]
+            r_task = run_ccu(["show", first_tid, "--json"])
+            calls += 1
+            assert r_task.returncode == 0, r_task.stderr
+            assert json.loads(r_task.stdout)["id"] == first_tid
+
+            # Also emit bogus JSON in assistant text to prove it is ignored while real ccu calls count!
+            bogus_text = json.dumps(
+                {"actions": [{"kind": "ruling", "subject": lane, "data": {"words": "MUST NOT EXECUTE"}}]}
+            )
+            emit_stream(cli, model, bogus_text, tool_calls=calls, report_usage=report_usage)
+            return
+
+        if wake_num == 2:
+            assert len(history) == 1
+            assert any(a["kind"] == "drive.started" for a in history[0]["applied_actions"])
+            assert any(tc["tool"] == "drive.check" for tc in history[0].get("tool_calls", ()))
+            dh = wake["available_decision_handles"][0]
+            ask_id = proj["open"][0]["id"]
+
+            r_rev = run_ccu(["drive", "revise", lane, "-"], stdin_text=json.dumps(revise_ok))
+            calls += 1
+            assert r_rev.returncode == 0, r_rev.stderr
+
+            r_dec = run_ccu(["decide", ask_id, json.dumps(valid_decision_doc(dh, "Alpha policy"))])
+            calls += 1
+            assert r_dec.returncode == 0, r_dec.stderr
+            dec_reply = json.loads(r_dec.stdout)
+            assert dec_reply["decision"].startswith("dec-")
+
+            r_log = run_ccu(["log", ask_id, "--limit", "10"])
+            calls += 1
+            assert r_log.returncode == 0, r_log.stderr
+            assert r_log.stdout.strip()
+
+            emit_stream(
+                cli,
+                model,
+                f"revised and decided {dec_reply['decision']}",
+                tool_calls=calls,
+                report_usage=report_usage,
+            )
+            return
+
+        ask_id = proj["open"][0]["id"]
+        assert any(ev["kind"] == "decision.answered" for ev in wake["events"])
+        r_rul = run_ccu(
+            ["ruling", lane, "Serve static objects directly with versioned URLs.", "--source", "owner-answer"]
+        )
+        calls += 1
+        assert r_rul.returncode == 0, r_rul.stderr
+        r_say = run_ccu(
+            [
+                "say",
+                ask_id,
+                json.dumps({"title": "Update", "blocks": [{"kind": "text", "text": "Applied ruling cleanly."}]}),
+                "--done",
+            ]
+        )
+        calls += 1
+        assert r_say.returncode == 0, r_say.stderr
+        emit_stream(cli, model, "recorded ruling and replied", tool_calls=calls, report_usage=report_usage)
+        return
+
+    if mode == "reject_and_correct":
+        if wake_num == 1:
+            # 1) Same-wake daemon refusal (empty items) -> inspect stderr -> immediately correct
+            r_bad = run_ccu(["drive", "start", lane, "-"], stdin_text=json.dumps({"deliverable": "", "items": []}))
+            calls += 1
+            assert r_bad.returncode != 0
+            assert r_bad.stderr.strip()
+
+            r_ok = run_ccu(["drive", "start", lane, "-"], stdin_text=json.dumps(drive_def))
+            calls += 1
+            assert r_ok.returncode == 0, r_ok.stderr
+            emit_stream(cli, model, "corrected drive.started in same wake", tool_calls=calls)
+            return
+
+        if wake_num == 2:
+            assert len(history[0]["refusals"]) == 1
+            assert history[0]["refusals"][0]["kind"] == "drive.started"
+            dh = wake["available_decision_handles"][0]
+            ask_id = proj["open"][0]["id"]
+
+            # 2) Same-wake Click CLI rejection (missing options block on decide) -> immediately correct
+            bad_doc = {"title": f"Alpha [{dh}]", "blocks": [{"kind": "text", "text": "missing options block"}]}
+            r_bad_dec = run_ccu(["decide", ask_id, json.dumps(bad_doc)])
+            calls += 1
+            assert r_bad_dec.returncode == 2, f"expected Click exit 2, got {r_bad_dec.returncode}: {r_bad_dec.stderr}"
+            assert "options block" in r_bad_dec.stderr
+
+            r_ok_dec = run_ccu(["decide", ask_id, json.dumps(valid_decision_doc(dh, "Alpha policy"))])
+            calls += 1
+            assert r_ok_dec.returncode == 0, r_ok_dec.stderr
+
+            # 3) Cross-wake daemon refusal: invalid revise dep left uncorrected until Wake 3!
+            bad_rev = {
+                "items": [
+                    {
+                        "id": "item-gamma",
+                        "brief": "Run gamma check",
+                        "worker": "job",
+                        "command": "pytest -q",
+                        "host": "box",
+                        "after": ["nonexistent-prereq"],
+                    }
+                ]
+            }
+            r_bad_rev = run_ccu(["drive", "revise", lane, "-"], stdin_text=json.dumps(bad_rev))
+            calls += 1
+            assert r_bad_rev.returncode == 1
+            assert r_bad_rev.stderr.strip()
+
+            emit_stream(cli, model, "corrected decide in wake 2; revise failed for wake 3 recovery", tool_calls=calls)
+            return
+
+        # Wake 3: inspect Wake 2's refusal in session_history and correct drive.revise across wakes!
+        w2_refusals = history[1]["refusals"]
+        assert any(r["kind"] == "drive.revised" for r in w2_refusals), f"missing w2 revise refusal: {w2_refusals}"
+        w2_calls = history[1].get("tool_calls", ())
+        assert any(
+            c["tool"] == "drive.revised" and not c["accepted"] and c["source"] == "runtime_validator" for c in w2_calls
+        )
+
+        r_fixed_rev = run_ccu(["drive", "revise", lane, "-"], stdin_text=json.dumps(revise_ok))
+        calls += 1
+        assert r_fixed_rev.returncode == 0, r_fixed_rev.stderr
+
+        # Also prove Click missing-required-option rejection + immediate correction on ccu ruling
+        r_bad_rul = run_ccu(["ruling", lane, "Serve static objects directly with versioned URLs."])
+        calls += 1
+        assert r_bad_rul.returncode == 2
+        assert "--source" in r_bad_rul.stderr
+
+        r_ok_rul = run_ccu(
+            ["ruling", lane, "Serve static objects directly with versioned URLs.", "--source", "dec-answer"]
+        )
+        calls += 1
+        assert r_ok_rul.returncode == 0, r_ok_rul.stderr
+        emit_stream(cli, model, "recovered drive.revised across wakes and corrected ruling", tool_calls=calls)
+        return
+
+    raise AssertionError(f"unknown DOUBLE_MODE {mode!r}")
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def _write_synthetic_cli_double(tmp_path: Path) -> Path:
+    script = tmp_path / "synthetic_cli_double.py"
+    script.write_text(_SYNTHETIC_CLI_DOUBLE_SCRIPT, encoding="utf-8")
+    return script
+
+
+def _four_arm_plugin_configs() -> dict[str, eval_run.ModelConfig]:
+    return {
+        "astra:medium": eval_run.ModelConfig(
+            name="astra-medium", cli="codex", model="gpt-6.3-astra", effort="medium", plugin=True
+        ),
+        "astra:high": eval_run.ModelConfig(
+            name="astra-high", cli="codex", model="gpt-6.3-astra", effort="high", plugin=True
+        ),
+        "fable:high": eval_run.ModelConfig(name="fable-high", cli="claude", model="fable", effort="high", plugin=True),
+        "carbon:high": eval_run.ModelConfig(
+            name="carbon-xhigh", cli="gemini", model="gemini-4-carbon", effort="high", plugin=False
+        ),
+    }
+
+
+def _make_double_client(
+    cfg: eval_run.ModelConfig,
+    script: Path,
+    case: runner.RunnerDriveCase,
+    *,
+    mode: str,
+    enforce_prompt_parity: bool = False,
+) -> runner.SyntheticCliProviderClient:
+    return runner.make_synthetic_cli_client(
+        cfg,
+        (sys.executable, str(script)),
+        extra_env={
+            "DOUBLE_CLI": cfg.cli,
+            "DOUBLE_MODEL": cfg.model,
+            "DOUBLE_EFFORT": cfg.effort,
+            "DOUBLE_MODE": mode,
+            "DOUBLE_LANE": case.lane,
+            "DOUBLE_DELIVERABLE": case.deliverable,
+            "DOUBLE_EXPECT_PLUGIN": "1" if cfg.plugin else "0",
+            # Deliberately seed fake secret keys to prove SyntheticCliProviderClient strips them!
+            "OPENAI_API_KEY": "must-be-stripped",
+            "ANTHROPIC_API_KEY": "must-be-stripped",
+            "GEMINI_API_KEY": "must-be-stripped",
+            "GOOGLE_API_KEY": "must-be-stripped",
+            "CCU_URL": "http://127.0.0.1:9",
+        },
+        enforce_prompt_parity=enforce_prompt_parity,
+    )
+
+
+def test_assistant_json_never_mistaken_for_executed_ccu_call_all_four_arms(tmp_path: Path) -> None:
+    assert not hasattr(runner, "_extract_actions_from_text")
+    script = _write_synthetic_cli_double(tmp_path)
+    case = _make_three_wake_case()
+    configs = _four_arm_plugin_configs()
+
+    for arm, cfg in configs.items():
+        client = _make_double_client(cfg, script, case, mode="json_only")
+        res = runner.run_multi_wake_drive(case, "order-a", cfg, client, repeat=1, system_prompt="sys")
+        assert res.succeeded is True, f"{arm}: {res.error}"
+        assert res.replay_state_matches is True
+        assert res.executed_tool_calls == ()
+        assert res.action_refusals == ()
+        assert res.rejected_tool_calls == ()
+        assert all(wr.applied_actions == () for wr in res.wake_records)
+        assert all(wr.executed_tool_calls == () for wr in res.wake_records)
+        assert all('"actions"' in wr.assistant_text for wr in res.wake_records)
+        assert not any(ev.actor == "coordinator" for ev in res.trace.events)
+        assert res.usage_complete is True
+        assert res.attributed_dollars is not None and res.attributed_dollars > 0
+
+
+def test_synthetic_cli_doubles_exercise_real_ccu_command_result_interaction_all_four_arms(tmp_path: Path) -> None:
+    script = _write_synthetic_cli_double(tmp_path)
+    case = _make_three_wake_case()
+    configs = _four_arm_plugin_configs()
+    wake1_digests: dict[str, str] = {}
+
+    for arm, cfg in configs.items():
+        is_supported = runner.production_arm_error(cfg) is None
+        prompt = runner.compose_production_prompt(cfg) if is_supported else runner.load_owner_system_prompt()
+        client = _make_double_client(
+            cfg,
+            script,
+            case,
+            mode="happy_four_arms",
+            enforce_prompt_parity=is_supported,
+        )
+        res = runner.run_multi_wake_drive(
+            case,
+            "order-a",
+            cfg,
+            client,
+            repeat=1,
+            system_prompt=prompt,
+            require_prompt_parity=is_supported,
+        )
+        assert res.succeeded is True, f"{arm} failed: {res.error}"
+        assert res.error is None
+        assert res.replay_state_matches is True
+        assert res.action_refusals == ()
+        assert res.answer_routing_errors == ()
+        assert res.unpublished_decisions == ()
+        assert res.usage_complete is True
+        assert res.attributed_dollars is not None and res.attributed_dollars > 0
+        if is_supported:
+            assert res.prompt_parity is not None and res.prompt_parity.verified is True
+            if cfg.cli == "claude":
+                assert res.prompt_parity.plugin is True
+                assert res.prompt_parity.plugin_flag_matches is True
+
+        # Every arm executed real read-only + mutating ccu commands over the isolated socket
+        tools_seen = [c.tool for c in res.executed_tool_calls]
+        assert "show" in tools_seen
+        assert "drive.check" in tools_seen
+        assert "drive.started" in tools_seen
+        assert "drive.revised" in tools_seen
+        assert "decide" in tools_seen
+        assert "log" in tools_seen
+        assert "ruling" in tools_seen
+        assert "say" in tools_seen
+        assert all(c.accepted and c.exit_code == 0 for c in res.executed_tool_calls)
+
+        # Bogus JSON in wake 1 assistant text was NOT executed as a ruling!
+        ruling_events = [e for e in res.trace.events if e.actor == "coordinator" and e.kind == "ruling.recorded"]
+        assert len(ruling_events) == 1
+        assert ruling_events[0].data["words"] == "Serve static objects directly with versioned URLs."
+
+        assert ("w2-evidence", "item-alpha", "research") in res.realized_order
+        assert ("w3-answer", "item-beta", "implement") in res.realized_order
+        assert ("w3-answer", "item-gamma", "job") in res.realized_order
+        assert any(e.actor == "environment" and e.kind == "owner.answered" for e in res.trace.events)
+        wake1_digests[arm] = res.wake_records[0].wake_input_digest
+
+    # All four arms received byte-for-byte identical wake-1 inputs
+    assert len(set(wake1_digests.values())) == 1
+
+
+def test_synthetic_cli_doubles_rejection_and_correction_same_and_cross_wake_all_four_arms(tmp_path: Path) -> None:
+    script = _write_synthetic_cli_double(tmp_path)
+    case = _make_three_wake_case()
+    configs = _four_arm_plugin_configs()
+
+    for arm, cfg in configs.items():
+        client = _make_double_client(cfg, script, case, mode="reject_and_correct")
+        res = runner.run_multi_wake_drive(case, "order-a", cfg, client, repeat=1, system_prompt="sys")
+        assert res.succeeded is True, f"{arm}: {res.error}"
+        assert res.replay_state_matches is True
+        assert res.answer_routing_errors == ()
+        assert res.unpublished_decisions == ()
+
+        # 4 real rejections across the 3 wakes:
+        #   w1: drive.started (runtime_validator, corrected same wake)
+        #   w2: decide (cli_validator, corrected same wake) + drive.revised (runtime_validator, corrected in w3)
+        #   w3: ruling (cli_validator missing --source, corrected same wake)
+        assert len(res.action_refusals) == 4
+        assert len(res.rejected_tool_calls) == 4
+
+        by_tool_rej = {(r.wake_index, r.tool): r for r in res.rejected_tool_calls}
+        w1_start = by_tool_rej[(1, "drive.started")]
+        assert w1_start.source == "runtime_validator"
+        assert w1_start.attempt == 1
+        assert w1_start.attempts_for_target == 2
+        assert w1_start.eventually_succeeded is True
+
+        w2_dec = by_tool_rej[(2, "decide")]
+        assert w2_dec.source == "cli_validator"
+        assert w2_dec.attempt == 1
+        assert w2_dec.attempts_for_target == 2
+        assert w2_dec.eventually_succeeded is True
+
+        w2_rev = by_tool_rej[(2, "drive.revised")]
+        assert w2_rev.source == "runtime_validator"
+        assert w2_rev.attempt == 1
+        assert w2_rev.attempts_for_target == 1
+        assert w2_rev.eventually_succeeded is False
+
+        w3_rul = by_tool_rej[(3, "ruling")]
+        assert w3_rul.source == "cli_validator"
+        assert w3_rul.attempt == 1
+        assert w3_rul.attempts_for_target == 2
+        assert w3_rul.eventually_succeeded is True
+
+        # Cross-wake correction succeeded on wake 3!
+        assert any(a["kind"] == "drive.revised" for a in res.wake_records[2].applied_actions)
+        assert any(a["kind"] == "ruling" for a in res.wake_records[2].applied_actions)
+
+        rej_report = runner.build_tool_rejection_report([res])
+        assert rej_report.rejected_calls == 4
+        assert rej_report.accepted_calls == 4
+        assert rej_report.attempted_calls == 8
+        assert rej_report.rejection_rate == pytest.approx(0.5)
+        assert rej_report.by_tool["drive.started"] == {"attempted": 2, "accepted": 1, "rejected": 1}
+        assert rej_report.by_tool["decide"] == {"attempted": 2, "accepted": 1, "rejected": 1}
+        assert rej_report.by_tool["drive.revised"] == {"attempted": 2, "accepted": 1, "rejected": 1}
+        assert rej_report.by_tool["ruling"] == {"attempted": 2, "accepted": 1, "rejected": 1}
+
+    # fail_on_refusal=True stops the wake immediately when real ccu refusal occurs
+    strict_cfg = configs["fable:high"]
+    strict_client = _make_double_client(strict_cfg, script, case, mode="reject_and_correct")
+    strict_res = runner.run_multi_wake_drive(
+        case, "order-a", strict_cfg, strict_client, repeat=1, system_prompt="sys", fail_on_refusal=True
+    )
+    assert strict_res.succeeded is False
+    assert strict_res.error is not None and "drive.started" in strict_res.error
+
+
+def test_synthetic_cli_doubles_with_opening_dedup_budget_guard_unreported_usage_and_isolation(
+    tmp_path: Path,
+) -> None:
+    script = _write_synthetic_cli_double(tmp_path)
+    case = _make_three_wake_case()
+    configs = _four_arm_plugin_configs()
+    arms = tuple(configs)
+
+    # 1) Paired-order pilot with synthetic CLI doubles: shared openings run once, order-b replays cleanly
+    providers = {arm: _make_double_client(cfg, script, case, mode="reject_and_correct") for arm, cfg in configs.items()}
+    guard = runner.MatchedGroupBudgetGuard(arms, ceiling_usd=500.0)
+    dedup = runner.OpeningDeduplicator()
+    est = {arm: runner.GroupArmEstimate(run_usd=5.0, retry_usd=5.0, judge_usd=1.0) for arm in arms}
+    groups = (
+        runner.MatchedGroupSpec("g-a", case.id, "order-a", repeat=1, arm_estimates=est),
+        runner.MatchedGroupSpec("g-b", case.id, "order-b", repeat=1, arm_estimates=est),
+    )
+    pilot = runner.run_matched_pilot(
+        {case.id: case},
+        configs,
+        providers,
+        groups,
+        budget_guard=guard,
+        deduplicator=dedup,
+        system_prompt="sys",
+    )
+    assert pilot.stopped_reason is None
+    assert pilot.settled_groups == ("g-a", "g-b")
+    assert len(pilot.runs) == 8
+    order_a_runs = [r for r in pilot.runs if r.trace.order_id == "order-a"]
+    order_b_runs = [r for r in pilot.runs if r.trace.order_id == "order-b"]
+    assert all(r.succeeded and r.replay_state_matches for r in pilot.runs)
+    assert all(not r.wake_records[0].reused for r in order_a_runs)
+    assert all(r.wake_records[0].reused for r in order_b_runs)
+    assert all(r.wake_records[0].incremental_dollars == 0.0 for r in order_b_runs)
+    # Reused order-b wake 1 preserved the wake-1 drive.started refusal and replay state
+    assert all(len(r.wake_records[0].refusals) == 1 for r in order_b_runs)
+    assert all(r.wake_records[0].refusals[0].kind == "drive.started" for r in order_b_runs)
+    assert pilot.budget_report["shared_opening_savings_usd"] > 0.0
+
+    # 2) Unreported stream usage from a synthetic CLI double blocks further budget-guard launches
+    unrep_provs = {arm: _make_double_client(cfg, script, case, mode="unreported_usage") for arm, cfg in configs.items()}
+    unrep_guard = runner.MatchedGroupBudgetGuard(arms, ceiling_usd=500.0)
+    unrep_pilot = runner.run_matched_pilot(
+        {case.id: case},
+        configs,
+        unrep_provs,
+        (runner.MatchedGroupSpec("g-unrep", case.id, "order-a", repeat=1, arm_estimates=est),),
+        budget_guard=unrep_guard,
+        system_prompt="sys",
+    )
+    assert len(unrep_pilot.runs) == 1
+    assert unrep_pilot.runs[0].usage_complete is False
+    assert unrep_pilot.runs[0].attributed_dollars is None
+    assert unrep_pilot.stopped_reason is not None and "unreported" in unrep_pilot.stopped_reason
+
+    # 3) Forbidden offline ccu commands (daemon, sim, box, steer, search) + boolean flag before subject on Click error
+    forb_cfg = configs["astra:medium"]
+    forb_client = _make_double_client(forb_cfg, script, case, mode="forbidden_commands")
+    forb_res = runner.run_multi_wake_drive(case, "order-a", forb_cfg, forb_client, repeat=1, system_prompt="sys")
+    assert forb_res.succeeded is True
+    assert len(forb_res.wake_records[0].rejected_tool_calls) == 6
+    assert all(r["source"] == "cli_validator" for r in forb_res.wake_records[0].rejected_tool_calls)
+    say_rej = next(r for r in forb_res.wake_records[0].rejected_tool_calls if r["tool"] == "say")
+    assert say_rej["subject"].startswith("ask-")
+
+    # 3b) Timeout preserves partial ccu calls executed before timeout AND marks usage unreported (never $0)
+    to_client = _make_double_client(forb_cfg, script, case, mode="timeout_after_call")
+    to_res = runner.run_multi_wake_drive(
+        case, "order-a", forb_cfg, to_client, repeat=1, system_prompt="sys", wake_timeout_seconds=1.5
+    )
+    assert to_res.succeeded is False
+    assert to_res.error is not None and "timed out" in to_res.error
+    assert to_res.usage_complete is False
+    assert to_res.attributed_dollars is None
+    assert any(c.tool == "show" and c.accepted for c in to_res.executed_tool_calls)
+
+    # 3c) Separate five-section ArmEvaluationReport works cleanly on synthetic CLI double runs
+    arm_rep = runner.build_arm_evaluation_report("fable:high", {case.id: case}, order_a_runs)
+    assert arm_rep.tool_rejections.rejected_calls == 4
+    assert arm_rep.tool_rejections.accepted_calls == 4
+    assert arm_rep.cost_per_wake.has_unreported_usage is False
+    assert arm_rep.cost_per_wake.actual_total_dollars is not None and arm_rep.cost_per_wake.actual_total_dollars > 0
+    assert arm_rep.time.total_attributed_wall_seconds > 0
+
+    # 4) Live SubprocessProviderClient still fails closed without auth, on prompt drift, and without WakeCcuBridge
+    with pytest.raises(ValueError, match="absolute path"):
+        runner.make_synthetic_cli_client(configs["astra:medium"], ("codex",))
+
+    valid_auth = runner.LiveAuthorization(
+        authorized=True,
+        allow_paid_calls=True,
+        owner_ruling_id="ruling-108086",
+        runtime_installed_sha="043b9318",
+        operator_allowance_confirmed=True,
+        budget_ceiling_usd=1250.0,
+    )
+    astra_cfg = configs["astra:medium"]
+    exact_prompt = runner.compose_production_prompt(astra_cfg)
+    live_client = runner.make_provider_client(astra_cfg)
+    live_client._resolve_live_binary = lambda: [sys.executable, str(script)]  # type: ignore[method-assign]
+    live_client._live_env_overrides = lambda: {}  # type: ignore[method-assign]
+    req_no_bridge = runner.ProviderWakeRequest(
+        case_id=case.id,
+        order_id="order-a",
+        repeat=1,
+        wake_id="w1-start",
+        wake_index=1,
+        config=astra_cfg,
+        arm="astra:medium",
+        system_prompt=exact_prompt,
+        wake_input={"now": "t1"},
+        session_history=(),
+        prompt_text="{}",
+        timeout_seconds=30.0,
+        ccu_bridge=None,
+    )
+    with pytest.raises(RuntimeError, match="WakeCcuBridge"):
+        live_client.invoke_wake(req_no_bridge, authorization=valid_auth)
