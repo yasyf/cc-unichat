@@ -19,7 +19,7 @@ from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
 from .run import ask_facts
 
 Watcher = Callable[[State, State, Event], None]
-SLEPT = 60.0
+SLEPT, PUT_WAIT = 60.0, 25.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.updated task.stopped lane.stopped ruling change.reported lane.configured context.put "
@@ -391,7 +391,24 @@ class Daemon:
                 return {"refused": why}
             if isinstance(raw := data.get("doc"), Mapping) and (bad := await draw_visuals(raw)):
                 return {"refused": "\n".join(bad)}
-        return self.answer(request, local=local)
+        reply = self.answer(request, local=local)
+        if request["kind"] == "context.put" and (op := f"ctx-op-{reply.get('seq')}") in self.state.subjects:
+            done: asyncio.Future[Event] = asyncio.get_running_loop().create_future()
+
+            def watch(before: State, after: State, event: Event) -> None:
+                if not done.done() and (not isinstance(p := after.subjects.get(op), context.Pending) or p.error):
+                    done.set_result(event)
+
+            self.watchers.append(watch)
+            try:
+                ev = await asyncio.wait_for(done, PUT_WAIT)
+            except TimeoutError:
+                return reply | {"pending": True}
+            finally:
+                self.watchers.remove(watch)
+            err = " ".join(str(ev.data.get("error") or "").split())
+            reply |= {"pr": ev.data.get("pr")} if ev.kind == "context.written" else {"failed": err}
+        return reply
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         reply = await self.respond(json.loads(await reader.readline()))
