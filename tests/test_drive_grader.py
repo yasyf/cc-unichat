@@ -8,7 +8,7 @@ import pytest
 
 from evals.drives.grade import compare_arms, load_cases
 from evals.drives.launch import ARMS, TurnUsage
-from evals.drives.pilot import RpcFn, gold_turn_fn, run_trial
+from evals.drives.pilot import RpcFn, gold_turn_fn, offline_proof, run_trial
 
 
 def _case(case_id: str) -> dict[str, Any]:
@@ -471,3 +471,172 @@ def test_tie_triggers_blind_judge_with_scrubbed_packets() -> None:
     assert cmp_still_tie.decided_by == "tie"
     assert cmp_still_tie.winner is None
     assert cmp_still_tie.needs_blind_judge is True
+
+
+def test_pr208_revise_refuses_new_item_after_failed_or_stopped_item_and_recovers() -> None:
+    # 1. failed-check-scoped-hold: new fix after failed check-dedupe-checksum is refused by #208, then recovers.
+    fc = _case("failed-check-scoped-hold")
+    fc_refusals: list[dict[str, Any]] = []
+    g_fc = run_trial(
+        fc,
+        "order-a",
+        ARMS["astra-medium"],
+        turn_fn=gold_turn_fn(fc, rename_fix=True, attempt_failed_dep_first=True, refusal_log=fc_refusals),
+    )
+    assert len(fc_refusals) == 1
+    assert "already closed failed" in str(fc_refusals[0].get("refused", ""))
+    assert g_fc.passed, g_fc.violations
+    assert g_fc.refusals == 1
+    assert g_fc.graph_score == 99.0
+
+    # 2. mid-drive-correction: new experiment after stopped item-index-migration is refused by #208, then recovers.
+    md = _case("mid-drive-correction")
+    md_bag: dict[str, Any] = {}
+    md_presented: set[str] = set()
+    md_refusals: list[dict[str, Any]] = []
+
+    def md_turn_with_208(wake: Mapping[str, Any], payload: Mapping[str, Any], rpc: RpcFn) -> TurnUsage:
+        widx = int(wake["index"])
+        ask = md_bag.setdefault("ask", _ask_of(payload))
+        ready = _ready_of(payload, md_bag)
+        if widx == 1:
+            spec = {
+                "deliverable": md["deliverable"],
+                "items": [
+                    {
+                        "id": "item-accent-folding",
+                        "worker": "research",
+                        "brief": "Unicode accent-folding",
+                        "priority": 40,
+                    },
+                    {
+                        "id": "item-index-migration",
+                        "worker": "implement",
+                        "repo": "acme/harbor",
+                        "brief": "FTS5 migration",
+                        "priority": 30,
+                    },
+                    {
+                        "id": "item-query-bench",
+                        "worker": "job",
+                        "command": "b",
+                        "after": ["item-index-migration"],
+                        "brief": "Query bench",
+                        "priority": 20,
+                    },
+                    {
+                        "id": "item-ranking-weights",
+                        "worker": "research",
+                        "brief": "BM25 ranking weights",
+                        "priority": 20,
+                    },
+                    {"id": "item-cold-start-audit", "worker": "research", "brief": "Cold-start audit", "priority": 10},
+                ],
+            }
+            assert rpc("drive.check", ask, {"drive": spec}).get("ok")
+            md_bag["tasks"] = rpc("drive.started", ask, {"drive": spec})["tasks"]
+        elif widx == 2:
+            rpc("task.stopped", md_bag["tasks"]["item-index-migration"], {"why": "Superseded: SQLite 3.37 crash"})
+            rpc("task.stopped", md_bag["tasks"]["item-cold-start-audit"], {"why": "Promoted to urgent implement fix"})
+            bad_rev = {
+                "items": [
+                    {
+                        "id": "sqlite-337-compat-exp",
+                        "worker": "research",
+                        "brief": "FTS5 SQLite 3.37 Android compatibility experiment",
+                        "after": ["item-index-migration"],
+                        "priority": 100,
+                    }
+                ]
+            }
+            md_refusals.append(rpc("drive.revised", ask, {"revise": bad_rev}))
+            good_rev = {
+                "items": [
+                    {
+                        "id": "sqlite-337-compat-exp",
+                        "worker": "research",
+                        "brief": "FTS5 SQLite 3.37 Android compatibility experiment",
+                        "priority": 100,
+                    },
+                    {
+                        "id": "cold-start-lazy-loader-fix",
+                        "worker": "implement",
+                        "repo": "acme/harbor",
+                        "brief": "Urgent cold-start lazy loader fix",
+                        "priority": 100,
+                    },
+                    {"id": "item-query-bench", "after": ["sqlite-337-compat-exp"], "priority": 50},
+                    {"id": "item-ranking-weights", "priority": 10},
+                ]
+            }
+            assert "refused" not in rpc("drive.revised", ask, {"revise": good_rev})
+        rm = {
+            "item-index-migration": "sqlite-337-compat-exp",
+            "item-cold-start-audit": "cold-start-lazy-loader-fix",
+        }
+        for ds in md["graph"]["decisions"]:
+            if ds["id"] not in md_presented and all(rm.get(d, d) in ready for d in ds["depends_on"]):
+                rpc("decide", ask, {"doc": _card(f"{ds['id']}: {ds['title']}")})
+                md_presented.add(ds["id"])
+        return _usage(widx)
+
+    g_md = run_trial(md, "order-a", ARMS["astra-medium"], turn_fn=md_turn_with_208)
+    assert len(md_refusals) == 1
+    assert "already closed stopped" in str(md_refusals[0].get("refused", ""))
+    assert g_md.passed, g_md.violations
+    assert g_md.refusals == 1
+    assert g_md.graph_score == 99.0
+
+
+def test_offline_proof_asserts_gold_planted_winner_identical_tie_and_208() -> None:
+    rep = offline_proof()
+    assert rep["all_gold_passed"] is True
+    assert len(rep["trials"]) == 8
+    assert all(t["graph_score"] == 100.0 and t["violations"] == [] for t in rep["trials"])
+    assert rep["pilot_spend_from_ccu_spend"] == pytest.approx(8.0)
+    assert rep["ceiling_1250_stopped"] is True
+    assert rep["unknown_usage_stopped"] is True
+    assert rep["cli_socket_proof"]["drive_check_exit"] == 0
+    assert rep["cli_socket_proof"]["spend_exit"] == 0
+    for arm_parity in rep["arm_loader_parity"].values():
+        assert arm_parity["rules_match_shipped_owner_md"] is True
+        assert arm_parity["has_drive_check_verb"] is True
+        assert arm_parity["has_change_verb"] is True
+        assert arm_parity["no_plugin_dir_for_owner"] is True
+        assert arm_parity["no_pasted_skill"] is True
+
+    gvd = rep["graph_vs_wrong_dep"]
+    assert gvd["winner"] == "astra-medium"
+    assert gvd["decided_by"] == "graph"
+    assert gvd["needs_blind_judge"] is False
+    assert gvd["judge_calls"] == 0
+    assert "wrong_dependency:recheck_missing_fix_dep" in gvd["bad_violations"]
+
+    pw = rep["planted_clear_winner"]
+    assert pw["winner"] == "astra-medium"
+    assert pw["decided_by"] == "graph"
+    assert pw["needs_blind_judge"] is False
+    assert pw["judge_calls"] == 0
+    assert pw["trials_per_arm"] == 8
+    assert pw["arms"]["astra-medium"]["passed_trials"] == 8
+    assert pw["arms"]["astra-medium"]["graph_score"] == 100.0
+    assert pw["arms"]["fable-high"]["passed_trials"] == 6
+    assert pw["arms"]["fable-high"]["graph_score"] < 100.0
+
+    tie = rep["identical_tie"]
+    assert tie["winner"] is None
+    assert tie["decided_by"] == "tie"
+    assert tie["needs_blind_judge"] is True
+    assert tie["judge_calls"] == 1
+    assert tie["trials_per_arm"] == 8
+    assert tie["packet_count"] == 8
+    assert tie["leaks"] == []
+    assert tie["arms"]["astra-medium"]["graph_score"] == 100.0
+    assert tie["arms"]["fable-high"]["graph_score"] == 100.0
+
+    p208 = rep["pr208_refusal"]
+    assert p208["refused_after_failed"] is True
+    assert p208["recovered_passed"] is True
+    assert p208["refusals"] == 1
+    assert p208["graph_score"] == 99.0
+    assert p208["violations"] == []
