@@ -77,6 +77,37 @@ def release(state: State, event: Event, id: str, stream: str, tries: int = 0) ->
     return state.put(held), [Effect("host.release", {"release": held.id, "stream": stream})]
 
 
+def workspace_held(state: State, ws: str | None) -> bool:
+    for r in state.of(Run) if ws else ():
+        if r.workspace == ws and r.open:
+            return True
+        if r.workspace == ws and r.outcome == "lost" and r.released is not True and host(r) == "remote":
+            if isinstance(t := state.subjects.get(r.about), Task) and t.open and not lane_stopped(state, t.lane):
+                later = (o for o in state.of(Run) if o.about == t.id and o.workspace and o.outcome != "lost")
+                if not run_fenced(state, r) and not any(seq(o.id) > seq(r.id) for o in later):
+                    return True
+    return False
+
+
+def release_runs(state: State, event: Event, run: Run, fence: int, drain: bool) -> Result:
+    targets = [run] if run.stream is not None and holds(run) else []
+    if drain and seq(run.id) >= fence and host(run) == "remote":
+        live = any(r.about == run.about and r.role != "judge" and seq(r.id) >= fence for r in state.live(Run))
+        prev = () if live else (r for r in state.of(Run) if r.about == run.about and r.outcome == "lost" and r.stream)
+        prev = (r for r in prev if not r.open and r.workspace and r.released is not True and seq(r.id) >= fence)
+        targets += sorted(prev, key=lambda r: (r.finished or 0.0, seq(r.id), r.id), reverse=True)
+    rels = (state.subjects.get(x.id.removeprefix("release-")) for x in (state.live(model.Release) if targets else ()))
+    seen, effects = {r.workspace for r in rels if isinstance(r, Run) and r.workspace}, []
+    for t in targets:
+        if t.stream and f"release-{t.id}" not in state.subjects and t.workspace not in seen:
+            if t.workspace and (seen.add(t.workspace) or workspace_held(state, t.workspace)):
+                state = state.put(replace(state[t.id], released=False))
+            else:
+                state, one = release(state, event, t.id, t.stream)
+                effects += one
+    return state, effects
+
+
 def publish(state: State, event: Event, post: Post) -> Result:
     fresh = {"tries": min(post.tries, 1), "returned": ()} if not post.open else {}
     post = replace(post, wait=Wait(deadline=event.at + PUBLISH_LEASE), **fresh)
@@ -733,22 +764,22 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
             return settle(retried(state, event, run), run.lane, event)
         case _:
-            task, effects, kept = state[run.about], [], False
-            if task.open and not run_fenced(state, run):
-                if task.needs.get("yielded_run") == run.id:
+            task, effects, kept, retry = state[run.about], [], False, False
+            fence, yielded = task.needs.get("fence_seq", 0), task.needs.get("yielded_run") == run.id
+            if task.open and seq(run.id) >= fence:
+                if yielded:
                     clean = {k: v for k, v in task.needs.items() if k != "yielded_run"}
                     state, blocked = sync_waits(state.put(replace(task, wait=OWNER, needs=clean)))
                     if blocked:
                         state = deliver(state, task.lane, event, task.ask)
                         state, effects = settle(state, task.lane, event)
                 else:
-                    tried = [r.outcome for r in state.of(Run) if r.about == task.id and not run_fenced(state, r)].count(
-                        outcome
-                    )
-                    lost = outcome == "lost"
-                    kept = lost and host(run) == "remote"
+                    same = (r for r in state.of(Run) if r.about == task.id and seq(r.id) >= fence)
+                    tried = sum(r.outcome == outcome for r in same)
+                    lost, retry = outcome == "lost", tried == 1 and outcome in ("unstarted", "lost")
+                    kept = retry and lost and host(run) == "remote" and run.stream is not None
                     state = state.defect(f"host.lost:{host(run)}") if lost else state
-                    if tried == 1 and (outcome == "unstarted" or lost):
+                    if retry:
                         state = state.put(replace(task, wait=OWNER))
                     else:
                         state, effects = finish_task_run(state, event, task, run, outcome, text)
@@ -758,12 +789,9 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             if ls and outcome == "lost" and host(run) == "local" and "stop did not finish" in (text or ""):
                 state, told = notify_cleanup(state, event, lid)
                 effects += told
-            keep_ws = kept and not ls
-            if run.stream is None or not holds(run) or keep_ws:
-                if keep_ws or (run.stream is None and holds(run) and (run.workspace or run.host)):
-                    state = state.put(replace(state[run.id], released=False))
-                return state, [*effects, *more]
-            state, released = release(state, event, run.id, run.stream)
+            if (keep_ws := kept and not ls) or (run.stream is None and holds(run) and (run.workspace or run.host)):
+                state = state.put(replace(state[run.id], released=False))
+            state, released = (state, []) if keep_ws else release_runs(state, event, run, fence, not (retry or yielded))
             return state, [*effects, *more, *released]
 
 
@@ -1338,9 +1366,11 @@ def published(state: State, event: Event) -> Result:
 
 @on("host.released")
 def host_released(state: State, event: Event) -> Result:
-    rid = event.subject.removeprefix("release-")
+    rid, ok = event.subject.removeprefix("release-"), not bool(event.data.get("shared"))
     if isinstance(r := state.subjects.get(rid), Run):
-        state = state.put(replace(r, released=not bool(event.data.get("shared"))))
+        ws = (event.data.get("workspace") or r.workspace) if ok else None
+        sibs = (replace(s, released=True) for s in state.of(Run) if ws and s.workspace == ws and s.about == r.about)
+        state = state.put(*(s for s in sibs if not s.open), replace(r, released=ok))
     return state.drop(event.subject), []
 
 
