@@ -507,8 +507,7 @@ def fence_task(
         if close is not None
         else dict(wait=OWNER, outcome=None, why=None, after=task.after if after is None else after)
     )
-    base = {k: v for k, v in task.needs.items() if close is not None or k != "verdict"}
-    nt = replace(task, needs={**base, **dict(needs), "fence_seq": event.seq}, **kw)
+    nt = replace(task, needs={**task.needs, **dict(needs), "fence_seq": event.seq}, **kw)
     state = state.drop(*held).put(nt, *stopped) if held else state.put(nt, *stopped)
     return state, [Effect("run.stop", {"run": r.id}) for r in active]
 
@@ -560,16 +559,13 @@ def rework_or_fail(state: State, event: Event, node: Task, reason: str, failures
         return sync_waits(state)[0], effects
     state = state.put(replace(work, needs={**work.needs, "failures": failures, "history": hist}))
     if not work.needs.get("block_successors", True):
-        nn = {k: v for k, v in node.needs.items() if k != "verdict"}
-        return complete_task(state, event, replace(node, needs=nn), "advised", why=reason)
+        return complete_task(state, event, node, "advised", why=reason)
     state, ce = close_children(state, event, node, "rejected", reason)
     state, more = complete_task(state, event, node, "rejected", why=reason, wake=True)
     return state, [*ce, *more]
 
 
-def finish_task_run(
-    state: State, event: Event, task: Task, run: Run, outcome: str, text: str | None, data: Mapping[str, Any]
-) -> Result:
+def finish_task_run(state: State, event: Event, task: Task, run: Run, outcome: str, text: str | None) -> Result:
     from . import drive
 
     node, clean = task.needs.get("node"), (text or "").strip()
@@ -587,10 +583,8 @@ def finish_task_run(
                     d = f"review {outcome}: {body}" if body else f"reviewer {run.id} ended {outcome}"
                 fail = [{"id": "review", "kind": "review", "status": "error", "detail": d}]
                 return rework_or_fail(state, event, task, d, fail)
-            ok, summary, fails = drive.evaluate_verdict(task, data, text)
-            if ok:
-                return complete_task(state, event, replace(task, needs={**task.needs, "verdict": summary}), "ok")
-            return rework_or_fail(state, event, task, summary, fails)
+            ok, summary, fails = drive.evaluate_verdict(task, text)
+            return complete_task(state, event, task, "ok") if ok else rework_or_fail(state, event, task, summary, fails)
     ce: list[Effect] = []
     if outcome == "stopped" or (node == "work" and outcome != "ok"):
         state, ce = close_children(state, event, task, outcome, clean or f"{node or 'task'} {task.id} {outcome}")
@@ -731,7 +725,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     if tried == 1 and (outcome == "unstarted" or lost):
                         state = state.put(replace(task, wait=OWNER))
                     else:
-                        state, effects = finish_task_run(state, event, task, run, outcome, text, data)
+                        state, effects = finish_task_run(state, event, task, run, outcome, text)
             state, more = schedule(state, event)
             lid = lane_of_run(state, run)
             ls = lane_stopped(state, lid)
