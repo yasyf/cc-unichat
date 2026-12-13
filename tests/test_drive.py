@@ -6628,3 +6628,203 @@ async def test_pending_check_and_review_removal_honored_on_final_failure_and_unb
         if d.timer:
             d.timer.cancel()
         d.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_unstarted_check_bounded_retry_zero_rework_actionable_notice_and_replay_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run.effects, "HOME", tmp_path)
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    db = tmp_path / "log.db"
+    d = Daemon(Log(db), execs, now=lambda: 200.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 20, "job_caps": 20})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+
+        defn = {
+            "deliverable": "Unstarted checks never spend rework, pass, or fail a criterion",
+            "items": [
+                {
+                    "id": "blocked_item",
+                    "worker": "builder",
+                    "brief": "Work whose check never starts",
+                    "criteria": [{"text": "Lint passes", "check": "lint"}, {"text": "Review passes"}],
+                    "checks": [
+                        {"id": "lint", "command": "ruff check ."},
+                        {"id": "unit", "command": "pytest -q"},
+                    ],
+                    "max_rework": 2,
+                    "teardown": "td",
+                },
+                {"id": "succ_blocked", "worker": "rote", "brief": "After blocked_item", "after": ["blocked_item"]},
+                {"id": "td", "worker": "operator", "brief": "Cleanup blocked_item", "after": ["succ_blocked"]},
+                {
+                    "id": "advisory_item",
+                    "worker": "builder",
+                    "brief": "Advisory item with unstarted check",
+                    "criteria": [{"text": "Bench runs", "check": "bench"}],
+                    "checks": [{"id": "bench", "command": "echo bench"}],
+                    "max_rework": 0,
+                    "block_successors": False,
+                },
+                {"id": "succ_adv", "worker": "rote", "brief": "After advisory_item", "after": ["advisory_item"]},
+                {
+                    "id": "transient_item",
+                    "worker": "builder",
+                    "brief": "Transient unstarted check recovers on retry",
+                    "criteria": [{"text": "Smoke passes", "check": "smoke"}],
+                    "checks": [{"id": "smoke", "command": "echo smoke"}],
+                    "max_rework": 1,
+                },
+                {"id": "succ_trans", "worker": "rote", "brief": "After transient_item", "after": ["transient_item"]},
+                {
+                    "id": "genuine_fail",
+                    "worker": "builder",
+                    "brief": "Genuine check failure still reworks and rejects",
+                    "criteria": [{"text": "Tests pass", "check": "tests"}],
+                    "checks": [{"id": "tests", "command": "pytest"}],
+                    "max_rework": 1,
+                },
+                {"id": "succ_fail", "worker": "rote", "brief": "After genuine_fail", "after": ["genuine_fail"]},
+                {
+                    "id": "pending_fix",
+                    "worker": "builder",
+                    "brief": "Pending check edit flushes when unstarted exhausts",
+                    "criteria": [{"text": "Fixed check passes", "check": "chk"}],
+                    "checks": [{"id": "chk", "command": "echo bad"}],
+                    "max_rework": 2,
+                },
+                {"id": "succ_pend", "worker": "rote", "brief": "After pending_fix", "after": ["pending_fix"]},
+            ],
+        }
+        start_ev = d.submit("drive.started", "lane-a", {"drive": defn})
+        s = start_ev.seq
+        t = {
+            i: f"task-{s}.{i}"
+            for i in (
+                "blocked_item",
+                "succ_blocked",
+                "td",
+                "advisory_item",
+                "succ_adv",
+                "transient_item",
+                "succ_trans",
+                "genuine_fail",
+                "succ_fail",
+                "pending_fix",
+                "succ_pend",
+            )
+        }
+        for name in ("blocked_item", "advisory_item", "transient_item", "genuine_fail", "pending_fix"):
+            d.submit("run.ended", live_run(d.state, t[name]), {"outcome": "ok", "result": f"{name} done"})
+
+        # 1. Transient unstarted: 1st unstarted retries silently without rework; 2nd ok passes with 0 reworks.
+        tr_chk = f"{t['transient_item']}.check.smoke"
+        tr_r1 = live_run(d.state, tr_chk)
+        d.submit("run.ended", tr_r1, {"outcome": "unstarted", "result": "RuntimeError: transient 503"})
+        assert d.state[tr_chk].open and d.state["lane-a"].run is None
+        assert d.state[t["transient_item"]].needs["reworks"] == 0 and not d.state[t["transient_item"]].open
+        tr_r2 = live_run(d.state, tr_chk)
+        assert tr_r2 != tr_r1
+        d.submit("run.ended", tr_r2, {"outcome": "ok", "result": "smoke ok"})
+        assert d.state[tr_chk].outcome == "ok" and d.state[t["transient_item"]].needs["reworks"] == 0
+        assert any(r.about == t["succ_trans"] for r in d.state.live(Run))
+
+        # 2. Persistent unstarted on blocked_item: bounded retry (1 retry), then closes unstarted with 0 rework,
+        #    neither passes nor fails criterion, closes trailing children, triggers teardown, wakes coordinator.
+        b_c1, b_c2, b_rev = (
+            f"{t['blocked_item']}.check.lint",
+            f"{t['blocked_item']}.check.unit",
+            f"{t['blocked_item']}.review",
+        )
+        b_r1 = live_run(d.state, b_c1)
+        d.submit("run.ended", b_r1, {"outcome": "unstarted", "result": "RuntimeError: keys push exited 1"})
+        assert d.state[b_c1].open and d.state[t["blocked_item"]].needs["reworks"] == 0
+        assert d.state["lane-a"].run is None
+        b_r2 = live_run(d.state, b_c1)
+        assert b_r2 != b_r1
+        d.submit("run.ended", b_r2, {"outcome": "unstarted", "result": "RuntimeError: keys push exited 1"})
+        end_ev = d.log.events([d.state.seq])[0]
+        assert d.state[t["blocked_item"]].outcome == "ok" and not d.state[t["blocked_item"]].open
+        assert d.state[t["blocked_item"]].needs["reworks"] == 0
+        assert "failures" not in d.state[t["blocked_item"]].needs and "history" not in d.state[t["blocked_item"]].needs
+        assert d.state[b_c1].outcome == "unstarted" and "keys push exited 1" in (d.state[b_c1].why or "")
+        assert d.state[b_c2].outcome == "unstarted" and d.state[b_rev].outcome == "unstarted"
+        assert not any(r.about == t["succ_blocked"] for r in d.state.of(Run))
+        assert hosts.blocked_by(d.state, d.state[t["succ_blocked"]]) == {b_rev: "unstarted"}
+        assert any(r.about == t["td"] for r in d.state.live(Run))
+        owner_run = d.state["lane-a"].run
+        assert owner_run is not None
+        notice = run.returned(d.state, end_ev)
+        assert notice["task"] == b_c1 and notice["outcome"] == "unstarted"
+        assert notice["check_unstarted"]["work"] == t["blocked_item"]
+        assert notice["check_unstarted"]["check"] == "lint" and notice["check_unstarted"]["reworks"] == 0
+        assert "ccu drive revise" in notice["check_unstarted"]["action"]
+        owner_prompt = json.loads(
+            run.prompt(d.state, {"run": owner_run, "about": "lane-a", "role": "owner", "events": [end_ev.seq]}).decode()
+        )
+        assert owner_prompt["events"][0]["check_unstarted"] == notice["check_unstarted"]
+        d.submit("run.ended", owner_run, {"outcome": "ok"})
+
+        # 3. Advisory item (block_successors=False) STILL never passes/advises on unstarted!
+        a_chk = f"{t['advisory_item']}.check.bench"
+        d.submit("run.ended", live_run(d.state, a_chk), {"outcome": "unstarted", "result": "no box"})
+        d.submit("run.ended", live_run(d.state, a_chk), {"outcome": "unstarted", "result": "no box"})
+        assert d.state[a_chk].outcome == "unstarted" and d.state[t["advisory_item"]].needs["reworks"] == 0
+        assert not any(r.about == t["succ_adv"] for r in d.state.of(Run))
+        assert hosts.blocked_by(d.state, d.state[t["succ_adv"]]) == {a_chk: "unstarted"}
+        assert d.state["lane-a"].run is not None
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+
+        # Coordinator recovers advisory_item via drive.revised without re-running work!
+        d.submit(
+            "drive.revised",
+            "lane-a",
+            {"revise": {"items": [{"id": "advisory_item", "checks": [{"id": "bench", "command": "echo bench-v2"}]}]}},
+        )
+        assert not d.state[t["advisory_item"]].open and d.state[t["advisory_item"]].needs["reworks"] == 0
+        assert d.state[a_chk].open and d.state[a_chk].needs["command"] == "echo bench-v2"
+        d.submit("run.ended", live_run(d.state, a_chk), {"outcome": "ok", "result": "bench-v2 ok"})
+        assert any(r.about == t["succ_adv"] for r in d.state.live(Run))
+
+        # 4. Pending check edit on pending_fix flushes when attempt 2 ends unstarted!
+        p_chk = f"{t['pending_fix']}.check.chk"
+        d.submit("run.ended", live_run(d.state, p_chk), {"outcome": "unstarted", "result": "boom 1"})
+        p_r2 = live_run(d.state, p_chk)
+        d.submit(
+            "drive.revised",
+            "lane-a",
+            {"revise": {"items": [{"id": "pending_fix", "checks": [{"id": "chk", "command": "echo good"}]}]}},
+        )
+        assert "pending" in d.state[t["pending_fix"]].needs
+        d.submit("run.ended", p_r2, {"outcome": "unstarted", "result": "boom 2"})
+        assert d.state[p_chk].open and d.state[p_chk].needs["command"] == "echo good"
+        assert d.state[t["pending_fix"]].needs["reworks"] == 0
+        d.submit("run.ended", live_run(d.state, p_chk), {"outcome": "ok", "result": "good ok"})
+        assert any(r.about == t["succ_pend"] for r in d.state.live(Run))
+
+        # 5. Genuine check failure still reworks and then rejects identically to before.
+        g_chk = f"{t['genuine_fail']}.check.tests"
+        d.submit("run.ended", live_run(d.state, g_chk), {"outcome": "failed", "result": "AssertionError"})
+        assert d.state[t["genuine_fail"]].open and d.state[t["genuine_fail"]].needs["reworks"] == 1
+        d.submit("run.ended", live_run(d.state, t["genuine_fail"]), {"outcome": "ok", "result": "retry 1"})
+        d.submit("run.ended", live_run(d.state, g_chk), {"outcome": "failed", "result": "AssertionError again"})
+        assert d.state[g_chk].outcome == "rejected" and not any(r.about == t["succ_fail"] for r in d.state.of(Run))
+
+        assert d.state.defects == {}
+        assert dangling(d.state) == [] and stalled(d.state) == []
+        assert Log(db).replay() == d.state
+        assert Log(db).replay(rebuild=True) == d.state
+    finally:
+        for tk in list(d.running):
+            tk.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
