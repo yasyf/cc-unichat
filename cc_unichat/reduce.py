@@ -292,7 +292,7 @@ def replace_card(
     state = state.put(dec := replace(dec, doc=doc))
     ch, all_cards = decision_channel(state.subjects, dec), decision_cards(state.subjects, dec)
     cards, keep = [p for p in all_cards if same_surface(p, ch)], root_card(state.subjects, dec, ch)
-    if keep is None and not any(p.ref and post_channel(p) == ch for p in cards):
+    if (keep is None or not (keep.ref or keep.open)) and not any(p.ref and post_channel(p) == ch for p in cards):
         folded_roots = [
             p
             for p in state.of(Post)
@@ -304,7 +304,7 @@ def replace_card(
             and is_root(p)
             and post_channel(p) == ch
         ]
-        keep = max(folded_roots, key=post_key, default=None)
+        keep = max(folded_roots, key=post_key, default=keep)
     src = keep or max(cards, key=post_key, default=None)
     body = card_doc(src, doc, prev) if status and src else doc
     raw = post_id or f"post-{event.seq}"
