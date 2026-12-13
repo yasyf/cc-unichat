@@ -103,6 +103,10 @@ def work_gate(work: Task) -> str:
     return kids[-1] if kids else work.id
 
 
+def yield_deps(subjects: Mapping[str, Subject], task: Task) -> tuple[str, ...]:
+    return tuple(d for d in task.after if isinstance(s := subjects.get(d), Task) and s.needs.get("for") == task.id)
+
+
 def ask_works(subjects: Mapping[str, Subject], ask_id: str) -> list[Task]:
     ws = [t for t in subjects.values() if isinstance(t, Task) and t.ask == ask_id and t.needs.get("node") == "work"]
     return sorted(ws, key=lambda t: (t.needs.get("order", 0), seq(t.id), t.id))
@@ -335,13 +339,17 @@ def compile_drive(
             extra[td_wid] = tuple(dict.fromkeys([*extra[td_wid], og]))
             td_owners.setdefault(td, []).append(og)
 
+    graph = {
+        k: tuple(dict.fromkeys((*v, *(yield_deps(subs, t) if isinstance(t := subs.get(k), Task) else ()))))
+        for k, v in extra.items()
+    }
     for sp in specs:
         sp["deps"] = extra[sp["work_id"]]
         if owners := td_owners.get(sp["id"]):
             sp["task"]["needs"]["always_after"] = [
                 d for d in sp["deps"] if any(reduce.has_cycle(subs, og, (d,), extra) for og in owners)
             ]
-        if reduce.has_cycle(subs, sp["work_id"], sp["deps"], extra):
+        if reduce.has_cycle(subs, sp["work_id"], graph[sp["work_id"]], graph):
             chk(False, sp["id"], f"cycle {sp['id']!r}", "cycle")
     if issues:
         raise DriveError(issues)
@@ -468,14 +476,17 @@ def pack_item(sp: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def next_work(cur: Task, sp: Mapping[str, Any], started: bool, wait: Any = None) -> Task:
+def next_work(
+    cur: Task, sp: Mapping[str, Any], started: bool, subjects: Mapping[str, Subject], *, rewait: bool = False
+) -> Task:
     rt = {k: cur.needs[k] for k in RUNTIME_NEEDS if k in cur.needs}
     new_n = dict(sp["task"]["needs"])
     if started:
         kept = {k: v for k, v in cur.needs.items() if k not in MUTABLE_NEEDS}
         kept |= {k: new_n[k] for k in MUTABLE_NEEDS if k in new_n}
         return replace(cur, priority=sp["task"]["priority"], needs=kept | rt)
-    w, after = cur.wait if wait is None else wait, tuple(sp.get("deps", ()))
+    after = tuple(dict.fromkeys((*sp.get("deps", ()), *yield_deps(subjects, cur))))
+    w = (until(*after) if after else OWNER) if rewait else cur.wait
     return replace(cur, wait=w, after=after, **{**sp["task"], "needs": new_n | rt})
 
 
@@ -602,7 +613,8 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
         if iid in started:
             bad = ["worker" if k == "role" else k for k in TASK_IMMUTABLE if getattr(work, k) != tf[k]]
             bad += [k for k in NEEDS_IMMUTABLE if work.needs.get(k) != nn.get(k)]
-            if {gmap.get(d, d) for d in work.after} != set(sp["deps"]) or {
+            yd = set(yield_deps(subjects, work))
+            if {gmap.get(d, d) for d in work.after if d not in yd} != set(sp["deps"]) or {
                 gmap.get(d, d) for d in work.needs.get("always_after") or ()
             } != set(nn.get("always_after") or ()):
                 bad.append("after")
@@ -610,7 +622,7 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
                 bad.append("needs")
             chk(not bad, iid, f"started item {iid!r} cannot edit {', '.join(sorted(bad))}", "started")
         old_kids, old_g = work_kids(work), work_gate(work)
-        updated = next_work(work, sp, iid in started)
+        updated = next_work(work, sp, iid in started, subjects)
         ns, _, dirty, new_g = sync_nodes(base_state.put(updated), NO_EVENT, updated, sp, compiled["limits"])
         if dirty or new_g != old_g:
             desc = hosts.reachable((old_g,), lambda u: by_dep.get(u, ())) - {old_g, *old_kids}
@@ -667,8 +679,8 @@ def apply_plans(state: State, event: Event, doc: Mapping[str, Any], *, fencing: 
                     effects += e1
         for sp in dp.get("items", ()):
             iid, wid, deps = sp["id"], sp["work_id"], tuple(sp.get("deps", ()))
-            w = until(*deps) if deps else OWNER
             if (cur := state.subjects.get(wid)) is None:
+                w = until(*deps) if deps else OWNER
                 kw = dict(id=wid, wait=w, ask=aid, lane=lane.id, rank=lane.rank, after=deps)
                 updated = Task(**kw, **{**sp["task"], "needs": dict(sp["task"]["needs"])})
             else:
@@ -676,7 +688,7 @@ def apply_plans(state: State, event: Event, doc: Mapping[str, Any], *, fencing: 
                     held := [r.id for r in state.live(Run) if r.about == wid and r.held and r.role != "judge"]
                 ):
                     state = state.drop(*held)
-                updated = next_work(cur, sp, iid in started, w)
+                updated = next_work(cur, sp, iid in started, state.subjects, rewait=True)
             state, e1, _, _ = sync_nodes(
                 state.put(updated), event, updated, sp, limits, fencing=fencing and cur is not None
             )
