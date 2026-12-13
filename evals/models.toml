@@ -19,6 +19,12 @@ cli = "claude"
 model = "fable"
 effort = "xhigh"
 
+[configs.fable-high]
+name = "fable-high"
+cli = "claude"
+model = "fable"
+effort = "high"
+
 [configs.opus-xhigh]
 name = "opus-xhigh"
 cli = "claude"
