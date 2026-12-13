@@ -367,7 +367,7 @@ async def test_a_change_pushes_exactly_once_and_an_idle_stream_sends_nothing(tmp
     assert first["view"]["queue"] == [] and first["history"] == []
     daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
     pushed = await frames(reader)
-    assert list(pushed["view"]["asks"]) == ["ask-1"] and pushed["moments"][0]["kind"] == "owner.said"
+    assert "view" not in pushed and pushed["changed"] == ["ask-1"] and pushed["moments"][0]["kind"] == "owner.said"
     daemon.submit("reacted", "C1/1.0", {"emoji": "eyes"})
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(frames(reader), 0.3)
@@ -570,8 +570,9 @@ async def test_a_slow_client_holds_one_pending_projection_that_carries_every_mom
     for n in range(3):
         daemon.submit("owner.said", f"C1/{n}.0", {"text": f"ask {n}", "channel": "C1"})
     [pending] = channel.streams.values()
-    assert pending["seq"] == 3 and list(pending["view"]["asks"]) == ["ask-1", "ask-2", "ask-3"]
+    assert pending["seq"] == 3 and pending["changed"] == {"ask-1", "ask-2", "ask-3"}
     pushed = await frames(reader)
+    assert "view" not in pushed and pushed["changed"] == ["ask-1", "ask-2", "ask-3"]
     assert [m["text"] for m in pushed["moments"]] == ["ask 0", "ask 1", "ask 2"]
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(frames(reader), 0.3)
@@ -3359,7 +3360,9 @@ async def test_late_undo_before_timer_callback_fires_deadline_first_and_keeps_an
 
 
 @pytest.mark.anyio
-async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(tmp_path: Path) -> None:
+async def test_stream_sends_only_changed_ids_and_sync_fetches_without_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     now = 1_700_000_000.0
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
     daemon.submit("owner.said", "C1/1.0", {"text": "first ask", "channel": "C1"})
@@ -3374,50 +3377,81 @@ async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(tmp_path
     ask2 = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", ask2, {"question": "route", "lane": "lane-b", "channel": "C1"})
 
+    assert not hasattr(web, "fingerprints") and not hasattr(web, "diff_view")
     channel = web.Web(daemon)
     server, reader, writer = await opened(channel)
+    port = server.sockets[0].getsockname()[1]
+
+    async def post_sync(ids: list[str], slices: list[str], token: str | None = None) -> tuple[bytes, dict]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        body = json.dumps({"ids": ids, "slices": slices}).encode()
+        hdr = "" if token is None else f"X-Ccu-Token: {token}\r\n"
+        w.write(
+            f"POST /api/sync HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        raw = await r.read()
+        w.close()
+        head, _, payload = raw.partition(b"\r\n\r\n")
+        return head.split(b"\r\n")[0], json.loads(payload)
+
     try:
         first = await frames(reader)
         assert set(first["view"]) == set(web.project(daemon.state, now))
 
+        real_project, real_page = web.project, daemon.log.page
+        calls = {"project": 0, "history": 0}
+
+        def counted_project(*a: Any, **kw: Any) -> dict[str, Any]:
+            calls["project"] += 1
+            return real_project(*a, **kw)
+
+        def counted_page(*a: Any, **kw: Any) -> list[Event]:
+            calls["history"] += 1
+            return real_page(*a, **kw)
+
+        monkeypatch.setattr(web, "project", counted_project)
+        monkeypatch.setattr(daemon.log, "page", counted_page)
+
+        st_403, body_403 = await post_sync([r1], [], token=None)
+        assert st_403 == b"HTTP/1.1 403 Forbidden" and body_403["error"] == web.FORBIDDEN
+
         daemon.submit("run.alive", r1, {"progress": "Read: cc_unichat/web.py"})
         second = await frames(reader)
-        unchanged = {
-            "nav",
-            "keys",
-            "band",
-            "queue",
-            "projects",
-            "priorities",
-            "lanes",
-            "decisions",
-            "changes",
-            "repos",
-            "cost",
-            "listed",
-            "zone",
-            "citations",
-            "links",
-        }
-        assert set(second["view"]).isdisjoint(unchanged)
-        assert list(second["view"]["runs"]) == [r1] and r2 not in second["view"]["runs"]
-        assert list(second["view"]["tasks"]) == [t1] and t2 not in second["view"]["tasks"]
-        assert "cost" not in second["view"].get("pages", {})
+        assert "view" not in second
+        assert set(second["changed"]) == {r1, t1, ask1, "page-lane-a"}
+        assert {"lane-a", "lane-b", "cost", ask2, r2, t2}.isdisjoint(second["changed"])
+        assert calls == {"project": 0, "history": 0}
+
+        st_ok, sync2 = await post_sync(second["changed"], [], token=channel.token)
+        assert st_ok == b"HTTP/1.1 200 OK"
+        assert set(sync2["view"]) == {"runs", "tasks", "asks", "pages"}
+        assert list(sync2["view"]["runs"]) == [r1] and r2 not in sync2["view"]["runs"]
+        assert list(sync2["view"]["tasks"]) == [t1] and t2 not in sync2["view"]["tasks"]
+        assert list(sync2["view"]["pages"]) == ["page-lane-a"] and "cost" not in sync2["view"]["pages"]
+        assert calls == {"project": 0, "history": 0}
 
         daemon.submit("run.alive", r1, {"progress": "Edit: cc_unichat/web.py"})
         daemon.submit("run.alive", r2, {"progress": "Bash: git status"})
         merged = await frames(reader)
-        assert set(merged["view"]["runs"]) == {r1, r2}
-        assert set(merged["view"]["tasks"]) == {t1, t2}
-        assert set(merged["view"]).isdisjoint(unchanged)
+        assert "view" not in merged and set(merged["changed"]) == {r1, r2, t1, t2, ask1, "page-lane-a"}
+        st_ok, sync3 = await post_sync(merged["changed"], [], token=channel.token)
+        assert st_ok == b"HTTP/1.1 200 OK"
+        assert set(sync3["view"]["runs"]) == {r1, r2} and set(sync3["view"]["tasks"]) == {t1, t2}
+        assert calls == {"project": 0, "history": 0}
 
         daemon.submit("say", ask2, {"doc": {"blocks": [{"kind": "text", "text": "done"}]}, "done": True})
         post = f"post-{daemon.state.seq}"
         daemon.submit("judge.answered", post, {"question": "post"})
         daemon.submit("post.published", post, {"ref": "C1/2.0", "drawn": "d"})
         closed = await frames(reader)
-        assert closed["view"]["asks"][ask2] is None and ask1 not in closed["view"]["asks"]
+        assert "view" not in closed and {ask2, "lane-b", "cost"} <= set(closed["changed"])
+        st_ok, sync4 = await post_sync(closed["changed"], ["lanes", "queue", "cost"], token=channel.token)
+        assert st_ok == b"HTTP/1.1 200 OK"
+        assert sync4["view"]["asks"][ask2] is None and ask1 not in sync4["view"]["asks"]
+        assert calls == {"project": 0, "history": 0}
 
+        monkeypatch.setattr(web, "project", real_project)
         site = (web.SITE / "app.js").read_text()
         plain = "function plainLabel" + site.split("function plainLabel", 1)[1].split("\nconst money", 1)[0]
         body = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
@@ -3442,7 +3476,7 @@ async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(tmp_path
             ]
         )
         payload = {
-            "messages": [first, second, merged, closed],
+            "messages": [first, sync2, sync3, sync4],
             "full": web.project(daemon.state, now),
             "r1": r1,
             "r2": r2,
@@ -3502,12 +3536,12 @@ async def test_stream_gzip_decodes_frame_by_frame(tmp_path: Path) -> None:
         daemon.submit("owner.said", "C1/1.0", {"text": "first", "channel": "C1"})
         ask1 = f"ask-{daemon.state.seq}"
         wire2, frame2 = await next_frame()
-        assert wire2 and "nav" not in frame2["view"] and list(frame2["view"]["asks"]) == [ask1]
+        assert wire2 and "view" not in frame2 and frame2["changed"] == [ask1]
 
         daemon.submit("owner.said", "C1/2.0", {"text": "second", "channel": "C1"})
         ask2 = f"ask-{daemon.state.seq}"
         wire3, frame3 = await next_frame()
-        assert wire3 and "nav" not in frame3["view"] and list(frame3["view"]["asks"]) == [ask2]
+        assert wire3 and "view" not in frame3 and frame3["changed"] == [ask2]
     finally:
         writer.close()
         server.close()
@@ -4855,7 +4889,7 @@ def test_site_post_titles_and_progress_word_clip() -> None:
             "      ],",
             "    },",
             "    'ask-same': {",
-            '      id: \'ask-same\', title: "A heartbeat tracks the run; it doesn\'t renew a host lease",',
+            "      id: 'ask-same', title: \"A heartbeat tracks the run; it doesn't renew a host lease\",",
             "      status: 'done', open: true, tasks: [], changes: [], decisions: [], on: [],",
             "      posts: [",
             "        { id: 'post-same', at: 1030, doc: {",
@@ -4964,14 +4998,12 @@ def test_site_post_titles_and_progress_word_clip() -> None:
         {"kind": "text", "text": "\nOutro"},
     ]
     assert '<p class="post-title">Started tracing heartbeat and host lease code</p>' in got["askHtml"]
-    assert (
-        got["askHtml"].index('<p class="post-title">Started tracing heartbeat and host lease code</p>')
-        < got["askHtml"].index('data-doc="post-post-old"')
-    )
+    assert got["askHtml"].index('<p class="post-title">Started tracing heartbeat and host lease code</p>') < got[
+        "askHtml"
+    ].index('data-doc="post-post-old"')
     assert '<p class="post-title">Restart claims a fresh host instead</p>' in got["askHtml"]
-    assert (
-        got["askHtml"].index('<p class="post-title">Restart claims a fresh host instead</p>')
-        < got["askHtml"].index('data-doc="thread-post-thread"')
+    assert got["askHtml"].index('<p class="post-title">Restart claims a fresh host instead</p>') < got["askHtml"].index(
+        'data-doc="thread-post-thread"'
     )
     assert "post-title" not in got["sameHtml"] and headline not in got["sameHtml"]
     assert 'data-doc="post-post-same"' in got["sameHtml"]
