@@ -66,7 +66,7 @@ Ready work runs deepest in the graph first: a finished item's check or review, o
 A check is a job. Its `command` runs under `bash -lc` and its exit status is the grade.
 
 - Code hands the check its item's result as a file; `$CCU_RESULT` holds the path. A research worker's result is the text of its final reply, so the brief asks for the artifact as the whole result.
-- When the worker ran in a checkout, on this machine or on a box, the check's tree is the item's `repo` at the commit that checkout ended on; code pushes that commit when the worker did not. An `implement` worker runs on a Cursor cloud VM, and its commit does not reach its check yet, so that check runs at the repository's default head. It ends with a branch and head sha and opens no pull request; a `rote` item after it opens one.
+- When the worker ran in a checkout, on this machine or on a box, the check's tree is the item's `repo` at the commit that checkout ended on; code pushes that commit when the worker did not. An `implement` worker runs on a Cursor cloud VM and pushes one branch; its check and its review run at that branch's tip. It opens no pull request; a `rote` item after it opens one.
 - On `box`, the default, the command runs on a fresh machine with the `repo` fetched. On `local` it runs on the daemon's machine in the daemon user's login shell, which suits a check that only reads the result. A `local` job or check with a `repo` needs that repository configured as a local clone, and `check` refuses the definition otherwise.
 - The last 32,000 characters of output go back to the worker as the failure, so print what is wrong.
 
