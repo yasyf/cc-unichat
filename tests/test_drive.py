@@ -7069,6 +7069,428 @@ async def test_only_drive_work_items_record_and_push_head(tmp_path: Path, monkey
 
 
 @pytest.mark.anyio
+async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    home = tmp_path / "home"
+    home.mkdir()
+    Log(home / "log.db").db.close()
+    (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run.effects, "HOME", home)
+    monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "KEYS", {})
+    for k, v in (
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@t"),
+        ("GIT_COMMITTER_NAME", "t"),
+        ("GIT_COMMITTER_EMAIL", "t@t"),
+    ):
+        monkeypatch.setenv(k, v)
+
+    def git(*argv: str) -> str:
+        r = subprocess.run(
+            [real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip()
+
+    bare, pusher = tmp_path / "demo.git", tmp_path / "pusher"
+    git("init", "-q", "--bare", "-b", "main", str(bare))
+    git("clone", "-q", str(bare), str(pusher))
+    (pusher / "marker.txt").write_text("base\n")
+    git("-C", str(pusher), "add", "marker.txt")
+    git("-C", str(pusher), "commit", "-q", "-m", "initial")
+    git("-C", str(pusher), "push", "-q", "origin", "main")
+    main1 = git("-C", str(pusher), "rev-parse", "HEAD")
+
+    box_home_file = tmp_path / "box-home.txt"
+    capture = tmp_path / "cap"
+    capture.mkdir()
+    fake_remote = tmp_path / "fake-cc-remote"
+    fake_remote.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['pool', 'claim']:\n"
+        "    print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
+        "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']:\n"
+        "    pass\n"
+        "elif args[:1] == ['step']:\n"
+        "    cmd = args[args.index('--') + 1 :]\n"
+        "    if cmd[:2] == ['uv', 'tool']:\n"
+        "        raise SystemExit(0)\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
+        f"    env['HOME'] = open({json.dumps(str(box_home_file))}).read().strip()\n"
+        "    env['GIT_CONFIG_NOSYSTEM'] = '1'\n"
+        "    env['GIT_CONFIG_COUNT'] = '1'\n"
+        f"    env['GIT_CONFIG_KEY_0'] = 'url.file://{bare}.insteadOf'\n"
+        "    env['GIT_CONFIG_VALUE_0'] = 'https://github.com/o/demo'\n"
+        "    if cmd[0] == 'python3': cmd[0] = sys.executable\n"
+        "    raise SystemExit(subprocess.call(cmd, env=env))\n"
+    )
+    fake_remote.chmod(0o755)
+    monkeypatch.setattr(run, "remote", lambda *verb: [str(fake_remote), *verb])
+
+    def set_box_home(name: str, *, clone_rel: str | None = None) -> Path:
+        bh = tmp_path / f"box-{name}"
+        bh.mkdir()
+        if clone_rel is not None:
+            dest = bh / clone_rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            git("clone", "-q", str(bare), str(dest))
+        box_home_file.write_text(str(bh))
+        return bh
+
+    async def wait_exit(stream: Path, r: Run) -> tuple[str, dict[str, Any]]:
+        for _ in range(400):
+            info = run.inspect_stream(stream)
+            if info[3] is not None:
+                done = run.ended_from(r, info, stream)
+                assert done is not None
+                return done[0], done[2]
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"run {r.id} did not exit in time")
+
+    async def run_box_work(
+        eid: str,
+        worker_py: str,
+        *,
+        role: str = "builder",
+        repo_name: str | None = "o/demo",
+        check_cmd: str = "true",
+    ) -> tuple[Story, str, str, Path, dict[str, Any]]:
+        monkeypatch.setattr(run, "command", lambda *a, **kw: ([sys.executable, "-c", worker_py], b""))
+        item: dict[str, Any] = {
+            "id": "w",
+            "worker": role,
+            "brief": "Do box work",
+            "checks": [{"id": "c", "command": check_cmd, "host": "box"}],
+        }
+        if repo_name is not None:
+            item["repo"] = repo_name
+        st = setup_lane_story()
+        st("drive.started", "lane-a", drive={"deliverable": "Box head handoff", "items": [item]})
+        s = st.state.seq
+        wid, cid = f"task-{s}.w", f"task-{s}.w.check.c"
+        run_id = live_run(st.state, wid)
+        eff = Effect("run.start", {"run": run_id, "role": role, "about": wid, "lane": "lane-a"})
+        kind, _, started = await run.start(eid, eff, st.state)
+        assert kind == "run.started"
+        stream = Path(started["stream"])
+        ek, data = await wait_exit(stream, st.state[run_id])
+        assert ek == "run.ended"
+        return st, wid, cid, stream, data
+
+    def commit_worker(rel: str, content: str, *, push_ref: str | None = None, reply: str = "box reply") -> str:
+        push = (
+            f"subprocess.run([g, '-C', str(d), 'push', '-q', 'origin', 'HEAD:{push_ref}'], check=True); "
+            if push_ref
+            else ""
+        )
+        return (
+            "import json, os, pathlib, subprocess; "
+            f"g = {json.dumps(real_git)}; "
+            f"d = pathlib.Path(os.environ['HOME']) / {json.dumps(rel)}; "
+            f"(d / 'marker.txt').write_text({json.dumps(content)}); "
+            "subprocess.run([g, '-C', str(d), 'add', 'marker.txt'], check=True); "
+            "subprocess.run([g, '-C', str(d), 'commit', '-q', '-m', 'box-commit'], check=True); "
+            f"{push}"
+            f"print(json.dumps({{'type': 'result', 'subtype': 'success', 'is_error': False, 'result': {reply!r}}}), "
+            "flush=True)"
+        )
+
+    probe_cmd = (
+        "python3 -c 'import os, pathlib, subprocess; "
+        'p = pathlib.Path(os.environ["CCU_RESULT"]); '
+        f"d = pathlib.Path({json.dumps(str(capture))}); "
+        '(d / "chk.res").write_text(p.read_text()); '
+        'hd = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(); '
+        '(d / "chk.head").write_text(hd); '
+        '(d / "chk.marker").write_text(pathlib.Path("marker.txt").read_text().strip())\''
+    )
+
+    bh_baked = set_box_home("baked", clone_rel="baked")
+    baked_hosts = run.PROFILES["hosts"] | {"box_checkout": "~/baked", "box_repo": "o/demo"}
+    monkeypatch.setitem(run.PROFILES, "hosts", baked_hosts)
+    st, wid, cid, stream, data = await run_box_work(
+        "bx-unpushed",
+        commit_worker("baked", "box-worker-commit\n", reply="box deliverable"),
+        check_cmd=probe_cmd,
+    )
+    worker_sha = git("-C", str(bh_baked / "baked"), "rev-parse", "HEAD")
+    assert data["outcome"] == "ok" and worker_sha != main1 and data["head"] == worker_sha
+    assert git("-C", str(bare), "rev-parse", "refs/heads/ccu/bx-unpushed") == worker_sha
+
+    async def never() -> None:
+        await asyncio.Future()
+
+    raw = stream.read_bytes()
+    before_exit = raw.rindex(b'{"type":"ccu.exit"')
+    for off in (0, before_exit):
+        with stream.open("rb") as fh:
+            ak, _, adata = await run.appended(fh, st.state[live_run(st.state, wid)], off, never)
+        assert ak == "run.ended" and adata["head"] == worker_sha
+
+    (pusher / "marker.txt").write_text("main-moved\n")
+    git("-C", str(pusher), "commit", "-q", "-am", "advance main")
+    git("-C", str(pusher), "push", "-q", "origin", "main")
+    main2 = git("-C", str(pusher), "rev-parse", "HEAD")
+
+    st("run.ended", live_run(st.state, wid), outcome="ok", result="box deliverable", head=worker_sha)
+    set_box_home("check", clone_rel="baked")
+    chk_run = live_run(st.state, cid)
+    chk_eff = Effect("run.start", {"run": chk_run, "role": hosts.JOB, "about": cid, "lane": "lane-a"})
+    ck, _, cstart = await run.start("bx-chk", chk_eff, st.state)
+    assert ck == "run.started"
+    ek, edata = await wait_exit(Path(cstart["stream"]), st.state[chk_run])
+    assert ek == "run.ended" and edata["outcome"] == "ok"
+    assert (capture / "chk.head").read_text() == worker_sha
+    assert (capture / "chk.marker").read_text() == "box-worker-commit"
+    assert (capture / "chk.res").read_text() == "box deliverable"
+
+    bh_rote = set_box_home("rote", clone_rel="box/demo")
+    other_hosts = run.PROFILES["hosts"] | {"box_checkout": "~/other", "box_repo": "o/other"}
+    monkeypatch.setitem(run.PROFILES, "hosts", other_hosts)
+    _, _, _, _, rote_data = await run_box_work(
+        "bx-rote",
+        commit_worker("box/demo", "rote-commit\n"),
+        role="rote",
+        repo_name="o/demo",
+    )
+    rote_sha = git("-C", str(bh_rote / "box" / "demo"), "rev-parse", "HEAD")
+    assert rote_data["outcome"] == "ok" and rote_sha != main2 and rote_data["head"] == rote_sha
+    assert git("-C", str(bare), "rev-parse", "refs/heads/ccu/bx-rote") == rote_sha
+
+    set_box_home("nocommit", clone_rel="baked")
+    monkeypatch.setitem(run.PROFILES, "hosts", baked_hosts)
+    noop_py = "import json; print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'ok'}))"
+    _, _, _, _, nc_data = await run_box_work("bx-nocommit", noop_py)
+    assert nc_data["outcome"] == "ok" and nc_data["head"] == main2
+    assert subprocess.run([real_git, "-C", str(bare), "rev-parse", "refs/heads/ccu/bx-nocommit"]).returncode != 0
+
+    bh_pushed = set_box_home("pushed", clone_rel="baked")
+    _, _, _, _, pushed_data = await run_box_work(
+        "bx-pushed",
+        commit_worker("baked", "already-pushed\n", push_ref="refs/heads/already-pushed"),
+    )
+    pushed_sha = git("-C", str(bh_pushed / "baked"), "rev-parse", "HEAD")
+    assert pushed_data["outcome"] == "ok" and pushed_data["head"] == pushed_sha
+    assert git("-C", str(bare), "rev-parse", "refs/heads/already-pushed") == pushed_sha
+    assert subprocess.run([real_git, "-C", str(bare), "rev-parse", "refs/heads/ccu/bx-pushed"]).returncode != 0
+
+    set_box_home("nocheckout")
+    monkeypatch.setitem(run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_checkout": "", "box_repo": ""})
+    prose_py = (
+        "import json; print(json.dumps({'type':'result','subtype':'success','is_error':False,"
+        f"'result': 'Head SHA: {worker_sha}'}}))"
+    )
+    _, _, _, _, nh_data = await run_box_work("bx-nohead", prose_py, repo_name=None)
+    assert nh_data["outcome"] == "ok" and "head" not in nh_data
+
+    set_box_home("silent", clone_rel="baked")
+    monkeypatch.setitem(run.PROFILES, "hosts", baked_hosts)
+    silent_py = "import sys; print('launch boom', file=sys.stderr); sys.exit(1)"
+    _, _, _, _, sil_data = await run_box_work("bx-silent", silent_py)
+    assert sil_data["outcome"] == "unstarted" and "head" not in sil_data
+    assert subprocess.run([real_git, "-C", str(bare), "rev-parse", "refs/heads/ccu/bx-silent"]).returncode != 0
+
+
+@pytest.mark.anyio
+async def test_only_box_drive_work_items_record_and_push_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    home = tmp_path / "home"
+    home.mkdir()
+    Log(home / "log.db").db.close()
+    (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run.effects, "HOME", home)
+    monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "KEYS", {})
+    for k, v in (
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@t"),
+        ("GIT_COMMITTER_NAME", "t"),
+        ("GIT_COMMITTER_EMAIL", "t@t"),
+    ):
+        monkeypatch.setenv(k, v)
+
+    def git(*argv: str) -> str:
+        r = subprocess.run(
+            [real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip()
+
+    bare, pusher = tmp_path / "demo.git", tmp_path / "pusher"
+    git("init", "-q", "--bare", "-b", "main", str(bare))
+    git("clone", "-q", str(bare), str(pusher))
+    (pusher / "marker.txt").write_text("base\n")
+    git("-C", str(pusher), "add", "marker.txt")
+    git("-C", str(pusher), "commit", "-q", "-m", "initial")
+    git("-C", str(pusher), "push", "-q", "origin", "main")
+    main1 = git("-C", str(pusher), "rev-parse", "HEAD")
+
+    box_home_file = tmp_path / "box-home.txt"
+    sha_file = tmp_path / "committed.sha"
+    fake_remote = tmp_path / "fake-cc-remote"
+    fake_remote.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['pool', 'claim']:\n"
+        "    print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
+        "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']:\n"
+        "    pass\n"
+        "elif args[:1] == ['step']:\n"
+        "    cmd = args[args.index('--') + 1 :]\n"
+        "    if cmd[:2] == ['uv', 'tool']:\n"
+        "        raise SystemExit(0)\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
+        f"    env['HOME'] = open({json.dumps(str(box_home_file))}).read().strip()\n"
+        "    env['GIT_CONFIG_NOSYSTEM'] = '1'\n"
+        "    if cmd[0] == 'python3': cmd[0] = sys.executable\n"
+        "    raise SystemExit(subprocess.call(cmd, env=env))\n"
+    )
+    fake_remote.chmod(0o755)
+    monkeypatch.setattr(run, "remote", lambda *verb: [str(fake_remote), *verb])
+    baked_hosts = run.PROFILES["hosts"] | {"box_checkout": "~/baked", "box_repo": "o/demo"}
+    monkeypatch.setitem(run.PROFILES, "hosts", baked_hosts)
+
+    commit_py = (
+        "import json, os, pathlib, subprocess; "
+        f"g = {json.dumps(real_git)}; "
+        "d = pathlib.Path(os.environ['HOME']) / 'baked'; "
+        "(d / 'marker.txt').write_text(f\"box-{os.environ['CCU_RUN']}\\n\"); "
+        "subprocess.run([g, '-C', str(d), 'add', 'marker.txt'], check=True); "
+        "subprocess.run([g, '-C', str(d), 'commit', '-q', '-m', 'box-local'], check=True); "
+        "sha = subprocess.check_output([g, '-C', str(d), 'rev-parse', 'HEAD'], text=True).strip(); "
+        f"pathlib.Path({json.dumps(str(sha_file))}).write_text(sha); "
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'ok'}), flush=True)"
+    )
+    monkeypatch.setattr(run, "command", lambda *a, **kw: ([sys.executable, "-c", commit_py], b""))
+
+    def fresh_box(name: str) -> Path:
+        bh = tmp_path / f"box-{name}"
+        bh.mkdir()
+        git("clone", "-q", str(bare), str(bh / "baked"))
+        box_home_file.write_text(str(bh))
+        return bh
+
+    async def start_and_wait(eid: str, state: State, role: str, task_id: str) -> tuple[dict[str, Any], str]:
+        sha_file.unlink(missing_ok=True)
+        run_id = live_run(state, task_id)
+        eff = Effect("run.start", {"run": run_id, "role": role, "about": task_id, "lane": "lane-a"})
+        kind, _, started = await run.start(eid, eff, state)
+        assert kind == "run.started"
+        stream = Path(started["stream"])
+        for _ in range(400):
+            info = run.inspect_stream(stream)
+            if info[3] is not None:
+                done = run.ended_from(state[run_id], info, stream)
+                assert done is not None
+                return done[2], sha_file.read_text().strip() if sha_file.is_file() else ""
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"run {run_id} did not exit in time")
+
+    fresh_box("ord")
+    ord_story = setup_lane_story()
+    ord_story("lane.asked", "lane-a", text="Commit on box")
+    ask_id = f"ask-{ord_story.state.seq}"
+    ord_story("run.ended", ord_story.state["lane-a"].run, outcome="ok")
+    ord_story("task", ask_id, brief="Commit on box and do not push", role="builder", repo="o/demo")
+    ord_tid = f"task-{ord_story.state.seq}"
+    ord_data, ord_sha = await start_and_wait("box-ord", ord_story.state, "builder", ord_tid)
+    assert ord_data["outcome"] == "ok" and ord_sha != main1 and "head" not in ord_data
+    assert git("-C", str(bare), "for-each-ref", "--format=%(refname)").splitlines() == ["refs/heads/main"]
+    assert subprocess.run([real_git, "-C", str(bare), "cat-file", "-e", ord_sha]).returncode != 0
+
+    bh_job = fresh_box("job")
+    job_cmd = "echo job-local > marker.txt && git add marker.txt && git commit -q -m job-local"
+    job_task = Task(
+        id="task-job",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="Plain box job",
+        role=hosts.JOB,
+        repo="o/demo",
+        needs={"command": job_cmd, "host": "box"},
+    )
+    job_run = Run(id="run-job", wait=OWNER, role=hosts.JOB, about="task-job", lane="lane-a")
+    job_eff = Effect("run.start", {"run": "run-job", "role": hosts.JOB, "about": "task-job", "lane": "lane-a"})
+    job_state = State().put(job_task, job_run)
+    jk, _, jstart = await run.start("box-job", job_eff, job_state)
+    assert jk == "run.started"
+    for _ in range(400):
+        jinfo = run.inspect_stream(Path(jstart["stream"]))
+        if jinfo[3] is not None:
+            jdone = run.ended_from(job_run, jinfo, Path(jstart["stream"]))
+            assert jdone is not None and jdone[2]["outcome"] == "ok" and "head" not in jdone[2]
+            break
+        await asyncio.sleep(0.02)
+    else:
+        raise AssertionError("box job did not exit in time")
+    job_sha = git("-C", str(bh_job / "baked"), "rev-parse", "HEAD")
+    assert job_sha != main1
+    assert git("-C", str(bare), "for-each-ref", "--format=%(refname)").splitlines() == ["refs/heads/main"]
+    assert subprocess.run([real_git, "-C", str(bare), "cat-file", "-e", job_sha]).returncode != 0
+
+    fresh_box("work")
+    drv_story = setup_lane_story()
+    drv_story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Verify box head publication scope",
+            "items": [
+                {
+                    "id": "w",
+                    "worker": "builder",
+                    "repo": "o/demo",
+                    "brief": "Make a box commit",
+                    "verify": "builder",
+                    "checks": [{"id": "c1", "command": "true"}],
+                }
+            ],
+        },
+    )
+    s = drv_story.state.seq
+    wid, cid, rid = f"task-{s}.w", f"task-{s}.w.check.c1", f"task-{s}.w.review"
+    wrk_data, wrk_sha = await start_and_wait("box-work", drv_story.state, "builder", wid)
+    assert wrk_data["outcome"] == "ok" and wrk_sha != main1 and wrk_data["head"] == wrk_sha
+    assert git("-C", str(bare), "rev-parse", "refs/heads/ccu/box-work") == wrk_sha
+
+    drv_story("run.ended", live_run(drv_story.state, wid), outcome="ok", result="done", head=wrk_sha)
+    drv_story("run.ended", live_run(drv_story.state, cid), outcome="ok", result="ok")
+    fresh_box("rev")
+    rev_data, rev_sha = await start_and_wait("box-rev", drv_story.state, "builder", rid)
+    assert rev_data["outcome"] == "ok" and rev_sha != main1 and "head" not in rev_data
+    assert sorted(git("-C", str(bare), "for-each-ref", "--format=%(refname)").splitlines()) == [
+        "refs/heads/ccu/box-work",
+        "refs/heads/main",
+    ]
+    assert subprocess.run([real_git, "-C", str(bare), "cat-file", "-e", rev_sha]).returncode != 0
+
+
+@pytest.mark.anyio
 async def test_detach_cleans_up_checkout_before_exit_marker_and_preserves_exit_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
