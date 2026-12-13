@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from . import doc, reduce
-from .effects import executor
+from .effects import HOME, executor
 from .hosts import PROFILES
 from .model import OWNER, Decision, Effect, Event, Post, Run, State, Subject, Task, Undo, Wait
 from .reduce import HANDLERS, RULES, WAKE, Result, addressed, deliver, fold_posts, on, publish, redraw, settle, withdraw
@@ -64,6 +64,7 @@ CHANGE_ID = re.compile(rf"{PR_REPO}#[1-9]\d*(?:\.[1-9]\d*)?")
 REPORT_KEYS = ("run", "head", "port_of", "lead", "staging", "stored", "ready", "why", "past_queue")
 PR_HINT = "expected owner/repo#number or https://github.com/owner/repo/pull/number"
 MERGES: dict[str, str] = {}
+NO_CLONE = f"{{}} has no clone under [repos] in {HOME}/config.toml; use --host box"
 
 
 def change_id(ref: str) -> str:

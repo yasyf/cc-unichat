@@ -28,7 +28,7 @@ from typing import Any, BinaryIO
 import httpx
 
 from . import codex, config, context, effects, hosts, reduce, spend
-from .changes import CHANGE_ID, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
+from .changes import CHANGE_ID, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
@@ -673,15 +673,11 @@ async def start_job(
             trees: list[Path] = []
             env = await inherited_env({"CCU_RUN": data["run"]}, verify=not gate.exists())
             if task.repo and not gate.exists():
-                target = REPOS.get(task.repo)
-                if not (target and target.clone):
-                    raise RuntimeError(f"{task.repo} has no local clone configured for --host local")
-                trees = [await checkout(id, target.clone, target.name, ref)]
-            elif ref and not task.repo:
-                raise ValueError("--ref with --host local requires --repo")
-            head = {"type": "ccu.start", "host": "local"}
+                if not (clone := repo(task.repo).clone):
+                    raise RuntimeError(NO_CLONE.format(task.repo))
+                trees = [await checkout(id, clone, task.repo, ref)]
             if not gate.exists():
-                stream.write_text(json.dumps(head) + "\n")
+                stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
             pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
         if not head:
