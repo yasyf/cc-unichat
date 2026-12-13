@@ -279,14 +279,8 @@ def compile_drive(
         for nid in (wid, *want_kids):
             if (ex := subs.get(nid)) is not None:
                 nk = "review" if nid == f"{wid}.review" else "check"
-                ok = (
-                    ex is lw
-                    if nid == wid
-                    else lw is not None
-                    and isinstance(ex, Task)
-                    and ex.needs.get("work") == wid
-                    and ex.needs.get("node") == nk
-                )
+                own = isinstance(ex, Task) and (ex.needs.get("work"), ex.needs.get("node")) == (wid, nk)
+                ok = lw is not None and (ex is lw if nid == wid else own)
                 chk(ok, iid, f"generated task id {nid!r} collides with existing subject", "collision")
         spec = {k: walk(e[k]) for k in e if k in SPEC_KEYS and (kname is not None or e[k] is not None)}
         cmd = eff.get("command") if role == JOB else None

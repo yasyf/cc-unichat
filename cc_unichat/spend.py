@@ -10,20 +10,7 @@ from zoneinfo import ZoneInfo
 
 from . import reduce
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import (
-    META,
-    PROFILES,
-    blocked_by,
-    capped,
-    generations,
-    holds,
-    local,
-    queued,
-    runnable,
-    running,
-    seq,
-    task_order,
-)
+from .hosts import META, PROFILES, capped, generations, holds, local, queued, runnable, running, seq, task_order
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, HANDLERS, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
@@ -344,7 +331,7 @@ def age(started: float | None, at: float) -> str:
 
 
 def live(state: State, at: float) -> str:
-    from . import pages
+    from . import hosts, pages
 
     def ref(id: str) -> str:
         return s.change if isinstance(s := state.subjects.get(id), Approval | PastQueue) else id
@@ -375,7 +362,7 @@ def live(state: State, at: float) -> str:
     blocked = [
         f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
         for t in sorted(state.live(Task), key=lambda t: seq(t.id))
-        if (blk := blocked_by(state, t))
+        if (blk := hosts.blocked_by(state, t))
     ]
     cards = []
     for d in sorted(state.live(Decision), key=lambda d: (d.lane, d.id)):
