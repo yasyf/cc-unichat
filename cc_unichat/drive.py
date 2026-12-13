@@ -138,11 +138,17 @@ def evaluate_verdict(review_task: Task, body: str | None) -> tuple[bool, str, li
         return bad("missing_evidence", f"invalid verdict {v.get('verdict')!r}")
     raw = v.get("reasons")
     reasons = [s for r in raw if (s := text(r))] if isinstance(raw, list) else []
-    if v["verdict"] == "fail":
-        if not reasons:
+    failed = v.get("failed")
+    if failed is not None:
+        if not isinstance(failed, Mapping) or not all(text(k) and text(d) for k, d in failed.items()):
+            return bad("missing_evidence", f"invalid failed criteria for {crit}: {failed!r}")
+    if v["verdict"] == "fail" or failed:
+        rows = [(k.strip(), d.strip()) for k, d in failed.items()] if failed else [("review", r) for r in reasons]
+        if not rows:
             return bad("failed", "review failed without reasons")
-        fails = [{"id": "review", "kind": "review", "status": "failed", "detail": r} for r in reasons]
-        return False, "; ".join(reasons)[:500], fails
+        fails = [{"id": cid, "kind": "review", "status": "failed", "detail": r} for cid, r in rows]
+        summary = "; ".join(r if cid == "review" else f"{cid}: {r}" for cid, r in rows)
+        return False, summary[:500], fails
     if not isinstance(raw, list) or not raw or len(reasons) != len(raw) or not all(substantive(r) for r in reasons):
         detail = f"thin or missing reasons for {crit}: {raw!r}" if raw is not None else f"missing reasons for {crit}"
         return bad("missing_evidence", detail)
@@ -381,9 +387,10 @@ def sync_nodes(
         crit = [dict(c) for c in rev["criteria"]]
         lines = [f"- {c['id']}: {c['text']}" for c in crit]
         head = f"Review {item} against criteria:\n" + "\n".join(lines) if lines else f"Review {item} result and checks."
-        fmt = 'End with one ```json:ccu-verdict block: {"verdict": "pass"|"fail", "reasons": ["<concrete evidence>"]}.'
+        extra = ', "failed": {"<failed id>": "<reason>"}' if crit else ""
+        fmt = f'```json:ccu-verdict block: {{"verdict": "pass"|"fail", "reasons": ["<concrete evidence>"]{extra}}}.'
         rx = dict(node="review", criteria=crit, fp=rev["fp"]) | wlim | ({"ref": r} if (r := rev.get("ref")) else {})
-        desired.append((f"{work.id}.review", rev["role"], f"{head}\n\n{fmt}", rev.get("repo"), rx))
+        desired.append((f"{work.id}.review", rev["role"], f"{head}\n\nEnd with one {fmt}", rev.get("repo"), rx))
 
     children, steps, dirty, prev = [nid for nid, *_ in desired], [], False, work.id
     for nid, role, brief, repo, ex in desired:
