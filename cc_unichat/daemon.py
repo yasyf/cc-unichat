@@ -11,7 +11,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, drive, hosts, picture, prcard, reduce, spend
+from . import changes, clock, context, doc, drive, hosts, pages, picture, prcard, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -228,6 +228,10 @@ class Daemon:
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
+        if stale := {id for id, effect in self.log.pending() if pages.stale(self.state, effect)}:
+            self.log.drop(*stale)
+            for task in [t for t in self.running if t.get_name() in stale]:
+                task.cancel()
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()

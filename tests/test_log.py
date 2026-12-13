@@ -119,7 +119,7 @@ def test_a_failed_append_rolls_back_so_the_next_append_takes_its_place(
     with pytest.raises(RuntimeError):
         events.append(State(), 1.0, "owner.said", "C1/1.0", {"text": "lost", "channel": "C1"})
     monkeypatch.undo()
-    assert log.read_state(events.db) is None
+    assert log.load_state(events.db)[0] is None
     state, _ = events.append(State(), 2.0, "owner.said", "C1/2.0", {"text": "ship it", "channel": "C1"})
     assert state.seq == 1
     assert [(e.seq, e.subject) for e in Log(tmp_path / "log.db").events()] == [(1, "C1/2.0")]
@@ -253,11 +253,11 @@ def test_first_start_without_subjects_table_folds_once_and_persists_state_and_se
         raw.execute("drop table state")
 
     migrated = Log(db_path)
-    assert log.read_state(migrated.db) is None
+    assert log.load_state(migrated.db)[0] is None
     loaded = run.replay_remembering_sent(migrated)
     assert loaded == state
     assert run.SENT == expected_sent
-    assert log.read_state(migrated.db) == state
+    assert log.load_state(migrated.db)[0] == state
 
     # A subsequent start reads the persisted table and never invokes reduce.
     monkeypatch.setattr(log, "reduce", lambda *a: (_ for _ in ()).throw(AssertionError("replayed past seq")))
@@ -298,7 +298,7 @@ def test_startup_replays_only_events_after_persisted_seq(tmp_path: Path, monkeyp
     for ev in reopened.events():
         full, _ = real_reduce(full, ev)
     assert caught_up == full
-    assert log.read_state(reopened.db) == full
+    assert log.load_state(reopened.db)[0] == full
 
 
 def test_unknown_fields_are_dropped_and_missing_fields_take_dataclass_defaults(tmp_path: Path) -> None:
@@ -582,7 +582,7 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
     events.db.execute("begin immediate")
     with events.db:
         events.persist(State(), target, {}, full=True)
-    loaded = log.read_state(Log(db_path).db)
+    loaded = log.load_state(Log(db_path).db)[0]
     assert loaded == target
     assert all(type(loaded[s.id]) is type(s) for s in samples)
 
@@ -871,7 +871,7 @@ async def test_saved_state_schema_detects_field_type_changes_and_keeps_saved_fie
     with monkeypatch.context() as mp:
         mp.setattr(log, "kinds", lambda cls=Subject: base_kinds | {"Task": TypedTask})
         with pytest.raises(StateError, match=r"Task\.rank.*'int'.*'str'"):
-            log.read_state(Log(db_path).db)
+            log.load_state(Log(db_path).db)[0]
 
     # Adding a defaulted field or changing a field's type by renaming it keeps saved state without refolding,
     # and refreshing the persisted schema keeps previously saved fields too.
@@ -931,7 +931,7 @@ async def test_saved_state_schema_detects_field_type_changes_and_keeps_saved_fie
     with monkeypatch.context() as mp:
         mp.setattr(log, "kinds", lambda cls=Subject: base_kinds | {"Task": ReusedTask})
         with pytest.raises(StateError, match=r"Task\.group.*'str \| None'.*'int \| None'"):
-            log.read_state(Log(db_path).db)
+            log.load_state(Log(db_path).db)[0]
 
 
 def test_migrate_hook_converts_changed_field_on_load_without_refolding(
@@ -1210,7 +1210,7 @@ def test_tail_fold_error_refuses_to_start_naming_event_seq(tmp_path: Path, monke
     assert len(err_lines) == 1 and "seq 4" in err_lines[0] and "Traceback" not in result.stderr
 
     # Saved state on disk was not discarded or rewritten.
-    assert log.read_state(Log(db_path).db) == state
+    assert log.load_state(Log(db_path).db)[0] == state
 
     # Deliberate operator rebuild still fails if reduce raises, and succeeds once reduce works.
     with pytest.raises(RuntimeError, match="tail fold boom"):
@@ -1249,7 +1249,7 @@ def test_loaded_subject_order_matches_live_order_after_many_rewrites(tmp_path: P
     state, _ = events.append(state, 50001.0, "post.published", first_post, {"ref": ref1, "drawn": "final"})
 
     live_order = list(state.subjects)
-    loaded = log.read_state(Log(db_path).db)
+    loaded = log.load_state(Log(db_path).db)[0]
     replayed = Log(db_path).replay()
     folded = fold(Log(db_path))
     assert loaded is not None
@@ -1307,7 +1307,7 @@ def test_fold_is_pure_and_rebuild_rewrites_saved_state(tmp_path: Path, monkeypat
     rebuilt = Log(db_path).replay(rebuild=True)
     assert rebuilt == folded
     assert not any(k.startswith("state.load:") for k in rebuilt.defects)
-    assert log.read_state(Log(db_path).db) == rebuilt
+    assert log.load_state(Log(db_path).db)[0] == rebuilt
     assert "lane-a" in Log(db_path).sent()
 
 
@@ -1343,7 +1343,7 @@ def test_plain_dicts_colliding_with_tags_round_trip_through_sqlite(
     ping = {"kind": "report", "text": "ping", "seq": 1, "to": ["lane-a"]}
     state, _ = events.append(state, 8.0, "cci.record", "cci:ccu", ping)
 
-    loaded = log.read_state(Log(db_path).db)
+    loaded = log.load_state(Log(db_path).db)[0]
     assert loaded == state
     assert loaded["task-4"].needs == {"~t": [1, 2]} and type(loaded["task-4"].needs) is dict
     assert loaded["task-5"].needs == {"~s": [{}]} and type(loaded["task-5"].needs) is dict
@@ -1387,7 +1387,7 @@ def test_dropped_budget_flags_in_saved_state_and_old_events_load_and_fold_cleanl
     raw = json.loads(events.db.execute("select data from subjects where id = ?", (BUDGET,)).fetchone()[0])
     events.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw | old_flags), BUDGET))
 
-    loaded = log.read_state(Log(db_path).db)
+    loaded = log.load_state(Log(db_path).db)[0]
     assert loaded == state
     assert all(not hasattr(loaded[BUDGET], flag) for flag in dropped)
 
@@ -1464,7 +1464,7 @@ def test_dropped_lane_canvas_fields_and_historical_canvas_events_load_replay_and
     )
     events.db.close()
 
-    loaded = log.read_state(Log(db_path).db)
+    loaded = log.load_state(Log(db_path).db)[0]
     assert loaded == state
     assert not hasattr(loaded["lane-a"], "canvas") and not hasattr(loaded["lane-a"], "canvassing")
     assert loaded["page-lane-a"].title == "Ship it" and loaded["dec-5"].open and loaded["post-5"].ref

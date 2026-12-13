@@ -13,7 +13,7 @@ from cc_unichat import changes, cli, context, pages, run, slack, web
 from cc_unichat.changes import Change, Repo
 from cc_unichat.cli import main
 from cc_unichat.daemon import Daemon
-from cc_unichat.log import Log, read_state
+from cc_unichat.log import Log, load_state
 from cc_unichat.model import OWNER, Ask, Run, State
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.cases import QUESTION
@@ -267,7 +267,7 @@ def test_saved_state_loads_legacy_rows_and_roundtrips_new_deliverable_fields(tmp
     log.db.close()
 
     reopened = Log(tmp_path / "log.db")
-    loaded = read_state(reopened.db)
+    loaded = load_state(reopened.db)[0]
     assert loaded is not None
     assert loaded["ask-1"].deliverable == "Ship spikes"
     assert (loaded[f"task-{state.seq}"].advances, loaded[f"task-{state.seq}"].pick) == ("bench", "A vs B")

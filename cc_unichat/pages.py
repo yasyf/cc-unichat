@@ -406,8 +406,7 @@ def made(state: State, event: Event) -> Result:
     state, effects = publish(state, event, link(state, event, page)) if old is None else redraw(state, event, id)
     it = (json.dumps(b, sort_keys=True) for b in prior)
     trim = 0 < len(blocks) < len(prior) and all(json.dumps(b, sort_keys=True) in it for b in blocks)
-    eff = Effect("rewrite", {"post": id, "doc": page.doc, "edit": event.seq})
-    rw = [] if id.startswith("page-dec-") or trim else [eff]
+    rw = [] if id[:9] == "page-dec-" or trim else [Effect("rewrite", {"post": id, "doc": page.doc, "edit": event.seq})]
     return state, [*effects, Effect("judge", {"question": "advice", "about": id}), *rw]
 
 
@@ -428,8 +427,8 @@ RULES["page"] = lambda s, _, d: (
 def rewritten(state: State, event: Event) -> Result:
     if not isinstance(p := state.subjects.get(event.subject), Page):
         return core["post.rewritten"](state, event)
-    n, w, edit = event.data.get("doc"), event.data.get("was"), event.data.get("edit")
-    if "edit" in event.data and (type(edit) is not int or not p.edit or edit != p.edit):
+    n, w = event.data.get("doc"), event.data.get("was")
+    if "edit" in event.data and stale(state, Effect("rewrite", {**event.data, "post": p.id})):
         return state, []
     if p.doc != w or not (isinstance(n, Mapping) and set(n) == set(w) and isinstance(bs := n["blocks"], list | tuple)):
         return state, []
@@ -444,6 +443,11 @@ def rewritten(state: State, event: Event) -> Result:
             updated = replace(p, title=n["title"], blocks=tuple(n["blocks"]), head=h, edit=event.seq)
             return redraw(state.put(updated), event, p.id)
     return state, []
+
+
+def stale(state: State, effect: Effect) -> bool:
+    p, edit = state.subjects.get(effect.data["post"]) if effect.kind == "rewrite" else None, effect.data.get("edit")
+    return isinstance(p, Page) and (type(edit) is not int or not p.edit or edit != p.edit)
 
 
 @on("lane.configured")

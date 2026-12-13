@@ -128,10 +128,6 @@ def load_state(
     return State(MappingProxyType(subjects), seq, MappingProxyType(defects)), saved, current, moved
 
 
-def read_state(db: sqlite3.Connection) -> State | None:
-    return load_state(db)[0]
-
-
 def owned(state: State, effects: Sequence[Effect]) -> dict[str, tuple[str, State]]:
     return {
         e.data["about"]: (e.data["run"], state) for e in effects if e.kind == "run.start" and e.data["role"] == "owner"
