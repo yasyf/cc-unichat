@@ -6950,6 +6950,125 @@ async def test_check_result_handoff_ccu_result_and_worker_exit_commit_on_local_a
 
 
 @pytest.mark.anyio
+async def test_only_drive_work_items_record_and_push_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    home = tmp_path / "home"
+    home.mkdir()
+    Log(home / "log.db").db.close()
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run.effects, "HOME", home)
+    monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+    for k, v in (
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@t"),
+        ("GIT_COMMITTER_NAME", "t"),
+        ("GIT_COMMITTER_EMAIL", "t@t"),
+    ):
+        monkeypatch.setenv(k, v)
+
+    def git(*argv: str) -> str:
+        r = subprocess.run(
+            [real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip()
+
+    bare, pusher, clone = tmp_path / "demo.git", tmp_path / "pusher", tmp_path / "clone"
+    git("init", "-q", "--bare", "-b", "main", str(bare))
+    git("clone", "-q", str(bare), str(pusher))
+    (pusher / "marker.txt").write_text("base\n")
+    git("-C", str(pusher), "add", "marker.txt")
+    git("-C", str(pusher), "commit", "-q", "-m", "initial")
+    git("-C", str(pusher), "push", "-q", "origin", "main")
+    main1 = git("-C", str(pusher), "rev-parse", "HEAD")
+    git("clone", "-q", str(bare), str(clone))
+    monkeypatch.setitem(run.REPOS, "o/demo", changes.Repo("o/demo", {}, clone))
+
+    sha_file = tmp_path / "committed.sha"
+    commit_py = (
+        "import json, os, pathlib, subprocess; "
+        f"g = {json.dumps(real_git)}; "
+        "pathlib.Path('marker.txt').write_text(f\"local-{os.environ['CCU_RUN']}\\n\"); "
+        "subprocess.run([g, 'add', 'marker.txt'], check=True); "
+        "subprocess.run([g, 'commit', '-q', '-m', 'local'], check=True); "
+        "sha = subprocess.check_output([g, 'rev-parse', 'HEAD'], text=True).strip(); "
+        f"pathlib.Path({json.dumps(str(sha_file))}).write_text(sha); "
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'ok'}), flush=True)"
+    )
+    monkeypatch.setattr(run, "command", lambda *a, **kw: ([sys.executable, "-c", commit_py], b""))
+
+    async def start_and_wait(eid: str, state: State, role: str, task_id: str) -> tuple[dict[str, Any], str]:
+        sha_file.unlink(missing_ok=True)
+        run_id = live_run(state, task_id)
+        eff = Effect("run.start", {"run": run_id, "role": role, "about": task_id, "lane": "lane-a"})
+        kind, _, started = await run.start(eid, eff, state)
+        assert kind == "run.started"
+        stream = Path(started["stream"])
+        for _ in range(400):
+            info = run.inspect_stream(stream)
+            if info[3] is not None:
+                done = run.ended_from(state[run_id], info, stream)
+                assert done is not None
+                return done[2], sha_file.read_text().strip()
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"run {run_id} did not exit in time")
+
+    ord_story = setup_lane_story()
+    ord_story("lane.asked", "lane-a", text="Commit locally")
+    ask_id = f"ask-{ord_story.state.seq}"
+    ord_story("run.ended", ord_story.state["lane-a"].run, outcome="ok")
+    ord_story("task", ask_id, brief="Commit locally and do not push", role="operator", repo="o/demo")
+    ord_tid = f"task-{ord_story.state.seq}"
+    ord_data, ord_sha = await start_and_wait("ord-task", ord_story.state, "operator", ord_tid)
+    assert ord_data["outcome"] == "ok" and ord_sha != main1 and "head" not in ord_data
+    assert git("-C", str(bare), "for-each-ref", "--format=%(refname)").splitlines() == ["refs/heads/main"]
+    assert subprocess.run([real_git, "-C", str(bare), "cat-file", "-e", ord_sha]).returncode != 0
+    assert not (home / "checkouts" / "ord-task").exists()
+
+    drv_story = setup_lane_story()
+    drv_story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Verify head publication scope",
+            "items": [
+                {
+                    "id": "w",
+                    "worker": "operator",
+                    "repo": "o/demo",
+                    "brief": "Make a commit",
+                    "verify": True,
+                    "checks": [{"id": "c1", "command": "true"}],
+                }
+            ],
+        },
+    )
+    s = drv_story.state.seq
+    wid, cid, rid = f"task-{s}.w", f"task-{s}.w.check.c1", f"task-{s}.w.review"
+    wrk_data, wrk_sha = await start_and_wait("drv-work", drv_story.state, "operator", wid)
+    assert wrk_data["outcome"] == "ok" and wrk_sha != main1 and wrk_data["head"] == wrk_sha
+    assert git("-C", str(bare), "rev-parse", "refs/heads/ccu/drv-work") == wrk_sha
+
+    drv_story("run.ended", live_run(drv_story.state, wid), outcome="ok", result="done", head=wrk_sha)
+    drv_story("run.ended", live_run(drv_story.state, cid), outcome="ok", result="ok")
+    rev_data, rev_sha = await start_and_wait("drv-rev", drv_story.state, "review", rid)
+    assert rev_data["outcome"] == "ok" and rev_sha != main1 and "head" not in rev_data
+    assert sorted(git("-C", str(bare), "for-each-ref", "--format=%(refname)").splitlines()) == [
+        "refs/heads/ccu/drv-work",
+        "refs/heads/main",
+    ]
+    assert subprocess.run([real_git, "-C", str(bare), "cat-file", "-e", rev_sha]).returncode != 0
+
+
+@pytest.mark.anyio
 async def test_detach_cleans_up_checkout_before_exit_marker_and_preserves_exit_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
