@@ -19,7 +19,7 @@ class Defect(Subject):
 
 
 def clusters(state: State) -> list[Defect]:
-    return [d for d in state.of(Defect) if d.signatures and not d.open]
+    return [d for d in state.tracked(Defect) if d.signatures and not d.open]
 
 
 def count(state: State, defect: Defect) -> int:
@@ -48,9 +48,9 @@ def earn(state: State, event: Event, defect: Defect) -> Result:
 
 
 def tallied(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
-    kept = {s for d in state.of(Defect) for i, s in enumerate(d.signatures) if not i or s.startswith(REPORTED)}
-    strays = {s for d in state.of(Defect) for s in d.signatures} - kept
-    for d in [d for d in state.of(Defect) if strays.intersection(d.signatures)]:
+    kept = {s for d in state.tracked(Defect) for i, s in enumerate(d.signatures) if not i or s.startswith(REPORTED)}
+    strays = {s for d in state.tracked(Defect) for s in d.signatures} - kept
+    for d in [d for d in state.tracked(Defect) if strays.intersection(d.signatures)]:
         trimmed = replace(d, signatures=tuple(s for s in d.signatures if s not in strays))
         state = state.put(replace(trimmed, tasked=min(d.tasked, count(state, trimmed))))
     for n, signature in enumerate(s for s in state.defects if s not in kept):
