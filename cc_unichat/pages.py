@@ -181,7 +181,6 @@ def runs_by(state: State) -> dict[str, list[Run]]:
 
 
 def produced(state: State) -> dict[str, list[dict[str, Any]]]:
-    """What each run made, keyed by run id: its context records and the pull requests it reported."""
     out: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for x in (x for x in [*state.of(Record), *state.of(Change)] if x.run):
         u = f"https://github.com/{x.repo}/blob/{x.commit}/{x.path}" if isinstance(x, Record) and x.commit else None
@@ -324,7 +323,6 @@ def installed() -> bool:
 
 
 async def install() -> None:
-    """Install cc-ui into ccu's state dir, where a package reinstall never reaches, at site/package.json's pin."""
     if installed():
         return
     MODULES.parent.mkdir(parents=True, exist_ok=True)
@@ -362,7 +360,6 @@ def schema_for(path: Path) -> Draft202012Validator:
 
 
 def check(raw: Mapping[str, Any]) -> None:
-    """Refuse a page document that neither cc-ui nor this drive's own kinds can draw, naming the first problem."""
     if not (isinstance(raw, Mapping) and isinstance(raw.get("title"), str) and raw["title"].strip()):
         raise doc.DocError('a page is {"title": ..., "blocks": [...]} with at least one block')
     doc.check_options(raw)
@@ -540,7 +537,6 @@ def rows(
     made: Mapping[str, Sequence[dict[str, Any]]],
     posts: Mapping[str, Sequence[Post]] | None = None,
 ) -> dict[str, Any]:
-    """What a cc-ui block draws live: its `items`, or every task, decision and PR under its `scope`, as they stand."""
     if block["kind"] == "cost":
         cost = summary(state, at)
         lanes = {id: lane_name(state, id) for id in cost["by"]["lane"] if id != "unknown"}
@@ -688,7 +684,6 @@ def deliverable_blocks(state: State, about: Lane) -> list[dict[str, Any]]:
 
 
 def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any, Any] | None = None) -> dict[str, Any]:
-    """A page drawn from live state: its blocks with every bound subject read as it stands now."""
     if id == COST:
         return {
             "id": COST,
@@ -767,7 +762,6 @@ def withdrawn(state: State, page: Page, posts: Mapping[str, Sequence[Post]] | No
 
 
 def listed(state: State, at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None) -> list[dict[str, Any]]:
-    """Every page, newest first, for the dashboard's Pages section and its filters."""
     out = []
     for p in sorted((p for p in state.of(Page) if not withdrawn(state, p, posts)), key=lambda p: -p.at):
         s = state.subjects.get(p.id.removeprefix("page-") if p.id.startswith("page-dec-") else p.about)

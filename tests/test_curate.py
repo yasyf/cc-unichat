@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+from click.testing import CliRunner
+
 from cc_unichat import changes, cli, curate, meta, pages, reduce, spend
 from cc_unichat.curate import AFTER_SECONDS, LEASE, Curation
-from cc_unichat.daemon import refusal
+from cc_unichat.daemon import Daemon, refusal
 from cc_unichat.doc import Doc, Visual
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Run, Wait
+from cc_unichat.log import Log
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Run, State, Wait
 from cc_unichat.slack import Drawn, Slack, View, folded, layout
 from cc_unichat.slack import uncovered as slack_uncovered
 from cc_unichat.spend import BUDGET, DEFAULT
@@ -471,8 +476,8 @@ async def unused(*_: str) -> dict[str, str]:
 
 def test_ccu_curate_reaches_the_daemon_only_for_the_runs_own_lane() -> None:
     story = threaded()
-    post = said(story, "Tests are running")
-    request = {"kind": "curated", "subject": "lane-a", "data": {"run": None, "fold": [post]}}
+    post, later = said(story, "Tests are running"), said(story, "Tests passed")
+    request = {"kind": "curated", "subject": "lane-a", "data": {"run": None, "fold": [post], "covers": {post: later}}}
     assert refusal(story.state, request, local=True) is None
     state = story.state.put(Run(id="run-a", wait=Wait(deadline=1.0), role="owner", about="ask-2", lane="lane-a"))
     other = {**request, "subject": "lane-b", "data": {**request["data"], "run": "run-a"}}
@@ -1622,3 +1627,156 @@ def test_open_decision_fold_guard_with_multiple_decisions_and_decision_pages() -
     ]
     assert story.state[both].cover == plain and story.state[both2].cover == plain
     assert not story.state[c1].folded and not story.state[c2].folded
+
+
+@pytest.mark.anyio
+async def test_cli_curate_refuses_three_silent_noops_and_keeps_valid_paths_working(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+
+    story = threaded()
+    t1 = said(story, "thread A first", to=THREAD)
+    story.at += 1
+    t2 = said(story, "thread A second", to=THREAD)
+    story.at += 1
+    t3 = said(story, "thread A third", to=THREAD)
+    story.at += 1
+    other_thread = "https://acme.slack.com/archives/C1/p1700000000000500"
+    story("owner.said", other_thread, text="second thread", channel="C1")
+    other_ask = f"ask-{story.state.seq}"
+    story("judge.answered", other_ask, question="route", lane="lane-a", channel="C1")
+    b1 = story("say", other_ask, doc={"blocks": [{"kind": "text", "text": "thread B post"}]}, to=other_thread)[0].data[
+        "post"
+    ]
+    story("post.published", b1, ref=f"{other_thread[:-3]}510?thread_ts=1700000000.000500&cid=C1")
+    story.at += 1
+    r1 = root_post(story, "root 1", 800)
+    story.at += 1
+    r2 = root_post(story, "root 2", 810)
+
+    published: list[str] = []
+    judged_threads: list[str] = []
+
+    async def noop_publish(id: str, effect: Effect, state: State) -> None:
+        published.append(effect.data["post"])
+        return None
+
+    async def noop_judge(id: str, effect: Effect, state: State) -> None:
+        if effect.data.get("question") == "curate":
+            judged_threads.append(effect.data["thread"])
+        return None
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    execs = {"publish": noop_publish, "judge": noop_judge, "react": noop, "status": noop, "title": noop}
+    clock_now = [100.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: clock_now[0])
+    daemon.state = story.state
+    runner = CliRunner()
+
+    async def run_cli(*args: str):
+        return await asyncio.to_thread(runner.invoke, cli.main, ["curate", *args])
+
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            before_seq = daemon.state.seq
+
+            # 1. Cover in another thread (thread->thread, thread->root, root->thread, mixed multi-fold) exits nonzero.
+            cross_thread = await run_cli("lane-a", "--fold", t1, "--by", b1)
+            assert cross_thread.exit_code == 1
+            assert b1 in cross_thread.output and t1 in cross_thread.output and "another thread" in cross_thread.output
+
+            cross_root = await run_cli("lane-a", "--fold", t1, "--by", r1)
+            assert cross_root.exit_code == 1 and "another thread" in cross_root.output
+
+            root_by_reply = await run_cli("lane-a", "--fold", r1, "--by", b1)
+            assert root_by_reply.exit_code == 1 and "another thread" in root_by_reply.output
+
+            mixed_multi = await run_cli("lane-a", "--fold", t1, "--fold", r1, "--by", t2)
+            assert mixed_multi.exit_code == 1 and r1 in mixed_multi.output and "another thread" in mixed_multi.output
+
+            # 2. Fold with no cover on an already-linked (published) post exits nonzero with distinct clear reason.
+            no_cover = await run_cli("lane-a", "--fold", t1)
+            assert no_cover.exit_code == 1
+            assert t1 in no_cover.output and "no covering post" in no_cover.output and "--by" in no_cover.output
+
+            assert daemon.state.seq == before_seq and daemon.state.defects == {}
+            assert not daemon.state[t1].folded and not daemon.state[r1].folded
+
+            # Valid same-place fold succeeds (thread and channel root).
+            ok_thread = await run_cli("lane-a", "--fold", t1, "--by", t2)
+            assert ok_thread.exit_code == 0 and "seq" in json.loads(ok_thread.output)
+            assert daemon.state[t1].folded is True and daemon.state[t1].cover == t2
+
+            ok_root = await run_cli("lane-a", "--fold", r1, "--by", r2)
+            assert ok_root.exit_code == 0
+            assert daemon.state[r1].folded is True and daemon.state[r1].cover == r2
+
+            # Already-linked post (t2, which is also t1's cover) with no cover still exits nonzero.
+            no_cover_linked = await run_cli("lane-a", "--fold", t2)
+            assert no_cover_linked.exit_code == 1 and "no covering post" in no_cover_linked.output
+            assert not daemon.state[t2].folded and daemon.state[t1].cover == t2
+
+            # 3. Re-fold an already folded post (bare, same --by, or newer --by) exits nonzero with distinct reason.
+            seq_before_refold = daemon.state.seq
+            refold_bare = await run_cli("lane-a", "--fold", t1)
+            refold_same = await run_cli("lane-a", "--fold", t1, "--by", t2)
+            refold_new = await run_cli("lane-a", "--fold", t1, "--by", t3)
+            for res in (refold_bare, refold_same, refold_new):
+                assert res.exit_code == 1
+                assert t1 in res.output and "already folded" in res.output and t2 in res.output
+            assert daemon.state.seq == seq_before_refold and daemon.state[t1].cover == t2
+
+            # All three failure reasons are distinct.
+            assert len({cross_thread.output.strip(), no_cover.output.strip(), refold_bare.output.strip()}) == 3
+
+            # Valid --keep restores folded post cleanly.
+            unfold = await run_cli("lane-a", "--keep", t1)
+            assert unfold.exit_code == 0
+            assert daemon.state[t1].folded is False and daemon.state[t1].cover is None and daemon.state[t1].kept is True
+
+            # Valid coverless fold still works when a known same-place supersedes link exists.
+            daemon.state = daemon.state.put(replace(daemon.state[t2], supersedes=t1))
+            refold_sup = await run_cli("lane-a", "--fold", t1)
+            assert refold_sup.exit_code == 0
+            assert daemon.state[t1].folded is True and daemon.state[t1].cover == t2
+
+            # Valid no-argument pass arms and triggers immediate curation pass cleanly.
+            clock_now[0] = 250.0
+            bare_pass = await run_cli("lane-a")
+            assert bare_pass.exit_code == 0 and "seq" in json.loads(bare_pass.output)
+            await asyncio.sleep(0)
+            if daemon.running:
+                await asyncio.gather(*list(daemon.running))
+            assert daemon.state["curate-lane-a"].open and daemon.state["curate-lane-a"].wait.deadline == 250.0 + LEASE
+            assert KEY in judged_threads and t1 in published and r1 in published
+            assert daemon.state.defects == {}
+    finally:
+        for task in list(daemon.running):
+            task.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+    # Historical no-op curated events in the event log still replay cleanly with zero defects.
+    hist_db = tmp_path / "hist.db"
+    hist_log = Log(hist_db)
+    try:
+        st, _ = hist_log.append(State(), 1.0, "budget.configured", BUDGET, DEFAULT)
+        st, _ = hist_log.append(st, 2.0, "owner.said", THREAD, {"text": "ship", "channel": "C1"})
+        st, _ = hist_log.append(
+            st, 3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}
+        )
+        st, eff = hist_log.append(st, 4.0, "say", "ask-2", {"doc": {"blocks": [{"kind": "text", "text": "v1"}]}})
+        p1 = eff[0][1].data["post"]
+        st, _ = hist_log.append(
+            st, 5.0, "post.published", p1, {"ref": f"{THREAD[:-3]}201?thread_ts=1700000000.000100&cid=C1"}
+        )
+        st, _ = hist_log.append(st, 6.0, "curated", "lane-a", {"fold": [p1], "keep": []})
+        rebuilt = hist_log.replay(rebuild=True)
+        assert rebuilt.defects == {} and not rebuilt[p1].folded
+    finally:
+        hist_log.db.close()

@@ -55,9 +55,9 @@ def known_cover(state: State, post: Post, explicit: Mapping[str, str] | None = N
     return None
 
 
-def refused(s: Mapping[str, Subject], lane: str, data: Mapping[str, Any]) -> str | None:
-    state, fold = State(subjects=s), tuple(data.get("fold", ()))
-    for id in (*fold, *data.get("keep", ())):
+def refused(s: Mapping[str, Subject], lane: str, data: Mapping[str, Any], *, strict: bool = False) -> str | None:
+    state, fold, keep = State(subjects=s), tuple(data.get("fold", ())), tuple(data.get("keep", ()))
+    for id in (*fold, *keep):
         if isinstance(post := s.get(id), Decision):
             return f"{id} is a decision; its card keeps its card form"
         if not isinstance(post, Post) or post.gone or not post.ref:
@@ -66,10 +66,19 @@ def refused(s: Mapping[str, Subject], lane: str, data: Mapping[str, Any]) -> str
             return f"{id} is the card for {card.id}, which keeps its card form"
         if lane_of(state, post.about) != lane:
             return f"{id} is not in {lane}"
-    covers = {id: c for id in fold if (c := known_cover(state, s[id], data.get("covers")))}
+    explicit = data.get("covers") or {}
+    covers = {id: c for id in fold if (c := known_cover(state, s[id], explicit))}
     for id in fold:
-        if why := reduce.fold_blocked(s, s[id], fold, reduce.follow_cover(state, id, covers.get(id), covers)):
+        post, live = s[id], reduce.follow_cover(state, id, covers.get(id), covers)
+        if why := reduce.fold_blocked(s, post, fold, live):
             return why
+        if strict and post.folded and id not in keep and reduce.valid_cover(state, post, post.cover):
+            return f"{id} is already folded under {post.cover}"
+        if strict and not live:
+            if (cov := explicit.get(id)) is None:
+                return f"{id} has no covering post; pass --by POST with a later post in the same place"
+            if isinstance(c := s.get(cov), Post) and c.ref and post_place(c) != post_place(post):
+                return f"{cov} cannot cover {id}: another thread ({post_place(c)} vs {post_place(post)})"
     return None
 
 
