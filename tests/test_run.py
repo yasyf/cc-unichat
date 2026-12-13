@@ -2762,7 +2762,10 @@ async def test_a_late_box_start_after_stop_releases_immediately_kills_attach_and
         outcome = await EXECUTORS["run.start"](id, effect, state)
         late_info.update(outcome[2])
         started_box.set()
-        await gate.wait()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            await gate.wait()
         return outcome
 
     executors = {
@@ -2912,11 +2915,12 @@ def test_a_late_start_of_a_local_run_stops_its_process_without_a_release() -> No
 
 
 async def test_a_task_stopped_while_its_run_launches_stops_the_launched_process_and_ends_once(tmp_path: Path) -> None:
-    gate, stops = asyncio.Event(), []
+    gate, launched, stops = asyncio.Event(), [], []
 
     async def start(id: str, effect: Effect, state: State) -> Outcome:
         if effect.data["role"] != "owner":
             await gate.wait()
+            launched.append(effect.data["run"])
         return "run.started", effect.data["run"], {"stream": str(tmp_path / f"{id}.jsonl"), "pid": 4, "host": "local"}
 
     async def stop(id: str, effect: Effect, state: State) -> Outcome:
@@ -2935,10 +2939,15 @@ async def test_a_task_stopped_while_its_run_launches_stops_the_launched_process_
     for _ in range(5):
         await asyncio.sleep(0)
     server.submit("task.stopped", tid, {"why": "not needed"})
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert not server.state[rid].open and stops == [(rid, None)]
+    await settle(server)
+    # Pending launch was cancelled before launching: no run.started, no process launched, outbox empty.
+    assert not server.state[rid].open and stops == [(rid, None)] and launched == []
+    assert kinds(server, "run.started", rid) == [] and server.state[rid].stream is None
+    assert server.log.pending("run.start") == []
+
+    # A late receipt arriving after stop still reconciles cleanly via run.stop and ends only once.
     gate.set()
+    server.submit("run.started", rid, {"stream": str(tmp_path / "late.jsonl"), "pid": 4, "host": "local"})
     await settle(server)
     assert stops == [(rid, None), (rid, 4)]
     assert [e.data["outcome"] for e in kinds(server, "run.ended", rid)] == ["stopped"]
@@ -7130,3 +7139,895 @@ async def test_checkout_keeps_configured_clones_and_falls_back_to_isolated_publi
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_stop_cancels_pending_launch_and_reconciles_late_receipts_without_leaked_or_foreign_resources(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1. Pending local launch blocked in verify_push_guard is cancelled by task.stopped with no run.started.
+    entered_guard, unblock_guard = asyncio.Event(), asyncio.Event()
+    block_run: list[str | None] = [None]
+    orig_guard = run.verify_push_guard
+
+    async def slow_guard(env: dict[str, str], home: Path) -> None:
+        if block_run[0] and env.get("CCU_RUN") == block_run[0]:
+            entered_guard.set()
+            await unblock_guard.wait()
+        await orig_guard(env, home)
+
+    async def fast_start(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    monkeypatch.setattr(run, "verify_push_guard", slow_guard)
+    execs = {
+        **EXECUTORS,
+        "run.start": fast_start,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "rewrite": rewrite,
+        "title": title,
+    }
+    d = Daemon(Log(run.HOME / "log.db"), execs)
+    try:
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.asked", "lane-a", {"text": "stop pending"})
+        await settle(d)
+        ask_id = next(a.id for a in d.state.live(Ask) if a.lane == "lane-a")
+
+        block_run[0] = f"run-{d.state.seq + 1}"
+        t1 = f"task-{d.submit('task', ask_id, {'brief': 'local op', 'role': 'operator'}).seq}"
+        r1 = next(r.id for r in d.state.live(Run) if r.about == t1)
+        assert r1 == block_run[0]
+        await asyncio.wait_for(entered_guard.wait(), 5.0)
+        assert "seq" in d.answer({"kind": "task.stopped", "subject": t1, "data": {"why": "cancelled early"}})
+        await settle(d)
+        assert not d.state[t1].open and d.state[t1].outcome == "stopped"
+        assert not d.state[r1].open and d.state[r1].outcome == "stopped"
+        assert kinds(d, "run.started", r1) == [] and d.log.pending("run.start") == []
+
+        # 1b. Late run.started for a stopped local job (run.host=None) emits run.stop, NEVER host.release.
+        loc_job_s = spool(tmp_path, {"type": "ccu.start", "host": "local"}, b"")
+        lj_data = {"brief": "lj", "role": "job", "needs": {"command": "true", "host": "local"}}
+        t_lj = f"task-{d.submit('task', ask_id, lj_data).seq}"
+        r_lj = next(r.id for r in d.state.live(Run) if r.about == t_lj)
+        d.submit("task.stopped", t_lj, {"why": "skip local job"})
+        await settle(d)
+        d.state = d.state.put(replace(d.state[r_lj], host=None, stream=None))
+        d.submit("run.started", r_lj, {"stream": str(loc_job_s), "pid": None, "host": "local"})
+        await settle(d)
+        assert f"release-{r_lj}" not in d.state.subjects and d.state[r_lj].host == "local"
+
+        # 2. Mid-launch cancel after claim destroys workspace; destroy failure falls back to durable release.
+        entered_keys, release_keys = asyncio.Event(), asyncio.Event()
+        fail_destroy = [False]
+        hold_claim = [False]
+        entered_claim, release_claim = asyncio.Event(), asyncio.Event()
+        orig_output = run.output
+
+        async def blocked_keyed(machine: str, only: list[str] | None = None) -> None:
+            entered_keys.set()
+            await release_keys.wait()
+
+        async def flaky_output(*argv: str) -> bytes:
+            if "claim" in argv and hold_claim[0]:
+                entered_claim.set()
+                await release_claim.wait()
+            if "destroy" in argv and fail_destroy[0]:
+                fail_destroy[0] = False
+                raise RuntimeError("transient destroy timeout")
+            return await orig_output(*argv)
+
+        monkeypatch.setattr(run, "keyed", blocked_keyed)
+        monkeypatch.setattr(run, "output", flaky_output)
+        monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+
+        # 2a. Destroy succeeds immediately on cancel -> no run.started, workspace destroyed once.
+        (fakes / "cc-remote").write_text("")
+        t2 = f"task-{d.submit('task', ask_id, {'brief': 'box work', 'role': 'builder'}).seq}"
+        r2 = next(r.id for r in d.state.live(Run) if r.about == t2)
+        await asyncio.wait_for(entered_keys.wait(), 5.0)
+        assert "seq" in d.answer({"kind": "task.stopped", "subject": t2, "data": {"why": "cancel mid claim"}})
+        await settle(d)
+        assert kinds(d, "run.started", r2) == []
+        assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-1 --config c.yaml") == 1
+        assert f"release-{r2}" not in d.state.subjects
+
+        # 2b. Destroy fails during cancel -> emits late run.started (0600) -> durable host.release destroys once.
+        (fakes / "cc-remote").write_text("")
+        entered_keys.clear()
+        fail_destroy[0] = True
+        t3 = f"task-{d.submit('task', ask_id, {'brief': 'box work 2', 'role': 'builder'}).seq}"
+        r3 = next(r.id for r in d.state.live(Run) if r.about == t3)
+        await asyncio.wait_for(entered_keys.wait(), 5.0)
+        assert "seq" in d.answer({"kind": "task.stopped", "subject": t3, "data": {"why": "cancel with flaky destroy"}})
+        await settle(d)
+        assert len(kinds(d, "run.started", r3)) == 1
+        assert stat.S_IMODE(Path(d.state[r3].stream).stat().st_mode) == 0o600
+        assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-1 --config c.yaml") == 1
+        assert f"release-{r3}" not in d.state.subjects and d.state[r3].released is True
+
+        # 2c. Stop racing in-flight claim_box finishes claim and destroys box without calling keyed/detach.
+        (fakes / "cc-remote").write_text("")
+        entered_keys.clear()
+        hold_claim[0] = True
+        t4 = f"task-{d.submit('task', ask_id, {'brief': 'box work 3', 'role': 'builder'}).seq}"
+        r4 = next(r.id for r in d.state.live(Run) if r.about == t4)
+        r4_closed = asyncio.Event()
+        d.watchers.append(lambda _b, a, e: r4_closed.set() if e.subject == r4 and not a[r4].open else None)
+        await asyncio.wait_for(entered_claim.wait(), 5.0)
+        assert "seq" in d.answer({"kind": "task.stopped", "subject": t4, "data": {"why": "stop during pool claim"}})
+        await asyncio.wait_for(r4_closed.wait(), 5.0)
+        release_claim.set()
+        await settle(d)
+        hold_claim[0] = False
+        assert not entered_keys.is_set() and kinds(d, "run.started", r4) == []
+        assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-1 --config c.yaml") == 1
+
+        # 3a. Kept workspace from prior lost run cancelled on Stop -> reconciled via late_receipt and destroyed.
+        (fakes / "cc-remote").write_text("")
+        entered_keys.clear()
+        monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-kept"}]')
+        kept_head = {"type": "ccu.start", "host": "m-kept", "workspace": "w-kept", "step": "ccu-kept"}
+        kept_stream = spool(tmp_path, kept_head, b"")
+        orig_kept = run.kept
+
+        async def fake_kept(state: State, about: str) -> dict[str, Any] | None:
+            return {"host": "m-kept", "workspace": "w-kept", "step": "ccu-kept", "session": None}
+
+        monkeypatch.setattr(run, "kept", fake_kept)
+        t5 = f"task-{d.submit('task', ask_id, {'brief': 'kept work', 'role': 'builder'}).seq}"
+        r5 = next(r.id for r in d.state.live(Run) if r.about == t5)
+        d.state = d.state.put(
+            Run(
+                id="run-prior-kept",
+                wait=None,
+                role="builder",
+                about=t5,
+                lane="lane-a",
+                host="m-kept",
+                workspace="w-kept",
+                outcome="lost",
+                stream=str(kept_stream),
+                finished=50.0,
+                released=False,
+            )
+        )
+        await asyncio.wait_for(entered_keys.wait(), 5.0)
+        assert "seq" in d.answer({"kind": "task.stopped", "subject": t5, "data": {"why": "stop kept retry"}})
+        await settle(d)
+        assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-kept --config c.yaml") == 1
+        assert f"release-{r5}" not in d.state.subjects and d.state[r5].released is True
+
+        # 3b. Foreign live run owning workspace -> abort_launch delegates to host.release which spares foreign box.
+        (fakes / "cc-remote").write_text("")
+        entered_keys.clear()
+        monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-foreign"}]')
+
+        async def foreign_kept(state: State, about: str) -> dict[str, Any] | None:
+            return {"host": "m-foreign", "workspace": "w-foreign", "step": "ccu-for", "session": None}
+
+        monkeypatch.setattr(run, "kept", foreign_kept)
+        foreign_live = Run(
+            id="run-foreign-live",
+            wait=Wait(deadline=9999999999.0),
+            role="builder",
+            about="task-foreign",
+            lane="lane-a",
+            host="m-foreign",
+            workspace="w-foreign",
+            stream=str(kept_stream),
+        )
+        d.state = d.state.put(foreign_live)
+        t6 = f"task-{d.submit('task', ask_id, {'brief': 'foreign collision', 'role': 'builder'}).seq}"
+        r6 = next(r.id for r in d.state.live(Run) if r.about == t6)
+        await asyncio.wait_for(entered_keys.wait(), 5.0)
+        assert "seq" in d.answer({"kind": "task.stopped", "subject": t6, "data": {"why": "stop foreign"}})
+        await settle(d)
+        assert "destroy w-foreign --config c.yaml" not in (fakes / "cc-remote").read_text().splitlines()
+        assert f"release-{r6}" not in d.state.subjects
+        monkeypatch.setattr(run, "kept", orig_kept)
+
+        # 4. Post-crash CORO_CREATED task with on-disk receipt is NOT cancelled; start() reads receipt and reconciles.
+        (fakes / "cc-remote").write_text("")
+        monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-crash"}]')
+        monkeypatch.setattr(run, "keyed", blocked_keyed)
+        t7_seq = d.state.seq + 1
+        pre_id = f"{t7_seq}.0"
+        pre_stream = run.HOME / "runs" / f"{pre_id}.jsonl"
+        pre_stream.parent.mkdir(parents=True, exist_ok=True)
+        pre_stream.write_text(
+            json.dumps({"type": "ccu.start", "host": "m-crash", "workspace": "w-crash", "step": "ccu-crash"}) + "\n"
+        )
+        t7 = f"task-{d.submit('task', ask_id, {'brief': 'crash resume', 'role': 'builder'}).seq}"
+        r7 = next(r.id for r in d.state.live(Run) if r.about == t7)
+        d.submit("task.stopped", t7, {"why": "stopped on resume"})
+        await settle(d)
+        assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-crash --config c.yaml") == 1
+        assert f"release-{r7}" not in d.state.subjects and d.state[r7].released is True
+
+        # 5. Daemon shutdown (bare task.cancel() without "stopped") does NOT falsely end a healthy pending launch.
+        entered_guard.clear()
+        block_run[0] = f"run-{d.state.seq + 1}"
+        t8 = f"task-{d.submit('task', ask_id, {'brief': 'healthy shutdown', 'role': 'operator'}).seq}"
+        r8 = next(r.id for r in d.state.live(Run) if r.about == t8)
+        await asyncio.wait_for(entered_guard.wait(), 5.0)
+        pending_before = [id for id, e in d.log.pending("run.start") if e.data["run"] == r8]
+        assert len(pending_before) == 1
+        t8_task = next(t for t in d.running if t.get_name() == pending_before[0])
+        t8_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t8_task
+        assert d.state[r8].open and d.state[t8].open
+        assert any(id == pending_before[0] for id, _ in d.log.pending("run.start"))
+
+        unblock_guard.set()
+        release_keys.set()
+        d.submit("task.stopped", t8, {"why": "cleanup"})
+        await settle(d)
+        assert d.state.defects == {}
+    finally:
+        unblock_guard.set()
+        release_keys.set()
+        release_claim.set()
+        d.log.db.close()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_stop_cleans_local_checkout_and_lane_stop_preserves_cleanup_and_replay(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # 1. Local job cancelled after checkout created a worktree cleans & prunes ONLY its clone (#214 path).
+    repo_dir = tmp_path / "repo"
+    other_dir = tmp_path / "other"
+    for target in (repo_dir, other_dir):
+        target.mkdir()
+        subprocess.run(["git", "init", "-q", str(target)], check=True)
+        subprocess.run(["git", "-C", str(target), "config", "user.email", "t@e.com"], check=True)
+        subprocess.run(["git", "-C", str(target), "config", "user.name", "Test"], check=True)
+        (target / "a.txt").write_text("hi\n")
+        subprocess.run(["git", "-C", str(target), "add", "a.txt"], check=True)
+        subprocess.run(["git", "-C", str(target), "commit", "-q", "-m", "init"], check=True)
+        subprocess.run(["git", "-C", str(target), "remote", "add", "origin", str(target)], check=True)
+        subprocess.run(["git", "-C", str(target), "fetch", "-q", "origin"], check=True)
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {}, repo_dir))
+    monkeypatch.setitem(REPOS, "o/other", Repo("o/other", {}, other_dir))
+
+    in_checkout, release_checkout = asyncio.Event(), asyncio.Event()
+    orig_checkout, orig_output = run.checkout, run.output
+    made_tree: list[Path] = []
+    pruned: list[str] = []
+
+    async def slow_checkout(id: str, clone: Path | None, name: str, ref: str | None = None) -> Path:
+        tree = await orig_checkout(id, clone, name, ref)
+        made_tree.append(tree)
+        in_checkout.set()
+        await release_checkout.wait()
+        return tree
+
+    async def record_output(*argv: str) -> bytes:
+        if "prune" in argv and "-C" in argv:
+            pruned.append(argv[argv.index("-C") + 1])
+        return await orig_output(*argv)
+
+    async def fast_start(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        if effect.data["about"].startswith("task-cleanup-"):
+            return None
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    monkeypatch.setattr(run, "checkout", slow_checkout)
+    monkeypatch.setattr(run, "output", record_output)
+    execs = {
+        **EXECUTORS,
+        "run.start": fast_start,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "rewrite": rewrite,
+        "title": title,
+    }
+    db_path = run.HOME / "clean.db"
+    d = Daemon(Log(db_path), execs)
+    try:
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.configured", META, {"channel": "C2"})
+        d.submit("lane.asked", "lane-a", {"text": "work"})
+        await settle(d)
+        ask_id = next(a.id for a in d.state.live(Ask) if a.lane == "lane-a")
+
+        job_data = {"brief": "local check", "role": "job", "repo": "o/r", "needs": {"command": "true", "host": "local"}}
+        t1 = f"task-{d.submit('task', ask_id, job_data).seq}"
+        r1 = next(r.id for r in d.state.live(Run) if r.about == t1)
+        await asyncio.wait_for(in_checkout.wait(), 5.0)
+        assert made_tree and made_tree[0].exists()
+        d.submit("task.stopped", t1, {"why": "stop after checkout"})
+        await settle(d)
+        assert not made_tree[0].parent.exists()
+        assert pruned == [str(repo_dir)]
+        assert kinds(d, "run.started", r1) == [] and not d.state[r1].open
+
+        # 2. lane.stopped cancels pending box launch; destroy failure falls back to late_receipt + cleanup owner.
+        entered_keys, release_keys = asyncio.Event(), asyncio.Event()
+        fail_destroy = [True]
+
+        async def blocked_keyed(machine: str, only: list[str] | None = None) -> None:
+            entered_keys.set()
+            await release_keys.wait()
+
+        async def flaky_output(*argv: str) -> bytes:
+            if "destroy" in argv and fail_destroy[0]:
+                fail_destroy[0] = False
+                raise RuntimeError("transient destroy timeout")
+            return await orig_output(*argv)
+
+        monkeypatch.setattr(run, "keyed", blocked_keyed)
+        monkeypatch.setattr(run, "output", flaky_output)
+        monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+        (fakes / "cc-remote").write_text("")
+
+        t2 = f"task-{d.submit('task', ask_id, {'brief': 'box on stopped lane', 'role': 'builder'}).seq}"
+        r2 = next(r.id for r in d.state.live(Run) if r.about == t2)
+        await asyncio.wait_for(entered_keys.wait(), 5.0)
+        d.submit("lane.stopped", "lane-a", {"why": "halt lane", "owner": META})
+        await settle(d)
+        assert d.state["lane-a"].cleanup_owner == META
+        assert d.state[f"task-cleanup-lane-a.{META}"].open
+        assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-1 --config c.yaml") == 1
+        assert not d.state[r2].open and d.state[r2].released is True
+        assert d.state.defects == {}
+        assert Log(db_path).replay() == d.state
+        assert Log(db_path).replay(rebuild=True) == d.state
+    finally:
+        release_checkout.set()
+        d.log.db.close()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_stop_recorded_while_down_restart_unrelated_event_mid_cleanup_finishes_without_lease_wait(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Review 153048 P2: Stop recorded while daemon is down -> restart -> unrelated event mid-cleanup
+    # must NOT re-cancel stopped cleanup or drop run.ended; covers with receipt, without receipt,
+    # multi-tree crashed operator checkout + public fallback, local job scoped to its clone,
+    # another live run's worktrees spared, failed prune, and zero lease wait (clock never advances).
+    repo_dir = tmp_path / "repo"
+    other_dir = tmp_path / "other"
+    for target in (repo_dir, other_dir):
+        target.mkdir()
+        subprocess.run(["git", "init", "-q", str(target)], check=True)
+        subprocess.run(["git", "-C", str(target), "config", "user.email", "t@e.com"], check=True)
+        subprocess.run(["git", "-C", str(target), "config", "user.name", "Test"], check=True)
+        (target / "a.txt").write_text("hi\n")
+        subprocess.run(["git", "-C", str(target), "add", "a.txt"], check=True)
+        subprocess.run(["git", "-C", str(target), "commit", "-q", "-m", "init"], check=True)
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {}, repo_dir))
+    monkeypatch.setitem(REPOS, "o/other", Repo("o/other", {}, other_dir))
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-down"}]')
+    (fakes / "cc-remote").write_text("")
+
+    # Another live run's checkouts (configured worktrees + public fallback) must NEVER be removed or pruned.
+    live_r = run.HOME / "checkouts" / "live-other" / "r"
+    live_o = run.HOME / "checkouts" / "live-other" / "other"
+    live_pub = run.HOME / "checkouts" / "live-other" / "cc-unichat"
+    subprocess.run(["git", "-C", str(repo_dir), "worktree", "add", "-q", "--detach", str(live_r)], check=True)
+    subprocess.run(["git", "-C", str(other_dir), "worktree", "add", "-q", "--detach", str(live_o)], check=True)
+    subprocess.run(["git", "init", "-q", str(live_pub)], check=True)
+
+    clock = [1000.0]
+    db_path = run.HOME / "restart_stop.db"
+    log = Log(db_path)
+    state = log.replay()
+    state, _ = log.append(state, clock[0], "lane.configured", "lane-a", {"channel": "C1"})
+    state, _ = log.append(state, clock[0], "lane.configured", META, {"channel": "C2"})
+    state, _ = log.append(state, clock[0], "lane.asked", "lane-a", {"text": "work"})
+    ask_id = next(a.id for a in state.live(Ask) if a.lane == "lane-a")
+
+    # 1. Local operator task with crashed multi-tree worktrees + public fallback on disk, NO receipt.
+    state, out1 = log.append(
+        state, clock[0], "task", ask_id, {"brief": "crashed co", "role": "operator", "repo": "yasyf/cc-unichat"}
+    )
+    eff1, run1 = next((eid, e.data["run"]) for eid, e in out1 if e.kind == "run.start")
+    co1_r = run.HOME / "checkouts" / eff1 / "r"
+    co1_o = run.HOME / "checkouts" / eff1 / "other"
+    co1_pub = run.HOME / "checkouts" / eff1 / "cc-unichat"
+    subprocess.run(["git", "-C", str(repo_dir), "worktree", "add", "-q", "--detach", str(co1_r)], check=True)
+    subprocess.run(["git", "-C", str(other_dir), "worktree", "add", "-q", "--detach", str(co1_o)], check=True)
+    subprocess.run(["git", "init", "-q", str(co1_pub)], check=True)
+    assert co1_r.is_dir() and co1_o.is_dir() and co1_pub.is_dir()
+
+    # 2. Local task with NO receipt and NO checkout on disk.
+    state, out2 = log.append(state, clock[0], "task", ask_id, {"brief": "plain pending", "role": "operator"})
+    eff2, run2 = next((eid, e.data["run"]) for eid, e in out2 if e.kind == "run.start")
+
+    # 3. Box task WITH on-disk workspace receipt (crashed after claim before run.started).
+    state, out3 = log.append(state, clock[0], "task", ask_id, {"brief": "receipt pending", "role": "builder"})
+    eff3, run3 = next((eid, e.data["run"]) for eid, e in out3 if e.kind == "run.start")
+    s3 = run.HOME / "runs" / f"{eff3}.jsonl"
+    s3.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    s3.write_text(json.dumps({"type": "ccu.start", "host": "m-down", "workspace": "w-down", "step": "ccu-down"}) + "\n")
+
+    # 4. Local job whose prune raises under mid-cleanup unrelated event (still must emit run.ended, scoped to o/r only).
+    jdata = {"brief": "prune fails", "role": "job", "repo": "o/r", "needs": {"command": "true", "host": "local"}}
+    state, out4 = log.append(state, clock[0], "task", ask_id, jdata)
+    eff4, run4 = next((eid, e.data["run"]) for eid, e in out4 if e.kind == "run.start")
+    co4 = run.HOME / "checkouts" / eff4 / "r"
+    subprocess.run(["git", "-C", str(repo_dir), "worktree", "add", "-q", "--detach", str(co4)], check=True)
+
+    # Record lane.stopped while daemon is down (leaves unstarted runs open with 60s CHECK_LEASE, no run.stop emitted).
+    state, _ = log.append(state, clock[0], "lane.stopped", "lane-a", {"why": "stopped while down", "owner": META})
+    assert all(state[r].open for r in (run1, run2, run3, run4))
+    log.db.close()
+
+    in_prune, release_prune = asyncio.Event(), asyncio.Event()
+    pruned: list[str] = []
+    prune_calls = [0]
+    orig_output = run.output
+
+    async def gated_output(*argv: str) -> bytes:
+        if "prune" in argv and "-C" in argv:
+            pruned.append(argv[argv.index("-C") + 1])
+            prune_calls[0] += 1
+            if prune_calls[0] == 1:
+                in_prune.set()
+                await release_prune.wait()
+            elif prune_calls[0] == 2:
+                raise RuntimeError("simulated prune failure")
+        return await orig_output(*argv)
+
+    async def fast_start(id: str, effect: Effect, st: State) -> Outcome:
+        if effect.data["role"] == "owner" or effect.data["about"].startswith("task-cleanup-"):
+            return None
+        return await EXECUTORS["run.start"](id, effect, st)
+
+    monkeypatch.setattr(run, "output", gated_output)
+    execs = {
+        **EXECUTORS,
+        "run.start": fast_start,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "rewrite": rewrite,
+        "title": title,
+    }
+    d = Daemon(Log(db_path), execs, now=lambda: clock[0])
+    try:
+        # Restart: resume spawns CORO_CREATED run.start tasks; started() submits daemon.started synchronously.
+        d.resume()
+        d.started()
+        # Wait until stopped cleanup for the crashed checkout is mid-prune, then fire unrelated events!
+        await asyncio.wait_for(in_prune.wait(), 5.0)
+        d.submit("lane.configured", "lane-unrelated", {"channel": "C9"})
+        d.submit("lane.configured", "lane-unrelated-2", {"channel": "C10"})
+        release_prune.set()
+        await settle(d)
+
+        # Clock NEVER advanced (still 1000.0): every stopped run closed immediately with NO 60s lease wait.
+        assert clock[0] == 1000.0
+        for rid in (run1, run2, run3, run4):
+            assert not d.state[rid].open and d.state[rid].outcome == "stopped", rid
+            assert [e.data["outcome"] for e in kinds(d, "run.ended", rid)] == ["stopped"], rid
+        assert [id for id, _ in d.log.pending("run.start") if id in (eff1, eff2, eff3, eff4)] == []
+        assert not co1_r.parent.exists() and not co4.parent.exists()
+        # eff1 (multi-tree operator) pruned both repo_dir and other_dir; eff4 (local job on o/r) pruned repo_dir only.
+        assert pruned.count(str(repo_dir)) == 2 and pruned.count(str(other_dir)) == 1
+        # Live other run's worktrees and public fallback remain completely intact.
+        assert live_r.is_dir() and live_o.is_dir() and live_pub.is_dir()
+        assert worktrees(repo_dir) == 2 and worktrees(other_dir) == 2
+        assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-down --config c.yaml") == 1
+        assert d.state[run3].released is True
+        assert d.state.defects == {}
+    finally:
+        release_prune.set()
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_drive_proof_4_box_stop_races_prevent_process_start_and_release_owned_box_once(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Actual drive-proof-4 Stop races using synthetic barriers (no sleeps):
+    # - fix-note: box claimed 1.8s before Stop, Stop hits during box setup (#218 prep) before detach
+    # - index: launched 0.23s before Stop, Stop hits during pool claim before claim returns
+    # Also verifies foreign live box is spared and normal box setup + missing-dir HOME fallback are preserved.
+    monkeypatch.setitem(PROFILES["hosts"], "box_checkout", "~/baked")
+    monkeypatch.setitem(PROFILES["hosts"], "box_repo", "o/baked")
+    (fakes / "cc-remote").write_text("")
+
+    in_setup_fix, release_setup_fix = asyncio.Event(), asyncio.Event()
+    in_claim_index, release_claim_index = asyncio.Event(), asyncio.Event()
+    claimed_boxes: list[str] = []
+    destroyed_boxes: list[str] = []
+    setup_steps_by_host: dict[str, list[str]] = {}
+    detached_argv: dict[str, list[str]] = {}
+    orig_output, orig_detach = run.output, run.detach
+    claim_seq = [0]
+
+    async def barrier_output(*argv: str) -> bytes:
+        if "claim" in argv:
+            claim_seq[0] += 1
+            n = claim_seq[0]
+            if n == 2:
+                in_claim_index.set()
+                await release_claim_index.wait()
+            ws, host = f"w-dp4-{n}", f"m-dp4-{n}"
+            claimed_boxes.append(ws)
+            return json.dumps({"workspace": ws, "machine": host}).encode()
+        if "destroy" in argv:
+            destroyed_boxes.append(argv[argv.index("destroy") + 1])
+            return b""
+        if "step" in argv and "--" in argv:
+            host = argv[argv.index("step") + 1]
+            cmd_str = " ".join(argv[argv.index("--") + 1 :])
+            setup_steps_by_host.setdefault(host, []).append(cmd_str)
+            if host == "m-dp4-1" and "[ -d " in cmd_str:
+                in_setup_fix.set()
+                await release_setup_fix.wait()
+            return b""
+        return await orig_output(*argv)
+
+    def tracked_detach(argv: list[str], stream: Path, *args: Any, **kwargs: Any) -> int:
+        detached_argv[stream.stem] = list(argv)
+        return orig_detach(argv, stream, *args, **kwargs)
+
+    async def fast_start(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    async def noop_keyed(machine: str, only: list[str] | None = None) -> None:
+        return None
+
+    monkeypatch.setattr(run, "output", barrier_output)
+    monkeypatch.setattr(run, "detach", tracked_detach)
+    monkeypatch.setattr(run, "keyed", noop_keyed)
+    execs = {
+        **EXECUTORS,
+        "run.start": fast_start,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "rewrite": rewrite,
+        "title": title,
+    }
+    d = Daemon(Log(run.HOME / "dp4.db"), execs)
+    try:
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.asked", "lane-a", {"text": "drive-proof-4"})
+        await settle(d)
+        ask_id = next(a.id for a in d.state.live(Ask) if a.lane == "lane-a")
+
+        # Pre-existing foreign live run owning its own box (must never be destroyed by our Stops).
+        foreign_stream = spool(tmp_path, {"type": "ccu.start", "host": "m-foreign", "workspace": "w-foreign-live"}, b"")
+        d.state = d.state.put(
+            Run(
+                id="run-foreign-live",
+                wait=Wait(deadline=9999999999.0),
+                role="builder",
+                about="task-foreign",
+                lane="lane-a",
+                host="m-foreign",
+                workspace="w-foreign-live",
+                stream=str(foreign_stream),
+            )
+        )
+
+        # Race 1 (fix-note): box w-dp4-1 claimed before Stop; Stop hits mid-#218 box checkout setup before detach.
+        t_fix = f"task-{d.submit('task', ask_id, {'brief': 'fix-note', 'role': 'builder', 'repo': 'o/nonbaked'}).seq}"
+        r_fix = next(r.id for r in d.state.live(Run) if r.about == t_fix)
+        eff_fix = next(eid for eid, e in d.log.pending("run.start") if e.data["run"] == r_fix)
+        await asyncio.wait_for(in_setup_fix.wait(), 5.0)
+        d.submit("task.stopped", t_fix, {"why": "fix-note stopped during setup"})
+        await settle(d)
+        assert eff_fix not in detached_argv and not (run.HOME / "runs" / f"{eff_fix}.pid").exists()
+        assert kinds(d, "run.started", r_fix) == [] and not d.state[r_fix].open
+        assert d.state[r_fix].outcome == "stopped"
+        assert destroyed_boxes == ["w-dp4-1"] and "w-foreign-live" not in destroyed_boxes
+        assert stat.S_IMODE((run.HOME / "runs" / f"{eff_fix}.jsonl").stat().st_mode) == 0o600
+
+        # Race 2 (index): launched before Stop; Stop hits during pool claim before claim returns w-dp4-2.
+        t_idx = f"task-{d.submit('task', ask_id, {'brief': 'index', 'role': 'builder', 'repo': 'o/nonbaked'}).seq}"
+        r_idx = next(r.id for r in d.state.live(Run) if r.about == t_idx)
+        eff_idx = next(eid for eid, e in d.log.pending("run.start") if e.data["run"] == r_idx)
+        r_idx_closed = asyncio.Event()
+        d.watchers.append(lambda _b, a, e: r_idx_closed.set() if e.subject == r_idx and not a[r_idx].open else None)
+        await asyncio.wait_for(in_claim_index.wait(), 5.0)
+        d.submit("task.stopped", t_idx, {"why": "index stopped during claim"})
+        await asyncio.wait_for(r_idx_closed.wait(), 5.0)
+        release_claim_index.set()
+        await settle(d)
+        assert "m-dp4-2" not in setup_steps_by_host
+        assert eff_idx not in detached_argv and not (run.HOME / "runs" / f"{eff_idx}.pid").exists()
+        assert kinds(d, "run.started", r_idx) == [] and not d.state[r_idx].open
+        assert d.state[r_idx].outcome == "stopped"
+        assert destroyed_boxes == ["w-dp4-1", "w-dp4-2"] and "w-foreign-live" not in destroyed_boxes
+
+        # Control: unstopped box run preserves #218 box setup (uv tool install, identities, non-baked prep)
+        # AND missing-directory HOME fallback (`cd "$HOME/"box/nonbaked; exec "$@"` without `|| exit`).
+        t_ok = f"task-{d.submit('task', ask_id, {'brief': 'normal box', 'role': 'builder', 'repo': 'o/nonbaked'}).seq}"
+        r_ok = next(r.id for r in d.state.live(Run) if r.about == t_ok)
+        eff_ok = next(eid for eid, e in d.log.pending("run.start") if e.data["run"] == r_ok)
+        started_ok = asyncio.Event()
+        d.watchers.append(lambda _b, _a, e: started_ok.set() if e.kind == "run.started" and e.subject == r_ok else None)
+        await asyncio.wait_for(started_ok.wait(), 5.0)
+        steps = setup_steps_by_host["m-dp4-3"]
+        assert any("uv tool install" in s for s in steps)
+        assert any('[ -d "$HOME/"box/nonbaked/.git ] || (' in s for s in steps)
+        joined = " ".join(detached_argv[eff_ok])
+        assert 'cd "$HOME/"box/nonbaked; exec "$@"' in joined and "|| exit" not in joined
+        d.submit("task.stopped", t_ok, {"why": "done"})
+        await settle(d)
+        assert d.state.defects == {}
+    finally:
+        release_setup_fix.set()
+        release_claim_index.set()
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_stop_and_error_in_start_and_start_job_spare_foreign_retrying_task_workspace(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # #219 foreign open retrying task holds w-fr (its retry run has workspace=None);
+    # pending Stop (abort_launch) and launch exceptions in start() and start_job() must never destroy w-fr.
+    (fakes / "cc-remote").write_text("")
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-fr"}]')
+    fr_stream = spool(tmp_path, {"type": "ccu.start", "host": "m-fr", "workspace": "w-fr", "step": "ccu-fr"}, b"")
+    entered_keys, release_keys = asyncio.Event(), asyncio.Event()
+    fail_keys = [False]
+
+    async def gated_keyed(machine: str, only: list[str] | None = None) -> None:
+        if fail_keys[0]:
+            raise RuntimeError("key push failed")
+        entered_keys.set()
+        await release_keys.wait()
+
+    async def fake_kept(state: State, about: str) -> dict[str, Any] | None:
+        return {"host": "m-fr", "workspace": "w-fr", "step": "ccu-fr", "session": None}
+
+    async def fast_start(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    monkeypatch.setattr(run, "keyed", gated_keyed)
+    monkeypatch.setattr(run, "kept", fake_kept)
+    execs = {
+        **EXECUTORS,
+        "run.start": fast_start,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "rewrite": rewrite,
+        "title": title,
+    }
+    d = Daemon(Log(run.HOME / "fr.db"), execs)
+    try:
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.asked", "lane-a", {"text": "work"})
+        await settle(d)
+        ask_id = next(a.id for a in d.state.live(Ask) if a.lane == "lane-a")
+
+        foreign_task = Task(
+            id="task-fr",
+            wait=Wait(until=frozenset(["run-fr2"])),
+            ask=ask_id,
+            lane="lane-a",
+            brief="foreign retry",
+            role="builder",
+        )
+        foreign_lost = Run(
+            id="run-fr1",
+            wait=None,
+            role="builder",
+            about="task-fr",
+            lane="lane-a",
+            host="m-fr",
+            workspace="w-fr",
+            outcome="lost",
+            stream=str(fr_stream),
+            finished=50.0,
+            released=False,
+        )
+        foreign_retry = Run(
+            id="run-fr2", wait=Wait(deadline=9999999999.0), role="builder", about="task-fr", lane="lane-a"
+        )
+        d.state = d.state.put(foreign_task, foreign_lost, foreign_retry)
+        assert reduce.workspace_held(d.state, "w-fr")
+
+        # 1. Worker start() cancelled mid-launch on w-fr -> spares w-fr.
+        t1 = f"task-{d.submit('task', ask_id, {'brief': 'stop worker', 'role': 'builder'}).seq}"
+        await asyncio.wait_for(entered_keys.wait(), 5.0)
+        d.submit("task.stopped", t1, {"why": "stop"})
+        await settle(d)
+        assert "destroy w-fr --config c.yaml" not in (fakes / "cc-remote").read_text().splitlines()
+
+        # 2. Worker start() failing with exception on w-fr -> spares w-fr.
+        fail_keys[0] = True
+        d.submit("task", ask_id, {"brief": "error worker", "role": "builder"})
+        await settle(d)
+        assert "destroy w-fr --config c.yaml" not in (fakes / "cc-remote").read_text().splitlines()
+
+        # 3. Box job start_job() cancelled on Stop with w-fr -> spares w-fr.
+        fail_keys[0] = False
+        entered_keys.clear()
+        orig_output = run.output
+
+        async def claim_fr(*argv: str) -> bytes:
+            if "claim" in argv:
+                return json.dumps({"workspace": "w-fr", "machine": "m-fr"}).encode()
+            return await orig_output(*argv)
+
+        monkeypatch.setattr(run, "output", claim_fr)
+        t3 = f"task-{d.submit('task', ask_id, {'brief': 'stop job', 'role': 'job', 'needs': {'command': 'true'}}).seq}"
+        await asyncio.wait_for(entered_keys.wait(), 5.0)
+        d.submit("task.stopped", t3, {"why": "stop job"})
+        await settle(d)
+        assert "destroy w-fr --config c.yaml" not in (fakes / "cc-remote").read_text().splitlines()
+    finally:
+        release_keys.set()
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_multi_tree_stop_and_failure_cleanup_spares_other_runs_and_preserves_manual_curate_refusals(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    real_git = shutil.which("git")
+    assert real_git is not None
+    monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+
+    def git(*argv: str) -> None:
+        subprocess.run([real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True)
+
+    clones: dict[str, Path] = {}
+    for name in ("mono", "docs"):
+        bare, clone = tmp_path / f"{name}.git", tmp_path / name
+        git("init", "-q", "--bare", "-b", "main", str(bare))
+        git("clone", "-q", str(bare), str(clone))
+        (clone / "f.txt").write_text(f"{name}\n")
+        git("-C", str(clone), "add", "f.txt")
+        git("-C", str(clone), "commit", "-q", "-m", f"{name} init")
+        git("-C", str(clone), "push", "-q", "origin", "main")
+        clones[name] = clone
+        monkeypatch.setitem(REPOS, f"o/{name}", Repo(f"o/{name}", {}, clone))
+    monkeypatch.setitem(PROFILES["session"], "roots", {"DOCS_ROOT": "o/docs"})
+
+    # Concurrent live run owning its own configured worktrees + public fallback checkout.
+    other_root = run.HOME / "checkouts" / "other-live"
+    other_mono, other_docs, other_pub = other_root / "mono", other_root / "docs", other_root / "cc-unichat"
+    git("-C", str(clones["mono"]), "worktree", "add", "-q", "--detach", str(other_mono))
+    git("-C", str(clones["docs"]), "worktree", "add", "-q", "--detach", str(other_docs))
+    git("init", "-q", str(other_pub))
+
+    mode = ["stop_after_first"]
+    entered, release = asyncio.Event(), asyncio.Event()
+    pruned: list[str] = []
+    orig_checkout, orig_output = run.checkout, run.output
+
+    async def tracked_checkout(id: str, clone: Path | None, name: str, ref: str | None = None) -> Path:
+        if clone is None:
+            tree = run.HOME / "checkouts" / id / name.rpartition("/")[2]
+            git("init", "-q", str(tree))
+            return tree
+        if mode[0] == "fail_second" and name == "o/docs":
+            raise RuntimeError("docs fetch failed")
+        tree = await orig_checkout(id, clone, name, ref)
+        if (mode[0] == "stop_after_first" and name == "o/mono") or (
+            mode[0] == "stop_after_second" and name == "o/docs"
+        ):
+            entered.set()
+            await release.wait()
+        return tree
+
+    async def record_output(*argv: str) -> bytes:
+        if "prune" in argv and "-C" in argv:
+            pruned.append(argv[argv.index("-C") + 1])
+        return await orig_output(*argv)
+
+    async def fast_start(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    monkeypatch.setattr(run, "checkout", tracked_checkout)
+    monkeypatch.setattr(run, "output", record_output)
+    execs = {
+        **EXECUTORS,
+        "run.start": fast_start,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "rewrite": rewrite,
+        "title": title,
+    }
+    d = Daemon(Log(run.HOME / "multi.db"), execs)
+    try:
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.asked", "lane-a", {"text": "multi-tree stop"})
+        await settle(d)
+        ask_id = next(a.id for a in d.state.live(Ask) if a.lane == "lane-a")
+
+        # 1. Stop after public fallback + first clone (o/mono), before second clone (o/docs) starts.
+        t1 = f"task-{d.submit('task', ask_id, {'brief': 'stop 1', 'role': 'research', 'repo': 'yasyf/cc-unichat'}).seq}"
+        r1 = next(r.id for r in d.state.live(Run) if r.about == t1)
+        eff1 = next(eid for eid, e in d.log.pending("run.start") if e.data["run"] == r1)
+        await asyncio.wait_for(entered.wait(), 5.0)
+        assert (run.HOME / "checkouts" / eff1 / "cc-unichat").is_dir()
+        assert (run.HOME / "checkouts" / eff1 / "mono").is_dir()
+        d.submit("task.stopped", t1, {"why": "stop after first clone"})
+        await settle(d)
+        assert not (run.HOME / "checkouts" / eff1).exists()
+        assert pruned == [str(clones["mono"])]
+        assert kinds(d, "run.started", r1) == [] and not d.state[r1].open
+
+        # 2. Stop after public fallback + BOTH configured clones (o/mono and o/docs).
+        pruned.clear()
+        entered.clear()
+        mode[0] = "stop_after_second"
+        t2 = f"task-{d.submit('task', ask_id, {'brief': 'stop 2', 'role': 'research', 'repo': 'yasyf/cc-unichat'}).seq}"
+        r2 = next(r.id for r in d.state.live(Run) if r.about == t2)
+        eff2 = next(eid for eid, e in d.log.pending("run.start") if e.data["run"] == r2)
+        await asyncio.wait_for(entered.wait(), 5.0)
+        assert (run.HOME / "checkouts" / eff2 / "cc-unichat").is_dir()
+        assert (run.HOME / "checkouts" / eff2 / "mono").is_dir()
+        assert (run.HOME / "checkouts" / eff2 / "docs").is_dir()
+
+        # While pending launch is active, #224 manual curate refusals in daemon.py stay intact alongside Stop.
+        th_a = "https://acme.slack.com/archives/C1/p1700000000000100"
+        th_b = "https://acme.slack.com/archives/C1/p1700000000000500"
+        p1 = f"post-{d.submit('say', ask_id, {'doc': {'blocks': [{'kind': 'text', 'text': 'a1'}]}, 'to': th_a}).seq}"
+        d.submit("post.published", p1, {"ref": f"{th_a[:-3]}101?thread_ts=1700000000.000100&cid=C1"})
+        p2 = f"post-{d.submit('say', ask_id, {'doc': {'blocks': [{'kind': 'text', 'text': 'a2'}]}, 'to': th_a}).seq}"
+        d.submit("post.published", p2, {"ref": f"{th_a[:-3]}102?thread_ts=1700000000.000100&cid=C1"})
+        b1 = f"post-{d.submit('say', ask_id, {'doc': {'blocks': [{'kind': 'text', 'text': 'b1'}]}, 'to': th_b}).seq}"
+        d.submit("post.published", b1, {"ref": f"{th_b[:-3]}501?thread_ts=1700000000.000500&cid=C1"})
+
+        cross = d.answer({"kind": "curated", "subject": "lane-a", "data": {"fold": [p1], "covers": {p1: b1}}})
+        assert "another thread" in cross.get("refused", "")
+        no_cov = d.answer({"kind": "curated", "subject": "lane-a", "data": {"fold": [p1]}})
+        assert "no covering post" in no_cov.get("refused", "") and "--by" in no_cov["refused"]
+        ok_fold = d.answer({"kind": "curated", "subject": "lane-a", "data": {"fold": [p1], "covers": {p1: p2}}})
+        assert "seq" in ok_fold and d.state[p1].folded is True
+        refold = d.answer({"kind": "curated", "subject": "lane-a", "data": {"fold": [p1], "covers": {p1: p2}}})
+        assert "already folded" in refold.get("refused", "")
+        assert len({cross["refused"], no_cov["refused"], refold["refused"]}) == 3
+
+        d.submit("task.stopped", t2, {"why": "stop after both clones"})
+        await settle(d)
+        assert not (run.HOME / "checkouts" / eff2).exists()
+        assert set(pruned) == {str(clones["mono"]), str(clones["docs"])}
+        assert kinds(d, "run.started", r2) == [] and not d.state[r2].open
+
+        # 3. Failure on second clone (o/docs) removes public fallback + mono worktree and prunes both clones.
+        pruned.clear()
+        mode[0] = "fail_second"
+        t3 = f"task-{d.submit('task', ask_id, {'brief': 'fail 2', 'role': 'research', 'repo': 'yasyf/cc-unichat'}).seq}"
+        r3 = next(r.id for r in d.state.live(Run) if r.about == t3)
+        eff3 = next(eid for eid, e in d.log.pending("run.start") if e.data["run"] == r3)
+        await settle(d)
+        assert not (run.HOME / "checkouts" / eff3).exists()
+        assert not d.state[r3].open and d.state[r3].outcome == "unstarted"
+        assert set(pruned) == {str(clones["mono"]), str(clones["docs"])}
+
+        # Concurrent live other run's directory and worktrees are completely untouched across all Stops and failures.
+        assert other_mono.is_dir() and other_docs.is_dir() and other_pub.is_dir()
+        assert worktrees(clones["mono"]) == 2 and worktrees(clones["docs"]) == 2
+        assert d.state.defects == {}
+    finally:
+        release.set()
+        for task in list(d.running):
+            task.cancel()
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()

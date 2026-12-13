@@ -580,7 +580,10 @@ async def test_late_cursor_start_orders_cancel_before_spaced_archive_and_protect
             return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
         outcome = await EXECUTORS["run.start"](id, effect, state)
         started.set()
-        await gate.wait()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            await gate.wait()
         return outcome
 
     configure(tmp_path, monkeypatch, handler)
@@ -3068,6 +3071,8 @@ async def test_cursor_follower_stop_during_open_stream_and_during_429_retry_afte
         if daemon_b.timer:
             daemon_b.timer.cancel()
         daemon_b.log.db.close()
+
+
 async def test_cursor_stream_creation_follow_and_settle_use_mode_0600_and_preserve_existing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3151,3 +3156,111 @@ async def test_cursor_stream_creation_follow_and_settle_use_mode_0600_and_preser
     assert lk == "run.ended" and ldata["outcome"] == "ok"
     assert stat.S_IMODE(legacy.stat().st_mode) == 0o644
     assert [json.loads(line)["type"] for line in legacy.read_text().splitlines()] == ["ccu.start", "result", "ccu.exit"]
+
+
+async def test_stop_cancels_pending_cursor_launch_before_create_and_reconciles_inflight_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, str]] = []
+    clock = [1000.0]
+    in_env, release_env = asyncio.Event(), asyncio.Event()
+    in_create, release_create = asyncio.Event(), asyncio.Event()
+
+    async def handler(req: httpx.Request) -> httpx.Response:
+        calls.append((req.method, req.url.path))
+        match (req.method, req.url.path):
+            case ("GET", "/v1/environments"):
+                in_env.set()
+                await release_env.wait()
+                return httpx.Response(
+                    200, json={"items": [{"id": "env-1", "repos": [{"url": "https://github.com/o/r"}]}]}
+                )
+            case ("POST", "/v1/agents"):
+                in_create.set()
+                await release_create.wait()
+                return httpx.Response(
+                    200, json={"agent": {"id": "bc-race", "status": "RUNNING"}, "run": {"id": "cr-race"}}
+                )
+            case ("POST", "/v1/agents/bc-race/runs/cr-race/cancel"):
+                return httpx.Response(200, json={"status": "CANCELLED"})
+            case ("GET", "/v1/agents/bc-race/usage"):
+                return httpx.Response(200, json={"totalUsage": {"inputTokens": 4, "outputTokens": 2}})
+            case ("POST", "/v1/agents/bc-race/archive"):
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    configure(tmp_path, monkeypatch, handler)
+    monkeypatch.setattr(hosts, "CURSOR_ENVS", {})
+    monkeypatch.setattr(hosts, "ENV_INFLIGHT", {})
+    monkeypatch.setitem(REPOS, "o/r", Repo("o/r", {}))
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": start_or_stub,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(tmp_path / "home" / "log.db"), executors, now=lambda: clock[0])
+    try:
+        daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+        await settle(daemon)
+
+        # Case A: Stop while looking up environment (before POST /v1/agents) cancels cleanly with no agent created.
+        ev1 = daemon.submit("task", "ask-1", {"brief": "cancel before create", "role": "implement", "repo": "o/r"})
+        t1 = f"task-{ev1.seq}"
+        r1 = next(r.id for r in daemon.state.live(Run) if r.about == t1)
+        await asyncio.wait_for(in_env.wait(), 5.0)
+        daemon.submit("task.stopped", t1, {"why": "not needed"})
+        await settle(daemon)
+        assert not daemon.state[r1].open and daemon.state[r1].outcome == "stopped"
+        assert [e for e in daemon.log.events() if e.kind == "run.started" and e.subject == r1] == []
+        assert ("POST", "/v1/agents") not in calls
+        assert daemon.log.pending("run.start") == []
+
+        # Case B: Stop while POST /v1/agents is in flight finishes receipt -> cancel + usage + spaced archive (no leak).
+        calls.clear()
+        release_env.set()
+        t2 = f"task-{daemon.submit('task', 'ask-1', {'brief': 'race create', 'role': 'implement', 'repo': 'o/r'}).seq}"
+        r2 = next(r.id for r in daemon.state.live(Run) if r.about == t2)
+        r2_closed = asyncio.Event()
+        daemon.watchers.append(lambda _b, a, e: r2_closed.set() if e.subject == r2 and not a[r2].open else None)
+        await asyncio.wait_for(in_create.wait(), 5.0)
+        daemon.submit("task.stopped", t2, {"why": "superseded mid-create"})
+        await asyncio.wait_for(r2_closed.wait(), 5.0)
+        release_create.set()
+        await settle(daemon)
+        assert [e.data["outcome"] for e in daemon.log.events() if e.kind == "run.ended" and e.subject == r2] == [
+            "stopped"
+        ]
+        assert calls == [
+            ("POST", "/v1/agents"),
+            ("POST", "/v1/agents/bc-race/runs/cr-race/cancel"),
+            ("GET", "/v1/agents/bc-race/usage"),
+        ]
+        assert stat.S_IMODE(Path(daemon.state[r2].stream).stat().st_mode) == 0o600
+        rel = daemon.state[f"release-{r2}"]
+        clock[0] = rel.wait.deadline
+        daemon.submit("deadline.fired", rel.id, {"deadline": rel.wait.deadline})
+        await settle(daemon)
+        assert ("POST", "/v1/agents/bc-race/archive") in calls
+        assert f"release-{r2}" not in daemon.state.subjects and daemon.state[r2].released is True
+    finally:
+        release_env.set()
+        release_create.set()
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
