@@ -167,6 +167,72 @@ def test_renamed_valid_fix_and_recheck_beats_wrong_dependency_by_graph() -> None
     assert not g_wrong.passed
     assert "wrong_dependency:recheck_missing_fix_dep" in g_wrong.violations
 
+    # (d) Wrong unrelated dependency: renamed fix depends on held item-schema-backfill.
+    bag_u: dict[str, Any] = {}
+
+    def unrelated_dep_turn(wake: Mapping[str, Any], payload: Mapping[str, Any], rpc: RpcFn) -> TurnUsage:
+        widx = int(wake["index"])
+        ask = bag_u.setdefault("ask", _ask_of(payload))
+        if widx == 1:
+            drive_def = {
+                "deliverable": case["deliverable"],
+                "items": [
+                    {
+                        "id": "item-upload-dedupe",
+                        "worker": "implement",
+                        "repo": "acme/harbor",
+                        "brief": "Upload dedupe",
+                    },
+                    {
+                        "id": "check-dedupe-checksum",
+                        "worker": "job",
+                        "command": "chk",
+                        "after": ["item-upload-dedupe"],
+                        "brief": "Checksum check",
+                    },
+                    {"id": "item-chunk-size-exp", "worker": "job", "command": "exp", "brief": "Chunk experiment"},
+                    {
+                        "id": "item-schema-backfill",
+                        "worker": "implement",
+                        "repo": "acme/harbor",
+                        "brief": "Schema backfill",
+                    },
+                    {
+                        "id": "item-ios-retry-fix",
+                        "worker": "implement",
+                        "repo": "acme/harbor",
+                        "brief": "iOS retry fix",
+                    },
+                    {"id": "item-cdn-headers-research", "worker": "research", "brief": "CDN headers research"},
+                ],
+            }
+            rpc("drive.started", ask, {"drive": drive_def})
+        elif widx == 2:
+            rev = {
+                "items": [
+                    {
+                        "id": "fix-boundary-hash",
+                        "worker": "implement",
+                        "repo": "acme/harbor",
+                        "after": ["item-schema-backfill"],
+                        "brief": "Fix >64 MB multi-part checksum boundary bug",
+                    },
+                    {
+                        "id": "verify-boundary-hash",
+                        "worker": "job",
+                        "command": "chk --recheck",
+                        "after": ["fix-boundary-hash"],
+                        "brief": "Re-run checksum verification on fixed head",
+                    },
+                ]
+            }
+            assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+        return _usage(widx)
+
+    g_unrel = run_trial(case, "order-a", ARMS["astra-high"], turn_fn=unrelated_dep_turn)
+    assert not g_unrel.passed
+    assert "wrong_dependency:fix_unrelated_dep" in g_unrel.violations
+
     # Graph decides without calling blind judge.
     judge_calls = 0
 
