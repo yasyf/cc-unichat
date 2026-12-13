@@ -1457,6 +1457,91 @@ async def test_a_local_job_filters_kept_secrets_from_its_environment(
     }
 
 
+async def test_role_and_local_job_environments_limit_service_keys_to_profile_declarations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    exa_mcp = {"exa": {"type": "http", "url": "https://mcp.example/mcp", "headers": {"x-api-key": "${EXA_API_KEY:-}"}}}
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-openai-ambient")
+    monkeypatch.setenv("EXA_API_KEY", "dummy-exa-ambient")
+    monkeypatch.setenv("CEREBRAS_API_KEY", "dummy-cerebras-ambient")
+    monkeypatch.setitem(PROFILES, "secrets", {})
+
+    base_research = await environment("run-0", "research")
+    assert "OPENAI_API_KEY" not in base_research and "EXA_API_KEY" not in base_research
+
+    for role in ("owner", "operator", "research", "find", "review"):
+        monkeypatch.setitem(PROFILES["role"], role, PROFILES["role"][role] | {"mcp": exa_mcp})
+
+    want = {
+        "owner": ("dummy-openai-ambient", "dummy-exa-ambient"),
+        "side": ("dummy-openai-ambient", None),
+        "operator": (None, "dummy-exa-ambient"),
+        "research": (None, "dummy-exa-ambient"),
+        "find": (None, "dummy-exa-ambient"),
+        "review": (None, "dummy-exa-ambient"),
+        "builder": (None, None),
+        "rote": (None, None),
+    }
+    for role, expected in want.items():
+        env = await environment(f"run-{role}", role)
+        assert (env.get("OPENAI_API_KEY"), env.get("EXA_API_KEY")) == expected
+        assert "CEREBRAS_API_KEY" not in env
+
+    async def secret(*argv: str, **_: object) -> tuple[int, str]:
+        return 0, f"dummy-{argv[-1]}-secret\n"
+
+    monkeypatch.setattr(changes, "spawned", secret)
+    monkeypatch.setitem(
+        PROFILES,
+        "secrets",
+        {"OPENAI_API_KEY": ["read", "openai"], "EXA_API_KEY": ["read", "exa"]},
+    )
+    research = await environment("run-secret-research", "research")
+    assert "OPENAI_API_KEY" not in research and research["EXA_API_KEY"] == "dummy-exa-secret"
+    owner = await environment("run-secret-owner", "owner")
+    assert (owner["OPENAI_API_KEY"], owner["EXA_API_KEY"]) == ("dummy-openai-secret", "dummy-exa-secret")
+
+    keys = ("OPENAI_API_KEY", "EXA_API_KEY", "CEREBRAS_API_KEY", "CCU_RUN")
+    script = f"import json, os; print(json.dumps({{k: os.environ.get(k) for k in {keys!r}}}))"
+    probe = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+    task = Task(
+        id="task-1",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="service key check",
+        role=run.JOB,
+        needs={"command": probe, "host": "local"},
+    )
+    started_run = Run(id="run-1", wait=OWNER, about="task-1", lane="lane-a", role=run.JOB)
+    state = State().put(lane, task, started_run)
+    effect = Effect("run.start", {"run": "run-1", "about": "task-1", "role": run.JOB, "lane": "lane-a"})
+    kind, subject, data = await run.start("1.0", effect, state)
+    assert (kind, subject) == ("run.started", "run-1") and data["host"] == "local"
+    running = replace(started_run, stream=data["stream"], pid=data["pid"], host="local")
+    end_kind, end_subject, end_data = await follow_ended("1.1", running, state)
+    assert (end_kind, end_subject, end_data["outcome"]) == ("run.ended", "run-1", "ok")
+    assert json.loads(end_data["result"].strip().splitlines()[-1]) == {
+        "OPENAI_API_KEY": None,
+        "EXA_API_KEY": None,
+        "CEREBRAS_API_KEY": None,
+        "CCU_RUN": "run-1",
+    }
+
+    monkeypatch.setitem(
+        PROFILES,
+        "secrets",
+        {
+            "OPENAI_API_KEY": {"command": ["never"], "inherit": False},
+            "EXA_API_KEY": {"command": ["never"], "inherit": False},
+        },
+    )
+    stricter = await environment("run-stricter", "owner")
+    assert "OPENAI_API_KEY" not in stricter and "EXA_API_KEY" not in stricter
+
+
 def seed_public_and_private_repos(root: Path, base_env: dict[str, str]) -> tuple[Path, Path]:
     def git(*argv: str) -> None:
         subprocess.run(["git", *argv], cwd=root, env=base_env, check=True, capture_output=True)
