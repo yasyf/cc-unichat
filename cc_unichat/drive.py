@@ -700,6 +700,7 @@ def apply_plans(state: State, event: Event, doc: Mapping[str, Any], *, fencing: 
             effects += e1
 
     state, more = reduce.schedule(state, event)
+    state = reduce.serve(state, event, lane.id, *(dp["ask_id"] for dp in dps))
     for dp in dps:
         aid = dp["ask_id"]
         if state[aid].open:

@@ -1404,3 +1404,95 @@ def test_explicit_owner_answers_undo_and_replay_are_preserved(tmp_path: Path) ->
     assert saved == rebuilt == st
     assert not st.defects and dangling(st) == [] and stalled(st) == []
     assert len(list(st.live(Raise))) == 1 and not st["dec-6.2"].open
+
+
+@pytest.mark.anyio
+async def test_first_steered_coordinator_wake_counts_in_spend_by_ask_and_preserves_resumed_session(
+    tmp_path: Path,
+) -> None:
+    from cc_unichat import web
+    from cc_unichat.daemon import Daemon
+    from cc_unichat.log import Log
+    from cc_unichat.spend import ask_of
+
+    log = Log(tmp_path / "first_wake.db")
+    d = Daemon(log, {}, now=lambda: 100.0)
+    try:
+        d.submit("lane.configured", "lane-drive", {"channel": "C1"})
+        d.submit(
+            "cci.record",
+            "cci:ccu",
+            {"kind": "note", "lane": "operator", "text": "Go", "seq": 1, "to": ["lane-drive@ccu"]},
+        )
+        r1 = d.state["lane-drive"].run
+        assert r1 is not None and d.state[r1].asks == frozenset()
+
+        defn = {"deliverable": "Ship it", "items": [{"id": "w1", "worker": "builder", "brief": "Build"}]}
+        started = d.answer({"kind": "drive.started", "subject": "lane-drive", "data": {"run": r1, "drive": defn}})
+        ask_id = started["ask"]
+        assert d.state[r1].asks == frozenset({ask_id})
+        w_run = next(r.id for r in d.state.live(Run) if r.role == "builder")
+
+        d.submit(
+            "run.ended",
+            r1,
+            {"outcome": "ok", "dollars": 0.25, "tokens": {"opus/input": 100}, "model": "opus", "session": "s-c"},
+        )
+        d.submit("run.ended", w_run, {"outcome": "ok", "dollars": 1.00, "tokens": {"opus/input": 400}, "model": "opus"})
+        r2 = d.state["lane-drive"].run
+        assert r2 is not None and d.state[r2].asks == frozenset({ask_id})
+        d.submit(
+            "run.ended",
+            r2,
+            {"outcome": "ok", "dollars": 0.60, "tokens": {"opus/input": 250}, "model": "opus", "session": "s-c"},
+        )
+
+        assert d.state[r1].dollars == pytest.approx(0.25) and d.state[r2].dollars == pytest.approx(0.35)
+        assert d.state[r1].tokens == {"opus/input": 100} and d.state[r2].tokens == {"opus/input": 150}
+        got = d.answer({"kind": "spend", "subject": ""})
+        assert got["dollars"] == pytest.approx(1.60)
+        assert got["by"]["lane"] == pytest.approx({"lane-drive": 1.60})
+        assert got["by"]["ask"] == pytest.approx({ask_id: 1.60})
+
+        view = web.project(d.state, d.now())
+        assert view["cost"]["by"]["ask"] == pytest.approx({ask_id: 1.60})
+        assert next(r for r in view["runs"] if r["id"] == r1)["ask"] == ask_id
+        rebuilt = log.replay(rebuild=True)
+        assert rebuilt == d.state and summary(rebuilt, 100.0)["by"]["ask"] == pytest.approx({ask_id: 1.60})
+    finally:
+        for task in list(d.running):
+            task.cancel()
+        if d.timer:
+            d.timer.cancel()
+        log.db.close()
+
+    # Steered lane.asked attributes; multi-ask, no-ask, and external CLI drive.started stay unattributed.
+    s = Story()
+    s("lane.configured", "lane-a", channel="C1")
+    s("cci.record", "cci:ccu", kind="note", lane="operator", text="Open", seq=1, to=["lane-a@ccu"])
+    r_ask = s.state["lane-a"].run
+    assert r_ask is not None
+    s("lane.asked", "lane-a", run=r_ask, text="Single ask")
+    a_single = f"ask-{s.state.seq}"
+    s("run.ended", r_ask, outcome="ok", dollars=0.25)
+    assert ask_of(s.state, r_ask) == a_single and summary(s.state, s.at)["by"]["ask"] == pytest.approx({a_single: 0.25})
+
+    s("cci.record", "cci:ccu", kind="note", lane="operator", text="Two", seq=2, to=["lane-a@ccu"])
+    r_multi = s.state["lane-a"].run
+    assert r_multi is not None
+    s("lane.asked", "lane-a", run=r_multi, text="Ask A")
+    s("lane.asked", "lane-a", run=r_multi, text="Ask B")
+    s("run.ended", r_multi, outcome="ok", dollars=0.10)
+    assert ask_of(s.state, r_multi) is None
+
+    s("cci.record", "cci:ccu", kind="note", lane="operator", text="External", seq=3, to=["lane-a@ccu"])
+    r_ext = s.state["lane-a"].run
+    assert r_ext is not None
+    s(
+        "drive.started",
+        "lane-a",
+        drive={"deliverable": "CLI drive", "items": [{"id": "x", "worker": "builder", "brief": "Go"}]},
+    )
+    s("run.ended", r_ext, outcome="ok", dollars=0.15)
+    assert ask_of(s.state, r_ext) is None
+    assert summary(s.state, s.at)["by"]["ask"] == pytest.approx({a_single: 0.25, "unknown": 0.25})

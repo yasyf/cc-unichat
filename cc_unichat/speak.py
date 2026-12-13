@@ -114,9 +114,10 @@ def say(state: State, event: Event) -> Result:
         state, woken = settle(state, state[withdrawn].lane, event)
         effects = [*closed, *woken]
     lid, lane = (r := reduce.lane_of(state, event.subject)), r if ("run", None) in data.items() else None
+    state = reduce.serve(state, event, lid, aid := ask.id if (ask := reduce.owning(state, event.subject)) else None)
     work = reduce.lane_work(state)[2].get(lane, set()) - ({event.subject} if kw["done"] else set()) if lane else set()
     if operator := bool(lane and lane in state.subjects and (state[lane].run or work)):
-        state = reduce.deliver(state, lane, event, ask.id if (ask := reduce.owning(state, event.subject)) else None)
+        state = reduce.deliver(state, lane, event, aid)
     d, ch = {k: post.doc[k] for k in post.doc if k != "thread"}, any(type(b) is Change for b in Doc.of(post.doc).blocks)
     state, more = (publish if ch else released)(state, event, post)
     rw = lid and any(a.lane == lid and not (post.done and a.id == post.about) for a in state.live(Ask))

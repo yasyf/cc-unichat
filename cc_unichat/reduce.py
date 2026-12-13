@@ -507,6 +507,12 @@ def settle(state: State, lane_id: str, event: Event) -> Result:
     return state, effects
 
 
+def serve(state: State, event: Event, lane_id: str | None, *ask_ids: str | None) -> State:
+    run, add = state.subjects.get(event.data.get("run") or ""), {i for i in ask_ids if i}
+    ok = isinstance(run, Run) and run.open and run.role == "owner" and run.lane == lane_id
+    return state.put(replace(run, asks=run.asks | add)) if ok and add - run.asks else state
+
+
 def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     data = event.data
     up = state[state[ask.parent].lane] if ask.parent and ask.parent in state.subjects else None
@@ -528,6 +534,7 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
         return state.put(lane, run, told, replace(ask, lane=lane_id, front=run.id, wait=until(run.id))), [effect]
     state = state.put(lane, replace(ask, lane=lane_id, front=None, wait=OWNER))
     own = lane.run is not None and data.get("run") == lane.run
+    state = serve(state, event, lane_id, ask.id) if own else state
     return settle(deliver(state, lane_id, event, ask.id, wake=not own), lane_id, event)
 
 
@@ -1007,7 +1014,8 @@ def decide(state: State, event: Event) -> Result:
         case _:
             raise ValueError(f"{event.subject} cannot own a decision")
     if (old_id := event.data.get("replaces")) is not None:
-        return replace_card(state, event, state[old_id], doc)
+        return replace_card(serve(state, event, lane, state[old_id].ask), event, state[old_id], doc)
+    state = serve(state, event, lane, ask_id)
     decision = Decision(id=f"dec-{event.seq}", wait=OWNER, ask=ask_id, lane=lane, doc=doc)
     state = state.put(decision)
     card = addressed(state, event, f"post-{event.seq}", decision.id, doc, apart=bool(event.data.get("apart")))
@@ -1154,6 +1162,7 @@ RULES["task.updated"] = task_updated_rule
 @on("task")
 def task(state: State, event: Event) -> Result:
     ask, data = state[event.subject], event.data
+    state = serve(state, event, ask.lane, ask.id)
     needs, id, caller = dict(data.get("needs") or {}), f"task-{event.seq}", None
     raw_after = tuple(dict.fromkeys(data.get("after") or ()))
     if needs.get("yield") or needs.get("for"):
