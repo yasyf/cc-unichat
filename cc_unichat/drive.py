@@ -606,6 +606,9 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
         if (td := nn.get("teardown")) in started and (work is None or work.needs.get("teardown") != td):
             chk(False, iid, f"teardown {td!r} already started", "started")
         if work is None:
+            for d in sp["deps"]:
+                if isinstance(t := subjects.get(d), Task) and t.outcome in DEAD and d not in nn.get("always_after", ()):
+                    chk(False, iid, f"{d} already closed {t.outcome}, so {iid!r} after it would never run", "started")
             changed.append(pack_item(sp))
             continue
         if iid in started:
