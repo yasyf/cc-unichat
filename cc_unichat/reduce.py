@@ -507,7 +507,7 @@ def fence_task(
         if close is not None
         else dict(wait=OWNER, outcome=None, why=None, after=task.after if after is None else after)
     )
-    base = {k: v for k, v in task.needs.items() if close is not None or k not in ("verdict", "advised")}
+    base = {k: v for k, v in task.needs.items() if close is not None or k != "verdict"}
     nt = replace(task, needs={**base, **dict(needs), "fence_seq": event.seq}, **kw)
     state = state.drop(*held).put(nt, *stopped) if held else state.put(nt, *stopped)
     return state, [Effect("run.stop", {"run": r.id}) for r in active]
@@ -560,7 +560,7 @@ def rework_or_fail(state: State, event: Event, node: Task, reason: str, failures
         return sync_waits(state)[0], effects
     state = state.put(replace(work, needs={**work.needs, "failures": failures, "history": hist}))
     if not work.needs.get("block_successors", True):
-        nn = {k: v for k, v in node.needs.items() if k != "verdict"} | {"advised": failures}
+        nn = {k: v for k, v in node.needs.items() if k != "verdict"}
         return complete_task(state, event, replace(node, needs=nn), "advised", why=reason)
     state, ce = close_children(state, event, node, "rejected", reason)
     state, more = complete_task(state, event, node, "rejected", why=reason, wake=True)
@@ -589,8 +589,7 @@ def finish_task_run(
                 return rework_or_fail(state, event, task, d, fail)
             ok, summary, fails = drive.evaluate_verdict(task, data, text)
             if ok:
-                nn = {k: v for k, v in task.needs.items() if k != "advised"} | {"verdict": summary}
-                return complete_task(state, event, replace(task, needs=nn), "ok")
+                return complete_task(state, event, replace(task, needs={**task.needs, "verdict": summary}), "ok")
             return rework_or_fail(state, event, task, summary, fails)
     ce: list[Effect] = []
     if outcome == "stopped" or (node == "work" and outcome != "ok"):
@@ -1050,7 +1049,7 @@ def task_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, 
         return why
     ask = subjects.get(subject)
     needs = data.get("needs") if isinstance(data.get("needs"), Mapping) else {}
-    raw_after = data.get("after") if "after" in data else needs.get("after")
+    raw_after = data.get("after")
     if "priority" in data or raw_after is not None:
         if "at" in data or data.get("role") == "parent":
             return "check-back and parent tasks cannot use --after or --priority"
@@ -1110,7 +1109,7 @@ RULES["task.updated"] = task_updated_rule
 def task(state: State, event: Event) -> Result:
     ask, data = state[event.subject], event.data
     needs, id, caller = dict(data.get("needs") or {}), f"task-{event.seq}", None
-    raw_after = tuple(dict.fromkeys([*(data.get("after") or ()), *(needs.pop("after", ()) or ())]))
+    raw_after = tuple(dict.fromkeys(data.get("after") or ()))
     if needs.get("yield") or needs.get("for"):
         caller = state[state[data["run"]].about] if needs.get("yield") else state[needs["for"]]
         needs = {k: v for k, v in needs.items() if k != "yield"} | {"for": caller.id}

@@ -70,8 +70,7 @@ def valid_work(
 
 
 def deps(task: Task) -> tuple[str, ...]:
-    raw = (*task.after, *(a if isinstance(a := task.needs.get("after"), list | tuple) else ()))
-    return tuple(dict.fromkeys(d for d in raw if isinstance(d, str) and d))
+    return tuple(dict.fromkeys(d for d in task.after if isinstance(d, str) and d))
 
 
 def generations(state: State) -> dict[str, int]:
