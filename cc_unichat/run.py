@@ -127,7 +127,15 @@ def lineage_set(edges: Sequence[tuple[str, str]], *seeds: str) -> set[str]:
     for parent, child in edges:
         up[child].add(parent)
         down[parent].add(child)
-    return hosts.reachable(seeds, up.__getitem__) | hosts.reachable(seeds, down.__getitem__)
+
+    def walk(adj: Mapping[str, set[str]]) -> set[str]:
+        found, todo = set(seeds), list(set(seeds))
+        while todo:
+            todo.extend(fresh := adj[todo.pop()] - found)
+            found |= fresh
+        return found
+
+    return walk(up) | walk(down)
 
 
 def ruling_scopes(state: State, subject: Subject, seen: set[str], lane: str | None) -> set[str]:
@@ -762,7 +770,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     found: tuple[str, dict[str, Any]] | None = None
     try:
         sub = state.subjects.get(data["about"])
-        fresh = isinstance(sub, Task) and sub.needs.get("node") == "review"
+        fresh = (node := sub.needs.get("node") if isinstance(sub, Task) else None) == "review"
         resuming = not fresh and profile.get("resume", True)
         project_rules = await context.rules_for(bound.context) if bound and bound.context else ""
         if profile["host"] == CURSOR:
@@ -860,8 +868,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
-        record = f"refs/heads/ccu/{id}" if trees and (not repo_name or repo(repo_name).clone) else None
-        pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees, record)
+        rec = f"refs/heads/ccu/{id}" if node == "work" and trees and (not repo_name or repo(repo_name).clone) else None
+        pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees, rec)
     except Exception as error:
         ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
         if "workspace" in head and head["workspace"] not in ws:
@@ -1024,7 +1032,9 @@ def cost(message: Mapping[str, Any]) -> tuple[float, dict[str, int]]:
 
 
 def spent(paid: Mapping[str, tuple[float, dict[str, int]]]) -> dict[str, Any]:
-    tokens = sum((Counter(counts) for _, counts in paid.values()), Counter())
+    tokens: Counter[str] = Counter()
+    for _, counts in paid.values():
+        tokens.update(counts)
     last = list(paid.values())[-1][1] if paid else {}
     ctx = sum(v for k, v in last.items() if not k.endswith("/output"))
     return {"dollars": sum(dollars for dollars, _ in paid.values()), "tokens": dict(tokens), "context": ctx}
@@ -1111,21 +1121,34 @@ STEP_PROBE = (
     "steps = pathlib.Path.home() / '.cc-remote' / 'steps'\n"
     "d = steps / sys.argv[1]\n"
     "if d.parent != steps or not (lock := d / 'lock').is_file():\n"
-    "    raise SystemExit(print('ccu.step:unknown:no lock') or 0)\n"
-    "with os.fdopen(os.open(lock, os.O_RDONLY)) as f:\n"
-    "    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
-    "    except BlockingIOError: raise SystemExit(print('ccu.step:running') or 0)\n"
-    "    fcntl.flock(f, fcntl.LOCK_UN)\n"
+    "    print('ccu.step:unknown:no lock')\n"
+    "    raise SystemExit(0)\n"
+    "fd = os.open(lock, os.O_RDONLY)\n"
+    "try:\n"
+    "    try:\n"
+    "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "    except BlockingIOError:\n"
+    "        print('ccu.step:running')\n"
+    "        raise SystemExit(0)\n"
+    "    fcntl.flock(fd, fcntl.LOCK_UN)\n"
     "    if (ex := d / 'exit').is_file():\n"
     "        code = ex.read_text().strip()\n"
     "        print(f'ccu.step:ended:{code}' if code.lstrip('-').isdigit() else 'ccu.step:unknown:bad exit')\n"
     "    elif (pf := d / 'pid').is_file() and (raw := pf.read_text().strip()).isdigit() and int(raw) > 0:\n"
-    "        def up(t):\n"
-    "            try: os.kill(t, 0); return True\n"
-    "            except ProcessLookupError: return False\n"
-    "            except PermissionError: return True\n"
-    "        print('ccu.step:running' if any(up(t) for t in (-int(raw), int(raw))) else 'ccu.step:ended:')\n"
-    "    else: print('ccu.step:unknown:no exit or pid')\n"
+    "        alive = False\n"
+    "        for target in (-int(raw), int(raw)):\n"
+    "            try:\n"
+    "                os.kill(target, 0)\n"
+    "                alive = True\n"
+    "            except ProcessLookupError:\n"
+    "                pass\n"
+    "            except PermissionError:\n"
+    "                alive = True\n"
+    "        print('ccu.step:running' if alive else 'ccu.step:ended:')\n"
+    "    else:\n"
+    "        print('ccu.step:unknown:no exit or pid')\n"
+    "finally:\n"
+    "    os.close(fd)\n"
 )
 
 
