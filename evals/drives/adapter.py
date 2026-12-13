@@ -3055,6 +3055,7 @@ class StructuredDriveAdapter:
                                 explicit_kind=drive_kind,
                                 brief=str(raw_item.get("brief") or ""),
                                 wake_idx=stub_widx,
+                                stopped_prior=(iid in item_stopped),
                                 reactive_recheck_handles=reactive_recheck_handles,
                                 reactive_neutral_handles=reactive_neutral_handles,
                             )
@@ -3094,6 +3095,7 @@ class StructuredDriveAdapter:
                                 role,
                                 brief=brief,
                                 wake_idx=stub_widx,
+                                stopped_prior=(iid in item_stopped),
                                 reactive_recheck_handles=reactive_recheck_handles,
                                 reactive_neutral_handles=reactive_neutral_handles,
                             )
