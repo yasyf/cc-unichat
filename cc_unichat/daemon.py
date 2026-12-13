@@ -59,6 +59,22 @@ def prepare(
         )
         if ok_lanes and not ((local and not data.get("run")) or bool(lane and lane in ok_lanes)):
             return f"{subject} is outside this run's lane"
+        if kind == "task.stopped" and any(data.get(k) is not None for k in ("followup", "role", "repo", "effort")):
+            if why := reduce.stopped_msg(subjects, subject):
+                return why
+            if t.role == "parent":
+                return "cannot attach --followup to a parent reply"
+            if not isinstance(f := data.get("followup"), str) or not f.strip():
+                return "--followup must be non-empty"
+            if existing := next((x for x in state.of(Task) if x.needs.get("stop") == subject), None):
+                status = "open" if existing.open else existing.outcome or "closed"
+                return f"{subject} already has follow-up {existing.id} ({status}); use ccu task {existing.ask} BRIEF"
+            role = "builder" if data.get("role") is None else data["role"]
+            roles = [r for r in hosts.PROFILES["role"] if r not in ("owner", "side")]
+            if role == hosts.JOB:
+                return f"unknown role {role}: expected one of {', '.join(roles)}"
+            if errs := hosts.valid_work(role, {k: data.get(k) for k in ("repo", "effort")}, local=local, roles=roles):
+                return errs[0]
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
     if kind == "lane.asked":
@@ -414,7 +430,8 @@ class Daemon:
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
         if kind in ("drive.started", "drive.revised"):
             return drive.reply(state, ev_data["plan"]["ask_id"])
-        return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
+        extra = {"task": tid} if kind == "task.stopped" and (tid := f"task-{state.seq}") in state.subjects else {}
+        return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else extra)
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
         if self.ready and request["kind"] in ("say", "decide"):

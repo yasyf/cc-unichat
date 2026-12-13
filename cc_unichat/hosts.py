@@ -12,12 +12,12 @@ from typing import Any
 import httpx
 
 from . import config
-from .model import Decision, Lane, Run, State, Task
+from .model import Decision, Lane, Release, Run, State, Task
 
 PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
 LOCAL, BOXES = PROFILES["hosts"]["local"], PROFILES["hosts"]["boxes"]
-META, CURSOR, CURSOR_API, JOB, BOX = "lane-meta", "cursor", "https://api.cursor.com", "job", "box"
+META, CURSOR, CURSOR_API, JOB, BOX, RELEASE_TRIES = "lane-meta", "cursor", "https://api.cursor.com", "job", "box", 3
 TERMINAL = frozenset({"FINISHED", "ERROR", "CANCELLED", "EXPIRED", "ARCHIVED"})
 CURSOR_OWNERS = frozenset(o.lower() for o in PROFILES["hosts"].get("cursor_owners", ()))
 CURSOR_ENVS: dict[str, dict[str, str]] = {}
@@ -154,8 +154,28 @@ def failed_ancestor(state: State, task: Task) -> bool:
     return any(blockers(state, s)[1] for i in nodes if isinstance(s := state.subjects.get(i), Task))
 
 
+def stop_releases(state: State, tid: str) -> list[Release]:
+    runs = [r for r in state.of(Run) if r.about == tid and r.role != "judge"]
+    rids = {r.id for r in runs}
+    wss = {w for r in runs if r.released is not True for w in (r.workspace, *r.handed) if w}
+
+    def match(rel: Release) -> bool:
+        base = rel.id.removeprefix("release-").partition(".")[0]
+        ws = rel.workspace or (r.workspace if isinstance(r := state.subjects.get(base), Run) else None)
+        return base in rids or (bool(wss) and ws in wss)
+
+    return sorted((r for r in state.live(Release) if match(r)), key=lambda r: r.id)
+
+
+def stop_blockers(state: State, tid: str) -> list[str]:
+    runs = [r.id for r in state.live(Run) if r.about == tid and r.role != "judge"]
+    return [*runs, *(r.id for r in stop_releases(state, tid) if r.tries < RELEASE_TRIES)]
+
+
 def runnable(state: State, task: Task) -> bool:
-    return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
+    if not (task.open and task.wait.deadline is None and task.role != "parent") or any(blockers(state, task)):
+        return False
+    return not ((st := task.needs.get("stop")) and stop_blockers(state, st))
 
 
 def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]:

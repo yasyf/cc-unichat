@@ -275,7 +275,8 @@ def unlaunched(state: State, event: Event) -> Result:
         or not state[r.about].open
         or reduce.lane_stopped(state, reduce.lane_of_run(state, r))
     ):
-        return state, rel
+        state, more = reduce.schedule(state, event) if rel else (state, [])
+        return state, [*rel, *more]
     held = {k: v for k, v in event.data.items() if k not in ("stream", "workspace", "kept")}
     return state.put(replace(r, held=held, started=None)), rel
 
