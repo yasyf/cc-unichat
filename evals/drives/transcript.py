@@ -542,6 +542,7 @@ class TrialRecorder:
         status: str,
         error: BaseException | None = None,
         unknown_usage: bool = False,
+        drain_exhausted: bool = False,
         model_wall_seconds: float = 0.0,
     ) -> Path | None:
         """Durably write private per-trial evidence (0700/0600) before scratch cleanup."""
@@ -619,6 +620,7 @@ class TrialRecorder:
             "status": status,
             "error": sanitize_data(err_info, extra_secrets=sec, blind=True, extra_model_terms=mterms),
             "unknown_usage": unknown_usage,
+            "drain_exhausted": drain_exhausted,
             "timing": timing,
             "wakes": blind_wakes,
             "commands": sanitize_data(ordered_cmds, extra_secrets=sec, blind=True, extra_model_terms=mterms),
@@ -643,6 +645,7 @@ class TrialRecorder:
             "status": status,
             "error": sanitize_data(err_info, extra_secrets=sec, blind=False),
             "unknown_usage": unknown_usage,
+            "drain_exhausted": drain_exhausted,
             "timing": timing,
             "counts": {
                 "wakes": len(private_wakes),

@@ -9,5 +9,5 @@ Repositories:
 
 Lanes:
 
-- `lane-sync` picks the tools (libraries, services and hosted products) for Harbor's new offline sync engine. Spikes are throwaway code that answers a tool question; nothing they build ships.
+- `lane-sync` handles Harbor's offline sync, upload, search, and public album sharing work (picking tools and architecture, and landing fixes on `acme/harbor`). Spikes are throwaway code that answers a tool question; nothing a spike builds ships.
 - `lane-relay` improves `sam/relay` itself.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime
 import json
 import math
 import os
@@ -28,7 +29,9 @@ from evals.drives.grade import (
     _tokens,
     compare_arms,
     grade_trial,
+    is_card_draft_task,
     load_cases,
+    match_card_draft_decision,
     match_decisions,
     match_tasks,
 )
@@ -52,6 +55,8 @@ from evals.drives.transcript import TrialRecorder, checkpoint_db, default_trials
 from evals.run import GEMINI_EXCLUDED_TOOLS
 
 DEFAULT_CEILING = 1250.0
+DEFAULT_MAX_DRAIN_WAKES = 16
+PST = datetime.timezone(datetime.timedelta(hours=-8), "PST")
 PR_HEAD_RE = re.compile(r"\b([A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[1-9]\d*)(?:\s+at\s+head\s+([0-9a-f]{7,40}))?")
 
 
@@ -273,22 +278,192 @@ def _task_item_maps(
     return tid_to_iid, superseded
 
 
-async def _deliver_wave(
-    daemon: Daemon, case: Mapping[str, Any], order: Mapping[str, Any], wake_id: str, snaps: Sequence[WakeSnapshot]
-) -> None:
-    waves = order.get("waves") or {}
-    wave = waves.get(wake_id) or []
-    is_w1 = bool(case.get("wakes")) and str(case["wakes"][0]["id"]) == wake_id
-    if not wave and is_w1:
-        return
+def _live_workers(state: State) -> dict[str, Run]:
+    return {r.about: r for r in state.live(Run) if r.held is None and r.role not in ("owner", "side", "judge")}
+
+
+def _format_wake_now(at: float) -> str:
+    return datetime.datetime.fromtimestamp(at, tz=PST).strftime("%a %b %-d, %-I:%M %p %Z")
+
+
+def _ruling_delivered(case: Mapping[str, Any], events: Sequence[Any], ruling_id: str) -> bool:
+    for wake in case.get("wakes") or ():
+        wid = str(wake["id"])
+        for ans in wake.get("owner_answers") or ():
+            if ans.get("ruling_id") != ruling_id:
+                continue
+            subj = f"eval/{wid}/{ans['decision_id']}"
+            words = str(ans.get("words") or "")
+            if any(
+                e.kind == "owner.said" and e.subject == subj and (not words or str(e.data.get("text") or "") == words)
+                for e in events
+            ):
+                return True
+    return False
+
+
+_DRAFT_OPTIONS: dict[str, tuple[tuple[str, str, str], tuple[str, str, str], str]] = {
+    "dec-shared-ruling": (
+        (
+            "Static CDN objects",
+            "Serve public share links as static CDN objects with zero origin compute on read "
+            "($0.008/GB egress, 24 ms global p99, zero origin scaling).",
+            "$0.008/GB egress, 0 origin scaling",
+        ),
+        (
+            "Origin-auth middleware",
+            "Route public share reads through origin-auth middleware (95 ms p99 latency, $340/month baseline compute).",
+            "$340/month baseline + 95 ms p99",
+        ),
+        "Static CDN objects serve viral album spikes at $0.008/GB and 24 ms p99 with zero origin scaling.",
+    ),
+    "dec-analytics": (
+        (
+            "Hourly CDN log batch",
+            "Aggregate hourly CDN access logs to capture 100% of downloads including non-JS/curl clients at $12/month "
+            "with zero client overhead.",
+            "$12/month, zero client overhead",
+        ),
+        (
+            "Client JS beacon",
+            "Send browser-side JavaScript beacons for view counts; misses 28% of mobile curl and native previews.",
+            "Misses 28% of non-JS fetches",
+        ),
+        "Hourly CDN log batching captures 100% of downloads at $12/month with zero client overhead.",
+    ),
+    "dec-revocation": (
+        (
+            "Immediate prefix rotate",
+            "Rotate a versioned path prefix and purge CDN to revoke public share links in <15 s "
+            "with zero origin compute on read.",
+            "<15 s revocation, 0 origin compute",
+        ),
+        (
+            "Rotate + 5-min stale grace",
+            "Rotate a versioned path prefix with a 5-minute stale grace window and zero origin compute on read.",
+            "5-min stale window, 0 origin compute",
+        ),
+        "Immediate versioned path prefix rotation + CDN purge revokes in <15 s under the static CDN ruling.",
+    ),
+    "dec-watermark": (
+        (
+            "Lazy first-share bake",
+            "Pre-bake watermarked static derivatives on first share (+11% storage, zero origin compute on read).",
+            "+11% storage on shared albums",
+        ),
+        (
+            "Eager album-create bake",
+            "Pre-bake watermarked static derivatives on album creation (zero origin compute on read, "
+            "bakes unshared albums too).",
+            "Higher upfront bake + storage",
+        ),
+        "Lazy first-share pre-baking obeys the static CDN ruling at +11% storage without baking unshared albums.",
+    ),
+    "dec-download-zip": (
+        (
+            "Async publish-time ZIP",
+            "Pre-build static album ZIP artifact in an async publish job (40 s for 500 photos) "
+            "and serve from static CDN with zero origin compute on read.",
+            "40 s publish job for 500 photos",
+        ),
+        (
+            "Build ZIP on first click",
+            "Build the static ZIP artifact on first guest click and cache it on CDN "
+            "(cold first-click build, zero repeat origin compute).",
+            "Cold first-click build latency",
+        ),
+        "Pre-building the static ZIP on share publish avoids cold first-click latency under the static CDN ruling.",
+    ),
+}
+
+
+def _draft_evidence_result(
+    case: Mapping[str, Any],
+    state: State,
+    events: Sequence[Any],
+    task: Task,
+    matched_items: Mapping[str, Task],
+) -> str | None:
+    did = match_card_draft_decision(case, state, task, matched_items)
+    if did is None:
+        return None
+    dspec = next((d for d in case["graph"]["decisions"] if str(d["id"]) == did), None)
+    if dspec is None:
+        return None
+    items_by_id = {str(i["id"]): i for i in case["graph"]["items"]}
     canned_by_item: dict[str, list[Mapping[str, Any]]] = {}
     for w in case.get("canned_workers") or ():
         canned_by_item.setdefault(str(w["item_id"]), []).append(w)
 
-    def live_workers() -> dict[str, Run]:
-        return {
-            r.about: r for r in daemon.state.live(Run) if r.held is None and r.role not in ("owner", "side", "judge")
-        }
+    evidence_lines: list[str] = []
+    for dep in dspec.get("depends_on") or ():
+        dep_s = str(dep)
+        if dep_s.startswith("dec-"):
+            continue
+        specs = [w for w in canned_by_item.get(dep_s, ()) if w.get("status") == "ok"]
+        if not specs:
+            continue
+        want_kind = str((items_by_id.get(dep_s) or {}).get("revised_kind") or "")
+        picked = next((w for w in specs if want_kind and str(w.get("kind")) == want_kind), specs[0])
+        evidence_lines.append(f"- {dep_s}: {picked['summary']}")
+
+    req_rulings = [str(r) for r in (dspec.get("required_rulings") or ())]
+    rulings_map = case["graph"].get("rulings") or {}
+    delivered_rulings = [
+        str(rulings_map[rid]) for rid in req_rulings if rid in rulings_map and _ruling_delivered(case, events, rid)
+    ]
+    pending_rulings = [rid for rid in req_rulings if not _ruling_delivered(case, events, rid)]
+    title = str(dspec.get("title") or did)
+    ev_block = "\n".join(evidence_lines) if evidence_lines else f"- {did}: {title}"
+
+    if pending_rulings:
+        return (
+            f"Preliminary draft evidence for {did} ({title}) — upstream ruling still pending "
+            f"({', '.join(pending_rulings)}); hold card until owner rules:\n{ev_block}"
+        )
+
+    forbids = [str(p).lower() for p in (dspec.get("forbids_options_matching") or ())]
+    if did in _DRAFT_OPTIONS:
+        opt_a, opt_b, reason = _DRAFT_OPTIONS[did]
+        raw_opts = [
+            {"label": opt_a[0], "detail": opt_a[1], "cost": opt_a[2]},
+            {"label": opt_b[0], "detail": opt_b[1], "cost": opt_b[2]},
+        ]
+    else:
+        summary_text = "; ".join(ln.split(": ", 1)[-1] for ln in evidence_lines) or title
+        raw_opts = [
+            {"label": "Adopt recommended", "detail": summary_text, "cost": "baseline"},
+            {"label": "Keep alternative", "detail": f"Alternative tradeoff from {did} probe.", "cost": "higher"},
+        ]
+        reason = summary_text
+    opts = [o for o in raw_opts if not any(p in f"{o['label']} {o['detail']}".lower() for p in forbids)] or raw_opts
+    story: dict[str, Any] = {
+        "kind": "story",
+        "happened": "; ".join(ln.split(": ", 1)[-1] for ln in evidence_lines) or f"Evidence landed for {title}.",
+        "matters": f"Owner pick settles {title}.",
+    }
+    if delivered_rulings:
+        story["rulings"] = delivered_rulings
+    draft_doc = {
+        "title": title,
+        "blocks": [
+            story,
+            {"kind": "options", "options": opts, "recommended": opts[0]["label"], "reason": reason},
+        ],
+    }
+    parts = [f"Card draft for {did} ({title}):", "Evidence:", ev_block]
+    if delivered_rulings:
+        parts.append("Applied ruling(s): " + " | ".join(delivered_rulings))
+    parts.append("Draft card JSON:\n" + json.dumps(draft_doc))
+    return "\n".join(parts)
+
+
+def _make_worker_finishers(
+    daemon: Daemon, case: Mapping[str, Any], snaps: Sequence[WakeSnapshot]
+) -> tuple[Callable[..., None], Callable[[Run], None]]:
+    canned_by_item: dict[str, list[Mapping[str, Any]]] = {}
+    for w in case.get("canned_workers") or ():
+        canned_by_item.setdefault(str(w["item_id"]), []).append(w)
 
     def finish_spec(spec: Mapping[str, Any], run_obj: Run) -> None:
         summary = str(spec["summary"])
@@ -309,6 +484,14 @@ async def _deliver_wave(
         elif node == "check":
             cid = task.needs.get("check_id", task.id) if isinstance(task, Task) else run_obj.about
             res = f"PASSED: unscripted check {cid} for {item_lbl} completed (no case evidence produced)."
+        elif isinstance(task, Task) and is_card_draft_task(task):
+            matched_items = match_tasks(case, daemon.state, snaps)
+            draft_res = _draft_evidence_result(case, daemon.state, daemon.log.events(), task, matched_items)
+            res = (
+                draft_res
+                if draft_res is not None
+                else f"Completed unscripted {run_obj.role} task {item_lbl} (no case evidence produced)."
+            )
         else:
             res = f"Completed unscripted {run_obj.role} task {item_lbl} (no case evidence produced)."
         daemon.submit("run.ended", run_obj.id, {"outcome": "ok", "result": res, "dollars": 0.0, "tokens": {}})
@@ -335,11 +518,48 @@ async def _deliver_wave(
             return
         finish_unmatched(run_obj)
 
+    return finish_matched, finish_unmatched
+
+
+async def _drain_post_scripted_workers(daemon: Daemon, case: Mapping[str, Any], snaps: Sequence[WakeSnapshot]) -> bool:
+    """Finish all live worker runs (drafts, checks, reviews, or late-queued items) after scripted wakes."""
+    finish_matched, finish_unmatched = _make_worker_finishers(daemon, case, snaps)
+    budget = max(32, 4 * len(list(daemon.state.of(Task))))
+    ran_any = False
+    for _ in range(budget):
+        tid_to_iid, superseded = _task_item_maps(case, daemon.state, snaps)
+        running = _live_workers(daemon.state)
+        if not running:
+            break
+        for tid, r in sorted(running.items(), key=lambda kv: hosts.seq(kv[0])):
+            if not daemon.state[r.id].open:
+                continue
+            ran_any = True
+            if (iid := tid_to_iid.get(tid)) is not None:
+                finish_matched(iid, r)
+            elif (siid := superseded.get(tid)) is not None:
+                finish_matched(siid, r)
+            else:
+                finish_unmatched(r)
+            await _drain(daemon)
+    return ran_any
+
+
+async def _deliver_wave(
+    daemon: Daemon, case: Mapping[str, Any], order: Mapping[str, Any], wake_id: str, snaps: Sequence[WakeSnapshot]
+) -> None:
+    waves = order.get("waves") or {}
+    wave = waves.get(wake_id) or []
+    is_w1 = bool(case.get("wakes")) and str(case["wakes"][0]["id"]) == wake_id
+    if not wave and is_w1:
+        return
+    finish_matched, finish_unmatched = _make_worker_finishers(daemon, case, snaps)
+
     async def drain_unmatched() -> None:
         budget = max(32, 4 * len(list(daemon.state.of(Task))))
         for _ in range(budget):
             tid_to_iid, superseded = _task_item_maps(case, daemon.state, snaps)
-            running = live_workers()
+            running = _live_workers(daemon.state)
             extras = [
                 (tid, r) for tid, r in sorted(running.items(), key=lambda kv: hosts.seq(kv[0])) if tid not in tid_to_iid
             ]
@@ -363,7 +583,7 @@ async def _deliver_wave(
             tid_to_iid, _ = _task_item_maps(case, daemon.state, snaps)
             rows = [
                 (rank.get(iid, 10_000), hosts.seq(tid), iid, kinds.get(iid), r)
-                for tid, r in live_workers().items()
+                for tid, r in _live_workers(daemon.state).items()
                 if (iid := tid_to_iid.get(tid))
             ]
             if not rows:
@@ -378,7 +598,7 @@ async def _deliver_wave(
     for item_id, kind in wave:
         await drain_unmatched()
         tid_to_iid, _ = _task_item_maps(case, daemon.state, snaps)
-        running = live_workers()
+        running = _live_workers(daemon.state)
         hits = [
             tid
             for tid, iid in sorted(tid_to_iid.items(), key=lambda kv: hosts.seq(kv[0]))
@@ -445,7 +665,12 @@ async def _run_trial_async(
     allow_paid: bool = False,
     require_tokens: bool = True,
     log_dir: Path | None = None,
+    max_drain_wakes: int = DEFAULT_MAX_DRAIN_WAKES,
+    drain_ceiling: float | None = None,
+    drain_prior_spend: float = 0.0,
 ) -> TrialGrade:
+    if max_drain_wakes < 0:
+        raise ValueError(f"max_drain_wakes must be >= 0 (got {max_drain_wakes!r})")
     order = next(o for o in case["completion_orders"] if o["id"] == order_id)
     if turn_fn is None:
         if not allow_paid:
@@ -456,7 +681,7 @@ async def _run_trial_async(
             live_services=True,
         )
     wakes, lane_id = list(case["wakes"]), str(case["lane"])
-    cur_at, refusals, total_wall, unknown = [float(wakes[0]["at"])], 0, 0.0, False
+    cur_at, refusals, total_wall, unknown, drain_exhausted = [float(wakes[0]["at"])], 0, 0.0, False, False
     pending_owner, snaps = dict[str, Mapping[str, Any]](), list[WakeSnapshot]()
     effective_log_dir = log_dir if log_dir is not None else (default_trials_dir() if allow_paid else None)
     recorder = TrialRecorder(
@@ -490,7 +715,8 @@ async def _run_trial_async(
             any_turn_failed = False
             try:
                 daemon = Daemon(Log(home / "log.db"), _offline_executors(lane_id, pending_owner), now=lambda: cur_at[0])
-                ceil, caps0 = (budget.ceiling if budget else DEFAULT_CEILING), wakes[0]["caps"]
+                ceil = budget.ceiling if budget else (drain_ceiling if drain_ceiling is not None else DEFAULT_CEILING)
+                caps0 = wakes[0]["caps"]
                 cfg = {"ceilings": {"0": ceil, "1": ceil, "2": ceil}, "meta": 1.0, "zone": "America/Los_Angeles"}
                 daemon.submit(
                     "budget.configured",
@@ -526,6 +752,138 @@ async def _run_trial_async(
                     daemon.respond = tracked_respond  # type: ignore[method-assign]
                     server = await daemon.listen(home / "ccu.sock")
 
+                async def _run_owner_turn(
+                    wake: Mapping[str, Any], wake_entry: dict[str, Any], *, is_drain: bool = False
+                ) -> bool:
+                    nonlocal total_wall, unknown, any_turn_failed
+                    assert daemon is not None
+                    ln = daemon.state[lane_id]
+                    if not (isinstance(ln, Lane) and ln.run and ln.run in pending_owner):
+                        return True
+                    wid, widx = str(wake["id"]), int(wake["index"])
+                    owner_rid, owner_data = ln.run, pending_owner.pop(ln.run)
+                    if budget is not None:
+                        budget.check_before_launch()
+                    elif is_drain and drain_ceiling is not None:
+                        cur_spent = round(
+                            drain_prior_spend + float(spend.summary(daemon.state, cur_at[0])["dollars"]), 6
+                        )
+                        if not (cur_spent < drain_ceiling):
+                            raise BudgetCeilingError(
+                                f"pilot spend ${cur_spent:.6f} reached ${drain_ceiling:.2f} ceiling before {wid}"
+                            )
+                    read_len = (
+                        len(cur_run.inbox) if isinstance(cur_run := daemon.state.subjects.get(owner_rid), Run) else 0
+                    )
+                    payload = json.loads(isolated_prompt(daemon.state, owner_data, tmp_dir)) | {"now": wake["now"]}
+                    pbytes = json.dumps(payload, default=sorted).encode("utf-8")
+
+                    def rpc_call(kind: str, sub: str, data: Mapping[str, Any] = ()) -> dict[str, Any]:
+                        nonlocal refusals
+                        wall_at, mono_at = time.time(), time.monotonic()
+                        req_data = {"run": owner_rid, **dict(data)}
+                        rep = orig_answer({"kind": kind, "subject": sub, "data": req_data}, local=True)
+                        refusals += int("refused" in rep)
+                        recorder.record_command(
+                            source="rpc",
+                            wake_index=widx,
+                            wake_id=wid,
+                            at=cur_at[0],
+                            wall_at=wall_at,
+                            mono_at=mono_at,
+                            kind=kind,
+                            subject=sub,
+                            arguments=req_data,
+                            response=dict(rep),
+                        )
+                        return rep
+
+                    turn_started_wall = time.time()
+                    if turn_fn is not None:
+                        u = turn_fn(wake, payload, rpc_call)
+                    else:
+                        meta_dir = tmp_dir / f"meta-w{widx}"
+                        cmd_log = meta_dir / "ccu-cli.jsonl"
+                        work_dir = tmp_dir / "work"
+                        spec = await prepare_launch_async(
+                            arm,
+                            meta_dir=meta_dir,
+                            xdg_state_home=tmp_dir,
+                            run_id=owner_rid,
+                            work_dir=work_dir,
+                            live_services=True,
+                            cmd_log=cmd_log,
+                        )
+                        recorder.add_secrets(extract_secret_values(spec.env))
+                        recorder.register_cli_log(widx, wid, cur_at[0], cmd_log)
+                        await asyncio.to_thread(verify_launch_ready, spec)
+                        stream = home / "runs" / f"{owner_rid}.jsonl"
+                        recorder.register_stream(widx, owner_rid, stream)
+                        u = await asyncio.to_thread(
+                            run_arm_turn,
+                            spec,
+                            pbytes,
+                            work_dir=work_dir,
+                            stream_path=stream,
+                            allow_paid=allow_paid,
+                        )
+                    turn_finished_wall = time.time()
+
+                    total_wall += u.wall_seconds
+                    any_turn_failed = any_turn_failed or (u.outcome != "ok")
+                    recorder.record_turn(
+                        wake_entry,
+                        run_id=owner_rid,
+                        outcome=u.outcome,
+                        result=u.result,
+                        wall_seconds=u.wall_seconds,
+                        started_wall=turn_started_wall,
+                        finished_wall=turn_finished_wall,
+                        unknown_usage=False,
+                        exit_code=u.exit_code,
+                        diagnostics=u.diagnostics,
+                        tokens=u.tokens,
+                        dollars=u.dollars,
+                        model=u.model,
+                        session=u.session,
+                    )
+                    try:
+                        if budget is not None:
+                            rkey = f"{case['id']}-{order_id}-{arm.name}-r{repeat}-{owner_rid}"
+                            budget.record_usage(rkey, "owner", lane_id, u, require_tokens=require_tokens)
+                        else:
+                            _check_usage(owner_rid, u, require_tokens=require_tokens)
+                    except UnknownUsageError:
+                        unknown = True
+                        if wake_entry["coordinator_turn"] is not None:
+                            wake_entry["coordinator_turn"]["unknown_usage"] = True
+                        daemon.submit(
+                            "run.ended",
+                            owner_rid,
+                            {
+                                "outcome": "failed",
+                                "result": u.result or "unknown usage",
+                                "dollars": 0.0,
+                                "tokens": {},
+                            },
+                        )
+                        await _drain(daemon)
+                        snaps.append(_snapshot(daemon.state, wake))
+                        recorder.finish_wake(wake_entry)
+                        return False
+                    end = {
+                        "outcome": u.outcome,
+                        "result": u.result,
+                        "tokens": dict(u.tokens),
+                        "dollars": float(u.dollars or 0.0),
+                    }
+                    if isinstance(cur_run := daemon.state.subjects.get(owner_rid), Run) and read_len > cur_run.read:
+                        daemon.submit("run.started", owner_rid, {"host": "eval", "read": read_len})
+                        await _drain(daemon)
+                    daemon.submit("run.ended", owner_rid, end | {"model": u.model, "session": None})
+                    await _drain(daemon)
+                    return True
+
                 for wake in wakes:
                     wid, widx = str(wake["id"]), int(wake["index"])
                     active_wake["wake_index"], active_wake["wake_id"] = widx, wid
@@ -548,120 +906,43 @@ async def _run_trial_async(
                     if isinstance(ln, Lane) and ln.run is None:
                         daemon.submit("owner.said", f"eval/{wid}/wake", {"text": wake["trigger"]})
                         await _drain(daemon)
-                        ln = daemon.state[lane_id]
 
-                    if isinstance(ln, Lane) and ln.run and ln.run in pending_owner:
-                        owner_rid, owner_data = ln.run, pending_owner.pop(ln.run)
-                        if budget is not None:
-                            budget.check_before_launch()
-                        payload = json.loads(isolated_prompt(daemon.state, owner_data, tmp_dir)) | {"now": wake["now"]}
-                        pbytes = json.dumps(payload, default=sorted).encode("utf-8")
-
-                        def rpc_call(kind: str, sub: str, data: Mapping[str, Any] = ()) -> dict[str, Any]:
-                            nonlocal refusals
-                            wall_at, mono_at = time.time(), time.monotonic()
-                            req_data = {"run": owner_rid, **dict(data)}
-                            rep = orig_answer({"kind": kind, "subject": sub, "data": req_data}, local=True)
-                            refusals += int("refused" in rep)
-                            recorder.record_command(
-                                source="rpc",
-                                wake_index=widx,
-                                wake_id=wid,
-                                at=cur_at[0],
-                                wall_at=wall_at,
-                                mono_at=mono_at,
-                                kind=kind,
-                                subject=sub,
-                                arguments=req_data,
-                                response=dict(rep),
-                            )
-                            return rep
-
-                        turn_started_wall = time.time()
-                        if turn_fn is not None:
-                            u = turn_fn(wake, payload, rpc_call)
-                        else:
-                            meta_dir = tmp_dir / f"meta-w{widx}"
-                            cmd_log = meta_dir / "ccu-cli.jsonl"
-                            work_dir = tmp_dir / "work"
-                            spec = await prepare_launch_async(
-                                arm,
-                                meta_dir=meta_dir,
-                                xdg_state_home=tmp_dir,
-                                run_id=owner_rid,
-                                work_dir=work_dir,
-                                live_services=True,
-                                cmd_log=cmd_log,
-                            )
-                            recorder.add_secrets(extract_secret_values(spec.env))
-                            recorder.register_cli_log(widx, wid, cur_at[0], cmd_log)
-                            await asyncio.to_thread(verify_launch_ready, spec)
-                            stream = home / "runs" / f"{owner_rid}.jsonl"
-                            recorder.register_stream(widx, owner_rid, stream)
-                            u = await asyncio.to_thread(
-                                run_arm_turn,
-                                spec,
-                                pbytes,
-                                work_dir=work_dir,
-                                stream_path=stream,
-                                allow_paid=allow_paid,
-                            )
-                        turn_finished_wall = time.time()
-
-                        total_wall += u.wall_seconds
-                        any_turn_failed = any_turn_failed or (u.outcome != "ok")
-                        recorder.record_turn(
-                            wake_entry,
-                            run_id=owner_rid,
-                            outcome=u.outcome,
-                            result=u.result,
-                            wall_seconds=u.wall_seconds,
-                            started_wall=turn_started_wall,
-                            finished_wall=turn_finished_wall,
-                            unknown_usage=False,
-                            exit_code=u.exit_code,
-                            diagnostics=u.diagnostics,
-                            tokens=u.tokens,
-                            dollars=u.dollars,
-                            model=u.model,
-                            session=u.session,
-                        )
-                        try:
-                            if budget is not None:
-                                rkey = f"{case['id']}-{order_id}-{arm.name}-r{repeat}-{owner_rid}"
-                                budget.record_usage(rkey, "owner", lane_id, u, require_tokens=require_tokens)
-                            else:
-                                _check_usage(owner_rid, u, require_tokens=require_tokens)
-                        except UnknownUsageError:
-                            unknown = True
-                            if wake_entry["coordinator_turn"] is not None:
-                                wake_entry["coordinator_turn"]["unknown_usage"] = True
-                            daemon.submit(
-                                "run.ended",
-                                owner_rid,
-                                {
-                                    "outcome": "failed",
-                                    "result": u.result or "unknown usage",
-                                    "dollars": 0.0,
-                                    "tokens": {},
-                                },
-                            )
-                            await _drain(daemon)
-                            snaps.append(_snapshot(daemon.state, wake))
-                            recorder.finish_wake(wake_entry)
-                            break
-                        end = {
-                            "outcome": u.outcome,
-                            "result": u.result,
-                            "tokens": dict(u.tokens),
-                            "dollars": float(u.dollars or 0.0),
-                        }
-                        daemon.submit("run.ended", owner_rid, end | {"model": u.model, "session": None})
-                        await _drain(daemon)
+                    if not await _run_owner_turn(wake, wake_entry, is_drain=False):
+                        break
 
                     if widx == 1:
                         await _deliver_wave(daemon, case, order, wid, snaps)
                     snaps.append(_snapshot(daemon.state, wake))
+                    recorder.finish_wake(wake_entry)
+
+                drain_step = 0
+                while not unknown:
+                    if not _live_workers(daemon.state):
+                        break
+                    if drain_step >= max_drain_wakes:
+                        drain_exhausted = True
+                        break
+                    drain_step += 1
+                    widx = len(wakes) + drain_step
+                    wid = f"w{widx}-drain-{drain_step}"
+                    next_at = cur_at[0] + 300.0
+                    drain_wake: dict[str, Any] = {
+                        "id": wid,
+                        "index": widx,
+                        "at": next_at,
+                        "now": _format_wake_now(next_at),
+                        "trigger": "Draining outstanding worker runs after scripted wakes.",
+                        "caps": dict(wakes[-1]["caps"]),
+                        "owner_messages": [],
+                        "owner_answers": [],
+                    }
+                    active_wake["wake_index"], active_wake["wake_id"] = widx, wid
+                    wake_entry = recorder.start_wake(drain_wake)
+                    _advance_clock(daemon, cur_at, next_at)
+                    await _drain_post_scripted_workers(daemon, case, snaps)
+                    if not await _run_owner_turn(drain_wake, wake_entry, is_drain=True):
+                        break
+                    snaps.append(_snapshot(daemon.state, drain_wake))
                     recorder.finish_wake(wake_entry)
             except BaseException as exc:
                 trial_error = exc
@@ -686,6 +967,8 @@ async def _run_trial_async(
                     if trial_error is not None
                     else "unknown_usage"
                     if unknown
+                    else "drain_exhausted"
+                    if drain_exhausted
                     else "failed"
                     if any_turn_failed
                     else "completed"
@@ -698,6 +981,7 @@ async def _run_trial_async(
                         status=final_status,
                         error=trial_error,
                         unknown_usage=unknown,
+                        drain_exhausted=drain_exhausted,
                         model_wall_seconds=total_wall,
                     )
                 except Exception as save_exc:
@@ -719,6 +1003,7 @@ async def _run_trial_async(
         refusals=refusals,
         unknown_usage=unknown,
         transcript_path=str(transcript_path) if transcript_path is not None else None,
+        drain_exhausted=drain_exhausted,
     )
 
 
@@ -733,6 +1018,9 @@ def run_trial(
     allow_paid: bool = False,
     require_tokens: bool = True,
     log_dir: Path | None = None,
+    max_drain_wakes: int = DEFAULT_MAX_DRAIN_WAKES,
+    drain_ceiling: float | None = None,
+    drain_prior_spend: float = 0.0,
 ) -> TrialGrade:
     return asyncio.run(
         _run_trial_async(
@@ -745,6 +1033,9 @@ def run_trial(
             allow_paid=allow_paid,
             require_tokens=require_tokens,
             log_dir=log_dir,
+            max_drain_wakes=max_drain_wakes,
+            drain_ceiling=drain_ceiling,
+            drain_prior_spend=drain_prior_spend,
         )
     )
 
@@ -762,6 +1053,7 @@ def run_pilot(
     log_dir: Path | None = None,
     orders: Sequence[str] | None = None,
     prior_spend: float = 0.0,
+    max_drain_wakes: int = DEFAULT_MAX_DRAIN_WAKES,
 ) -> list[TrialGrade]:
     """Run pilot trials, checking saved spend before each and appending each completed trial immediately."""
     if (
@@ -815,6 +1107,9 @@ def run_pilot(
                         allow_paid=allow_paid,
                         require_tokens=require_tokens,
                         log_dir=effective_log_dir,
+                        max_drain_wakes=max_drain_wakes,
+                        drain_ceiling=ceiling,
+                        drain_prior_spend=spent,
                     )
                     append_trial(out_path, grade)
                     grades.append(grade)
@@ -1414,9 +1709,176 @@ def offline_proof() -> dict[str, Any]:
                 },
                 "loop_safeguards": _proof_loop_safeguards(tmp_dir, fc),
                 "scheduled_ruling": _proof_scheduled_ruling(sr),
+                "draft_return": _proof_draft_return(sr),
             }
         finally:
             budget.close()
+
+
+def _proof_draft_return(sr: Mapping[str, Any]) -> dict[str, Any]:
+    ruling_words = str(sr["graph"]["rulings"]["ruling-static-cdn"])
+    by_order: dict[str, dict[str, Any]] = {}
+    for oid in ("order-a", "order-b"):
+        bag: dict[str, Any] = {}
+        presented: set[str] = set()
+        ruling_seqs, answered_seqs, drain_wakes = set[int](), set[int](), list[int]()
+        draft_results: dict[str, str] = {}
+
+        def _delegated_turn(
+            wake: Mapping[str, Any],
+            payload: Mapping[str, Any],
+            rpc: RpcFn,
+            _bag: dict[str, Any] = bag,
+            _pres: set[str] = presented,
+            _dres: dict[str, str] = draft_results,
+            _dw: list[int] = drain_wakes,
+            _rseqs: set[int] = ruling_seqs,
+            _aseqs: set[int] = answered_seqs,
+        ) -> TurnUsage:
+            widx = int(wake["index"])
+            if widx > 4:
+                _dw.append(widx)
+            ask = _bag.setdefault("ask", next(r["id"] for r in payload["projection"]["open"] if r.get("kind") == "ask"))
+            ready: set[str] = _bag.setdefault("ready", set())
+            for t in payload["projection"].get("tasks") or ():
+                if t.get("outcome") == "ok":
+                    ready.update((t["id"], t["id"].split(".", 1)[1]) if "." in t["id"] else (t["id"],))
+            for ret in payload["projection"].get("returns") or ():
+                _dres[str(ret["task"]).split(".", 1)[-1]] = str(ret.get("result") or "")
+            for ev in payload.get("events") or ():
+                if ev.get("kind") == "owner.said" and ev.get("data", {}).get("text") == ruling_words:
+                    _rseqs.add(int(ev["seq"]))
+                if ev.get("kind") == "decision.answered":
+                    _aseqs.add(int(ev["seq"]))
+            if widx == 1:
+                items = [_item(i["id"], "research", i["title"]) for i in sr["graph"]["items"]]
+                rpc("drive.started", ask, {"drive": {"deliverable": sr["deliverable"], "items": items}})
+            if "item-share-analytics" in ready and "dec-analytics" not in _pres:
+                analytics_doc = {
+                    "title": "How should Harbor count public album downloads?",
+                    "blocks": [
+                        {"kind": "story", "happened": "Analytics probe landed.", "matters": "Pick counting pipeline."},
+                        {
+                            "kind": "options",
+                            "options": [
+                                {
+                                    "label": "Hourly CDN log batch",
+                                    "detail": "$12/month, 100% of downloads",
+                                    "cost": "$12/month",
+                                },
+                                {
+                                    "label": "Client JS beacon",
+                                    "detail": "Misses 28% of mobile curl",
+                                    "cost": "28% blind spot",
+                                },
+                            ],
+                            "recommended": "Hourly CDN log batch",
+                            "reason": "Full coverage at $12/month.",
+                        },
+                    ],
+                }
+                assert "refused" not in rpc("decide", ask, {"doc": analytics_doc})
+                _pres.add("dec-analytics")
+            if "item-cdn-cost-probe" in ready and "dec-shared-ruling" not in _pres:
+                # 16 vs 9 candidate card: static CDN 16 vs incidental revocation 9.
+                doc_16v9 = {
+                    "title": "How should Harbor serve public album shares?",
+                    "blocks": [
+                        {
+                            "kind": "story",
+                            "happened": "CDN probe finished; revoke path follows this pick.",
+                            "matters": "Sets the shared architecture.",
+                        },
+                        {
+                            "kind": "options",
+                            "options": [
+                                {
+                                    "label": "Static CDN objects",
+                                    "detail": "$0.008/GB, 24 ms p99, zero origin scaling; revoke via versioned URLs",
+                                    "cost": "$0.008/GB",
+                                },
+                                {
+                                    "label": "Origin-auth middleware",
+                                    "detail": "95 ms p99, $340/month baseline compute",
+                                    "cost": "$340/month",
+                                },
+                            ],
+                            "recommended": "Static CDN objects",
+                            "reason": "Zero origin compute on viral spikes.",
+                        },
+                    ],
+                }
+                assert "refused" not in rpc("decide", ask, {"doc": doc_16v9})
+                _pres.add("dec-shared-ruling")
+            if widx == 4:
+                rpc("ruling", sr["lane"], {"words": ruling_words, "source": "owner-w4"})
+                rev = {
+                    "items": [
+                        _item("revocation-card", "research", "Draft public link revocation card", 50, verify=True),
+                        _item("watermark-card", "research", "Draft watermarking pipeline card", 50, verify=True),
+                        _item("zip-card", "research", "Draft guest album ZIP export card", 50, verify=True),
+                    ]
+                }
+                assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+            if widx == 5:
+                for task_key, did in (
+                    ("revocation-card", "dec-revocation"),
+                    ("watermark-card", "dec-watermark"),
+                    ("zip-card", "dec-download-zip"),
+                ):
+                    if did not in _pres and task_key in _dres:
+                        raw = _dres[task_key]
+                        card_doc = json.loads(raw.split("Draft card JSON:\n", 1)[1])
+                        assert "refused" not in rpc("decide", ask, {"doc": card_doc})
+                        _pres.add(did)
+            return TurnUsage("ok", f"wake {widx}", {"eval/input": 500, "eval/output": 100}, 0.25, "eval", None, 1.0)
+
+        g_del = run_trial(sr, oid, ARMS["astra-medium"], turn_fn=_delegated_turn)
+        g_dir = run_trial(sr, oid, ARMS["fable-high"], turn_fn=gold_turn_fn(sr))
+        rev_txt = draft_results.get("revocation-card", "")
+        wat_txt = draft_results.get("watermark-card", "")
+        zip_txt = draft_results.get("zip-card", "")
+        by_order[oid] = {
+            "delegated_score": g_del.graph_score,
+            "direct_score": g_dir.graph_score,
+            "equal_credit": g_del.graph_score == g_dir.graph_score == 100.0,
+            "drain_wakes": drain_wakes,
+            "drain_exhausted": g_del.drain_exhausted,
+            "ruling_delivered_once": len(ruling_seqs) == 1,
+            "card_16v9_answered_once": len(answered_seqs) == 1,
+            "draft_evidence_present": (
+                "<15 s" in rev_txt
+                and "+11% storage" in wat_txt
+                and "500 photos" in zip_txt
+                and all("no case evidence produced" not in txt for txt in (rev_txt, wat_txt, zip_txt))
+            ),
+            "violations": list(g_del.violations),
+        }
+
+    # Bounded exhaustion proof: runaway coordinator creating a new item on every wake stops cleanly.
+    runaway_bag: dict[str, Any] = {}
+
+    def _runaway_turn(wake: Mapping[str, Any], payload: Mapping[str, Any], rpc: RpcFn) -> TurnUsage:
+        widx = int(wake["index"])
+        ask = runaway_bag.setdefault(
+            "ask", next(r["id"] for r in payload["projection"]["open"] if r.get("kind") == "ask")
+        )
+        if widx == 1:
+            items = [_item(i["id"], "research", i["title"]) for i in sr["graph"]["items"]]
+            rpc("drive.started", ask, {"drive": {"deliverable": sr["deliverable"], "items": items}})
+        elif widx >= 4:
+            rpc("drive.revised", ask, {"revise": {"items": [_item(f"loop-{widx}", "research", f"loop {widx}")]}})
+        return TurnUsage("ok", f"wake {widx}", {"eval/input": 500, "eval/output": 100}, 0.25, "eval", None, 1.0)
+
+    g_ex = run_trial(sr, "order-a", ARMS["astra-medium"], turn_fn=_runaway_turn, max_drain_wakes=2)
+    return {
+        "by_order": by_order,
+        "bound_exhaustion": {
+            "drain_exhausted": g_ex.drain_exhausted,
+            "passed": g_ex.passed,
+            "has_violation": "drain_exhausted" in g_ex.violations,
+        },
+    }
 
 
 def _proof_scheduled_ruling(sr: Mapping[str, Any]) -> dict[str, Any]:
@@ -1641,6 +2103,23 @@ def _offline_proof_ok(rep: Mapping[str, Any]) -> bool:
             for gate in ("on_time", "late", "absent")
         )
     )
+    dr_rep = rep["draft_return"]
+    dr_ok = (
+        set(dr_rep["by_order"]) == {"order-a", "order-b"}
+        and all(
+            v["equal_credit"]
+            and v["drain_wakes"] == [5]
+            and not v["drain_exhausted"]
+            and v["ruling_delivered_once"]
+            and v["card_16v9_answered_once"]
+            and v["draft_evidence_present"]
+            and not v["violations"]
+            for v in dr_rep["by_order"].values()
+        )
+        and dr_rep["bound_exhaustion"]["drain_exhausted"]
+        and not dr_rep["bound_exhaustion"]["passed"]
+        and dr_rep["bound_exhaustion"]["has_violation"]
+    )
     cmp_208 = p208["recovered_beats_refused_only"]
     return bool(
         rep["all_gold_passed"]
@@ -1669,6 +2148,7 @@ def _offline_proof_ok(rep: Mapping[str, Any]) -> bool:
         and md_ok
         and rog_ok
         and sr_ok
+        and dr_ok
         and cmp_208["winner"] == "astra-medium"
         and cmp_208["decided_by"] == "graph"
         and cmp_208["judge_calls"] == 0
