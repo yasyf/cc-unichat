@@ -3239,8 +3239,17 @@ async def test_cursor_drive_work_head_replay_checks_after_branch_move(
 
     cap = tmp_path / "cap"
     cap.mkdir()
-    box_home = tmp_path / "box-home"
-    box_home.mkdir()
+    box_home_file = tmp_path / "box-home.txt"
+
+    def fresh_box(name: str, *, baked: bool = False) -> Path:
+        bh = tmp_path / f"box-{name}"
+        bh.mkdir()
+        if baked:
+            git("clone", "-q", str(bare), str(bh / "baked"))
+        box_home_file.write_text(str(bh))
+        return bh
+
+    fresh_box("cbox")
     fake_remote = tmp_path / "fake-cc-remote"
     fake_remote.write_text(
         f"#!{sys.executable}\n"
@@ -3250,8 +3259,9 @@ async def test_cursor_drive_work_head_replay_checks_after_branch_move(
         "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']: pass\n"
         "elif args[:1] == ['step']:\n"
         "    cmd = args[args.index('--') + 1 :]\n"
+        "    if cmd[:2] == ['uv', 'tool']: raise SystemExit(0)\n"
         "    env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
-        f"    env['HOME'] = {json.dumps(str(box_home))}\n"
+        f"    env['HOME'] = open({json.dumps(str(box_home_file))}).read().strip()\n"
         "    env['GIT_CONFIG_NOSYSTEM'] = '1'\n"
         "    env['GIT_CONFIG_COUNT'] = '1'\n"
         f"    env['GIT_CONFIG_KEY_0'] = 'url.file://{bare}.insteadOf'\n"
@@ -3269,6 +3279,19 @@ async def test_cursor_drive_work_head_replay_checks_after_branch_move(
             'hd = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(); '
             f'(d / "{tag}.head").write_text(hd); '
             f'(d / "{tag}.marker").write_text(pathlib.Path("marker.txt").read_text().strip())\''
+        )
+
+    def review_probe(tag: str) -> str:
+        return (
+            "import json, pathlib, subprocess, sys; "
+            f"d = pathlib.Path({json.dumps(str(cap))}); "
+            'p = json.loads(sys.stdin.read())["projection"]; '
+            'hd = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(); '
+            f'(d / "{tag}.head").write_text(hd); '
+            f'(d / "{tag}.cwd").write_text(str(pathlib.Path.cwd().resolve())); '
+            f'(d / "{tag}.marker").write_text(pathlib.Path("marker.txt").read_text().strip()); '
+            f'(d / "{tag}.ev").write_text(json.dumps(p["evidence"])); '
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'ok'}), flush=True)"
         )
 
     async def wait_exit(stream: Path, r: Run) -> dict[str, Any]:
@@ -3293,6 +3316,7 @@ async def test_cursor_drive_work_head_replay_checks_after_branch_move(
                     "worker": "implement",
                     "repo": "o/demo",
                     "brief": "implement feature",
+                    "verify": True,
                     "checks": [
                         {"id": "cloc", "command": probe_cmd("loc"), "host": "local"},
                         {"id": "cbox", "command": probe_cmd("box"), "host": "box"},
@@ -3302,7 +3326,12 @@ async def test_cursor_drive_work_head_replay_checks_after_branch_move(
         },
     )
     s = st.state.seq
-    wid, cloc, cbox = f"task-{s}.w", f"task-{s}.w.check.cloc", f"task-{s}.w.check.cbox"
+    wid, cloc, cbox, rev = (
+        f"task-{s}.w",
+        f"task-{s}.w.check.cloc",
+        f"task-{s}.w.check.cbox",
+        f"task-{s}.w.review",
+    )
     wrun_id = next(r.id for r in st.state.live(Run) if r.about == wid)
 
     k, _, sd = await run.start(
@@ -3322,7 +3351,7 @@ async def test_cursor_drive_work_head_replay_checks_after_branch_move(
     st("run.ended", wrun_id, **fd)
     assert st.state[wrun_id].head == sha1
 
-    # Move the pushed branch forward after exit; both local and box checks must still land on sha1.
+    # Move the pushed branch forward after exit; checks and local/nonbaked/baked reviews must still land on sha1.
     (pusher / "marker.txt").write_text("work-v2-moved\n")
     git("-C", str(pusher), "commit", "-q", "-am", "v2")
     sha2 = git("-C", str(pusher), "rev-parse", "HEAD")
@@ -3342,8 +3371,45 @@ async def test_cursor_drive_work_head_replay_checks_after_branch_move(
     k, _, d = await run.start(
         "cbox", Effect("run.start", {"run": cbox_run, "role": hosts.JOB, "about": cbox, "lane": "lane-a"}), st.state
     )
-    assert k == "run.started" and (await wait_exit(Path(d["stream"]), st.state[cbox_run]))["outcome"] == "ok"
+    assert k == "run.started"
+    box_done = await wait_exit(Path(d["stream"]), st.state[cbox_run])
+    assert box_done["outcome"] == "ok"
     assert (cap / "box.head").read_text() == sha1 and (cap / "box.marker").read_text() == "work-v1"
+    st("run.ended", cbox_run, **box_done)
+
+    ev = hosts.dep_evidence(st.state, st.state[rev])
+    assert ev[0]["repo"] == "o/demo" and ev[0]["ref"] == sha1
+    assert [c["ref"] for c in ev[0]["checks"]] == [sha1, sha1]
+
+    rev_run = next(r.id for r in st.state.live(Run) if r.about == rev)
+    orig_cmd, orig_rev, orig_hosts = run.command, run.PROFILES["role"]["review"], run.PROFILES["hosts"]
+
+    async def run_review(tag: str, *, role_over: dict[str, Any] | None = None, host_over: dict[str, Any] | None = None):
+        monkeypatch.setattr(run, "command", lambda *a, **kw: ([sys.executable, "-c", review_probe(tag)], b""))
+        monkeypatch.setitem(run.PROFILES["role"], "review", orig_rev | (role_over or {}))
+        monkeypatch.setitem(run.PROFILES, "hosts", orig_hosts | (host_over or {}))
+        rk, _, rd = await run.start(
+            tag, Effect("run.start", {"run": rev_run, "role": "review", "about": rev, "lane": "lane-a"}), st.state
+        )
+        assert rk == "run.started" and (await wait_exit(Path(rd["stream"]), st.state[rev_run]))["outcome"] == "ok"
+        assert (cap / f"{tag}.head").read_text() == sha1 and (cap / f"{tag}.marker").read_text() == "work-v1"
+        got_ev = json.loads((cap / f"{tag}.ev").read_text())
+        assert got_ev[0]["ref"] == sha1 and [c["ref"] for c in got_ev[0]["checks"]] == [sha1, sha1]
+
+    await run_review("rev-loc")
+    bh_nb = fresh_box("rev-nb")
+    await run_review(
+        "rev-nb", role_over={"host": "remote"}, host_over={"box_checkout": "~/other", "box_repo": "o/other"}
+    )
+    assert (cap / "rev-nb.cwd").read_text() == str((bh_nb / "box" / "demo").resolve())
+    bh_bk = fresh_box("rev-bk", baked=True)
+    await run_review(
+        "rev-bk", role_over={"host": "remote"}, host_over={"box_checkout": "~/baked", "box_repo": "o/demo"}
+    )
+    assert (cap / "rev-bk.cwd").read_text() == str((bh_bk / "baked").resolve())
+    monkeypatch.setattr(run, "command", orig_cmd)
+    monkeypatch.setitem(run.PROFILES["role"], "review", orig_rev)
+    monkeypatch.setitem(run.PROFILES, "hosts", orig_hosts)
 
     # SSE result.git avoids a status call, public HTTPS lookup works without a local clone, and non-drive skips head.
     monkeypatch.setitem(REPOS, "o/demo", Repo("o/demo", {"cursor_env": "app"}, None))
@@ -3403,6 +3469,7 @@ async def test_cursor_drive_work_leaves_head_empty_for_absent_renamed_or_multipl
 ) -> None:
     import shutil
     import subprocess
+    import sys
 
     from .test_drive import setup_lane_story
 
@@ -3429,10 +3496,13 @@ async def test_cursor_drive_work_leaves_head_empty_for_absent_renamed_or_multipl
     home = tmp_path / "home"
     home.mkdir()
     Log(home / "log.db").db.close()
+    (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(run.effects, "HOME", home)
     monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "KEYS", {})
     monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setitem(REPOS, "o/demo", Repo("o/demo", {"cursor_env": "app"}, clone))
 
     cases: list[tuple[str, str, dict[str, Any] | None]] = [
@@ -3464,11 +3534,56 @@ async def test_cursor_drive_work_leaves_head_empty_for_absent_renamed_or_multipl
 
     cap = tmp_path / "cap"
     cap.mkdir()
+    box_home_file, step_log = tmp_path / "box-home.txt", tmp_path / "steps.jsonl"
+    fake_remote = tmp_path / "fake-cc-remote"
+    fake_remote.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['pool', 'claim']: print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
+        "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']: pass\n"
+        "elif args[:1] == ['step']:\n"
+        "    cmd = args[args.index('--') + 1 :]\n"
+        f"    with open({json.dumps(str(step_log))}, 'a') as f: f.write(json.dumps(cmd) + '\\n')\n"
+        "    if cmd[:2] == ['uv', 'tool']: raise SystemExit(0)\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
+        f"    env['HOME'] = open({json.dumps(str(box_home_file))}).read().strip()\n"
+        "    env['GIT_CONFIG_NOSYSTEM'] = '1'\n"
+        "    env['GIT_CONFIG_COUNT'] = '1'\n"
+        f"    env['GIT_CONFIG_KEY_0'] = 'url.file://{bare}.insteadOf'\n"
+        "    env['GIT_CONFIG_VALUE_0'] = 'https://github.com/o/demo'\n"
+        "    if cmd[0] == 'python3': cmd[0] = sys.executable\n"
+        "    raise SystemExit(subprocess.call(cmd, env=env, cwd=env['HOME']))\n"
+    )
+    fake_remote.chmod(0o755)
+    monkeypatch.setattr(run, "remote", lambda *verb: [str(fake_remote), *verb])
+
     check_cmd = (
         "python3 -c 'import pathlib, subprocess; "
         f"pathlib.Path({json.dumps(str(cap / 'default.head'))}).write_text("
         'subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip())\''
     )
+
+    def rev_probe(tag: str) -> str:
+        return (
+            "import json, pathlib, subprocess, sys; "
+            f"d = pathlib.Path({json.dumps(str(cap))}); "
+            'p = json.loads(sys.stdin.read())["projection"]; '
+            'hd = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(); '
+            f'(d / "{tag}.head").write_text(hd); '
+            f'(d / "{tag}.ev").write_text(json.dumps(p["evidence"])); '
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'ok'}), flush=True)"
+        )
+
+    async def wait_done(stream: Path, r: Run) -> dict[str, Any]:
+        for _ in range(400):
+            info = run.inspect_stream(stream)
+            if info[3] is not None:
+                done = run.ended_from(r, info, stream)
+                assert done is not None
+                return done[2]
+            await asyncio.sleep(0.02)
+        raise AssertionError("timeout")
 
     for tag, status, git_meta in cases:
         st = setup_lane_story()
@@ -3483,13 +3598,14 @@ async def test_cursor_drive_work_leaves_head_empty_for_absent_renamed_or_multipl
                         "worker": "implement",
                         "repo": "o/demo",
                         "brief": tag,
+                        "verify": True,
                         "checks": [{"id": "c", "command": check_cmd, "host": "local"}],
                     }
                 ],
             },
         )
         s = st.state.seq
-        wid, cid = f"task-{s}.w", f"task-{s}.w.check.c"
+        wid, cid, rev = f"task-{s}.w", f"task-{s}.w.check.c", f"task-{s}.w.review"
         rid = next(r.id for r in st.state.live(Run) if r.about == wid)
         stream = home / "runs" / f"{tag}.jsonl"
         stream.parent.mkdir(parents=True, exist_ok=True)
@@ -3518,8 +3634,44 @@ async def test_cursor_drive_work_leaves_head_empty_for_absent_renamed_or_multipl
                 st.state,
             )
             assert sk == "run.started"
-            for _ in range(400):
-                if run.inspect_stream(Path(sd["stream"]))[3] is not None:
-                    break
-                await asyncio.sleep(0.02)
-            assert (cap / "default.head").read_text() == main1
+            cdone = await wait_done(Path(sd["stream"]), st.state[crun])
+            assert cdone["outcome"] == "ok" and (cap / "default.head").read_text() == main1
+            st("run.ended", crun, **cdone)
+            ev = hosts.dep_evidence(st.state, st.state[rev])
+            assert "ref" not in ev[0] and all("ref" not in c for c in ev[0]["checks"])
+            rev_run = next(r.id for r in st.state.live(Run) if r.about == rev)
+            orig_cmd, orig_rev, orig_hosts = run.command, run.PROFILES["role"]["review"], run.PROFILES["hosts"]
+            for rtag, role_over, host_over, baked in (
+                ("empty-loc", {}, {}, False),
+                ("empty-nb", {"host": "remote"}, {"box_checkout": "~/other", "box_repo": "o/other"}, False),
+                ("empty-bk", {"host": "remote"}, {"box_checkout": "~/baked", "box_repo": "o/demo"}, True),
+            ):
+                if role_over:
+                    bh = tmp_path / f"box-{rtag}"
+                    bh.mkdir()
+                    if baked:
+                        git("clone", "-q", str(bare), str(bh / "baked"))
+                    box_home_file.write_text(str(bh))
+                    step_log.write_text("")
+                monkeypatch.setattr(
+                    run, "command", lambda *a, t=rtag, **kw: ([sys.executable, "-c", rev_probe(t)], b"")
+                )
+                monkeypatch.setitem(run.PROFILES["role"], "review", orig_rev | role_over)
+                monkeypatch.setitem(run.PROFILES, "hosts", orig_hosts | host_over)
+                rk, _, rd = await run.start(
+                    rtag,
+                    Effect("run.start", {"run": rev_run, "role": "review", "about": rev, "lane": "lane-a"}),
+                    st.state,
+                )
+                assert (
+                    rk == "run.started" and (await wait_done(Path(rd["stream"]), st.state[rev_run]))["outcome"] == "ok"
+                )
+                assert (cap / f"{rtag}.head").read_text() == main1
+                got_ev = json.loads((cap / f"{rtag}.ev").read_text())
+                assert "ref" not in got_ev[0] and all("ref" not in c for c in got_ev[0]["checks"])
+                if role_over:
+                    steps = [json.loads(ln) for ln in step_log.read_text().splitlines()]
+                    assert [s[0] for s in steps] == (["uv", "sh", "env"] if baked else ["uv", "sh", "sh", "env"])
+            monkeypatch.setattr(run, "command", orig_cmd)
+            monkeypatch.setitem(run.PROFILES["role"], "review", orig_rev)
+            monkeypatch.setitem(run.PROFILES, "hosts", orig_hosts)

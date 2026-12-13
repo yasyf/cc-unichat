@@ -166,6 +166,10 @@ def queued(state: State) -> list[Task]:
     return sorted(waiting, key=lambda t: (t.rank, t.lane == META, *task_order(gens, t), t.id))
 
 
+def work_ref(task: Task, head: str | None, remote: bool) -> str | None:
+    return head if head and (task.repo or (remote and PROFILES["hosts"].get("box_checkout"))) else task.needs.get("ref")
+
+
 def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for d in deps(task):
@@ -174,17 +178,19 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
                 wid = dep.needs.get("work") if dep.needs.get("node") in ("check", "review") else None
                 src = w if isinstance(w := state.subjects.get(wid or ""), Task) else dep
                 last = latest_run(state, src.id)
+                head = last.head if last else None
                 row = {"id": src.id, "kind": "task", "role": src.role, "title": src.title or src.brief[:160]}
                 extra: dict[str, Any] = {
                     "outcome": src.outcome,
                     "run": last.id if last else None,
                     "result": last.result if last else src.why,
                 }
-                extra |= ({"repo": src.repo} if src.repo else {}) | ({"ref": r} if (r := src.needs.get("ref")) else {})
+                ref = work_ref(src, head, bool(last and host(last) != "local"))
+                extra |= ({"repo": src.repo} if src.repo else {}) | ({"ref": ref} if ref else {})
                 if chks := [
                     {"id": c.needs.get("check_id", c.id), "outcome": c.outcome, "result": gate_result(state, c)}
                     | ({"repo": c.repo} if c.repo else {})
-                    | ({"ref": r} if (r := c.needs.get("ref")) else {})
+                    | ({"ref": r} if (r := work_ref(c, head, c.needs.get("host", BOX) != "local")) else {})
                     for cid in src.needs.get("children") or ()
                     if isinstance(c := state.subjects.get(cid), Task) and not c.open and c.needs.get("node") == "check"
                 ]:

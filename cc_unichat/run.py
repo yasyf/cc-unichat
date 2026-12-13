@@ -758,13 +758,12 @@ async def start_job(
     id: str, data: Mapping[str, Any], state: State, stream: Path, gate: Path, head: dict[str, Any]
 ) -> Outcome:
     task: Task = state[data["about"]]
-    kind, ref, cmd = task.needs.get("host", BOX), task.needs.get("ref"), task.needs["command"]
+    kind, cmd = task.needs.get("host", BOX), task.needs["command"]
     check = task.needs.get("node") == "check"
     work = w if check and isinstance(w := state.subjects.get(task.needs.get("work") or ""), Task) else None
     wrun = hosts.latest_run(state, work.id) if work is not None else None
     stdin = ((wrun.result if wrun else work.why) or "").encode() if work is not None else b""
-    if wrun and wrun.head and (task.repo or (kind != "local" and PROFILES["hosts"].get("box_checkout"))):
-        ref = wrun.head
+    ref = hosts.work_ref(task, wrun.head if wrun else None, kind != "local")
     step = "ccu-" + id.replace(".", "-")
     try:
         if kind == "local":
@@ -896,7 +895,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
         argv, lead = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
         want_trees = not sprite and profile.get("checkout") and not gate.exists()
-        repo_name, ref = (sub.repo, sub.needs.get("ref")) if isinstance(sub, Task) else (None, None)
+        repo_name = sub.repo if isinstance(sub, Task) else None
+        wrun = hosts.latest_run(state, w) if isinstance(sub, Task) and fresh and (w := sub.needs.get("work")) else None
+        ref = hosts.work_ref(sub, wrun.head if wrun else None, sprite) if isinstance(sub, Task) else None
         trees = await checkouts(id, repo_name, ref) if want_trees else []
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
@@ -918,8 +919,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
                 await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
                 await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
-                if not baked:
-                    prep = f"[ -d {at}/.git ] || ({box_script(None, ref, repo_name)})"
+                if not baked or (ref and at):
+                    prep = box_script(None, ref, repo_name)
+                    prep = prep if baked else f"[ -d {at}/.git ] || ({prep})"
                     await output(*remote("step", head["host"]), "--", "sh", "-c", prep)
             extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
