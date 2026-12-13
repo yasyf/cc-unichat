@@ -4,6 +4,8 @@ import asyncio
 import json
 import os
 import select
+import shlex
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -516,6 +518,12 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
     )
     fake_codex.chmod(0o755)
 
+    real_git = shutil.which("git")
+    assert real_git
+    mac_git = tmp_path / "mac-git"
+    mac_git.write_text(f'#!/bin/sh\nexec {shlex.quote(real_git)} "$@"\n')
+    mac_git.chmod(0o755)
+
     launcher = tmp_path / "run_daemon.py"
     launcher.write_text(
         textwrap.dedent(
@@ -565,6 +573,7 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
                 return "cci.read", "cci:ccu", {}
 
             run.ALIVE = 0.2
+            run.MAC_GIT = __MAC_GIT__
             cli.EXECUTORS = {
                 **cli.EXECUTORS,
                 "judge": fake_judge,
@@ -575,7 +584,7 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
             }
             asyncio.run(cli.serve())
             """
-        )
+        ).replace("__MAC_GIT__", repr(str(mac_git)))
     )
 
     env = {
