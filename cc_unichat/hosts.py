@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 
 from . import config
+from .config import VALID_REPO
 from .model import Decision, Lane, Run, State, Task
 
 PROFILES = config.settings()
@@ -22,7 +23,6 @@ TERMINAL = frozenset({"FINISHED", "ERROR", "CANCELLED", "EXPIRED", "ARCHIVED"})
 CURSOR_OWNERS = frozenset(o.lower() for o in PROFILES["hosts"].get("cursor_owners", ()))
 CURSOR_ENVS: dict[str, dict[str, str]] = {}
 ENV_INFLIGHT: dict[str, asyncio.Task[dict[str, str]]] = {}
-VALID_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
 SSE = tuple[str | None, str, dict[str, Any]]
 
