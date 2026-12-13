@@ -8,7 +8,7 @@
     },
     "name": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
     },
     "criterion": {
       "type": "object",
@@ -34,13 +34,11 @@
       "propertyNames": {
         "not": {
           "enum": [
-            "after", "always_after", "pool_limit", "command", "host", "ref", "yield", "for", "yielded_run",
-            "follow", "fyi", "done", "cleanup_for", "unresolved", "external_cloud", "drive", "item", "node",
-            "order", "round", "reworks", "max_rework", "block_successors", "gate", "children", "checks",
-            "review", "criteria", "check_id", "work", "fp", "isolated", "fence_seq", "failures", "history",
-            "advised", "verdict", "stale_upstreams", "kind", "kind_revision", "spec", "overrides", "resources",
-            "teardown", "produces", "card", "doc", "research", "verify", "limits", "agent_id", "steer", "dropped",
-            "pending"
+            "always_after", "pool_limit", "command", "host", "ref", "yield", "for", "yielded_run",
+            "follow", "fyi", "done", "cleanup_for", "external_cloud", "drive", "item", "node",
+            "order", "reworks", "max_rework", "block_successors", "children",
+            "criteria", "check_id", "work", "fp", "fence_seq", "failures", "history",
+            "verdict", "spec", "teardown", "limits", "agent_id", "steer", "dropped", "pending"
           ]
         }
       },
@@ -77,8 +75,7 @@
         "verify": {"anyOf": [{"const": true}, {"$ref": "#/$defs/nonempty"}, {"type": "null"}]},
         "max_rework": {"type": ["integer", "null"], "minimum": 0, "maximum": 5},
         "block_successors": {"type": ["boolean", "null"]},
-        "resources": {"type": ["array", "null"], "items": {"$ref": "#/$defs/nonempty"}},
-        "teardown": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
+        "teardown": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"}
       }
     },
     "kind": {
@@ -93,7 +90,7 @@
       "properties": {
         "id": {"$ref": "#/$defs/name"},
         "brief": {"$ref": "#/$defs/nonempty"},
-        "kind": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+        "kind": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
         "after": {"type": ["array", "null"], "items": {"$ref": "#/$defs/nonempty"}},
         "priority": {"type": "integer"},
         "advances": {"type": ["string", "null"]},
