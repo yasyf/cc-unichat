@@ -1110,3 +1110,286 @@ def test_mid_group_spend_spike_stops_next_arm_before_launch() -> None:
     assert len(call_logs[arms[0]]) == 3
     for later_arm in arms[1:]:
         assert call_logs[later_arm] == []
+
+
+def test_exact_production_prompt_parity_verified_and_blocks_drift_or_unsupported_arm() -> None:
+    astra_med_plugin = eval_run.ModelConfig(
+        name="astra-medium", cli="codex", model="gpt-6.3-astra", effort="medium", plugin=True
+    )
+    astra_high = eval_run.ModelConfig(name="astra-high", cli="codex", model="gpt-6.3-astra", effort="high", plugin=True)
+    fable_plugin = eval_run.ModelConfig(name="fable-high", cli="claude", model="fable", effort="high", plugin=True)
+    fable_no_plugin = eval_run.ModelConfig(name="fable-high", cli="claude", model="fable", effort="high", plugin=False)
+    carbon = eval_run.ModelConfig(name="carbon-xhigh", cli="gemini", model="gemini-4-carbon", effort="high")
+
+    p_astra_med = runner.compose_production_prompt(astra_med_plugin)
+    p_astra_high = runner.compose_production_prompt(astra_high)
+    p_fable_plugin = runner.compose_production_prompt(fable_plugin)
+    p_fable_no_plugin = runner.compose_production_prompt(fable_no_plugin)
+
+    # Codex plugin=True embeds skills in developer_instructions; Claude plugin=True passes --plugin-dir instead
+    assert p_astra_med == p_astra_high
+    assert len(p_astra_med) >= len(p_fable_plugin)
+
+    assert runner.verify_arm_prompt_parity(astra_med_plugin, p_astra_med).verified is True
+    assert runner.verify_arm_prompt_parity(astra_high, p_astra_high).verified is True
+    assert runner.verify_arm_prompt_parity(fable_plugin, p_fable_plugin).verified is True
+    assert runner.verify_arm_prompt_parity(fable_no_plugin, p_fable_no_plugin).verified is True
+
+    # Single-byte drift must fail closed with SHA-256 mismatch
+    drift = runner.verify_arm_prompt_parity(astra_med_plugin, p_astra_med + " ")
+    assert drift.verified is False
+    assert drift.status == "prompt_mismatch"
+    assert drift.expected_sha256 != drift.actual_sha256
+
+    # Gemini/Carbon has no production prompt composition in cc_unichat/run.py -> explicitly unsupported
+    with pytest.raises(runner.PromptParityError, match="no production prompt composition"):
+        runner.compose_production_prompt(carbon)
+    carbon_parity = runner.verify_arm_prompt_parity(carbon, p_fable_no_plugin)
+    assert carbon_parity.supported_in_production is False
+    assert carbon_parity.verified is False
+    assert carbon_parity.status == "unsupported_production_arm"
+
+    # Pilot parity gate fails closed BEFORE budget reservation if any arm fails or is unsupported
+    case = _make_three_wake_case()
+    supported_configs = {
+        "astra:medium": astra_med_plugin,
+        "astra:high": astra_high,
+        "fable:high": fable_plugin,
+    }
+    supported_prompts = {
+        "astra:medium": p_astra_med,
+        "astra:high": p_astra_high,
+        "fable:high": p_fable_plugin,
+    }
+    ok_report = runner.verify_pilot_prompt_parity(supported_configs, supported_prompts)
+    assert ok_report.all_verified is True
+    assert ok_report.failed_arms == ()
+
+    bad_prompts = dict(supported_prompts) | {"fable:high": p_fable_plugin + "\n"}
+    bad_report = runner.verify_pilot_prompt_parity(supported_configs, bad_prompts)
+    assert bad_report.all_verified is False
+    assert bad_report.failed_arms == ("fable:high",)
+    with pytest.raises(runner.PromptParityError, match="fable:high"):
+        bad_report.require_all_verified()
+
+    # Live SubprocessProviderClient blocks on prompt mismatch even with valid LiveAuthorization
+    valid_auth = runner.LiveAuthorization(
+        authorized=True,
+        allow_paid_calls=True,
+        owner_ruling_id="ruling-108086",
+        runtime_installed_sha="043b9318",
+        operator_allowance_confirmed=True,
+        budget_ceiling_usd=1250.0,
+    )
+    live_client = runner.make_provider_client(astra_med_plugin)
+    req = runner.ProviderWakeRequest(
+        case_id=case.id,
+        order_id="order-a",
+        repeat=1,
+        wake_id="w1-start",
+        wake_index=1,
+        config=astra_med_plugin,
+        arm="astra:medium",
+        system_prompt="stale-unverified-prompt",
+        wake_input={"now": "t1"},
+        session_history=(),
+        prompt_text="{}",
+        timeout_seconds=30.0,
+    )
+    with pytest.raises(runner.PromptParityError, match="prompt mismatch"):
+        live_client.invoke_wake(req, authorization=valid_auth)
+
+    # Pilot with require_prompt_parity=True blocks before reserving budget when prompt drifts
+    fake_providers = {
+        arm: FakeCoordinatorProvider(f"p-{arm}", _make_simple_drive_handler(case)[0]) for arm in supported_configs
+    }
+    guard = runner.MatchedGroupBudgetGuard(tuple(supported_configs), ceiling_usd=500.0)
+    est = {arm: runner.GroupArmEstimate(run_usd=20.0) for arm in supported_configs}
+    with pytest.raises(runner.PromptParityError, match="fable:high"):
+        runner.run_matched_pilot(
+            {case.id: case},
+            supported_configs,
+            fake_providers,
+            (runner.MatchedGroupSpec("g1", case.id, "order-a", repeat=1, arm_estimates=est),),
+            budget_guard=guard,
+            arm_system_prompts=bad_prompts,
+            require_prompt_parity=True,
+        )
+    assert guard.committed_usd == 0.0
+    assert guard.report()["admitted_groups"] == []
+
+
+def test_unreported_usage_distinguished_with_no_inferred_spend_and_blocks_further_launches() -> None:
+    prices = runner.load_runner_prices()
+
+    # Empty/truncated streams across all three providers must report dollars=None (NEVER $0.00!)
+    for cli, model, raw in (
+        ("gemini", "gemini-4-carbon", json.dumps({"type": "message", "role": "assistant", "content": "hi"}).encode()),
+        (
+            "codex",
+            "gpt-6.3-astra",
+            json.dumps(
+                {"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": "hi"}}
+            ).encode(),
+        ),
+        (
+            "claude",
+            "fable",
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}}).encode(),
+        ),
+    ):
+        _, usage = runner.parse_provider_wake_usage(cli, raw, model, prices, wall_seconds=1.5)
+        assert usage.dollars is None
+        assert usage.cost_reported is False
+        assert usage.usage_status == "unreported"
+        assert usage.usage_source == "unreported"
+        assert usage.input_tokens is None
+        assert usage.output_tokens is None
+
+    # Wake 1 reports $10.00, Wake 2 returns unreported usage (dollars=None), Wake 3 reports $5.00
+    case = _make_three_wake_case()
+    configs = _four_arm_configs()
+    arms = tuple(configs)
+
+    def unreported_wake2(req: runner.ProviderWakeRequest) -> runner.ProviderWakeResponse:
+        if req.wake_index == 1:
+            return runner.ProviderWakeResponse(
+                actions=(
+                    runner.WakeAction(
+                        kind="drive.started",
+                        subject=case.lane,
+                        data={
+                            "drive": {
+                                "deliverable": case.deliverable,
+                                "items": [{"id": "item-alpha", "brief": "Alpha", "worker": "research"}],
+                            }
+                        },
+                    ),
+                ),
+                usage=runner.WakeUsage(wall_seconds=3.0, input_tokens=1000, output_tokens=200, dollars=10.0),
+            )
+        if req.wake_index == 2:
+            return runner.ProviderWakeResponse(
+                actions=(),
+                usage=runner.WakeUsage(wall_seconds=2.0, dollars=None),
+            )
+        return runner.ProviderWakeResponse(
+            actions=(),
+            usage=runner.WakeUsage(wall_seconds=1.0, input_tokens=500, output_tokens=100, dollars=5.0),
+        )
+
+    res = runner.run_multi_wake_drive(
+        case,
+        "order-a",
+        configs["astra:medium"],
+        FakeCoordinatorProvider("unrep", unreported_wake2),
+        system_prompt="sys",
+    )
+    assert res.succeeded is True
+    assert res.usage_complete is False
+    assert res.unreported_usage_wakes == ("w2-evidence",)
+    assert res.attributed_dollars is None
+    assert res.incremental_dollars is None
+    assert res.known_attributed_dollars == pytest.approx(15.0)
+    assert res.known_incremental_dollars == pytest.approx(15.0)
+    assert res.wake_records[1].usage_reported is False
+    assert res.wake_records[1].actual_dollars is None
+    assert res.wake_records[1].incremental_dollars is None
+
+    # In pilot execution, unreported usage records known spend ($15), infers nothing, and blocks later launches.
+    providers: dict[str, runner.ProviderClient] = {}
+    later_calls: dict[str, list[tuple[str, int, str]]] = {}
+    for arm in arms:
+        if arm == arms[0]:
+            providers[arm] = FakeCoordinatorProvider(f"unrep-{arm}", unreported_wake2)
+            later_calls[arm] = []
+        else:
+            h, clog = _make_simple_drive_handler(case, wake1_usd=5.0, wake2_usd=5.0, wake3_usd=5.0)
+            providers[arm] = FakeCoordinatorProvider(f"ok-{arm}", h)
+            later_calls[arm] = clog
+
+    est = {arm: runner.GroupArmEstimate(run_usd=20.0, retry_usd=5.0) for arm in arms}
+    guard = runner.MatchedGroupBudgetGuard(arms, ceiling_usd=500.0)
+    rep = runner.run_matched_pilot(
+        {case.id: case},
+        configs,
+        providers,
+        (runner.MatchedGroupSpec("g1", case.id, "order-a", repeat=1, arm_estimates=est),),
+        budget_guard=guard,
+        system_prompt="sys",
+    )
+    assert rep.stopped_reason == "unreported_usage_blocks_launch"
+    assert rep.budget_report["spent_usd"] == pytest.approx(15.0)
+    assert rep.budget_report["has_unreported_usage"] is True
+    assert rep.budget_report["unreported_usage_count"] == 1
+    assert rep.budget_report["inferred_spend_usd"] is None
+    assert rep.budget_report["unreported_usage_runs"][0]["inferred_usd"] is None
+    assert rep.budget_report["unreported_usage_runs"][0]["unreported_wakes"] == ["w2-evidence"]
+    for later_arm in arms[1:]:
+        assert later_calls[later_arm] == []
+
+
+def test_budget_guard_includes_baseline_retries_judges_and_detects_reservation_overrun() -> None:
+    case = _make_three_wake_case()
+    configs = _four_arm_configs()
+    arms = tuple(configs)
+
+    # Baseline arm fails once on baseline-r1 then recovers on retry, then runs baseline-r2 independently (NO dedup!)
+    h_base, base_calls = _make_simple_drive_handler(
+        case, wake1_usd=10.0, wake2_usd=5.0, wake3_usd=5.0, fail_on_calls={2}
+    )
+    providers: dict[str, runner.ProviderClient] = {"astra:medium": FakeCoordinatorProvider("base-provider", h_base)}
+    for arm in arms:
+        if arm != "astra:medium":
+            h, _ = _make_simple_drive_handler(case, wake1_usd=10.0, wake2_usd=5.0, wake3_usd=5.0)
+            providers[arm] = FakeCoordinatorProvider(f"p-{arm}", h)
+
+    base_est = {"astra:medium": runner.GroupArmEstimate(run_usd=20.0, retry_usd=20.0, judge_usd=2.0)}
+    matched_est = {arm: runner.GroupArmEstimate(run_usd=20.0, retry_usd=5.0, judge_usd=2.0) for arm in arms}
+    groups = (
+        runner.MatchedGroupSpec(
+            "baseline-r1",
+            case.id,
+            "order-a",
+            repeat=1,
+            kind="baseline",
+            arm_estimates=base_est,
+            arms=("astra:medium",),
+            allow_opening_dedup=False,
+            phase="baseline",
+        ),
+        runner.MatchedGroupSpec(
+            "baseline-r2",
+            case.id,
+            "order-a",
+            repeat=2,
+            kind="baseline",
+            arm_estimates=base_est,
+            arms=("astra:medium",),
+            allow_opening_dedup=False,
+            phase="baseline",
+        ),
+        runner.MatchedGroupSpec("m-r1", case.id, "order-a", repeat=1, kind="matched_group", arm_estimates=matched_est),
+    )
+
+    guard = runner.MatchedGroupBudgetGuard(arms, ceiling_usd=250.0)
+    rep = runner.run_matched_pilot({case.id: case}, configs, providers, groups, budget_guard=guard, system_prompt="sys")
+    assert rep.settled_groups == ("baseline-r1", "baseline-r2", "m-r1")
+    # baseline-r1 attempt 1 spent $10 (failed at w2), retry spent $20 -> spent_baseline=$30, spent_retries=$20
+    assert rep.budget_report["spent_baseline_usd"] == pytest.approx(30.0)
+    assert rep.budget_report["spent_retries_usd"] == pytest.approx(20.0)
+    assert rep.budget_report["spent_runs_usd"] == pytest.approx(80.0)
+    assert rep.budget_report["spent_usd"] == pytest.approx(130.0)
+    # Baseline runs never reused openings: 2 (r1 fail@w2) + 3 (r1 retry) + 3 (r2) + 3 (matched r1) = 11 calls
+    assert len(base_calls) == 11
+
+    # Reservation overrun: ceiling $82, reserve $20*4=$80, arm 1 spends $25 -> committed $85 > $82 -> STOP.
+    over_guard = runner.MatchedGroupBudgetGuard(arms, ceiling_usd=82.0)
+    est_20 = {arm: runner.GroupArmEstimate(run_usd=20.0) for arm in arms}
+    assert over_guard.reserve_matched_group("g-over", arm_estimates=est_20).admitted is True
+    assert over_guard.begin_run("g-over", arms[0]).admitted is True
+    over_guard.settle_run("g-over", arms[0], attributed_usd=25.0, incremental_usd=25.0, succeeded=True)
+    # Remaining reservation for arms 1..3 is $60; $25 + $60 = $85 > $82 -> next arm refused before launch!
+    arm2_dec = over_guard.begin_run("g-over", arms[1])
+    assert arm2_dec.admitted is False
+    assert "budget_ceiling_exceeded" in arm2_dec.reasons

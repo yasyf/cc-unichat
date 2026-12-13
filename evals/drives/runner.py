@@ -45,10 +45,19 @@ DECISION_HANDLE_FULL_RE = re.compile(r"dh-[0-9a-f]{6}")
 DECISION_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9_-])dh-[0-9a-f]{6}(?![A-Za-z0-9_-])")
 VALID_GEMINI_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
 TARGET_CONFIGS: tuple[str, ...] = ("astra-medium", "astra-high", "carbon-xhigh", "fable-high")
+SUPPORTED_PRODUCTION_CLIS: frozenset[str] = frozenset({"claude", "codex"})
+VALID_USAGE_SOURCES: frozenset[str] = frozenset(
+    {"provider_cost", "provider_tokens", "reported", "unreported", "reused_opening"}
+)
+DEFAULT_BASELINE_ARM = "astra:medium"
 
 
 class LiveExecutionBlockedError(PermissionError):
     """Raised when a live provider invocation is attempted without valid fail-closed authorization."""
+
+
+class PromptParityError(LiveExecutionBlockedError):
+    """Raised when exact production prompt parity cannot be verified for an arm before execution."""
 
 
 def arm_key_for(family: str, effort: str) -> str:
@@ -173,7 +182,11 @@ def exact_ordered_digest(value: Any) -> str:
 
 @dataclass(frozen=True, slots=True)
 class WakeUsage:
-    """Measured wall time, token usage, and USD cost for one coordinator wake."""
+    """Measured wall time, token usage, and USD cost for one coordinator wake.
+
+    Distinguishes reported usage (``dollars is not None``) from unreported usage (``dollars is None``);
+    never coerces missing usage to ``$0`` or infers spend from estimates.
+    """
 
     wall_seconds: float | None = None
     input_tokens: int | None = None
@@ -182,6 +195,7 @@ class WakeUsage:
     output_tokens: int | None = None
     first_call_input_tokens: int | None = None
     dollars: float | None = None
+    usage_source: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "wall_seconds", _check_finite_number("wall_seconds", self.wall_seconds))
@@ -204,10 +218,37 @@ class WakeUsage:
             "first_call_input_tokens",
             _check_finite_number("first_call_input_tokens", self.first_call_input_tokens, integer=True),
         )
-        object.__setattr__(self, "dollars", _check_finite_number("dollars", self.dollars))
+        dollars = _check_finite_number("dollars", self.dollars)
+        object.__setattr__(self, "dollars", dollars)
+        source = self.usage_source.strip() if isinstance(self.usage_source, str) else ""
+        if not source:
+            source = "reported" if dollars is not None else "unreported"
+        if source not in VALID_USAGE_SOURCES:
+            raise ValueError(f"invalid usage_source {source!r}; expected one of {sorted(VALID_USAGE_SOURCES)}")
+        if dollars is None and source not in ("unreported", "reused_opening"):
+            raise ValueError(f"unreported dollars (None) cannot claim usage_source={source!r}")
+        if dollars is not None and source == "unreported":
+            raise ValueError("reported dollars cannot use usage_source='unreported'")
+        object.__setattr__(self, "usage_source", source)
+
+    @property
+    def cost_reported(self) -> bool:
+        return self.dollars is not None
+
+    @property
+    def tokens_reported(self) -> bool:
+        return self.input_tokens is not None and self.output_tokens is not None
+
+    @property
+    def usage_status(self) -> str:
+        return "reported" if self.dollars is not None else "unreported"
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return asdict(self) | {
+            "cost_reported": self.cost_reported,
+            "tokens_reported": self.tokens_reported,
+            "usage_status": self.usage_status,
+        }
 
     @classmethod
     def from_stream_metrics(
@@ -216,8 +257,22 @@ class WakeUsage:
         *,
         wall_seconds: float,
         fallback_dollars: float | None = None,
+        usage_reported: bool = True,
+        usage_source: str = "",
     ) -> WakeUsage:
+        if not usage_reported:
+            return cls(
+                wall_seconds=round(float(wall_seconds), 6),
+                input_tokens=None,
+                cached_input_tokens=None,
+                cache_write_tokens=None,
+                output_tokens=None,
+                first_call_input_tokens=None,
+                dollars=None,
+                usage_source="unreported",
+            )
         dollars = metrics.dollars if metrics.dollars is not None else fallback_dollars
+        resolved_source = usage_source or ("reported" if dollars is not None else "unreported")
         return cls(
             wall_seconds=round(float(wall_seconds), 6),
             input_tokens=metrics.input_tokens,
@@ -226,6 +281,7 @@ class WakeUsage:
             output_tokens=metrics.output_tokens,
             first_call_input_tokens=metrics.first_call_input_tokens,
             dollars=round(float(dollars), 6) if dollars is not None else None,
+            usage_source=resolved_source,
         )
 
 
@@ -365,6 +421,340 @@ def load_owner_system_prompt(
         if isinstance(arg, str) and arg.startswith("developer_instructions="):
             return str(json.loads(arg.split("=", 1)[1]))
     raise RuntimeError(f"could not extract system prompt from cc_unichat.run.command({role!r})")
+
+
+def production_arm_error(config: eval_run.ModelConfig) -> str | None:
+    """Return an explicit reason if ``config`` has no production prompt composition in ``cc_unichat/run.py``."""
+    if (fn := getattr(eval_run, "production_arm_error", None)) is not None and callable(fn):
+        res = fn(config)
+        return str(res) if res is not None else None
+    if config.cli not in SUPPORTED_PRODUCTION_CLIS:
+        supported = ", ".join(sorted(SUPPORTED_PRODUCTION_CLIS))
+        return (
+            f"config {config.name!r} (cli={config.cli!r}, model={config.model!r}) has no production "
+            f"prompt composition in cc_unichat/run.py (supported production arms: {supported})"
+        )
+    is_codex_model = codex.is_codex(config.model)
+    if config.cli == "codex" and not is_codex_model:
+        return (
+            f"config {config.name!r} sets cli='codex' with non-Codex model {config.model!r}; "
+            "production cc_unichat/run.py routes only gpt-* models to Codex"
+        )
+    if config.cli == "claude" and (is_codex_model or config.model.strip().lower().startswith("gemini")):
+        return (
+            f"config {config.name!r} sets cli='claude' with non-Claude model {config.model!r}; "
+            "production cc_unichat/run.py does not route this model to Claude"
+        )
+    return None
+
+
+def _extract_command_prompt_text(raw_cmd: Any) -> tuple[str, bool]:
+    if isinstance(raw_cmd, tuple) and len(raw_cmd) == 2:
+        argv, prelude = raw_cmd
+    else:
+        argv, prelude = list(raw_cmd), b""
+    if "--append-system-prompt" in argv:
+        idx = argv.index("--append-system-prompt")
+        if idx + 1 >= len(argv):
+            raise ValueError("run.command argv ends with --append-system-prompt without a value")
+        return str(argv[idx + 1]), False
+    for arg in argv:
+        if isinstance(arg, str) and arg.startswith("developer_instructions="):
+            return str(json.loads(arg.split("=", 1)[1])), True
+    if isinstance(prelude, bytes | bytearray) and prelude:
+        return bytes(prelude).decode("utf-8"), False
+    raise RuntimeError("run.command returned neither --append-system-prompt, developer_instructions, nor prelude bytes")
+
+
+def compose_production_prompt(
+    config: eval_run.ModelConfig,
+    *,
+    role: str = "owner",
+    project_file: Path = eval_run.PROJECT_FILE,
+) -> str:
+    """Compose the exact shipped production system prompt from ``cc_unichat.run.command`` for ``config``.
+
+    Raises ``PromptParityError`` for unsupported production arms (such as eval-only Gemini/Carbon)
+    or mismatched CLI/model routing so parity never silently degrades.
+    """
+    if reason := production_arm_error(config):
+        raise PromptParityError(reason)
+
+    project_rules = project_file.read_text(encoding="utf-8") if project_file.is_file() else ""
+    with tempfile.TemporaryDirectory(prefix="ccu-prod-prompt-") as scratch:
+        with _isolated_runtime_settings(Path(scratch)):
+            from cc_unichat import run as ccu_run
+
+            orig_profile = dict(ccu_run.PROFILES["role"][role])
+            probe_profile = dict(orig_profile)
+            probe_profile["model"] = config.model
+            probe_profile["effort"] = config.effort
+            probe_profile["plugin"] = bool(config.plugin)
+            if config.advisor is not None:
+                probe_profile["advisor"] = config.advisor
+            else:
+                probe_profile.pop("advisor", None)
+            if config.instructions is not None:
+                probe_profile["instructions"] = config.instructions
+            if config.codex_config:
+                probe_profile["codex_config"] = list(config.codex_config)
+            ccu_run.PROFILES["role"][role] = probe_profile
+            try:
+                raw_cmd = ccu_run.command(role, None, True, project_rules=project_rules)
+            finally:
+                ccu_run.PROFILES["role"][role] = orig_profile
+
+    prompt, is_codex = _extract_command_prompt_text(raw_cmd)
+    if is_codex != (config.cli == "codex"):
+        raise PromptParityError(
+            f"config {config.name!r} (cli={config.cli!r}, model={config.model!r}) routed unexpectedly "
+            f"in cc_unichat.run.command (is_codex={is_codex})"
+        )
+    return prompt
+
+
+def _extract_invocation_prompt(spec: ProviderInvocationSpec, *, meta_dir: Path | None = None) -> str | None:
+    if spec.cli == "codex":
+        for arg in spec.argv:
+            if arg.startswith("developer_instructions="):
+                return str(json.loads(arg.split("=", 1)[1]))
+        return None
+    if spec.cli == "claude":
+        if "--append-system-prompt" in spec.argv:
+            idx = spec.argv.index("--append-system-prompt")
+            if idx + 1 < len(spec.argv):
+                return str(spec.argv[idx + 1])
+        return None
+    if spec.cli == "gemini" and meta_dir is not None:
+        sys_md = Path(spec.env.get("GEMINI_SYSTEM_MD", meta_dir / "system.md"))
+        if sys_md.is_file():
+            return sys_md.read_text(encoding="utf-8")
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class ArmPromptParity:
+    """Exact byte-for-byte production prompt parity result for one arm."""
+
+    arm: str
+    config_name: str
+    cli: str
+    model: str
+    effort: str
+    plugin: bool
+    supported_in_production: bool
+    verified: bool
+    status: str
+    expected_sha256: str | None
+    actual_sha256: str | None
+    expected_bytes: int | None
+    actual_bytes: int | None
+    invocation_matches: bool
+    plugin_flag_matches: bool
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class PromptParityReport:
+    """Per-arm production prompt parity gate report required before live execution."""
+
+    role: str
+    arms: Mapping[str, ArmPromptParity]
+    all_verified: bool
+    failed_arms: tuple[str, ...]
+    unsupported_arms: tuple[str, ...]
+
+    def require_all_verified(self) -> PromptParityReport:
+        if not self.all_verified:
+            details = [f"{arm}: {self.arms[arm].reason}" for arm in self.failed_arms]
+            raise PromptParityError("production prompt parity failed: " + "; ".join(details))
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "role": self.role,
+            "all_verified": self.all_verified,
+            "failed_arms": list(self.failed_arms),
+            "unsupported_arms": list(self.unsupported_arms),
+            "arms": {arm: rec.to_dict() for arm, rec in self.arms.items()},
+        }
+
+
+def verify_arm_prompt_parity(
+    config: eval_run.ModelConfig,
+    candidate_prompt: str,
+    *,
+    role: str = "owner",
+    project_file: Path = eval_run.PROJECT_FILE,
+    pkg_dir: Path | None = None,
+) -> ArmPromptParity:
+    """Verify byte-for-byte exact production prompt parity for one arm against ``cc_unichat.run.command``."""
+    arm = arm_key_for(model_family_name(config.model), config.effort)
+    actual_raw = candidate_prompt.encode("utf-8")
+    actual_sha = hashlib.sha256(actual_raw).hexdigest()
+
+    if unsupported_reason := production_arm_error(config):
+        return ArmPromptParity(
+            arm=arm,
+            config_name=config.name,
+            cli=config.cli,
+            model=config.model,
+            effort=config.effort,
+            plugin=bool(config.plugin),
+            supported_in_production=False,
+            verified=False,
+            status="unsupported_production_arm",
+            expected_sha256=None,
+            actual_sha256=actual_sha,
+            expected_bytes=None,
+            actual_bytes=len(actual_raw),
+            invocation_matches=False,
+            plugin_flag_matches=False,
+            reason=unsupported_reason,
+        )
+
+    expected_prompt = compose_production_prompt(config, role=role, project_file=project_file)
+    expected_raw = expected_prompt.encode("utf-8")
+    expected_sha = hashlib.sha256(expected_raw).hexdigest()
+
+    with tempfile.TemporaryDirectory(prefix="ccu-parity-check-") as scratch:
+        root = Path(scratch)
+        work_dir = root / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        meta_dir = root / "meta"
+        spec = build_provider_invocation(
+            config,
+            system_prompt=candidate_prompt,
+            meta_dir=meta_dir,
+            work_dir=work_dir,
+            role=role,
+            pkg_dir=pkg_dir,
+            write_files=False,
+        )
+        delivered_prompt = _extract_invocation_prompt(spec, meta_dir=meta_dir)
+        invocation_matches = delivered_prompt == expected_prompt
+        if config.cli == "claude":
+            from cc_unichat import run as ccu_run
+
+            expected_plugin_dir = str(
+                getattr(ccu_run, "PLUGIN", (pkg_dir or eval_run.REPO_ROOT / "cc_unichat") / "plugin")
+            )
+            has_plugin_flag = "--plugin-dir" in spec.argv
+            if config.plugin:
+                idx = spec.argv.index("--plugin-dir") if has_plugin_flag else -1
+                plugin_flag_matches = (
+                    has_plugin_flag and idx + 1 < len(spec.argv) and spec.argv[idx + 1] == expected_plugin_dir
+                )
+            else:
+                plugin_flag_matches = not has_plugin_flag
+        else:
+            plugin_flag_matches = True
+
+    exact_match = actual_raw == expected_raw and invocation_matches and plugin_flag_matches
+    if exact_match:
+        status, reason = "verified", ""
+    elif actual_raw != expected_raw:
+        status = "prompt_mismatch"
+        reason = (
+            f"exact prompt mismatch for {arm} ({config.name}): "
+            f"expected sha256={expected_sha[:12]} ({len(expected_raw)}B), "
+            f"got sha256={actual_sha[:12]} ({len(actual_raw)}B)"
+        )
+    elif not invocation_matches:
+        status = "invocation_mismatch"
+        reason = f"provider invocation for {arm} ({config.name}) did not deliver the exact production prompt"
+    else:
+        status = "plugin_flag_mismatch"
+        reason = f"provider invocation for {arm} ({config.name}) does not match production --plugin-dir setting"
+
+    return ArmPromptParity(
+        arm=arm,
+        config_name=config.name,
+        cli=config.cli,
+        model=config.model,
+        effort=config.effort,
+        plugin=bool(config.plugin),
+        supported_in_production=True,
+        verified=exact_match,
+        status=status,
+        expected_sha256=expected_sha,
+        actual_sha256=actual_sha,
+        expected_bytes=len(expected_raw),
+        actual_bytes=len(actual_raw),
+        invocation_matches=invocation_matches,
+        plugin_flag_matches=plugin_flag_matches,
+        reason=reason,
+    )
+
+
+def verify_pilot_prompt_parity(
+    arm_configs: Mapping[str, eval_run.ModelConfig],
+    arm_prompts: Mapping[str, str],
+    *,
+    role: str = "owner",
+    project_file: Path = eval_run.PROJECT_FILE,
+    pkg_dir: Path | None = None,
+) -> PromptParityReport:
+    """Verify exact production prompt parity for every arm in ``arm_configs``."""
+    results: dict[str, ArmPromptParity] = {}
+    failed: list[str] = []
+    unsupported: list[str] = []
+    for arm, cfg in arm_configs.items():
+        if arm not in arm_prompts:
+            rec = ArmPromptParity(
+                arm=arm,
+                config_name=cfg.name,
+                cli=cfg.cli,
+                model=cfg.model,
+                effort=cfg.effort,
+                plugin=bool(cfg.plugin),
+                supported_in_production=production_arm_error(cfg) is None,
+                verified=False,
+                status="missing_prompt",
+                expected_sha256=None,
+                actual_sha256=None,
+                expected_bytes=None,
+                actual_bytes=None,
+                invocation_matches=False,
+                plugin_flag_matches=False,
+                reason=f"no system prompt supplied for arm {arm!r}",
+            )
+        else:
+            rec = verify_arm_prompt_parity(
+                cfg,
+                arm_prompts[arm],
+                role=role,
+                project_file=project_file,
+                pkg_dir=pkg_dir,
+            )
+        results[arm] = rec
+        if not rec.verified:
+            failed.append(arm)
+        if not rec.supported_in_production:
+            unsupported.append(arm)
+    return PromptParityReport(
+        role=role,
+        arms=results,
+        all_verified=not failed,
+        failed_arms=tuple(failed),
+        unsupported_arms=tuple(unsupported),
+    )
+
+
+def resolve_production_prompts_for_arms(
+    arm_configs: Mapping[str, eval_run.ModelConfig],
+    *,
+    role: str = "owner",
+    project_file: Path = eval_run.PROJECT_FILE,
+) -> dict[str, str]:
+    """Compose exact production prompts for all supported arms; raises ``PromptParityError`` if unsupported."""
+    prompts: dict[str, str] = {}
+    for arm, cfg in arm_configs.items():
+        prompts[arm] = compose_production_prompt(cfg, role=role, project_file=project_file)
+    return prompts
 
 
 def load_runner_prices(
@@ -586,6 +976,10 @@ def build_provider_invocation(
             ]
             if config.advisor:
                 argv += ["--advisor", config.advisor]
+            if config.plugin:
+                from cc_unichat import run as ccu_run
+
+                argv += ["--plugin-dir", str(getattr(ccu_run, "PLUGIN", resolved_pkg / "plugin"))]
             argv += ["--append-system-prompt", system_prompt]
             env = base_env | {"HOME": str(Path.home())}
             if write_files:
@@ -598,7 +992,12 @@ def build_provider_invocation(
                 effort=config.effort,
                 argv=tuple(argv),
                 env=env,
-                settings={"advisor": config.advisor, "claude_settings": claude_settings, "ephemeral": True},
+                settings={
+                    "advisor": config.advisor,
+                    "plugin": config.plugin,
+                    "claude_settings": claude_settings,
+                    "ephemeral": True,
+                },
                 notes=("stateless claude -p --no-session-persistence with explicit session history",),
             )
 
@@ -695,6 +1094,94 @@ def parse_provider_stream(
             return eval_run.parse_gemini_stream(raw, model, price_dict)
         case other:
             raise ValueError(f"unsupported provider cli {other!r}")
+
+
+def _stream_usage_metadata(cli: str, raw: bytes) -> tuple[bool, str]:
+    """Inspect raw JSONL stream to determine whether usage/cost was reported (never inferring missing spend)."""
+    has_provider_cost = False
+    has_token_usage = False
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or not line.startswith(b"{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        etype = event.get("type")
+        if cli == "claude" and etype == "result":
+            if isinstance(event.get("total_cost_usd"), int | float) and not isinstance(
+                event.get("total_cost_usd"), bool
+            ):
+                has_provider_cost = True
+            if isinstance(event.get("modelUsage"), Mapping) and event["modelUsage"]:
+                has_token_usage = True
+            elif isinstance(event.get("usage"), Mapping) and event["usage"]:
+                has_token_usage = True
+        elif cli == "codex" and etype == "turn.completed":
+            if isinstance(event.get("usage"), Mapping) and any(
+                k in event["usage"] for k in ("input_tokens", "output_tokens")
+            ):
+                has_token_usage = True
+        elif cli == "gemini" and etype == "result":
+            stats = event.get("stats")
+            if isinstance(stats, Mapping) and any(
+                k in stats for k in ("input_tokens", "output_tokens", "total_tokens")
+            ):
+                has_token_usage = True
+    if has_provider_cost:
+        return True, "provider_cost"
+    if has_token_usage:
+        return True, "provider_tokens"
+    return False, "unreported"
+
+
+def parse_provider_wake_usage(
+    cli: str,
+    raw: bytes,
+    model: str,
+    prices: Mapping[str, eval_run.Price],
+    *,
+    wall_seconds: float,
+) -> tuple[eval_run.StreamMetrics, WakeUsage]:
+    """Parse raw stream into ``(StreamMetrics, WakeUsage)`` while distinguishing unreported usage."""
+    metrics = parse_provider_stream(cli, raw, model, prices)
+    usage_present, usage_source = _stream_usage_metadata(cli, raw)
+    if not usage_present:
+        unreported_metrics = eval_run.StreamMetrics(
+            tool_calls=metrics.tool_calls,
+            builtin_reads=metrics.builtin_reads,
+            input_tokens=0,
+            output_tokens=0,
+            cached_input_tokens=0,
+            cache_write_tokens=0,
+            first_call_input_tokens=None,
+            dollars=None,
+            final_text=metrics.final_text,
+        )
+        return unreported_metrics, WakeUsage.from_stream_metrics(
+            unreported_metrics,
+            wall_seconds=wall_seconds,
+            usage_reported=False,
+            usage_source="unreported",
+        )
+    if metrics.dollars is None:
+        return metrics, WakeUsage(
+            wall_seconds=round(float(wall_seconds), 6),
+            input_tokens=metrics.input_tokens,
+            cached_input_tokens=metrics.cached_input_tokens,
+            cache_write_tokens=metrics.cache_write_tokens,
+            output_tokens=metrics.output_tokens,
+            first_call_input_tokens=metrics.first_call_input_tokens,
+            dollars=None,
+            usage_source="unreported",
+        )
+    return metrics, WakeUsage.from_stream_metrics(
+        metrics,
+        wall_seconds=wall_seconds,
+        usage_reported=True,
+        usage_source=usage_source,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -828,6 +1315,9 @@ class SubprocessProviderClient:
         authorization: LiveAuthorization | None = None,
     ) -> ProviderWakeResponse:
         require_live_authorization(authorization)
+        parity = verify_arm_prompt_parity(self.config, request.system_prompt, pkg_dir=self.pkg_dir)
+        if not parity.verified:
+            raise PromptParityError(parity.reason or f"prompt parity failed for {self.arm}")
         cmd_prefix = self._resolve_live_binary()
         with tempfile.TemporaryDirectory(prefix=f"ccu-drive-wake-{self.config.cli}-") as tmp:
             root = Path(tmp)
@@ -856,8 +1346,9 @@ class SubprocessProviderClient:
                 check=False,
             )
             wall_seconds = time.monotonic() - start
-        metrics = parse_provider_stream(self.config.cli, proc.stdout, self.config.model, self.prices)
-        usage = WakeUsage.from_stream_metrics(metrics, wall_seconds=wall_seconds)
+        metrics, usage = parse_provider_wake_usage(
+            self.config.cli, proc.stdout, self.config.model, self.prices, wall_seconds=wall_seconds
+        )
         if proc.returncode != 0:
             err_excerpt = proc.stderr.decode("utf-8", errors="replace").strip()[:300]
             return ProviderWakeResponse(
@@ -1438,11 +1929,16 @@ class WakeExecutionRecord:
     history_digest: str
     reused: bool
     usage: WakeUsage
-    incremental_dollars: float
+    incremental_dollars: float | None
     applied_actions: tuple[dict[str, Any], ...]
     refusals: tuple[ActionRefusal, ...]
     assistant_text: str = ""
     error: str | None = None
+    usage_reported: bool = True
+    actual_dollars: float | None = None
+    attempted_tool_calls: int = 0
+    accepted_tool_calls: int = 0
+    rejected_tool_calls: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1463,13 +1959,19 @@ class MultiWakeRunResult:
     stop_check: RunStopCheck
     succeeded: bool
     error: str | None
-    attributed_dollars: float
-    incremental_dollars: float
+    attributed_dollars: float | None
+    incremental_dollars: float | None
     attributed_wall_seconds: float
     incremental_wall_seconds: float
     opening_id: str | None = None
     opening_usd: float | None = None
     live_execution_authorized: bool = False
+    known_attributed_dollars: float = 0.0
+    known_incremental_dollars: float = 0.0
+    unreported_usage_wakes: tuple[str, ...] = ()
+    usage_complete: bool = True
+    prompt_parity: ArmPromptParity | None = None
+    phase: str = "matched"
 
 
 @contextmanager
@@ -1687,13 +2189,17 @@ def run_multi_wake_drive(
     trace_id: str | None = None,
     store_path: Path | None = None,
     runtime_revision: str = "",
+    require_prompt_parity: bool = False,
+    allow_opening_dedup: bool = True,
+    phase: str = "matched",
 ) -> MultiWakeRunResult:
     """Execute one multi-wake drive through ``provider`` against the shipped ``cc_unichat`` runtime.
 
     Validates every coordinator action via shipped ``cc_unichat.daemon.prepare`` before writing to
     the disposable SQLite log, enforces neutral decision-handle routing, passes explicit ordered
-    session history with zero hidden provider resume, meters cost/wall time, and verifies pure
-    SQLite replay from seq 0.
+    session history with zero hidden provider resume, verifies exact production prompt parity before
+    live execution, meters actual cost/wall time while distinguishing unreported usage, and verifies
+    pure SQLite replay from seq 0.
     """
     live_authorized = False
     if provider.is_live:
@@ -1705,7 +2211,20 @@ def run_multi_wake_drive(
     run_input_digest = case.input_digest(order_id, wave_mode=wave_mode)
     arm = arm_key_for(model_family_name(config.model), config.effort)
     resolved_trace_id = trace_id or f"{case.id}:{order_id}:{config.name}:r{repeat}"
-    sys_prompt = system_prompt if system_prompt is not None else load_owner_system_prompt()
+    if system_prompt is not None:
+        sys_prompt = system_prompt
+    elif production_arm_error(config) is None:
+        sys_prompt = compose_production_prompt(config, role=getattr(case, "role", "owner"))
+    else:
+        sys_prompt = load_owner_system_prompt(role=getattr(case, "role", "owner"))
+
+    parity_result: ArmPromptParity | None = None
+    if provider.is_live or require_prompt_parity:
+        parity_result = verify_arm_prompt_parity(config, sys_prompt, role=getattr(case, "role", "owner"))
+        if not parity_result.verified:
+            raise PromptParityError(parity_result.reason or f"production prompt parity failed for {arm}")
+
+    active_deduplicator = deduplicator if (allow_opening_dedup and phase != "baseline") else None
     config_key = exact_ordered_digest(
         {
             "arm": arm,
@@ -2356,8 +2875,11 @@ def run_multi_wake_drive(
 
         attributed_wall = 0.0
         incremental_wall = 0.0
-        attributed_dollars_dec = Decimal("0")
-        incremental_dollars_dec = Decimal("0")
+        known_attributed_dollars_dec = Decimal("0")
+        known_incremental_dollars_dec = Decimal("0")
+        any_unreported_attributed = False
+        any_unreported_incremental = False
+        unreported_usage_wakes: list[str] = []
         wakes_executed = 0
         run_succeeded = True
         run_error: str | None = None
@@ -2576,18 +3098,20 @@ def run_multi_wake_drive(
                 return provider.invoke_wake(req, authorization=authorization)
 
             try:
-                if deduplicator is not None:
-                    res_actions, res_usage, res_text, res_err, hit_info, dedup_key = deduplicator.dispatch_or_reuse(
-                        case_id=case.id,
-                        config_key=config_key,
-                        wake_input=wake_input,
-                        history=history_steps,
-                        repeat=repeat,
-                        order_id=order_id,
-                        trace_id=resolved_trace_id,
-                        wake_id=wake.id,
-                        coordinator_id=provider.coordinator_id,
-                        dispatch=_dispatch_provider,
+                if active_deduplicator is not None:
+                    res_actions, res_usage, res_text, res_err, hit_info, dedup_key = (
+                        active_deduplicator.dispatch_or_reuse(
+                            case_id=case.id,
+                            config_key=config_key,
+                            wake_input=wake_input,
+                            history=history_steps,
+                            repeat=repeat,
+                            order_id=order_id,
+                            trace_id=resolved_trace_id,
+                            wake_id=wake.id,
+                            coordinator_id=provider.coordinator_id,
+                            dispatch=_dispatch_provider,
+                        )
                     )
                     proposed_actions = res_actions
                     usage = res_usage
@@ -2614,16 +3138,36 @@ def run_multi_wake_drive(
             else:
                 wall_s = float(usage.wall_seconds)
 
-            wake_dollars = _to_decimal_usd(usage.dollars if usage.dollars is not None else 0.0, f"{wake.id}.dollars")
-            inc_dollars = Decimal("0") if reused else wake_dollars
-            attributed_dollars_dec += wake_dollars
-            incremental_dollars_dec += inc_dollars
+            wake_cost_reported = usage.dollars is not None
+            if wake_cost_reported:
+                assert usage.dollars is not None
+                wake_dollars_dec = _to_decimal_usd(usage.dollars, f"{wake.id}.dollars")
+                inc_dollars_dec = Decimal("0") if reused else wake_dollars_dec
+                known_attributed_dollars_dec += wake_dollars_dec
+                known_incremental_dollars_dec += inc_dollars_dec
+                wake_dollars_out: float | None = round(float(wake_dollars_dec), 6)
+                inc_dollars_out: float | None = round(float(inc_dollars_dec), 6)
+            else:
+                unreported_usage_wakes.append(wake.id)
+                any_unreported_attributed = True
+                if not reused:
+                    any_unreported_incremental = True
+                wake_dollars_out = None
+                inc_dollars_out = 0.0 if reused else None
+
             attributed_wall += wall_s
             if not reused:
                 incremental_wall += wall_s
-            if wake_err is None and wake.index == 1 and repeat >= 1 and dedup_key:
+            if (
+                wake_err is None
+                and wake.index == 1
+                and repeat >= 1
+                and dedup_key
+                and active_deduplicator is not None
+                and wake_cost_reported
+            ):
                 opening_id = dedup_key
-                opening_usd = float(wake_dollars)
+                opening_usd = wake_dollars_out
 
             applied_for_wake: list[dict[str, Any]] = []
             refusals_for_wake: list[ActionRefusal] = []
@@ -2695,8 +3239,10 @@ def run_multi_wake_drive(
                 "cache_write_tokens": usage.cache_write_tokens,
                 "output_tokens": usage.output_tokens,
                 "first_call_input_tokens": usage.first_call_input_tokens,
-                "dollars": float(wake_dollars),
-                "incremental_dollars": float(inc_dollars),
+                "dollars": wake_dollars_out,
+                "incremental_dollars": inc_dollars_out,
+                "usage_reported": wake_cost_reported,
+                "usage_source": "reused_opening" if reused else usage.usage_source,
                 "dedup_reused": reused,
                 "dedup_key": dedup_key,
                 "wake_input_digest": w_in_digest,
@@ -2708,6 +3254,7 @@ def run_multi_wake_drive(
                     "source_repeat": source_repeat,
                     "source_trace_id": source_trace_id,
                     "source_wake_id": source_wake_id,
+                    "source_usage": usage.to_dict(),
                 }
             if wake_err is not None:
                 wake_ended_data["error"] = wake_err
@@ -2721,11 +3268,15 @@ def run_multi_wake_drive(
                     history_digest=h_digest,
                     reused=reused,
                     usage=usage,
-                    incremental_dollars=float(inc_dollars),
+                    incremental_dollars=inc_dollars_out,
                     applied_actions=tuple(applied_for_wake),
                     refusals=tuple(refusals_for_wake),
                     assistant_text=assistant_text,
                     error=wake_err,
+                    usage_reported=wake_cost_reported,
+                    actual_dollars=wake_dollars_out,
+                    attempted_tool_calls=len(applied_for_wake) + len(refusals_for_wake),
+                    accepted_tool_calls=len(applied_for_wake),
                 )
             )
 
@@ -2772,6 +3323,8 @@ def run_multi_wake_drive(
             notes=tuple(notes),
             provenance=provenance.to_dict(),
         )
+        attributed_total_out = None if any_unreported_attributed else round(float(known_attributed_dollars_dec), 6)
+        incremental_total_out = None if any_unreported_incremental else round(float(known_incremental_dollars_dec), 6)
         return MultiWakeRunResult(
             trace=trace,
             provenance=provenance,
@@ -2787,13 +3340,19 @@ def run_multi_wake_drive(
             stop_check=last_stop,
             succeeded=run_succeeded,
             error=run_error,
-            attributed_dollars=round(float(attributed_dollars_dec), 6),
-            incremental_dollars=round(float(incremental_dollars_dec), 6),
+            attributed_dollars=attributed_total_out,
+            incremental_dollars=incremental_total_out,
             attributed_wall_seconds=round(attributed_wall, 6),
             incremental_wall_seconds=round(incremental_wall, 6),
             opening_id=opening_id,
             opening_usd=opening_usd,
             live_execution_authorized=live_authorized,
+            known_attributed_dollars=round(float(known_attributed_dollars_dec), 6),
+            known_incremental_dollars=round(float(known_incremental_dollars_dec), 6),
+            unreported_usage_wakes=tuple(unreported_usage_wakes),
+            usage_complete=not unreported_usage_wakes,
+            prompt_parity=parity_result,
+            phase=phase,
         )
     finally:
         stack.close()
@@ -2918,7 +3477,7 @@ class OpeningDeduplicator:
         try:
             resp = dispatch()
             actions = tuple(WakeAction(a.kind, a.subject, copy.deepcopy(a.data)) for a in resp.actions)
-            if resp.error is None and resp.usage.wall_seconds is not None:
+            if resp.error is None and resp.usage.wall_seconds is not None and resp.usage.dollars is not None:
                 entry = CachedOpeningEntry(
                     dedup_key=key,
                     case_id=case_id,
@@ -3000,10 +3559,11 @@ class GroupAdmissionDecision:
 
 
 class MatchedGroupBudgetGuard:
-    """Fail-closed $1,250 budget guard with pre-group reservations and once-only shared opening accounting.
+    """Fail-closed $1,250 budget guard with pre-group reservations, baseline/retry inclusion, and shared openings.
 
-    Optionally bridges to an injected ``evals.drives.budget.PilotBudgetGate`` when integrated into the
-    combined grader PR.
+    Includes baseline noise runs, matched runs, retries, and judge costs inside the hard $1,250 cap,
+    distinguishes unreported usage without inferring spend, and optionally bridges to an injected
+    ``evals.drives.budget.PilotBudgetGate`` when integrated into the combined grader PR.
     """
 
     live_execution_authorized: bool = False
@@ -3033,6 +3593,7 @@ class MatchedGroupBudgetGuard:
             if initial_highest_single_run_usd is not None
             else None
         )
+        self._spent_baseline = Decimal("0")
         self._spent_smoke = Decimal("0")
         self._spent_runs = Decimal("0")
         self._spent_retries = Decimal("0")
@@ -3047,6 +3608,8 @@ class MatchedGroupBudgetGuard:
         self._admitted_groups: list[str] = []
         self._settled_groups: list[str] = []
         self._incomplete_groups: dict[str, str] = {}
+        self._unreported_usage_runs: list[dict[str, Any]] = []
+        self._has_unreported_usage = False
         self._smoke_started = False
         self._smoke_settled = False
         self._smoke_failed = False
@@ -3057,7 +3620,7 @@ class MatchedGroupBudgetGuard:
 
     @property
     def _spent_dec(self) -> Decimal:
-        return self._spent_smoke + self._spent_runs + self._spent_retries + self._spent_judges
+        return self._spent_baseline + self._spent_smoke + self._spent_runs + self._spent_retries + self._spent_judges
 
     @property
     def _reserved_dec(self) -> Decimal:
@@ -3095,21 +3658,39 @@ class MatchedGroupBudgetGuard:
     def shared_opening_savings_usd(self) -> float:
         return round(float(self._shared_opening_savings), 6)
 
+    @property
+    def has_unreported_usage(self) -> bool:
+        return self._has_unreported_usage
+
     def reserve_matched_group(
         self,
         group_id: str,
         *,
         kind: str = "matched_group",
         arm_estimates: Mapping[str, GroupArmEstimate] | None = None,
+        arm_keys: Sequence[str] | None = None,
     ) -> GroupAdmissionDecision:
         """Reserve worst-case commitment for all arms in ``group_id`` BEFORE launching any arm."""
         if not isinstance(group_id, str) or not group_id.strip():
             raise ValueError("group_id must be a non-empty string")
-        if kind not in {"smoke", "matched_group"}:
+        if kind not in {"baseline", "smoke", "matched_group"}:
             raise ValueError(f"unsupported group kind {kind!r}")
+
+        if arm_keys is None:
+            target_arms = self.expected_arms
+        else:
+            target_arms = tuple(arm_keys)
+            if not target_arms or len(set(target_arms)) != len(target_arms):
+                raise ValueError(f"arm_keys must be non-empty and distinct, got {list(target_arms)}")
+            if unknown := [a for a in target_arms if a not in self._expected_set]:
+                raise ValueError(f"unknown arm_keys {unknown}; expected subset of {list(self.expected_arms)}")
+            if kind == "matched_group" and set(target_arms) != self._expected_set:
+                raise ValueError("matched_group reservation must cover all expected arms")
 
         committed_before = self._committed_dec
         reasons: list[str] = []
+        if self._has_unreported_usage:
+            reasons.append("unreported_usage_blocks_launch")
         if self._active_run is not None or self._reservations:
             reasons.append("partial_group_open")
         if group_id in self._settled_groups or group_id in self._incomplete_groups or group_id in self._admitted_groups:
@@ -3120,23 +3701,24 @@ class MatchedGroupBudgetGuard:
             reasons.append("smoke_already_closed")
 
         per_arm: dict[str, Decimal] = {}
-        include_judge = kind == "matched_group"
+        include_judge = kind in {"baseline", "matched_group"}
+        target_set = frozenset(target_arms)
         if arm_estimates is not None:
-            missing = [a for a in self.expected_arms if a not in arm_estimates]
-            extra = [a for a in arm_estimates if a not in self._expected_set]
+            missing = [a for a in target_arms if a not in arm_estimates]
+            extra = [a for a in arm_estimates if a not in target_set]
             if missing or extra:
                 reasons.append("incomplete_arm_estimates")
             else:
-                for arm in self.expected_arms:
+                for arm in target_arms:
                     per_arm[arm] = arm_estimates[arm].total_dec(include_judge=include_judge)
         elif self._highest_single_run is not None:
             # Conservative 2x observed single-run high per arm (initial + 1 retry headroom)
-            for arm in self.expected_arms:
+            for arm in target_arms:
                 per_arm[arm] = self._highest_single_run * Decimal("2")
-        elif kind == "matched_group":
+        elif kind in {"baseline", "matched_group"}:
             reasons.append("no_cost_estimate_or_observed_high")
         else:
-            for arm in self.expected_arms:
+            for arm in target_arms:
                 per_arm[arm] = Decimal("0")
 
         group_reserve = sum(per_arm.values(), Decimal("0"))
@@ -3148,7 +3730,7 @@ class MatchedGroupBudgetGuard:
             self._reservations[group_id] = MatchedGroupReservation(
                 group_id=group_id,
                 kind=kind,
-                arm_keys=self.expected_arms,
+                arm_keys=target_arms,
                 initial_reserved_usd=group_reserve,
                 remaining_reserved_usd=group_reserve,
                 per_arm_reserved_usd=per_arm,
@@ -3183,8 +3765,12 @@ class MatchedGroupBudgetGuard:
         res = self._reservations.get(group_id)
         committed_before = self._committed_dec
         reasons: list[str] = []
+        if self._has_unreported_usage:
+            reasons.append("unreported_usage_blocks_launch")
         if res is None:
             reasons.append("group_not_reserved")
+        elif arm not in res.arm_keys:
+            reasons.append("arm_not_in_group")
         if self._active_run is not None:
             reasons.append("overlapping_run_in_flight")
         prev_attempts = self._attempts.get((group_id, arm), 0)
@@ -3201,6 +3787,8 @@ class MatchedGroupBudgetGuard:
 
         next_attempt = prev_attempts + 1
         headroom = Decimal("0")
+        if self._committed_dec > self._ceiling:
+            reasons.append("budget_ceiling_exceeded")
         if self._highest_single_run is not None:
             headroom = self._highest_single_run * Decimal(str(attempts_needed))
             if self._spent_dec + headroom > self._ceiling:
@@ -3208,7 +3796,7 @@ class MatchedGroupBudgetGuard:
         elif self._spent_dec >= self._ceiling:
             reasons.append("budget_ceiling_exceeded")
 
-        if not reasons and self._pilot_gate is not None and res is not None:
+        if not reasons and self._pilot_gate is not None and res is not None and res.kind != "baseline":
             gate_dec = self._pilot_gate.launch_run(group_id, arm, kind=res.kind, is_retry=is_retry)
             if not gate_dec.admitted:
                 reasons.extend(gate_dec.reasons)
@@ -3232,35 +3820,153 @@ class MatchedGroupBudgetGuard:
             attempt=next_attempt,
         )
 
+    def record_judge_charges(
+        self,
+        group_id: str,
+        arm: str,
+        *,
+        judges_usd: float | Decimal | None,
+    ) -> dict[str, Any]:
+        """Record actual judge spend (for baseline or matched groups) without ever inferring missing cost."""
+        if arm not in self._expected_set:
+            raise ValueError(f"unknown arm {arm!r}; expected one of {list(self.expected_arms)}")
+        if judges_usd is None:
+            self._has_unreported_usage = True
+            self._unreported_usage_runs.append(
+                {
+                    "group_id": group_id,
+                    "arm": arm,
+                    "kind": "judge",
+                    "known_incremental_usd": 0.0,
+                    "inferred_usd": None,
+                    "reason": "unreported_judge_usage",
+                }
+            )
+            return {"group_id": group_id, "arm": arm, "judges_usd": None, "usage_reported": False}
+        judges_d = _to_decimal_usd(judges_usd, "judges_usd")
+        self._spent_judges += judges_d
+        self._attributed_total += judges_d
+        return {
+            "group_id": group_id,
+            "arm": arm,
+            "judges_usd": round(float(judges_d), 6),
+            "usage_reported": True,
+            "spent_usd": self.spent_usd,
+        }
+
     def settle_run(
         self,
         group_id: str,
         arm: str,
         *,
-        attributed_usd: float | Decimal,
-        incremental_usd: float | Decimal,
+        attributed_usd: float | Decimal | None,
+        incremental_usd: float | Decimal | None,
         succeeded: bool = True,
         judges_usd: float | Decimal | None = None,
         opening_id: str | None = None,
         opening_usd: float | Decimal | None = None,
         opening_reused: bool = False,
+        known_attributed_usd: float | Decimal | None = None,
+        known_incremental_usd: float | Decimal | None = None,
+        unreported_wakes: Sequence[str] = (),
     ) -> dict[str, Any]:
-        """Settle one completed arm run, counting shared openings at most once in cumulative spend."""
+        """Settle one completed arm run, counting shared openings once and never inferring unreported spend."""
         if self._active_run is None or self._active_run[0] != group_id or self._active_run[1] != arm:
             raise KeyError(f"no active run for ({group_id!r}, {arm!r})")
         _, _, attempt, is_retry = self._active_run
         res = self._reservations[group_id]
 
-        attr_d = _to_decimal_usd(attributed_usd, "attributed_usd")
-        inc_d = _to_decimal_usd(incremental_usd, "incremental_usd")
-        if inc_d > attr_d:
-            raise ValueError(f"incremental_usd ({inc_d}) cannot exceed attributed_usd ({attr_d})")
         judges_d = _to_decimal_usd(judges_usd, "judges_usd") if judges_usd is not None else Decimal("0")
         if (res.kind == "smoke" or not succeeded) and judges_d > Decimal("0"):
             raise ValueError("smoke or failed runs cannot record nonzero judges_usd")
 
-        # Enforce once-only shared opening accounting ONLY when a shared opening was actually reused;
-        # a retry that actually re-dispatched wake 1 pays its full incremental_usd.
+        usage_unreported = attributed_usd is None or incremental_usd is None or bool(unreported_wakes)
+        if usage_unreported:
+            known_attr_d = (
+                _to_decimal_usd(known_attributed_usd, "known_attributed_usd")
+                if known_attributed_usd is not None
+                else (_to_decimal_usd(attributed_usd, "attributed_usd") if attributed_usd is not None else Decimal("0"))
+            )
+            known_inc_d = (
+                _to_decimal_usd(known_incremental_usd, "known_incremental_usd")
+                if known_incremental_usd is not None
+                else (
+                    _to_decimal_usd(incremental_usd, "incremental_usd") if incremental_usd is not None else Decimal("0")
+                )
+            )
+            if known_inc_d > known_attr_d:
+                raise ValueError(
+                    f"known_incremental_usd ({known_inc_d}) cannot exceed known_attributed_usd ({known_attr_d})"
+                )
+            if is_retry:
+                self._spent_retries += known_inc_d
+            elif res.kind == "baseline":
+                self._spent_baseline += known_inc_d
+            elif res.kind == "smoke":
+                self._spent_smoke += known_inc_d
+            else:
+                self._spent_runs += known_inc_d
+            self._spent_judges += judges_d
+            self._attributed_total += known_attr_d + judges_d
+            self._has_unreported_usage = True
+            self._unreported_usage_runs.append(
+                {
+                    "group_id": group_id,
+                    "arm": arm,
+                    "attempt": attempt,
+                    "kind": res.kind,
+                    "known_attributed_usd": round(float(known_attr_d), 6),
+                    "known_incremental_usd": round(float(known_inc_d), 6),
+                    "inferred_usd": None,
+                    "unreported_wakes": list(unreported_wakes),
+                    "reason": "unreported_usage",
+                }
+            )
+            updated_per_arm = dict(res.per_arm_reserved_usd)
+            arm_rem = updated_per_arm.get(arm, Decimal("0"))
+            if succeeded or attempt >= 2:
+                release_amt = arm_rem
+                updated_per_arm[arm] = Decimal("0")
+            else:
+                release_amt = min(arm_rem, known_inc_d + judges_d)
+                updated_per_arm[arm] = max(Decimal("0"), arm_rem - release_amt)
+            self._reservations[group_id] = MatchedGroupReservation(
+                group_id=res.group_id,
+                kind=res.kind,
+                arm_keys=res.arm_keys,
+                initial_reserved_usd=res.initial_reserved_usd,
+                remaining_reserved_usd=max(Decimal("0"), res.remaining_reserved_usd - release_amt),
+                per_arm_reserved_usd=updated_per_arm,
+            )
+            if succeeded:
+                self._completed_arms.setdefault(group_id, []).append(arm)
+            elif attempt >= 2 and res.kind == "smoke":
+                self._smoke_failed = True
+            self._active_run = None
+            return {
+                "group_id": group_id,
+                "arm": arm,
+                "attempt": attempt,
+                "succeeded": succeeded,
+                "usage_reported": False,
+                "charged_usd": None,
+                "attributed_usd": None,
+                "known_charged_usd": round(float(known_inc_d + judges_d), 6),
+                "known_attributed_usd": round(float(known_attr_d + judges_d), 6),
+                "inferred_usd": None,
+                "unreported_wakes": list(unreported_wakes),
+                "spent_usd": self.spent_usd,
+                "highest_single_run_usd": self.highest_single_run_usd,
+            }
+
+        assert attributed_usd is not None and incremental_usd is not None
+        attr_d = _to_decimal_usd(attributed_usd, "attributed_usd")
+        inc_d = _to_decimal_usd(incremental_usd, "incremental_usd")
+        if inc_d > attr_d:
+            raise ValueError(f"incremental_usd ({inc_d}) cannot exceed attributed_usd ({attr_d})")
+
+        # Enforce once-only shared opening accounting ONLY when a shared opening was actually reused
+        # in a matched_group; baseline/smoke runs and retries that re-dispatched wake 1 pay full incremental_usd.
         charged_d = inc_d
         op_d: Decimal | None = None
         if opening_id is not None and res.kind == "matched_group":
@@ -3275,11 +3981,13 @@ class MatchedGroupBudgetGuard:
                 charged_d = attr_d - self._charged_openings[opening_id]
             if attr_d > charged_d:
                 self._shared_opening_savings += attr_d - charged_d
-        elif attr_d > inc_d:
+        elif res.kind == "matched_group" and attr_d > inc_d:
             self._shared_opening_savings += attr_d - inc_d
 
         if is_retry:
             self._spent_retries += charged_d
+        elif res.kind == "baseline":
+            self._spent_baseline += charged_d
         elif res.kind == "smoke":
             self._spent_smoke += charged_d
         else:
@@ -3292,18 +4000,24 @@ class MatchedGroupBudgetGuard:
             observed_single if self._highest_single_run is None else max(self._highest_single_run, observed_single)
         )
 
-        # Release this arm's share of the pre-group reservation once it succeeds or exhausts retries
+        # Release this arm's remaining share once it succeeds or exhausts retries; on a failed attempt 1
+        # deduct what attempt 1 already paid so spent + remaining_reserved does not double-count attempt 1.
+        updated_per_arm = dict(res.per_arm_reserved_usd)
+        arm_rem = updated_per_arm.get(arm, Decimal("0"))
         if succeeded or attempt >= 2:
-            arm_res = res.per_arm_reserved_usd.get(arm, Decimal("0"))
-            new_rem = max(Decimal("0"), res.remaining_reserved_usd - arm_res)
-            self._reservations[group_id] = MatchedGroupReservation(
-                group_id=res.group_id,
-                kind=res.kind,
-                arm_keys=res.arm_keys,
-                initial_reserved_usd=res.initial_reserved_usd,
-                remaining_reserved_usd=new_rem,
-                per_arm_reserved_usd=res.per_arm_reserved_usd,
-            )
+            release_amt = arm_rem
+            updated_per_arm[arm] = Decimal("0")
+        else:
+            release_amt = min(arm_rem, charged_d + judges_d)
+            updated_per_arm[arm] = max(Decimal("0"), arm_rem - release_amt)
+        self._reservations[group_id] = MatchedGroupReservation(
+            group_id=res.group_id,
+            kind=res.kind,
+            arm_keys=res.arm_keys,
+            initial_reserved_usd=res.initial_reserved_usd,
+            remaining_reserved_usd=max(Decimal("0"), res.remaining_reserved_usd - release_amt),
+            per_arm_reserved_usd=updated_per_arm,
+        )
 
         if succeeded:
             self._completed_arms.setdefault(group_id, []).append(arm)
@@ -3311,7 +4025,7 @@ class MatchedGroupBudgetGuard:
             self._smoke_failed = True
 
         self._active_run = None
-        if self._pilot_gate is not None:
+        if self._pilot_gate is not None and res.kind != "baseline":
             forward_opening = (
                 res.kind == "matched_group"
                 and opening_id is not None
@@ -3334,6 +4048,7 @@ class MatchedGroupBudgetGuard:
             "arm": arm,
             "attempt": attempt,
             "succeeded": succeeded,
+            "usage_reported": True,
             "charged_usd": round(float(charged_d + judges_d), 6),
             "attributed_usd": round(float(observed_single), 6),
             "spent_usd": self.spent_usd,
@@ -3346,7 +4061,7 @@ class MatchedGroupBudgetGuard:
         if res is None:
             return
         completed = set(self._completed_arms.get(group_id, ()))
-        if incomplete_reason is None and completed == self._expected_set:
+        if incomplete_reason is None and completed == set(res.arm_keys):
             self._settled_groups.append(group_id)
             if res.kind == "smoke":
                 self._smoke_settled = True
@@ -3359,6 +4074,7 @@ class MatchedGroupBudgetGuard:
         return {
             "ceiling_usd": self.ceiling_usd,
             "spent_usd": self.spent_usd,
+            "spent_baseline_usd": round(float(self._spent_baseline), 6),
             "spent_smoke_usd": round(float(self._spent_smoke), 6),
             "spent_runs_usd": round(float(self._spent_runs), 6),
             "spent_retries_usd": round(float(self._spent_retries), 6),
@@ -3374,13 +4090,17 @@ class MatchedGroupBudgetGuard:
             "settled_groups": list(self._settled_groups),
             "incomplete_groups": dict(self._incomplete_groups),
             "active_reservations": [r.to_dict() for r in self._reservations.values()],
+            "has_unreported_usage": self._has_unreported_usage,
+            "unreported_usage_count": len(self._unreported_usage_runs),
+            "unreported_usage_runs": list(self._unreported_usage_runs),
+            "inferred_spend_usd": None,
             "live_execution_authorized": self.live_execution_authorized,
         }
 
 
 @dataclass(frozen=True, slots=True)
 class MatchedGroupSpec:
-    """One matched group (or smoke batch) scheduled by ``run_matched_pilot``."""
+    """One baseline, smoke, or matched group scheduled by ``run_matched_pilot``."""
 
     group_id: str
     case_id: str
@@ -3388,11 +4108,14 @@ class MatchedGroupSpec:
     repeat: int
     kind: str = "matched_group"
     arm_estimates: Mapping[str, GroupArmEstimate] | None = None
+    arms: tuple[str, ...] | None = None
+    allow_opening_dedup: bool = True
+    phase: str = "matched"
 
 
 @dataclass(frozen=True, slots=True)
 class PilotExecutionReport:
-    """Aggregate report from executing matched multi-arm groups under the $1,250 budget guard."""
+    """Aggregate report from executing baseline and matched multi-arm groups under the $1,250 budget guard."""
 
     runs: tuple[MultiWakeRunResult, ...]
     admitted_groups: tuple[str, ...]
@@ -3402,6 +4125,7 @@ class PilotExecutionReport:
     stopped_reason: str | None
     budget_report: dict[str, Any]
     live_execution_authorized: bool
+    prompt_parity: PromptParityReport | None = None
 
 
 def run_matched_pilot(
@@ -3414,33 +4138,58 @@ def run_matched_pilot(
     deduplicator: OpeningDeduplicator | None = None,
     authorization: LiveAuthorization | None = None,
     system_prompt: str | None = None,
+    arm_system_prompts: Mapping[str, str] | None = None,
+    require_prompt_parity: bool = False,
     wave_mode: str = "order_policy",
     max_wall_seconds: float = PER_RUN_MAX_WALL_SECONDS,
     max_retries: int = 1,
     runtime_revision: str = "",
 ) -> PilotExecutionReport:
-    """Execute matched 4-arm groups with fail-closed auth, pre-group $1,250 reservations, and shared openings."""
+    """Execute baseline and matched groups with fail-closed auth, prompt parity, and $1,250 reservations."""
     if max_retries not in (0, 1):
         raise ValueError(f"max_retries must be 0 or 1, got {max_retries!r}")
     arm_keys = tuple(arm_configs)
     if set(providers) != set(arm_keys):
         raise ValueError(f"providers keys {sorted(providers)} must match arm_configs keys {sorted(arm_keys)}")
 
+    any_live = any(p.is_live for p in providers.values())
     live_authorized = False
-    if any(p.is_live for p in providers.values()):
+    if any_live:
         require_live_authorization(authorization)
         live_authorized = True
 
+    resolved_prompts: dict[str, str] = {}
+    if arm_system_prompts is not None:
+        resolved_prompts = dict(arm_system_prompts)
+    elif system_prompt is not None:
+        resolved_prompts = {arm: system_prompt for arm in arm_keys}
+    else:
+        for arm, cfg in arm_configs.items():
+            if production_arm_error(cfg) is None:
+                resolved_prompts[arm] = compose_production_prompt(cfg)
+            else:
+                resolved_prompts[arm] = load_owner_system_prompt()
+
+    parity_report: PromptParityReport | None = None
+    if any_live or require_prompt_parity:
+        parity_report = verify_pilot_prompt_parity(arm_configs, resolved_prompts)
+        parity_report.require_all_verified()
+
     guard = budget_guard or MatchedGroupBudgetGuard(arm_keys)
     dedup = deduplicator if deduplicator is not None else OpeningDeduplicator()
-    sys_prompt = system_prompt if system_prompt is not None else load_owner_system_prompt()
 
     runs: list[MultiWakeRunResult] = []
     refused_groups: list[GroupAdmissionDecision] = []
     stopped_reason: str | None = None
 
     for grp in groups:
-        admission = guard.reserve_matched_group(grp.group_id, kind=grp.kind, arm_estimates=grp.arm_estimates)
+        group_arms = grp.arms if grp.arms is not None else guard.expected_arms
+        admission = guard.reserve_matched_group(
+            grp.group_id,
+            kind=grp.kind,
+            arm_estimates=grp.arm_estimates,
+            arm_keys=group_arms,
+        )
         if not admission.admitted:
             refused_groups.append(admission)
             stopped_reason = admission.reasons[0] if admission.reasons else "group_refused"
@@ -3448,8 +4197,10 @@ def run_matched_pilot(
 
         case = cases[grp.case_id]
         group_incomplete_reason: str | None = None
+        group_phase = "baseline" if grp.kind == "baseline" else grp.phase
+        group_dedup = grp.allow_opening_dedup and grp.kind == "matched_group"
 
-        for arm in guard.expected_arms:
+        for arm in group_arms:
             cfg = arm_configs[arm]
             provider = providers[arm]
             arm_done = False
@@ -3462,7 +4213,8 @@ def run_matched_pilot(
                     stopped_reason = group_incomplete_reason
                     break
 
-                tid = f"{grp.case_id}:{grp.order_id}:{cfg.name}:r{grp.repeat}"
+                prefix = f"{grp.group_id}:" if grp.kind == "baseline" else ""
+                tid = f"{prefix}{grp.case_id}:{grp.order_id}:{cfg.name}:r{grp.repeat}"
                 if is_retry:
                     tid = f"{tid}:a{attempt_idx}"
 
@@ -3473,12 +4225,15 @@ def run_matched_pilot(
                     provider,
                     repeat=grp.repeat,
                     authorization=authorization,
-                    system_prompt=sys_prompt,
+                    system_prompt=resolved_prompts[arm],
                     wave_mode=wave_mode,
                     max_wall_seconds=max_wall_seconds,
-                    deduplicator=dedup,
+                    deduplicator=dedup if group_dedup else None,
                     trace_id=tid,
                     runtime_revision=runtime_revision,
+                    require_prompt_parity=require_prompt_parity,
+                    allow_opening_dedup=group_dedup,
+                    phase=group_phase,
                 )
                 runs.append(result)
                 guard.settle_run(
@@ -3487,9 +4242,12 @@ def run_matched_pilot(
                     attributed_usd=result.attributed_dollars,
                     incremental_usd=result.incremental_dollars,
                     succeeded=result.succeeded,
-                    opening_id=result.opening_id,
-                    opening_usd=result.opening_usd,
-                    opening_reused=bool(result.wake_records and result.wake_records[0].reused),
+                    opening_id=result.opening_id if group_dedup else None,
+                    opening_usd=result.opening_usd if group_dedup else None,
+                    opening_reused=bool(group_dedup and result.wake_records and result.wake_records[0].reused),
+                    known_attributed_usd=result.known_attributed_dollars,
+                    known_incremental_usd=result.known_incremental_dollars,
+                    unreported_wakes=result.unreported_usage_wakes,
                 )
                 if result.succeeded:
                     arm_done = True
@@ -3519,4 +4277,5 @@ def run_matched_pilot(
         stopped_reason=stopped_reason,
         budget_report=rep,
         live_execution_authorized=live_authorized,
+        prompt_parity=parity_report,
     )
