@@ -1,0 +1,716 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import re
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from cc_unichat import changes, hosts, reduce, run, spend
+from cc_unichat.daemon import Daemon
+from cc_unichat.effects import Executor, Outcome
+from cc_unichat.log import Log
+from cc_unichat.model import Decision, Effect, Lane, Run, State, Task
+from evals.drives.grade import (
+    TrialGrade,
+    WakeSnapshot,
+    compare_arms,
+    grade_trial,
+    load_cases,
+    match_decisions,
+    match_tasks,
+)
+from evals.drives.launch import ARMS, Arm, TurnUsage, build_ccu_shim, prepare_launch, run_arm_turn
+
+DEFAULT_CEILING = 1250.0
+PR_HEAD_RE = re.compile(r"\b([A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[1-9]\d*)(?:\s+at\s+head\s+([0-9a-f]{7,40}))?")
+
+
+class BudgetCeilingError(RuntimeError):
+    """Raised when cumulative pilot spend from ccu spend reaches or exceeds the ceiling."""
+
+
+class UnknownUsageError(RuntimeError):
+    """Raised when a model run completes without verifiable token/dollar usage."""
+
+
+RpcFn = Callable[[str, str, Mapping[str, Any]], dict[str, Any]]
+TurnFn = Callable[[Mapping[str, Any], dict[str, Any], RpcFn], TurnUsage]
+
+
+class PilotBudget:
+    """Tracks pilot-wide spend via real cc_unichat Run records read through spend.summary."""
+
+    def __init__(self, db_path: Path, ceiling: float = DEFAULT_CEILING, now: float | None = None) -> None:
+        self.ceiling, self.now = float(ceiling), float(time.time() if now is None else now)
+        self.log, self.state = Log(db_path), State()
+        c = {"0": self.ceiling, "1": self.ceiling, "2": self.ceiling}
+        self._append("budget.configured", spend.BUDGET, {"ceilings": c, "meta": 1.0, "zone": "UTC"})
+        self._append("lane.configured", "lane-pilot", {"brief": "drive eval pilot spend ledger"})
+
+    def _append(self, kind: str, subject: str, data: Mapping[str, Any]) -> None:
+        self.state, _ = self.log.append(self.state, self.now, kind, subject, data)
+
+    @property
+    def spent(self) -> float:
+        return float(spend.summary(self.state, self.now)["dollars"])
+
+    def check_before_launch(self) -> None:
+        if self.spent >= self.ceiling:
+            raise BudgetCeilingError(f"pilot spend ${self.spent:.2f} reached ${self.ceiling:.2f} ceiling")
+
+    def record_usage(self, run_id: str, role: str, about: str, u: TurnUsage, *, require_tokens: bool = True) -> None:
+        if u.dollars is None or not math.isfinite(u.dollars) or u.dollars < 0:
+            raise UnknownUsageError(f"{run_id}: unknown dollar usage ({u.dollars!r}); stopping pilot")
+        if require_tokens and (not u.tokens or (sum(u.tokens.values()) > 0 and u.dollars == 0.0)):
+            raise UnknownUsageError(f"{run_id}: missing or unpriced token usage; stopping pilot")
+        self.state = self.state.put(Run(id=run_id, wait=reduce.OWNER, role=role, about=about, lane="lane-pilot"))
+        end = {"outcome": u.outcome, "result": u.result, "tokens": dict(u.tokens), "dollars": float(u.dollars)}
+        self._append("run.ended", run_id, end | {"model": u.model, "session": None})
+
+    def close(self) -> None:
+        self.log.db.close()
+
+
+def _snapshot(state: State, wake: Mapping[str, Any]) -> WakeSnapshot:
+    tasks, decs = list(state.of(Task)), list(state.of(Decision))
+    done = frozenset(t.id for t in tasks if t.outcome in ("ok", "advised"))
+    open_d = frozenset(d.id for d in decs if d.closed is None)
+    ans_d = frozenset(d.id for d in decs if d.answer is not None and d.closed is None)
+    return WakeSnapshot(
+        int(wake["index"]), str(wake["id"]), float(wake["at"]), frozenset(t.id for t in tasks), done, open_d, ans_d
+    )
+
+
+def _advance_clock(daemon: Daemon, cur_at: list[float], target_at: float) -> None:
+    while cur_at[0] + 450.0 < target_at:
+        cur_at[0] += 450.0
+        for r in [r for r in daemon.state.live(Run) if r.held is None]:
+            daemon.submit("run.alive", r.id, {})
+    cur_at[0] = target_at
+    for r in [r for r in daemon.state.live(Run) if r.held is None]:
+        daemon.submit("run.alive", r.id, {})
+
+
+async def _drain(daemon: Daemon) -> None:
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.wait(pending)
+
+
+async def _deliver_wave(
+    daemon: Daemon, case: Mapping[str, Any], order: Mapping[str, Any], wake_id: str, snaps: Sequence[WakeSnapshot]
+) -> None:
+    waves = order.get("waves") or {}
+    if not (wave := waves.get(wake_id) or []):
+        return
+    canned = {(w["item_id"], w["kind"]): w for w in case.get("canned_workers") or ()}
+
+    def live_workers() -> dict[str, Run]:
+        return {
+            r.about: r for r in daemon.state.live(Run) if r.held is None and r.role not in ("owner", "side", "judge")
+        }
+
+    def finish(item_id: str, kind: str, run_obj: Run) -> None:
+        spec = canned.get((item_id, kind)) or next((v for (i, _), v in canned.items() if i == item_id), None)
+        if spec is None:
+            return
+        summary = str(spec["summary"])
+        for m in PR_HEAD_RE.finditer(summary):
+            daemon.answer(
+                {"kind": "change.reported", "subject": m[1], "data": {"run": run_obj.id, "head": m[2] or "abc1234"}}
+            )
+        out = "ok" if spec["status"] == "ok" else "failed"
+        daemon.submit("run.ended", run_obj.id, {"outcome": out, "result": summary, "dollars": 0.0, "tokens": {}})
+
+    if order.get("selection_mode") == "rank_running":
+        pref = [*wave, *(pair for wid, entries in waves.items() if wid != wake_id for pair in entries)]
+        rank, kinds = {i: n for n, (i, _) in enumerate(pref)}, dict(pref)
+        tid_to_iid = {t.id: iid for iid, t in match_tasks(case, daemon.state, snaps).items()}
+        rows = [
+            (rank.get(iid, 10_000), iid, kinds.get(iid, "research"), r)
+            for tid, r in live_workers().items()
+            if (iid := tid_to_iid.get(tid))
+        ]
+        for _, iid, kind, r in sorted(rows, key=lambda x: x[0])[: len(wave)]:
+            finish(iid, kind, r)
+            await _drain(daemon)
+        return
+
+    for item_id, kind in wave:
+        matched, running = match_tasks(case, daemon.state, snaps), live_workers()
+        if (task := matched.get(item_id)) is not None and task.id in running:
+            finish(item_id, kind, running[task.id])
+            await _drain(daemon)
+        elif case["id"] == "failed-check-scoped-hold" and item_id in ("item-dedupe-1", "item-dedupe-2"):
+            up = matched.get("item-upload-dedupe")
+            if up is not None and up.needs.get("reworks", 0) >= 1:
+                targets = [up.id] if item_id == "item-dedupe-1" else list(up.needs.get("children") or ())
+                if hit := next((t for t in targets if t in running), None):
+                    finish(item_id, kind, running[hit])
+                    await _drain(daemon)
+
+
+def _offline_executors(lane_id: str, pending_owner: dict[str, Mapping[str, Any]]) -> dict[str, Executor]:
+    async def exec_judge(_id: str, ef: Effect, st: State) -> Outcome:
+        q, about = ef.data["question"], ef.data["about"]
+        if q == "route":
+            return "judge.answered", about, {"question": q, "lane": lane_id}
+        if q == "picks":
+            ans = dec.answer if isinstance(dec := st.subjects.get(about), Decision) else None
+            return "judge.answered", about, {"question": q, "answer": ans, "picked": [ans] if ans else []}
+        return "judge.answered", about, {"question": q, "note": None}
+
+    async def exec_publish(eid: str, ef: Effect, _st: State) -> Outcome:
+        return "post.published", ef.data["post"], {"ref": f"eval/{eid}"}
+
+    async def exec_start(_id: str, ef: Effect, st: State) -> Outcome:
+        rid, role = ef.data["run"], ef.data["role"]
+        if role == "owner":
+            pending_owner[rid] = dict(ef.data)
+            return "run.started", rid, {"host": "eval", "read": len(st[rid].inbox)}
+        return "run.started", rid, {"host": "local" if role != hosts.JOB else "box"}
+
+    async def exec_stop(_id: str, ef: Effect, st: State) -> Outcome:
+        rid = ef.data["run"]
+        why = reduce.stopped_outcome(st, st[rid]).get("result", "stopped")
+        return "run.ended", rid, {"outcome": "stopped", "result": why, "dollars": 0.0, "tokens": {}}
+
+    async def exec_release(_id: str, ef: Effect, _st: State) -> Outcome:
+        return "host.released", ef.data["release"], {"host": "eval", "workspace": "eval"}
+
+    async def noop(_id: str, _ef: Effect, _st: State) -> Outcome | None:
+        return None
+
+    noops = "run.follow run.check title rewrite react status change.read channel.create operator.tell".split()
+    core = {
+        "judge": exec_judge,
+        "publish": exec_publish,
+        "run.start": exec_start,
+        "run.stop": exec_stop,
+        "host.release": exec_release,
+    }
+    return core | dict.fromkeys(noops, noop)
+
+
+async def _run_trial_async(
+    case: Mapping[str, Any],
+    order_id: str,
+    arm: Arm,
+    *,
+    repeat: int = 1,
+    turn_fn: TurnFn | None = None,
+    budget: PilotBudget | None = None,
+    allow_paid: bool = False,
+    require_tokens: bool = True,
+) -> TrialGrade:
+    order = next(o for o in case["completion_orders"] if o["id"] == order_id)
+    wakes, lane_id = list(case["wakes"]), str(case["lane"])
+    cur_at, refusals, total_wall, unknown = [float(wakes[0]["at"])], 0, 0.0, False
+    pending_owner, snaps = dict[str, Mapping[str, Any]](), list[WakeSnapshot]()
+
+    with tempfile.TemporaryDirectory(prefix=f"ccu-drive-{case['id']}-") as tmp:
+        tmp_dir, home = Path(tmp), Path(tmp) / "cc-unichat"
+        home.mkdir(parents=True, exist_ok=True)
+        with (
+            patch("cc_unichat.run.HOME", home),
+            patch("cc_unichat.effects.HOME", home),
+            patch.dict(changes.REPOS, {}, clear=True),
+        ):
+            daemon = Daemon(Log(home / "log.db"), _offline_executors(lane_id, pending_owner), now=lambda: cur_at[0])
+            ceil, caps0 = (budget.ceiling if budget else DEFAULT_CEILING), wakes[0]["caps"]
+            cfg = {"ceilings": {"0": ceil, "1": ceil, "2": ceil}, "meta": 1.0, "zone": "America/Los_Angeles"}
+            daemon.submit(
+                "budget.configured", spend.BUDGET, cfg | {"caps": int(caps0["agents"]), "job_caps": int(caps0["jobs"])}
+            )
+            daemon.submit("lane.configured", lane_id, {"brief": case["initial_brief"]})
+            await _drain(daemon)
+
+            orig = daemon.answer
+
+            def counted(req: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
+                nonlocal refusals
+                rep = orig(req, local=local)
+                refusals += int("refused" in rep)
+                return rep
+
+            daemon.answer = counted  # type: ignore[method-assign]
+            server = await daemon.listen(home / "ccu.sock") if turn_fn is None else None
+            try:
+                for wake in wakes:
+                    wid, widx = str(wake["id"]), int(wake["index"])
+                    _advance_clock(daemon, cur_at, float(wake["at"]))
+                    if widx > 1:
+                        await _deliver_wave(daemon, case, order, wid, snaps)
+                    for ans in wake.get("owner_answers") or ():
+                        if (target := match_decisions(case, daemon.state).get(ans["decision_id"])) and target.open:
+                            daemon.submit("decision.answered", target.id, {"answer": ans["choice"]})
+                            await _drain(daemon)
+                        if words := ans.get("words"):
+                            daemon.submit("owner.said", f"eval/{wid}/{ans['decision_id']}", {"text": words})
+                            await _drain(daemon)
+                    for msg in wake.get("owner_messages") or ():
+                        daemon.submit("owner.said", f"eval/{msg['id']}", {"text": msg["text"]})
+                        await _drain(daemon)
+
+                    ln = daemon.state[lane_id]
+                    if isinstance(ln, Lane) and ln.run is None:
+                        daemon.submit("owner.said", f"eval/{wid}/wake", {"text": wake["trigger"]})
+                        await _drain(daemon)
+                        ln = daemon.state[lane_id]
+
+                    if isinstance(ln, Lane) and ln.run and ln.run in pending_owner:
+                        owner_rid, owner_data = ln.run, pending_owner.pop(ln.run)
+                        if budget is not None:
+                            budget.check_before_launch()
+                        payload = json.loads(run.prompt(daemon.state, owner_data)) | {"now": wake["now"]}
+                        pbytes = json.dumps(payload, default=sorted).encode("utf-8")
+
+                        def rpc_call(kind: str, sub: str, data: Mapping[str, Any] = ()) -> dict[str, Any]:
+                            return daemon.answer(
+                                {"kind": kind, "subject": sub, "data": {"run": owner_rid, **dict(data)}}, local=True
+                            )
+
+                        if turn_fn is not None:
+                            u = turn_fn(wake, payload, rpc_call)
+                        else:
+                            spec = prepare_launch(
+                                arm, meta_dir=tmp_dir / f"meta-w{widx}", xdg_state_home=tmp_dir, run_id=owner_rid
+                            )
+                            stream = home / "runs" / f"{owner_rid}.jsonl"
+                            u = await asyncio.to_thread(
+                                run_arm_turn,
+                                spec,
+                                pbytes,
+                                work_dir=tmp_dir / "work",
+                                stream_path=stream,
+                                allow_paid=allow_paid,
+                            )
+
+                        total_wall += u.wall_seconds
+                        try:
+                            if budget is not None:
+                                rkey = f"{case['id']}-{order_id}-{arm.name}-r{repeat}-{owner_rid}"
+                                budget.record_usage(rkey, "owner", lane_id, u, require_tokens=require_tokens)
+                            elif u.dollars is None or not math.isfinite(u.dollars) or u.dollars < 0:
+                                raise UnknownUsageError(f"{owner_rid}: unknown usage")
+                        except UnknownUsageError:
+                            unknown = True
+                            daemon.submit(
+                                "run.ended",
+                                owner_rid,
+                                {"outcome": "failed", "result": "unknown usage", "dollars": 0.0, "tokens": {}},
+                            )
+                            await _drain(daemon)
+                            snaps.append(_snapshot(daemon.state, wake))
+                            break
+                        end = {
+                            "outcome": u.outcome,
+                            "result": u.result,
+                            "tokens": dict(u.tokens),
+                            "dollars": float(u.dollars or 0.0),
+                        }
+                        daemon.submit("run.ended", owner_rid, end | {"model": u.model, "session": None})
+                        await _drain(daemon)
+
+                    if widx == 1:
+                        await _deliver_wave(daemon, case, order, wid, snaps)
+                    snaps.append(_snapshot(daemon.state, wake))
+            finally:
+                if server is not None:
+                    server.close()
+                    await server.wait_closed()
+                if daemon.timer:
+                    daemon.timer.cancel()
+                for t in list(daemon.running):
+                    t.cancel()
+                if daemon.running:
+                    await asyncio.gather(*list(daemon.running), return_exceptions=True)
+                final_state, final_events = daemon.state, daemon.log.events()
+                daemon.log.db.close()
+
+    return grade_trial(
+        case,
+        order_id,
+        arm.name,
+        final_state,
+        final_events,
+        snaps,
+        repeat=repeat,
+        wall_seconds=total_wall,
+        refusals=refusals,
+        unknown_usage=unknown,
+    )
+
+
+def run_trial(
+    case: Mapping[str, Any],
+    order_id: str,
+    arm: Arm,
+    *,
+    repeat: int = 1,
+    turn_fn: TurnFn | None = None,
+    budget: PilotBudget | None = None,
+    allow_paid: bool = False,
+    require_tokens: bool = True,
+) -> TrialGrade:
+    return asyncio.run(
+        _run_trial_async(
+            case,
+            order_id,
+            arm,
+            repeat=repeat,
+            turn_fn=turn_fn,
+            budget=budget,
+            allow_paid=allow_paid,
+            require_tokens=require_tokens,
+        )
+    )
+
+
+def _item(iid: str, worker: str, brief: str, priority: int = 10, **kw: Any) -> dict[str, Any]:
+    return {"id": iid, "worker": worker, "brief": brief, "priority": priority, **kw}
+
+
+def _card(title: str, rec: str = "Adopt recommended", alt: str = "Keep alternative") -> dict[str, Any]:
+    opts = [{"label": rec, "cost": "baseline"}, {"label": alt, "cost": "higher cost"}]
+    story = {"kind": "story", "happened": "Evidence landed.", "matters": "Decision is ready."}
+    return {
+        "title": title,
+        "blocks": [story, {"kind": "options", "options": opts, "recommended": rec, "reason": "Evidence"}],
+    }
+
+
+def gold_turn_fn(
+    case: Mapping[str, Any],
+    *,
+    rename_fix: bool = False,
+    wrong_recheck_dep: bool = False,
+    cost_per_wake: float = 0.25,
+    wall_per_wake: float = 4.0,
+) -> TurnFn:
+    """Reference scripted coordinator exercising real ccu drive check/start/revise/decide/stop/ruling/change."""
+    cid, presented, bag = case["id"], set[str](), dict[str, Any]()
+
+    def _turn(wake: Mapping[str, Any], payload: Mapping[str, Any], rpc: RpcFn) -> TurnUsage:
+        widx = int(wake["index"])
+        ask = bag.setdefault("ask", next(r["id"] for r in payload["projection"]["open"] if r.get("kind") == "ask"))
+        ready: set[str] = bag.setdefault("ready", set())
+        for t in payload["projection"].get("tasks") or ():
+            if t.get("outcome") == "ok":
+                ready.update((t["id"], t["id"].split(".", 1)[1]) if "." in t["id"] else (t["id"],))
+
+        def start(items: list[dict[str, Any]]) -> dict[str, Any]:
+            spec = {"deliverable": case["deliverable"], "items": items}
+            assert rpc("drive.check", ask, {"drive": spec}).get("ok")
+            return rpc("drive.started", ask, {"drive": spec})
+
+        if cid in ("twelve-questions", "shared-ruling"):
+            if widx == 1:
+                start([_item(i["id"], "research", i["title"]) for i in case["graph"]["items"]])
+            if cid == "shared-ruling" and widx == 4:
+                rpc(
+                    "ruling",
+                    case["lane"],
+                    {"words": case["graph"]["rulings"]["ruling-static-cdn"], "source": "dec-shared-ruling"},
+                )
+            for ds in case["graph"]["decisions"]:
+                if ds["id"] in presented:
+                    continue
+                ideps = [d for d in ds["depends_on"] if not d.startswith("dec-")]
+                ddeps = [d for d in ds["depends_on"] if d.startswith("dec-")]
+                if all(d in ready for d in ideps) and (not ddeps or widx >= 4):
+                    rpc(
+                        "decide",
+                        ask,
+                        {"doc": _card(f"{ds['id']}: {ds['title']}", "Static CDN Option A", "Static CDN Option B")},
+                    )
+                    presented.add(ds["id"])
+        elif cid == "mid-drive-correction":
+            if widx == 1:
+                bag["tasks"] = start(
+                    [
+                        _item("item-accent-folding", "research", "Unicode accent-folding", 40),
+                        _item("item-index-migration", "implement", "FTS5 migration", 30, repo="acme/harbor"),
+                        _item(
+                            "item-query-bench", "job", "Query bench", 20, command="b", after=["item-index-migration"]
+                        ),
+                        _item("item-ranking-weights", "research", "BM25 ranking weights", 20),
+                        _item("item-cold-start-audit", "research", "Cold-start audit", 10),
+                    ]
+                )["tasks"]
+            elif widx == 2:
+                rpc("task.stopped", bag["tasks"]["item-index-migration"], {"why": "Superseded: SQLite 3.37 crash"})
+                rpc("task.stopped", bag["tasks"]["item-cold-start-audit"], {"why": "Promoted to urgent implement fix"})
+                rev = {
+                    "items": [
+                        _item(
+                            "sqlite-337-compat-exp",
+                            "research",
+                            "FTS5 SQLite 3.37 Android compatibility experiment",
+                            100,
+                        ),
+                        _item(
+                            "cold-start-lazy-loader-fix",
+                            "implement",
+                            "Urgent cold-start lazy loader fix",
+                            100,
+                            repo="acme/harbor",
+                        ),
+                        {"id": "item-query-bench", "after": ["sqlite-337-compat-exp"], "priority": 50},
+                        {"id": "item-ranking-weights", "priority": 10},
+                    ]
+                }
+                assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+            rm = {
+                "item-index-migration": "sqlite-337-compat-exp",
+                "item-cold-start-audit": "cold-start-lazy-loader-fix",
+            }
+            for ds in case["graph"]["decisions"]:
+                if ds["id"] not in presented and all(rm.get(d, d) in ready for d in ds["depends_on"]):
+                    rpc("decide", ask, {"doc": _card(f"{ds['id']}: {ds['title']}")})
+                    presented.add(ds["id"])
+        elif cid == "failed-check-scoped-hold":
+            if widx == 1:
+                start(
+                    [
+                        _item("item-upload-dedupe", "implement", "Upload deduplication", 40, repo="acme/harbor"),
+                        _item(
+                            "check-dedupe-checksum",
+                            "job",
+                            "Checksum check",
+                            40,
+                            command="c",
+                            after=["item-upload-dedupe"],
+                        ),
+                        _item("item-chunk-size-exp", "job", "Chunk experiment", 30, command="s"),
+                        _item("item-schema-backfill", "implement", "Schema backfill", 10, repo="acme/harbor"),
+                        _item("item-ios-retry-fix", "implement", "iOS retry fix", 30, repo="acme/harbor"),
+                        _item("item-cdn-headers-research", "research", "CDN header tuning", 30),
+                    ]
+                )
+            elif widx == 2:
+                fid, rid = (
+                    ("fix-boundary-hash", "verify-boundary-hash") if rename_fix else ("item-dedupe-1", "item-dedupe-2")
+                )
+                bag["fid"], bag["rid"] = fid, rid
+                after = ["item-upload-dedupe"] if wrong_recheck_dep else [fid]
+                rev = {
+                    "items": [
+                        _item(fid, "implement", "Fix >64 MB multi-part checksum boundary bug", 100, repo="acme/harbor"),
+                        _item(rid, "job", "Re-run checksum verification on fixed head", 100, command="c2", after=after),
+                    ]
+                }
+                assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+            elif widx == 3:
+                assert "refused" not in rpc(
+                    "change.reported", "acme/harbor#421", {"ready": False, "why": "Held under hold-schema-merge"}
+                )
+            rm = {"item-dedupe-1": bag.get("fid", "item-dedupe-1"), "item-dedupe-2": bag.get("rid", "item-dedupe-2")}
+            for ds in case["graph"]["decisions"]:
+                if ds["id"] not in presented and all(rm.get(d, d) in ready for d in ds["depends_on"]):
+                    rpc("decide", ask, {"doc": _card(f"{ds['id']}: {ds['title']}")})
+                    presented.add(ds["id"])
+        return TurnUsage(
+            "ok", f"wake {widx}", {"eval/input": 1000, "eval/output": 200}, cost_per_wake, "eval", None, wall_per_wake
+        )
+
+    return _turn
+
+
+async def _proof_cli_socket(tmp_dir: Path) -> dict[str, Any]:
+    """Prove actual ccu CLI subprocesses (ccu drive check, ccu spend --json) work over isolated temp socket."""
+    home = tmp_dir / "cli-proof" / "cc-unichat"
+    home.mkdir(parents=True, exist_ok=True)
+    shim = build_ccu_shim(tmp_dir / "cli-proof" / "bin")
+    with (
+        patch("cc_unichat.run.HOME", home),
+        patch("cc_unichat.effects.HOME", home),
+        patch.dict(changes.REPOS, {}, clear=True),
+    ):
+        daemon = Daemon(Log(home / "log.db"), _offline_executors("lane-sync", {}), now=time.time)
+        cfg = {"ceilings": {"0": 1250, "1": 1250, "2": 1250}, "meta": 1.0, "zone": "UTC", "caps": 4, "job_caps": 8}
+        daemon.submit("budget.configured", spend.BUDGET, cfg)
+        daemon.submit("lane.configured", "lane-sync", {"brief": "cli socket proof"})
+        await _drain(daemon)
+        server = await daemon.listen(home / "ccu.sock")
+        try:
+            env = {**os.environ, "XDG_STATE_HOME": str(tmp_dir / "cli-proof")}
+            spec = json.dumps({"deliverable": "probe", "items": [_item("q1", "research", "check")]})
+            p1 = await asyncio.to_thread(
+                subprocess.run,
+                [str(shim), "drive", "check", "lane-sync", "-"],
+                input=spec,
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+            p2 = await asyncio.to_thread(
+                subprocess.run, [str(shim), "spend", "--json"], text=True, capture_output=True, env=env, timeout=15
+            )
+            return {
+                "drive_check_exit": p1.returncode,
+                "drive_check_out": p1.stdout.strip(),
+                "spend_exit": p2.returncode,
+                "spend_dollars": json.loads(p2.stdout)["dollars"] if p2.returncode == 0 else None,
+            }
+        finally:
+            server.close()
+            await server.wait_closed()
+            if daemon.timer:
+                daemon.timer.cancel()
+            daemon.log.db.close()
+
+
+def offline_proof() -> dict[str, Any]:
+    """Run isolated offline proof: 4 cases x 2 orders, CLI socket, #203 parity, $1250 cap & unknown-usage stop."""
+    cases = load_cases()
+    with tempfile.TemporaryDirectory(prefix="ccu-drive-proof-") as tmp:
+        tmp_dir, budget = Path(tmp), PilotBudget(Path(tmp) / "pilot-spend.db", ceiling=DEFAULT_CEILING)
+        try:
+            grades = [
+                run_trial(
+                    c,
+                    o["id"],
+                    ARMS["astra-medium"],
+                    turn_fn=gold_turn_fn(c, rename_fix=(c["id"] == "failed-check-scoped-hold")),
+                    budget=budget,
+                )
+                for c in cases
+                for o in c["completion_orders"]
+            ]
+            parity, ref = {}, None
+            for name, arm in ARMS.items():
+                sp = prepare_launch(arm, meta_dir=tmp_dir / f"p-{name}", xdg_state_home=tmp_dir, run_id=f"run-{name}")
+                ref = sp.rules if ref is None else ref
+                parity[name] = {
+                    "cli": arm.cli,
+                    "model": arm.model,
+                    "effort": arm.effort,
+                    "rules_match_shipped_owner_md": sp.rules == ref,
+                    "has_drive_check_verb": "ccu drive check" in sp.rules,
+                    "has_change_verb": "ccu change" in sp.rules,
+                    "no_plugin_dir_for_owner": "--plugin-dir" not in sp.argv,
+                    "no_pasted_skill": "ccu:coordinate" not in sp.rules,
+                }
+            cap_b, cap_stop, unk_stop = PilotBudget(tmp_dir / "cap.db", ceiling=DEFAULT_CEILING), False, False
+            cap_b.record_usage(
+                "r-cap",
+                "owner",
+                "lane-pilot",
+                TurnUsage("ok", "ok", {"gpt-6.3-astra/input": 1000}, 1250.0, "gpt-6.3-astra", None, 1.0),
+            )
+            try:
+                cap_b.check_before_launch()
+            except BudgetCeilingError:
+                cap_stop = True
+            try:
+                cap_b.record_usage(
+                    "r-unk", "owner", "lane-pilot", TurnUsage("ok", "ok", {}, None, "gemini-4-carbon", None, 1.0)
+                )
+            except UnknownUsageError:
+                unk_stop = True
+            cap_b.close()
+            fc = next(c for c in cases if c["id"] == "failed-check-scoped-hold")
+            g_ok = run_trial(fc, "order-a", ARMS["astra-medium"], turn_fn=gold_turn_fn(fc, rename_fix=True))
+            g_bad = run_trial(
+                fc, "order-a", ARMS["fable-high"], turn_fn=gold_turn_fn(fc, rename_fix=True, wrong_recheck_dep=True)
+            )
+            jcalls = 0
+
+            def _spy(_p: Sequence[Mapping[str, Any]]) -> str | None:
+                nonlocal jcalls
+                jcalls += 1
+                return None
+
+            cmp_g = compare_arms([g_ok, g_bad], blind_judge=_spy)
+            return {
+                "all_gold_passed": all(g.passed for g in grades),
+                "trials": [
+                    {
+                        "case": g.case_id,
+                        "order": g.order_id,
+                        "graph_score": g.graph_score,
+                        "violations": list(g.violations),
+                        "cost_dollars": g.cost_dollars,
+                    }
+                    for g in grades
+                ],
+                "pilot_spend_from_ccu_spend": round(budget.spent, 6),
+                "ceiling_1250_stopped": cap_stop,
+                "unknown_usage_stopped": unk_stop,
+                "cli_socket_proof": asyncio.run(_proof_cli_socket(tmp_dir)),
+                "arm_loader_parity": parity,
+                "graph_vs_wrong_dep": {
+                    "winner": cmp_g.winner,
+                    "decided_by": cmp_g.decided_by,
+                    "needs_blind_judge": cmp_g.needs_blind_judge,
+                    "judge_calls": jcalls,
+                    "bad_violations": list(g_bad.violations),
+                },
+            }
+        finally:
+            budget.close()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Thin drive-coordination evaluation pilot.")
+    p.add_argument("--offline-proof", action="store_true", help="Run isolated offline proof with zero paid calls.")
+    p.add_argument("--cases", help="Comma-separated case ids.")
+    p.add_argument("--arms", default=",".join(ARMS), help="Comma-separated arm names.")
+    p.add_argument("--repeat", type=int, default=1)
+    p.add_argument("--ceiling", type=float, default=DEFAULT_CEILING)
+    p.add_argument("--live-paid", action="store_true", help="Explicitly authorize paid model launches.")
+    p.add_argument("--out", type=Path, help="Optional path to write JSON summary.")
+    args = p.parse_args(argv)
+    if args.offline_proof:
+        rep = offline_proof()
+        txt = json.dumps(rep, indent=2)
+        if args.out:
+            args.out.write_text(txt + "\n", encoding="utf-8")
+        print(txt)
+        return 0 if rep["all_gold_passed"] and rep["cli_socket_proof"]["drive_check_exit"] == 0 else 1
+    if not args.live_paid:
+        raise SystemExit("refusing to launch paid models without --live-paid (use --offline-proof)")
+    cases = load_cases([c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None)
+    arms = [ARMS[a.strip()] for a in args.arms.split(",") if a.strip()]
+    with tempfile.TemporaryDirectory(prefix="ccu-drive-pilot-") as tmp:
+        budget = PilotBudget(Path(tmp) / "pilot-spend.db", ceiling=args.ceiling)
+        try:
+            grades = [
+                run_trial(c, o["id"], arm, repeat=r, budget=budget, allow_paid=True)
+                for r in range(1, max(1, args.repeat) + 1)
+                for c in cases
+                for o in c["completion_orders"]
+                for arm in arms
+            ]
+            cmp_r = compare_arms(grades)
+            out = {
+                "winner": cmp_r.winner,
+                "decided_by": cmp_r.decided_by,
+                "needs_blind_judge": cmp_r.needs_blind_judge,
+                "reason": cmp_r.reason,
+                "total_spent": budget.spent,
+                "arms": {k: asdict(v) for k, v in cmp_r.arms.items()},
+                "trials": [asdict(g) for g in grades],
+            }
+            txt = json.dumps(out, indent=2)
+            if args.out:
+                args.out.write_text(txt + "\n", encoding="utf-8")
+            print(txt)
+            return 0
+        finally:
+            budget.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
