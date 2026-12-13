@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from cc_unichat import pages
+from cc_unichat import reduce as reduce_mod
 from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import Daemon, refusal
 from cc_unichat.hosts import CAPS, META
@@ -21,6 +22,7 @@ from cc_unichat.reduce import (
     RELEASE_LEASE,
     RUN_LEASE,
     deliver,
+    fence_task,
     place,
     reduce,
     workspace_held,
@@ -2308,3 +2310,369 @@ def test_last_retry_release_preserves_foreign_live_owner_protection() -> None:
     f_end = story("deadline.fired", r_f2, deadline=story.at)
     assert releases(f_end) == [Effect("host.release", {"release": f"release-{r_f1}", "stream": "/s/f1.jsonl"})]
     assert not workspace_held(story.state, "w-2")
+
+
+def test_stop_lane_releases_retained_workspace_for_queued_retry_and_preserves_foreign_owner(tmp_path: Path) -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    # 1. Held queued retry closed directly by stop_lane without ended releases retained workspace once;
+    #    repeat stop_lane while Release is open (delayed host.released) never duplicates release.
+    s1 = Story()
+    s1("budget.configured", BUDGET, **(DEFAULT | {"ceilings": {"0": 100.0, "1": 100.0, "2": 1.0}}))
+    s1("lane.configured", "lane-a", channel="C1")
+    s1("lane.asked", "lane-a", text="work")
+    s1("run.ended", s1.state["lane-a"].run, outcome="ok")
+    s1("task", "ask-3", brief="held retry", role="builder")
+    t1, r1 = f"task-{s1.state.seq}", f"run-{s1.state.seq}"
+    s1("run.started", r1, host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+    s1.at += 10.0
+    assert releases(s1("run.ended", r1, outcome="lost", dollars=2.0)) == []
+    [r2] = [r.id for r in s1.state.live(Run) if r.about == t1]
+    assert s1.state[r2].held is not None and s1.state[r2].stream is None and s1.state[r1].released is False
+
+    want1 = Effect("host.release", {"release": f"release-{r1}", "stream": "/s/1.jsonl"})
+    assert releases(s1("lane.stopped", "lane-a", why="halt")) == [want1]
+    assert s1.state[t1].outcome == "stopped" and s1.state[r2].outcome == "stopped"
+    assert s1.state[f"release-{r1}"].open
+    # Delayed host.released: repeat lane.stopped emits no second release; RELEASE_LEASE retries cleanly.
+    assert releases(s1("lane.stopped", "lane-a", why="halt again")) == []
+    s1.at = s1.state[f"release-{r1}"].wait.deadline
+    assert releases(s1("deadline.fired", f"release-{r1}", deadline=s1.at)) == [want1]
+    s1("host.released", f"release-{r1}", host="m-1", workspace="w-1")
+    assert f"release-{r1}" not in s1.state.subjects and s1.state[r1].released is True
+
+    # 2. Queued retry with no live Run (rank cap=1 occupied by higher-priority task) releases once on stop_lane.
+    s2 = Story()
+    s2("budget.configured", BUDGET, **(DEFAULT | {"caps": 1}))
+    s2("lane.configured", "lane-a", channel="C1")
+    s2("lane.asked", "lane-a", text="cap")
+    s2("run.ended", s2.state["lane-a"].run, outcome="ok")
+    s2("task", "ask-3", brief="first", role="builder")
+    tc, rc1 = f"task-{s2.state.seq}", f"run-{s2.state.seq}"
+    s2("task", "ask-3", brief="urgent", role="builder", priority=10)
+    s2("run.started", rc1, host="m-2", workspace="w-2", stream="/s/2.jsonl", pid=8)
+    s2.at += 10.0
+    assert releases(s2("run.ended", rc1, outcome="lost")) == []
+    assert s2.state[tc].open and [r.id for r in s2.state.live(Run) if r.about == tc] == []
+    want2 = Effect("host.release", {"release": f"release-{rc1}", "stream": "/s/2.jsonl"})
+    assert releases(s2("lane.stopped", "lane-a", why="halt")) == [want2]
+    assert s2.state[tc].outcome == "stopped" and s2.state[f"release-{rc1}"].open
+
+    # 3. Active unstarted retry (held=None, stream=None) is NOT released prematurely on stop_lane;
+    #    workspace stays protected until the active retry settles.
+    s3 = Story()
+    s3("budget.configured", BUDGET, **DEFAULT)
+    s3("lane.configured", "lane-a", channel="C1")
+    s3("lane.asked", "lane-a", text="active")
+    s3("run.ended", s3.state["lane-a"].run, outcome="ok")
+    s3("task", "ask-3", brief="active retry", role="builder")
+    ta, ra1 = f"task-{s3.state.seq}", f"run-{s3.state.seq}"
+    s3("run.started", ra1, host="m-3", workspace="w-3", stream="/s/3.jsonl", pid=9)
+    s3.at += 10.0
+    assert releases(s3("run.ended", ra1, outcome="lost")) == []
+    [ra2] = [r.id for r in s3.state.live(Run) if r.about == ta]
+    assert s3.state[ra2].held is None and s3.state[ra2].stream is None
+    assert releases(s3("lane.stopped", "lane-a", why="halt")) == []
+    assert s3.state[ra2].open and workspace_held(s3.state, "w-3")
+    s3.at = s3.state[ra2].wait.deadline
+    want3 = Effect("host.release", {"release": f"release-{ra1}", "stream": "/s/3.jsonl"})
+    assert releases(s3("deadline.fired", ra2, deadline=s3.at)) == [want3]
+    assert not workspace_held(s3.state, "w-3")
+
+    # 4. Foreign owner on another unstopped lane protects w-4 across stop_lane; last owner releases once.
+    s4 = Story()
+    s4("budget.configured", BUDGET, **(DEFAULT | {"ceilings": {"0": 100.0, "1": 100.0, "2": 1.0}}))
+    s4("lane.configured", "lane-a", channel="C1")
+    s4("lane.configured", "lane-b", channel="C2")
+    s4("lane.asked", "lane-a", text="owner a")
+    s4("run.ended", s4.state["lane-a"].run, outcome="ok")
+    s4("lane.asked", "lane-b", text="owner b")
+    s4("run.ended", s4.state["lane-b"].run, outcome="ok")
+    ask_a = next(a.id for a in s4.state.live(Ask) if a.lane == "lane-a")
+    ask_b = next(a.id for a in s4.state.live(Ask) if a.lane == "lane-b")
+    s4("task", ask_b, brief="foreign", role="builder")
+    r_fb = f"run-{s4.state.seq}"
+    s4("run.started", r_fb, host="m-4", workspace="w-4", stream="/s/fb.jsonl", pid=10)
+    s4("task", ask_a, brief="mine", role="builder")
+    r_fa = f"run-{s4.state.seq}"
+    s4("run.started", r_fa, host="m-4", workspace="w-4", stream="/s/fa.jsonl", pid=11)
+    s4.at += 5.0
+    s4("run.ended", r_fa, outcome="lost", dollars=2.0)
+    s4("run.ended", r_fb, outcome="lost")
+    assert workspace_held(s4.state, "w-4")
+    assert releases(s4("lane.stopped", "lane-a", why="halt a")) == []
+    assert s4.state[r_fa].released is False and f"release-{r_fa}" not in s4.state.subjects
+    want_fb = Effect("host.release", {"release": f"release-{r_fb}", "stream": "/s/fb.jsonl"})
+    assert releases(s4("lane.stopped", "lane-b", why="halt b")) == [want_fb]
+
+    # 5. Real SQLite Log replay and rebuild match identically for stop_lane held-retry release + delayed receipt.
+    db = tmp_path / "stop_lane_retry.db"
+    log, st = Log(db), State()
+    try:
+        for at, kind, sub, data in (
+            (1.0, "budget.configured", BUDGET, DEFAULT | {"ceilings": {"0": 100.0, "1": 100.0, "2": 1.0}}),
+            (2.0, "lane.configured", "lane-a", {"channel": "C1"}),
+            (3.0, "lane.asked", "lane-a", {"text": "work"}),
+            (4.0, "run.ended", "run-3", {"outcome": "ok"}),
+            (5.0, "task", "ask-3", {"brief": "held", "role": "builder"}),
+            (6.0, "run.started", "run-5", {"host": "m-1", "workspace": "w-1", "stream": "/s/1.jsonl", "pid": 7}),
+            (7.0, "run.ended", "run-5", {"outcome": "lost", "dollars": 2.0}),
+            (8.0, "lane.stopped", "lane-a", {"why": "halt"}),
+        ):
+            st, effs = log.append(st, at, kind, sub, data)
+        assert [e for _, e in effs if e.kind == "host.release"] == [
+            Effect("host.release", {"release": "release-run-5", "stream": "/s/1.jsonl"})
+        ]
+        assert st["release-run-5"].open
+        st, _ = log.append(st, 20.0, "host.released", "release-run-5", {"host": "m-1", "workspace": "w-1"})
+        assert "release-run-5" not in st.subjects and st["run-5"].released is True
+        assert Log(db).replay() == st
+        assert Log(db).replay(rebuild=True) == st
+    finally:
+        log.db.close()
+
+
+def test_fenced_task_closure_releases_retained_workspace_once_including_delayed_settle_and_replay(
+    tmp_path: Path,
+) -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    rev_items = [
+        {"id": "w", "worker": "operator", "brief": "Build", "verify": "builder", "criteria": [{"text": "check it"}]}
+    ]
+    drop_rev = {"items": [{"id": "w", "verify": None, "criteria": None}]}
+
+    # 1. drive.revised supersedes a remote review child whose retry is held (dropped by fence_task):
+    #    releases retained workspace once; delayed host.released clears Release and marks r1 released.
+    s1 = Story()
+    s1("budget.configured", BUDGET, **(DEFAULT | {"ceilings": {"0": 100.0, "1": 100.0, "2": 1.0}}))
+    s1("lane.configured", "lane-a", channel="C1")
+    s1("drive.started", "lane-a", drive={"deliverable": "Supersede held retry", "items": rev_items})
+    [tw1] = [t.id for t in s1.state.live(Task) if t.needs.get("node") == "work"]
+    [tr1] = [t.id for t in s1.state.live(Task) if t.needs.get("node") == "review"]
+    [rw1] = [r.id for r in s1.state.live(Run) if r.about == tw1]
+    s1("run.ended", rw1, outcome="ok")
+    [r1] = [r.id for r in s1.state.live(Run) if r.about == tr1]
+    s1("run.started", r1, host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+    s1.at += 10.0
+    assert releases(s1("run.ended", r1, outcome="lost", dollars=2.0)) == []
+    [r2] = [r.id for r in s1.state.live(Run) if r.about == tr1]
+    assert s1.state[r2].held is not None
+    want1 = Effect("host.release", {"release": f"release-{r1}", "stream": "/s/1.jsonl"})
+    assert releases(s1("drive.revised", "lane-a", revise=drop_rev)) == [want1]
+    assert s1.state[tr1].outcome == "superseded" and r2 not in s1.state.subjects and s1.state[f"release-{r1}"].open
+    s1("host.released", f"release-{r1}", host="m-1", workspace="w-1")
+    assert f"release-{r1}" not in s1.state.subjects and s1.state[r1].released is True
+
+    # 2. Fenced closure while task is queued with no live Run (rank cap=1) releases retained workspace once.
+    s2 = Story()
+    s2("budget.configured", BUDGET, **(DEFAULT | {"caps": 1}))
+    s2("lane.configured", "lane-a", channel="C1")
+    s2("lane.asked", "lane-a", text="cap")
+    s2("run.ended", s2.state["lane-a"].run, outcome="ok")
+    s2("task", "ask-3", brief="first", role="builder")
+    tq, rq1 = f"task-{s2.state.seq}", f"run-{s2.state.seq}"
+    s2("task", "ask-3", brief="urgent", role="builder", priority=10)
+    s2("run.started", rq1, host="m-2", workspace="w-2", stream="/s/2.jsonl", pid=8)
+    s2.at += 10.0
+    assert releases(s2("run.ended", rq1, outcome="lost")) == []
+    assert [r.id for r in s2.state.live(Run) if r.about == tq] == []
+    s2_closed, effs_q = fence_task(
+        s2.state, Event(s2.state.seq + 1, s2.at + 1.0, "drive.revised", "lane-a", {}), s2.state[tq], close="superseded"
+    )
+    assert releases(effs_q) == [Effect("host.release", {"release": f"release-{rq1}", "stream": "/s/2.jsonl"})]
+    assert s2_closed[tq].outcome == "superseded" and s2_closed[f"release-{rq1}"].open
+
+    # 3. Fenced closure while retry is active (stream=None) holds off until delayed retry settle,
+    #    then releases once even though fence_seq > seq(r2) > seq(r1).
+    s3 = Story()
+    s3("budget.configured", BUDGET, **DEFAULT)
+    s3("lane.configured", "lane-a", channel="C1")
+    s3("lane.asked", "lane-a", text="active")
+    s3("run.ended", s3.state["lane-a"].run, outcome="ok")
+    s3("task", "ask-3", brief="fenced active", role="builder")
+    ta, ra1 = f"task-{s3.state.seq}", f"run-{s3.state.seq}"
+    s3("run.started", ra1, host="m-3", workspace="w-3", stream="/s/3.jsonl", pid=9)
+    s3.at += 10.0
+    assert releases(s3("run.ended", ra1, outcome="lost")) == []
+    [ra2] = [r.id for r in s3.state.live(Run) if r.about == ta]
+    assert s3.state[ra2].held is None and s3.state[ra2].stream is None
+    s3.state, drop_effs = fence_task(
+        s3.state,
+        Event(s3.state.seq + 1, s3.at + 1.0, "drive.revised", "lane-a", {}),
+        s3.state[ta],
+        close="stopped",
+        why="dropped by revise",
+    )
+    s3.state = replace(s3.state, seq=s3.state.seq + 1)
+    assert releases(drop_effs) == [] and Effect("run.stop", {"run": ra2}) in drop_effs
+    assert not s3.state[ta].open and s3.state[ta].needs["fence_seq"] > int(ra2.split("-")[1])
+    assert workspace_held(s3.state, "w-3")
+    s3.at = s3.state[ra2].wait.deadline
+    want3 = Effect("host.release", {"release": f"release-{ra1}", "stream": "/s/3.jsonl"})
+    assert releases(s3("deadline.fired", ra2, deadline=s3.at)) == [want3]
+    assert not workspace_held(s3.state, "w-3")
+    s3("host.released", f"release-{ra1}", host="m-3", workspace="w-3")
+    assert s3.state[ra1].released is True
+
+    # 3b. Delayed run.started on active retry after fenced closure dedups same workspace and clears sibling on receipt.
+    s3b = Story()
+    s3b("budget.configured", BUDGET, **DEFAULT)
+    s3b("lane.configured", "lane-a", channel="C1")
+    s3b("lane.asked", "lane-a", text="delayed start")
+    s3b("run.ended", s3b.state["lane-a"].run, outcome="ok")
+    s3b("task", "ask-3", brief="fenced delayed start", role="builder")
+    tb, rb1 = f"task-{s3b.state.seq}", f"run-{s3b.state.seq}"
+    s3b("run.started", rb1, host="m-3", workspace="w-3b", stream="/s/3b1.jsonl", pid=9)
+    s3b.at += 10.0
+    assert releases(s3b("run.ended", rb1, outcome="lost")) == []
+    [rb2] = [r.id for r in s3b.state.live(Run) if r.about == tb]
+    s3b.state, _ = fence_task(
+        s3b.state,
+        Event(s3b.state.seq + 1, s3b.at + 1.0, "drive.revised", "lane-a", {}),
+        s3b.state[tb],
+        close="stopped",
+        why="dropped by revise",
+    )
+    s3b.state = replace(s3b.state, seq=s3b.state.seq + 1)
+    assert releases(s3b("run.started", rb2, host="m-3", workspace="w-3b", stream="/s/3b2.jsonl", pid=10)) == []
+    assert releases(s3b("run.ended", rb2, outcome="stopped", result="stopped: dropped by revise")) == [
+        Effect("host.release", {"release": f"release-{rb2}", "stream": "/s/3b2.jsonl"})
+    ]
+    assert f"release-{rb1}" not in s3b.state.subjects
+    s3b("host.released", f"release-{rb2}", host="m-3", workspace="w-3b")
+    assert s3b.state[rb2].released is True and s3b.state[rb1].released is True
+
+    # 4. Foreign owner protects w-4 on fenced closure; last owner releases once.
+    s4 = Story()
+    s4("budget.configured", BUDGET, **(DEFAULT | {"ceilings": {"0": 100.0, "1": 100.0, "2": 1.0}}))
+    s4("lane.configured", "lane-a", channel="C1")
+    s4("lane.asked", "lane-a", text="foreign")
+    s4("run.ended", s4.state["lane-a"].run, outcome="ok")
+    s4("task", "ask-3", brief="foreign live", role="builder")
+    rf = f"run-{s4.state.seq}"
+    s4("run.started", rf, host="m-4", workspace="w-4", stream="/s/f.jsonl", pid=10)
+    s4("drive.started", "lane-a", drive={"deliverable": "Supersede shared", "items": rev_items})
+    [tw4] = [t.id for t in s4.state.live(Task) if t.needs.get("node") == "work"]
+    [tr4] = [t.id for t in s4.state.live(Task) if t.needs.get("node") == "review"]
+    [rw4] = [r.id for r in s4.state.live(Run) if r.about == tw4]
+    s4("run.ended", rw4, outcome="ok")
+    [rs1] = [r.id for r in s4.state.live(Run) if r.about == tr4]
+    s4("run.started", rs1, host="m-4", workspace="w-4", stream="/s/s1.jsonl", pid=11)
+    s4.at += 5.0
+    s4("run.ended", rs1, outcome="lost", dollars=2.0)
+    assert releases(s4("drive.revised", "lane-a", revise=drop_rev)) == []
+    assert s4.state[tr4].outcome == "superseded" and s4.state[rs1].released is False
+    assert f"release-{rs1}" not in s4.state.subjects
+    assert releases(s4("run.ended", rf, outcome="ok")) == [
+        Effect("host.release", {"release": f"release-{rf}", "stream": "/s/f.jsonl"})
+    ]
+
+    # 5. Reopen (close=None) keeps post-fence retained workspace safe when an old fenced run settles.
+    s5 = Story()
+    s5("budget.configured", BUDGET, **DEFAULT)
+    s5("lane.configured", "lane-a", channel="C1")
+    s5("lane.asked", "lane-a", text="reopen")
+    s5("run.ended", s5.state["lane-a"].run, outcome="ok")
+    s5("task", "ask-3", brief="reopened", role="builder")
+    to, ro1 = f"task-{s5.state.seq}", f"run-{s5.state.seq}"
+    s5("run.started", ro1, host="m-5", workspace="w-old", stream="/s/old.jsonl", pid=12)
+    s5.state, _ = fence_task(
+        s5.state, Event(s5.state.seq + 1, s5.at + 1.0, "drive.revised", "lane-a", {}), s5.state[to]
+    )
+    s5.state = replace(s5.state, seq=s5.state.seq + 1)
+    post_lost = Run(
+        id=f"run-{s5.state.seq + 1}",
+        wait=None,
+        role="builder",
+        about=to,
+        lane="lane-a",
+        host="m-6",
+        workspace="w-new",
+        outcome="lost",
+        stream="/s/new.jsonl",
+        finished=s5.at + 2.0,
+        released=False,
+    )
+    s5.state = s5.state.put(post_lost)
+    old_end = releases(s5("run.ended", ro1, outcome="stopped", result="stopped: fenced"))
+    assert old_end == [Effect("host.release", {"release": f"release-{ro1}", "stream": "/s/old.jsonl"})]
+    assert f"release-{post_lost.id}" not in s5.state.subjects and s5.state[post_lost.id].released is False
+
+    # 6. SQLite Log replay & rebuild: pending drive.revised supersedes review on first unstarted retry (when ended
+    #    has retry=True) and releases retained workspace exactly once + delayed host.released receipt.
+    db = tmp_path / "fenced_close_retry.db"
+    log, st = Log(db), State()
+    try:
+        for at, kind, sub, data in (
+            (1.0, "budget.configured", BUDGET, DEFAULT),
+            (2.0, "lane.configured", "lane-a", {"channel": "C1"}),
+            (3.0, "drive.started", "lane-a", {"drive": {"deliverable": "Replay", "items": rev_items}}),
+        ):
+            st, _ = log.append(st, at, kind, sub, data)
+        [tw] = [t.id for t in st.live(Task) if t.needs.get("node") == "work"]
+        [tr] = [t.id for t in st.live(Task) if t.needs.get("node") == "review"]
+        [rw] = [r.id for r in st.live(Run) if r.about == tw]
+        st, _ = log.append(st, 4.0, "run.ended", rw, {"outcome": "ok"})
+        [rr1] = [r.id for r in st.live(Run) if r.about == tr]
+        st, _ = log.append(
+            st, 5.0, "run.started", rr1, {"host": "m-1", "workspace": "w-1", "stream": "/s/1.jsonl", "pid": 7}
+        )
+        st, _ = log.append(st, 10.0, "run.ended", rr1, {"outcome": "lost"})
+        [rr2] = [r.id for r in st.live(Run) if r.about == tr]
+        st, eff_rev = log.append(st, 11.0, "drive.revised", "lane-a", {"revise": drop_rev})
+        assert [e for _, e in eff_rev if e.kind == "host.release"] == [] and "pending" in st[tw].needs
+        st, eff_settle = log.append(st, 12.0, "run.ended", rr2, {"outcome": "unstarted", "result": "unstarted: busy"})
+        assert [e for _, e in eff_settle if e.kind == "host.release"] == [
+            Effect("host.release", {"release": f"release-{rr1}", "stream": "/s/1.jsonl"})
+        ]
+        assert st[tr].outcome == "superseded" and st[f"release-{rr1}"].open
+        st, _ = log.append(st, 20.0, "host.released", f"release-{rr1}", {"host": "m-1", "workspace": "w-1"})
+        assert f"release-{rr1}" not in st.subjects and st[rr1].released is True
+        assert Log(db).replay() == st
+        assert Log(db).replay(rebuild=True) == st
+    finally:
+        log.db.close()
+
+
+def test_release_runs_and_workspace_held_do_not_scan_on_unrelated_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    rel_calls, held_calls = 0, 0
+    orig_rel, orig_held = reduce_mod.release_runs, reduce_mod.workspace_held
+
+    def spy_rel(*args: Any, **kwargs: Any) -> Any:
+        nonlocal rel_calls
+        rel_calls += 1
+        return orig_rel(*args, **kwargs)
+
+    def spy_held(*args: Any, **kwargs: Any) -> bool:
+        nonlocal held_calls
+        held_calls += 1
+        return orig_held(*args, **kwargs)
+
+    monkeypatch.setattr(reduce_mod, "release_runs", spy_rel)
+    monkeypatch.setattr(reduce_mod, "workspace_held", spy_held)
+
+    story = routed()
+    story("task", "ask-1", brief="local work", role="research")
+    t_loc, r_loc = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r_loc, host="local", stream="/s/loc.jsonl", pid=5)
+    story.at += 5.0
+    story("run.alive", r_loc, progress="reading")
+    story("run.usage", r_loc, tokens={"opus/in": 10}, dollars=0.01)
+    story("say", "ask-1", doc=SAID)
+    p1 = f"post-{story.state.seq}"
+    story("post.published", p1, ref="C1/9.0")
+    assert rel_calls == 0 and held_calls == 0
+
+    # Local task fenced closure and stopped lane do not scan workspace_held.
+    s_fenced, _ = fence_task(
+        story.state,
+        Event(story.state.seq + 1, story.at + 1.0, "drive.revised", "lane-a", {}),
+        story.state[t_loc],
+        close="stopped",
+    )
+    assert held_calls == 0
+    story("lane.stopped", "lane-a", why="done")
+    assert held_calls == 0 and s_fenced[t_loc].outcome == "stopped"
