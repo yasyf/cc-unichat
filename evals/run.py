@@ -63,7 +63,7 @@ import tempfile
 import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -254,6 +254,7 @@ class RolePrompt:
     profile: dict[str, Any]
     session_env: dict[str, str]
     session_settings: dict[str, Any]
+    arm_prompts: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -383,6 +384,39 @@ def resolve_gemini_cmd() -> list[str]:
     return [str(gemini_bin)]
 
 
+def extract_command_prompt(launch: Any) -> tuple[str, bool]:
+    """Extract ``(system_prompt, is_codex)`` from ``cc_unichat.run.command`` output.
+
+    Supports both the shipped ``(argv, lead_bytes)`` tuple interface (since
+    ``8afdf17``) and the prior ``argv`` list interface.
+    """
+    if isinstance(launch, tuple) and len(launch) == 2:
+        argv, lead = launch
+        if not isinstance(argv, list) or not isinstance(lead, (bytes, bytearray)):
+            raise TypeError(f"unexpected run.command tuple shape: ({type(argv).__name__}, {type(lead).__name__})")
+    elif isinstance(launch, list):
+        argv, lead = launch, b""
+    else:
+        raise TypeError(f"unexpected run.command return type: {type(launch).__name__}")
+
+    if "--append-system-prompt" in argv:
+        idx = argv.index("--append-system-prompt")
+        if idx + 1 >= len(argv):
+            raise ValueError("run.command argv ends with --append-system-prompt without a value")
+        return str(argv[idx + 1]), False
+
+    for item in argv:
+        if isinstance(item, str) and item.startswith("developer_instructions="):
+            return str(json.loads(item.split("=", 1)[1])), True
+
+    if lead:
+        return bytes(lead).decode("utf-8"), False
+
+    raise ValueError(
+        "run.command returned neither --append-system-prompt, developer_instructions, nor stdin lead bytes"
+    )
+
+
 def load_role_prompt(package: Path, role: str, project_file: Path) -> RolePrompt:
     script = """
 import json, sys
@@ -396,27 +430,65 @@ sys.path.insert(0, str(pkg))
 import cc_unichat
 from cc_unichat import changes, run
 
+
+def extract_prompt(launch):
+    if isinstance(launch, tuple) and len(launch) == 2:
+        argv, lead = launch
+        if not isinstance(argv, list) or not isinstance(lead, (bytes, bytearray)):
+            raise TypeError(f"unexpected run.command tuple shape: ({type(argv).__name__}, {type(lead).__name__})")
+    elif isinstance(launch, list):
+        argv, lead = launch, b""
+    else:
+        raise TypeError(f"unexpected run.command return type: {type(launch).__name__}")
+    if "--append-system-prompt" in argv:
+        idx = argv.index("--append-system-prompt")
+        if idx + 1 >= len(argv):
+            raise ValueError("run.command argv ends with --append-system-prompt without a value")
+        return str(argv[idx + 1]), False
+    for item in argv:
+        if isinstance(item, str) and item.startswith("developer_instructions="):
+            return str(json.loads(item.split("=", 1)[1])), True
+    if lead:
+        return bytes(lead).decode("utf-8"), False
+    raise ValueError(
+        "run.command returned neither --append-system-prompt, developer_instructions, nor stdin lead bytes"
+    )
+
+
 changes.REPOS.clear()
-argv = run.command(role, None, True, project_rules=project_rules)
+orig_profile = dict(run.PROFILES["role"][role])
+shipped_prompt, shipped_is_codex = extract_prompt(run.command(role, None, True, project_rules=project_rules))
 pkg_dir = Path(cc_unichat.__file__).resolve().parent
-plugin_dir = pkg_dir / "plugin"
+plugin_dir = Path(getattr(run, "PLUGIN", pkg_dir / "plugin")).resolve()
 skills = sorted((plugin_dir / "skills").glob("*/SKILL.md"))
 skills_text = "\\n\\n".join(p.read_text(encoding="utf-8").strip() for p in skills)
-if "--append-system-prompt" in argv:
-    system_prompt = argv[argv.index("--append-system-prompt") + 1]
-else:
-    raw_rules = next(a.split("=", 1)[1] for a in argv if a.startswith("developer_instructions="))
-    system_prompt = json.loads(raw_rules)
-    suffix = f"\\n\\n{skills_text}"
-    if skills_text and system_prompt.endswith(suffix):
-        system_prompt = system_prompt.removesuffix(suffix)
+system_prompt = shipped_prompt
+suffix = f"\\n\\n{skills_text}"
+if shipped_is_codex and orig_profile.get("plugin") and skills_text and system_prompt.endswith(suffix):
+    system_prompt = system_prompt.removesuffix(suffix)
+
+arm_prompts = {}
+try:
+    for arm_cli, probe_model in (("claude", "claude-opus-5-5"), ("codex", "gpt-6.3-astra")):
+        for arm_plugin in (False, True):
+            run.PROFILES["role"][role] = orig_profile | {"model": probe_model, "plugin": arm_plugin}
+            try:
+                arm_prompt, arm_is_codex = extract_prompt(run.command(role, None, True, project_rules=project_rules))
+            except Exception:
+                continue
+            if arm_is_codex == (arm_cli == "codex"):
+                arm_prompts[f"{arm_cli}:{int(arm_plugin)}"] = arm_prompt
+finally:
+    run.PROFILES["role"][role] = orig_profile
+
 print(json.dumps({
     "system_prompt": system_prompt,
     "skills_text": skills_text,
     "plugin_dir": str(plugin_dir),
-    "profile": dict(run.PROFILES["role"][role]),
+    "profile": orig_profile,
     "session_env": dict(run.PROFILES["session"]["env"]),
     "session_settings": dict(run.PROFILES["session"]["settings"]),
+    "arm_prompts": arm_prompts,
 }))
 """
     with tempfile.TemporaryDirectory(prefix="ccu-eval-prompt-") as scratch:
@@ -425,6 +497,8 @@ print(json.dumps({
             "HOME": str(Path.home()),
             "XDG_STATE_HOME": scratch,
         }
+        if "XDG_CONFIG_HOME" in os.environ:
+            env["XDG_CONFIG_HOME"] = os.environ["XDG_CONFIG_HOME"]
         proc = subprocess.run(
             [sys.executable, "-c", script, str(package.resolve()), role, str(project_file.resolve())],
             env=env,
@@ -440,6 +514,7 @@ print(json.dumps({
         profile=data["profile"],
         session_env=data["session_env"],
         session_settings=data["session_settings"],
+        arm_prompts=dict(data.get("arm_prompts") or {}),
     )
 
 
