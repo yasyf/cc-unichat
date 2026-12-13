@@ -32,7 +32,7 @@ FRONT = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 HEADING, QUOTE = re.compile(r"^#\s+(.+)$", re.MULTILINE), re.compile(r"^>\s*(.+)$", re.MULTILINE)
 DIGITS, DV_ID = re.compile(r"(\d+)"), re.compile(r"DV-(.+)-(\d+)")
 SLUG, PART = re.compile(r"[^a-z0-9]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-ERE_META, MISSING_BLOB = re.compile(r"([.^$*+?()\[\]{}|\\])"), ("does not exist in", "exists on disk, but not in")
+ERE_META = re.compile(r"([.^$*+?()\[\]{}|\\])")
 CONFIG_BACKOFF, CONFIG_TIMEOUT, config_wait = (2.0, 4.0, 8.0, 16.0), 60.0, wait
 CONFIG_LOCK: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 READ_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[Path, asyncio.Lock]] = WeakKeyDictionary()
@@ -543,7 +543,7 @@ def indexed(state: State, event: Event) -> Result:
         rec_run = existing.run if isinstance(existing, Record) else None
         rec_kw: dict[str, Any] = {"id": record_id, "wait": wait, "kind": kind, "path": item["path"]}
         rec_kw |= {"title": item["title"], "status": status, "cites": cites, "lane": rec_lane}
-        rec = Record(**rec_kw, commit=commit, repo=repo_name, run=rec_run)
+        rec = Record(**rec_kw, commit=commit, repo=repo_name, run=rec_run, checked=commit)
         state = state.put(rec)
         if kind == "ruling" and status != "superseded":
             sup, prev = item.get("supersedes"), state.subjects.get(rid := f"ruling-{record_id}")
@@ -766,7 +766,7 @@ async def show_entry(clone: Path, sha: str, project: str, path: str) -> tuple[bo
     code, out = await spawned("git", "-C", str(clone), "show", f"{sha}:{path}")
     if code == 0:
         return True, record_entry(project, path, out)
-    if any(m in out for m in MISSING_BLOB):
+    if await spawned("git", "-C", str(clone), "ls-tree", "--name-only", sha, "--", f":(literal){path}") == (0, ""):
         return False, None
     raise RuntimeError(f"git show {sha}:{path}: {out.strip() or f'exited {code}'}")
 

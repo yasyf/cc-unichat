@@ -39,7 +39,7 @@ data = { commit = "del5678", number = 3 }
 
 [[events]]
 kind = "decision.answered"
-subject = "dec-29"
+subject = "dec-31"
 data = { answer = "Allow fallback" }
 
 [[judge]]
@@ -140,6 +140,18 @@ data = { repo = "o/docs", path = "context/store-v2/plans/CH02-lexer-core.md", id
 effect = "context.read"
 kind = "context.indexed"
 subject = "o/docs"
+data = { commit = "init000", records = [], removed = [], reconcile = true, absent = ["store-v2/CH02"] }
+
+[[outcomes]]
+effect = "context.read"
+kind = "context.indexed"
+subject = "o/docs"
+data = { commit = "init000", records = [], removed = [], reconcile = true, absent = ["store-v2/CH02"] }
+
+[[outcomes]]
+effect = "context.read"
+kind = "context.indexed"
+subject = "o/docs"
 data = { commit = "abc1234", records = [
   { id = "store-v2/CH02", project = "store-v2", kind = "chunk", path = "context/store-v2/plans/CH02-lexer-core.md", title = "Lexer core", status = "open", cites = ["RQ001"], lane = "lane-store" },
   { id = "store-v2/master", project = "store-v2", kind = "master-plan", path = "context/store-v2/plans/master.md", title = "Master Plan", status = "open", cites = ["RQ001"], lane = "lane-store" },
@@ -176,7 +188,7 @@ data = { commit = "del5678", records = [], removed = ["context/store-v2/rulings/
 [expect]
 reaction_s = 2
 dollars = 1.0
-open = ["store-v2/DV-lane-store-01", "dec-32"]
-closed = ["ask-7", "dec-29", "store-v2/DV-lane-fresh-01", "store-v2/CH01", "store-v2/CH02", "store-v2/master", "store-v2/EC-parser-01"]
+open = ["store-v2/DV-lane-store-01", "dec-34"]
+closed = ["ask-7", "dec-31", "store-v2/DV-lane-fresh-01", "store-v2/CH01", "store-v2/CH02", "store-v2/master", "store-v2/EC-parser-01"]
 absent = ["store-v2/RL001", "ruling-store-v2/RL001"]
-caused = { "context.written" = "context.put", "context.indexed" = ["lane.configured", "context.merged"], "context.failed" = ["context.put", "context.merged"] }
+caused = { "context.written" = "context.put", "context.indexed" = ["lane.configured", "context.merged", "context.failed"], "context.failed" = ["context.put", "context.merged"] }

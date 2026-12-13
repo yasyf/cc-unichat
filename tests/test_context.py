@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -3477,7 +3478,7 @@ async def test_failed_context_updates_restore_main_records_after_refusal_closure
         ("RL001",),
         sha1,
         None,
-        "",
+        sha1,
     )
     assert state["lane-store"].indexed == sha1
 
@@ -3846,7 +3847,7 @@ async def test_reconciliation_heals_seven_already_failed_cases_with_changed_slug
             "open",
             sha1,
             None,
-            "",
+            sha1,
         )
     for oid in five_ids:
         rec = state[f"store-v2/{oid}"]
@@ -3855,7 +3856,7 @@ async def test_reconciliation_heals_seven_already_failed_cases_with_changed_slug
             "open",
             sha1,
             None,
-            "",
+            sha1,
         )
     assert (state["store-v2/CH01"].status, state["store-v2/CH01"].commit, state["store-v2/CH01"].checked) == (
         "failed",
@@ -4368,9 +4369,313 @@ async def test_reconciliation_and_stale_failures_preserve_concurrent_newer_pendi
         state["store-v2/CH01"].status,
         state["store-v2/CH01"].commit,
         state["store-v2/CH01"].checked,
-    ) == ("Merged CH01", "open", sha2, "")
+    ) == ("Merged CH01", "open", sha2, sha2)
     state, _ = log.append(state, 18.0, rk1, rs1, rd1)
     assert (state["store-v2/OB300"].title, state["store-v2/OB300"].commit) == ("Merged v2 OB300", sha2)
     assert state["lane-store"].indexed == sha2
+    assert dangling(state) == [] and stalled(state) == []
+    assert log.replay() == state and log.replay(rebuild=True) == state
+
+
+@pytest.mark.anyio
+async def test_show_entry_distinguishes_missing_from_transient_errors_under_translated_locale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    obs = clone / "context/store-v2/observations"
+    obs.mkdir(parents=True)
+    (obs / "OB001-keep.md").write_text(
+        "---\nid: OB001\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Keep OB1\n"
+    )
+    (obs / "OB002-runtime.md").write_text(
+        "---\nid: OB002\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Runtime OB2\n"
+    )
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "v1")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha1 = git(clone, "rev-parse", "HEAD")
+    # Untracked file on disk (not in sha1) exercises Git's "exists on disk, but not in" failure shape.
+    (obs / "OB003-on-disk.md").write_text("---\nid: OB003\nkind: observation\n---\n# Untracked\n")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    log = Log(tmp_path / "log.db")
+    state, cfg_out = log.append(
+        State(), 1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}
+    )
+    read_id, read_eff = next(item for item in cfg_out if item[1].kind == "context.read")
+    state, _ = log.append(state, 2.0, *await context.read(read_id, read_eff, state))
+    assert state["lane-store"].indexed == sha1
+
+    state = state.put(
+        Record(
+            id="store-v2/OB002",
+            wait=None,
+            kind="observation",
+            path="context/store-v2/observations/OB002-old.md",
+            title="Stale OB2",
+            status="failed",
+            lane="lane-store",
+            commit="",
+            repo="o/docs",
+        ),
+        Record(
+            id="store-v2/OB003",
+            wait=None,
+            kind="observation",
+            path="context/store-v2/observations/OB003-on-disk.md",
+            title="Disk-only OB3",
+            status="failed",
+            lane="lane-store",
+            commit="",
+            repo="o/docs",
+        ),
+        Record(
+            id="store-v2/CH01",
+            wait=None,
+            kind="chunk",
+            path="context/store-v2/plans/CH01-absent.md",
+            title="Missing dir CH1",
+            status="failed",
+            lane="lane-store",
+            commit="",
+            repo="o/docs",
+        ),
+    )
+
+    real_spawned = context.spawned
+    seen_ls_tree: list[tuple[str, ...]] = []
+
+    async def german_missing(*argv: str, **kw: Any) -> tuple[int, str]:
+        if argv and argv[0] == "git" and "ls-tree" in argv:
+            seen_ls_tree.append(argv)
+        code, out = await real_spawned(*argv, **kw)
+        if code != 0 and argv and argv[0] == "git" and "show" in argv:
+            ref_path = argv[-1]
+            rev, _, rel = ref_path.partition(":")
+            if "exists on disk" in out:
+                return code, f"fatal: Pfad '{rel}' existiert auf der Festplatte, aber nicht in '{rev}'"
+            return code, f"fatal: Pfad '{rel}' existiert nicht in '{rev}'"
+        return code, out
+
+    monkeypatch.setattr(context, "spawned", german_missing)
+
+    # 1. Reconcile under German git show diagnostics heals renamed OB002 and confirms absent OB003/CH01 once.
+    state, m1 = log.append(state, 3.0, "github.missed", "github", {})
+    assert [e.kind for _, e in m1] == ["context.read"]
+    rec1 = await context.read(m1[0][0], m1[0][1], state)
+    assert rec1 is not None and rec1[0] == "context.indexed"
+    state, after1 = log.append(state, 3.5, *rec1)
+    assert after1 == []
+    assert not any("-r" in cmd for cmd in seen_ls_tree)
+    assert (state["store-v2/OB002"].path, state["store-v2/OB002"].status, state["store-v2/OB002"].checked) == (
+        "context/store-v2/observations/OB002-runtime.md",
+        "open",
+        sha1,
+    )
+    assert (state["store-v2/OB003"].status, state["store-v2/OB003"].checked) == ("failed", sha1)
+    assert (state["store-v2/CH01"].status, state["store-v2/CH01"].checked) == ("failed", sha1)
+    state, quiet = log.append(state, 3.6, "host.woke", "host", {})
+    assert quiet == []
+
+    # 2. Normal merge read under German git show diagnostics drops genuinely absent paths and advances cursor.
+    (obs / "OB001-keep.md").unlink()
+    (obs / "OB004-added.md").write_text(
+        "---\nid: OB004\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Added OB4\n"
+    )
+    git(
+        clone,
+        "add",
+        "-A",
+        "context/store-v2/observations/OB001-keep.md",
+        "context/store-v2/observations/OB004-added.md",
+    )
+    git(clone, "commit", "-qm", "v2")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    sha2 = git(clone, "rev-parse", "HEAD")
+    state = state.put(
+        Record(
+            id="store-v2/CH02",
+            wait=None,
+            kind="chunk",
+            path="context/store-v2/plans/CH02-never-landed.md",
+            title="Pending missing",
+            status="pending",
+            lane="lane-store",
+            commit="",
+            repo="o/docs",
+            pr=99,
+        )
+    )
+    state, m2 = log.append(state, 4.0, "context.merged", "o/docs", {"commit": sha2, "number": 99})
+    ok2 = await context.read(m2[0][0], m2[0][1], state)
+    assert ok2 is not None and ok2[0] == "context.indexed"
+    state, _ = log.append(state, 4.5, *ok2)
+    assert "store-v2/OB001" not in state.subjects and "store-v2/CH02" not in state.subjects
+    assert (state["store-v2/OB004"].title, state["store-v2/OB004"].commit, state["store-v2/OB004"].checked) == (
+        "Added OB4",
+        sha2,
+        sha2,
+    )
+    assert state["lane-store"].indexed == sha2
+
+    # 3. Transient German git show I/O error on an existing path fails both normal and reconcile reads,
+    #    retaining records, cursor, and unchecked status.
+    (obs / "OB004-added.md").write_text(
+        "---\nid: OB004\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Updated OB4 v3\n"
+    )
+    git(clone, "add", "context/store-v2/observations/OB004-added.md")
+    git(clone, "commit", "-qm", "v3")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    sha3 = git(clone, "rev-parse", "HEAD")
+
+    async def german_io_error(*argv: str, **kw: Any) -> tuple[int, str]:
+        if argv and argv[0] == "git" and "show" in argv and argv[-1].endswith("OB004-added.md"):
+            return 128, "fatal: Objekt konnte nicht gelesen werden"
+        return await real_spawned(*argv, **kw)
+
+    monkeypatch.setattr(context, "spawned", german_io_error)
+    state, m3 = log.append(state, 5.0, "context.merged", "o/docs", {"commit": sha3, "number": 100})
+    fk3 = await context.read(m3[0][0], m3[0][1], state)
+    assert fk3 is not None and fk3[0] == "context.failed" and "konnte nicht gelesen werden" in fk3[2]["error"]
+    state, _ = log.append(state, 5.5, *fk3)
+    assert state["store-v2/OB004"].title == "Added OB4" and state["store-v2/OB004"].commit == sha2
+    assert state["lane-store"].indexed == sha2
+
+    rec_state = state.put(replace(state["store-v2/OB004"], status="failed", checked=""))
+    rec_eff = Effect("context.read", {"repo": "o/docs", "ids": ["store-v2/OB004"], "reconcile": True})
+    fk3r = await context.read("5.6", rec_eff, rec_state)
+    assert fk3r is not None and fk3r[0] == "context.failed" and fk3r[2]["reconcile"] is True
+    assert "konnte nicht gelesen werden" in fk3r[2]["error"]
+    rec_after, f3r_out = reduce(rec_state, Event(99, 5.7, *fk3r))
+    assert f3r_out == []
+    assert rec_after["store-v2/OB004"].checked == "" and rec_after["store-v2/OB004"].title == "Added OB4"
+
+    # 4. Transient ls-tree failure when git show fails does not falsely confirm absence.
+    state = state.put(
+        Record(
+            id="store-v2/CH03",
+            wait=None,
+            kind="chunk",
+            path="context/store-v2/plans/CH03-absent.md",
+            title="Transient probe",
+            status="failed",
+            lane="lane-store",
+            commit="",
+            repo="o/docs",
+            checked="",
+        )
+    )
+
+    async def broken_ls_tree(*argv: str, **kw: Any) -> tuple[int, str]:
+        if argv and argv[0] == "git" and "ls-tree" in argv:
+            return 128, "fatal: Baumobjekt konnte nicht gelesen werden"
+        return await german_missing(*argv, **kw)
+
+    monkeypatch.setattr(context, "spawned", broken_ls_tree)
+    state, m4 = log.append(state, 6.0, "github.missed", "github", {})
+    fk4 = await context.read(m4[0][0], m4[0][1], state)
+    assert fk4 is not None and fk4[0] == "context.failed" and fk4[2]["reconcile"] is True
+    state, f4_out = log.append(state, 6.5, *fk4)
+    assert f4_out == [] and state["store-v2/CH03"].checked == ""
+
+    # 5. Real unmocked Git corrupt blob object fails show_entry cleanly and retains record and cursor.
+    monkeypatch.setattr(context, "spawned", real_spawned)
+    await context.sync_mirror(context.checkout_dir("o/docs"), clone, sha3)
+    blob = git(clone, "rev-parse", f"{sha3}:context/store-v2/observations/OB004-added.md")
+    obj = clone / ".git/objects" / blob[:2] / blob[2:]
+    obj.chmod(0o644)
+    obj.write_bytes(b"corrupt")
+    state, m5 = log.append(state, 7.0, "context.merged", "o/docs", {"commit": sha3, "number": 101})
+    fk5 = await context.read(m5[0][0], m5[0][1], state)
+    assert fk5 is not None and fk5[0] == "context.failed" and "git show" in fk5[2]["error"]
+    state, _ = log.append(state, 7.5, *fk5)
+    assert state["store-v2/OB004"].title == "Added OB4" and state["store-v2/OB004"].commit == sha2
+    assert state["lane-store"].indexed == sha2
+    assert dangling(state) == [] and stalled(state) == []
+
+
+@pytest.mark.anyio
+async def test_main_record_with_failed_status_does_not_loop_reconcile_on_wakes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    obs = clone / "context/store-v2/observations"
+    obs.mkdir(parents=True)
+    (obs / "OB050-failed-trial.md").write_text(
+        "---\nid: OB050\nkind: observation\nstatus: failed\nlane: lane-store\n---\n# Failed trial on main\n"
+    )
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "v1")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    log = Log(tmp_path / "log.db")
+    state, cfg_out = log.append(
+        State(), 1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}
+    )
+    read_id, read_eff = next(item for item in cfg_out if item[1].kind == "context.read")
+    state, _ = log.append(state, 2.0, *await context.read(read_id, read_eff, state))
+    ob50 = state["store-v2/OB050"]
+    assert (ob50.status, ob50.commit, ob50.checked) == ("failed", sha1, sha1)
+
+    for step, kind, sub in (
+        (3.0, "github.missed", "github"),
+        (3.1, "host.woke", "host"),
+        (3.2, "github.missed", "github"),
+    ):
+        state, out = log.append(state, step, kind, sub, {})
+        assert out == []
+
+    # A failed write clears checked, reconciles once, restores main's record with checked == sha1, then stays quiet.
+    state, put_out = log.append(
+        state,
+        4.0,
+        "context.put",
+        "lane-store",
+        {"name": "OB050-failed-trial.md", "text": "---\nid: OB050\nkind: observation\n---\n# Failed write attempt\n"},
+    )
+    state, fail_out = log.append(
+        state,
+        4.5,
+        "context.failed",
+        "store-v2/OB050",
+        {
+            "op": "context.write",
+            "op_id": put_out[0][1].data["op"],
+            "id": "store-v2/OB050",
+            "repo": "o/docs",
+            "path": "context/store-v2/observations/OB050-failed-trial.md",
+            "lane": "lane-store",
+            "error": "refused",
+        },
+    )
+    state, _ = log.append(state, 4.6, "run.ended", fail_out[0][1].data["run"], {"outcome": "ok"})
+    assert (state["store-v2/OB050"].status, state["store-v2/OB050"].checked) == ("failed", "")
+    rec_out = await context.read(fail_out[1][0], fail_out[1][1], state)
+    assert rec_out is not None and rec_out[0] == "context.indexed"
+    state, _ = log.append(state, 5.0, *rec_out)
+    assert (
+        state["store-v2/OB050"].title,
+        state["store-v2/OB050"].status,
+        state["store-v2/OB050"].commit,
+        state["store-v2/OB050"].checked,
+    ) == ("Failed trial on main", "failed", sha1, sha1)
+
+    for step, kind, sub in (
+        (6.0, "github.missed", "github"),
+        (6.1, "host.woke", "host"),
+        (6.2, "github.missed", "github"),
+    ):
+        state, out = log.append(state, step, kind, sub, {})
+        assert out == []
     assert dangling(state) == [] and stalled(state) == []
     assert log.replay() == state and log.replay(rebuild=True) == state
