@@ -10,7 +10,7 @@ from cc_unichat import meta
 from cc_unichat.daemon import refusal
 from cc_unichat.hosts import META
 from cc_unichat.meta import Defect
-from cc_unichat.model import Ask, Effect, State, Task, until
+from cc_unichat.model import Ask, Decision, Effect, Run, State, Task, until
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import Story
 from tests.test_web import spoken
@@ -212,3 +212,68 @@ async def test_a_tell_cci_could_not_store_is_retold_under_the_same_id_until_its_
     argv = "post --drive ccu --lane lane-a --kind report --id ccu-9.0 --to operator@ccu --path - Idle ask ask-1"
     assert seen.read_text().splitlines() == [argv] * 3
     assert waits == [meta.RETELL] * 2
+
+
+def test_a_report_after_its_fix_pr_merged_reaches_triage_and_survives_ask_closure() -> None:
+    story = Story()
+    story("problem", "problem", words="local clone missing for check")
+    judged(story, "defect-1.0")
+    story("problem", "problem", words="compiles check unstarted locally")
+    judged(story, "defect-3.0", "defect-1.0")
+    [task] = story.state.of(Task)
+    ask, [run] = story.state[task.ask], [r for r in story.state.live(Run) if r.about == task.id]
+    story("change.reported", "acme/app#193", run=run.id, head="922581dd", ready=True)
+    story("run.ended", run.id, outcome="ok", result="opened #193")
+    story(
+        "github",
+        "acme/app",
+        guid="g-193",
+        event="pull_request",
+        action="closed",
+        numbers=[193],
+        state="merged",
+        head="922581dd",
+    )
+    while (owner := story.state[META].run) is not None:
+        story("run.ended", owner, outcome="ok", result="done")
+
+    story(
+        "decide", ask.id, doc={"title": "Keep waiting?", "blocks": [{"kind": "options", "options": [{"label": "Y"}]}]}
+    )
+    dec = next(story.state.live(Decision))
+    story("problem", "problem", words="report while waiting on owner")
+    assert not [e for e in judged(story, f"defect-{story.state.seq}.0", "defect-1.0") if e.kind == "run.start"]
+    assert story.state["defect-1.0"].ask == ask.id and len(list(story.state.of(Ask))) == 1
+    story("decision.answered", dec.id, answer="Y")
+    while (owner := story.state[META].run) is not None:
+        story("run.ended", owner, outcome="ok", result="done")
+
+    story("problem", "problem", words="report 144575 after #193 merged")
+    p1 = story.state.seq
+    eff = judged(story, f"defect-{p1}.0", "defect-1.0")
+    j1 = story.state.seq
+    [start] = [e for e in eff if e.kind == "run.start"]
+    assert (start.data["about"], start.data["events"], story.state[start.data["run"]].asks) == (
+        META,
+        [p1, j1],
+        {ask.id},
+    )
+    assert (
+        story.state["defect-1.0"].ask,
+        story.state["defect-1.0"].tasked,
+        meta.count(story.state, story.state["defect-1.0"]),
+    ) == (None, 3, 4)
+
+    spoken(story, ask.id, "Fixed by #193.", done=True)
+    assert not story.state[ask.id].open
+    assert (
+        story.state["defect-1.0"].ask,
+        story.state["defect-1.0"].tasked,
+        meta.count(story.state, story.state["defect-1.0"]),
+    ) == (None, 3, 4)
+
+    story("problem", "problem", words="second post-fix report")
+    judged(story, f"defect-{story.state.seq}.0", "defect-1.0")
+    [earned] = [t for t in story.state.of(Task) if t.id != task.id]
+    assert " happened 2 times." in earned.brief and "report 144575 after #193 merged" in earned.brief
+    assert (story.state["defect-1.0"].ask, story.state["defect-1.0"].tasked) == (earned.ask, 5)
