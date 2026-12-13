@@ -99,16 +99,17 @@ class Slack:
 
     async def publish(self, post: Post, state: State, force: bool = False) -> Outcome:
         drawn = await self.draw(post, state)
+        tag = f"{reduce.digest(post.doc)}/{drawn.digest}"
         body = ["--text", drawn.text, "--blocks", json.dumps(drawn.blocks)]
         extra = {"undrawn": list(drawn.undrawn)} if drawn.undrawn else {}
         if post.ref:
-            if force or drawn.digest != post.drawn:
+            if force or drawn.digest != (post.drawn or "").rpartition("/")[2]:
                 await self.run("edit", "--url", post.ref, *body)
-            return "post.published", post.id, {"ref": post.ref, "drawn": drawn.digest} | extra
+            return "post.published", post.id, {"ref": post.ref, "drawn": tag} | extra
         if lane := lane_of(state, post.about):
             body += ["--sender", f"claude · {pages.lane_name(state, lane)}"]
         sent = await self.run(*target(post), *body, "--request-key", f"{int(post.at * 1000)}-{wire(post.id)}")
-        return "post.published", post.id, {"ref": sent["permalink"], "drawn": drawn.digest} | extra
+        return "post.published", post.id, {"ref": sent["permalink"], "drawn": tag} | extra
 
     async def draw(self, post: Post, state: State) -> Drawn:
         doc, about = Doc.of(post.doc), state[post.about]

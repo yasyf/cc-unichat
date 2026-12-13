@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import re
 import secrets
@@ -23,7 +22,7 @@ from .hosts import JOB, META, seq
 from .log import Log
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
 from .picture import LOCAL, MODULES, SITE, TYPES, grammar, response
-from .reduce import HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, lane_of, on, owning, route, undo_until
+from .reduce import HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, digest, lane_of, on, owning, route, undo_until
 from .run import box_lines, steps
 from .threads import placed
 
@@ -517,10 +516,6 @@ def history(events: Iterable[Event], state: State | None = None) -> list[dict[st
             out.append(m)
             seen.update((m["subject"],) if m["kind"] in ("merged", "run.ended") else ())
     return out
-
-
-def digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, default=sorted).encode()).hexdigest()
 
 
 MAPS = frozenset(("pages", "tasks", "asks", "decisions", "changes", "citations", "links"))
