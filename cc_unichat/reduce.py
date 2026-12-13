@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
@@ -224,17 +226,25 @@ def addressed(
     return Post(id=id, wait=OWNER, about=about, channel=ch, doc=doc, at=ev.at, to=dst, **kw)
 
 
+def digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=sorted).encode()).hexdigest()
+
+
 def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None = None) -> Result:
     effects, sub = [], state.subjects.get(about)
     posts = [p for p in state.of(Post) if p.about == about and not (p.draft or p.gone) and (p.ref or not p.folded)]
-    for drawn in posts:
+    for p in posts:
+        drawn = p
         if doc is not None:
             if isinstance(sub, Decision) and not is_card(drawn, sub):
                 continue
             tail = [b for b in drawn.doc["blocks"] if b.get("kind") == "status"]
             drawn = replace(drawn, doc={**doc, "blocks": [*doc["blocks"], *tail]})
-        state, more = publish(state, event, drawn)
-        effects += more
+        if doc is None or drawn.ref:
+            state, more = publish(state, event, drawn)
+            effects += more
+        elif drawn.open and drawn.doc != p.doc:
+            state = state.put(replace(drawn, drawn=digest(drawn.doc)))
     return state, effects
 
 
@@ -1275,7 +1285,9 @@ def published(state: State, event: Event) -> Result:
         state = state.defect("picture.failed")
     about, is_dec = state[post.about], isinstance(state[post.about], Decision)
     withdrawn, no_undo = is_dec and about.closed is not None, is_dec and undo_until(state, about.id) is None
-    stale = no_undo and (post.drawn or "").endswith(":undo")
+    sent, sep, _ = (post.drawn or "").partition("/")
+    stale_doc = sent != digest(post.doc) if sep else (not was.ref and was.drawn is not None and post.drawn != was.drawn)
+    stale = (no_undo and (post.drawn or "").endswith(":undo")) or stale_doc
     if not was.ref:
         covered = [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]
         state, effects = sync_posts(state, event, covered)
