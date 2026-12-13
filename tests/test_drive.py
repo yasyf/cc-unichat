@@ -6628,3 +6628,799 @@ async def test_pending_check_and_review_removal_honored_on_final_failure_and_unb
         if d.timer:
             d.timer.cancel()
         d.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_unstarted_check_bounded_retry_zero_rework_actionable_notice_and_replay_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run.effects, "HOME", tmp_path)
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    db = tmp_path / "log.db"
+    d = Daemon(Log(db), execs, now=lambda: 200.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 20, "job_caps": 20})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+
+        defn = {
+            "deliverable": "Unstarted checks never spend rework, pass, or fail a criterion",
+            "items": [
+                {
+                    "id": "blocked_item",
+                    "worker": "builder",
+                    "brief": "Work whose check never starts",
+                    "criteria": [{"text": "Lint passes", "check": "lint"}, {"text": "Review passes"}],
+                    "checks": [
+                        {"id": "lint", "command": "ruff check ."},
+                        {"id": "unit", "command": "pytest -q"},
+                    ],
+                    "max_rework": 2,
+                    "teardown": "td",
+                },
+                {"id": "succ_blocked", "worker": "rote", "brief": "After blocked_item", "after": ["blocked_item"]},
+                {"id": "td", "worker": "operator", "brief": "Cleanup blocked_item", "after": ["succ_blocked"]},
+                {
+                    "id": "advisory_item",
+                    "worker": "builder",
+                    "brief": "Advisory item with unstarted check",
+                    "criteria": [{"text": "Bench runs", "check": "bench"}],
+                    "checks": [{"id": "bench", "command": "echo bench"}],
+                    "max_rework": 0,
+                    "block_successors": False,
+                },
+                {"id": "succ_adv", "worker": "rote", "brief": "After advisory_item", "after": ["advisory_item"]},
+                {
+                    "id": "transient_item",
+                    "worker": "builder",
+                    "brief": "Transient unstarted check recovers on retry",
+                    "criteria": [{"text": "Smoke passes", "check": "smoke"}],
+                    "checks": [{"id": "smoke", "command": "echo smoke"}],
+                    "max_rework": 1,
+                },
+                {"id": "succ_trans", "worker": "rote", "brief": "After transient_item", "after": ["transient_item"]},
+                {
+                    "id": "genuine_fail",
+                    "worker": "builder",
+                    "brief": "Genuine check failure still reworks and rejects",
+                    "criteria": [{"text": "Tests pass", "check": "tests"}],
+                    "checks": [{"id": "tests", "command": "pytest"}],
+                    "max_rework": 1,
+                },
+                {"id": "succ_fail", "worker": "rote", "brief": "After genuine_fail", "after": ["genuine_fail"]},
+                {
+                    "id": "pending_fix",
+                    "worker": "builder",
+                    "brief": "Pending check edit flushes when unstarted exhausts",
+                    "criteria": [{"text": "Fixed check passes", "check": "chk"}],
+                    "checks": [{"id": "chk", "command": "echo bad"}],
+                    "max_rework": 2,
+                },
+                {"id": "succ_pend", "worker": "rote", "brief": "After pending_fix", "after": ["pending_fix"]},
+            ],
+        }
+        start_ev = d.submit("drive.started", "lane-a", {"drive": defn})
+        s = start_ev.seq
+        t = {
+            i: f"task-{s}.{i}"
+            for i in (
+                "blocked_item",
+                "succ_blocked",
+                "td",
+                "advisory_item",
+                "succ_adv",
+                "transient_item",
+                "succ_trans",
+                "genuine_fail",
+                "succ_fail",
+                "pending_fix",
+                "succ_pend",
+            )
+        }
+        for name in ("blocked_item", "advisory_item", "transient_item", "genuine_fail", "pending_fix"):
+            d.submit("run.ended", live_run(d.state, t[name]), {"outcome": "ok", "result": f"{name} done"})
+
+        tr_chk = f"{t['transient_item']}.check.smoke"
+        tr_r1 = live_run(d.state, tr_chk)
+        d.submit("run.ended", tr_r1, {"outcome": "unstarted", "result": "RuntimeError: transient 503"})
+        assert d.state[tr_chk].open and d.state["lane-a"].run is None
+        assert d.state[t["transient_item"]].needs["reworks"] == 0 and not d.state[t["transient_item"]].open
+        tr_r2 = live_run(d.state, tr_chk)
+        assert tr_r2 != tr_r1
+        d.submit("run.ended", tr_r2, {"outcome": "ok", "result": "smoke ok"})
+        assert d.state[tr_chk].outcome == "ok" and d.state[t["transient_item"]].needs["reworks"] == 0
+        assert any(r.about == t["succ_trans"] for r in d.state.live(Run))
+
+        b_c1, b_c2, b_rev = (
+            f"{t['blocked_item']}.check.lint",
+            f"{t['blocked_item']}.check.unit",
+            f"{t['blocked_item']}.review",
+        )
+        b_r1 = live_run(d.state, b_c1)
+        d.submit("run.ended", b_r1, {"outcome": "unstarted", "result": "RuntimeError: keys push exited 1"})
+        assert d.state[b_c1].open and d.state[t["blocked_item"]].needs["reworks"] == 0
+        assert d.state["lane-a"].run is None
+        b_r2 = live_run(d.state, b_c1)
+        assert b_r2 != b_r1
+        d.submit("run.ended", b_r2, {"outcome": "unstarted", "result": "RuntimeError: keys push exited 1"})
+        end_ev = d.log.events([d.state.seq])[0]
+        assert d.state[t["blocked_item"]].outcome == "ok" and not d.state[t["blocked_item"]].open
+        assert d.state[t["blocked_item"]].needs["reworks"] == 0
+        assert "failures" not in d.state[t["blocked_item"]].needs and "history" not in d.state[t["blocked_item"]].needs
+        assert d.state[b_c1].outcome == "unstarted" and "keys push exited 1" in (d.state[b_c1].why or "")
+        assert d.state[b_c2].outcome == "unstarted" and d.state[b_rev].outcome == "unstarted"
+        assert not any(r.about == t["succ_blocked"] for r in d.state.of(Run))
+        assert hosts.blocked_by(d.state, d.state[t["succ_blocked"]]) == {b_rev: "unstarted"}
+        assert any(r.about == t["td"] for r in d.state.live(Run))
+        owner_run = d.state["lane-a"].run
+        assert owner_run is not None
+        notice = run.returned(d.state, end_ev)
+        assert notice["task"] == b_c1 and notice["outcome"] == "unstarted"
+        assert notice["check_unstarted"]["work"] == t["blocked_item"]
+        assert notice["check_unstarted"]["check"] == "lint" and notice["check_unstarted"]["reworks"] == 0
+        assert "ccu drive revise" in notice["check_unstarted"]["action"]
+        owner_prompt = json.loads(
+            run.prompt(d.state, {"run": owner_run, "about": "lane-a", "role": "owner", "events": [end_ev.seq]}).decode()
+        )
+        assert owner_prompt["events"][0]["check_unstarted"] == notice["check_unstarted"]
+        d.submit("run.ended", owner_run, {"outcome": "ok"})
+
+        a_chk = f"{t['advisory_item']}.check.bench"
+        d.submit("run.ended", live_run(d.state, a_chk), {"outcome": "unstarted", "result": "no box"})
+        d.submit("run.ended", live_run(d.state, a_chk), {"outcome": "unstarted", "result": "no box"})
+        assert d.state[a_chk].outcome == "unstarted" and d.state[t["advisory_item"]].needs["reworks"] == 0
+        assert not any(r.about == t["succ_adv"] for r in d.state.of(Run))
+        assert hosts.blocked_by(d.state, d.state[t["succ_adv"]]) == {a_chk: "unstarted"}
+        assert d.state["lane-a"].run is not None
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+
+        d.submit(
+            "drive.revised",
+            "lane-a",
+            {"revise": {"items": [{"id": "advisory_item", "checks": [{"id": "bench", "command": "echo bench-v2"}]}]}},
+        )
+        assert not d.state[t["advisory_item"]].open and d.state[t["advisory_item"]].needs["reworks"] == 0
+        assert d.state[a_chk].open and d.state[a_chk].needs["command"] == "echo bench-v2"
+        d.submit("run.ended", live_run(d.state, a_chk), {"outcome": "ok", "result": "bench-v2 ok"})
+        assert any(r.about == t["succ_adv"] for r in d.state.live(Run))
+
+        p_chk = f"{t['pending_fix']}.check.chk"
+        d.submit("run.ended", live_run(d.state, p_chk), {"outcome": "unstarted", "result": "boom 1"})
+        p_r2 = live_run(d.state, p_chk)
+        d.submit(
+            "drive.revised",
+            "lane-a",
+            {"revise": {"items": [{"id": "pending_fix", "checks": [{"id": "chk", "command": "echo good"}]}]}},
+        )
+        assert "pending" in d.state[t["pending_fix"]].needs
+        d.submit("run.ended", p_r2, {"outcome": "unstarted", "result": "boom 2"})
+        assert d.state[p_chk].open and d.state[p_chk].needs["command"] == "echo good"
+        assert d.state[t["pending_fix"]].needs["reworks"] == 0
+        d.submit("run.ended", live_run(d.state, p_chk), {"outcome": "ok", "result": "good ok"})
+        assert any(r.about == t["succ_pend"] for r in d.state.live(Run))
+
+        g_chk = f"{t['genuine_fail']}.check.tests"
+        d.submit("run.ended", live_run(d.state, g_chk), {"outcome": "failed", "result": "AssertionError"})
+        assert d.state[t["genuine_fail"]].open and d.state[t["genuine_fail"]].needs["reworks"] == 1
+        d.submit("run.ended", live_run(d.state, t["genuine_fail"]), {"outcome": "ok", "result": "retry 1"})
+        d.submit("run.ended", live_run(d.state, g_chk), {"outcome": "failed", "result": "AssertionError again"})
+        assert d.state[g_chk].outcome == "rejected" and not any(r.about == t["succ_fail"] for r in d.state.of(Run))
+
+        assert d.state.defects == {}
+        assert dangling(d.state) == [] and stalled(d.state) == []
+        assert Log(db).replay() == d.state
+        assert Log(db).replay(rebuild=True) == d.state
+    finally:
+        for tk in list(d.running):
+            tk.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+
+def test_worker_sha_and_drive_worker_prompt_deliverable_sentence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    want = (
+        "Your final message is the item result: include the deliverable itself,"
+        " never a pointer to a file on your machine."
+    )
+    story = setup_lane_story()
+    story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Prompt deliverable rule",
+            "items": [
+                {
+                    "id": "w",
+                    "worker": "research",
+                    "brief": "Produce findings",
+                    "criteria": [{"text": "Complete"}],
+                }
+            ],
+        },
+    )
+    s = story.state.seq
+    w_id, rev_id = f"task-{s}.w", f"task-{s}.w.review"
+    w_run = live_run(story.state, w_id)
+    w_prompt = json.loads(run.prompt(story.state, {"run": w_run, "about": w_id, "role": "research"}).decode())
+    assert w_prompt["projection"]["result"] == want
+    story("run.ended", w_run, outcome="ok", result="Findings body")
+    rev_run = live_run(story.state, rev_id)
+    rev_prompt = json.loads(run.prompt(story.state, {"run": rev_run, "about": rev_id, "role": "review"}).decode())
+    assert "result" not in rev_prompt["projection"] and want not in json.dumps(rev_prompt)
+    ord_task = Task(id="task-999", wait=OWNER, ask=story.state[w_id].ask, lane="lane-a", brief="Ordinary")
+    ord_run = Run(id="run-999", wait=OWNER, role="builder", about="task-999", lane="lane-a")
+    st_ord = story.state.put(ord_task, ord_run)
+    ord_prompt = json.loads(run.prompt(st_ord, {"run": "run-999", "about": "task-999", "role": "builder"}).decode())
+    assert "result" not in ord_prompt["projection"] and want not in json.dumps(ord_prompt)
+
+    s1, s2 = "a" * 40, "8649f8889ef8d2bddb04fc8ef8ae9bb3680e95bc"
+    empty = State()
+    assert run.worker_sha(json.dumps({"commit": "abc1234", "content": "ok"}), empty, None, "o/r") == "abc1234"
+    assert run.worker_sha(json.dumps({"head_sha": s2}), empty, None, "o/r") == s2
+    assert run.worker_sha(f"Base {s1}\nBranch: feat/x\n**Head SHA:** `{s2}`", empty, None, "o/r") == s2
+    assert run.worker_sha(f"sole root {s1}\nbase_sha: 1111111\ncommit: deadbeef01", empty, None, "o/r") == "deadbeef01"
+    assert run.worker_sha(f"Branch: feat/x\n{s2}", empty, None, "o/r") == s2
+    assert run.worker_sha(f"feat/x {s2}", empty, None, "o/r") == s2
+    assert run.worker_sha(f"Base commit {s1}\nAll checks green.", empty, None, "o/r") is None
+    assert run.worker_sha(f"Compared against {s1} in prose.\nNo head.", empty, None, "o/r") is None
+    assert run.worker_sha("Done.\n8649f888", empty, None, "o/r") is None
+    assert run.worker_sha("Checked 12345678 rows, 0 errors.", empty, None, "o/r") is None
+    assert run.worker_sha("SHA: " + "0" * 40, empty, None, "o/r") is None
+    assert run.worker_sha("defaced", empty, None, "o/r") is None
+    wr = Run(id="run-7", wait=None, role="implement", about="task-1.w", outcome="ok", finished=1.0)
+    st = State().put(
+        changes.Change(
+            id="o/right#1",
+            wait=OWNER,
+            repo="o/right",
+            number=1,
+            ask="ask-1",
+            lane="lane-a",
+            head=s2,
+            active=2.0,
+            run="run-7",
+        ),
+        changes.Change(
+            id="o/wrong#2",
+            wait=OWNER,
+            repo="o/wrong",
+            number=2,
+            ask="ask-1",
+            lane="lane-a",
+            head=s1,
+            active=9.0,
+            run="run-7",
+        ),
+    )
+    assert run.worker_sha("No sha in text", st, wr, "o/right") == s2
+    assert run.worker_sha("No sha in text", st, wr, "o/other") is None
+
+
+@pytest.mark.anyio
+async def test_local_and_box_checks_deliver_ccu_result_exact_sha_without_branch_fail_closed_and_clean_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run.effects, "HOME", home)
+    monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+
+    def git(*argv: str) -> str:
+        r = subprocess.run(
+            [real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip()
+
+    remotes = tmp_path / "remotes"
+    remotes.mkdir()
+    clones: dict[str, Path] = {}
+    shas: dict[str, str] = {}
+    for slug, short in (("o/right", "right"), ("o/wrong", "wrong")):
+        bare = remotes / f"{short}.git"
+        pusher = tmp_path / f"push-{short}"
+        clone = tmp_path / f"clone-{short}"
+        git("init", "-q", "--bare", "-b", "main", str(bare))
+        git("clone", "-q", str(bare), str(pusher))
+        (pusher / "marker.txt").write_text(f"{short}-main\n")
+        git("-C", str(pusher), "add", "marker.txt")
+        git("-C", str(pusher), "commit", "-q", "-m", f"{short} main")
+        git("-C", str(pusher), "push", "-q", "origin", "main")
+        git("clone", "-q", str(bare), str(clone))
+        clones[slug] = clone
+        shas[f"{short}_main"] = git("-C", str(pusher), "rev-parse", "HEAD")
+        if short == "right":
+            for tag, br in (("r0", "feat/r0"), ("r1", "feat/r1")):
+                git("-C", str(pusher), "checkout", "-q", "-B", br, "main")
+                (pusher / "marker.txt").write_text(f"right-{tag}\n")
+                git("-C", str(pusher), "add", "marker.txt")
+                git("-C", str(pusher), "commit", "-q", "-m", f"right {tag}")
+                git("-C", str(pusher), "push", "-q", "origin", br)
+                shas[tag] = git("-C", str(pusher), "rev-parse", "HEAD")
+
+    monkeypatch.setitem(run.REPOS, "o/right", changes.Repo("o/right", {}, clones["o/right"]))
+    monkeypatch.setitem(run.REPOS, "o/wrong", changes.Repo("o/wrong", {}, clones["o/wrong"]))
+
+    async def run_job(eid: str, state: State, run_id: str, task_id: str) -> tuple[str, dict[str, Any]]:
+        eff = Effect("run.start", {"run": run_id, "role": hosts.JOB, "about": task_id, "lane": "lane-a"})
+        kind, _, data = await run.start(eid, eff, state)
+        if kind == "run.ended":
+            return kind, data
+        stream = Path(data["stream"])
+        for _ in range(200):
+            info = run.inspect_stream(stream)
+            if info[3] is not None:
+                done = run.ended_from(state[run_id], info, stream)
+                assert done is not None
+                return done[0], done[2]
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"job {run_id} did not exit in time")
+
+    capture = tmp_path / "cap"
+    capture.mkdir()
+    pwn = tmp_path / "pwned"
+    auth_r0 = f"Round 0 report: $(touch {pwn}) `id` 'q' \"dq\"\nHead SHA: {shas['r0']}"
+    auth_r1 = f"Round 1 fixed report: $(touch {pwn})\nPushed commit {shas['r1'][:10]}"
+
+    # 1. Local check receives exact CCU_RESULT (matching reviewer's dep_evidence), checks out exact SHA without branch,
+    #    records checked_sha, no shell interpolation, 0o600 permissions, cleans up temp file + worktree!
+    probe_cmd = (
+        "python3 -c 'import os, pathlib, stat, subprocess; "
+        'p = pathlib.Path(os.environ["CCU_RESULT"]); '
+        f"d = pathlib.Path({json.dumps(str(capture))}); "
+        '(d / "loc.res").write_text(p.read_text()); '
+        '(d / "loc.path").write_text(str(p)); '
+        '(d / "loc.mode").write_text(oct(stat.S_IMODE(p.stat().st_mode))); '
+        'hd = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(); '
+        '(d / "loc.head").write_text(hd); '
+        '(d / "loc.marker").write_text(pathlib.Path("marker.txt").read_text().strip())\''
+    )
+    defn = {
+        "deliverable": "Verify CCU_RESULT and exact worker SHA checkout",
+        "items": [
+            {
+                "id": "impl",
+                "worker": "implement",
+                "repo": "o/right",
+                "brief": "Implement change",
+                "criteria": [{"text": "Local check passes", "check": "loc"}, {"text": "Reviewer agrees"}],
+                "checks": [{"id": "loc", "command": probe_cmd, "host": "local"}],
+                "max_rework": 1,
+            }
+        ],
+    }
+    story = setup_lane_story()
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    w_id, c_id, rev_id = f"task-{s}.impl", f"task-{s}.impl.check.loc", f"task-{s}.impl.review"
+    story("run.ended", live_run(story.state, w_id), outcome="ok", result=auth_r0)
+    c_run0 = live_run(story.state, c_id)
+    k0, d0 = await run_job("chk-loc-0", story.state, c_run0, c_id)
+    assert k0 == "run.ended" and d0["outcome"] == "ok" and d0["checked_sha"] == shas["r0"]
+    assert not pwn.exists()
+    assert (capture / "loc.res").read_text() == auth_r0
+    assert (capture / "loc.mode").read_text() == "0o600"
+    assert (capture / "loc.head").read_text() == shas["r0"]
+    assert (capture / "loc.marker").read_text() == "right-r0"
+    assert not Path((capture / "loc.path").read_text()).exists()
+    assert not (home / "checkouts" / "chk-loc-0").exists()
+    assert len(git("-C", str(clones["o/right"]), "worktree", "list").splitlines()) == 1
+
+    # Exact parity with reviewer's dep_evidence, including recorded checked_sha!
+    story("run.ended", c_run0, outcome="ok", result="loc ok", checked_sha=d0["checked_sha"])
+    assert story.state[c_id].needs["checked_sha"] == shas["r0"]
+    ev_for_rev = hosts.dep_evidence(story.state, story.state[rev_id])
+    assert ev_for_rev[0]["result"] == (capture / "loc.res").read_text()
+    assert ev_for_rev[0]["checks"][0]["checked_sha"] == shas["r0"]
+
+    # 2. Rework round 0 -> round 1: round 1 clears old checked_sha, gets auth_r1 and short SHA r1 (NO stale round 0!).
+    story("run.ended", live_run(story.state, rev_id), outcome="ok", result="missing verdict")
+    assert story.state[w_id].open and story.state[w_id].needs["reworks"] == 1
+    assert "checked_sha" not in story.state[c_id].needs
+    story("run.ended", live_run(story.state, w_id), outcome="ok", result=auth_r1)
+    c_run1 = live_run(story.state, c_id)
+    k1, d1 = await run_job("chk-loc-1", story.state, c_run1, c_id)
+    assert k1 == "run.ended" and d1["outcome"] == "ok" and d1["checked_sha"] == shas["r1"]
+    assert (capture / "loc.res").read_text() == auth_r1
+    assert (capture / "loc.head").read_text() == shas["r1"]
+    assert (capture / "loc.marker").read_text() == "right-r1"
+    assert not Path((capture / "loc.path").read_text()).exists()
+    assert not (home / "checkouts" / "chk-loc-1").exists()
+    assert len(git("-C", str(clones["o/right"]), "worktree", "list").splitlines()) == 1
+
+    # 3. Local checkout error (nonexistent SHA / wrong repo): fails closed, command never runs, zero leaked worktrees!
+    ran_bad = capture / "bad-ran"
+    bad_cmd = f"touch {ran_bad}"
+    story_bad = setup_lane_story()
+    story_bad(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Fail closed on bad SHA",
+            "items": [
+                {
+                    "id": "bad",
+                    "worker": "implement",
+                    "repo": "o/wrong",
+                    "brief": "Reports SHA from o/right into o/wrong",
+                    "checks": [{"id": "c", "command": bad_cmd, "host": "local"}],
+                }
+            ],
+        },
+    )
+    sb = story_bad.state.seq
+    bw, bc = f"task-{sb}.bad", f"task-{sb}.bad.check.c"
+    story_bad("run.ended", live_run(story_bad.state, bw), outcome="ok", result=f"Head SHA: {shas['r0']}")
+    kb, db_res = await run_job("chk-bad-loc", story_bad.state, live_run(story_bad.state, bc), bc)
+    assert kb == "run.ended" and db_res["outcome"] == "unstarted" and "checked_sha" not in db_res
+    assert not ran_bad.exists()
+    assert not (home / "checkouts" / "chk-bad-loc").exists()
+
+    # 3b. Unpushed local commit present only in clone object store (not on origin): STILL fails closed!
+    git("-C", str(clones["o/wrong"]), "commit", "-q", "--allow-empty", "-m", "unpushed-local-only")
+    unpushed_sha = git("-C", str(clones["o/wrong"]), "rev-parse", "HEAD")
+    story_up = setup_lane_story()
+    story_up(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Fail closed on unpushed local-only commit",
+            "items": [
+                {
+                    "id": "up",
+                    "worker": "implement",
+                    "repo": "o/wrong",
+                    "brief": "Unpushed local SHA",
+                    "checks": [{"id": "c", "command": bad_cmd, "host": "local"}],
+                }
+            ],
+        },
+    )
+    su = story_up.state.seq
+    upw, upc = f"task-{su}.up", f"task-{su}.up.check.c"
+    story_up("run.ended", live_run(story_up.state, upw), outcome="ok", result=f"Head SHA: {unpushed_sha}")
+    ku, du = await run_job("chk-unpushed", story_up.state, live_run(story_up.state, upc), upc)
+    assert ku == "run.ended" and du["outcome"] == "unstarted" and not ran_bad.exists()
+    assert not (home / "checkouts" / "chk-unpushed").exists()
+
+    # 4. Box check WITHOUT socket (no CCU_URL, fake cc-remote running step --stdin locally with git insteadOf):
+    box_clone = tmp_path / "box-baked"
+    git("clone", "-q", str(remotes / "right.git"), str(box_clone))
+    fake_remote = tmp_path / "fake-cc-remote"
+    fake_remote.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['pool', 'claim']:\n"
+        "    print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
+        "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']:\n"
+        "    pass\n"
+        "elif args[:1] == ['step']:\n"
+        "    cmd = args[args.index('--') + 1 :]\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
+        "    env['GIT_CONFIG_COUNT'] = '2'\n"
+        "    env['GIT_CONFIG_KEY_0'] = f'url.file://{os.environ[\"TEST_REMOTES\"]}/right.git.insteadOf'\n"
+        "    env['GIT_CONFIG_VALUE_0'] = 'https://github.com/o/right'\n"
+        "    env['GIT_CONFIG_KEY_1'] = f'url.file://{os.environ[\"TEST_REMOTES\"]}/wrong.git.insteadOf'\n"
+        "    env['GIT_CONFIG_VALUE_1'] = 'https://github.com/o/wrong'\n"
+        "    if cmd[0] == 'python3': cmd[0] = sys.executable\n"
+        "    raise SystemExit(subprocess.call(cmd, env=env))\n"
+    )
+    fake_remote.chmod(0o755)
+    monkeypatch.setenv("TEST_REMOTES", str(remotes))
+    monkeypatch.setattr(run, "remote", lambda *verb: [str(fake_remote), *verb])
+
+    monkeypatch.setitem(
+        run.PROFILES,
+        "hosts",
+        run.PROFILES["hosts"] | {"box_checkout": str(tmp_path / "wrong-box"), "box_repo": "o/wrong"},
+    )
+    box_cmd = (
+        "python3 -c 'import os, pathlib, subprocess; "
+        'assert "CCU_URL" not in os.environ; '
+        'p = pathlib.Path(os.environ["CCU_RESULT"]); '
+        f"d = pathlib.Path({json.dumps(str(capture))}); "
+        '(d / "box.res").write_text(p.read_text()); '
+        '(d / "box.path").write_text(str(p)); '
+        '(d / "box.cwd").write_text(os.getcwd()); '
+        'hd = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(); '
+        '(d / "box.head").write_text(hd); '
+        '(d / "box.marker").write_text(pathlib.Path("marker.txt").read_text().strip())\''
+    )
+    story_box = setup_lane_story()
+    story_box(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Box check without socket",
+            "items": [
+                {
+                    "id": "bx",
+                    "worker": "implement",
+                    "repo": "o/right",
+                    "brief": "Box verified change",
+                    "checks": [{"id": "b", "command": box_cmd, "host": "box"}],
+                }
+            ],
+        },
+    )
+    sx = story_box.state.seq
+    bxw, bxc = f"task-{sx}.bx", f"task-{sx}.bx.check.b"
+    story_box("run.ended", live_run(story_box.state, bxw), outcome="ok", result=auth_r1)
+    kbx, dbx = await run_job("chk-box-0", story_box.state, live_run(story_box.state, bxc), bxc)
+    assert kbx == "run.ended" and dbx["outcome"] == "ok" and dbx["checked_sha"] == shas["r1"]
+    assert (capture / "box.res").read_text() == auth_r1
+    assert (capture / "box.head").read_text() == shas["r1"]
+    assert (capture / "box.marker").read_text() == "right-r1"
+    assert not Path((capture / "box.path").read_text()).exists()
+    assert not Path((capture / "box.cwd").read_text()).exists()
+
+    monkeypatch.setitem(
+        run.PROFILES,
+        "hosts",
+        run.PROFILES["hosts"] | {"box_checkout": str(box_clone), "box_repo": "o/right"},
+    )
+    kbx2, dbx2 = await run_job("chk-box-baked", story_box.state, live_run(story_box.state, bxc), bxc)
+    assert kbx2 == "run.ended" and dbx2["outcome"] == "ok" and dbx2["checked_sha"] == shas["r1"]
+    assert (capture / "box.cwd").read_text() == str(box_clone) and box_clone.is_dir()
+    assert (capture / "box.head").read_text() == shas["r1"]
+    assert not Path((capture / "box.path").read_text()).exists()
+
+    ran_box_bad = capture / "box-bad-ran"
+    story_bb = setup_lane_story()
+    story_bb(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Box check fails closed on checkout error",
+            "items": [
+                {
+                    "id": "bb",
+                    "worker": "implement",
+                    "repo": "o/wrong",
+                    "brief": "Bad SHA for o/wrong",
+                    "checks": [{"id": "c", "command": f"touch {ran_box_bad}", "host": "box"}],
+                }
+            ],
+        },
+    )
+    sbb = story_bb.state.seq
+    bbw, bbc = f"task-{sbb}.bb", f"task-{sbb}.bb.check.c"
+    story_bb("run.ended", live_run(story_bb.state, bbw), outcome="ok", result=f"Head SHA: {shas['r0']}")
+    kbb, dbb = await run_job("chk-box-bad", story_bb.state, live_run(story_bb.state, bbc), bbc)
+    assert kbb == "run.ended" and dbb["outcome"] == "unstarted" and "checkout failed" in dbb["result"]
+    assert "checked_sha" not in dbb and not ran_box_bad.exists()
+
+    # 5. Ordinary local job (not a check): receives NO CCU_RESULT and runs normally.
+    ord_out = capture / "ord.env"
+    ord_cmd = (
+        "python3 -c 'import os, pathlib; "
+        f'pathlib.Path({json.dumps(str(ord_out))}).write_text(str("CCU_RESULT" in os.environ))\''
+    )
+    ord_task = Task(
+        id="task-ord",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="Ordinary job",
+        role=hosts.JOB,
+        needs={"command": ord_cmd, "host": "local"},
+    )
+    ord_run = Run(id="run-ord", wait=OWNER, role=hosts.JOB, about="task-ord", lane="lane-a", host="local")
+    ko, do = await run_job("ord-loc", State().put(ord_task, ord_run), "run-ord", "task-ord")
+    assert ko == "run.ended" and do["outcome"] == "ok" and ord_out.read_text() == "False"
+
+    # 6. Stopping a running local check cleans up BOTH CCU_RESULT temp file AND worktree!
+    stop_path = capture / "stop.path"
+    stop_cmd = f'printf "%s" "$CCU_RESULT" > {stop_path}; sleep 30'
+    st_stop = story.state.put(
+        replace(story.state[c_id], wait=OWNER, outcome=None, needs={**story.state[c_id].needs, "command": stop_cmd}),
+        Run(id="run-999", wait=OWNER, role=hosts.JOB, about=c_id, lane="lane-a", host="local"),
+    )
+    eff_s = Effect("run.start", {"run": "run-999", "role": hosts.JOB, "about": c_id, "lane": "lane-a"})
+    ks, _, ds = await run.start("chk-stop", eff_s, st_stop)
+    assert ks == "run.started", ds
+    for _ in range(100):
+        if stop_path.is_file() and stop_path.read_text():
+            break
+        await asyncio.sleep(0.02)
+    res_file = Path(stop_path.read_text())
+    assert res_file.is_file()
+    stopped_run = replace(st_stop["run-999"], stream=ds["stream"], pid=ds["pid"], host="local")
+    ks_end, _, ds_end = await run.stop("stop-1", Effect("run.stop", {"run": "run-999"}), st_stop.put(stopped_run))
+    assert ks_end == "run.ended" and ds_end["outcome"] == "lost"
+    assert not res_file.exists()
+    assert not (home / "checkouts" / "chk-stop").exists()
+    assert len(git("-C", str(clones["o/right"]), "worktree", "list").splitlines()) == 1
+
+
+@pytest.mark.anyio
+async def test_check_cleanup_completes_before_reporting_completion_on_success_failure_and_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run.effects, "HOME", home)
+    monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+
+    # Wrap git so `worktree remove` is deliberately slow (simulating macOS); completion must still wait for cleanup.
+    shim_bin = tmp_path / "bin"
+    shim_bin.mkdir()
+    slow_log = tmp_path / "slow-git.log"
+    shim_git = shim_bin / "git"
+    shim_git.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, subprocess, sys, time\n"
+        "args = sys.argv[1:]\n"
+        "if 'worktree' in args and 'remove' in args:\n"
+        "    time.sleep(0.15)\n"
+        f"    with pathlib.Path({str(slow_log)!r}).open('a') as f: f.write('remove\\n')\n"
+        f"raise SystemExit(subprocess.call([{real_git!r}, *args]))\n"
+    )
+    shim_git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    def git(*argv: str) -> str:
+        r = subprocess.run(
+            [real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip()
+
+    bare, pusher, clone = tmp_path / "remote.git", tmp_path / "pusher", tmp_path / "clone"
+    git("init", "-q", "--bare", "-b", "main", str(bare))
+    git("clone", "-q", str(bare), str(pusher))
+    (pusher / "f.txt").write_text("v1\n")
+    git("-C", str(pusher), "add", "f.txt")
+    git("-C", str(pusher), "commit", "-q", "-m", "v1")
+    git("-C", str(pusher), "push", "-q", "origin", "main")
+    sha = git("-C", str(pusher), "rev-parse", "HEAD")
+    git("clone", "-q", str(bare), str(clone))
+    monkeypatch.setitem(run.REPOS, "o/r", changes.Repo("o/r", {}, clone))
+
+    capture = tmp_path / "cap"
+    capture.mkdir()
+
+    def make_check_state(tag: str, cmd: str, host: str = "local") -> tuple[State, str, str]:
+        story = setup_lane_story()
+        story(
+            "drive.started",
+            "lane-a",
+            drive={
+                "deliverable": f"Cleanup proof {tag}",
+                "items": [
+                    {
+                        "id": tag,
+                        "worker": "implement",
+                        "repo": "o/r",
+                        "brief": f"Item {tag}",
+                        "checks": [{"id": "c", "command": cmd, "host": host}],
+                    }
+                ],
+            },
+        )
+        s = story.state.seq
+        w_id, c_id = f"task-{s}.{tag}", f"task-{s}.{tag}.check.c"
+        story("run.ended", live_run(story.state, w_id), outcome="ok", result=f"Head SHA: {sha}")
+        return story.state, live_run(story.state, c_id), c_id
+
+    async def await_exit_immediately(eid: str, state: State, run_id: str, task_id: str) -> tuple[str, dict[str, Any]]:
+        eff = Effect("run.start", {"run": run_id, "role": hosts.JOB, "about": task_id, "lane": "lane-a"})
+        kind, _, data = await run.start(eid, eff, state)
+        assert kind == "run.started", data
+        stream = Path(data["stream"])
+        # Poll tightly so we observe ccu.exit within ~1ms of it being written — far faster than the 150ms git remove.
+        for _ in range(5000):
+            info = run.inspect_stream(stream)
+            if info[3] is not None:
+                done = run.ended_from(state[run_id], info, stream)
+                assert done is not None
+                return done[0], done[2]
+            await asyncio.sleep(0.001)
+        raise AssertionError(f"job {run_id} did not exit in time")
+
+    # 1. Success (exit 0): immediately upon ccu.exit, both CCU_RESULT and worktree checkout are already gone.
+    ok_cmd = (
+        f'printf "%s" "$CCU_RESULT" > {capture}/ok.path; pwd > {capture}/ok.cwd; test "$(git rev-parse HEAD)" = ' + sha
+    )
+    st_ok, r_ok, c_ok = make_check_state("ok", ok_cmd)
+    k_ok, d_ok = await await_exit_immediately("slow-ok", st_ok, r_ok, c_ok)
+    assert k_ok == "run.ended" and d_ok["outcome"] == "ok"
+    assert not Path((capture / "ok.path").read_text()).exists()
+    assert not (home / "checkouts" / "slow-ok").exists()
+    assert not Path((capture / "ok.cwd").read_text().strip()).exists()
+    assert len(git("-C", str(clone), "worktree", "list").splitlines()) == 1
+
+    # 2. Failure (exit 7): immediately upon ccu.exit, both CCU_RESULT and worktree checkout are already gone.
+    fail_cmd = f'printf "%s" "$CCU_RESULT" > {capture}/fail.path; pwd > {capture}/fail.cwd; exit 7'
+    st_fl, r_fl, c_fl = make_check_state("fail", fail_cmd)
+    k_fl, d_fl = await await_exit_immediately("slow-fail", st_fl, r_fl, c_fl)
+    assert k_fl == "run.ended" and d_fl["outcome"] == "failed"
+    assert not Path((capture / "fail.path").read_text()).exists()
+    assert not (home / "checkouts" / "slow-fail").exists()
+    assert not Path((capture / "fail.cwd").read_text().strip()).exists()
+    assert len(git("-C", str(clone), "worktree", "list").splitlines()) == 1
+
+    # 3. Stop (run.stop): immediately upon run.stop returning, both CCU_RESULT and worktree checkout are already gone.
+    stop_ready = capture / "stop.path"
+    stop_cmd = f'pwd > {capture}/stop.cwd; printf "%s" "$CCU_RESULT" > {stop_ready}; sleep 30'
+    st_st, r_st, c_st = make_check_state("stop", stop_cmd)
+    ks, _, ds = await run.start(
+        "slow-stop", Effect("run.start", {"run": r_st, "role": hosts.JOB, "about": c_st, "lane": "lane-a"}), st_st
+    )
+    assert ks == "run.started", ds
+    for _ in range(200):
+        if stop_ready.is_file() and stop_ready.read_text():
+            break
+        await asyncio.sleep(0.01)
+    stop_res = Path(stop_ready.read_text())
+    assert stop_res.is_file() and (home / "checkouts" / "slow-stop").is_dir()
+    live = replace(st_st[r_st], stream=ds["stream"], pid=ds["pid"], host="local")
+    k_st, _, d_st = await run.stop("stop-slow", Effect("run.stop", {"run": r_st}), st_st.put(live))
+    assert k_st == "run.ended" and d_st["outcome"] == "lost"
+    assert not stop_res.exists()
+    assert not (home / "checkouts" / "slow-stop").exists()
+    assert not Path((capture / "stop.cwd").read_text().strip()).exists()
+    assert len(git("-C", str(clone), "worktree", "list").splitlines()) == 1
+    assert len(slow_log.read_text().splitlines()) == 3
+
+    # 4. Box check failure (exit 3): immediately upon ccu.exit, both CCU_RESULT and isolated box tmp_dir are gone.
+    fake_remote = tmp_path / "fake-cc-remote"
+    fake_remote.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['pool', 'claim']:\n"
+        "    print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
+        "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']:\n"
+        "    pass\n"
+        "elif args[:1] == ['step']:\n"
+        "    cmd = args[args.index('--') + 1 :]\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
+        "    env['GIT_CONFIG_COUNT'] = '1'\n"
+        f"    env['GIT_CONFIG_KEY_0'] = 'url.file://{bare}.insteadOf'\n"
+        "    env['GIT_CONFIG_VALUE_0'] = 'https://github.com/o/r'\n"
+        "    if cmd[0] == 'python3': cmd[0] = sys.executable\n"
+        "    raise SystemExit(subprocess.call(cmd, env=env))\n"
+    )
+    fake_remote.chmod(0o755)
+    monkeypatch.setattr(run, "remote", lambda *verb: [str(fake_remote), *verb])
+    monkeypatch.setitem(
+        run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_checkout": str(tmp_path / "other"), "box_repo": "o/other"}
+    )
+    bfail_cmd = f'printf "%s" "$CCU_RESULT" > {capture}/bfail.path; pwd > {capture}/bfail.cwd; exit 3'
+    st_bf, r_bf, c_bf = make_check_state("bfail", bfail_cmd, host="box")
+    k_bf, d_bf = await await_exit_immediately("slow-bfail", st_bf, r_bf, c_bf)
+    assert k_bf == "run.ended" and d_bf["outcome"] == "failed"
+    assert not Path((capture / "bfail.path").read_text()).exists()
+    assert not Path((capture / "bfail.cwd").read_text().strip()).exists()

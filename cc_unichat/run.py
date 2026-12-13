@@ -200,6 +200,10 @@ def projection(state: State, about: str) -> dict[str, Any]:
     ev = hosts.dep_evidence(state, subject) if is_task else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
     if isinstance(subject, Task) and subject.needs.get("node") == "work":
+        out["result"] = (
+            "Your final message is the item result: include the deliverable itself,"
+            " never a pointer to a file on your machine."
+        )
         if crit := subject.needs.get("criteria"):
             out["criteria"] = list(crit)
         if chks := [
@@ -428,6 +432,15 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
             if wrun and wrun.result is not None
             else {}
         )
+        if task.needs.get("node") == "check" and task.outcome == "unstarted" and work is not None:
+            art["check_unstarted"] = {
+                "work": work.id,
+                "item": task.needs.get("item"),
+                "check": task.needs.get("check_id", task.id),
+                "host": task.needs.get("host", BOX),
+                "reworks": int(work.needs.get("reworks", 0)),
+                "action": "check never started (no rework spent, criterion ungraded); fix host or ccu drive revise",
+            }
         return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why | art
     return {}
 
@@ -466,19 +479,115 @@ def prompt(
     return json.dumps(head | (resumed_body if resumed else cold), default=sorted).encode()
 
 
+HEX_SHA = re.compile(r"[0-9a-fA-F]{7,40}")
+SHA_LABEL = re.compile(
+    r"(?<![A-Za-z0-9_-])(?<!base )(?<!root )(?<!parent )"
+    r"(?:head(?:[\s_-]+sha)?|commit(?:[\s_-]+sha)?|sha)"
+    r"(?:\*{0,2}\s*[:=]\s*\*{0,2}|\s+)[`*]*([0-9a-fA-F]{7,40})[`*]*(?![0-9a-fA-F])",
+    re.IGNORECASE,
+)
+
+
+def worker_sha(text: str | None, state: State, wrun: Run | None, repo_name: str) -> str | None:
+    def good(v: Any) -> str | None:
+        return s if isinstance(v, str) and HEX_SHA.fullmatch(s := v.strip()) and set(s) != {"0"} else None
+
+    if text:
+        parsed = parse_json(text)
+        if hit := next((s for k in ("head_sha", "head", "commit", "sha") if (s := good(parsed.get(k)))), None):
+            return hit
+        if hits := [m[1] for m in SHA_LABEL.finditer(text) if set(m[1]) != {"0"}]:
+            return hits[-1]
+        tail = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip()), "")
+        if (m := re.search(r"(?<![0-9a-fA-F])([0-9a-fA-F]{40})[`*.,]*$", tail)) and set(m[1]) != {"0"}:
+            return m[1]
+    if wrun is not None:
+        ch = [c for c in state.of(Change) if c.run == wrun.id and c.repo.lower() == repo_name.lower() and good(c.head)]
+        return max(ch, key=lambda c: (c.active, seq(c.id))).head if ch else None
+    return None
+
+
 JOB_PY = (
-    "import json, subprocess, sys\n"
-    "p = subprocess.Popen(['bash', '-lc', sys.argv[1]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,"
+    "import json, os, re, shutil, signal, subprocess, sys, tempfile\n"
+    "res_path = tmp_dir = p = checked = None\n"
+    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))\n"
+    "emit = lambda rec: print(json.dumps(rec), flush=True)\n"
+    "git = lambda d, *a: subprocess.run(['git', '-C', d, *a], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,"
     " text=True, errors='replace')\n"
-    "out = ''\n"
-    "for line in p.stdout or ():\n"
-    "    out = (out + line)[-32000:]\n"
-    "    print(json.dumps({'type': 'job.out', 'text': line.rstrip('\\r\\n')}), flush=True)\n"
-    "code = p.wait()\n"
-    "rec = {'type': 'result', 'subtype': 'success' if code == 0 else 'error', 'is_error': code != 0,"
+    "def cleanup():\n"
+    "    global res_path, tmp_dir\n"
+    "    if p is not None and p.poll() is None:\n"
+    "        p.terminate()\n"
+    "        try: p.wait(timeout=2)\n"
+    "        except subprocess.TimeoutExpired: p.kill(); p.wait()\n"
+    "    if res_path:\n"
+    "        try: os.unlink(res_path)\n"
+    "        except FileNotFoundError: pass\n"
+    "        res_path = None\n"
+    "    if tmp_dir: shutil.rmtree(tmp_dir, ignore_errors=True); tmp_dir = None\n"
+    "def fail_co(m):\n"
+    "    cleanup()\n"
+    "    emit({'type': 'result', 'subtype': 'error', 'is_error': True, 'unstarted': True,"
+    " 'result': f'checkout failed: {m}', 'exit': 1})\n"
+    "    sys.exit(1)\n"
+    "try:\n"
+    "    env, cwd, stdin = os.environ.copy(), None, None\n"
+    "    if len(sys.argv) > 2 and sys.argv[2] == 'check':\n"
+    "        cfg = json.loads(sys.stdin.read() or '{}')\n"
+    "        with tempfile.NamedTemporaryFile('w', encoding='utf-8', newline='', prefix='ccu-result-',"
+    " suffix='.txt', delete=False) as f:\n"
+    "            f.write(cfg.get('result') or '')\n"
+    "            res_path = f.name\n"
+    "        env['CCU_RESULT'], stdin = res_path, subprocess.DEVNULL\n"
+    "        repo, ref = cfg.get('repo'), cfg.get('ref')\n"
+    "        if repo or ref:\n"
+    "            if 'dir' in cfg:\n"
+    "                cwd = os.path.expanduser(cfg['dir'])\n"
+    "                if not cwd or not os.path.isdir(cwd): fail_co(f'missing checkout {cwd}')\n"
+    "            else:\n"
+    "                tmp_dir = cwd = tempfile.mkdtemp(prefix='ccu-box-')\n"
+    "                for a in (('init', '-q'), ('remote', 'add', 'origin', cfg['url'])):\n"
+    "                    r = git(cwd, *a)\n"
+    "                    if r.returncode: fail_co(r.stdout.strip() or f'git {a[0]} exited {r.returncode}')\n"
+    "            want = ref or 'HEAD'\n"
+    "            is_sha = bool(re.fullmatch(r'[0-9a-fA-F]{7,40}', want))\n"
+    "            had = is_sha and git(cwd, 'cat-file', '-e', f'{want}^{{commit}}').returncode == 0\n"
+    "            flag = ('--depth', '1') if tmp_dir else ('--refmap=',)\n"
+    "            r = None if had else git(cwd, 'fetch', '-q', '--no-tags', *flag, 'origin', want)\n"
+    "            if r is not None and r.returncode == 0:\n"
+    "                target = 'FETCH_HEAD'\n"
+    "            elif is_sha:\n"
+    "                r = git(cwd, 'fetch', '-q', '--no-tags', 'origin', '+refs/heads/*:refs/remotes/origin/*')\n"
+    "                if r.returncode: fail_co(r.stdout.strip() or f'git fetch exited {r.returncode}')\n"
+    "                rv = git(cwd, 'rev-parse', '--verify', f'{want}^{{commit}}')\n"
+    "                target = rv.stdout.strip()\n"
+    "                on_orig = git(cwd, 'for-each-ref', '--contains', target, 'refs/remotes/origin').stdout.strip()\n"
+    "                if rv.returncode or not target.lower().startswith(want.lower()) or not on_orig:\n"
+    "                    fail_co(target or f'commit {want} not found in {repo or cwd}')\n"
+    "            else:\n"
+    "                fail_co(r.stdout.strip() or f'git fetch {want} exited {r.returncode}')\n"
+    "            co = git(cwd, 'checkout', '-q', '--force', '--detach', target)\n"
+    "            if co.returncode: fail_co(co.stdout.strip() or f'git checkout exited {co.returncode}')\n"
+    "            hd = git(cwd, 'rev-parse', 'HEAD')\n"
+    "            checked = hd.stdout.strip()\n"
+    "            if hd.returncode or (is_sha and not checked.lower().startswith(want.lower())):\n"
+    "                fail_co(f'HEAD {checked} != {want}')\n"
+    "    p = subprocess.Popen(['bash', '-lc', sys.argv[1]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,"
+    " stdin=stdin, env=env, cwd=cwd, text=True, errors='replace')\n"
+    "    out = ''\n"
+    "    for line in p.stdout or ():\n"
+    "        out = (out + line)[-32000:]\n"
+    "        emit({'type': 'job.out', 'text': line.rstrip('\\r\\n')})\n"
+    "    code = p.wait()\n"
+    "    cleanup()\n"
+    "    rec = {'type': 'result', 'subtype': 'success' if code == 0 else 'error', 'is_error': code != 0,"
     " 'result': out or f'exit {code}', 'exit': code}\n"
-    "print(json.dumps(rec), flush=True)\n"
-    "sys.exit(code)\n"
+    "    if checked: rec['checked_sha'] = checked\n"
+    "    emit(rec)\n"
+    "    sys.exit(code)\n"
+    "finally:\n"
+    "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "    cleanup()\n"
 )
 
 
@@ -626,15 +735,25 @@ async def fetched(tree: Path) -> str:
     return "origin/HEAD"
 
 
-async def checkout(id: str, clone: Path, name: str, ref: str | None = None) -> Path:
+async def checkout(id: str, clone: Path, name: str, ref: str | None = None, *, fetch: bool = True) -> Path:
     tree = HOME / "checkouts" / id / name.rpartition("/")[2]
     if tree.exists():
         await output("git", "-C", str(clone), "worktree", "remove", "--force", str(tree))
     await output("git", "-C", str(clone), "worktree", "add", "-q", "--detach", "--no-checkout", str(tree))
+    if not fetch:
+        return tree
     if ref:
         await output("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", ref)
     await output("git", "-C", str(tree), "reset", "-q", "--hard", "FETCH_HEAD" if ref else await fetched(tree))
     return tree
+
+
+async def cleanup_checkouts(id: str, gate: Path | None = None) -> None:
+    if (gate is None or not gate.exists()) and (made := HOME / "checkouts" / id).exists():
+        shutil.rmtree(made, ignore_errors=True)
+        for target in (r for r in REPOS.values() if r.clone):
+            with suppress(Exception):
+                await output("git", "-C", str(target.clone), "worktree", "prune")
 
 
 async def checkouts(id: str, repo_name: str | None = None, ref: str | None = None) -> list[Path]:
@@ -653,9 +772,14 @@ def detach(
     if gate.exists():
         return int(gate.read_text())
     claim = 'set -C; { echo $$ > "$0"; } 2> /dev/null || exit 0; set +C'
-    tidy = "".join(f"git -C {shlex.quote(str(t))} worktree remove --force {shlex.quote(str(t))}; " for t in trees)
+    tidy = "cd /; " if trees else ""
+    tidy += "".join(f"git -C {shlex.quote(str(t))} worktree remove --force {shlex.quote(str(t))}; " for t in trees)
     tidy += f"rmdir {shlex.quote(str(trees[0].parent))}; " if trees else ""
-    script = f"{claim}; tidy() {{ :; {tidy}}}; trap 'tidy; exit 143' TERM; \"$@\"; echo '{EXIT}'$?'}}'; tidy"
+    script = (
+        f"{claim}; tidy() {{ :; {tidy}}}; "
+        f"trap 'trap \"\" TERM; tidy; exit 143' TERM; "
+        f"\"$@\"; rc=$?; trap '' TERM; tidy; echo '{EXIT}'$rc'}}'"
+    )
     fed = stream.with_suffix(".in")
     fed.write_bytes(stdin)
     with fed.open("rb") as feed, stream.open("ab") as out, stream.with_suffix(".log").open("ab") as log:
@@ -676,19 +800,39 @@ async def start_job(
 ) -> Outcome:
     task: Task = state[data["about"]]
     kind, ref, cmd = task.needs.get("host", BOX), task.needs.get("ref"), task.needs["command"]
+    is_check = task.needs.get("node") == "check"
+    work = w if is_check and isinstance(w := state.subjects.get(task.needs.get("work") or ""), Task) else None
+    wrun = hosts.latest_run(state, work.id) if work is not None else None
+    res = wrun.result if wrun else (work.why if work is not None else None)
+    target_repo = task.repo or (work.repo if work is not None else None)
+    sha = worker_sha(res, state, wrun, target_repo) if is_check and target_repo else None
+    target_ref = (sha or ref) if target_repo else ref
     step = "ccu-" + id.replace(".", "-")
     try:
         if kind == "local":
             trees: list[Path] = []
             env = await inherited_env({"CCU_RUN": data["run"]}, verify=not gate.exists())
-            if task.repo and not gate.exists():
-                if not (clone := repo(task.repo).clone):
-                    raise RuntimeError(NO_CLONE.format(task.repo))
-                trees = [await checkout(id, clone, task.repo, ref)]
+            if target_repo and not gate.exists():
+                if not (clone := repo(target_repo).clone):
+                    raise RuntimeError(NO_CLONE.format(target_repo))
+                trees = [await checkout(id, clone, target_repo, None if is_check else ref, fetch=not is_check)]
             if not gate.exists():
                 stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
-            pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
+            cfg = {"result": res or ""} | (
+                {"repo": target_repo, "ref": target_ref, "dir": str(trees[0])} if trees else {}
+            )
+            argv = [sys.executable, "-c", JOB_PY, cmd, *(["check"] if is_check else [])]
+            pid = detach(argv, stream, json.dumps(cfg).encode() if is_check else b"", gate, env, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
+        box_cfg: dict[str, Any] = {"result": res or ""}
+        if is_check and (target_repo or target_ref):
+            bc, br = PROFILES["hosts"].get("box_checkout", ""), PROFILES["hosts"].get("box_repo", "")
+            if target_repo is None or (br and target_repo.lower() == br.lower()):
+                if not bc:
+                    raise RuntimeError("ccu box needs --repo or [hosts] box_checkout")
+                box_cfg |= {"repo": target_repo, "ref": target_ref, "dir": bc}
+            else:
+                box_cfg |= {"repo": target_repo, "ref": target_ref, "url": f"https://github.com/{target_repo}"}
         if not head:
             await refresh_remote_config(claim := remote("pool", "claim", step))
             c = json.loads(await output(*claim))
@@ -696,12 +840,19 @@ async def start_job(
         if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
             await keyed(head["host"], scope(head))
-        script = box_script(cmd, ref=ref, repo=task.repo)
-        argv = [*remote("step", "--id", head["step"], head["host"]), "--", "python3", "-c", JOB_PY, script]
-        pid = detach(argv, stream, b"", gate)
+        if is_check:
+            step_cmd = remote("step", "--id", head["step"], "--stdin", head["host"])
+            pid = detach(
+                [*step_cmd, "--", "python3", "-c", JOB_PY, cmd, "check"], stream, json.dumps(box_cfg).encode(), gate
+            )
+        else:
+            script = box_script(cmd, ref=ref, repo=task.repo)
+            argv = [*remote("step", "--id", head["step"], head["host"]), "--", "python3", "-c", JOB_PY, script]
+            pid = detach(argv, stream, b"", gate)
     except Exception as error:
         if "workspace" in head:
             await output(*remote("destroy", head["workspace"]))
+        await cleanup_checkouts(id, gate)
         return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
     extra |= {"keys_missing": gone} if (gone := MISSING.get(head["host"])) else {}
@@ -832,10 +983,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         }
         if "workspace" in head and head["workspace"] not in prior_ws:
             await output(*remote("destroy", head["workspace"]))
-        if not gate.exists() and (made := HOME / "checkouts" / id).exists():
-            shutil.rmtree(made)
-            for target in (r for r in REPOS.values() if r.clone):
-                await output("git", "-C", str(target.clone), "worktree", "prune")
+        await cleanup_checkouts(id, gate)
         outcome = "lost" if found or head.get("workspace") in prior_ws else "unstarted"
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
@@ -1018,6 +1166,8 @@ def ending(
         if code is not None and stream and (never := silent(stream)):
             return {"outcome": "unstarted", "offset": offset, "result": f"unstarted: {never}"}
         return {"outcome": "lost", "offset": offset} | ({"result": why} if why else {})
+    if result.get("unstarted"):
+        return {"outcome": "unstarted", "offset": offset, "result": result.get("result") or "unstarted"}
     usage = result.get("modelUsage", {})
     fields = {"input": "inputTokens", "output": "outputTokens", "cache_read": "cacheReadInputTokens"}
     fields |= {"cache_write": "cacheCreationInputTokens"}
@@ -1028,6 +1178,7 @@ def ending(
     out |= {"model": max(usage, key=lambda m: usage[m].get("costUSD", 0.0), default=None)}
     last = codex.token_usage(HOME / "codex", sid, kind="last") if (sid := result.get("session_id")) else {}
     out |= {"context": last["input_tokens"]} if last else {}
+    out |= {"checked_sha": sha} if (sha := result.get("checked_sha")) else {}
     text = result.get("result") or (why if code is None else None)
     return out | {"session": result.get("session_id"), "result": text, "offset": offset}
 
@@ -1169,9 +1320,18 @@ class Host:
             return await appended(spool, run, offset, wake)
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
-        if await ours(run.pid, stream):
+        pid = run.pid or read_pid(stream.with_suffix(".pid"))
+        if pid is not None and await ours(pid, stream):
             with suppress(ProcessLookupError):
-                os.killpg(run.pid, signal.SIGTERM)
+                os.killpg(pid, signal.SIGTERM)
+            try:
+                await asyncio.wait_for(asyncio.to_thread(os.waitid, os.P_PID, pid, os.WEXITED | os.WNOWAIT), 5.0)
+            except ChildProcessError:
+                pass
+            except TimeoutError:
+                with suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGKILL)
+                await cleanup_checkouts(stream.stem)
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         return {"host": head.get("host"), "workspace": head.get("workspace")}

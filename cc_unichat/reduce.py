@@ -508,7 +508,8 @@ def fence_task(
         if close is not None
         else dict(wait=OWNER, outcome=None, why=None, after=task.after if after is None else after)
     )
-    nt = replace(task, needs={**task.needs, **dict(needs), "fence_seq": event.seq}, **kw)
+    base = {k: v for k, v in task.needs.items() if close is not None or k != "checked_sha"}
+    nt = replace(task, needs={**base, **dict(needs), "fence_seq": event.seq}, **kw)
     state = state.drop(*held).put(nt, *stopped) if held else state.put(nt, *stopped)
     return state, [Effect("run.stop", {"run": r.id}) for r in active]
 
@@ -576,10 +577,25 @@ def finish_task_run(state: State, event: Event, task: Task, run: Run, outcome: s
     from . import drive
 
     node, clean = task.needs.get("node"), (text or "").strip()
+    if sha := event.data.get("checked_sha") if node == "check" else None:
+        state = state.put(task := replace(task, needs={**task.needs, "checked_sha": sha}))
     if outcome != "stopped":
+        if node == "check" and outcome == "unstarted":
+            cid, work = task.needs.get("check_id", task.id), state.subjects.get(task.needs.get("work") or "")
+            if isinstance(work, Task) and (sp := work.needs.get("pending")) is not None:
+                want = {f"{work.id}.check.{c['id']}": c["fp"] for c in sp.get("checks", ())}
+                if task.id not in want or task.needs.get("fp") != want[task.id]:
+                    return flush_pending(state, event, work)
+            why = clean or f"check {cid} unstarted"
+            state, ce = close_children(state, event, task, "unstarted", why)
+            state, more = complete_task(state, event, task, "unstarted", why=why, wake=True)
+            return state, [*ce, *more]
         if node == "check" and outcome != "ok":
             cid = task.needs.get("check_id", task.id)
-            fail = [{"id": cid, "kind": "check", "status": outcome, "detail": clean or outcome}]
+            fail = [
+                {"id": cid, "kind": "check", "status": outcome, "detail": clean or outcome}
+                | ({"checked_sha": sha} if sha else {})
+            ]
             return rework_or_fail(state, event, task, clean or f"check {cid} {outcome}", fail)
         if node == "review":
             if run.role != task.role or outcome != "ok":
