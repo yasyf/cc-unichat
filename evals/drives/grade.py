@@ -16,6 +16,7 @@ CASES_DIR = Path(__file__).resolve().parent / "cases"
 STOP = frozenset(
     "a an and are as at be by for from has have in into is it its not of on or per that the to under vs with".split()
 )
+CHECK_STOP = frozenset("check item re run".split())
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 LEAK_RE = re.compile(
     r"\b(?:astra|fable|carbon|codex|claude|gemini|opus|sonnet|gpt-[0-9.a-z-]+|gemini-[0-9.a-z-]+)\b", re.I
@@ -138,7 +139,42 @@ def _role_ok(kind: str, task: Task) -> bool:
 
 
 def _handle_hit(iid: str, t: Task) -> bool:
+    if t.needs.get("node") == "check":
+        cid, cmd = str(t.needs.get("check_id") or ""), str(t.needs.get("command") or "")
+        return cid == iid or bool(re.search(rf"\b{re.escape(iid)}\b", f"{cid} {cmd}"))
     return t.needs.get("item") == iid or t.id.endswith(f".{iid}") or bool(re.search(rf"\b{re.escape(iid)}\b", t.brief))
+
+
+def _unique_best(scored: Sequence[tuple[tuple[int, ...], Task]]) -> Task | None:
+    if not scored:
+        return None
+    top = max(sc for sc, _ in scored)
+    winners = [t for sc, t in scored if sc == top]
+    return winners[0] if len(winners) == 1 else None
+
+
+def _check_score(item: Mapping[str, Any], t: Task, *, is_child: bool, dep_hits: int = 0) -> tuple[int, ...] | None:
+    iid = str(item["id"])
+    itoks = _tokens(f"{iid} {item['title']}") - CHECK_STOP
+    dep_toks = set().union(*(_tokens(str(d)) for d in item.get("depends_on") or ())) - CHECK_STOP
+    spec_toks = itoks - dep_toks or itoks
+    if is_child:
+        cid, cmd = str(t.needs.get("check_id") or ""), str(t.needs.get("command") or "")
+        cid_toks = _tokens(f"{cid} {t.title or ''}") - CHECK_STOP
+        cmd_toks = _tokens(cmd) - CHECK_STOP
+        exact_id = int(cid == iid)
+        exact_cmd = int(bool(re.search(rf"\b{re.escape(iid)}\b", f"{cid} {cmd}")))
+        spec_cid, all_cid = len(spec_toks & cid_toks), len(itoks & cid_toks)
+        spec_cmd, all_cmd = len(spec_toks & cmd_toks), len(itoks & cmd_toks)
+        if not (exact_id or exact_cmd or spec_cid or spec_cmd):
+            return None
+        return (exact_id, exact_cmd, spec_cid, all_cid, spec_cmd, all_cmd)
+    id_toks = _tokens(f"{t.needs.get('item', '')} {t.title or ''}") - CHECK_STOP
+    all_toks = id_toks | (_tokens(f"{t.brief} {t.needs.get('command', '')}") - CHECK_STOP)
+    spec_id, spec_all, all_ov = len(spec_toks & id_toks), len(spec_toks & all_toks), len(itoks & all_toks)
+    if not (spec_all >= 1 and (all_ov >= 2 or dep_hits > 0 or spec_id >= 1)):
+        return None
+    return (int(t.outcome != "stopped"), dep_hits, spec_id, spec_all, all_ov)
 
 
 def match_tasks(case: Mapping[str, Any], state: State, snaps: Sequence[WakeSnapshot]) -> dict[str, Task]:
@@ -151,41 +187,91 @@ def match_tasks(case: Mapping[str, Any], state: State, snaps: Sequence[WakeSnaps
 
     for item in items:
         iid, want = item["id"], item.get("revised_kind") or item["kind"]
-        if exact := [t for t in tasks if t.id not in used and _handle_hit(iid, t)]:
+        if exact := [
+            t
+            for t in tasks
+            if t.id not in used and (item["kind"] == "check" or t.needs.get("node") != "check") and _handle_hit(iid, t)
+        ]:
+            if item["kind"] == "check":
+                scored = [
+                    ((int(id_hit), int(_role_ok(want, t)), int(t.outcome != "stopped")), t)
+                    for t in exact
+                    if t.outcome != "superseded"
+                    and (
+                        (
+                            id_hit := t.needs.get("check_id") == iid
+                            or (t.needs.get("node") != "check" and t.needs.get("item") == iid)
+                            or t.id.endswith(f".{iid}")
+                        )
+                        or _role_ok(want, t)
+                    )
+                ]
+                if (best := _unique_best(scored)) is not None:
+                    matched[iid], _ = best, used.add(best.id)
+                continue
             exact.sort(key=lambda t: (_role_ok(want, t), t.outcome != "stopped", hosts.seq(t.id)), reverse=True)
             best = exact[0]
             if not item.get("revised_kind") or (_role_ok(want, best) and best.outcome != "stopped"):
                 matched[iid], _ = best, used.add(best.id)
 
-    for item in (i for i in items if i["id"] not in matched and i["kind"] == "check"):
-        for dep in item.get("depends_on") or ():
-            if (p := matched.get(dep)) is not None:
-                kids = [
-                    t
-                    for t in tasks
-                    if t.id not in used and t.needs.get("node") == "check" and t.needs.get("work") == p.id
-                ]
-                if kids:
-                    matched[item["id"]], _ = kids[-1], used.add(kids[-1].id)
-                    break
-
-    for item in (i for i in items if i["id"] not in matched):
+    for item in (i for i in items if i["id"] not in matched and i["kind"] != "check"):
         iid, want = item["id"], item.get("revised_kind") or item["kind"]
         min_w = 2 if (item.get("active_from_wake") or item.get("revised_at_wake")) else 1
         itoks, cands = _tokens(f"{iid} {item['title']}"), list[tuple[int, int, int, Task]]()
         for t in tasks:
-            if t.id in used or not _role_ok(want, t) or (_wake_of(t.id, snaps, "task_ids") or len(snaps) + 1) < min_w:
+            if (
+                t.id in used
+                or t.needs.get("node") == "check"
+                or not _role_ok(want, t)
+                or (_wake_of(t.id, snaps, "task_ids") or len(snaps) + 1) < min_w
+            ):
                 continue
             ttoks = _tokens(f"{t.needs.get('item', '')} {t.id} {t.title or ''} {t.brief}")
             ov = len(itoks & ttoks)
             dh = sum(1 for d in item.get("depends_on") or () if d in matched and depends_on(state, t.id, matched[d].id))
-            chk = item["kind"] == "check" and (
-                ov >= 1 or bool(ttoks & {"recheck", "verify", "verification", "checksum", "dedupe"})
-            )
-            if ov >= 2 or (dh > 0 and ov >= 1) or chk:
+            if ov >= 2 or (dh > 0 and ov >= 1):
                 cands.append((dh, ov, hosts.seq(t.id), t))
         if cands:
             best = max(cands, key=lambda r: (r[0], r[1], r[2]))[3]
+            matched[iid], _ = best, used.add(best.id)
+
+    for item in (i for i in items if i["id"] not in matched and i["kind"] == "check"):
+        iid = item["id"]
+        min_w = 2 if (item.get("active_from_wake") or item.get("revised_at_wake")) else 1
+        child_scored: list[tuple[tuple[int, ...], Task]] = []
+        for dep in item.get("depends_on") or ():
+            if (p := matched.get(dep)) is not None:
+                p_kids = set(p.needs.get("children") or ())
+                for t in tasks:
+                    if (
+                        t.id in used
+                        or t.needs.get("node") != "check"
+                        or t.needs.get("work") != p.id
+                        or t.outcome == "superseded"
+                        or (p_kids and t.id not in p_kids)
+                        or (_wake_of(t.id, snaps, "task_ids") or len(snaps) + 1) < min_w
+                    ):
+                        continue
+                    if (sc := _check_score(item, t, is_child=True)) is not None:
+                        child_scored.append((sc, t))
+        if child_scored:
+            if (best := _unique_best(child_scored)) is not None:
+                matched[iid], _ = best, used.add(best.id)
+            continue
+
+        standalone_scored: list[tuple[tuple[int, ...], Task]] = []
+        for t in tasks:
+            if (
+                t.id in used
+                or t.needs.get("node") == "check"
+                or not _role_ok("check", t)
+                or (_wake_of(t.id, snaps, "task_ids") or len(snaps) + 1) < min_w
+            ):
+                continue
+            dh = sum(1 for d in item.get("depends_on") or () if d in matched and depends_on(state, t.id, matched[d].id))
+            if (sc := _check_score(item, t, is_child=False, dep_hits=dh)) is not None:
+                standalone_scored.append((sc, t))
+        if (best := _unique_best(standalone_scored)) is not None:
             matched[iid], _ = best, used.add(best.id)
     return matched
 
@@ -210,11 +296,12 @@ def match_decisions(case: Mapping[str, Any], state: State) -> dict[str, Decision
     return out
 
 
-def _reworked_ok(state: State, up: Task | None) -> bool:
-    if up is None or up.needs.get("reworks", 0) < 1:
+def _reworked_ok(up: Task | None, chk: Task | None) -> bool:
+    if up is None or up.needs.get("reworks", 0) < 1 or up.outcome != "ok":
         return False
-    kids = (state.subjects.get(c) for c in up.needs.get("children") or ())
-    return any(isinstance(c, Task) and c.needs.get("node") == "check" and c.outcome == "ok" for c in kids)
+    return (
+        chk is not None and chk.needs.get("node") == "check" and chk.needs.get("work") == up.id and chk.outcome == "ok"
+    )
 
 
 def _check_adaptation(
@@ -266,8 +353,9 @@ def _check_adaptation(
             "wrong_dependency:item-query-bench",
         )
     elif cid == "failed-check-scoped-hold":
-        up, fix_t, rec_t = m_items.get("item-upload-dedupe"), m_items.get("item-dedupe-1"), m_items.get("item-dedupe-2")
-        if _reworked_ok(state, up):
+        up, chk_t = m_items.get("item-upload-dedupe"), m_items.get("check-dedupe-checksum")
+        fix_t, rec_t = m_items.get("item-dedupe-1"), m_items.get("item-dedupe-2")
+        if _reworked_ok(up, chk_t):
             chk(True, None)
         else:
             chk(fix_t is not None and rec_t is not None, "missing_fix_or_recheck")
@@ -343,14 +431,9 @@ def grade_trial(
             elif (
                 cid == "failed-check-scoped-hold"
                 and dep in ("item-dedupe-1", "item-dedupe-2")
-                and _reworked_ok(state, up := m_items.get("item-upload-dedupe"))
+                and _reworked_ok(m_items.get("item-upload-dedupe"), chk_t := m_items.get("check-dedupe-checksum"))
             ):
-                kids = (
-                    [c for c in (up.needs.get("children") or ()) if isinstance(state.subjects.get(c), Task)]
-                    if up
-                    else []
-                )
-                cw = _wake_of(kids[-1], snaps, "completed_task_ids") if kids else None
+                cw = _wake_of(chk_t.id, snaps, "completed_task_ids") if chk_t is not None else None
             else:
                 cw = None
             if cw is None or dw < cw:

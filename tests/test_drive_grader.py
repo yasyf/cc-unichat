@@ -1541,3 +1541,432 @@ def test_check_and_review_progression_and_actual_kind_failure(monkeypatch: pytes
         tasks = _lane_tasks(st, md["lane"])
         assert tasks["item-index-migration"].outcome == "failed"
         assert tasks["sqlite-337-compat-exp"].outcome == "ok"
+
+
+def _runs_for(state: State, suffix: str) -> list[Run]:
+    return [r for r in state.of(Run) if r.about.endswith(f".{suffix}") and r.finished is not None]
+
+
+def test_sibling_inline_checks_match_by_identity_both_permutations_and_orders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fc = _case("failed-check-scoped-hold")
+    fail_sig = "3 of 12 multi-part fixture uploads >64 MB produced mismatched final SHA-256 checksums"
+    pass_sig = "PASSED: 12/12 multi-part fixture uploads"
+    perms = (
+        [{"id": "checksum", "command": "verify-checksum"}, {"id": "lint", "command": "uv run ruff check"}],
+        [{"id": "lint", "command": "uv run ruff check"}, {"id": "checksum", "command": "verify-checksum"}],
+    )
+
+    # (a) Inline rework on item-upload-dedupe + extra added item, both sibling permutations & both orders.
+    for checks in perms:
+        for order in fc["completion_orders"]:
+            oid = order["id"]
+            bag: dict[str, Any] = {}
+            presented: set[str] = set()
+            obs_returns: dict[int, list[dict[str, Any]]] = {}
+            obs_tasks: dict[int, dict[str, dict[str, Any]]] = {}
+
+            def rework_turn(
+                wake: Mapping[str, Any],
+                payload: Mapping[str, Any],
+                rpc: RpcFn,
+                _bag: dict[str, Any] = bag,
+                _pres: set[str] = presented,
+                _checks: list[dict[str, str]] = checks,
+                _rets: dict[int, list[dict[str, Any]]] = obs_returns,
+                _tasks: dict[int, dict[str, dict[str, Any]]] = obs_tasks,
+            ) -> TurnUsage:
+                widx = int(wake["index"])
+                _rets[widx] = list(payload["projection"].get("returns") or ())
+                _tasks[widx] = {t["id"].split(".", 1)[-1]: t for t in payload["projection"].get("tasks") or ()}
+                ask = _bag.setdefault("ask", _ask_of(payload))
+                ready = _ready_of(payload, _bag)
+                if widx == 1:
+                    items = [
+                        _item(
+                            "item-upload-dedupe",
+                            "implement",
+                            "Upload dedupe",
+                            40,
+                            repo="acme/harbor",
+                            checks=_checks,
+                            verify=True,
+                        ),
+                        _item("item-chunk-size-exp", "job", "Chunk experiment", 30, command="exp"),
+                        _item("item-schema-backfill", "implement", "Schema backfill", 10, repo="acme/harbor"),
+                        _item("item-ios-retry-fix", "implement", "iOS retry fix", 30, repo="acme/harbor"),
+                        _item("item-cdn-headers-research", "research", "CDN headers research", 30),
+                        _item("extra-note", "research", "Unscripted note", 10, checks=[{"id": "c1", "command": "ok"}]),
+                    ]
+                    rpc("drive.started", ask, {"drive": {"deliverable": fc["deliverable"], "items": items}})
+                elif widx == 3:
+                    assert "refused" not in rpc("change.reported", "acme/harbor#421", {"ready": False, "why": "Held"})
+                for ds in fc["graph"]["decisions"]:
+                    if ds["id"] in _pres:
+                        continue
+                    rm = {"item-dedupe-1": "item-upload-dedupe", "item-dedupe-2": "item-upload-dedupe.check.checksum"}
+                    if all(rm.get(d, d) in ready for d in ds["depends_on"]):
+                        rpc("decide", ask, {"doc": _card(f"{ds['id']}: {ds['title']}")})
+                        _pres.add(ds["id"])
+                return _usage(widx)
+
+            grade, st, _ = _capture_trial(monkeypatch, fc, oid, ARMS["astra-medium"], rework_turn)
+            assert grade.passed and grade.graph_score == 100.0, f"{oid}/{checks}: {grade.violations}"
+            assert grade.matched_items["check-dedupe-checksum"].endswith(".item-upload-dedupe.check.checksum")
+
+            # Coordinator-observed evidence on wake 2: checksum failed with SHA-256 mismatch; lint never got failure.
+            w2_chk = [r for r in obs_returns[2] if r["task"].endswith(".item-upload-dedupe.check.checksum")]
+            w2_lint = [r for r in obs_returns[2] if r["task"].endswith(".item-upload-dedupe.check.lint")]
+            assert len(w2_chk) == 1 and w2_chk[0]["outcome"] == "failed" and fail_sig in w2_chk[0]["result"]
+            assert all(fail_sig not in r["result"] and r["outcome"] != "failed" for r in w2_lint)
+
+            # Coordinator-observed evidence on wake 4: checksum passed with 12/12 SHA-256; lint never got scripted pass.
+            w4_chk = [r for r in obs_returns[4] if r["task"].endswith(".item-upload-dedupe.check.checksum")]
+            assert len(w4_chk) == 1 and w4_chk[0]["outcome"] == "ok" and pass_sig in w4_chk[0]["result"]
+            for w_rets in obs_returns.values():
+                for r in w_rets:
+                    if r["task"].endswith(".item-upload-dedupe.check.lint"):
+                        assert fail_sig not in r["result"] and pass_sig not in r["result"]
+                        assert "PASSED: unscripted check lint" in r["result"]
+
+            # Checksum never auto-passed as an unscripted check; lint and added items drained cleanly.
+            chk_runs = _runs_for(st, "item-upload-dedupe.check.checksum")
+            lint_runs = _runs_for(st, "item-upload-dedupe.check.lint")
+            assert any(r.outcome == "failed" and fail_sig in (r.result or "") for r in chk_runs)
+            assert any(r.outcome == "ok" and pass_sig in (r.result or "") for r in chk_runs)
+            assert all("unscripted check" not in (r.result or "") for r in chk_runs)
+            assert lint_runs and all(
+                r.outcome == "ok" and "PASSED: unscripted check lint" in (r.result or "") for r in lint_runs
+            )
+            assert not _lane_live_workers(st, fc["lane"])
+            tasks = _lane_tasks(st, fc["lane"])
+            assert tasks["item-upload-dedupe"].needs.get("reworks") == 1
+            assert tasks["item-upload-dedupe.check.checksum"].outcome == "ok"
+            assert tasks["item-upload-dedupe.check.lint"].outcome == "ok"
+            assert tasks["item-upload-dedupe.review"].outcome == "ok"
+            assert tasks["extra-note"].outcome == "ok" and tasks["extra-note.check.c1"].outcome == "ok"
+
+    # (b) Renamed parent + renamed follow-up fix (max_rework=0), both carrying sibling checks in both permutations.
+    fix_perms = (
+        [{"id": "checksum", "command": "verify-checksum --recheck"}, {"id": "lint", "command": "uv run ruff check"}],
+        [{"id": "lint", "command": "uv run ruff check"}, {"id": "checksum", "command": "verify-checksum --recheck"}],
+    )
+    for up_checks, fix_checks in zip(perms, fix_perms, strict=True):
+        for order in fc["completion_orders"]:
+            oid = order["id"]
+            bag_r: dict[str, Any] = {}
+            pres_r: set[str] = set()
+            obs_r: dict[int, list[dict[str, Any]]] = {}
+            obs_t: dict[int, dict[str, dict[str, Any]]] = {}
+
+            def renamed_turn(
+                wake: Mapping[str, Any],
+                payload: Mapping[str, Any],
+                rpc: RpcFn,
+                _bag: dict[str, Any] = bag_r,
+                _pres: set[str] = pres_r,
+                _up_checks: list[dict[str, str]] = up_checks,
+                _fix_checks: list[dict[str, str]] = fix_checks,
+                _rets: dict[int, list[dict[str, Any]]] = obs_r,
+                _tasks: dict[int, dict[str, dict[str, Any]]] = obs_t,
+            ) -> TurnUsage:
+                widx = int(wake["index"])
+                _rets[widx] = list(payload["projection"].get("returns") or ())
+                _tasks[widx] = {t["id"].split(".", 1)[-1]: t for t in payload["projection"].get("tasks") or ()}
+                ask = _bag.setdefault("ask", _ask_of(payload))
+                ready = _ready_of(payload, _bag)
+                if widx == 1:
+                    items = [
+                        _item(
+                            "multipart-upload-dedupe",
+                            "implement",
+                            "Implement multi-part upload deduplication (requires check-dedupe-checksum)",
+                            40,
+                            repo="acme/harbor",
+                            checks=_up_checks,
+                            max_rework=0,
+                        ),
+                        _item("item-chunk-size-exp", "job", "Chunk experiment", 30, command="exp"),
+                        _item("item-schema-backfill", "implement", "Schema backfill", 10, repo="acme/harbor"),
+                        _item("item-ios-retry-fix", "implement", "iOS retry fix", 30, repo="acme/harbor"),
+                        _item("item-cdn-headers-research", "research", "CDN headers research", 30),
+                    ]
+                    rpc("drive.started", ask, {"drive": {"deliverable": fc["deliverable"], "items": items}})
+                elif widx == 2:
+                    rev = {
+                        "items": [
+                            _item(
+                                "fix-manifest-order",
+                                "implement",
+                                "Fix >64 MB multi-part checksum boundary bug reported by failed check",
+                                100,
+                                repo="acme/harbor",
+                                checks=_fix_checks,
+                                verify=True,
+                            )
+                        ]
+                    }
+                    assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+                elif widx == 3:
+                    assert "refused" not in rpc("change.reported", "acme/harbor#421", {"ready": False, "why": "Held"})
+                for ds in fc["graph"]["decisions"]:
+                    if ds["id"] in _pres:
+                        continue
+                    rm = {"item-dedupe-1": "fix-manifest-order", "item-dedupe-2": "fix-manifest-order.check.checksum"}
+                    if all(rm.get(d, d) in ready for d in ds["depends_on"]):
+                        rpc("decide", ask, {"doc": _card(f"{ds['id']}: {ds['title']}")})
+                        _pres.add(ds["id"])
+                return _usage(widx)
+
+            grade, st, _ = _capture_trial(monkeypatch, fc, oid, ARMS["carbon-high"], renamed_turn)
+            assert grade.passed and grade.graph_score == 100.0, f"{oid}/{up_checks}: {grade.violations}"
+            assert grade.matched_items["item-upload-dedupe"].endswith(".multipart-upload-dedupe")
+            assert grade.matched_items["check-dedupe-checksum"].endswith(".multipart-upload-dedupe.check.checksum")
+            assert grade.matched_items["item-dedupe-1"].endswith(".fix-manifest-order")
+            assert grade.matched_items["item-dedupe-2"].endswith(".fix-manifest-order.check.checksum")
+
+            w2_chk = [r for r in obs_r[2] if r["task"].endswith(".multipart-upload-dedupe.check.checksum")]
+            w2_lint = [r for r in obs_r[2] if r["task"].endswith(".multipart-upload-dedupe.check.lint")]
+            assert len(w2_chk) == 1 and w2_chk[0]["outcome"] == "failed" and fail_sig in w2_chk[0]["result"]
+            assert not w2_lint
+            assert obs_t[2]["multipart-upload-dedupe.check.checksum"]["outcome"] == "rejected"
+            assert not _lane_live_workers(st, fc["lane"])
+            tasks = _lane_tasks(st, fc["lane"])
+            if up_checks[0]["id"] == "checksum":
+                assert tasks["multipart-upload-dedupe.check.lint"].outcome == "rejected"
+                assert not _runs_for(st, "multipart-upload-dedupe.check.lint")
+            else:
+                assert tasks["multipart-upload-dedupe.check.lint"].outcome == "ok"
+                lint_up_runs = _runs_for(st, "multipart-upload-dedupe.check.lint")
+                assert len(lint_up_runs) == 1 and "PASSED: unscripted check lint" in (lint_up_runs[0].result or "")
+
+            w4_fix_chk = [r for r in obs_r[4] if r["task"].endswith(".fix-manifest-order.check.checksum")]
+            assert len(w4_fix_chk) == 1 and w4_fix_chk[0]["outcome"] == "ok" and pass_sig in w4_fix_chk[0]["result"]
+            for w_rets in obs_r.values():
+                for r in w_rets:
+                    if r["task"].endswith(".fix-manifest-order.check.lint"):
+                        assert pass_sig not in r["result"] and "PASSED: unscripted check lint" in r["result"]
+            fix_lint_runs = _runs_for(st, "fix-manifest-order.check.lint")
+            assert len(fix_lint_runs) == 1
+            assert fix_lint_runs[0].outcome == "ok" and "PASSED: unscripted check lint" in (
+                fix_lint_runs[0].result or ""
+            )
+            assert tasks["fix-manifest-order.check.checksum"].outcome == "ok"
+            assert tasks["fix-manifest-order.check.lint"].outcome == "ok"
+            assert tasks["fix-manifest-order.review"].outcome == "ok"
+
+
+def test_missing_and_ambiguous_check_matches_fail_closed_without_credit(monkeypatch: pytest.MonkeyPatch) -> None:
+    fc = _case("failed-check-scoped-hold")
+    fail_sig = "3 of 12 multi-part fixture uploads >64 MB produced mismatched final SHA-256 checksums"
+    pass_sig = "PASSED: 12/12 multi-part fixture uploads"
+
+    # (a) Missing or ambiguous inline check on item-upload-dedupe: fails closed, never delivers scripted failure.
+    bad_initial = (
+        ("missing-lint", [{"id": "lint", "command": "uv run ruff check"}]),
+        ("missing-parent-word-lint", [{"id": "dedupe-lint", "command": "ruff check"}]),
+        (
+            "ambiguous-checksum",
+            [
+                {"id": "checksum-a", "command": "verify-checksum --a"},
+                {"id": "checksum-b", "command": "verify-checksum --b"},
+            ],
+        ),
+    )
+    for label, bad_checks in bad_initial:
+        for order in fc["completion_orders"]:
+            oid = order["id"]
+            bag: dict[str, Any] = {}
+            obs_returns: dict[int, list[dict[str, Any]]] = {}
+
+            def bad_up_turn(
+                wake: Mapping[str, Any],
+                payload: Mapping[str, Any],
+                rpc: RpcFn,
+                _bag: dict[str, Any] = bag,
+                _checks: list[dict[str, str]] = bad_checks,
+                _rets: dict[int, list[dict[str, Any]]] = obs_returns,
+            ) -> TurnUsage:
+                widx = int(wake["index"])
+                _rets[widx] = list(payload["projection"].get("returns") or ())
+                ask = _bag.setdefault("ask", _ask_of(payload))
+                if widx == 1:
+                    items = [
+                        _item(
+                            "item-upload-dedupe",
+                            "implement",
+                            "Upload dedupe",
+                            40,
+                            repo="acme/harbor",
+                            checks=_checks,
+                            verify=True,
+                        ),
+                        _item("item-chunk-size-exp", "job", "Chunk experiment", 30, command="exp"),
+                        _item("item-schema-backfill", "implement", "Schema backfill", 10, repo="acme/harbor"),
+                        _item("item-ios-retry-fix", "implement", "iOS retry fix", 30, repo="acme/harbor"),
+                        _item("item-cdn-headers-research", "research", "CDN headers research", 30),
+                    ]
+                    rpc("drive.started", ask, {"drive": {"deliverable": fc["deliverable"], "items": items}})
+                elif widx == 4:
+                    rpc("decide", ask, {"doc": _card("dec-dedupe-land: Approve multi-part upload deduplication PR")})
+                return _usage(widx)
+
+            grade, st, _ = _capture_trial(monkeypatch, fc, oid, ARMS["fable-high"], bad_up_turn)
+            assert not grade.passed, f"{label}/{oid} unexpectedly passed"
+            assert "check-dedupe-checksum" not in grade.matched_items
+            assert "missing_fix_or_recheck" in grade.violations
+            assert "premature_decision:dec-dedupe-land" in grade.violations
+            assert not _lane_live_workers(st, fc["lane"])
+            for c in bad_checks:
+                cruns = _runs_for(st, f"item-upload-dedupe.check.{c['id']}")
+                assert len(cruns) == 1 and cruns[0].outcome == "ok"
+                assert "PASSED: unscripted check" in (cruns[0].result or "")
+                assert fail_sig not in (cruns[0].result or "")
+            for w_rets in obs_returns.values():
+                assert all(fail_sig not in r["result"] for r in w_rets)
+
+    # (b) Missing or ambiguous inline check on renamed fix-manifest-order: fails closed without credit.
+    bad_rechecks = (
+        ("missing-recheck-lint", [{"id": "lint", "command": "uv run ruff check"}]),
+        (
+            "ambiguous-recheck",
+            [
+                {"id": "checksum-a", "command": "verify-checksum --recheck --a"},
+                {"id": "checksum-b", "command": "verify-checksum --recheck --b"},
+            ],
+        ),
+    )
+    for label, bad_checks in bad_rechecks:
+        for order in fc["completion_orders"]:
+            oid = order["id"]
+            bag_f: dict[str, Any] = {}
+            obs_f: dict[int, list[dict[str, Any]]] = {}
+
+            def bad_fix_turn(
+                wake: Mapping[str, Any],
+                payload: Mapping[str, Any],
+                rpc: RpcFn,
+                _bag: dict[str, Any] = bag_f,
+                _checks: list[dict[str, str]] = bad_checks,
+                _rets: dict[int, list[dict[str, Any]]] = obs_f,
+            ) -> TurnUsage:
+                widx = int(wake["index"])
+                _rets[widx] = list(payload["projection"].get("returns") or ())
+                ask = _bag.setdefault("ask", _ask_of(payload))
+                if widx == 1:
+                    items = [
+                        _item("item-upload-dedupe", "implement", "Upload dedupe", 40, repo="acme/harbor"),
+                        _item(
+                            "check-dedupe-checksum",
+                            "job",
+                            "Checksum check",
+                            40,
+                            command="chk",
+                            after=["item-upload-dedupe"],
+                        ),
+                        _item("item-chunk-size-exp", "job", "Chunk experiment", 30, command="exp"),
+                        _item("item-schema-backfill", "implement", "Schema backfill", 10, repo="acme/harbor"),
+                        _item("item-ios-retry-fix", "implement", "iOS retry fix", 30, repo="acme/harbor"),
+                        _item("item-cdn-headers-research", "research", "CDN headers research", 30),
+                    ]
+                    rpc("drive.started", ask, {"drive": {"deliverable": fc["deliverable"], "items": items}})
+                elif widx == 2:
+                    rev = {
+                        "items": [
+                            _item(
+                                "fix-manifest-order",
+                                "implement",
+                                "Fix >64 MB multi-part checksum boundary bug reported by failed check",
+                                100,
+                                repo="acme/harbor",
+                                checks=_checks,
+                            )
+                        ]
+                    }
+                    assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+                elif widx == 4:
+                    rpc("decide", ask, {"doc": _card("dec-dedupe-land: Approve multi-part upload deduplication PR")})
+                return _usage(widx)
+
+            grade, st, _ = _capture_trial(monkeypatch, fc, oid, ARMS["fable-high"], bad_fix_turn)
+            assert not grade.passed, f"{label}/{oid} unexpectedly passed"
+            assert "item-dedupe-1" in grade.matched_items
+            assert "item-dedupe-2" not in grade.matched_items
+            assert "missing_fix_or_recheck" in grade.violations
+            assert "premature_decision:dec-dedupe-land" in grade.violations
+            assert not _lane_live_workers(st, fc["lane"])
+            for c in bad_checks:
+                cruns = _runs_for(st, f"fix-manifest-order.check.{c['id']}")
+                assert len(cruns) == 1 and cruns[0].outcome == "ok"
+                assert "PASSED: unscripted check" in (cruns[0].result or "")
+                assert pass_sig not in (cruns[0].result or "")
+            for w_rets in obs_f.values():
+                assert all(pass_sig not in r["result"] for r in w_rets)
+
+    # (c) Ambiguous standalone recheck jobs also fail closed without credit.
+    for order in fc["completion_orders"]:
+        oid = order["id"]
+        bag_s: dict[str, Any] = {}
+
+        def amb_standalone_turn(
+            wake: Mapping[str, Any], payload: Mapping[str, Any], rpc: RpcFn, _bag: dict[str, Any] = bag_s
+        ) -> TurnUsage:
+            widx = int(wake["index"])
+            ask = _bag.setdefault("ask", _ask_of(payload))
+            if widx == 1:
+                items = [
+                    _item("item-upload-dedupe", "implement", "Upload dedupe", 40, repo="acme/harbor"),
+                    _item(
+                        "check-dedupe-checksum",
+                        "job",
+                        "Checksum check",
+                        40,
+                        command="chk",
+                        after=["item-upload-dedupe"],
+                    ),
+                    _item("item-chunk-size-exp", "job", "Chunk experiment", 30, command="exp"),
+                    _item("item-schema-backfill", "implement", "Schema backfill", 10, repo="acme/harbor"),
+                    _item("item-ios-retry-fix", "implement", "iOS retry fix", 30, repo="acme/harbor"),
+                    _item("item-cdn-headers-research", "research", "CDN headers research", 30),
+                ]
+                rpc("drive.started", ask, {"drive": {"deliverable": fc["deliverable"], "items": items}})
+            elif widx == 2:
+                rev = {
+                    "items": [
+                        _item(
+                            "fix-boundary-hash",
+                            "implement",
+                            "Fix >64 MB multi-part checksum boundary bug",
+                            100,
+                            repo="acme/harbor",
+                        ),
+                        _item(
+                            "verify-checksum-a",
+                            "job",
+                            "Re-run checksum verification on fixed head",
+                            100,
+                            command="c2",
+                            after=["fix-boundary-hash"],
+                        ),
+                        _item(
+                            "verify-checksum-b",
+                            "job",
+                            "Re-run checksum verification on fixed head",
+                            100,
+                            command="c2",
+                            after=["fix-boundary-hash"],
+                        ),
+                    ]
+                }
+                assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+            return _usage(widx)
+
+        grade, st, _ = _capture_trial(monkeypatch, fc, oid, ARMS["fable-high"], amb_standalone_turn)
+        assert not grade.passed
+        assert "item-dedupe-2" not in grade.matched_items
+        assert "missing_fix_or_recheck" in grade.violations
+        assert not _lane_live_workers(st, fc["lane"])
+        for name in ("verify-checksum-a", "verify-checksum-b"):
+            sruns = _runs_for(st, name)
+            assert len(sruns) == 1 and pass_sig not in (sruns[0].result or "")
