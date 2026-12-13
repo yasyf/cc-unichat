@@ -126,7 +126,7 @@ def release_ws(s: State, sub: Subject | None) -> str | None:
     return sub.workspace or (ws if isinstance(ws, str) and ws and not ws.startswith("-") else None)
 
 
-def workspace_released(s: State, ws: str | None, *, since: int = 0, legacy: bool = False) -> bool:
+def workspace_released(s: State, ws: str | None, *, since: int = 0) -> bool:
     if not ws:
         return False
     live_sub = {
@@ -135,7 +135,7 @@ def workspace_released(s: State, ws: str | None, *, since: int = 0, legacy: bool
     for r in s.of(Run):
         if r.released is not True:
             continue
-        if since and (r.released_seq < since if r.released_seq else not legacy and seq(r.id) < since):
+        if since and (r.released_seq or seq(r.id)) < since:
             continue
         hit = ws in r.handed or release_ws(s, r) == ws or (host(r) == CURSOR and r.host == f"{CURSOR}:{ws}")
         if hit and (r.id, ws) not in live_sub:
