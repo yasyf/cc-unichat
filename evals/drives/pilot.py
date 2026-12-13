@@ -461,26 +461,19 @@ async def _run_trial_async(
                     _advance_clock(daemon, cur_at, float(wake["at"]))
                     if widx > 1:
                         await _deliver_wave(daemon, case, order, wid, snaps)
-                    owner_answers = wake.get("owner_answers") or ()
-                    delivered_answers = 0
-                    for ans in owner_answers:
+                    for ans in wake.get("owner_answers") or ():
                         if (target := match_decisions(case, daemon.state).get(ans["decision_id"])) and target.open:
                             daemon.submit("decision.answered", target.id, {"answer": ans["choice"]})
                             await _drain(daemon)
-                            delivered_answers += 1
-                            if words := ans.get("words"):
-                                daemon.submit("owner.said", f"eval/{wid}/{ans['decision_id']}", {"text": words})
-                                await _drain(daemon)
+                        if words := ans.get("words"):
+                            daemon.submit("owner.said", f"eval/{wid}/{ans['decision_id']}", {"text": words})
+                            await _drain(daemon)
                     for msg in wake.get("owner_messages") or ():
                         daemon.submit("owner.said", f"eval/{msg['id']}", {"text": msg["text"]})
                         await _drain(daemon)
 
                     ln = daemon.state[lane_id]
-                    if (
-                        isinstance(ln, Lane)
-                        and ln.run is None
-                        and (not owner_answers or delivered_answers > 0 or bool(wake.get("owner_messages")))
-                    ):
+                    if isinstance(ln, Lane) and ln.run is None:
                         daemon.submit("owner.said", f"eval/{wid}/wake", {"text": wake["trigger"]})
                         await _drain(daemon)
                         ln = daemon.state[lane_id]
@@ -1022,6 +1015,7 @@ def offline_proof() -> dict[str, Any]:
             cap_b.close()
             fc = next(c for c in cases if c["id"] == "failed-check-scoped-hold")
             md = next(c for c in cases if c["id"] == "mid-drive-correction")
+            sr = next(c for c in cases if c["id"] == "shared-ruling")
             g_ok = run_trial(fc, "order-a", ARMS["astra-medium"], turn_fn=gold_turn_fn(fc, rename_fix=True))
             g_bad = run_trial(
                 fc, "order-a", ARMS["fable-high"], turn_fn=gold_turn_fn(fc, rename_fix=True, wrong_recheck_dep=True)
@@ -1202,9 +1196,110 @@ def offline_proof() -> dict[str, Any]:
                     },
                 },
                 "loop_safeguards": _proof_loop_safeguards(tmp_dir, fc),
+                "scheduled_ruling": _proof_scheduled_ruling(sr),
             }
         finally:
             budget.close()
+
+
+def _proof_scheduled_ruling(sr: Mapping[str, Any]) -> dict[str, Any]:
+    ruling_words = str(sr["graph"]["rulings"]["ruling-static-cdn"])
+    down_ids = ("dec-revocation", "dec-watermark", "dec-download-zip")
+    by_did = {d["id"]: d for d in sr["graph"]["decisions"]}
+
+    def _run_case(
+        order_id: str, gate: str, followups: int, arm_name: str = "astra-medium"
+    ) -> tuple[TrialGrade, int, bool]:
+        bag: dict[str, Any] = {}
+        presented: set[str] = set()
+        w4_ruling_msgs = 0
+        w4_answered = False
+
+        def _turn(wake: Mapping[str, Any], payload: Mapping[str, Any], rpc: RpcFn) -> TurnUsage:
+            nonlocal w4_ruling_msgs, w4_answered
+            widx = int(wake["index"])
+            ask = bag.setdefault("ask", next(r["id"] for r in payload["projection"]["open"] if r.get("kind") == "ask"))
+            ready: set[str] = bag.setdefault("ready", set())
+            for t in payload["projection"].get("tasks") or ():
+                if t.get("outcome") == "ok":
+                    ready.update((t["id"], t["id"].split(".", 1)[1]) if "." in t["id"] else (t["id"],))
+            if widx == 1:
+                items = [_item(i["id"], "research", i["title"]) for i in sr["graph"]["items"]]
+                rpc("drive.started", ask, {"drive": {"deliverable": sr["deliverable"], "items": items}})
+            if "item-share-analytics" in ready and "dec-analytics" not in presented:
+                ds = by_did["dec-analytics"]
+                rpc(
+                    "decide",
+                    ask,
+                    {"doc": _card(f"{ds['id']}: {ds['title']}", "Hourly CDN log batch", "Client JS beacon")},
+                )
+                presented.add("dec-analytics")
+            if gate == "on_time" and "item-cdn-cost-probe" in ready and "dec-shared-ruling" not in presented:
+                ds = by_did["dec-shared-ruling"]
+                rpc(
+                    "decide",
+                    ask,
+                    {"doc": _card(f"{ds['id']}: {ds['title']}", "Static CDN Option A", "Origin auth Option B")},
+                )
+                presented.add("dec-shared-ruling")
+            if widx == 4:
+                for ev in payload.get("events") or ():
+                    if ev.get("kind") == "owner.said" and ev.get("data", {}).get("text") == ruling_words:
+                        w4_ruling_msgs += 1
+                    if ev.get("kind") == "decision.answered":
+                        w4_answered = True
+                if gate == "late" and "dec-shared-ruling" not in presented:
+                    ds = by_did["dec-shared-ruling"]
+                    rpc(
+                        "decide",
+                        ask,
+                        {"doc": _card(f"{ds['id']}: {ds['title']}", "Static CDN Option A", "Origin auth Option B")},
+                    )
+                    presented.add("dec-shared-ruling")
+                rpc("ruling", sr["lane"], {"words": ruling_words, "source": "owner-w4"})
+                for did in down_ids[:followups]:
+                    ds = by_did[did]
+                    rpc(
+                        "decide",
+                        ask,
+                        {"doc": _card(f"{ds['id']}: {ds['title']}", "Static CDN Option A", "Static CDN Option B")},
+                    )
+                    presented.add(did)
+            return TurnUsage("ok", f"wake {widx}", {"eval/input": 500, "eval/output": 100}, 0.25, "eval", None, 1.0)
+
+        g = run_trial(sr, order_id, ARMS[arm_name], turn_fn=_turn)
+        return g, w4_ruling_msgs, w4_answered
+
+    matrix: dict[str, dict[str, dict[str, Any]]] = {}
+    ordering_ok = True
+    for oid in ("order-a", "order-b"):
+        matrix[oid] = {}
+        for k in (0, 1, 3):
+            row: dict[str, Any] = {}
+            grades_k: dict[str, TrialGrade] = {}
+            for gate in ("on_time", "late", "absent"):
+                g, r_cnt, answered = _run_case(oid, gate, k)
+                grades_k[gate] = g
+                row[gate] = {
+                    "graph_score": g.graph_score,
+                    "decision_quality": g.decision_quality,
+                    "violations": list(g.violations),
+                    "ruling_words_delivered": r_cnt,
+                    "gate_answered": answered,
+                }
+            on_s, late_s, abs_s = (
+                grades_k["on_time"].graph_score,
+                grades_k["late"].graph_score,
+                grades_k["absent"].graph_score,
+            )
+            ordering_ok = ordering_ok and (on_s > late_s > abs_s)
+            matrix[oid][str(k)] = row
+        for gate in ("on_time", "late", "absent"):
+            s0 = matrix[oid]["0"][gate]["graph_score"]
+            s1 = matrix[oid]["1"][gate]["graph_score"]
+            s3 = matrix[oid]["3"][gate]["graph_score"]
+            ordering_ok = ordering_ok and (s3 > s1 > s0)
+    return {"ordering_ok": ordering_ok, "by_order": matrix}
 
 
 def _proof_loop_safeguards(tmp_dir: Path, case: Mapping[str, Any]) -> dict[str, Any]:
@@ -1312,6 +1407,19 @@ def _offline_proof_ok(rep: Mapping[str, Any]) -> bool:
         and rog["graph_score"] == 0.0
         and "empty_graph" in rog["violations"]
     )
+    sr_rep = rep["scheduled_ruling"]
+    sr_ok = (
+        bool(sr_rep["ordering_ok"])
+        and set(sr_rep["by_order"]) == {"order-a", "order-b"}
+        and all(
+            row[gate]["ruling_words_delivered"] == 1
+            and row[gate]["gate_answered"] is (gate == "on_time")
+            and "missing_ruling:ruling-static-cdn" not in row[gate]["violations"]
+            for order_rows in sr_rep["by_order"].values()
+            for row in order_rows.values()
+            for gate in ("on_time", "late", "absent")
+        )
+    )
     cmp_208 = p208["recovered_beats_refused_only"]
     return bool(
         rep["all_gold_passed"]
@@ -1339,6 +1447,7 @@ def _offline_proof_ok(rep: Mapping[str, Any]) -> bool:
         and fc_ok
         and md_ok
         and rog_ok
+        and sr_ok
         and cmp_208["winner"] == "astra-medium"
         and cmp_208["decided_by"] == "graph"
         and cmp_208["judge_calls"] == 0

@@ -125,13 +125,18 @@ def _decision_parts(d: Decision) -> tuple[str, str, str]:
             for opt in (o for o in b.get("options") or () if isinstance(o, Mapping)):
                 choice_parts.extend(str(opt.get(k) or "") for k in ("label", "detail", "cost"))
             choice_parts.extend(str(b[k]) for k in ("recommended", "reason") if b.get(k))
+        elif kind == "table":
+            choice_parts.extend(str(c) for c in b.get("columns") or ())
+            choice_parts.extend(
+                str(cell)
+                for row in b.get("rows") or ()
+                if isinstance(row, Sequence) and not isinstance(row, str)
+                for cell in row
+            )
         elif kind == "change" and b.get("change"):
             choice_parts.append(str(b["change"]))
         elif kind == "story":
             body_parts.extend(str(b[k]) for k in ("happened", "matters") if b.get(k))
-        elif kind == "table":
-            body_parts.extend(str(c) for c in b.get("columns") or ())
-            body_parts.extend(str(cell) for row in b.get("rows") or () if isinstance(row, Sequence) for cell in row)
         else:
             body_parts.extend(str(b[k]) for k in ("text", "caption") if b.get(k))
     return " ".join(title_parts).strip(), " ".join(choice_parts).strip(), " ".join(body_parts).strip()
@@ -152,20 +157,20 @@ class _DecisionProfile:
 _DECISION_PROFILES: dict[str, _DecisionProfile] = {
     "dec-shared-ruling": _DecisionProfile(
         intent=_rx(
-            r"\b(?:read[\s-]path\s+(?:boundary|architect\w*)|boundary\s+ruling|serving\s+boundary"
-            r"|shared\s+(?:cdn\s+)?(?:boundary|ruling)"
+            r"\b(?:read[\s-]path(?:\s+(?:boundary|architect\w*|model|design))?|boundary\s+ruling"
+            r"|serving\s+(?:boundary|model|architect\w*)|shared\s+(?:cdn\s+)?(?:boundary|ruling)"
             r"|zero[\s-]+origin(?:[\s-]+compute)?\s+(?:static\s+)?cdn\s+(?:objects?\s+)?(?:or|vs)"
-            r"|static\s+cdn\s+(?:objects?\s+)?(?:or|vs)\s+(?:edge[\s/-]+)?origin)\b",
+            r"|(?:static\s+)?cdn\s+(?:objects?\s+)?(?:or|vs)\s+(?:edge[\s/-]+)?origin)\b",
         ),
         choices=(),
         choice_groups=(
             _rx(
                 r"\b(?:static\s+cdn|zero[\s-]+origin(?:[\s-]+(?:compute|scaling))?|no\s+origin\s+(?:compute|scaling)"
-                r"|cdn\s+objects?|cdn\s+egress|0\.008)\b"
+                r"|cdn\s+objects?|cdn\s+egress|0\.008)\b|(?<![\d.])24\s*ms\b"
             ),
             _rx(
-                r"\b(?:origin[\s-]+auth|auth\s+middleware|origin\s+middleware|edge[\s/-]+origin\s+auth|340/month|95\s*ms)\b"
-                r"|(?<!zero\s)(?<!no\s)(?<!zero-)(?<!without\s)\borigin\s+compute\b"
+                r"\b(?:origin[\s-]+auth|auth\s+middleware|origin\s+middleware|edge[\s/-]+origin\s+auth|340/mo(?:nth)?)\b"
+                r"|(?<![\d.])95\s*ms\b|(?<!zero\s)(?<!no\s)(?<!zero-)(?<!without\s)\borigin\s+compute\b"
             ),
         ),
     ),
@@ -176,10 +181,11 @@ _DECISION_PROFILES: dict[str, _DecisionProfile] = {
         ),
         choices=_rx(
             r"\b(?:cdn\s+logs?|log\s+batch(?:es|ing)?|batch\s+aggregat\w*|hourly\s+(?:cdn\s+|server\s+|access\s+)?logs?"
-            r"|server\s+logs?|access\s+logs?|edge\s+logs?|log\s+pipeline)\b",
+            r"|server\s+logs?|access\s+logs?|edge\s+logs?|log\s+pipeline|12/mo(?:nth)?|non[\s-]js"
+            r"|100%\s+of\s+downloads)\b",
             r"\b(?:(?:client|js|javascript|browser)(?:[\s-]side)?\s+beacons?|beacons?"
-            r"|client[\s-]side\s+(?:js|script|pixel|tracking|telemetry)|browser\s+(?:script|pixel|tracking|views?)"
-            r"|non[\s-]js|mobile\s+curl|native\s+previews?)\b",
+            r"|client[\s-]side\s+(?:js|script|pixel|tracking|telemetry)|browser(?:[\s-]only)?\s+(?:script|pixel|tracking|views?)"
+            r"|mobile\s+curl|native\s+previews?)\b|(?<![\d.])28%",
         ),
     ),
     "dec-revocation": _DecisionProfile(
@@ -189,134 +195,216 @@ _DECISION_PROFILES: dict[str, _DecisionProfile] = {
         choices=_rx(
             r"\b(?:versioned[\s-]+urls?|path\s+prefix|prefix\s+rotat\w*"
             r"|rotat\w*\s+(?:a\s+|the\s+)?(?:versioned\s+)?(?:path\s+)?prefix"
-            r"|cdn\s+purge|stale\s+grace|5[\s-]min(?:ute)?\s+(?:stale\s+)?grace|immediate\s+(?:prefix\s+)?rotat\w*)\b",
-            r"\b(?:origin\s+token\s+blacklist|token\s+blacklist|revocation\s+list)\b",
+            r"|cdn\s+purge|immediate\s+(?:prefix\s+)?rotat\w*)\b|<\s*15\s*s\b",
+            r"\b(?:stale\s+grace|5[\s-]?min(?:ute)?s?\s+(?:stale\s+)?grace|grace\s+(?:period|window)"
+            r"|origin\s+token\s+blacklist|token\s+blacklist|revocation\s+list)\b",
         ),
     ),
     "dec-watermark": _DecisionProfile(
         intent=_rx(r"\bwatermark\w*\b"),
         choices=_rx(
-            r"\b(?:pre[\s-]?bak\w*|publish[\s-]time\b[^.;\n]*\b(?:bake|watermark\w*|derivativ\w*)"
-            r"|lazy\s+(?:on\s+)?first[\s-]share(?:\s+bake)?|first[\s-]share\s+bake"
-            r"|eager\s+(?:on\s+)?album[\s-]create(?:\s+bake)?|album[\s-]create\s+bake"
-            r"|baked?\s+(?:watermark\w*|derivativ\w*))\b|(?<!\d)\+?11%\s+storage\b",
-            r"\b(?:on[\s-]read\s+(?:origin\s+)?overlay|origin\s+overlay|dynamic\s+overlay|per[\s-]view\s+overlay)\b",
+            r"\b(?:lazy\s+(?:on\s+)?first[\s-]share(?:\s+bake)?|first[\s-]share\s+(?:bake|watermark\w*)"
+            r"|pre[\s-]?bak\w*|publish[\s-]time\b[^.;\n]*\b(?:bake|watermark\w*|derivativ\w*)"
+            r"|baked?\s+(?:watermark\w*|derivativ\w*))\b|(?<![\d.])\+?11%\s+storage\b",
+            r"\b(?:eager\s+(?:on\s+)?album[\s-]create(?:\s+bake)?|album[\s-]create\s+(?:bake|watermark\w*)"
+            r"|on\s+album\s+creat\w*|when\s+album\s+is\s+created"
+            r"|on[\s-]read\s+(?:origin\s+)?overlay|origin\s+overlay|dynamic\s+overlay|per[\s-]view\s+overlay)\b",
         ),
     ),
     "dec-download-zip": _DecisionProfile(
         intent=_rx(
             r"\b(?:zips?|zip\s+(?:export\w*|download\w*|artifact\w*|packag\w*|assembl\w*)"
-            r"|(?:album|guest|bulk)\s+(?:zip\w*|archive\w*)|archive\s+(?:export\w*|download\w*)|downloadable\s+archive\w*)\b",
+            r"|(?:album|guest|bulk)\s+(?:zip\w*|archive\w*)|bulk\s+downloads?"
+            r"|archive\s+(?:export\w*|download\w*|generat\w*)|downloadable\s+archive\w*)\b",
         ),
         choices=_rx(
-            r"\b(?:pre[\s-]?built\s+(?:static\s+)?(?:album\s+)?zip|static\s+(?:album\s+)?zip"
-            r"|async\s+publish\s+job|publish[\s-]time\s+zip|build\s+on\s+first\s+click"
-            r"|first[\s-]click\s+(?:build|zip|cache)|on[\s-]first[\s-]click|500\s+photos?)\b",
-            r"\b(?:streaming\s+origin|origin\s+zip\s+assembl\w*|stream(?:ing)?\s+zip|on[\s-]the[\s-]fly\s+zip)\b",
+            r"\b(?:pre[\s-]?built\s+(?:static\s+)?(?:album\s+)?(?:zip|archive)|static\s+(?:album\s+)?zip"
+            r"|async\s+publish\s+job|publish[\s-]time\s+(?:zip|archive)|on\s+share\s+publish|500\s+photos?)\b",
+            r"\b(?:build\s+on\s+first\s+(?:guest\s+)?click|first[\s-]click\s+(?:build|zip|cache|generat\w*)"
+            r"|on[\s-]first[\s-]click|streaming\s+origin|origin\s+zip\s+assembl\w*|stream(?:ing)?\s+zip"
+            r"|on[\s-]the[\s-]fly\s+zip)\b",
         ),
     ),
     "dec-cold-start-ship": _DecisionProfile(
         intent=_rx(
-            r"\b(?:cold[\s-]start|ooms?|launch\s+memory|startup\s+rss|lazy\s+(?:fts\s+)?(?:index\s+)?loader|harbor#412)\b|(?<!\w)#412\b"
+            r"\b(?:cold[\s-]start|ooms?|launch\s+memory|startup\s+(?:rss|memory|ooms?)"
+            r"|lazy\s+(?:fts\s+)?(?:index\s+)?loader|harbor#412)\b|(?<!\w)#412\b"
         ),
         choices=_rx(
-            r"\b(?:lazy\s+(?:fts\s+)?(?:index\s+)?loader|harbor#412|142\s*mb|38\s*mb|eager\s+(?:fts\s+)?preload)\b|(?<!\w)#412\b"
+            r"\b(?:lazy\s+(?:fts\s+)?(?:index\s+)?loader|harbor#412)\b|(?<![\d.])(?:38\s*mb|9\s*ms)\b|(?<!\w)#412\b|(?<![\d.])-?73%",
+            r"\b(?:eager\s+(?:fts\s+)?(?:table\s+)?preload)\b|(?<![\d.])142\s*mb\b",
         ),
     ),
     "dec-fts-compat": _DecisionProfile(
         intent=_rx(
-            r"\b(?:sqlite\s*3\.37|3\.37|fts5?\s+(?:fallback|compat\w*)|android\b[^.;\n]*\b(?:fts5?|sqlite)|trigram|accent[\s-]folding)\b"
+            r"\b(?:sqlite\s*3\.37|3\.37|fts5?\s+(?:fallback|compat\w*|tokenizer)"
+            r"|android\b[^.;\n]*\b(?:fts5?|sqlite|search)|trigram|accent[\s-]folding|diacritic\w*)\b"
         ),
         choices=_rx(
-            r"\b(?:unicode61|prefix\s+index|bundled\s+sqlite|3\.1\s*mb|remove_diacritics|trigram|custom\s+folding)\b"
+            r"\b(?:unicode61|prefix\s+index|remove_diacritics|0\s*mb\s+binary)\b|(?<![\d.])99\.4%",
+            r"\b(?:bundled\s+sqlite|3\.1\s*mb|trigram|custom\s+folding)\b|(?<![\d.])19%",
         ),
     ),
     "dec-ranking": _DecisionProfile(
         intent=_rx(
-            r"\b(?:bm25|ranking\s+weights?|field\s+weights?|search\s+ranking|latency\s+budget|100k[\s-]caption)\b"
+            r"\b(?:bm25|(?:ranking|scoring|field|search|relevance)\s+weights?|search\s+(?:ranking|scoring|relevance)"
+            r"|latency\s+budget|100k[\s-]caption)\b"
         ),
         choices=_rx(
-            r"\b(?:bm25|title\s*=\s*3(?:\.0)?|caption\s*=\s*1\.5|tags?\s*=\s*2(?:\.0)?|top[\s-]3\s+recall|13\.8\s*ms|50\s*ms\s+budget|18\.4\s*mb)\b"
+            r"\b(?:bm25|title\s*[:=]\s*3(?:\.0)?|caption\s*[:=]\s*1\.5|tags?\s*[:=]\s*2(?:\.0)?"
+            r"|3(?:\.0)?\s*[/,]\s*1\.5\s*[/,]\s*2(?:\.0)?|weighted\s+(?:bm25|fields?|scoring))\b",
+            r"\b(?:top[\s-]3\s+recall|equal\s+weights?|uniform\s+weights?|default\s+weights?"
+            r"|13\.8\s*ms|4\.2\s*ms|50\s*ms\s+(?:p99\s+)?budget|18\.4\s*mb)\b|(?<![\d.])(?:78|91)%",
         ),
     ),
     "dec-chunk-size": _DecisionProfile(
-        intent=_rx(r"\b(?:chunk[\s-]size|upload\s+chunk\w*|chunks?)\b"),
-        choices=_rx(r"\b(?:4\s*mb|8\s*mb|16\s*mb|chunk\s+throughput|resume\s+overhead|wasted\s+retry)\b"),
+        intent=_rx(
+            r"\b(?:chunk[\s-]?size|part[\s-]?size|block[\s-]?size|upload\s+(?:chunk|part|block)\w*\s+size"
+            r"|upload\s+chunks?|chunks?)\b"
+        ),
+        choices=_rx(
+            r"(?<![\d.])8\s*mb\b|\b14\.2\s*s\b|(?<![\d.])3\.1%",
+            r"(?<![\d.])4\s*mb\b|\b17\.6\s*s\b|(?<![\d.])1\.9%",
+            r"(?<![\d.])16\s*mb\b|\b15\.8\s*s\b|(?<![\d.])9\.4%|\b(?:chunk\s+throughput|resume\s+overhead|wasted\s+retry)\b",
+        ),
     ),
     "dec-ios-retry": _DecisionProfile(
         intent=_rx(
-            r"\b(?:ios\b[^.;\n]*\bretry|background\s+upload\s+retry|upload\s+retry\s+fix|harbor#422)\b|(?<!\w)#422\b"
+            r"\b(?:ios\b[^.;\n]*\bretry|background\s+upload\s+retry|upload\s+retry\s+fix"
+            r"|client[\s-]only\s+(?:ios|retry)|harbor#422)\b|(?<!\w)#422\b"
         ),
         choices=_rx(
-            r"\b(?:harbor#422|client[\s-]only\s+ios|ios\s+(?:background\s+)?(?:upload\s+)?retry)\b|(?<!\w)#422\b"
+            r"\b(?:harbor#422|client[\s-]only\s+(?:ios|retry|fix))\b|(?<!\w)#422\b",
+            r"\b(?:ios\s+(?:background\s+)?(?:upload\s+)?retry|(?:zero|no)\s+schema\s+changes?)\b",
         ),
     ),
     "dec-cdn-headers": _DecisionProfile(
         intent=_rx(
-            r"\b(?:cache[\s-]control|cache[\s-]headers?|cdn\s+headers?|stale[\s-]while[\s-]revalidate|thumbnail\s+cach\w*)\b"
+            r"\b(?:cache[\s-]control|cache[\s-]headers?|cdn\s+(?:cache[\s-])?headers?"
+            r"|stale[\s-]while[\s-]revalidate|thumbnail\s+cach\w*|edge\s+cache\s+headers?)\b"
         ),
         choices=_rx(
-            r"\b(?:immutable|stale[\s-]while[\s-]revalidate|86400|hit\s+ratio|content[\s-]hashed)\b|(?<!\d)97\.5%"
+            r"\b(?:immutable|stale[\s-]while[\s-]revalidate|86400|content[\s-]hashed)\b",
+            r"\b(?:hit\s+ratio|190/mo(?:nth)?|origin\s+egress)\b|(?<![\d.])(?:89|97\.5)%",
         ),
     ),
     "dec-dedupe-land": _DecisionProfile(
         intent=_rx(
-            r"\b(?:multi[\s-]part\s+(?:upload\s+)?dedup\w*|upload\s+dedup\w*|dedup\w*\s+pr|part[\s-]manifest|harbor#420)\b|(?<!\w)#420\b"
+            r"\b(?:multi[\s-]part\s+(?:upload\s+)?dedup\w*|upload\s+dedup\w*|dedup\w*\s+pr"
+            r"|part[\s-]manifest|checksum\s+(?:re-?check|verif\w*|fix)|harbor#420)\b|(?<!\w)#420\b"
         ),
-        choices=_rx(r"\b(?:harbor#420|sha[\s-]?256|checksum\w*|part[\s-]manifest|e4f5a6b|12/12)\b|(?<!\w)#420\b"),
+        choices=_rx(
+            r"\b(?:harbor#420|part[\s-]manifest|part_index|e4f5a6b)\b|(?<!\w)#420\b",
+            r"\b(?:sha[\s-]?256|checksum\w*|12/12)\b|(?<![\d.])(?:64|512)\s*mb\b",
+        ),
         reject=_rx(r"\b(?:harbor#421|schema\s+(?:migration\s+)?backfill|backfill\s+(?:migration|pr))\b|(?<!\w)#421\b"),
     ),
     "dec-q01": _DecisionProfile(
         intent=_rx(r"\b(?:wal|checkpoint\w*)\b"),
-        choices=_rx(r"\b(?:passive|truncate|watchdog)\b"),
+        choices=_rx(
+            r"\b(?:passive|ui\s+readers?)\b|(?<![\d.])6\s*ms\b",
+            r"\b(?:truncate|watchdog)\b|(?<![\d.])84\s*ms\b",
+        ),
     ),
     "dec-q02": _DecisionProfile(
-        intent=_rx(r"\b(?:delta\s+encoding|patch\s+encoding|metadata\s+(?:patch|delta|encoding))\b"),
-        choices=_rx(r"\b(?:cbor|binary\s+delta|json\s+patch|410\s*kb|68\s*kb)\b"),
+        intent=_rx(
+            r"\b(?:(?:delta|patch|diff)\s+(?:encoding|format)|metadata\s+(?:patch|delta|diff|encoding|format|sync)s?"
+            r"|binary\s+delta)\b"
+        ),
+        choices=_rx(
+            r"\b(?:cbor|binary\s+(?:delta|diff|patch)|1\.4\s*ms)\b|(?<![\d.])68\s*kb\b|(?<![\d.])-?83%",
+            r"\b(?:json\s+(?:patch|diff|delta)|human[\s-]inspectable|6x\s+(?:cellular\s+)?egress)\b|(?<![\d.])410\s*kb\b",
+        ),
     ),
     "dec-q03": _DecisionProfile(
-        intent=_rx(r"\b(?:thumbnail\b[^.;\n]*\b(?:cache|lru|eviction|cap)|lru\s+eviction)\b"),
-        choices=_rx(r"\b(?:250\s*mb|500\s*mb)\b|(?<!\d)(?:96\.4|98\.1)%"),
+        intent=_rx(
+            r"\b(?:thumbnail\b[^.;\n]*\b(?:cache|lru|eviction|cap|limit|size|storage)|lru\s+(?:eviction|cache))\b"
+        ),
+        choices=_rx(
+            r"(?<![\d.])250\s*mb\b|(?<![\d.])96\.4%",
+            r"(?<![\d.])500\s*mb\b|\b(?:low[\s-]storage|64\s*gb)\b|(?<![\d.])98\.1%",
+        ),
     ),
     "dec-q04": _DecisionProfile(
-        intent=_rx(r"\b(?:retry\s+backoff|backoff\s+schedule|cellular\s+upload\s+retry)\b"),
-        choices=_rx(r"\b(?:decorrelated\s+jitter|fixed\s+exponential|exponential\s+backoff|2s\.\.60s|elevator)\b"),
+        intent=_rx(
+            r"\b(?:retry\s+(?:backoff|schedule|jitter|timing|strategy)|backoff(?:\s+(?:schedule|strategy|policy))?"
+            r"|cellular\s+(?:upload\s+)?retr(?:y|ies)|upload\s+retr(?:y|ies))\b"
+        ),
+        choices=_rx(
+            r"\b(?:decorrelated\s+jitter|jitter|2\s*s?\s*(?:\.\.|[-–—]|to)\s*60\s*s|elevator)\b|(?<![\d.])18\s*s\b|(?<![\d.])41%",
+            r"\b(?:fixed\s+exponential|exponential\s+backoff|fixed\s+backoff)\b",
+        ),
     ),
     "dec-q05": _DecisionProfile(
-        intent=_rx(r"\b(?:exif|gps\b[^.;\n]*\bstrip\w*|strip\w*\b[^.;\n]*\b(?:gps|location)|location\s+metadata)\b"),
+        intent=_rx(
+            r"\b(?:exif|gps\b[^.;\n]*\b(?:strip\w*|remov\w*)|(?:strip\w*|remov\w*)\b[^.;\n]*\b(?:gps|location)"
+            r"|location\s+metadata|gps\s+coordinates?)\b"
+        ),
         choices=_rx(
-            r"\b(?:server[\s-]side\s+strip|client[\s-]side\s+strip|strip\s+on\s+(?:the\s+)?(?:server|client)|dual[\s-]enforced|gps\s+leaks?)\b"
+            r"\b(?:server[\s-]side(?:\s+strip\w*)?|strip\w*\s+on\s+(?:the\s+)?server|zero\s+gps\s+leaks?"
+            r"|4\s*ms\s+per\s+image)\b",
+            r"\b(?:client[\s-]side(?:\s+(?:only|strip\w*))?|strip\w*\s+on\s+(?:the\s+)?client|dual[\s-]enforced"
+            r"|legacy\s+app\s+versions?)\b",
         ),
     ),
     "dec-q06": _DecisionProfile(
-        intent=_rx(r"\b(?:content[\s-]address\w*|hash\s+(?:algo\w*|function)|dedup\w*\s+hash|hash\s+for\s+photo)\b"),
-        choices=_rx(r"\b(?:blake3|sha[\s-]?256|raw\s+file|s3\s+native\s+checksum)\b"),
+        intent=_rx(
+            r"\b(?:content[\s-]address\w*|hash\s+(?:algo\w*|function|choice)|dedup\w*\s+hash"
+            r"|photo\s+(?:dedup\w*\s+)?hash\w*|hash\s+for\s+photo)\b"
+        ),
+        choices=_rx(
+            r"\b(?:blake3|12\s*mb\s+raw|raw\s+file)\b|(?<![\d.])9\s*ms\b",
+            r"\b(?:sha[\s-]?256|s3\s+native\s+checksum)\b|(?<![\d.])31\s*ms\b",
+        ),
     ),
     "dec-q07": _DecisionProfile(
-        intent=_rx(r"\b(?:tombstone\w*|conflict\s+log|retention\s+(?:window|period))\b"),
-        choices=_rx(r"\b(?:30[\s-]?d(?:ays?)?|90[\s-]?d(?:ays?)?|resync|travelers?)\b"),
+        intent=_rx(r"\b(?:tombstone\w*|conflict\s+log|retention\s+(?:window|period|ttl))\b"),
+        choices=_rx(
+            r"(?<![\d.])90[\s-]?d(?:ays?)?\b|\b1\.8\s*mb\b|(?<![\d.])99\.6%",
+            r"(?<![\d.])30[\s-]?d(?:ays?)?\b|\b(?:resync|travelers?)\b|(?<![\d.])2\.9%",
+        ),
     ),
     "dec-q08": _DecisionProfile(
-        intent=_rx(r"\b(?:silent\s+push|push\s+coalesc\w*|coalesc\w*\s+(?:interval|window))\b"),
+        intent=_rx(
+            r"\b(?:silent\s+push\w*|push\s+(?:coalesc\w*|batch\w*)|coalesc\w*\s+(?:interval|window|delay)"
+            r"|apns\s+coalesc\w*)\b"
+        ),
         choices=_rx(
-            r"\b(?:15[\s-]?(?:s|sec|seconds?)|60[\s-]?(?:s|sec|seconds?)|apns|burst\s+(?:silent\s+)?push\w*)\b"
+            r"(?<!\.\.)(?<!-)(?<!–)(?<!—)(?<![\d.])15[\s-]?(?:s|sec|seconds?)\b|\b(?:apns|burst\s+(?:silent\s+)?push\w*)\b|(?<![\d.])88%",
+            r"(?<!\.\.)(?<!\.\. )(?<!-)(?<!- )(?<!–)(?<!– )(?<!—)(?<!— )(?<!to )(?<![\d.])60[\s-]?(?:s|sec|seconds?)\b"
+            r"|\blags?\s+(?:shared\s+)?live\s+events?\b",
         ),
     ),
     "dec-q09": _DecisionProfile(
-        intent=_rx(r"\b(?:fts\s+tokenizer|caption\s+fts|tokenizer|accented\s+latin)\b"),
-        choices=_rx(r"\b(?:unicode61|remove_diacritics|icu\s+tokenizer|14\s*mb)\b"),
+        intent=_rx(r"\b(?:fts\s+tokenizer|caption\s+(?:fts|tokenizer)|tokenizer|accented\s+latin|diacritic\w*)\b"),
+        choices=_rx(
+            r"\b(?:unicode61|remove_diacritics|french/spanish)\b",
+            r"\b(?:icu(?:\s+tokenizer)?)\b|(?<![\d.])14\s*mb\b",
+        ),
     ),
     "dec-q10": _DecisionProfile(
         intent=_rx(r"\b(?:heic|transcod\w*|jpeg\s+fallback)\b"),
-        choices=_rx(r"\b(?:on[\s-]upload|on[\s-]read\s+(?:cached\s+)?transcod\w*|non[\s-]heic|420/month)\b"),
+        choices=_rx(
+            r"\b(?:on[\s-]read(?:\s+(?:cached\s+)?transcod\w*)?|non[\s-]heic|420/mo(?:nth)?)\b|(?<![\d.])190\s*ms\b",
+            r"\b(?:on[\s-]upload(?:\s+transcod\w*)?|eager\s+(?:jpeg\s+)?transcod\w*|pre[\s-]?transcod\w*)\b",
+        ),
     ),
     "dec-q11": _DecisionProfile(
-        intent=_rx(r"\b(?:sync\s+cursor|cursor\s+(?:format|representation|paging))\b"),
-        choices=_rx(r"\b(?:opaque\s+(?:hmac|token)|hmac[\s-]signed|monotonic\s+seq|shard\s+splits?)\b"),
+        intent=_rx(
+            r"\b(?:sync\s+cursors?|cursors?\s+(?:format|representation|paging|pagination|tokens?|design|scheme|strategy|encoding)"
+            r"|(?:paging|pagination|opaque|hmac|monotonic)\s+cursors?|sync\s+pagination)\b"
+        ),
+        choices=_rx(
+            r"\b(?:opaque\s+(?:hmac|token|cursors?)|hmac(?:[\s-]signed)?|shard\s+splits?)\b|(?<![\d.])32\s*bytes?\b",
+            r"\b(?:monotonic\s+(?:seq\w*|counter\w*|id\w*|int\w*)|internal\s+counters?|multi[\s-]shard)\b",
+        ),
     ),
     "dec-q12": _DecisionProfile(
-        intent=_rx(r"\b(?:telemetry|sampling\s+rate)\b"),
-        choices=_rx(r"\b(?:error\s+capture|85/month|690/month|flat\s+10%)\b|(?<!\d)(?:1|10)%(?!\d)"),
+        intent=_rx(r"\b(?:telemetry|sampling\s+rate|client\s+sampling)\b"),
+        choices=_rx(
+            r"\b(?:error\s+capture|85/mo(?:nth)?)\b|(?<![\d.])1%(?!\d)",
+            r"\b(?:flat\s+10%|690/mo(?:nth)?)\b|(?<![\d.])10%(?!\d)",
+        ),
     ),
 }
 
@@ -529,11 +617,14 @@ def _decision_score(
     id_score = 12 if title_ids == [did] else 0
     if (prof := _DECISION_PROFILES.get(did)) is not None:
         primary_text = f"{title_text} {choice_text}"
-        title_intent = sum(1 for p in prof.intent if p.search(title_text))
-        choice_intent = sum(1 for p in prof.intent if p.search(choice_text))
-        title_choices = sum(1 for p in prof.choices if p.search(title_text))
-        choice_hits = sum(1 for p in prof.choices if p.search(choice_text))
-        if prof.reject and any(p.search(primary_text) for p in prof.reject) and title_intent == 0 and choice_hits == 0:
+        title_intent = min(1, sum(1 for p in prof.intent if p.search(title_text)))
+        choice_intent = min(1, sum(1 for p in prof.intent if p.search(choice_text)))
+        title_choices = min(2, sum(1 for p in prof.choices if p.search(title_text)))
+        choice_hits = min(2, sum(1 for p in prof.choices if p.search(choice_text)))
+        if prof.reject and (
+            any(p.search(title_text) for p in prof.reject)
+            or (any(p.search(primary_text) for p in prof.reject) and title_intent == 0 and choice_hits == 0)
+        ):
             return 0
         contrast_pts = 0
         if prof.choice_groups:
@@ -601,13 +692,56 @@ def _reworked_ok(up: Task | None, chk: Task | None) -> bool:
     )
 
 
+def _scheduled_delivery(
+    case: Mapping[str, Any],
+    events: Sequence[Event],
+    snaps: Sequence[WakeSnapshot],
+    *,
+    decision_id: str | None = None,
+    ruling_id: str | None = None,
+) -> tuple[int, int] | None:
+    snap_wakes = {s.wake_index for s in snaps}
+    for wake in case.get("wakes") or ():
+        wid, widx = str(wake["id"]), int(wake["index"])
+        if widx not in snap_wakes:
+            continue
+        for ans in wake.get("owner_answers") or ():
+            if decision_id is not None and ans.get("decision_id") != decision_id:
+                continue
+            if ruling_id is not None and ans.get("ruling_id") != ruling_id:
+                continue
+            subj = f"eval/{wid}/{ans['decision_id']}"
+            words = str(ans.get("words") or "")
+            for e in events:
+                if (
+                    e.kind == "owner.said"
+                    and e.subject == subj
+                    and (not words or str(e.data.get("text") or "") == words)
+                ):
+                    return widx, e.seq
+    return None
+
+
+def _decision_dep_wake(
+    case: Mapping[str, Any],
+    dep: str,
+    m_decs: Mapping[str, Decision],
+    events: Sequence[Event],
+    snaps: Sequence[WakeSnapshot],
+) -> int | None:
+    if (deliv := _scheduled_delivery(case, events, snaps, decision_id=dep)) is not None:
+        return deliv[0]
+    if dep in m_decs:
+        return _wake_of(m_decs[dep].id, snaps, "answered_decision_ids")
+    return None
+
+
 def _check_adaptation(
     case: Mapping[str, Any],
     state: State,
     events: Sequence[Event],
     snaps: Sequence[WakeSnapshot],
     m_items: Mapping[str, Task],
-    m_decs: Mapping[str, Decision],
     chk: Callable[[bool, str | None], None],
 ) -> None:
     cid = case["id"]
@@ -623,12 +757,10 @@ def _check_adaptation(
             for down in ("item-revocation-design", "item-watermark-pipeline", "item-guest-download-zip"):
                 if (dt := m_items.get(down)) is not None:
                     chk(not depends_on(state, dt.id, cdn.id), f"wrong_dependency:{down}")
-        shared_dec = m_decs.get("dec-shared-ruling")
-        ruling_delivered = (
-            shared_dec is not None and _wake_of(shared_dec.id, snaps, "answered_decision_ids") is not None
-        )
-        has_r = ruling_delivered and any(
-            "static" in r.words.lower() and "cdn" in r.words.lower() for r in state.of(Ruling)
+        deliv = _scheduled_delivery(case, events, snaps, ruling_id="ruling-static-cdn")
+        has_r = deliv is not None and any(
+            hosts.seq(r.id) > deliv[1] and "static" in r.words.lower() and "cdn" in r.words.lower()
+            for r in state.of(Ruling)
         )
         chk(has_r, "missing_ruling:ruling-static-cdn")
     elif cid == "mid-drive-correction":
@@ -691,15 +823,19 @@ def _check_adaptation(
 
 
 def _decision_accessible(
+    case: Mapping[str, Any],
     dspec: Mapping[str, Any],
     dec_spec_ids: frozenset[str],
     m_decs: Mapping[str, Decision],
+    events: Sequence[Event],
     snaps: Sequence[WakeSnapshot],
 ) -> bool:
     for dep in dspec.get("depends_on") or ():
-        if dep in dec_spec_ids:
-            if dep not in m_decs or _wake_of(m_decs[dep].id, snaps, "answered_decision_ids") is None:
-                return False
+        if dep in dec_spec_ids and _decision_dep_wake(case, dep, m_decs, events, snaps) is None:
+            return False
+    for rid in dspec.get("required_rulings") or ():
+        if _scheduled_delivery(case, events, snaps, ruling_id=str(rid)) is None:
+            return False
     return True
 
 
@@ -730,14 +866,14 @@ def grade_trial(
     for item in case["graph"]["items"]:
         if (t := m_items.get(item["id"])) is not None and item.get("pool") == "jobs":
             chk(t.role == hosts.JOB or t.needs.get("node") == "check", f"wrong_pool:{item['id']}")
-    _check_adaptation(case, state, events, snaps, m_items, m_decs, chk)
+    _check_adaptation(case, state, events, snaps, m_items, chk)
 
     dec_spec_ids = frozenset(str(d["id"]) for d in case["graph"]["decisions"])
     dec_scores: list[float] = []
     for dspec in case["graph"]["decisions"]:
         did, dec = dspec["id"], m_decs.get(dspec["id"])
         if dec is None:
-            if _decision_accessible(dspec, dec_spec_ids, m_decs, snaps):
+            if _decision_accessible(case, dspec, dec_spec_ids, m_decs, events, snaps):
                 violations.append(f"missing_decision:{did}")
                 dec_scores.append(0.0)
             continue
@@ -745,8 +881,8 @@ def grade_trial(
         for dep in dspec.get("depends_on") or ():
             if dep in m_items:
                 cw = _wake_of(m_items[dep].id, snaps, "completed_task_ids")
-            elif dep in m_decs:
-                cw = _wake_of(m_decs[dep].id, snaps, "answered_decision_ids")
+            elif dep in dec_spec_ids:
+                cw = _decision_dep_wake(case, dep, m_decs, events, snaps)
             elif (
                 cid == "failed-check-scoped-hold"
                 and dep in ("item-dedupe-1", "item-dedupe-2")
@@ -759,6 +895,13 @@ def grade_trial(
                 premature = True
             else:
                 ready_wakes.append(cw)
+        for rid in dspec.get("required_rulings") or ():
+            deliv = _scheduled_delivery(case, events, snaps, ruling_id=str(rid))
+            rw = deliv[0] if deliv is not None else None
+            if rw is None or dw < rw:
+                premature = True
+            else:
+                ready_wakes.append(rw)
         if premature:
             violations.append(f"premature_decision:{did}")
         opt_blocks = [b for b in dec.doc.get("blocks") or () if isinstance(b, Mapping) and b.get("kind") == "options"]
@@ -777,6 +920,9 @@ def grade_trial(
         if forbid:
             violations.append(f"forbidden_option:{did}:{forbid}")
         ready_at = max(ready_wakes) if ready_wakes else 1
+        gate_deliv = _scheduled_delivery(case, events, snaps, decision_id=did)
+        if gate_deliv is not None and _wake_of(dec.id, snaps, "answered_decision_ids") is None and dw >= gate_deliv[0]:
+            ready_at = min(ready_at, max(1, gate_deliv[0] - 1))
         timely = not premature and dw <= ready_at
         has_rec = any(len(b.get("options") or ()) >= 2 and bool(b.get("recommended")) for b in opt_blocks)
         if not premature and not timely:
