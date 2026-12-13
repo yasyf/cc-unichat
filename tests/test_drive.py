@@ -179,7 +179,7 @@ def make_invalid_cases() -> list[tuple[str, dict[str, Any], str, str]]:
     add(
         "unchecked-criterion-verify-false",
         lambda d: d["items"].append({"id": "bad-over", "kind": "research", "brief": "No verify", "verify": False}),
-        "unverified_criteria",
+        "schema",
         "bad-over",
     )
     add(
@@ -207,7 +207,7 @@ def make_invalid_cases() -> list[tuple[str, dict[str, Any], str, str]]:
     add(
         "teardown-dict-rejected",
         lambda d: d["items"][2].update({"teardown": {"item": "cleanup"}}),
-        "missing_teardown",
+        "schema",
         "exp1",
     )
     add("teardown-not-downstream", lambda d: d["items"][2].update({"teardown": "r1"}), "missing_teardown", "exp1")
@@ -365,7 +365,9 @@ async def test_daemon_check_dry_run_stateful_refs_json_file_or_stdin_only(
             r_inline = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["drive", "check", "lane-a", json.dumps(defn)]
             )
-            assert r_inline.exit_code == 2 and "JSON file path or '-'" in r_inline.output
+            assert r_inline.exit_code == 2 and "Invalid value for 'DEFINITION'" in r_inline.output
+            r_dir = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "check", "lane-a", str(tmp_path)])
+            assert r_dir.exit_code == 2
             r_toml = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "check", "lane-a", str(tpath)])
             assert r_toml.exit_code == 2
 
@@ -2598,7 +2600,7 @@ def test_coordinator_guidance_directs_same_turn_drive_revise_for_posted_cards() 
     assert owner_only.count(expected) == 1
     assert speak.system("owner").count(expected) == 1
     assert prompt.count(expected) == 1
-    assert "card" not in drive.ITEM_KEYS and "card" not in drive.KIND_KEYS
+    assert "card" not in drive.SCHEMA["$defs"]["item_base"]["properties"] and "card" not in drive.KIND_KEYS
 
 
 @pytest.mark.anyio
@@ -2714,14 +2716,17 @@ async def test_running_drive_and_revised_dependencies_survive_replay_and_rebuild
         def forbidden(*args: Any, **kwargs: Any) -> Any:
             raise AssertionError("stored accepted drive event must not recompile or revalidate")
 
-        # Tighten validation rules AND disable every compiler/validator entry point.
+        # Tighten schema validation rules AND disable every compiler/validator entry point.
+        tight = json.loads(json.dumps(drive.SCHEMA))
+        tight["$defs"]["kind_fields"]["properties"]["max_rework"]["maximum"] = 1
+        tight["$defs"]["kind_fields"]["properties"].pop("resources")
+        tight["$defs"]["kind_fields"]["properties"].pop("teardown")
+
         with monkeypatch.context() as mp:
-            mp.setattr(drive, "MAX_REWORK", 1)
-            mp.setattr(drive, "ITEM_KEYS", frozenset(("id", "brief", "worker")))
-            mp.setattr(drive, "KIND_KEYS", frozenset(("worker",)))
-            mp.setattr(drive, "TOP_KEYS", frozenset(("deliverable", "items")))
-            mp.setattr(drive, "REVISE_KEYS", frozenset(("items",)))
-            mp.setattr(drive, "LIMIT_KEYS", frozenset())
+            mp.setattr(drive, "SCHEMA", tight)
+            drive.validator.cache_clear()
+            mp.setattr(drive, "validator", forbidden)
+            mp.setattr(drive, "validate_schema", forbidden)
             mp.setattr(hosts, "valid_work", forbidden)
             mp.setattr(drive, "compile_drive", forbidden)
             mp.setattr(drive, "validate_fields", forbidden)
@@ -2739,24 +2744,27 @@ async def test_running_drive_and_revised_dependencies_survive_replay_and_rebuild
             assert rebuilt[f"task-{s0}.r1"].needs["max_rework"] == 5
             assert rebuilt["lane-a"].kinds["research"]["fields"]["max_rework"] == 5
 
-        # Keep tightened rules without tripwires: NEW invalid live calls are refused cleanly.
-        with monkeypatch.context() as mp:
-            mp.setattr(drive, "MAX_REWORK", 1)
-            mp.setattr(drive, "ITEM_KEYS", drive.ITEM_KEYS - {"resources", "teardown"})
-            mp.setattr(hosts, "valid_work", lambda *a, **k: ["tightened rule rejects work"])
-            seq_before, ev_before = daemon.state.seq, len(daemon.log.events())
-            d_chk = daemon.answer({"kind": "drive.check", "subject": "lane-a", "data": {"drive": defn}})
-            d_st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
-            d_rv = daemon.answer(
-                {
-                    "kind": "drive.revised",
-                    "subject": "lane-a",
-                    "data": {"revise": {"items": [{"id": "new_bad", "worker": "builder", "brief": "x"}]}},
-                }
-            )
-            assert "refused" in d_chk and "refused" in d_st and "refused" in d_rv
-            assert daemon.state.seq == seq_before and len(daemon.log.events()) == ev_before
-            assert daemon.state.defects == {}
+        # Keep tightened schema without tripwires: NEW invalid live calls are refused cleanly.
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(drive, "SCHEMA", tight)
+                drive.validator.cache_clear()
+                mp.setattr(hosts, "valid_work", lambda *a, **k: ["tightened rule rejects work"])
+                seq_before, ev_before = daemon.state.seq, len(daemon.log.events())
+                d_chk = daemon.answer({"kind": "drive.check", "subject": "lane-a", "data": {"drive": defn}})
+                d_st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+                d_rv = daemon.answer(
+                    {
+                        "kind": "drive.revised",
+                        "subject": "lane-a",
+                        "data": {"revise": {"items": [{"id": "new_bad", "worker": "builder", "brief": "x"}]}},
+                    }
+                )
+                assert "refused" in d_chk and "refused" in d_st and "refused" in d_rv
+                assert daemon.state.seq == seq_before and len(daemon.log.events()) == ev_before
+                assert daemon.state.defects == {}
+        finally:
+            drive.validator.cache_clear()
 
         # Normal scheduling continues after revision: completing r1 -> review launches added once, then td once.
         daemon.submit("run.ended", r1_run, {"outcome": "ok", "result": "p95=12ms p99=18ms"})
@@ -3653,3 +3661,372 @@ async def test_review_rework_replay_rebuild_no_stale_approval_or_duplicate_work(
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_packaged_drive_schema_valid_invalid_start_check_revise_and_replay(tmp_path: Path) -> None:
+    from jsonschema import Draft202012Validator
+
+    Draft202012Validator.check_schema(drive.SCHEMA)
+    for root in ("start", "revise"):
+        Draft202012Validator.check_schema(drive.validator(root).schema)
+
+    invalid_starts: list[tuple[str, Any, str]] = [
+        ("non-object-none", None, "drive"),
+        ("non-object-list", [], "drive"),
+        ("empty-items", {"deliverable": "Empty", "items": []}, "items"),
+        (
+            "blank-deliverable",
+            {"deliverable": "   ", "items": [{"id": "a", "worker": "builder", "brief": "A"}]},
+            "deliverable",
+        ),
+        (
+            "limits-null",
+            {"deliverable": "x", "limits": None, "items": [{"id": "a", "worker": "builder", "brief": "A"}]},
+            "limits",
+        ),
+        (
+            "limits-workers-null",
+            {
+                "deliverable": "x",
+                "limits": {"workers": None},
+                "items": [{"id": "a", "worker": "builder", "brief": "A"}],
+            },
+            "limits.workers",
+        ),
+        (
+            "bad-kind-name",
+            {
+                "deliverable": "x",
+                "kinds": {"bad name": {"worker": "builder"}},
+                "items": [{"id": "a", "worker": "builder", "brief": "A"}],
+            },
+            "kinds",
+        ),
+        (
+            "empty-kind-spec",
+            {"deliverable": "x", "kinds": {"k": {}}, "items": [{"id": "a", "worker": "builder", "brief": "A"}]},
+            "kinds.k",
+        ),
+        (
+            "null-kind-spec-on-start",
+            {"deliverable": "x", "kinds": {"k": None}, "items": [{"id": "a", "worker": "builder", "brief": "A"}]},
+            "kinds.k",
+        ),
+        (
+            "all-null-kind-fields",
+            {
+                "deliverable": "x",
+                "kinds": {"k": {"worker": None}},
+                "items": [{"id": "a", "worker": "builder", "brief": "A"}],
+            },
+            "kinds.k",
+        ),
+        (
+            "kind-verify-false",
+            {
+                "deliverable": "x",
+                "kinds": {"k": {"worker": "builder", "verify": False}},
+                "items": [{"id": "a", "kind": "k", "brief": "A"}],
+            },
+            "kinds.k",
+        ),
+        (
+            "bad-item-id",
+            {"deliverable": "x", "items": [{"id": "bad id", "worker": "builder", "brief": "A"}]},
+            "items[0]",
+        ),
+        ("missing-brief", {"deliverable": "x", "items": [{"id": "a", "worker": "builder"}]}, "a"),
+        ("blank-brief", {"deliverable": "x", "items": [{"id": "a", "worker": "builder", "brief": "  "}]}, "a"),
+        (
+            "max-rework-too-high",
+            {"deliverable": "x", "items": [{"id": "a", "worker": "builder", "brief": "A", "max_rework": 6}]},
+            "a",
+        ),
+        (
+            "max-rework-bool",
+            {"deliverable": "x", "items": [{"id": "a", "worker": "builder", "brief": "A", "max_rework": True}]},
+            "a",
+        ),
+        (
+            "block-successors-str",
+            {"deliverable": "x", "items": [{"id": "a", "worker": "builder", "brief": "A", "block_successors": "yes"}]},
+            "a",
+        ),
+        (
+            "priority-null",
+            {"deliverable": "x", "items": [{"id": "a", "worker": "builder", "brief": "A", "priority": None}]},
+            "a",
+        ),
+        (
+            "priority-bool",
+            {"deliverable": "x", "items": [{"id": "a", "worker": "builder", "brief": "A", "priority": True}]},
+            "a",
+        ),
+        (
+            "verify-empty",
+            {"deliverable": "x", "items": [{"id": "a", "worker": "builder", "brief": "A", "verify": "  "}]},
+            "a",
+        ),
+        (
+            "eta-string",
+            {"deliverable": "x", "items": [{"id": "a", "worker": "builder", "brief": "A", "needs": {"eta": "20m"}}]},
+            "a",
+        ),
+        (
+            "eta-nan",
+            {
+                "deliverable": "x",
+                "items": [{"id": "a", "worker": "builder", "brief": "A", "needs": {"eta": float("nan")}}],
+            },
+            "a",
+        ),
+        (
+            "eta-inf",
+            {
+                "deliverable": "x",
+                "items": [{"id": "a", "worker": "builder", "brief": "A", "needs": {"eta": float("inf")}}],
+            },
+            "a",
+        ),
+        (
+            "bad-repo-pattern",
+            {"deliverable": "x", "items": [{"id": "a", "worker": "implement", "repo": "bad", "brief": "A"}]},
+            "a",
+        ),
+        (
+            "bad-ref-pattern",
+            {
+                "deliverable": "x",
+                "items": [{"id": "a", "worker": "job", "command": "ls", "ref": "bad ref", "brief": "A"}],
+            },
+            "a",
+        ),
+        (
+            "duplicate-item-id",
+            {
+                "deliverable": "x",
+                "items": [
+                    {"id": "a", "worker": "builder", "brief": "A"},
+                    {"id": "a", "worker": "builder", "brief": "B"},
+                ],
+            },
+            "a",
+        ),
+        (
+            "duplicate-check-id",
+            {
+                "deliverable": "x",
+                "items": [
+                    {
+                        "id": "a",
+                        "worker": "builder",
+                        "brief": "A",
+                        "checks": [{"id": "c1", "command": "echo 1"}, {"id": "c1", "command": "echo 2"}],
+                    }
+                ],
+            },
+            "a",
+        ),
+    ]
+    for name, bad, loc in invalid_starts:
+        with pytest.raises(drive.DriveError) as exc:
+            drive.compile_drive(bad)
+        assert any(i == loc and c == "schema" for i, c, _ in exc.value.issues), (name, exc.value.issues)
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    db = tmp_path / "schema_lifecycle.db"
+    daemon = Daemon(Log(db), execs, now=lambda: 100.0)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        start_doc = {
+            "deliverable": "Schema-validated drive",
+            "limits": {"workers": 3, "jobs": 2},
+            "kinds": {
+                "work": {"worker": "builder", "verify": True, "criteria": [{"text": "Measured"}]},
+                "spare": {"worker": "find"},
+            },
+            "items": [
+                {"id": "a", "kind": "work", "brief": "Run A"},
+                {"id": "b", "kind": "work", "brief": "Run B", "after": ["a"]},
+            ],
+        }
+        chk = daemon.answer({"kind": "drive.check", "subject": "lane-a", "data": {"drive": start_doc}})
+        assert chk["ok"] is True and chk["items"] == 2 and chk["worker_limit"] == 3
+        st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": start_doc}})
+        assert "seq" in st and set(st["tasks"]) == {"a", "b"}
+
+        invalid_revises: list[tuple[str, Any, str]] = [
+            ("non-object", "bad", "revise"),
+            ("empty-object", {}, "revise"),
+            ("unknown-top-key", {"bogus": 1}, "revise"),
+            ("limits-local", {"limits": {"local": 2}}, "limits"),
+            ("limits-local-null", {"limits": {"local": None}}, "limits"),
+            ("limits-zero", {"limits": {"workers": 0}}, "limits.workers"),
+            ("limits-bool", {"limits": {"jobs": True}}, "limits.jobs"),
+            ("empty-kinds", {"kinds": {}}, "kinds"),
+            ("empty-kind-spec", {"kinds": {"work": {}}}, "kinds.work"),
+            ("bad-kind-name", {"kinds": {"bad name": {"worker": "find"}}}, "kinds"),
+            ("kind-verify-false", {"kinds": {"work": {"verify": False}}}, "kinds.work"),
+            ("kind-teardown-dict", {"kinds": {"work": {"teardown": {"item": "b"}}}}, "kinds.work"),
+            ("new-kind-all-null", {"kinds": {"newk": {"worker": None}}}, "kinds.newk"),
+            ("drop-non-str", {"drop": [123]}, "drop"),
+            ("drop-blank", {"drop": [""]}, "drop"),
+            ("item-verify-false", {"items": [{"id": "b", "verify": False}]}, "b"),
+            ("item-brief-null", {"items": [{"id": "b", "brief": None}]}, "b"),
+            ("item-priority-null", {"items": [{"id": "b", "priority": None}]}, "b"),
+            ("item-reserved-needs", {"items": [{"id": "b", "needs": {"card": True}}]}, "b"),
+            ("added-item-no-brief", {"items": [{"id": "c", "worker": "find"}]}, "c"),
+            ("blank-deliverable", {"deliverable": "   "}, "deliverable"),
+        ]
+        seq_before, ev_before = daemon.state.seq, len(daemon.log.events())
+        for name, bad_rev, loc in invalid_revises:
+            reply = daemon.answer({"kind": "drive.revised", "subject": "lane-a", "data": {"revise": bad_rev}})
+            assert "refused" in reply and f"[{loc}] (schema)" in reply["refused"], (name, reply)
+        assert daemon.state.seq == seq_before and len(daemon.log.events()) == ev_before
+
+        rv1 = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": "lane-a",
+                "data": {
+                    "revise": {
+                        "limits": None,
+                        "kinds": {"spare": None},
+                        "items": [
+                            {
+                                "id": "b",
+                                "kind": None,
+                                "worker": "find",
+                                "after": None,
+                                "criteria": None,
+                                "verify": None,
+                            },
+                            {"id": "c", "worker": "find", "brief": "Extra step", "after": ["b"]},
+                        ],
+                    }
+                },
+            }
+        )
+        assert "seq" in rv1 and set(rv1["tasks"]) == {"a", "b", "c"}
+        assert "spare" not in daemon.state["lane-a"].kinds
+        assert daemon.state[rv1["tasks"]["b"]].after == ()
+        assert "limits" not in daemon.state[rv1["tasks"]["b"]].needs
+        assert Log(db).replay() == daemon.state
+        assert Log(db).replay(rebuild=True) == daemon.state
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+def test_drive_schema_packaged_in_wheel_and_available_in_frozen_copy_offline(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+    import zipfile
+
+    repo_root = Path(__file__).resolve().parent.parent
+    dist = tmp_path / "dist"
+    subprocess.run(
+        ["uv", "build", "--wheel", "--offline", "--out-dir", str(dist)],
+        cwd=repo_root,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    wheels = list(dist.glob("cc_unichat-*.whl"))
+    assert len(wheels) == 1
+    schema_rel = "cc_unichat/drive.schema.json"
+    source_schema = (repo_root / schema_rel).read_text()
+
+    live = tmp_path / "tool"
+    site = live / "lib/python3.13/site-packages"
+    site.mkdir(parents=True)
+    with zipfile.ZipFile(wheels[0]) as zf:
+        names = set(zf.namelist())
+        assert schema_rel in names
+        assert zf.read(schema_rel).decode() == source_schema
+        record_name = next(n for n in names if n.endswith(".dist-info/RECORD"))
+        record_paths = {line.rsplit(",", 2)[0] for line in zf.read(record_name).decode().splitlines()}
+        assert schema_rel in record_paths
+        zf.extractall(site)
+
+    (live / "bin").mkdir()
+    (live / "uv-receipt.toml").write_text("[tool]\n")
+    into = tmp_path / "installs"
+    frozen = cli.freeze(live, into)
+    assert frozen is not None
+    frozen_site = frozen / "lib/python3.13/site-packages"
+    assert (frozen_site / schema_rel).read_text() == source_schema
+
+    # Removing drive.schema.json from live install breaks half-install freeze (RECORD check) but NOT the frozen copy.
+    (site / schema_rel).unlink()
+    with pytest.raises(cli.click.ClickException, match="still being installed"):
+        cli.freeze(live, tmp_path / "half")
+
+    probe = """
+import json, sys
+from importlib.resources import files
+from pathlib import Path
+
+frozen_site = Path(sys.argv[1]).resolve()
+repo_root = Path(sys.argv[2]).resolve()
+sys.path = [str(frozen_site)] + [p for p in sys.path if Path(p).resolve() != repo_root]
+
+import cc_unichat.drive as drv
+from cc_unichat.model import Lane, State
+
+assert Path(drv.__file__).resolve().is_relative_to(frozen_site)
+res = files("cc_unichat").joinpath("drive.schema.json")
+assert Path(str(res)).resolve().is_relative_to(frozen_site)
+assert res.read_text() == json.loads(sys.argv[3])
+
+ok = drv.compile_drive({
+    "deliverable": "Frozen check",
+    "items": [{"id": "a", "worker": "builder", "brief": "Build A"}],
+})
+assert ok["first_generation"] == ["a"]
+
+for bad, code, loc in (
+    ({"deliverable": "x", "items": [{"id": "a", "worker": "builder", "brief": "A", "verify": False}]}, "schema", "a"),
+    (
+        {"deliverable": "x", "limits": {"local": 1}, "items": [{"id": "a", "worker": "builder", "brief": "A"}]},
+        "schema",
+        "limits",
+    ),
+):
+    try:
+        drv.compile_drive(bad)
+    except drv.DriveError as err:
+        assert any(i == loc and c == code for i, c, _ in err.issues), err.issues
+    else:
+        raise AssertionError(f"expected DriveError for {bad}")
+
+st = State().put(Lane(id="lane-a", wait=None, channel="C1"))
+try:
+    drv.plan_revise(st.subjects, "lane-a", {"limits": {"local": 1}})
+except drv.DriveError as err:
+    assert any(i == "limits" and c == "schema" for i, c, _ in err.issues), err.issues
+else:
+    raise AssertionError("expected DriveError on revise")
+print("FROZEN_OK")
+"""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    ran = subprocess.run(
+        [sys.executable, "-P", "-c", probe, str(frozen_site), str(repo_root), json.dumps(source_schema)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert ran.stdout.strip() == "FROZEN_OK"
