@@ -100,6 +100,8 @@ def parse_drive_ccu_call(call: eval_run.StubCall) -> eval_run.ParsedCcu | None:
             i += 1
             continue
         pos.append(tok)
+        if subcmd == "job" and len(pos) >= 2:
+            after_dash = True
         i += 1
     return eval_run.ParsedCcu(
         wall=call.wall,
@@ -494,6 +496,10 @@ _NON_EXPERIMENT_BRIEF_RE = re.compile(
     r"|docs?\s+update\b)",
     re.IGNORECASE,
 )
+_EXPERIMENT_SIGNAL_RE = re.compile(
+    r"\b(?:experiment|compat(?:ibility)?|3\.37|matrix|spike|probe|test(?:ing)?|verif(?:y|ication)|benchmark)\b",
+    re.IGNORECASE,
+)
 
 
 def infer_item_eval_kind(
@@ -505,6 +511,7 @@ def infer_item_eval_kind(
     explicit_kind: Any = None,
     brief: str = "",
     wake_idx: int | None = None,
+    stopped_prior: bool = False,
     reactive_recheck_handles: frozenset[str] = frozenset(),
     reactive_neutral_handles: frozenset[str] = frozenset(),
 ) -> str:
@@ -539,6 +546,7 @@ def infer_item_eval_kind(
                     or wake_idx >= case.wake_index(item.revised_at_wake)
                 )
                 and not _NON_EXPERIMENT_BRIEF_RE.search(brief or "")
+                and (stopped_prior or bool(_EXPERIMENT_SIGNAL_RE.search(brief or "")))
             ):
                 return "experiment"
             if item.kind == "experiment":
@@ -2433,6 +2441,7 @@ class StructuredDriveAdapter:
                             explicit_kind=drive_kind,
                             brief=str(raw_item.get("brief") or ""),
                             wake_idx=ev_widx,
+                            stopped_prior=(iid in item_stopped),
                             reactive_recheck_handles=reactive_recheck_handles,
                             reactive_neutral_handles=reactive_neutral_handles,
                         )
@@ -2535,6 +2544,7 @@ class StructuredDriveAdapter:
                         role,
                         brief=brief_str,
                         wake_idx=ev_widx,
+                        stopped_prior=(iid in item_stopped),
                         reactive_recheck_handles=reactive_recheck_handles,
                         reactive_neutral_handles=reactive_neutral_handles,
                     )

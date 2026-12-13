@@ -1586,6 +1586,12 @@ def run_scripted_drive_offline(
                     else None
                 )
             )
+            has_stopped_prior = any(
+                other.id != t.id
+                and other.outcome == "stopped"
+                and task_to_item.get(other.id) == iid
+                for other in state.of(Task)
+            )
             live_kind = infer_item_eval_kind(
                 case,
                 iid,
@@ -1593,6 +1599,7 @@ def run_scripted_drive_offline(
                 explicit_kind=drive_kind,
                 brief=t.brief,
                 wake_idx=current_wake_idx or None,
+                stopped_prior=has_stopped_prior,
                 reactive_recheck_handles=reactive_recheck_handles,
                 reactive_neutral_handles=reactive_neutral_handles,
             )
