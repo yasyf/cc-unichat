@@ -6421,3 +6421,223 @@ async def test_drive_revise_preserves_dynamic_yield_waits_and_compares_declared_
         if d.timer:
             d.timer.cancel()
         d.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_pending_check_and_review_removal_honored_on_final_failure_and_unblocks_successors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    db = tmp_path / "pending_fail.db"
+    d = Daemon(Log(db), execs, now=lambda: 200.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 20, "job_caps": 20})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        defn = {
+            "deliverable": "Honor accepted pending edits before obsolete gates reject",
+            "items": [
+                {
+                    "id": "rm_chk",
+                    "worker": "builder",
+                    "brief": "Remove check at max_rework=0",
+                    "checks": [{"id": "c1", "command": "false"}],
+                    "max_rework": 0,
+                    "teardown": "td_chk",
+                },
+                {"id": "succ_chk", "worker": "rote", "brief": "After rm_chk", "after": ["rm_chk"]},
+                {"id": "td_chk", "worker": "operator", "brief": "Teardown rm_chk", "after": ["rm_chk"]},
+                {
+                    "id": "rm_rev",
+                    "worker": "builder",
+                    "brief": "Remove review at max_rework=0",
+                    "criteria": [{"text": "Check passes", "check": "c1"}, {"text": "Review passes"}],
+                    "checks": [{"id": "c1", "command": "true"}],
+                    "verify": True,
+                    "max_rework": 0,
+                },
+                {"id": "succ_rev", "worker": "rote", "brief": "After rm_rev", "after": ["rm_rev"]},
+                {
+                    "id": "rm_rev_only",
+                    "worker": "builder",
+                    "brief": "Remove standalone review on crash at max_rework=0",
+                    "verify": True,
+                    "max_rework": 0,
+                },
+                {"id": "succ_rev_only", "worker": "rote", "brief": "After rm_rev_only", "after": ["rm_rev_only"]},
+                {
+                    "id": "rep_chk",
+                    "worker": "builder",
+                    "brief": "Replace check c1->c2 at max_rework=0",
+                    "checks": [{"id": "c1", "command": "false"}],
+                    "max_rework": 0,
+                },
+                {"id": "succ_rep", "worker": "rote", "brief": "After rep_chk", "after": ["rep_chk"]},
+                {
+                    "id": "mod_chk",
+                    "worker": "builder",
+                    "brief": "Modify check command at max_rework=0",
+                    "checks": [{"id": "c1", "command": "echo bad"}],
+                    "max_rework": 0,
+                },
+                {"id": "succ_mod", "worker": "rote", "brief": "After mod_chk", "after": ["mod_chk"]},
+                {
+                    "id": "keep_chk",
+                    "worker": "builder",
+                    "brief": "Unchanged c2 still rejects even when earlier c1 is removed in pending",
+                    "checks": [{"id": "c1", "command": "true"}, {"id": "c2", "command": "false"}],
+                    "max_rework": 0,
+                },
+                {"id": "succ_keep", "worker": "rote", "brief": "After keep_chk", "after": ["keep_chk"]},
+                {
+                    "id": "exhaust_chk",
+                    "worker": "builder",
+                    "brief": "Remove check on final rework round (max_rework=1)",
+                    "checks": [{"id": "c1", "command": "false"}],
+                    "max_rework": 1,
+                },
+                {"id": "succ_exh", "worker": "rote", "brief": "After exhaust_chk", "after": ["exhaust_chk"]},
+                {
+                    "id": "mid_rm",
+                    "worker": "builder",
+                    "brief": "Remove check with remaining rework does not burn rework",
+                    "checks": [{"id": "c1", "command": "false"}],
+                    "max_rework": 2,
+                },
+                {"id": "succ_mid", "worker": "rote", "brief": "After mid_rm", "after": ["mid_rm"]},
+            ],
+        }
+        st = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        assert "seq" in st, st
+        ask_id = st["ask"]
+        t = st["tasks"]
+
+        # Finish round-0 work on every item so checks/reviews are running.
+        for name in ("rm_chk", "rm_rev", "rm_rev_only", "rep_chk", "mod_chk", "keep_chk", "exhaust_chk", "mid_rm"):
+            d.submit("run.ended", live_run(d.state, t[name]), {"outcome": "ok", "result": f"{name} v0"})
+        # Advance rm_rev past c1 into running review, and keep_chk past c1 into running c2.
+        d.submit("run.ended", live_run(d.state, f"{t['rm_rev']}.check.c1"), {"outcome": "ok", "result": "c1 ok"})
+        d.submit("run.ended", live_run(d.state, f"{t['keep_chk']}.check.c1"), {"outcome": "ok", "result": "c1 ok"})
+        # Exhaust exhaust_chk's 1 allowed rework so round 1 is its final round (reworks == max_rework == 1).
+        d.submit("run.ended", live_run(d.state, f"{t['exhaust_chk']}.check.c1"), {"outcome": "failed", "result": "r0"})
+        d.submit("run.ended", live_run(d.state, t["exhaust_chk"]), {"outcome": "ok", "result": "exh v1"})
+        assert d.state[t["exhaust_chk"]].needs["reworks"] == 1
+
+        runs = {
+            "rm_chk": live_run(d.state, f"{t['rm_chk']}.check.c1"),
+            "rm_rev": live_run(d.state, f"{t['rm_rev']}.review"),
+            "rm_rev_only": live_run(d.state, f"{t['rm_rev_only']}.review"),
+            "rep_chk": live_run(d.state, f"{t['rep_chk']}.check.c1"),
+            "mod_chk": live_run(d.state, f"{t['mod_chk']}.check.c1"),
+            "keep_chk": live_run(d.state, f"{t['keep_chk']}.check.c2"),
+            "exhaust_chk": live_run(d.state, f"{t['exhaust_chk']}.check.c1"),
+            "mid_rm": live_run(d.state, f"{t['mid_rm']}.check.c1"),
+        }
+
+        # Apply accepted deferred revisions while checks/reviews are running!
+        rv = d.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {
+                    "revise": {
+                        "items": [
+                            {"id": "rm_chk", "checks": []},
+                            {"id": "rm_rev", "criteria": [{"text": "Check passes", "check": "c1"}], "verify": None},
+                            {"id": "rm_rev_only", "verify": None},
+                            {"id": "rep_chk", "checks": [{"id": "c2", "command": "true"}]},
+                            {"id": "mod_chk", "checks": [{"id": "c1", "command": "echo fixed"}]},
+                            {"id": "keep_chk", "checks": [{"id": "c2", "command": "false"}]},
+                            {"id": "exhaust_chk", "checks": []},
+                            {"id": "mid_rm", "checks": []},
+                        ]
+                    }
+                },
+            }
+        )
+        assert "seq" in rv, rv
+        for name in runs:
+            assert "pending" in d.state[t[name]].needs and d.state[runs[name]].open
+
+        # 1. rm_chk: removed check fails at max_rework=0 -> superseded, succ_chk & td_chk rewired to work and start!
+        d.submit("run.ended", runs["rm_chk"], {"outcome": "failed", "result": "obsolete check failed"})
+        assert d.state[f"{t['rm_chk']}.check.c1"].outcome == "superseded"
+        assert "pending" not in d.state[t["rm_chk"]].needs and "failures" not in d.state[t["rm_chk"]].needs
+        assert d.state[t["succ_chk"]].after == (t["rm_chk"],)
+        assert d.state[t["td_chk"]].after == (t["rm_chk"],)
+        assert d.state[t["td_chk"]].needs["always_after"] == [t["rm_chk"]]
+        assert any(r.about == t["succ_chk"] for r in d.state.live(Run))
+        assert any(r.about == t["td_chk"] for r in d.state.live(Run))
+
+        # 2. rm_rev: removed review returns fail verdict at max_rework=0 -> superseded, c1 stays ok, succ_rev starts!
+        d.submit("run.ended", runs["rm_rev"], {"outcome": "ok", "result": _verdict(False, "c2", "obsolete review")})
+        assert d.state[f"{t['rm_rev']}.review"].outcome == "superseded"
+        assert d.state[f"{t['rm_rev']}.check.c1"].outcome == "ok"
+        assert d.state[t["succ_rev"]].after == (f"{t['rm_rev']}.check.c1",)
+        assert any(r.about == t["succ_rev"] for r in d.state.live(Run))
+
+        # 3. rm_rev_only: removed standalone review crashes -> superseded, succ_rev_only rewired to work and starts!
+        d.submit("run.ended", runs["rm_rev_only"], {"outcome": "failed", "result": "reviewer crash"})
+        assert d.state[f"{t['rm_rev_only']}.review"].outcome == "superseded"
+        assert d.state[t["succ_rev_only"]].after == (t["rm_rev_only"],)
+        assert any(r.about == t["succ_rev_only"] for r in d.state.live(Run))
+
+        # 4. rep_chk: replaced check c1 fails at max_rework=0 -> c1 superseded, c2 runs, succ_rep waits for c2!
+        d.submit("run.ended", runs["rep_chk"], {"outcome": "failed", "result": "c1 bad"})
+        assert d.state[f"{t['rep_chk']}.check.c1"].outcome == "superseded"
+        assert d.state[f"{t['rep_chk']}.check.c2"].open
+        assert d.state[t["succ_rep"]].after == (f"{t['rep_chk']}.check.c2",)
+        assert not any(r.about == t["succ_rep"] for r in d.state.of(Run))
+        d.submit("run.ended", live_run(d.state, f"{t['rep_chk']}.check.c2"), {"outcome": "ok", "result": "c2 ok"})
+        assert any(r.about == t["succ_rep"] for r in d.state.live(Run))
+
+        # 5. mod_chk: modified check fails at max_rework=0 -> runs revised command; if revised also fails, rejects!
+        d.submit("run.ended", runs["mod_chk"], {"outcome": "failed", "result": "old cmd failed"})
+        assert d.state[f"{t['mod_chk']}.check.c1"].open
+        assert d.state[f"{t['mod_chk']}.check.c1"].needs["command"] == "echo fixed"
+        mod_r2 = live_run(d.state, f"{t['mod_chk']}.check.c1")
+        assert mod_r2 != runs["mod_chk"] and not any(r.about == t["succ_mod"] for r in d.state.of(Run))
+        d.submit("run.ended", mod_r2, {"outcome": "failed", "result": "revised cmd failed"})
+        assert d.state[f"{t['mod_chk']}.check.c1"].outcome == "rejected"
+        assert not any(r.about == t["succ_mod"] for r in d.state.of(Run))
+
+        # 6. keep_chk: UNCHANGED c2 fails at max_rework=0 despite pending removal of earlier c1 -> STILL rejects!
+        d.submit("run.ended", runs["keep_chk"], {"outcome": "failed", "result": "real c2 failure"})
+        assert d.state[f"{t['keep_chk']}.check.c2"].outcome == "rejected"
+        assert "pending" not in d.state[t["keep_chk"]].needs
+        assert not any(r.about == t["succ_keep"] for r in d.state.of(Run))
+
+        # 7. exhaust_chk: final rework failure with pending removal honors edit and starts succ_exh!
+        d.submit("run.ended", runs["exhaust_chk"], {"outcome": "failed", "result": "final obsolete fail"})
+        assert d.state[f"{t['exhaust_chk']}.check.c1"].outcome == "superseded"
+        assert d.state[t["succ_exh"]].after == (t["exhaust_chk"],)
+        assert any(r.about == t["succ_exh"] for r in d.state.live(Run))
+
+        # 8. mid_rm: removed check with remaining rework supersedes cleanly without burning a rework!
+        d.submit("run.ended", runs["mid_rm"], {"outcome": "failed", "result": "obsolete mid fail"})
+        assert d.state[f"{t['mid_rm']}.check.c1"].outcome == "superseded"
+        assert d.state[t["mid_rm"]].needs["reworks"] == 0 and not d.state[t["mid_rm"]].open
+        assert d.state[t["succ_mid"]].after == (t["mid_rm"],)
+        assert any(r.about == t["succ_mid"] for r in d.state.live(Run))
+
+        assert d.state.defects == {}
+        assert dangling(d.state) == [] and stalled(d.state) == []
+
+        def forbidden(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("replay must not recompile stored drive plans")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(drive, "compile_drive", forbidden)
+            mp.setattr(drive, "plan_revise", forbidden)
+            assert Log(db).replay() == d.state
+            assert Log(db).replay(rebuild=True) == d.state
+    finally:
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
