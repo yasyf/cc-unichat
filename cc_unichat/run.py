@@ -38,10 +38,10 @@ from .speak import ROLES, flat, prefix, system, told, worker_rules
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
-KEYS: dict[str, float] = {}
+KEYS, MISSED, MISSING = dict[str, float](), dict[str, int](), dict[str, dict[str, str]]()
 RENEWING: dict[str, asyncio.Task[None]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
-RENEW, RENEW_TIMEOUT, MISSING_RETRY = PROFILES["hosts"]["renew_before"], 120.0, 300.0
+RENEW, RENEW_TIMEOUT, MISSING_RETRY, MISSING_TRIES = PROFILES["hosts"]["renew_before"], 120.0, 300.0, 3
 REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset({"tokens", "dollars", "session", "offset"})
@@ -498,9 +498,13 @@ def box_script(command: str, ref: str | None = None, repo: str | None = None) ->
     return f"{at} && {fetch} && {command}"
 
 
+def push_keys(machine: str, only: list[str] | None) -> list[str]:
+    return remote("keys", "push", *(["--only", ",".join(only)] if only else []), machine)
+
+
 async def keyed(machine: str, only: list[str] | None = None) -> None:
     if only != []:
-        said = await output(*remote("keys", "push", *(["--only", ",".join(only)] if only else []), machine))
+        said = await output(*push_keys(machine, only))
         try:
             pushed(machine, said)
         except Exception:
@@ -691,7 +695,7 @@ async def start_job(
             head = {"type": "ccu.start", "driver": BOX, "host": c["machine"], "workspace": c["workspace"], "step": step}
         if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
-            await keyed(head["host"], PROFILES["hosts"].get("box_keys"))
+            await keyed(head["host"], scope(head))
         script = box_script(cmd, ref=ref, repo=task.repo)
         argv = [*remote("step", "--id", head["step"], head["host"]), "--", "python3", "-c", JOB_PY, script]
         pid = detach(argv, stream, b"", gate)
@@ -700,6 +704,7 @@ async def start_job(
             await output(*remote("destroy", head["workspace"]))
         return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
+    extra |= {"keys_missing": gone} if (gone := MISSING.get(head["host"])) else {}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"]} | extra
 
 
@@ -834,6 +839,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         outcome = "lost" if found or head.get("workspace") in prior_ws else "unstarted"
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
+    extra |= {"keys_missing": gone} if (gone := MISSING.get(head["host"])) else {}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
 
 
@@ -1174,32 +1180,42 @@ class Host:
 def pushed(host: str, said: bytes) -> None:
     reply, soon = json.loads(said or b"{}") or {}, time.time() + RENEW
     expiry = datetime.fromisoformat(at).timestamp() if (at := reply.get("expires")) else math.inf
-    KEYS[host] = max(min(expiry, soon + MISSING_RETRY if reply.get("missing") else math.inf), soon + 60)
+    missing = MISSING[host] = {str(k): str(v)[:300] for k, v in (reply.get("missing") or {}).items()}
+    tries = MISSED[host] = MISSED.get(host, 0) + 1 if missing else 0
+    retry = soon + MISSING_RETRY if missing and tries <= MISSING_TRIES else math.inf
+    if missing:
+        again = "again in 5 minutes" if retry < math.inf else f"no more after {tries} pushes, only at its next renewal"
+        print(f"ccu: warning: {host} lacks keys, pushing {again}: {'; '.join(missing.values())}", file=sys.stderr)
+    KEYS[host] = max(min(expiry, retry), soon + 60)
 
 
-async def renewing(host: str) -> None:
+async def renewing(host: str, only: list[str] | None) -> None:
     try:
-        pushed(host, await asyncio.wait_for(output(*remote("keys", "push", host)), RENEW_TIMEOUT))
+        pushed(host, await asyncio.wait_for(output(*push_keys(host, only)), RENEW_TIMEOUT))
     except Exception:
         KEYS[host] = time.time() + RENEW + 60
 
 
-def renew(host: str | None) -> asyncio.Task[None] | None:
-    if not host or host in RENEWING or KEYS.get(host, 0.0) - time.time() > RENEW:
+def scope(head: Mapping[str, Any]) -> list[str] | None:
+    return PROFILES["hosts"].get("box_keys") if head.get("driver") == BOX else None
+
+
+def renew(host: str | None, only: list[str] | None = None) -> asyncio.Task[None] | None:
+    if not host or only == [] or host in RENEWING or KEYS.get(host, 0.0) - time.time() > RENEW:
         return None
     KEYS[host] = time.time() + RENEW + 60
-    task = RENEWING[host] = asyncio.create_task(renewing(host))
+    task = RENEWING[host] = asyncio.create_task(renewing(host, only))
     task.add_done_callback(lambda t: RENEWING.pop(host, None) if RENEWING.get(host) is t else None)
     return task
 
 
 class BoxHost(Host):
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
-        renew(info[0].get("host") or run.host)
+        renew(info[0].get("host") or run.host, scope(info[0]))
         return await super().probe(run, stream, info, id, state)
 
     async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome:
-        renew(info[0].get("host") or run.host)
+        renew(info[0].get("host") or run.host, scope(info[0]))
         return await super().follow(run, stream, info, offset, state)
 
     async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
