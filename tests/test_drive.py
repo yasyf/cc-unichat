@@ -2095,6 +2095,43 @@ def test_review_118032_reject_referencing_dropped_item_same_later_revise_and_ord
     assert err_d2 and "dropped" in err_d2
 
 
+def test_revise_refuses_a_new_item_after_an_item_that_already_failed() -> None:
+    story = setup_lane_story()
+    story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Deduped rows published",
+            "items": [
+                {
+                    "id": "dedupe",
+                    "worker": "builder",
+                    "brief": "Remove duplicate rows",
+                    "criteria": [{"text": "No duplicate rows remain", "check": "dupes"}],
+                    "checks": [{"id": "dupes", "command": "python count_dupes.py"}],
+                    "max_rework": 0,
+                },
+                {"id": "count", "worker": "job", "command": "python count_dupes.py", "brief": "Count duplicates"},
+                {"id": "publish", "worker": "builder", "brief": "Publish the table", "after": ["dedupe"]},
+            ],
+        },
+    )
+    s = story.state.seq
+    dedupe, check, count = f"task-{s}.dedupe", f"task-{s}.dedupe.check.dupes", f"task-{s}.count"
+    story("run.ended", live_run(story.state, count), outcome="failed", result="3 duplicate rows")
+    story("run.ended", live_run(story.state, dedupe), outcome="ok", result="done")
+    story("run.ended", live_run(story.state, check), outcome="failed", result="3 duplicate rows")
+    assert (story.state[check].outcome, story.state[count].outcome) == ("rejected", "failed")
+
+    fix = {"id": "dedupe-fix", "worker": "builder", "brief": "Fix the dedupe key"}
+    for dep, gate, outcome in (("dedupe", check, "rejected"), ("count", count, "failed")):
+        why = refuse_revise(story.state, "lane-a", {"items": [fix | {"after": [dep]}]})
+        assert f"{gate} already closed {outcome}, so 'dedupe-fix' after it would never run" in (why or "")
+
+    effects = story("drive.revised", "lane-a", revise={"items": [fix, {"id": "publish", "after": ["dedupe-fix"]}]})
+    assert [e.data["about"] for e in effects if e.kind == "run.start"] == [f"task-{s}.dedupe-fix"]
+
+
 def test_review_118032_preserve_teardown_of_failed_resource_owner_direct_and_transitive(tmp_path: Path) -> None:
     db = tmp_path / "td_failed.db"
     log, state = Log(db), State()
