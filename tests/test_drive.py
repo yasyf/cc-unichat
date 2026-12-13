@@ -4376,7 +4376,7 @@ cat "$FAKE_STREAM"
     assert "Docs repo review rule." in sys0
     assert Path((capture / "rev-r0.cwd").read_text().strip()).name == "docs"
     assert (capture / "rev-r0.marker").read_text().strip() == "docs-main-latest"
-    assert sorted((capture / "rev-r0.siblings").read_text().split()) == ["docs", "mono"]
+    assert (capture / "rev-r0.siblings").read_text().split() == ["docs"]
     p0 = stdin0["projection"]
     assert "Verify exact revision and diff" in p0["subject"]["brief"]
     assert "json:ccu-verdict" in p0["subject"]["brief"]

@@ -648,16 +648,18 @@ async def checkout(id: str, clone: Path, name: str, ref: str | None = None) -> P
     return tree
 
 
-async def checkouts(id: str, repo_name: str | None = None, ref: str | None = None) -> list[Path]:
-    ordered = sorted((r for r in REPOS.values() if r.clone), key=lambda r: r.name != repo_name)
-    return [await checkout(id, r.clone, r.name, ref if r.name == repo_name else None) for r in ordered]
+def target_repo(profile: Mapping[str, Any], sub: Subject | None) -> tuple[str | None, str | None]:
+    if isinstance(sub, Task) and sub.repo:
+        return sub.repo, sub.needs.get("ref")
+    default = profile.get("repo")
+    return (default.strip(), None) if isinstance(default, str) and default.strip() else (None, None)
 
 
-async def cleanup_checkouts(id: str, gate: Path) -> None:
+async def cleanup_checkouts(id: str, gate: Path, clone: Path | None = None) -> None:
     if not gate.exists() and (made := HOME / "checkouts" / id).exists():
         shutil.rmtree(made)
-        for target in (r for r in REPOS.values() if r.clone):
-            await output("git", "-C", str(target.clone), "worktree", "prune")
+        for target in (clone,) if clone else (r.clone for r in REPOS.values() if r.clone):
+            await output("git", "-C", str(target), "worktree", "prune")
 
 
 async def claim_box(step: str, **extra: Any) -> dict[str, Any]:
@@ -722,7 +724,7 @@ async def start_job(
     stdin = ((wrun.result if wrun else work.why) or "").encode() if work is not None else b""
     if wrun and wrun.head and (task.repo or (kind != "local" and PROFILES["hosts"].get("box_checkout"))):
         ref = wrun.head
-    step = "ccu-" + id.replace(".", "-")
+    step, clone = "ccu-" + id.replace(".", "-"), None
     try:
         if kind == "local":
             trees: list[Path] = []
@@ -746,7 +748,7 @@ async def start_job(
     except Exception as error:
         if "workspace" in head:
             await output(*remote("destroy", head["workspace"]))
-        await cleanup_checkouts(id, gate)
+        await cleanup_checkouts(id, gate, clone)
         return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
     extra |= {"keys_missing": gone} if (gone := MISSING.get(head["host"])) else {}
@@ -768,6 +770,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     profile, read = PROFILES["role"][data["role"]], len(state[data["run"]].inbox)
     bound = lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
     found: tuple[str, dict[str, Any]] | None = None
+    clone: Path | None = None
     try:
         sub = state.subjects.get(data["about"])
         fresh = (node := sub.needs.get("node") if isinstance(sub, Task) else None) == "review"
@@ -843,9 +846,12 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         resume = found["session"] if found and not found["step"] else resume
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
         argv, lead = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
-        want_trees = not sprite and profile.get("checkout") and not gate.exists()
-        repo_name, ref = (sub.repo, sub.needs.get("ref")) if isinstance(sub, Task) else (None, None)
-        trees = await checkouts(id, repo_name, ref) if want_trees else []
+        repo_name, ref = (None, None) if sprite else target_repo(profile, sub)
+        trees: list[Path] = []
+        if repo_name and not gate.exists():
+            if not (clone := repo(repo_name).clone):
+                raise RuntimeError(f"{repo_name} has no clone under [repos] in {HOME}/config.toml")
+            trees = [await checkout(id, clone, repo_name, ref)]
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
@@ -866,15 +872,14 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
-        roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
-        local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
-        rec = f"refs/heads/ccu/{id}" if node == "work" and trees and (not repo_name or repo(repo_name).clone) else None
+        local |= {v: str(trees[0]) for v, r in PROFILES["session"]["roots"].items() if trees and r == repo_name}
+        rec = f"refs/heads/ccu/{id}" if node == "work" and trees else None
         pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees, rec)
     except Exception as error:
         ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
         if "workspace" in head and head["workspace"] not in ws:
             await output(*remote("destroy", head["workspace"]))
-        await cleanup_checkouts(id, gate)
+        await cleanup_checkouts(id, gate, clone)
         outcome = "lost" if found or head.get("workspace") in ws else "unstarted"
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
