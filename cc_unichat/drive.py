@@ -575,15 +575,33 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
         else:
             patches[iid] = p
 
+    kd = {
+        k: c for k in (raw.get("kinds") or ()) if k in new_kinds and (c := walk(new_kinds[k])) != walk(ask.kinds.get(k))
+    }
+    kept_dep, swapped = {x.strip() for p in added for x in (p.get("after") or ())}, set()
+    if kd:
+        gate_item, work_item = {work_gate(w): i for i, w in live.items()}, {w.id: i for i, w in live.items()}
+        rep_targets = live.keys() | {p["id"] for p in added}
+        for t in (t for t in base_state.live(Task) if work_item.get(t.id) not in drop_set):
+            old_d = {gate_item.get(d, d) for d in t.after if d not in (t.needs.get("always_after") or ())}
+            p = patches.get(work_item.get(t.id, ""))
+            new_d = {x.strip() for x in (p["after"] or ())} if p and "after" in p else old_d
+            kept_dep |= new_d
+            swapped |= old_d - new_d if (new_d - old_d) & rep_targets else set()
+    free = started - patches.keys() - kept_dep
     existing = {i: w for i, w in by_item.items() if not w.needs.get("dropped") and i not in drop_set}
     merged_items: list[dict[str, Any]] = []
     for iid, w in live.items():
         if iid in drop_set:
             continue
+        spec, gate = dict(w.needs.get("spec") or {}), subjects.get(work_gate(w))
+        replaced = iid in swapped or (added and isinstance(gate, Task) and gate.outcome in DEAD)
+        if (kn := spec.get("kind")) in kd and iid in free and replaced:
+            spec = {k: v for k, v in (dict(ask.kinds.get(kn) or {}) | spec).items() if k != "kind" and v is not None}
         item = (
             {"id": iid, "brief": w.brief, "priority": w.priority}
             | {k: v for k, v in (("group", w.group), ("advances", w.advances), ("pick", w.pick)) if v}
-            | dict(w.needs.get("spec") or {})
+            | spec
             | dict(patches.get(iid) or ())
         )
         if (kn := item.get("kind")) in deleted_kinds:
@@ -644,9 +662,6 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
     if issues:
         raise DriveError(issues)
 
-    kd = {
-        k: c for k in (raw.get("kinds") or ()) if k in new_kinds and (c := walk(new_kinds[k])) != walk(ask.kinds.get(k))
-    }
     opt = {
         "deliverable": compiled["deliverable"] if compiled["deliverable"] != ask.deliverable else "",
         "drop": [by_item[iid].id for iid in drop_ids],

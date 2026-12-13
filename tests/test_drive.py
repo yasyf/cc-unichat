@@ -7818,3 +7818,121 @@ def test_structured_failed_reasons_exclude_passing_reasons_and_fail_closed() -> 
     assert story.state[wid].needs["failures"] == [
         {"id": "review", "kind": "review", "status": "failed", "detail": "c2: missing teardown regression test"}
     ]
+
+
+def test_revise_amending_kind_and_replacing_item_skips_review_for_replaced_only(tmp_path: Path) -> None:
+    db = tmp_path / "replace_kind.db"
+    log, state = Log(db), State()
+
+    def step(at: float, kind: str, subject: str, data: dict[str, Any]) -> list[Effect]:
+        nonlocal state
+        state, out = log.append(state, at, kind, subject, data)
+        return [e for _, e in out]
+
+    ok_v = json.dumps({"verdict": "pass", "reasons": ["solid grounded evidence"]})
+    fail_v = json.dumps({"verdict": "fail", "failed": ["criteria conflict on item"]})
+    step(1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+    step(2.0, "lane.configured", "lane-a", {"channel": "C1"})
+    step(
+        3.0,
+        "drive.started",
+        "lane-a",
+        {
+            "drive": {
+                "deliverable": "Skip redundant review on replaced item",
+                "kinds": {"report": {"worker": "research", "criteria": [{"text": "V1 criterion"}], "max_rework": 0}},
+                "items": [
+                    {"id": "a", "kind": "report", "brief": "Report A"},
+                    {"id": "b", "kind": "report", "brief": "Report B"},
+                    {"id": "p", "kind": "report", "brief": "Report P"},
+                    {"id": "leaf", "kind": "report", "brief": "Leaf report"},
+                    {"id": "hold", "worker": "research", "brief": "Hold downstream"},
+                    {"id": "drop_edge_src", "kind": "report", "brief": "Source of reading-order edge"},
+                    {
+                        "id": "drop_edge_dst",
+                        "worker": "research",
+                        "brief": "Drops edge only",
+                        "after": ["drop_edge_src", "hold"],
+                    },
+                    {"id": "dead_leaf", "kind": "report", "brief": "Rejected leaf"},
+                    {"id": "summary", "worker": "research", "brief": "Summarize", "after": ["a", "b", "p"]},
+                ],
+            }
+        },
+    )
+    s = state.seq
+    for iid in ("a", "b", "p", "leaf", "drop_edge_src", "dead_leaf"):
+        step(4.0, "run.ended", live_run(state, f"task-{s}.{iid}"), {"outcome": "ok", "result": f"draft {iid}"})
+    for iid, res in (
+        ("a", fail_v),
+        ("b", ok_v),
+        ("p", ok_v),
+        ("leaf", ok_v),
+        ("drop_edge_src", ok_v),
+        ("dead_leaf", fail_v),
+    ):
+        step(5.0, "run.ended", live_run(state, f"task-{s}.{iid}.review"), {"outcome": "ok", "result": res})
+    assert state[f"task-{s}.a.review"].outcome == "rejected"
+    assert state[f"task-{s}.dead_leaf.review"].outcome == "rejected"
+
+    plain_replace = drive.plan_revise(
+        state.subjects,
+        "lane-a",
+        {
+            "items": [
+                {"id": "a-fix", "kind": "report", "brief": "Redo A"},
+                {"id": "summary", "after": ["a-fix", "b", "p"]},
+            ]
+        },
+    )
+    assert [sp["id"] for sp in plain_replace["items"]] == ["summary", "a-fix"]
+
+    eff = step(
+        6.0,
+        "drive.revised",
+        "lane-a",
+        {
+            "revise": {
+                "kinds": {"report": {"criteria": [{"text": "V2 criterion"}]}},
+                "items": [
+                    {"id": "a-fix", "kind": "report", "brief": "Redo A"},
+                    {"id": "p-fix", "kind": "report", "brief": "Redo P"},
+                    {"id": "summary", "after": ["a-fix", "b", "p-fix"]},
+                    {"id": "drop_edge_dst", "after": ["hold"]},
+                ],
+            }
+        },
+    )
+    started_about = {e.data["about"] for e in eff if e.kind == "run.start"}
+    assert f"task-{s}.a.review" not in started_about and state[f"task-{s}.a.review"].outcome == "rejected"
+    assert f"task-{s}.p.review" not in started_about and state[f"task-{s}.p.review"].outcome == "ok"
+    assert (
+        f"task-{s}.dead_leaf.review" not in started_about and state[f"task-{s}.dead_leaf.review"].outcome == "rejected"
+    )
+    assert {f"task-{s}.b.review", f"task-{s}.leaf.review", f"task-{s}.drop_edge_src.review"} <= started_about
+    assert {f"task-{s}.a-fix", f"task-{s}.p-fix"} <= started_about
+    assert state[f"task-{s}.summary"].after == (
+        f"task-{s}.a-fix.review",
+        f"task-{s}.b.review",
+        f"task-{s}.p-fix.review",
+    )
+
+    eff2 = step(
+        7.0,
+        "drive.revised",
+        "lane-a",
+        {
+            "revise": {
+                "kinds": {"report": {"criteria": [{"text": "V3 criterion"}]}},
+                "items": [{"id": "extra", "worker": "find", "brief": "Later revise"}],
+            }
+        },
+    )
+    started2 = {e.data["about"] for e in eff2 if e.kind == "run.start"}
+    assert f"task-{s}.a.review" not in started2 and state[f"task-{s}.a.review"].outcome == "rejected"
+    assert f"task-{s}.p.review" not in started2 and state[f"task-{s}.p.review"].outcome == "ok"
+    assert f"task-{s}.dead_leaf.review" not in started2 and state[f"task-{s}.dead_leaf.review"].outcome == "rejected"
+    assert f"task-{s}.extra" in started2
+    assert dangling(state) == [] and stalled(state) == []
+    assert Log(db).replay(rebuild=True) == state
+    log.db.close()
