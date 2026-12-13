@@ -9,11 +9,11 @@ from dataclasses import replace
 from typing import Any
 
 from . import hosts, reduce
-from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, latest_run, parse_json, seq
+from .hosts import BOX, JOB, PROFILES, VALID_REF, VALID_REPO, gate_result, latest_run, parse_json, seq
 from .model import OWNER, Ask, Event, Lane, Run, State, Subject, Task, until
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n```", re.S)
+VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n[ \t]*```", re.S)
 TASK_ROLES = frozenset(r for r in PROFILES["role"] if r not in ("owner", "side"))
 FORBIDDEN_REV = frozenset({"owner", "side", "parent", JOB})
 TOP_KEYS = frozenset("deliverable items kinds limits".split())
@@ -94,59 +94,74 @@ def verifier_input(state: State, review_task: Task) -> dict[str, Any]:
     """Build isolated reviewer input: artifact, criteria, and check results only."""
     wid = review_task.needs.get("work") or ""
     work, last = state.subjects.get(wid), latest_run(state, wid)
-    raw: Any = last.result if last else None
-    if isinstance(raw, str) and (parsed := parse_json(raw)):
-        raw = parsed
-    art = raw
+    raw: Any = parse_json(s) or s if isinstance(s := last.result if last else None, str) else s
     if isinstance(raw, Mapping):
-        kept = {str(k): walk(v, FORBIDDEN_VERIFIER) for k, v in raw.items() if str(k) in ARTIFACT_KEYS}
-        art = kept or walk(raw, FORBIDDEN_VERIFIER)
-    chks = []
-    if isinstance(work, Task):
-        for c in reduce.child_nodes(state, work):
-            if c.needs.get("node") == "check":
-                r = latest_run(state, c.id)
-                chks.append(
-                    {"id": c.needs.get("check_id", c.id), "outcome": c.outcome, "result": r.result if r else c.why}
-                )
+        raw = {str(k): walk(v, FORBIDDEN_VERIFIER) for k, v in raw.items() if str(k) in ARTIFACT_KEYS} or walk(
+            raw, FORBIDDEN_VERIFIER
+        )
+    chks = [
+        {"id": c.needs.get("check_id", c.id), "outcome": c.outcome, "result": gate_result(state, c)}
+        for c in (reduce.child_nodes(state, work) if isinstance(work, Task) else ())
+        if c.needs.get("node") == "check"
+    ]
     fmt = {"passed": True, "criteria": {"<id>": {"passed": True, "evidence": "<concrete evidence>"}}}
     crit = walk(review_task.needs.get("criteria") or [], FORBIDDEN_VERIFIER)
-    return {"artifact": art, "criteria": crit, "verdict_format": fmt} | ({"checks": chks} if chks else {})
+    return {"artifact": raw, "criteria": crit, "verdict_format": fmt} | ({"checks": chks} if chks else {})
+
+
+def substantive(v: Any) -> bool:
+    return bool((s := text(v)) and sum(any(c.isalnum() for c in w) for w in s.split()) >= 2)
 
 
 def evaluate_verdict(
     review_task: Task, data: Mapping[str, Any], body: str | None
-) -> tuple[bool, bool, str, list[dict[str, Any]]]:
-    """Validate structured independent reviewer verdict; never treat plain text as passing."""
+) -> tuple[bool, str, list[dict[str, Any]]]:
+    """Validate structured independent reviewer verdict; never treat plain, malformed, or thin output as passing."""
 
     def row(cid: str, st: str, d: str) -> dict[str, Any]:
         return {"id": cid, "kind": "review", "status": st, "detail": d}
 
     v = data.get("verdict") if isinstance(data.get("verdict"), Mapping) else None
-    if v is None and body:
-        p = parse_json(m.group(1).strip() if (m := VERDICT_RE.search(body)) else body.strip())
+    if v is None and "verdict" not in data and body:
+        if len(blocks := VERDICT_RE.findall(body)) > 1:
+            msg = "ambiguous review output: multiple verdict blocks"
+            return False, msg, [row("review", "missing_evidence", msg)]
+        p = parse_json(blocks[0].strip() if blocks else body.strip())
         v = p if isinstance(p.get("criteria"), Mapping) or "passed" in p else None
     crit = review_task.needs.get("criteria") or ()
     if not isinstance(v, Mapping):
-        msg = f"missing verdict for {', '.join(c['id'] for c in crit) or 'review'}"
-        return False, False, msg, [row("review", "missing_evidence", msg)]
-    got = v.get("criteria") if isinstance(v.get("criteria"), Mapping) else {}
-    fallback = [("review", {"passed": v.get("passed"), "evidence": v.get("summary") or v.get("evidence")})]
-    fails = []
-    for cid, e in [(c["id"], got.get(c["id"])) for c in crit] or fallback:
-        ev = str(e.get("evidence") or "").strip() if isinstance(e, Mapping) else ""
+        base = f"missing verdict for {', '.join(c['id'] for c in crit) or 'review'}"
+        excerpt = " ".join((body or "").split())[:200]
+        msg = f"{base}: {excerpt}" if excerpt else f"{base} (empty review output)"
+        return False, msg, [row("review", "missing_evidence", msg)]
+    fails, passed, raw_got = [], v.get("passed"), v.get("criteria")
+    if type(passed) is not bool:
+        fails.append(row("review", "missing_evidence", "missing boolean passed verdict"))
+    if raw_got is not None and not isinstance(raw_got, Mapping):
+        fails.append(row("review", "missing_evidence", "verdict criteria must be an object"))
+    got, summary = raw_got if isinstance(raw_got, Mapping) else {}, text(v.get("summary"))
+    need = {c["id"] for c in crit}
+    extras = [(str(k), e) for k, e in got.items() if str(k) not in need]
+    fallback = [("review", {"passed": passed, "evidence": summary or text(v.get("evidence"))})]
+    entries = (
+        [(c["id"], got.get(c["id"])) for c in crit] + extras
+        if crit
+        else extras or (fallback if type(passed) is bool else [])
+    )
+    for cid, e in entries:
+        ev = text(e.get("evidence")) if isinstance(e, Mapping) else None
         if not isinstance(e, Mapping) or type(e.get("passed")) is not bool:
-            fails.append(row(cid, "missing_evidence", f"missing verdict {cid}"))
-        elif len(ev.split()) < 2 and (e["passed"] or crit):
-            fails.append(row(cid, "missing_evidence", f"missing evidence {cid}"))
+            fails.append(row(cid, "missing_evidence", f"missing verdict for {cid}"))
         elif not e["passed"]:
-            fails.append(row(cid, "failed", ev or "review rejected"))
-    if crit and not fails and v.get("passed") is False:
-        fails.append(row("review", "failed", str(v.get("summary") or "rejected")))
+            fails.append(row(cid, "failed", ev or "review rejected without evidence"))
+        elif not substantive(ev):
+            detail = f"thin evidence for {cid}: {ev}" if ev else f"missing evidence for {cid}"
+            fails.append(row(cid, "missing_evidence", detail))
+    if not fails and passed is False:
+        fails.append(row("review", "failed", summary or "review rejected"))
     if not fails:
-        return True, False, str(v.get("summary") or "review passed"), []
-    reworkable = all(f["status"] != "missing_evidence" for f in fails)
-    return False, reworkable, "; ".join(f"{f['id']} ({f['status']}): {f['detail']}" for f in fails)[:500], fails
+        return True, summary or "review passed", []
+    return False, "; ".join(f"{f['id']} ({f['status']}): {f['detail']}" for f in fails)[:500], fails
 
 
 def parse_items(raw_items: Any, chk: Chk, *, allow_empty: bool = False) -> list[tuple[str, Mapping[str, Any]]]:
@@ -219,18 +234,12 @@ def validate_fields(
         chk(ck in seen, loc, f"unknown check {ck!r} in criteria", "unverified_criteria")
     unchecked = [{"id": c["id"], "text": c["text"]} for c in crit if "check" not in c]
     verify, rrole = eff.get("verify"), "review"
-    if verify is None:
-        want_rev = bool(unchecked)
-    elif verify is True:
-        want_rev = True
-    elif verify is False:
-        want_rev = False
-        if unchecked:
-            chk(False, loc, "criteria without check require verification", "unverified_criteria")
-        else:
-            chk(False, loc, "verify must be true or reviewer role string")
+    if verify is None or verify is True:
+        want_rev = verify is True or bool(unchecked)
     elif rv := text(verify):
         want_rev, rrole = True, rv
+    elif verify is False and unchecked:
+        want_rev = chk(False, loc, "criteria without check require verification", "unverified_criteria")
     else:
         want_rev = chk(False, loc, "verify must be true or reviewer role string")
     review = None
@@ -473,7 +482,7 @@ def plan_children(
         steps.append((keep, nid, role, brief, repo, ex))
         prev = nid
     removed = [dt for i in old_kids if i not in wanted and isinstance(dt := subjects.get(i), Task)]
-    dirty |= any(dt.open or dt.outcome == "ok" for dt in removed)
+    dirty |= any(dt.open or dt.outcome in ("ok", "advised") for dt in removed)
     return steps, removed, dirty, prev
 
 
