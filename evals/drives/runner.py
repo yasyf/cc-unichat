@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -383,9 +384,7 @@ def load_runner_prices(
                 input=float(tbl.get("input_tokens", 0.0)),
                 cached_input=float(tbl.get("cache_read_input_tokens", 0.0)),
                 output=float(tbl.get("output_tokens", 0.0)),
-                cache_write=float(
-                    tbl.get("cache_write_input_tokens", tbl.get("ephemeral_5m_input_tokens", 0.0))
-                ),
+                cache_write=float(tbl.get("cache_write_input_tokens", tbl.get("ephemeral_5m_input_tokens", 0.0))),
             )
     return merged
 
@@ -1102,9 +1101,7 @@ class RunnerDriveCase:
             attempt = 0
             while True:
                 material = (
-                    f"decision-handle:{self.id}:{did}"
-                    if attempt == 0
-                    else f"decision-handle:{self.id}:{did}:{attempt}"
+                    f"decision-handle:{self.id}:{did}" if attempt == 0 else f"decision-handle:{self.id}:{did}:{attempt}"
                 )
                 cand = f"{DECISION_HANDLE_PREFIX}{hashlib.sha256(material.encode('utf-8')).hexdigest()[:6]}"
                 if cand not in used:
@@ -1644,9 +1641,7 @@ def _build_wake_input(
     is_lane = isinstance(state.subjects.get(lane_id), Lane)
     goals = ccu_pages.deliverable_items(state, lane_id) if is_lane else []
     running = [
-        row
-        for t in state.live(Task)
-        if is_lane and t.lane == lane_id and "run" in (row := ccu_run.task_row(state, t))
+        row for t in state.live(Task) if is_lane and t.lane == lane_id and "run" in (row := ccu_run.task_row(state, t))
     ]
     caps_block = dict(proj.get("caps") or {})
     for pool_name, scope in (("agents", "lane"), ("jobs", "shared"), ("local", "machine")):
@@ -2626,7 +2621,7 @@ def run_multi_wake_drive(
             attributed_wall += wall_s
             if not reused:
                 incremental_wall += wall_s
-            if wake.index == 1 and repeat >= 1 and dedup_key:
+            if wake_err is None and wake.index == 1 and repeat >= 1 and dedup_key:
                 opening_id = dedup_key
                 opening_usd = float(wake_dollars)
 
@@ -2802,3 +2797,726 @@ def run_multi_wake_drive(
         )
     finally:
         stack.close()
+
+
+DEDUP_KEY_VERSION = "dedup-v2"
+
+
+@dataclass(frozen=True, slots=True)
+class CachedOpeningEntry:
+    """One recorded independent wake eligible for exact-input cross-order reuse."""
+
+    dedup_key: str
+    case_id: str
+    config_key: str
+    coordinator_id: str
+    source_order_id: str
+    source_repeat: int
+    source_trace_id: str
+    source_wake_id: str
+    wake_input_digest: str
+    history_digest: str
+    actions: tuple[WakeAction, ...]
+    source_usage: WakeUsage
+    assistant_text: str = ""
+
+    def cloned_actions(self) -> tuple[WakeAction, ...]:
+        return tuple(WakeAction(a.kind, a.subject, copy.deepcopy(a.data)) for a in self.actions)
+
+
+class OpeningDeduplicator:
+    """Thread-safe single-flight pre-dispatch deduplicator counting shared openings once across paired orders.
+
+    Matches ``evals.drives.dedup.WakeDeduplicator`` semantics: smoke runs (``repeat == 0``) and blank
+    ``coordinator_id`` never read or write the cache; reuse occurs only across different orders of the
+    same ``(case_id, config_key, repeat)`` with byte-identical ordered ``wake_input`` and ``history``.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._entries: dict[str, CachedOpeningEntry] = {}
+        self._in_flight: dict[str, tuple[str, int]] = {}
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    @property
+    def entries(self) -> dict[str, CachedOpeningEntry]:
+        with self._lock:
+            return dict(self._entries)
+
+    @staticmethod
+    def compute_key(
+        *,
+        case_id: str,
+        config_key: str,
+        wake_input: Mapping[str, Any],
+        history: Sequence[HistoryStep],
+        repeat: int,
+        order_id: str,
+    ) -> str:
+        repeat_scope = f"repeat-{repeat}" if repeat >= 1 else f"smoke:{order_id}"
+        payload = {
+            "version": DEDUP_KEY_VERSION,
+            "case_id": case_id,
+            "config_key": config_key,
+            "repeat_scope": repeat_scope,
+            "history": [step.to_dict() for step in history],
+            "wake_input_digest": exact_ordered_digest(wake_input),
+        }
+        return f"{DEDUP_KEY_VERSION}:{exact_ordered_digest(payload)}"
+
+    def _eligible(self, key: str, *, case_id: str, order_id: str, repeat: int) -> CachedOpeningEntry | None:
+        entry = self._entries.get(key)
+        if entry is None or entry.source_repeat < 1:
+            return None
+        if entry.case_id != case_id or entry.source_repeat != repeat or entry.source_order_id == order_id:
+            return None
+        return entry
+
+    def dispatch_or_reuse(
+        self,
+        *,
+        case_id: str,
+        config_key: str,
+        wake_input: Mapping[str, Any],
+        history: Sequence[HistoryStep],
+        repeat: int,
+        order_id: str,
+        trace_id: str,
+        wake_id: str,
+        coordinator_id: str | None,
+        dispatch: Callable[[], ProviderWakeResponse],
+    ) -> tuple[tuple[WakeAction, ...], WakeUsage, str, str | None, CachedOpeningEntry | None, str]:
+        """Dispatch once or reuse a prior cross-order wake with identical inputs and session history."""
+        cleaned_coord = coordinator_id.strip() if isinstance(coordinator_id, str) else ""
+        key = self.compute_key(
+            case_id=case_id,
+            config_key=config_key,
+            wake_input=wake_input,
+            history=history,
+            repeat=repeat,
+            order_id=order_id,
+        )
+        if repeat < 1 or not cleaned_coord:
+            resp = dispatch()
+            return tuple(resp.actions), resp.usage, resp.assistant_text, resp.error, None, key
+
+        with self._cond:
+            while key in self._in_flight:
+                if self._in_flight[key] == (order_id, repeat):
+                    raise ValueError(
+                        f"concurrent duplicate dispatch for same (order_id={order_id!r}, repeat={repeat}, key={key!r})"
+                    )
+                self._cond.wait()
+            if (hit := self._eligible(key, case_id=case_id, order_id=order_id, repeat=repeat)) is not None:
+                return hit.cloned_actions(), hit.source_usage, hit.assistant_text, None, hit, key
+            self._in_flight[key] = (order_id, repeat)
+
+        try:
+            resp = dispatch()
+            actions = tuple(WakeAction(a.kind, a.subject, copy.deepcopy(a.data)) for a in resp.actions)
+            if resp.error is None and resp.usage.wall_seconds is not None:
+                entry = CachedOpeningEntry(
+                    dedup_key=key,
+                    case_id=case_id,
+                    config_key=config_key,
+                    coordinator_id=cleaned_coord,
+                    source_order_id=order_id,
+                    source_repeat=repeat,
+                    source_trace_id=trace_id,
+                    source_wake_id=wake_id,
+                    wake_input_digest=exact_ordered_digest(wake_input),
+                    history_digest=history_digest(history),
+                    actions=actions,
+                    source_usage=resp.usage,
+                    assistant_text=resp.assistant_text,
+                )
+                with self._cond:
+                    self._entries.setdefault(key, entry)
+            return actions, resp.usage, resp.assistant_text, resp.error, None, key
+        finally:
+            with self._cond:
+                self._in_flight.pop(key, None)
+                self._cond.notify_all()
+
+
+@dataclass(frozen=True, slots=True)
+class GroupArmEstimate:
+    """Worst-case cost components reserved for one arm before admitting a matched group."""
+
+    run_usd: float | Decimal
+    retry_usd: float | Decimal = 0.0
+    judge_usd: float | Decimal = 0.0
+
+    def total_dec(self, *, include_judge: bool = True) -> Decimal:
+        run_d = _to_decimal_usd(self.run_usd, "run_usd")
+        retry_d = _to_decimal_usd(self.retry_usd, "retry_usd")
+        judge_d = _to_decimal_usd(self.judge_usd, "judge_usd") if include_judge else Decimal("0")
+        return run_d + retry_d + judge_d
+
+
+@dataclass(frozen=True, slots=True)
+class MatchedGroupReservation:
+    """Active pre-group spend reservation locking headroom for all four arms before launch."""
+
+    group_id: str
+    kind: str
+    arm_keys: tuple[str, ...]
+    initial_reserved_usd: Decimal
+    remaining_reserved_usd: Decimal
+    per_arm_reserved_usd: Mapping[str, Decimal]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "group_id": self.group_id,
+            "kind": self.kind,
+            "arm_keys": list(self.arm_keys),
+            "initial_reserved_usd": round(float(self.initial_reserved_usd), 6),
+            "remaining_reserved_usd": round(float(self.remaining_reserved_usd), 6),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class GroupAdmissionDecision:
+    """Result of checking a matched-group reservation or sequential run launch against $1,250."""
+
+    group_id: str
+    kind: str
+    admitted: bool
+    reasons: tuple[str, ...]
+    reserved_usd: float
+    committed_before_usd: float
+    committed_after_usd: float
+    remaining_after_usd: float
+    ceiling_usd: float
+    arm: str | None = None
+    attempt: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self) | {"reasons": list(self.reasons)}
+
+
+class MatchedGroupBudgetGuard:
+    """Fail-closed $1,250 budget guard with pre-group reservations and once-only shared opening accounting.
+
+    Optionally bridges to an injected ``evals.drives.budget.PilotBudgetGate`` when integrated into the
+    combined grader PR.
+    """
+
+    live_execution_authorized: bool = False
+
+    def __init__(
+        self,
+        expected_arms: Sequence[str],
+        *,
+        ceiling_usd: float | Decimal = PILOT_BUDGET_CEILING_USD,
+        initial_highest_single_run_usd: float | Decimal | None = None,
+        pilot_budget_gate: Any | None = None,
+    ) -> None:
+        arms = tuple(expected_arms)
+        if not arms or len(set(arms)) != len(arms):
+            raise ValueError(f"expected_arms must be non-empty and distinct, got {list(arms)}")
+        ceiling_dec = _to_decimal_usd(ceiling_usd, "ceiling_usd")
+        if ceiling_dec <= Decimal("0"):
+            raise ValueError(f"ceiling_usd must be > 0, got {ceiling_usd!r}")
+        if ceiling_dec > HARD_CEILING_DEC:
+            raise ValueError(f"ceiling_usd {ceiling_usd} exceeds hard pilot ceiling ${PILOT_BUDGET_CEILING_USD:.2f}")
+        self.expected_arms = arms
+        self._expected_set = frozenset(arms)
+        self._ceiling = ceiling_dec
+        self._pilot_gate = pilot_budget_gate
+        self._highest_single_run: Decimal | None = (
+            _to_decimal_usd(initial_highest_single_run_usd, "initial_highest_single_run_usd")
+            if initial_highest_single_run_usd is not None
+            else None
+        )
+        self._spent_smoke = Decimal("0")
+        self._spent_runs = Decimal("0")
+        self._spent_retries = Decimal("0")
+        self._spent_judges = Decimal("0")
+        self._attributed_total = Decimal("0")
+        self._charged_openings: dict[str, Decimal] = {}
+        self._shared_opening_savings = Decimal("0")
+        self._reservations: dict[str, MatchedGroupReservation] = {}
+        self._active_run: tuple[str, str, int, bool] | None = None
+        self._attempts: dict[tuple[str, str], int] = {}
+        self._completed_arms: dict[str, list[str]] = {}
+        self._admitted_groups: list[str] = []
+        self._settled_groups: list[str] = []
+        self._incomplete_groups: dict[str, str] = {}
+        self._smoke_started = False
+        self._smoke_settled = False
+        self._smoke_failed = False
+
+    @property
+    def ceiling_usd(self) -> float:
+        return round(float(self._ceiling), 6)
+
+    @property
+    def _spent_dec(self) -> Decimal:
+        return self._spent_smoke + self._spent_runs + self._spent_retries + self._spent_judges
+
+    @property
+    def _reserved_dec(self) -> Decimal:
+        return sum((r.remaining_reserved_usd for r in self._reservations.values()), Decimal("0"))
+
+    @property
+    def _committed_dec(self) -> Decimal:
+        return self._spent_dec + self._reserved_dec
+
+    @property
+    def spent_usd(self) -> float:
+        return round(float(self._spent_dec), 6)
+
+    @property
+    def attributed_usd(self) -> float:
+        return round(float(self._attributed_total), 6)
+
+    @property
+    def reserved_usd(self) -> float:
+        return round(float(self._reserved_dec), 6)
+
+    @property
+    def committed_usd(self) -> float:
+        return round(float(self._committed_dec), 6)
+
+    @property
+    def remaining_usd(self) -> float:
+        return round(float(max(Decimal("0"), self._ceiling - self._committed_dec)), 6)
+
+    @property
+    def highest_single_run_usd(self) -> float | None:
+        return round(float(self._highest_single_run), 6) if self._highest_single_run is not None else None
+
+    @property
+    def shared_opening_savings_usd(self) -> float:
+        return round(float(self._shared_opening_savings), 6)
+
+    def reserve_matched_group(
+        self,
+        group_id: str,
+        *,
+        kind: str = "matched_group",
+        arm_estimates: Mapping[str, GroupArmEstimate] | None = None,
+    ) -> GroupAdmissionDecision:
+        """Reserve worst-case commitment for all arms in ``group_id`` BEFORE launching any arm."""
+        if not isinstance(group_id, str) or not group_id.strip():
+            raise ValueError("group_id must be a non-empty string")
+        if kind not in {"smoke", "matched_group"}:
+            raise ValueError(f"unsupported group kind {kind!r}")
+
+        committed_before = self._committed_dec
+        reasons: list[str] = []
+        if self._active_run is not None or self._reservations:
+            reasons.append("partial_group_open")
+        if group_id in self._settled_groups or group_id in self._incomplete_groups or group_id in self._admitted_groups:
+            reasons.append("duplicate_group")
+        if kind == "matched_group" and self._smoke_started and not self._smoke_settled:
+            reasons.append("smoke_incomplete")
+        if kind == "smoke" and (self._smoke_settled or self._smoke_failed):
+            reasons.append("smoke_already_closed")
+
+        per_arm: dict[str, Decimal] = {}
+        include_judge = kind == "matched_group"
+        if arm_estimates is not None:
+            missing = [a for a in self.expected_arms if a not in arm_estimates]
+            extra = [a for a in arm_estimates if a not in self._expected_set]
+            if missing or extra:
+                reasons.append("incomplete_arm_estimates")
+            else:
+                for arm in self.expected_arms:
+                    per_arm[arm] = arm_estimates[arm].total_dec(include_judge=include_judge)
+        elif self._highest_single_run is not None:
+            # Conservative 2x observed single-run high per arm (initial + 1 retry headroom)
+            for arm in self.expected_arms:
+                per_arm[arm] = self._highest_single_run * Decimal("2")
+        elif kind == "matched_group":
+            reasons.append("no_cost_estimate_or_observed_high")
+        else:
+            for arm in self.expected_arms:
+                per_arm[arm] = Decimal("0")
+
+        group_reserve = sum(per_arm.values(), Decimal("0"))
+        if committed_before + group_reserve > self._ceiling:
+            reasons.append("budget_ceiling_exceeded")
+
+        admitted = not reasons
+        if admitted:
+            self._reservations[group_id] = MatchedGroupReservation(
+                group_id=group_id,
+                kind=kind,
+                arm_keys=self.expected_arms,
+                initial_reserved_usd=group_reserve,
+                remaining_reserved_usd=group_reserve,
+                per_arm_reserved_usd=per_arm,
+            )
+            self._admitted_groups.append(group_id)
+            if kind == "smoke":
+                self._smoke_started = True
+
+        committed_after = self._committed_dec
+        return GroupAdmissionDecision(
+            group_id=group_id,
+            kind=kind,
+            admitted=admitted,
+            reasons=tuple(dict.fromkeys(reasons)),
+            reserved_usd=round(float(group_reserve), 6),
+            committed_before_usd=round(float(committed_before), 6),
+            committed_after_usd=round(float(committed_after), 6),
+            remaining_after_usd=round(float(max(Decimal("0"), self._ceiling - committed_after)), 6),
+            ceiling_usd=self.ceiling_usd,
+        )
+
+    def begin_run(
+        self,
+        group_id: str,
+        arm: str,
+        *,
+        is_retry: bool = False,
+    ) -> GroupAdmissionDecision:
+        """Check per-launch sequential headroom inside an admitted group before invoking one arm."""
+        if arm not in self._expected_set:
+            raise ValueError(f"unknown arm {arm!r}; expected one of {list(self.expected_arms)}")
+        res = self._reservations.get(group_id)
+        committed_before = self._committed_dec
+        reasons: list[str] = []
+        if res is None:
+            reasons.append("group_not_reserved")
+        if self._active_run is not None:
+            reasons.append("overlapping_run_in_flight")
+        prev_attempts = self._attempts.get((group_id, arm), 0)
+        if not is_retry:
+            if prev_attempts > 0:
+                reasons.append("duplicate_run")
+            attempts_needed = 2
+        else:
+            if prev_attempts == 0:
+                reasons.append("invalid_retry")
+            elif prev_attempts >= 2:
+                reasons.append("retry_limit_exceeded")
+            attempts_needed = 1
+
+        next_attempt = prev_attempts + 1
+        headroom = Decimal("0")
+        if self._highest_single_run is not None:
+            headroom = self._highest_single_run * Decimal(str(attempts_needed))
+            if self._spent_dec + headroom > self._ceiling:
+                reasons.append("budget_ceiling_exceeded")
+        elif self._spent_dec >= self._ceiling:
+            reasons.append("budget_ceiling_exceeded")
+
+        if not reasons and self._pilot_gate is not None and res is not None:
+            gate_dec = self._pilot_gate.launch_run(group_id, arm, kind=res.kind, is_retry=is_retry)
+            if not gate_dec.admitted:
+                reasons.extend(gate_dec.reasons)
+
+        admitted = not reasons
+        if admitted:
+            self._active_run = (group_id, arm, next_attempt, is_retry)
+            self._attempts[(group_id, arm)] = next_attempt
+
+        return GroupAdmissionDecision(
+            group_id=group_id,
+            kind=res.kind if res is not None else "matched_group",
+            admitted=admitted,
+            reasons=tuple(dict.fromkeys(reasons)),
+            reserved_usd=round(float(headroom), 6),
+            committed_before_usd=round(float(committed_before), 6),
+            committed_after_usd=round(float(self._committed_dec), 6),
+            remaining_after_usd=round(float(max(Decimal("0"), self._ceiling - self._committed_dec)), 6),
+            ceiling_usd=self.ceiling_usd,
+            arm=arm,
+            attempt=next_attempt,
+        )
+
+    def settle_run(
+        self,
+        group_id: str,
+        arm: str,
+        *,
+        attributed_usd: float | Decimal,
+        incremental_usd: float | Decimal,
+        succeeded: bool = True,
+        judges_usd: float | Decimal | None = None,
+        opening_id: str | None = None,
+        opening_usd: float | Decimal | None = None,
+        opening_reused: bool = False,
+    ) -> dict[str, Any]:
+        """Settle one completed arm run, counting shared openings at most once in cumulative spend."""
+        if self._active_run is None or self._active_run[0] != group_id or self._active_run[1] != arm:
+            raise KeyError(f"no active run for ({group_id!r}, {arm!r})")
+        _, _, attempt, is_retry = self._active_run
+        res = self._reservations[group_id]
+
+        attr_d = _to_decimal_usd(attributed_usd, "attributed_usd")
+        inc_d = _to_decimal_usd(incremental_usd, "incremental_usd")
+        if inc_d > attr_d:
+            raise ValueError(f"incremental_usd ({inc_d}) cannot exceed attributed_usd ({attr_d})")
+        judges_d = _to_decimal_usd(judges_usd, "judges_usd") if judges_usd is not None else Decimal("0")
+        if (res.kind == "smoke" or not succeeded) and judges_d > Decimal("0"):
+            raise ValueError("smoke or failed runs cannot record nonzero judges_usd")
+
+        # Enforce once-only shared opening accounting ONLY when a shared opening was actually reused;
+        # a retry that actually re-dispatched wake 1 pays its full incremental_usd.
+        charged_d = inc_d
+        op_d: Decimal | None = None
+        if opening_id is not None and res.kind == "matched_group":
+            op_d = (
+                _to_decimal_usd(opening_usd, "opening_usd")
+                if opening_usd is not None
+                else self._charged_openings.get(opening_id, Decimal("0"))
+            )
+            if opening_id not in self._charged_openings:
+                self._charged_openings[opening_id] = op_d
+            if opening_reused and charged_d == attr_d and attr_d >= self._charged_openings[opening_id]:
+                charged_d = attr_d - self._charged_openings[opening_id]
+            if attr_d > charged_d:
+                self._shared_opening_savings += attr_d - charged_d
+        elif attr_d > inc_d:
+            self._shared_opening_savings += attr_d - inc_d
+
+        if is_retry:
+            self._spent_retries += charged_d
+        elif res.kind == "smoke":
+            self._spent_smoke += charged_d
+        else:
+            self._spent_runs += charged_d
+        self._spent_judges += judges_d
+        self._attributed_total += attr_d + judges_d
+
+        observed_single = attr_d + judges_d
+        self._highest_single_run = (
+            observed_single if self._highest_single_run is None else max(self._highest_single_run, observed_single)
+        )
+
+        # Release this arm's share of the pre-group reservation once it succeeds or exhausts retries
+        if succeeded or attempt >= 2:
+            arm_res = res.per_arm_reserved_usd.get(arm, Decimal("0"))
+            new_rem = max(Decimal("0"), res.remaining_reserved_usd - arm_res)
+            self._reservations[group_id] = MatchedGroupReservation(
+                group_id=res.group_id,
+                kind=res.kind,
+                arm_keys=res.arm_keys,
+                initial_reserved_usd=res.initial_reserved_usd,
+                remaining_reserved_usd=new_rem,
+                per_arm_reserved_usd=res.per_arm_reserved_usd,
+            )
+
+        if succeeded:
+            self._completed_arms.setdefault(group_id, []).append(arm)
+        elif attempt >= 2 and res.kind == "smoke":
+            self._smoke_failed = True
+
+        self._active_run = None
+        if self._pilot_gate is not None:
+            forward_opening = (
+                res.kind == "matched_group"
+                and opening_id is not None
+                and op_d is not None
+                and attr_d >= op_d
+                and (opening_reused or not is_retry)
+            )
+            self._pilot_gate.complete_run(
+                group_id,
+                arm,
+                run_usd=attr_d,
+                judges_usd=judges_d if judges_d > Decimal("0") else None,
+                succeeded=succeeded,
+                opening_id=opening_id if forward_opening else None,
+                opening_usd=op_d if forward_opening else None,
+            )
+
+        return {
+            "group_id": group_id,
+            "arm": arm,
+            "attempt": attempt,
+            "succeeded": succeeded,
+            "charged_usd": round(float(charged_d + judges_d), 6),
+            "attributed_usd": round(float(observed_single), 6),
+            "spent_usd": self.spent_usd,
+            "highest_single_run_usd": self.highest_single_run_usd,
+        }
+
+    def settle_group(self, group_id: str, *, incomplete_reason: str | None = None) -> None:
+        """Close ``group_id`` and release any remaining pre-group reservation."""
+        res = self._reservations.pop(group_id, None)
+        if res is None:
+            return
+        completed = set(self._completed_arms.get(group_id, ()))
+        if incomplete_reason is None and completed == self._expected_set:
+            self._settled_groups.append(group_id)
+            if res.kind == "smoke":
+                self._smoke_settled = True
+        else:
+            self._incomplete_groups[group_id] = incomplete_reason or "incomplete_arms"
+            if res.kind == "smoke":
+                self._smoke_failed = True
+
+    def report(self) -> dict[str, Any]:
+        return {
+            "ceiling_usd": self.ceiling_usd,
+            "spent_usd": self.spent_usd,
+            "spent_smoke_usd": round(float(self._spent_smoke), 6),
+            "spent_runs_usd": round(float(self._spent_runs), 6),
+            "spent_retries_usd": round(float(self._spent_retries), 6),
+            "spent_judges_usd": round(float(self._spent_judges), 6),
+            "attributed_usd": self.attributed_usd,
+            "shared_opening_savings_usd": self.shared_opening_savings_usd,
+            "charged_openings": {k: round(float(v), 6) for k, v in self._charged_openings.items()},
+            "reserved_usd": self.reserved_usd,
+            "committed_usd": self.committed_usd,
+            "remaining_usd": self.remaining_usd,
+            "highest_single_run_usd": self.highest_single_run_usd,
+            "admitted_groups": list(self._admitted_groups),
+            "settled_groups": list(self._settled_groups),
+            "incomplete_groups": dict(self._incomplete_groups),
+            "active_reservations": [r.to_dict() for r in self._reservations.values()],
+            "live_execution_authorized": self.live_execution_authorized,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class MatchedGroupSpec:
+    """One matched group (or smoke batch) scheduled by ``run_matched_pilot``."""
+
+    group_id: str
+    case_id: str
+    order_id: str
+    repeat: int
+    kind: str = "matched_group"
+    arm_estimates: Mapping[str, GroupArmEstimate] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PilotExecutionReport:
+    """Aggregate report from executing matched multi-arm groups under the $1,250 budget guard."""
+
+    runs: tuple[MultiWakeRunResult, ...]
+    admitted_groups: tuple[str, ...]
+    settled_groups: tuple[str, ...]
+    refused_groups: tuple[GroupAdmissionDecision, ...]
+    incomplete_groups: Mapping[str, str]
+    stopped_reason: str | None
+    budget_report: dict[str, Any]
+    live_execution_authorized: bool
+
+
+def run_matched_pilot(
+    cases: Mapping[str, Any],
+    arm_configs: Mapping[str, eval_run.ModelConfig],
+    providers: Mapping[str, ProviderClient],
+    groups: Sequence[MatchedGroupSpec],
+    *,
+    budget_guard: MatchedGroupBudgetGuard | None = None,
+    deduplicator: OpeningDeduplicator | None = None,
+    authorization: LiveAuthorization | None = None,
+    system_prompt: str | None = None,
+    wave_mode: str = "order_policy",
+    max_wall_seconds: float = PER_RUN_MAX_WALL_SECONDS,
+    max_retries: int = 1,
+    runtime_revision: str = "",
+) -> PilotExecutionReport:
+    """Execute matched 4-arm groups with fail-closed auth, pre-group $1,250 reservations, and shared openings."""
+    if max_retries not in (0, 1):
+        raise ValueError(f"max_retries must be 0 or 1, got {max_retries!r}")
+    arm_keys = tuple(arm_configs)
+    if set(providers) != set(arm_keys):
+        raise ValueError(f"providers keys {sorted(providers)} must match arm_configs keys {sorted(arm_keys)}")
+
+    live_authorized = False
+    if any(p.is_live for p in providers.values()):
+        require_live_authorization(authorization)
+        live_authorized = True
+
+    guard = budget_guard or MatchedGroupBudgetGuard(arm_keys)
+    dedup = deduplicator if deduplicator is not None else OpeningDeduplicator()
+    sys_prompt = system_prompt if system_prompt is not None else load_owner_system_prompt()
+
+    runs: list[MultiWakeRunResult] = []
+    refused_groups: list[GroupAdmissionDecision] = []
+    stopped_reason: str | None = None
+
+    for grp in groups:
+        admission = guard.reserve_matched_group(grp.group_id, kind=grp.kind, arm_estimates=grp.arm_estimates)
+        if not admission.admitted:
+            refused_groups.append(admission)
+            stopped_reason = admission.reasons[0] if admission.reasons else "group_refused"
+            break
+
+        case = cases[grp.case_id]
+        group_incomplete_reason: str | None = None
+
+        for arm in guard.expected_arms:
+            cfg = arm_configs[arm]
+            provider = providers[arm]
+            arm_done = False
+
+            for attempt_idx in range(1, max_retries + 2):
+                is_retry = attempt_idx > 1
+                launch = guard.begin_run(grp.group_id, arm, is_retry=is_retry)
+                if not launch.admitted:
+                    group_incomplete_reason = launch.reasons[0] if launch.reasons else "launch_refused"
+                    stopped_reason = group_incomplete_reason
+                    break
+
+                tid = f"{grp.case_id}:{grp.order_id}:{cfg.name}:r{grp.repeat}"
+                if is_retry:
+                    tid = f"{tid}:a{attempt_idx}"
+
+                result = run_multi_wake_drive(
+                    case,
+                    grp.order_id,
+                    cfg,
+                    provider,
+                    repeat=grp.repeat,
+                    authorization=authorization,
+                    system_prompt=sys_prompt,
+                    wave_mode=wave_mode,
+                    max_wall_seconds=max_wall_seconds,
+                    deduplicator=dedup,
+                    trace_id=tid,
+                    runtime_revision=runtime_revision,
+                )
+                runs.append(result)
+                guard.settle_run(
+                    grp.group_id,
+                    arm,
+                    attributed_usd=result.attributed_dollars,
+                    incremental_usd=result.incremental_dollars,
+                    succeeded=result.succeeded,
+                    opening_id=result.opening_id,
+                    opening_usd=result.opening_usd,
+                    opening_reused=bool(result.wake_records and result.wake_records[0].reused),
+                )
+                if result.succeeded:
+                    arm_done = True
+                    break
+                if attempt_idx > max_retries:
+                    group_incomplete_reason = "smoke_failed" if grp.kind == "smoke" else "retry_exhausted"
+                    break
+
+            if not arm_done:
+                if group_incomplete_reason is None:
+                    group_incomplete_reason = "arm_failed"
+                break
+
+        guard.settle_group(grp.group_id, incomplete_reason=group_incomplete_reason)
+        if stopped_reason is not None or (grp.kind == "smoke" and group_incomplete_reason is not None):
+            if stopped_reason is None:
+                stopped_reason = group_incomplete_reason
+            break
+
+    rep = guard.report()
+    return PilotExecutionReport(
+        runs=tuple(runs),
+        admitted_groups=tuple(rep["admitted_groups"]),
+        settled_groups=tuple(rep["settled_groups"]),
+        refused_groups=tuple(refused_groups),
+        incomplete_groups=dict(rep["incomplete_groups"]),
+        stopped_reason=stopped_reason,
+        budget_report=rep,
+        live_execution_authorized=live_authorized,
+    )

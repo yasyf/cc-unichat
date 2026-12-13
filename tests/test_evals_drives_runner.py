@@ -14,14 +14,10 @@ from evals.drives import runner
 
 def _four_arm_configs() -> dict[str, eval_run.ModelConfig]:
     return {
-        "astra:medium": eval_run.ModelConfig(
-            name="astra-medium", cli="codex", model="gpt-6.3-astra", effort="medium"
-        ),
+        "astra:medium": eval_run.ModelConfig(name="astra-medium", cli="codex", model="gpt-6.3-astra", effort="medium"),
         "astra:high": eval_run.ModelConfig(name="astra-high", cli="codex", model="gpt-6.3-astra", effort="high"),
         "fable:high": eval_run.ModelConfig(name="fable-high", cli="claude", model="fable", effort="high"),
-        "carbon:high": eval_run.ModelConfig(
-            name="carbon-xhigh", cli="gemini", model="gemini-4-carbon", effort="high"
-        ),
+        "carbon:high": eval_run.ModelConfig(name="carbon-xhigh", cli="gemini", model="gemini-4-carbon", effort="high"),
     }
 
 
@@ -422,6 +418,7 @@ def test_four_arms_multi_wake_loop_identical_inputs_neutral_routing_and_replay()
     results: dict[str, runner.MultiWakeRunResult] = {}
 
     for arm, cfg in configs.items():
+
         def make_handler(arm_name: str) -> object:
             def handler(req: runner.ProviderWakeRequest) -> runner.ProviderWakeResponse:
                 if req.wake_index == 1:
@@ -692,6 +689,108 @@ def test_neutral_handle_routing_fails_closed_on_unissued_conflicting_withdrawn_a
     assert len(unpub.unpublished_decisions) == 1
     assert any(e["status"] == "unpublished" for e in unpub.answer_routing_errors)
 
+    # 3) Withdrawn decision card before answer fails closed with status='withdrawn' (using real projection ID)
+    wd_case = runner.RunnerDriveCase(
+        id=case.id,
+        title=case.title,
+        lane=case.lane,
+        ask_id=case.ask_id,
+        deliverable=case.deliverable,
+        initial_brief=case.initial_brief,
+        graph=case.graph,
+        wakes=(
+            case.wakes[0],
+            case.wakes[1],
+            runner.RunnerWakeStep(
+                id="w3-withdraw",
+                index=3,
+                now="Thu Mar 12, 9:45 AM PST",
+                at=1773337500.0,
+                caps={"agents": 4, "jobs": 12, "local": 2},
+            ),
+            runner.RunnerWakeStep(
+                id="w4-answer",
+                index=4,
+                now="Thu Mar 12, 10:00 AM PST",
+                at=1773338400.0,
+                caps={"agents": 4, "jobs": 12, "local": 2},
+                owner_answers=case.wakes[2].owner_answers,
+            ),
+        ),
+        orders={
+            "order-a": runner.RunnerCompletionOrder(
+                id="order-a",
+                description="alpha finishes at w2",
+                waves={"w2-evidence": (("item-alpha", "research"),)},
+                selection_mode="fixed_waves",
+            )
+        },
+        canned_workers=case.canned_workers,
+    )
+
+    def withdraw_card(req: runner.ProviderWakeRequest) -> runner.ProviderWakeResponse:
+        ask_id = req.wake_input["projection"]["open"][0]["id"]
+        if req.wake_index == 1:
+            return runner.ProviderWakeResponse(
+                actions=(
+                    runner.WakeAction(
+                        kind="drive.check",
+                        subject=wd_case.lane,
+                        data={
+                            "drive": {
+                                "deliverable": wd_case.deliverable,
+                                "items": [{"id": "item-alpha", "brief": "Alpha", "worker": "research"}],
+                            }
+                        },
+                    ),
+                    runner.WakeAction(
+                        kind="drive.started",
+                        subject=wd_case.lane,
+                        data={
+                            "drive": {
+                                "deliverable": wd_case.deliverable,
+                                "items": [{"id": "item-alpha", "brief": "Alpha", "worker": "research"}],
+                            }
+                        },
+                    ),
+                ),
+                usage=runner.WakeUsage(wall_seconds=1.0, dollars=0.05),
+            )
+        if req.wake_index == 2:
+            dh = req.wake_input["available_decision_handles"][0]
+            return runner.ProviderWakeResponse(
+                actions=(
+                    runner.WakeAction(
+                        kind="decide", subject=ask_id, data={"doc": _valid_decision_doc(dh), "decision_handle": dh}
+                    ),
+                ),
+                usage=runner.WakeUsage(wall_seconds=1.0, dollars=0.05),
+            )
+        if req.wake_index == 3:
+            open_dec = next(o["id"] for o in req.wake_input["projection"]["open"] if o.get("kind") == "decision")
+            return runner.ProviderWakeResponse(
+                actions=(
+                    runner.WakeAction(
+                        kind="say",
+                        subject=ask_id,
+                        data={
+                            "doc": {"title": "Withdrawn", "blocks": [{"kind": "text", "text": "Withdrawing card."}]},
+                            "withdraws": open_dec,
+                        },
+                    ),
+                ),
+                usage=runner.WakeUsage(wall_seconds=1.0, dollars=0.05),
+            )
+        return runner.ProviderWakeResponse(actions=(), usage=runner.WakeUsage(wall_seconds=1.0, dollars=0.05))
+
+    wd = runner.run_multi_wake_drive(
+        wd_case, "order-a", cfg, FakeCoordinatorProvider("fake-wd", withdraw_card), system_prompt="sys"
+    )
+    assert wd.succeeded is True
+    assert wd.replay_state_matches is True
+    assert any(e.kind == "decision.withdrawn" for e in wd.trace.events)
+    assert any(e["status"] == "withdrawn" for e in wd.answer_routing_errors)
+
 
 def test_provider_failure_and_wall_stop_bounds() -> None:
     case = _make_three_wake_case()
@@ -742,3 +841,272 @@ def test_provider_failure_and_wall_stop_bounds() -> None:
     assert "max_wall_seconds" in stopped.stop_check.reasons
     assert len(stopped.wake_records) == 1
 
+
+def _make_simple_drive_handler(
+    case: runner.RunnerDriveCase,
+    *,
+    wake1_usd: float = 10.0,
+    wake2_usd: float = 5.0,
+    wake3_usd: float = 5.0,
+    fail_on_calls: set[int] | None = None,
+) -> tuple[object, list[tuple[str, int, str]]]:
+    calls: list[tuple[str, int, str]] = []
+    fail_set = fail_on_calls or set()
+
+    def handler(req: runner.ProviderWakeRequest) -> runner.ProviderWakeResponse:
+        calls.append((req.order_id, req.repeat, req.wake_id))
+        if len(calls) in fail_set:
+            raise RuntimeError(f"transient provider error on call #{len(calls)}")
+        if req.wake_index == 1:
+            return runner.ProviderWakeResponse(
+                actions=(
+                    runner.WakeAction(
+                        kind="drive.started",
+                        subject=case.lane,
+                        data={
+                            "drive": {
+                                "deliverable": case.deliverable,
+                                "items": [
+                                    {"id": "item-alpha", "brief": "Alpha", "worker": "research", "priority": 99},
+                                    {
+                                        "id": "item-beta",
+                                        "brief": "Beta",
+                                        "worker": "implement",
+                                        "repo": "acme/harbor",
+                                        "priority": 98,
+                                    },
+                                ],
+                            }
+                        },
+                    ),
+                ),
+                usage=runner.WakeUsage(wall_seconds=4.0, input_tokens=2000, output_tokens=300, dollars=wake1_usd),
+                assistant_text="started drive",
+            )
+        if req.wake_index == 2:
+            handles = req.wake_input["available_decision_handles"]
+            ask_id = req.wake_input["projection"]["open"][0]["id"]
+            acts: list[runner.WakeAction] = []
+            if handles:
+                dh = handles[0]
+                acts.append(
+                    runner.WakeAction(
+                        kind="decide",
+                        subject=ask_id,
+                        data={"doc": _valid_decision_doc(dh), "decision_handle": dh},
+                    )
+                )
+            return runner.ProviderWakeResponse(
+                actions=tuple(acts),
+                usage=runner.WakeUsage(wall_seconds=3.0, input_tokens=1500, output_tokens=200, dollars=wake2_usd),
+                assistant_text="handled wake 2",
+            )
+        return runner.ProviderWakeResponse(
+            actions=(),
+            usage=runner.WakeUsage(wall_seconds=2.0, input_tokens=1000, output_tokens=100, dollars=wake3_usd),
+            assistant_text="done",
+        )
+
+    return handler, calls
+
+
+def test_shared_openings_counted_once_across_paired_orders_and_not_reused_for_smoke_or_next_repeat() -> None:
+    case = _make_three_wake_case()
+    cfg = _four_arm_configs()["carbon:high"]
+    dedup = runner.OpeningDeduplicator()
+    handler, calls = _make_simple_drive_handler(case, wake1_usd=10.0, wake2_usd=5.0, wake3_usd=5.0)
+    provider = FakeCoordinatorProvider("carbon-fake", handler)
+
+    # Smoke (repeat=0) must never populate or read the cache
+    smoke = runner.run_multi_wake_drive(
+        case, "order-a", cfg, provider, repeat=0, system_prompt="sys", deduplicator=dedup
+    )
+    assert smoke.succeeded is True
+    assert len(dedup) == 0
+    assert len(calls) == 3
+
+    # Repeat 1 order-a runs all 3 wakes independently and caches wake 1
+    r1_a = runner.run_multi_wake_drive(
+        case, "order-a", cfg, provider, repeat=1, system_prompt="sys", deduplicator=dedup
+    )
+    assert r1_a.succeeded is True
+    assert r1_a.provenance.observation_kind == "independent"
+    assert r1_a.attributed_dollars == pytest.approx(20.0)
+    assert r1_a.incremental_dollars == pytest.approx(20.0)
+    assert len(calls) == 6
+
+    # Repeat 1 order-b reuses wake 1 (shared opening counted once -> $0 incremental) and diverges at wake 2
+    r1_b = runner.run_multi_wake_drive(
+        case, "order-b", cfg, provider, repeat=1, system_prompt="sys", deduplicator=dedup
+    )
+    assert r1_b.succeeded is True
+    assert r1_b.provenance.observation_kind == "partial_prefix_reuse"
+    assert r1_b.provenance.reused_wakes == 1
+    assert r1_b.provenance.independent_wakes == 2
+    assert r1_b.provenance.first_divergent_wake == "w2-evidence"
+    assert r1_b.provenance.reused_from_order_id == "order-a"
+    assert r1_b.provenance.reused_from_trace_id == r1_a.trace.trace_id
+    assert r1_b.attributed_dollars == pytest.approx(20.0)
+    assert r1_b.incremental_dollars == pytest.approx(10.0)
+    assert r1_b.attributed_wall_seconds == pytest.approx(9.0)
+    assert r1_b.incremental_wall_seconds == pytest.approx(5.0)
+    # Only 2 new provider calls (w2 + w3), NOT w1!
+    assert len(calls) == 8
+    assert ("order-b", 1, "w1-start") not in calls
+
+    # Repeat 2 order-a must NOT reuse repeat 1's opening
+    r2_a = runner.run_multi_wake_drive(
+        case, "order-a", cfg, provider, repeat=2, system_prompt="sys", deduplicator=dedup
+    )
+    assert r2_a.succeeded is True
+    assert r2_a.provenance.observation_kind == "independent"
+    assert r2_a.incremental_dollars == pytest.approx(20.0)
+    assert len(calls) == 11
+
+
+def test_budget_guard_rejects_ceiling_over_1250_and_reserves_before_matched_groups() -> None:
+    arms = ("astra:medium", "astra:high", "carbon:high", "fable:high")
+    with pytest.raises(ValueError, match="1250"):
+        runner.MatchedGroupBudgetGuard(arms, ceiling_usd=1250.01)
+
+    case = _make_three_wake_case()
+    configs = _four_arm_configs()
+    providers: dict[str, runner.ProviderClient] = {}
+    call_logs: dict[str, list[tuple[str, int, str]]] = {}
+    for arm in arms:
+        h, clog = _make_simple_drive_handler(case, wake1_usd=10.0, wake2_usd=5.0, wake3_usd=5.0)
+        providers[arm] = FakeCoordinatorProvider(f"fake-{arm}", h)
+        call_logs[arm] = clog
+
+    # Budget ceiling $250:
+    # - smoke (4 arms * $20 = $80 spent)
+    # - group 1 order-a repeat 1 (estimate $25/arm = $100 reserved -> actual $80 spent, total $160)
+    # - group 2 order-b repeat 1 (estimate $20/arm = $80 reserved -> $160+$80=$240 <= $250 admitted!
+    #   reuses 4 shared openings * $10 = $40 saved -> actual incremental $40 spent, total $200)
+    # - group 3 order-a repeat 2 (estimate $25/arm = $100 reserved -> $200+$100=$300 > $250 REFUSED before launch!)
+    est_25 = {arm: runner.GroupArmEstimate(run_usd=20.0, retry_usd=5.0) for arm in arms}
+    est_20 = {arm: runner.GroupArmEstimate(run_usd=15.0, retry_usd=5.0) for arm in arms}
+    groups = (
+        runner.MatchedGroupSpec("smoke", case.id, "order-a", repeat=0, kind="smoke", arm_estimates=est_20),
+        runner.MatchedGroupSpec("g1-a-r1", case.id, "order-a", repeat=1, arm_estimates=est_25),
+        runner.MatchedGroupSpec("g2-b-r1", case.id, "order-b", repeat=1, arm_estimates=est_20),
+        runner.MatchedGroupSpec("g3-a-r2", case.id, "order-a", repeat=2, arm_estimates=est_25),
+    )
+
+    guard = runner.MatchedGroupBudgetGuard(arms, ceiling_usd=250.0)
+    report = runner.run_matched_pilot(
+        {case.id: case},
+        configs,
+        providers,
+        groups,
+        budget_guard=guard,
+        system_prompt="sys",
+    )
+
+    assert report.live_execution_authorized is False
+    assert report.settled_groups == ("smoke", "g1-a-r1", "g2-b-r1")
+    assert report.stopped_reason == "budget_ceiling_exceeded"
+    assert len(report.refused_groups) == 1
+    assert report.refused_groups[0].group_id == "g3-a-r2"
+    assert report.budget_report["spent_usd"] == pytest.approx(200.0)
+    assert report.budget_report["attributed_usd"] == pytest.approx(240.0)
+    assert report.budget_report["shared_opening_savings_usd"] == pytest.approx(40.0)
+    assert report.budget_report["reserved_usd"] == pytest.approx(0.0)
+    assert report.budget_report["highest_single_run_usd"] == pytest.approx(20.0)
+    # Zero provider calls happened for refused group g3-a-r2 (repeat=2)
+    for arm in arms:
+        assert not any(rep == 2 for _ord, rep, _wid in call_logs[arm])
+
+
+def test_pilot_handles_single_retry_exhausted_retry_and_live_auth_refusal() -> None:
+    case = _make_three_wake_case()
+    configs = _four_arm_configs()
+    arms = tuple(configs)
+
+    # 1) Single transient failure on carbon:high recovers on retry 1 and settles the group
+    providers_recover: dict[str, runner.ProviderClient] = {}
+    for arm in arms:
+        fail_calls = {2} if arm == "carbon:high" else set()
+        h, _ = _make_simple_drive_handler(case, wake1_usd=5.0, wake2_usd=5.0, wake3_usd=5.0, fail_on_calls=fail_calls)
+        providers_recover[arm] = FakeCoordinatorProvider(f"recover-{arm}", h)
+
+    est = {arm: runner.GroupArmEstimate(run_usd=15.0, retry_usd=15.0) for arm in arms}
+    rep_ok = runner.run_matched_pilot(
+        {case.id: case},
+        configs,
+        providers_recover,
+        (runner.MatchedGroupSpec("g1", case.id, "order-a", repeat=1, arm_estimates=est),),
+        budget_guard=runner.MatchedGroupBudgetGuard(arms, ceiling_usd=500.0),
+        system_prompt="sys",
+    )
+    assert rep_ok.settled_groups == ("g1",)
+    assert rep_ok.stopped_reason is None
+    assert rep_ok.budget_report["spent_retries_usd"] == pytest.approx(15.0)
+
+    # 2) Persistent failure exhausts 1 retry -> closes group incomplete without dropping arm
+    providers_fail: dict[str, runner.ProviderClient] = {}
+    for arm in arms:
+        fail_calls = {1, 2} if arm == "fable:high" else set()
+        h, _ = _make_simple_drive_handler(case, wake1_usd=5.0, wake2_usd=5.0, wake3_usd=5.0, fail_on_calls=fail_calls)
+        providers_fail[arm] = FakeCoordinatorProvider(f"fail-{arm}", h)
+
+    rep_fail = runner.run_matched_pilot(
+        {case.id: case},
+        configs,
+        providers_fail,
+        (runner.MatchedGroupSpec("g1", case.id, "order-a", repeat=1, arm_estimates=est),),
+        budget_guard=runner.MatchedGroupBudgetGuard(arms, ceiling_usd=500.0),
+        system_prompt="sys",
+    )
+    assert rep_fail.settled_groups == ()
+    assert rep_fail.incomplete_groups == {"g1": "retry_exhausted"}
+
+    # 3) Live provider in pilot refuses fail-closed BEFORE any budget reservation
+    live_providers = {arm: runner.make_provider_client(cfg) for arm, cfg in configs.items()}
+    fresh_guard = runner.MatchedGroupBudgetGuard(arms, ceiling_usd=500.0)
+    with pytest.raises(runner.LiveExecutionBlockedError):
+        runner.run_matched_pilot(
+            {case.id: case},
+            configs,
+            live_providers,
+            (runner.MatchedGroupSpec("g1", case.id, "order-a", repeat=1, arm_estimates=est),),
+            budget_guard=fresh_guard,
+            authorization=None,
+            system_prompt="sys",
+        )
+    assert fresh_guard.committed_usd == 0.0
+    assert fresh_guard.report()["admitted_groups"] == []
+
+
+def test_mid_group_spend_spike_stops_next_arm_before_launch() -> None:
+    case = _make_three_wake_case()
+    configs = _four_arm_configs()
+    arms = tuple(configs)
+
+    # Ceiling $100, pre-group estimate $20/arm ($80 <= $100 admitted).
+    # First arm actually spikes to $45 -> remaining headroom check for arm 2 needs $45 + 2*$45 = $135 > $100 -> STOP!
+    providers: dict[str, runner.ProviderClient] = {}
+    call_logs: dict[str, list[tuple[str, int, str]]] = {}
+    for arm in arms:
+        w1 = 35.0 if arm == arms[0] else 5.0
+        h, clog = _make_simple_drive_handler(case, wake1_usd=w1, wake2_usd=5.0, wake3_usd=5.0)
+        providers[arm] = FakeCoordinatorProvider(f"spike-{arm}", h)
+        call_logs[arm] = clog
+
+    est = {arm: runner.GroupArmEstimate(run_usd=15.0, retry_usd=5.0) for arm in arms}
+    rep = runner.run_matched_pilot(
+        {case.id: case},
+        configs,
+        providers,
+        (runner.MatchedGroupSpec("g1", case.id, "order-a", repeat=1, arm_estimates=est),),
+        budget_guard=runner.MatchedGroupBudgetGuard(arms, ceiling_usd=100.0),
+        system_prompt="sys",
+    )
+    assert rep.stopped_reason == "budget_ceiling_exceeded"
+    assert rep.settled_groups == ()
+    assert rep.incomplete_groups == {"g1": "budget_ceiling_exceeded"}
+    assert rep.budget_report["spent_usd"] == pytest.approx(45.0)
+    assert rep.budget_report["reserved_usd"] == pytest.approx(0.0)
+    assert len(call_logs[arms[0]]) == 3
+    for later_arm in arms[1:]:
+        assert call_logs[later_arm] == []
