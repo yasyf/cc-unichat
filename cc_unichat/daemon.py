@@ -17,7 +17,7 @@ from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Release, Run, State, Task
-from .run import PROGRESS, ask_facts, header
+from .run import PROGRESS, ask_facts, header, stop_confirmed
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT, PUT_WAIT = 60.0, 25.0
@@ -322,8 +322,9 @@ class Daemon:
                 kind, subject, data = "run.usage", run.id, paid
             elif not claimed:
                 return self.log.drop(id)
-        elif kind == "run.ended":
-            data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+        elif kind == "run.ended" and (st := reduce.stopped_outcome(self.state, self.state[subject])):
+            if stop_confirmed(data):
+                data = {**data, **st}
         elif kind == "run.alive" and "offset" not in data and effect.kind == "run.check":
             if self.live_run(subject) and (stream := self.state[subject].stream):
                 if not any(e.data["run"] == subject for _, e in self.log.pending("run.follow")):

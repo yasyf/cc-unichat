@@ -2921,7 +2921,7 @@ async def test_a_task_stopped_while_its_run_launches_stops_the_launched_process_
 
     async def stop(id: str, effect: Effect, state: State) -> Outcome:
         stops.append((effect.data["run"], state[effect.data["run"]].pid))
-        return "run.ended", effect.data["run"], {"outcome": "lost", "result": "lost: killed"}
+        return "run.ended", effect.data["run"], reduce.stopped_outcome(state, state[effect.data["run"]])
 
     async def follow(id: str, effect: Effect, state: State) -> None:
         return None
@@ -3039,7 +3039,7 @@ async def test_the_spool_watch_wakes_on_an_append_without_a_child_process(tmp_pa
 
 
 async def test_stopping_a_run_for_a_stopped_task_records_the_lanes_reason(tmp_path: Path) -> None:
-    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, b"")
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, run.EXIT.encode() + b"143}\n")
     task = Task(
         id="task-1",
         wait=None,
@@ -3057,6 +3057,14 @@ async def test_stopping_a_run_for_a_stopped_task_records_the_lanes_reason(tmp_pa
         "stopped",
         "stopped: owner undid dec-161",
     )
+
+    (gone_dir := tmp_path / "gone").mkdir()
+    gone_path = spool(gone_dir, {"type": "ccu.start", "host": "local"}, b"")
+    gone = Run(
+        id="run-1b", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a", stream=str(gone_path)
+    )
+    kg, sg, dg = await run.stop("9.0b", Effect("run.stop", {"run": "run-1b"}), State().put(task, gone))
+    assert (kg, sg, dg["outcome"], dg["result"]) == ("run.ended", "run-1b", "lost", "lost: local process missing")
 
     unstarted = Run(id="run-2", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a")
     assert await run.stop("9.1", Effect("run.stop", {"run": "run-2"}), State().put(task, unstarted)) == (
@@ -3082,14 +3090,41 @@ async def test_stopping_a_run_for_a_stopped_task_records_the_lanes_reason(tmp_pa
 async def test_stopping_a_run_whose_stream_already_holds_its_result_keeps_that_cost_and_session(
     tmp_path: Path,
 ) -> None:
-    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, MAC.read_bytes())
-    task = Task(id="task-1", wait=None, ask="ask-1", lane="lane-a", brief="rename", outcome="stopped", why="merged")
-    live = Run(id="run-1", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a", stream=str(path))
-    kind, _, data = await run.stop("9.0", Effect("run.stop", {"run": "run-1"}), State().put(task, live))
     done = result(MAC)
-    assert (kind, data["outcome"], data["result"]) == ("run.ended", "stopped", "stopped: merged")
-    assert (data["dollars"], data["session"], data["model"]) == (0.0125, done["session_id"], "claude-sonnet-5-5")
-    assert data["tokens"]["claude-sonnet-5-5/output"] == done["modelUsage"]["claude-sonnet-5-5"]["outputTokens"]
+    task = Task(id="task-1", wait=None, ask="ask-1", lane="lane-a", brief="rename", outcome="stopped", why="merged")
+
+    # 1. Completed exit 0 with success result racing Stop preserves outcome="ok" and result text (like Cursor).
+    (ok_dir := tmp_path / "ok").mkdir()
+    ok_path = spool(ok_dir, {"type": "ccu.start", "host": "local"}, MAC.read_bytes() + run.EXIT.encode() + b"0}\n")
+    ok_run = Run(
+        id="run-1", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a", stream=str(ok_path)
+    )
+    k_ok, _, d_ok = await run.stop("9.0", Effect("run.stop", {"run": "run-1"}), State().put(task, ok_run))
+    assert (k_ok, d_ok["outcome"], d_ok["result"]) == ("run.ended", "ok", done["result"])
+    assert (d_ok["dollars"], d_ok["session"], d_ok["model"]) == (0.0125, done["session_id"], "claude-sonnet-5-5")
+    assert d_ok["tokens"]["claude-sonnet-5-5/output"] == done["modelUsage"]["claude-sonnet-5-5"]["outputTokens"]
+
+    # 2. Confirmed SIGTERM (143) after result records stopped while preserving cost and session.
+    (term_dir := tmp_path / "term").mkdir()
+    term_path = spool(
+        term_dir, {"type": "ccu.start", "host": "local"}, MAC.read_bytes() + run.EXIT.encode() + b"143}\n"
+    )
+    term_run = Run(
+        id="run-1t", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a", stream=str(term_path)
+    )
+    k_t, _, d_t = await run.stop("9.0t", Effect("run.stop", {"run": "run-1t"}), State().put(task, term_run))
+    assert (k_t, d_t["outcome"], d_t["result"]) == ("run.ended", "stopped", "stopped: merged")
+    assert (d_t["dollars"], d_t["session"], d_t["model"]) == (0.0125, done["session_id"], "claude-sonnet-5-5")
+
+    # 3. Missing local process with partial result but no ccu.exit stays lost while preserving cost and session.
+    (partial_dir := tmp_path / "partial").mkdir()
+    partial_path = spool(partial_dir, {"type": "ccu.start", "host": "local"}, MAC.read_bytes())
+    partial = Run(
+        id="run-1p", wait=Wait(deadline=1.0), role="operator", about="task-1", lane="lane-a", stream=str(partial_path)
+    )
+    kp, _, dp = await run.stop("9.1", Effect("run.stop", {"run": "run-1p"}), State().put(task, partial))
+    assert (kp, dp["outcome"], dp["result"]) == ("run.ended", "lost", "lost: local process missing")
+    assert (dp["dollars"], dp["session"], dp["model"]) == (0.0125, done["session_id"], "claude-sonnet-5-5")
 
 
 def test_steps_pairs_claude_and_cursor_tool_calls_with_pagination(tmp_path: Path) -> None:
@@ -6342,6 +6377,11 @@ async def test_stream_append_restart_reattach_and_closed_preserve_existing_files
     replay_stream.chmod(0o644)
     replay_inode = replay_stream.stat().st_ino
 
+    open_closed = runs / "10b.0.jsonl"
+    open_closed.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+    open_closed.chmod(0o644)
+    open_inode = open_closed.stat().st_ino
+
     forbid_chmod_under(monkeypatch, runs)
 
     with permissive_umask():
@@ -6358,13 +6398,17 @@ async def test_stream_append_restart_reattach_and_closed_preserve_existing_files
     assert "appended-line" in lines
     assert err.read_text() == "prior-err\nnext-err\n"
 
-    # closed() appends to existing 0644 stream without chmod, and creates missing stream at 0600.
+    # closed() appends to an open 0644 stream without chmod, skips closed streams, and creates missing at 0600.
     with permissive_umask():
         run.closed(stream, "run-10", None, why="stopped")
+        run.closed(open_closed, "run-10b", None, why="stopped")
         fresh_closed = runs / "11.0.jsonl"
         run.closed(fresh_closed, "run-11", None, why="stopped")
     assert stat.S_IMODE(stream.stat().st_mode) == 0o644
-    assert stream.read_text().count("ccu.exit") == 2
+    assert stream.read_text().count("ccu.exit") == 1
+    assert open_closed.stat().st_ino == open_inode
+    assert stat.S_IMODE(open_closed.stat().st_mode) == 0o644
+    assert open_closed.read_text().count("ccu.exit") == 1
     assert stat.S_IMODE(fresh_closed.stat().st_mode) == 0o600
 
     # BoxHost.missing reattach appends to existing 0644 stream and creates .attach.pid at 0600.

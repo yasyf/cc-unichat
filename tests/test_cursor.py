@@ -802,7 +802,7 @@ async def test_cursor_run_stop_for_stopped_task_cancels_agent_with_lanes_reason(
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/v1/agents/bc-9/runs/run-9/cancel":
             cancelled.append(request.url.path)
-            return httpx.Response(200, json={})
+            return httpx.Response(200, json={"status": "CANCELLED"})
         if request.method == "GET" and request.url.path == "/v1/agents/bc-9/usage" and cancelled:
             assert request.url.params["runId"] == "run-9"
             usage = {"inputTokens": 314_169, "outputTokens": 94_251, "cacheReadTokens": 8_325_621}
@@ -3068,6 +3068,8 @@ async def test_cursor_follower_stop_during_open_stream_and_during_429_retry_afte
         if daemon_b.timer:
             daemon_b.timer.cancel()
         daemon_b.log.db.close()
+
+
 async def test_cursor_stream_creation_follow_and_settle_use_mode_0600_and_preserve_existing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
