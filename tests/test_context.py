@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cci, cli, context, pages, run, slack, threads, web, webhook
+from cc_unichat import cci, cli, context, daemon as daemon_mod, pages, run, slack, threads, web, webhook
 from cc_unichat.changes import REPOS, Change, Repo
 from cc_unichat.daemon import TOOLS, Daemon
 from cc_unichat.effects import Outcome, Refused
@@ -954,8 +954,17 @@ async def test_cli_lane_context_put_and_search_against_real_daemon_and_socket(
     written: list[dict[str, Any]] = []
 
     async def fake_write(id: str, effect: Effect, state: State) -> Outcome:
-        written.append(dict(effect.data))
-        return "context.written", effect.data["id"], {"repo": effect.data["repo"], "path": effect.data["path"]}
+        written.append(d := dict(effect.data))
+        if "Broken" in d["text"]:
+            failed = {
+                "op_id": d["op"],
+                "id": d["id"],
+                "repo": d["repo"],
+                "lane": d["lane"],
+                "error": "RuntimeError('no PR')",
+            }
+            return "context.failed", d["id"], failed
+        return "context.written", d["id"], {"repo": d["repo"], "path": d["path"], "op": d["op"], "pr": "o/docs/pull/7"}
 
     async def fake_channel(id: str, effect: Effect, state: State) -> Outcome:
         return "lane.configured", effect.data["lane"], {"channel": "C99"}
@@ -1006,7 +1015,7 @@ async def test_cli_lane_context_put_and_search_against_real_daemon_and_socket(
             put_ok = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["context", "put", str(rec_file), "--lane", "lane-store"]
             )
-            assert put_ok.exit_code == 0
+            assert put_ok.exit_code == 0 and json.loads(put_ok.output)["pr"] == "o/docs/pull/7"
             await drain()
             assert len(written) == 1
             assert written[0]["id"] == "store-v2/CH01"
@@ -1016,6 +1025,13 @@ async def test_cli_lane_context_put_and_search_against_real_daemon_and_socket(
                 CliRunner().invoke, cli.main, ["context", "put", str(rec_file), "--lane", "lane-missing"]
             )
             assert put_bad.exit_code == 1
+
+            rec_file.write_text("---\nkind: chunk\nstatus: open\n---\n# Broken lexer\n")
+            put_failed = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["context", "put", str(rec_file), "--lane", "lane-store"]
+            )
+            assert put_failed.exit_code == 1 and "RuntimeError('no PR')" in put_failed.output
+            assert daemon.watchers == [] and daemon.state["store-v2/CH02"].status == "failed"
 
             (pusher / "context/store-v2/rulings").mkdir(parents=True, exist_ok=True)
             merged_rel = "context/store-v2/rulings/RL009-fresh.md"
@@ -1200,7 +1216,7 @@ def test_red_check_on_daemon_pr_marks_record_failed_and_wakes_lane(
     assert rec_cci.submitted == rec_hook.submitted
 
     state, woke = log.append(state, 5.0, hk, hs, hd)
-    assert state["store-v2/CH01"].status == "failed"
+    assert (state["store-v2/CH01"].status, state["store-v2/CH01"].pr) == ("failed", None)
     assert [e.kind for _, e in woke] == ["run.start"]
     payload = json.loads(run.prompt(state, woke[0][1].data))
     assert payload["events"][0]["kind"] == "context.failed"
@@ -1403,6 +1419,7 @@ async def test_context_put_returns_record_and_bundles_multiple_files_into_one_pr
             one_reply = json.loads(one.output)
             assert one_reply["id"] == "store-v2/CH01"
             assert one_reply["path"] == "context/store-v2/plans/CH01-lexer.md"
+            assert one_reply["pr"] == "https://github.com/o/docs/pull/11"
             assert "records" not in one_reply
             await drain()
             assert daemon.state["store-v2/CH01"].pr == 11
@@ -2000,7 +2017,7 @@ async def test_context_put_refuses_stale_overwrite_when_main_blob_differs_from_r
         )
 
     fk, _, fd = await context.write("1.0", put_effect(""), State())
-    assert fk == "context.failed" and "no --read" in fd["error"] and gh_calls == []
+    assert fk == "context.failed" and f"{notes_rel} is on main: pass --read" in fd["error"] and gh_calls == []
 
     (proj / "unrelated.md").write_text("# Other\n")
     git(clone, "add", ".")
@@ -2757,3 +2774,265 @@ async def test_reapplying_context_preserves_explicit_supersedes_filtering_withou
         assert candidate[r_target] == state[r_target] and candidate[r_target].at == 14.0
         for rid in ("ruling-store-v2/RL001", "ruling-store-v2/RL002", "ruling-store-v2/RL003"):
             assert candidate[rid].at == 20.0
+
+
+@pytest.mark.anyio
+async def test_context_put_wait_timeout_returns_pending_without_leaking_watcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(daemon_mod, "PUT_WAIT", 0.05)
+
+    release = asyncio.Event()
+
+    async def slow_write(id: str, effect: Effect, state: State) -> Outcome:
+        d = effect.data
+        if "Multiline" in d["text"]:
+            err = {"op_id": d["op"], "id": d["id"], "repo": d["repo"], "lane": d["lane"], "error": "line one\nline two"}
+            return "context.failed", d["id"], err
+        await release.wait()
+        return "context.written", d["id"], {"repo": d["repo"], "path": d["path"], "op": d["op"], "pr": "o/docs/pull/7"}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return None
+
+    log = Log(tmp_path / "log.db")
+    state, _ = replay(
+        log,
+        State(),
+        [
+            (1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}),
+            (
+                2.0,
+                "context.indexed",
+                "o/docs",
+                {"commit": "init0", "base": "context/store-v2", "project": "store-v2", "records": []},
+            ),
+        ],
+    )
+    daemon = Daemon(log, {"context.write": slow_write, "channel.create": noop, "title": noop})
+    daemon.state = state
+
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            rec = tmp_path / "slow.md"
+            rec.write_text("---\nkind: chunk\nstatus: open\n---\n# Slow write\n")
+            timed = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["context", "put", str(rec), "--lane", "lane-store"]
+            )
+            assert timed.exit_code == 0
+            assert json.loads(timed.output)["pending"] is True
+            assert daemon.watchers == []
+
+            release.set()
+            while pending := [t for t in daemon.running if not t.done()]:
+                await asyncio.gather(*pending)
+            assert daemon.state["store-v2/CH01"].pr == 7
+
+            rec.write_text("---\nkind: chunk\nstatus: open\n---\n# Multiline fail\n")
+            failed = await asyncio.to_thread(
+                CliRunner().invoke, cli.main, ["context", "put", str(rec), "--lane", "lane-store"]
+            )
+            assert failed.exit_code == 1
+            assert failed.output.strip().splitlines() == ["Error: line one line two"]
+            assert daemon.watchers == []
+    finally:
+        for task in list(daemon.running):
+            task.cancel()
+        if daemon.running:
+            await asyncio.gather(*daemon.running, return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+def test_closed_unmerged_context_pr_clears_pending_records_via_webhook_and_cci(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}))
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    log = Log(tmp_path / "log.db")
+    state, _ = replay(
+        log,
+        State(),
+        [
+            (1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}),
+            (
+                2.0,
+                "context.indexed",
+                "o/docs",
+                {"commit": "init0", "base": "context/store-v2", "project": "store-v2", "records": []},
+            ),
+            (
+                3.0,
+                "context.put",
+                "lane-store",
+                {
+                    "files": [
+                        {"name": "a.md", "text": "---\nkind: chunk\n---\n# Alpha\n"},
+                        {"name": "b.md", "text": "---\nkind: chunk\n---\n# Beta\n"},
+                    ]
+                },
+            ),
+            (
+                4.0,
+                "context.written",
+                "store-v2/CH01",
+                {
+                    "repo": "o/docs",
+                    "path": "context/store-v2/plans/CH01-alpha.md",
+                    "op": "ctx-op-3",
+                    "ids": ["store-v2/CH01", "store-v2/CH02"],
+                    "pr": "https://github.com/o/docs/pull/15",
+                },
+            ),
+        ],
+    )
+    assert (state["store-v2/CH01"].pr, state["store-v2/CH02"].pr) == (15, 15)
+
+    closed_body = json.dumps(
+        {
+            "action": "closed",
+            "pull_request": {**PULL["pull_request"], "number": 15, "merged": False, "state": "closed"},
+            "repository": {"full_name": "o/docs"},
+        }
+    ).encode()
+    rec_hook = Recorder(state)
+    assert webhook.take(rec_hook, KEY, headers(closed_body), closed_body) == 200
+    assert len(rec_hook.submitted) == 1
+    hk, hs, hd = rec_hook.submitted[0]
+    assert (hk, hs, hd["op"], hd["pr"], hd["ids"]) == (
+        "context.failed",
+        "store-v2/CH01",
+        "context.closed",
+        15,
+        ["store-v2/CH01", "store-v2/CH02"],
+    )
+    assert hd["error"] == "PR #15 closed without merging"
+
+    rec_cci = Recorder(state)
+    cci_closed = record("pull_request", "closed", {"base": "main", "branch": "ctx", "repo": "o/docs"}, prs=("o/docs#15",))
+    cci.take(rec_cci, cci_closed)
+    assert rec_cci.submitted == rec_hook.submitted
+
+    state, woke = log.append(state, 5.0, hk, hs, hd)
+    assert (state["store-v2/CH01"].status, state["store-v2/CH01"].pr) == ("failed", None)
+    assert (state["store-v2/CH02"].status, state["store-v2/CH02"].pr) == ("failed", None)
+    assert [e.kind for _, e in woke] == ["run.start"]
+    assert log.replay()["store-v2/CH01"] == state["store-v2/CH01"]
+
+    rec_again = Recorder(state)
+    assert webhook.take(rec_again, KEY, headers(closed_body), closed_body) == 200
+    assert rec_again.submitted == []
+
+
+@pytest.mark.anyio
+async def test_missed_github_events_reconcile_closed_merged_and_open_context_prs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    proj = clone / "context/store-v2/plans"
+    proj.mkdir(parents=True)
+    (proj / "CH03-merged.md").write_text("---\nid: CH03\nkind: chunk\nstatus: open\n---\n# Merged\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "merge CH03")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha = git(clone, "rev-parse", "HEAD")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    log = Log(tmp_path / "log.db")
+    state, _ = replay(
+        log,
+        State(),
+        [
+            (1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}),
+            (
+                2.0,
+                "context.indexed",
+                "o/docs",
+                {"commit": sha, "base": "context/store-v2", "project": "store-v2", "records": []},
+            ),
+            (3.0, "context.put", "lane-store", {"name": "a.md", "text": "---\nkind: chunk\n---\n# Open\n"}),
+            (
+                4.0,
+                "context.written",
+                "store-v2/CH01",
+                {
+                    "repo": "o/docs",
+                    "path": "context/store-v2/plans/CH01-open.md",
+                    "op": "ctx-op-3",
+                    "pr": "o/docs/pull/41",
+                },
+            ),
+            (5.0, "context.put", "lane-store", {"name": "b.md", "text": "---\nkind: chunk\n---\n# Closed\n"}),
+            (
+                6.0,
+                "context.written",
+                "store-v2/CH02",
+                {
+                    "repo": "o/docs",
+                    "path": "context/store-v2/plans/CH02-closed.md",
+                    "op": "ctx-op-5",
+                    "pr": "o/docs/pull/42",
+                },
+            ),
+            (7.0, "context.put", "lane-store", {"name": "c.md", "text": "---\nkind: chunk\n---\n# Merged\n"}),
+            (
+                8.0,
+                "context.written",
+                "store-v2/CH03",
+                {
+                    "repo": "o/docs",
+                    "path": "context/store-v2/plans/CH03-merged.md",
+                    "op": "ctx-op-7",
+                    "pr": "o/docs/pull/43",
+                },
+            ),
+        ],
+    )
+
+    state, missed_out = log.append(state, 9.0, "github.missed", "github", {})
+    assert [(e.kind, e.data) for _, e in missed_out] == [
+        ("context.pr", {"repo": "o/docs", "number": 41}),
+        ("context.pr", {"repo": "o/docs", "number": 42}),
+        ("context.pr", {"repo": "o/docs", "number": 43}),
+    ]
+    _, woke_out = reduce(state, Event(99, 9.5, "host.woke", "host", {}))
+    assert woke_out == [e for _, e in missed_out]
+
+    states = {
+        "41": {"state": "OPEN", "mergeCommit": None},
+        "42": {"state": "CLOSED", "mergeCommit": None},
+        "43": {"state": "MERGED", "mergeCommit": {"oid": sha}},
+    }
+
+    async def fake_gh(*argv: str) -> str:
+        assert argv[:2] == ("pr", "view")
+        return json.dumps(states[argv[2]])
+
+    monkeypatch.setattr(context, "gh", fake_gh)
+
+    assert await context.pr_state(missed_out[0][0], missed_out[0][1], state) is None
+
+    closed_outcome = await context.pr_state(missed_out[1][0], missed_out[1][1], state)
+    assert closed_outcome is not None and closed_outcome[0] == "context.failed"
+    state, _ = log.append(state, 10.0, *closed_outcome)
+    assert (state["store-v2/CH02"].status, state["store-v2/CH02"].pr) == ("failed", None)
+
+    merged_outcome = await context.pr_state(missed_out[2][0], missed_out[2][1], state)
+    assert merged_outcome == ("context.merged", "o/docs", {"commit": sha, "number": 43})
+    state, merge_out = log.append(state, 11.0, *merged_outcome)
+    rk, rsub, rdata = await context.read(merge_out[0][0], merge_out[0][1], state)
+    state, _ = log.append(state, 12.0, rk, rsub, rdata)
+    rec3 = state["store-v2/CH03"]
+    assert (rec3.status, rec3.commit, rec3.pr) == ("open", sha, None)
+
+    _, after_out = reduce(state, Event(100, 13.0, "github.missed", "github", {}))
+    assert after_out == [Effect("context.pr", {"repo": "o/docs", "number": 41})]
+    assert dangling(state) == [] and stalled(state) == []
+    assert log.replay() == state

@@ -100,8 +100,8 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
             line = client.makefile().readline().strip()
     if not line:
         raise click.ClickException("daemon dropped the request")
-    if "refused" in (reply := json.loads(line)):
-        raise click.ClickException(str(reply["refused"]))
+    if why := (reply := json.loads(line)).get("refused") or reply.get("failed"):
+        raise click.ClickException(str(why))
     return reply
 
 
@@ -611,11 +611,14 @@ def ctx_group() -> None:
 @click.argument("files", nargs=-1, required=True, type=click.File())
 @click.option("--name", default="notes.md", help="The record's file name when its text comes on stdin as -.")
 @click.option("--lane", "lane_id", default="", help="The lane whose context directory receives the record.")
-@click.option("--read", default="", help="The commit you read these files at; a file main changed since is refused.")
+@click.option("--read", default="", help="The commit you read these files at, by default their checkout's HEAD.")
 @click.option("--by", default="", help="The run that produced these records.")
 def context_put(files: tuple[IO[str], ...], name: str, lane_id: str, read: str, by: str) -> None:
-    """Submit context record markdown files, or one on stdin as -, for the daemon to number, commit and merge."""
+    """Submit context record markdown files, or one on stdin as -, and print the PR merging them or why none can."""
     items = [{"name": name if f.name == "<stdin>" else Path(f.name).name, "text": f.read()} for f in files]
+    if not read and files[0].name != "<stdin>":
+        cmd = ("git", "-C", str(Path(files[0].name).resolve().parent), "rev-parse", "HEAD")
+        read = subprocess.run(cmd, capture_output=True, text=True).stdout.strip()
     extra = (items[0] if len(items) == 1 else {"files": items}) | ({"run": by} if by else {})
     send("context.put", lane_id, read=read, **extra)
 
