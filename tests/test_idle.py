@@ -1,17 +1,34 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from cc_unichat import changes, pages, run, spend
+from cc_unichat import changes, hosts, pages, reduce, run, spend
 from cc_unichat.changes import Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Task, Wait, until
+from cc_unichat.model import (
+    OWNER,
+    Ask,
+    Decision,
+    Effect,
+    Event,
+    Lane,
+    Post,
+    Record,
+    Run,
+    State,
+    Subject,
+    Task,
+    Wait,
+    until,
+)
 from cc_unichat.pages import IDLE_GRACE, Idle, ask_activity, stranded_targets
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
@@ -602,5 +619,292 @@ def test_stopped_lanes_closing_ask_legacy_upgrade_and_nonnumeric_ask_id(tmp_path
         assert "idle-ask-wait" not in state.subjects
         assert isinstance(state.subjects.get("idle-ask-custom"), Idle)
         assert "idle-ask-custom" in stranded_targets(state)
+    finally:
+        log.db.close()
+
+
+def test_task_waits_linear_on_150_task_chain_and_handles_diamonds_and_cycles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = [0]
+    orig = hosts.blockers
+
+    def counted_blockers(s: State, t: Task) -> tuple[list[str], list[str]]:
+        calls[0] += 1
+        return orig(s, t)
+
+    monkeypatch.setattr(hosts, "blockers", counted_blockers)
+    monkeypatch.setattr(pages, "blockers", counted_blockers)
+
+    def make_chain(n: int, *, failed_root: bool, deliverable: str) -> State:
+        subs: list[Subject] = [
+            Lane(id="lane-proj", wait=OWNER, channel="C1"),
+            Ask(id="ask-1", wait=OWNER, words="Chain", source="ask-1", lane="lane-proj", deliverable=deliverable),
+        ]
+        prev: str | None = None
+        if failed_root:
+            subs.append(
+                Task(id="task-0", wait=None, ask="ask-1", lane="lane-proj", brief="t0", outcome="failed", why="boom")
+            )
+            prev = "task-0"
+        for i in range(1, n + 1):
+            tid = f"task-{i}"
+            subs.append(
+                Task(
+                    id=tid,
+                    wait=until(prev) if prev else OWNER,
+                    ask="ask-1",
+                    lane="lane-proj",
+                    brief=f"t{i}",
+                    after=(prev,) if prev else (),
+                )
+            )
+            prev = tid
+        return State().put(*subs)
+
+    for deliverable in ("Ship chain", ""):
+        queued_chain = make_chain(150, failed_root=False, deliverable=deliverable)
+        calls[0] = 0
+        targets = stranded_targets(queued_chain)
+        assert calls[0] == 150
+        if deliverable:
+            assert targets["idle-ask-1"][1] == "queued" and targets["idle-ask-1"][2] == []
+        else:
+            assert targets == {}
+
+        calls[0] = 0
+        st, reasons, work_live = ask_activity(queued_chain, queued_chain["ask-1"])
+        assert calls[0] == 150 and (st, reasons, work_live) == ("queued", [], True)
+
+        failed_chain = make_chain(150, failed_root=True, deliverable=deliverable)
+        calls[0] = 0
+        targets = stranded_targets(failed_chain)
+        assert calls[0] == 150
+        _, st, reasons, work_live = targets["idle-ask-1"]
+        assert st == "stranded" and work_live is False and len(reasons) == 150
+        assert reasons[0] == "task-1 (task-0: failed)"
+        assert reasons[1] == "task-2 (task-1: blocked)"
+        assert reasons[-1] == "task-150 (task-149: blocked)"
+
+        calls[0] = 0
+        st2, reasons2, work_live2 = ask_activity(failed_chain, failed_chain["ask-1"])
+        assert calls[0] == 150 and (st2, reasons2, work_live2) == (st, reasons, work_live)
+
+    # Diamond DAG: shared root + mixed decision/failed branches call blockers once per task.
+    diamond = State().put(
+        Lane(id="lane-d", wait=OWNER, channel="C1"),
+        Ask(id="ask-d", wait=OWNER, words="Diamond", source="ask-d", lane="lane-d", deliverable="Ship"),
+        Decision(id="dec-d", wait=OWNER, ask="ask-d", lane="lane-d", doc=QUESTION),
+        Task(id="task-fail", wait=None, ask="ask-d", lane="lane-d", brief="fail", outcome="failed", why="nope"),
+        Task(id="task-root", wait=until("dec-d"), ask="ask-d", lane="lane-d", brief="root", after=("dec-d",)),
+        Task(id="task-left", wait=until("task-root"), ask="ask-d", lane="lane-d", brief="left", after=("task-root",)),
+        Task(
+            id="task-right",
+            wait=until("task-root", "task-fail"),
+            ask="ask-d",
+            lane="lane-d",
+            brief="right",
+            after=("task-root", "task-fail"),
+        ),
+        Task(
+            id="task-leaf",
+            wait=until("task-left", "task-right"),
+            ask="ask-d",
+            lane="lane-d",
+            brief="leaf",
+            after=("task-left", "task-right"),
+        ),
+    )
+    calls[0] = 0
+    st_d, reasons_d, _ = ask_activity(diamond, diamond["ask-d"])
+    assert calls[0] == 4 and st_d == "stranded"
+    assert sorted(reasons_d) == [
+        "task-leaf (task-left: blocked, task-right: blocked)",
+        "task-right (task-root: blocked, task-fail: failed)",
+    ]
+
+    # Synthetic cyclic task graph terminates cleanly via fallback without poisoning memo for acyclic siblings.
+    cyclic = State().put(
+        Lane(id="lane-c", wait=OWNER, channel="C1"),
+        Ask(id="ask-c", wait=OWNER, words="Cycle", source="ask-c", lane="lane-c", deliverable="Ship"),
+        Decision(id="dec-c", wait=OWNER, ask="ask-c", lane="lane-c", doc=QUESTION),
+        Task(id="task-a", wait=until("task-b"), ask="ask-c", lane="lane-c", brief="a", after=("task-b",)),
+        Task(id="task-b", wait=until("task-a"), ask="ask-c", lane="lane-c", brief="b", after=("task-a",)),
+        Task(id="task-ok", wait=until("dec-c"), ask="ask-c", lane="lane-c", brief="ok", after=("dec-c",)),
+    )
+    assert ask_activity(cyclic, cyclic["ask-c"]) == ("waiting", [], True)
+
+
+def test_wake_path_does_not_scan_historical_subjects_and_guards_run_alive_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CountedSubjects(Mapping[str, Subject]):
+        def __init__(self, data: Mapping[str, Subject]) -> None:
+            self._data = data
+            self.scans = 0
+
+        def __getitem__(self, key: str) -> Subject:
+            return self._data[key]
+
+        def __contains__(self, key: object) -> bool:
+            return key in self._data
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def __iter__(self) -> Iterator[str]:
+            self.scans += 1
+            return iter(self._data)
+
+    subs: list[Subject] = [
+        Lane(id="lane-proj", wait=OWNER, channel="C1", run="run-live"),
+        Ask(id="ask-1", wait=until("run-live"), words="Ship", source="ask-1", lane="lane-proj", deliverable="Ship it"),
+        Run(
+            id="run-live",
+            wait=Wait(deadline=1000.0),
+            role="owner",
+            about="lane-proj",
+            lane="lane-proj",
+            asks=frozenset({"ask-1"}),
+            started=100.0,
+        ),
+        Ask(id="ask-2", wait=until("dec-1"), words="Wait", source="ask-2", lane="lane-proj", deliverable="Wait"),
+        Decision(id="dec-1", wait=OWNER, ask="ask-2", lane="lane-proj", doc=QUESTION),
+        Post(id="post-1", wait=None, about="dec-1", channel="C1", doc=QUESTION, at=1.0, ref="https://s/p1"),
+        Ask(id="ask-closed", wait=None, words="Done", source="ask-closed", lane="lane-proj", deliverable="Old"),
+    ]
+    for i in range(1000):
+        subs.append(
+            Run(
+                id=f"run-h-{i}",
+                wait=None,
+                role="builder",
+                about=f"t-{i}",
+                lane="lane-proj",
+                outcome="ok",
+                finished=10.0,
+            )
+        )
+        subs.append(
+            Post(
+                id=f"post-h-{i}",
+                wait=None,
+                about=f"ask-h-{i}",
+                channel="C1",
+                doc=SAID,
+                at=10.0,
+                ref=f"https://s/h{i}",
+            )
+        )
+    base = State().put(*subs)
+    # Prime index once, then wrap subjects to prove steady-state wake calls do ZERO full-history scans.
+    live_idx, aux_idx = base._index()
+    counted = CountedSubjects(base.subjects)
+    st = State(subjects=counted, seq=base.seq, defects=base.defects, _live=live_idx, _aux=aux_idx)
+
+    assert "idle-ask-1" in stranded_targets(st)
+    assert ask_activity(st, st["ask-1"])[0] == "active"
+    assert ask_activity(st, st["ask-2"])[0] == "waiting"
+    assert run.returned(st, Event(50, 900.0, "deadline.fired", "idle-ask-1", {"deadline": 900.0})) == {
+        "stranded": {"ask": "ask-1", "deliverable": "Ship it", "reasons": ["no active, queued, or waited work"]}
+    }
+    assert run.returned(st, Event(51, 900.0, "deadline.fired", "idle-ask-closed", {"deadline": 900.0})) == {}
+    assert counted.scans == 0
+
+    # Lease-only run.alive skips stranded_targets completely.
+    target_calls = [0]
+    real_targets = pages.stranded_targets
+
+    def spy_targets(s: State) -> dict[str, tuple[Ask, str, list[str], bool]]:
+        target_calls[0] += 1
+        return real_targets(s)
+
+    monkeypatch.setattr(pages, "stranded_targets", spy_targets)
+    ev_alive = Event(100, 200.0, "run.alive", "run-live", {"progress": "step 2"})
+    after_alive, eff_alive = reduce.HANDLERS["run.alive"](base, ev_alive)
+    pages.watch_idle(base, after_alive, ev_alive, list(eff_alive))
+    assert target_calls[0] == 0
+
+    # Non-lease run.alive (long-run warning, released held run effect, or lane update) MUST NOT skip watch_idle!
+    warned_after = base.put(replace(base["run-live"], warned=True))
+    pages.watch_idle(base, warned_after, ev_alive, [])
+    assert target_calls[0] == 1
+
+    pages.watch_idle(base, after_alive, ev_alive, [Effect("run.start", {"run": "run-x"})])
+    assert target_calls[0] == 2
+
+    ledger_after = after_alive.put(replace(after_alive["lane-proj"], ledger=("note",)))
+    pages.watch_idle(base, ledger_after, ev_alive, [])
+    assert target_calls[0] == 3
+
+
+def test_state_index_tracks_decision_posts_records_and_replay_parity(tmp_path: Path) -> None:
+    # Decision with BOTH published post and later returned post is NOT rejected (remains waiting).
+    mixed_dec = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("dec-1"), words="Decide", source="ask-1", lane="lane-a", deliverable="Ship"),
+        Decision(id="dec-1", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
+        Post(id="post-1", wait=None, about="dec-1", channel="C1", doc=QUESTION, at=1.0, ref="https://s/p1"),
+        Post(id="post-2", wait=None, about="dec-1", channel="C1", doc=QUESTION, at=2.0, returned=("redraw err",)),
+    )
+    assert ask_activity(mixed_dec, mixed_dec["ask-1"])[0] == "waiting"
+
+    # Answering closes decision (evicts non-returned post), undoing reopens decision (re-tracks post).
+    closed_dec = mixed_dec.put(replace(mixed_dec["dec-1"], wait=None, answer="Wait for Friday", answered_at=3.0))
+    assert "post-1" not in closed_dec._index()[1]
+    reopened_dec = closed_dec.put(replace(closed_dec["dec-1"], wait=OWNER, answer=None, answered_at=None))
+    assert "post-1" in reopened_dec._index()[1]
+    assert ask_activity(reopened_dec, reopened_dec["ask-1"])[0] == "waiting"
+
+    # Dropping decision cleans its non-returned posts from aux index.
+    dropped_dec = mixed_dec.drop("dec-1")
+    assert "post-1" not in dropped_dec._index()[1]
+
+    # Record transitioning from open -> done leaves aux index and drops Idle.
+    story, ask_id, run_id = open_deliverable_story(deliverable="", with_context=True)
+    rec = Record(
+        id="proj/QN02",
+        wait=None,
+        kind="question",
+        path="context/proj/questions/QN02.md",
+        title="Open Q",
+        status="open",
+        lane="lane-proj",
+        commit="c1",
+    )
+    story.state = story.state.put(rec)
+    story.at = 100.0
+    story("run.ended", run_id, outcome="ok")
+    assert f"idle-{ask_id}" in story.state.subjects and "proj/QN02" in story.state._index()[1]
+
+    done_rec_state = story.state.put(replace(rec, status="done"))
+    assert "proj/QN02" not in done_rec_state._index()[1]
+    ev_sync = Event(999, 150.0, "daemon.started", "daemon", {"following": []})
+    synced, _ = pages.watch_idle(story.state, done_rec_state, ev_sync, [])
+    assert f"idle-{ask_id}" not in synced.subjects
+
+    # Replay parity across decision answer + undo + idle wake lifecycle.
+    log = Log(tmp_path / "parity.db")
+    try:
+        s = State()
+        for at, kind, sub, data in (
+            (10.0, "budget.configured", BUDGET, DEFAULT),
+            (20.0, "lane.configured", "lane-proj", {"channel": "C1"}),
+            (30.0, "lane.asked", "lane-proj", {"text": "Ship", "deliverable": "Ship"}),
+        ):
+            s, _ = log.append(s, at, kind, sub, data)
+        aid, r1 = "ask-3", s["lane-proj"].run
+        assert r1 is not None
+        s, _ = log.append(s, 40.0, "decide", aid, {"doc": QUESTION})
+        did, pid = f"dec-{s.seq}", f"post-{s.seq}"
+        s, _ = log.append(s, 41.0, "post.published", pid, {"ref": "https://acme.slack.com/archives/C1/p1"})
+        s, _ = log.append(s, 42.0, "run.alive", r1, {"progress": "waiting"})
+        s, _ = log.append(s, 50.0, "run.ended", r1, {"outcome": "ok"})
+        assert f"idle-{aid}" not in s.subjects
+        s, _ = log.append(s, 60.0, "decision.answered", did, {"answer": "Wait for Friday"})
+        s, _ = log.append(s, 65.0, "decision.undone", did, {})
+        assert ask_activity(s, s[aid])[0] in ("active", "waiting")
+        assert Log(tmp_path / "parity.db").replay() == s
+        assert Log(tmp_path / "parity.db").replay(rebuild=True) == s
     finally:
         log.db.close()
