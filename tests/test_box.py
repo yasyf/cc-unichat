@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import math
 import os
 import subprocess
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -12,7 +16,7 @@ from click.testing import CliRunner
 from cc_unichat import run
 from cc_unichat.changes import PRE_PUSH, identities, push_guard
 from cc_unichat.cli import main
-from cc_unichat.model import Event, State
+from cc_unichat.model import Event, Run, State, Wait
 from cc_unichat.reduce import reduce
 
 SEED = (
@@ -51,6 +55,41 @@ async def test_a_box_gets_only_the_keys_its_config_names(
     await run.keyed("bx_1", keys)
     assert calls == pushed
     assert ("bx_1" in run.KEYS) == bool(pushed), "a pushed box renews its keys only once they near expiry"
+
+
+@pytest.mark.parametrize("keys", [["github", "github_app"], []])
+async def test_a_box_renews_only_its_configured_keys_and_retries_a_missing_one_three_times(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], keys: list[str]
+) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    async def output(*argv: str) -> bytes:
+        calls.append(argv)
+        return json.dumps(
+            {"machine": "bx_1", "missing": {"github_app": "github_app key command: exit status 1"}}
+        ).encode()
+
+    async def alive(*args: object) -> tuple[str, str, dict]:
+        return "run.alive", "run-1", {}
+
+    monkeypatch.setattr(run, "remote", lambda *verb: list(verb))
+    monkeypatch.setattr(run, "output", output)
+    monkeypatch.setitem(run.PROFILES["hosts"], "box_keys", keys)
+    for name in ("KEYS", "RENEWING", "MISSED", "MISSING"):
+        monkeypatch.setattr(run, name, {})
+    monkeypatch.setattr(run.Host, "probe", alive)
+    box = Run(id="run-1", wait=Wait(deadline=1.0), role="builder", about="a", host="bx_1")
+    head = {"driver": run.BOX, "host": "bx_1", "step": "ccu-1"}
+    await run.keyed("bx_1", run.scope(head))
+    for _ in range(5):
+        if run.KEYS.get("bx_1", 0.0) < math.inf:
+            run.KEYS["bx_1"] = time.time() + run.RENEW
+        await run.BOX_HOST.probe(box, tmp_path / "s.jsonl", (head, 0, None, None, None, {}, 0, None), "1.0", State())
+        await asyncio.gather(*list(run.RENEWING.values()))
+    scoped = ("keys", "push", "--only", "github,github_app", "bx_1")
+    assert calls == ([scoped] * 4 if keys else []), "a box's renewals push only its box_keys, three retries at most"
+    assert not keys or run.KEYS["bx_1"] == math.inf, "after three retries a missing key waits for the next renewal"
+    assert not keys or "no more after 4 pushes" in capsys.readouterr().err
 
 
 def test_an_old_logs_box_that_broke_before_its_command_exited_still_replays_as_a_defect() -> None:

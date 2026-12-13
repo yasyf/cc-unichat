@@ -4626,6 +4626,23 @@ async def test_start_ignores_unparseable_keys_push_output_and_clears_cached_expi
     assert (kind, data["host"]) == ("run.started", "m-1") and "m-1" not in run.KEYS
 
 
+async def test_start_names_the_keys_a_push_left_out_and_pushes_again_in_five_minutes(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    why = "github_app key command ccx vcs auth token --json acme/mono: exit status 1"
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    monkeypatch.setenv("FAKE_KEYS", json.dumps({"machine": "m-1", "missing": {"github_app": why}}))
+    for name in ("KEYS", "MISSED", "MISSING"):
+        monkeypatch.setattr(run, name, {})
+    story = routed()
+    story("task", "ask-1", brief="build it")
+    effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    kind, _, data = await run.start("6.0", effect, story.state)
+    assert (kind, data["keys_missing"]) == ("run.started", {"github_app": why})
+    assert run.MISSING_RETRY - 5 < run.KEYS["m-1"] - time.time() - run.RENEW <= run.MISSING_RETRY
+    assert f"m-1 lacks keys, pushing again in 5 minutes: {why}" in capsys.readouterr().err
+
+
 def make_remote_config_repo(tmp_path: Path, *, repo_url: str = "https://github.com/acme/mono") -> tuple[Path, Path]:
     def git(*argv: str) -> None:
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True)
