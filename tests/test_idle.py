@@ -1,19 +1,19 @@
 from __future__ import annotations
 
 import json
-import os
-import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from cc_unichat import changes, meta, spend
+from cc_unichat import changes, pages, run, spend
 from cc_unichat.changes import Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Effect, Lane, Record, Run, State, Task, Wait, until
-from cc_unichat.pages import IDLE_GRACE, Idle, ask_activity, idle_entries
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Task, Wait, until
+from cc_unichat.pages import IDLE_GRACE, Idle, ask_activity, stranded_targets
+from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.cases import QUESTION
 from tests.test_reduce import SAID, Story
@@ -34,112 +34,130 @@ def open_deliverable_story(
     return story, ask_id, run_id
 
 
-def test_incident_shape_one_open_decision_and_77_remaining_question_records_signals_operator_only() -> None:
-    story, ask_id, run_id = open_deliverable_story()
-    story("decide", ask_id, doc=QUESTION)
-    dec_id = f"dec-{story.state.seq}"
-    records = [
+def test_stranded_unfinished_ask_wakes_coordinator_once_without_looping_or_operator_tell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    log = Log(tmp_path / "log.db")
+    try:
+        state = State()
+        for at, kind, sub, data in (
+            (10.0, "budget.configured", BUDGET, DEFAULT),
+            (20.0, "lane.configured", "lane-proj", {"channel": "C1"}),
+            (30.0, "lane.asked", "lane-proj", {"text": "Ship report", "deliverable": "Ship report"}),
+        ):
+            state, _ = log.append(state, at, kind, sub, data)
+        ask_id, run1 = "ask-3", state["lane-proj"].run
+        assert run1 is not None
+        assert ask_activity(state, state[ask_id])[0] == "active"
+        assert f"idle-{ask_id}" not in state.subjects
+
+        # Coordinator turn ends leaving unmet deliverable with no active, queued, or waited work.
+        state, ended_box = log.append(state, 100.0, "run.ended", run1, {"outcome": "ok"})
+        assert not any(e.kind == "operator.tell" for _, e in ended_box)
+        assert state[f"idle-{ask_id}"] == Idle(
+            id=f"idle-{ask_id}", wait=Wait(deadline=100.0 + IDLE_GRACE), target=ask_id, lane="lane-proj"
+        )
+        assert ask_activity(state, state[ask_id]) == ("stranded", [], False)
+        assert "Idle asks" not in spend.live(state, 100.0)
+
+        # Grace expires -> wakes coordinator ONCE (no operator.tell!) with actionable stranded payload in prompt!
+        due = 100.0 + IDLE_GRACE
+        state, woke_box = log.append(state, due, "deadline.fired", f"idle-{ask_id}", {"deadline": due})
+        starts = [e for _, e in woke_box if e.kind == "run.start"]
+        assert not any(e.kind == "operator.tell" for _, e in woke_box)
+        assert len(starts) == 1 and starts[0].data["role"] == "owner" and starts[0].data["lane"] == "lane-proj"
+        assert state[f"idle-{ask_id}"] == Idle(
+            id=f"idle-{ask_id}", wait=None, target=ask_id, lane="lane-proj", reported=True
+        )
+        payload = json.loads(run.prompt(state, starts[0].data))
+        ev = next(e for e in payload["events"] if e["kind"] == "deadline.fired" and e["subject"] == f"idle-{ask_id}")
+        assert ev["stranded"] == {
+            "ask": ask_id,
+            "deliverable": "Ship report",
+            "reasons": ["no active, queued, or waited work"],
+        }
+
+        # Coordinator wake turn posts non-done status and ends without scheduling work -> NO loop!
+        run2 = starts[0].data["run"]
+        state, _ = log.append(state, due + 5.0, "say", ask_id, {"doc": SAID})
+        post_id = f"post-{state.seq}"
+        state, _ = log.append(
+            state, due + 6.0, "post.published", post_id, {"ref": "https://acme.slack.com/archives/C1/p5"}
+        )
+        state, _ = log.append(state, due + 10.0, "run.ended", run2, {"outcome": "ok"})
+        assert state[f"idle-{ask_id}"] == Idle(
+            id=f"idle-{ask_id}", wait=None, target=ask_id, lane="lane-proj", reported=True
+        )
+        assert state["lane-proj"].run is None and state["lane-proj"].pending == ()
+        assert dangling(state) == [] and stalled(state) == [] and state.defects == {}
+        assert Log(tmp_path / "log.db").replay() == state
+        assert Log(tmp_path / "log.db").replay(rebuild=True) == state
+    finally:
+        log.db.close()
+
+    # Empty deliverable with open context records and no waits also strands and wakes coordinator once.
+    no_text, ask2, run2 = open_deliverable_story(deliverable="", with_context=True)
+    no_text.state = no_text.state.put(
         Record(
-            id="proj/QN01",
+            id="proj/QN02",
             wait=None,
             kind="question",
-            path="context/proj/questions/QN01.md",
-            title="Already decided",
-            status="ruled",
+            path="context/proj/questions/QN02.md",
+            title="Open question",
+            status="open",
             lane="lane-proj",
             commit="c1",
-        ),
-        *(
-            Record(
-                id=f"proj/QN{i:02d}",
-                wait=None,
-                kind="question",
-                path=f"context/proj/questions/QN{i:02d}.md",
-                title=f"Decision row {i}",
-                status="open",
-                lane="lane-proj",
-                commit="c1",
-            )
-            for i in range(2, 79)
-        ),
-    ]
-    story.state = story.state.put(*records)
-
-    # While coordinator run is active, ask is active and no Idle timer is armed.
-    assert ask_activity(story.state, story.state[ask_id], story.at)[0] == "active"
-    assert f"idle-{ask_id}" not in story.state.subjects
-
-    # Coordinator turn ends leaving 1 open card and 77 open question records with no active/queued work.
-    story.at = 100.0
-    ended_effs = story("run.ended", run_id, outcome="ok")
-    assert not any(e.kind == "operator.tell" for e in ended_effs)
-    idle_sub = story.state[f"idle-{ask_id}"]
-    assert isinstance(idle_sub, Idle) and idle_sub.open and idle_sub.wait == Wait(deadline=100.0 + IDLE_GRACE)
-
-    st, rem, waits = ask_activity(story.state, story.state[ask_id], 100.0)
-    assert st == "idle"
-    assert rem == [f"1 open decision ({dec_id})", "77 open question records"]
-    assert waits == [f"decision: {dec_id} ({QUESTION['title']})"]
-
-    live_out = spend.live(story.state, 100.0)
-    assert "Idle asks (1):" in live_out
-    assert ask_id in live_out and "Resolve all 78 decision rows" in live_out
-    assert "77 open question records" in live_out and f"decision: {dec_id}" in live_out
-    assert "unblocked" not in live_out.lower()
-
-    # Firing the grace deadline emits only operator.tell (no owner post, no auto-launched run).
-    story.at = 100.0 + IDLE_GRACE
-    fired = story("deadline.fired", f"idle-{ask_id}", deadline=story.at)
-    assert [e.kind for e in fired] == ["operator.tell"]
-    told = fired[0].data
-    assert told["about"] == ask_id and told["lane"] == "lane-proj" and "to" not in told
-    assert f"Idle ask {ask_id} (lane-proj): no active or queued work." in told["text"]
-    assert "Deliverable: Resolve all 78 decision rows" in told["text"]
-    assert f"Remaining: 1 open decision ({dec_id}), 77 open question records" in told["text"]
-    assert f"Waits: decision: {dec_id} ({QUESTION['title']})" in told["text"]
-    assert "unblocked" not in told["text"].lower()
-    assert story.state[f"idle-{ask_id}"] == Idle(
-        id=f"idle-{ask_id}", wait=None, target=ask_id, lane="lane-proj", reported=True
+        )
     )
-
-    # Also works when deliverable text is not explicitly set, using open context records on the lane.
-    no_text, ask2, run2 = open_deliverable_story(deliverable="", with_context=True)
-    no_text.state = no_text.state.put(*records)
     no_text.at = 200.0
     no_text("run.ended", run2, outcome="ok")
     assert no_text.state[f"idle-{ask2}"].wait == Wait(deadline=200.0 + IDLE_GRACE)
     no_text.at = 200.0 + IDLE_GRACE
-    [eff2] = no_text("deadline.fired", f"idle-{ask2}", deadline=no_text.at)
-    assert eff2.kind == "operator.tell" and "77 open question records" in eff2.data["text"]
-    assert "Waits: none recorded" in eff2.data["text"]
+    eff2 = no_text("deadline.fired", f"idle-{ask2}", deadline=no_text.at)
+    assert any(e.kind == "run.start" and e.data["role"] == "owner" for e in eff2)
+    assert not any(e.kind == "operator.tell" for e in eff2)
+
+    # Repo-configured deliverables[lane] triggers stranded wake without ask.deliverable.
+    monkeypatch.setitem(changes.REPOS, "o/r", Repo("o/r", {"deliverables": {"lane-proj": "Repo-level goal"}}))
+    s3, ask3, run3 = open_deliverable_story(deliverable="", with_context=False)
+    s3.at = 20.0
+    s3("run.ended", run3, outcome="ok")
+    assert isinstance(s3.state[f"idle-{ask3}"], Idle) and s3.state[f"idle-{ask3}"].open
 
 
-def test_actual_waits_cover_decision_scheduled_check_external_dependency_and_none_recorded() -> None:
-    # 1. Legitimate single owner decision wait: reported neutrally, never labeled unblocked.
-    s_dec, ask_d, run_d = open_deliverable_story(deliverable="Pick release day", with_context=False)
-    s_dec("decide", ask_d, doc=QUESTION)
-    dec_id = f"dec-{s_dec.state.seq}"
-    s_dec.at = 10.0
-    s_dec("run.ended", run_d, outcome="ok")
-    s_dec.at = 10.0 + IDLE_GRACE
-    [eff_d] = s_dec("deadline.fired", f"idle-{ask_d}", deadline=s_dec.at)
-    assert f"Waits: decision: {dec_id} ({QUESTION['title']})" in eff_d.data["text"]
-    assert "unblocked" not in eff_d.data["text"].lower()
+def test_distinguishes_owner_external_and_timer_waits_from_stranded() -> None:
+    # 1. Open owner decision card (even with 77 open question records!) is a legitimate owner wait -> NOT stranded!
+    story, ask_id, run_id = open_deliverable_story()
+    story("decide", ask_id, doc=QUESTION)
+    records = [
+        Record(
+            id=f"proj/QN{i:02d}",
+            wait=None,
+            kind="question",
+            path=f"context/proj/questions/QN{i:02d}.md",
+            title=f"Decision row {i}",
+            status="open",
+            lane="lane-proj",
+            commit="c1",
+        )
+        for i in range(2, 79)
+    ]
+    story.state = story.state.put(*records)
+    story.at = 100.0
+    story("run.ended", run_id, outcome="ok")
+    assert ask_activity(story.state, story.state[ask_id])[0] == "waiting"
+    assert f"idle-{ask_id}" not in story.state.subjects
 
-    # 2. Scheduled check (--at beyond grace).
+    # 2. Scheduled check-back (--at beyond grace) is a legitimate timer wait -> NOT stranded!
     s_chk, ask_c, run_c = open_deliverable_story(deliverable="Verify canary", with_context=False)
     s_chk.at = 100.0
     s_chk("task", ask_c, brief="Check canary metrics", at=100.0 + 3600.0)
-    task_c = f"task-{s_chk.state.seq}"
     s_chk("run.ended", run_c, outcome="ok")
-    st_c, rem_c, waits_c = ask_activity(s_chk.state, s_chk.state[ask_c], 100.0)
-    assert st_c == "idle" and rem_c == [f"1 open task ({task_c})"]
-    assert waits_c[0].startswith(f"scheduled check: {task_c} (looks again ")
-    s_chk.at = 100.0 + IDLE_GRACE
-    [eff_c] = s_chk("deadline.fired", f"idle-{ask_c}", deadline=s_chk.at)
-    assert f"Waits: scheduled check: {task_c}" in eff_c.data["text"]
+    assert ask_activity(s_chk.state, s_chk.state[ask_c])[0] == "waiting"
+    assert f"idle-{ask_c}" not in s_chk.state.subjects
 
-    # 3a. External dependency: open PR waiting on external CI / review (no approval card).
+    # 3a. Open PR waiting on external CI/review (no approval card) -> external wait, NOT stranded!
     s_pr, ask_p, run_p = open_deliverable_story(deliverable="Land PR", with_context=False)
     pr = Change(
         id="o/r#7",
@@ -156,15 +174,12 @@ def test_actual_waits_cover_decision_scheduled_check_external_dependency_and_non
     s_pr.state = s_pr.state.put(pr)
     s_pr.at = 20.0
     s_pr("run.ended", run_p, outcome="ok")
-    assert ask_activity(s_pr.state, s_pr.state[ask_p], 20.0) == (
-        "idle",
-        ["1 open PR (o/r#7)"],
-        ["external dependency: o/r#7 (PR pending)"],
-    )
+    assert ask_activity(s_pr.state, s_pr.state[ask_p])[0] == "waiting"
+    assert f"idle-{ask_p}" not in s_pr.state.subjects
 
-    # 3b. Open PR with open Approval card reports as decision (not duplicated as external dependency).
+    # 3b. Open PR with open Approval card -> owner wait, NOT stranded!
     app = Approval(id="o/r#7@abc1234", wait=OWNER, ask=ask_p, lane="lane-proj", change="o/r#7", doc=QUESTION)
-    pr_with_app = Change(
+    pr_app = Change(
         id="o/r#7",
         wait=until("o/r#7@abc1234"),
         repo="o/r",
@@ -176,12 +191,10 @@ def test_actual_waits_cover_decision_scheduled_check_external_dependency_and_non
         title="Add endpoint",
         approval="o/r#7@abc1234",
     )
-    s_pr.state = s_pr.state.put(pr_with_app, app)
-    st_app, rem_app, waits_app = ask_activity(s_pr.state, s_pr.state[ask_p], 20.0)
-    assert st_app == "idle" and rem_app == ["1 open PR (o/r#7)"]
-    assert waits_app == ["decision: o/r#7@abc1234 (Add endpoint)"]
+    s_pr.state = s_pr.state.put(pr_app, app)
+    assert ask_activity(s_pr.state, s_pr.state[ask_p])[0] == "waiting"
 
-    # 3c. External dependency: child task waiting on parent lane.
+    # 3c. Child role=parent waiting on LIVE parent lane -> external wait, NOT stranded!
     parent_state = State().put(
         Lane(id="lane-up", wait=OWNER, channel="C1"),
         Lane(id="lane-child", wait=OWNER, channel="C1", parent="lane-up"),
@@ -197,38 +210,44 @@ def test_actual_waits_cover_decision_scheduled_check_external_dependency_and_non
             id="task-p", wait=until("lane-up"), ask="ask-child", lane="lane-child", brief="Need ruling", role="parent"
         ),
     )
-    assert ask_activity(parent_state, parent_state["ask-child"], 0.0) == (
-        "idle",
-        ["none recorded"],
-        ["external dependency: task-p (waiting on lane-up)"],
+    assert ask_activity(parent_state, parent_state["ask-child"])[0] == "waiting"
+
+    # 4. Task gated directly OR transitively (across asks) by an open owner Decision -> waiting, NOT stranded!
+    dec_gate = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("task-a"), words="Downstream", source="ask-1", lane="lane-a", deliverable="Ship"),
+        Ask(id="ask-2", wait=until("dec-1"), words="Upstream", source="ask-2", lane="lane-a"),
+        Decision(id="dec-1", wait=OWNER, ask="ask-2", lane="lane-a", doc=QUESTION),
+        Task(id="task-b", wait=until("dec-1"), ask="ask-2", lane="lane-a", brief="Mid", after=("dec-1",)),
+        Task(id="task-a", wait=until("task-b"), ask="ask-1", lane="lane-a", brief="Leaf", after=("task-b",)),
     )
+    assert ask_activity(dec_gate, dec_gate["ask-1"])[0] == "waiting"
 
-    # 4. None recorded: open ask with unmet deliverable and no recorded wait.
-    s_none, ask_n, run_n = open_deliverable_story(deliverable="Ship report", with_context=False)
-    s_none.at = 50.0
-    s_none("run.ended", run_n, outcome="ok")
-    assert ask_activity(s_none.state, s_none.state[ask_n], 50.0) == ("idle", ["none recorded"], ["none recorded"])
-    s_none.at = 50.0 + IDLE_GRACE
-    [eff_n] = s_none("deadline.fired", f"idle-{ask_n}", deadline=s_none.at)
-    assert "Remaining: none recorded" in eff_n.data["text"] and "Waits: none recorded" in eff_n.data["text"]
+    # 5. Rejected Decision (post returned, never published) is NOT a valid owner wait -> stranded!
+    rej_dec = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("dec-1"), words="Bad card", source="ask-1", lane="lane-a", deliverable="Ship"),
+        Decision(id="dec-1", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
+        Post(id="post-1", wait=None, about="dec-1", channel="C1", doc=QUESTION, at=1.0, returned=("bad doc",)),
+    )
+    assert ask_activity(rej_dec, rej_dec["ask-1"])[0] == "stranded"
 
 
-def test_distinguishes_active_queued_and_idle_including_caps_spend_and_sibling_asks() -> None:
+def test_distinguishes_genuine_active_queued_and_cross_ask_upstream_from_stranded() -> None:
     # Active: unheld task run.
     story, ask_id, run_id = open_deliverable_story(deliverable="Ship feature", with_context=False)
     story("task", ask_id, brief="Build feature", role="builder")
-    task_id = f"task-{story.state.seq}"
     story("run.ended", run_id, outcome="ok")
-    assert ask_activity(story.state, story.state[ask_id], story.at)[0] == "active"
+    assert ask_activity(story.state, story.state[ask_id])[0] == "active"
     assert f"idle-{ask_id}" not in story.state.subjects
 
-    # Queued: task waiting behind host cap (no live run for task-q).
+    # Queued: runnable task waiting behind host cap.
     capped = State().put(
         Lane(id="lane-a", wait=OWNER, channel="C1"),
         Ask(id="ask-1", wait=until("task-q"), words="Build", source="ask-1", lane="lane-a", deliverable="Ship"),
         Task(id="task-q", wait=OWNER, ask="ask-1", lane="lane-a", brief="Queued work", role="builder"),
     )
-    assert ask_activity(capped, capped["ask-1"], 0.0)[0] == "queued"
+    assert ask_activity(capped, capped["ask-1"])[0] == "queued"
 
     # Queued: run held on spend ceiling.
     held_spend = State().put(
@@ -244,22 +263,22 @@ def test_distinguishes_active_queued_and_idle_including_caps_spend_and_sibling_a
             held={"run": "run-h"},
         ),
     )
-    assert ask_activity(held_spend, held_spend["ask-1"], 0.0)[0] == "queued"
+    assert ask_activity(held_spend, held_spend["ask-1"])[0] == "queued"
 
     # Queued: pending lane wake for this ask.
     pending_wake = State().put(
         Lane(id="lane-a", wait=OWNER, channel="C1", pending=(9,), asks=frozenset({"ask-1"})),
         Ask(id="ask-1", wait=OWNER, words="Build", source="ask-1", lane="lane-a", deliverable="Ship"),
     )
-    assert ask_activity(pending_wake, pending_wake["ask-1"], 0.0)[0] == "queued"
+    assert ask_activity(pending_wake, pending_wake["ask-1"])[0] == "queued"
 
-    # Active: lane-wide coordinator turn (asks empty, e.g. operator steer via cci.record).
+    # Active: lane-wide coordinator turn (asks empty).
     steered = State().put(
         Lane(id="lane-a", wait=until("run-s"), channel="C1", run="run-s"),
         Ask(id="ask-1", wait=OWNER, words="Build", source="ask-1", lane="lane-a", deliverable="Ship"),
         Run(id="run-s", wait=Wait(deadline=600.0), role="owner", about="lane-a", lane="lane-a"),
     )
-    assert ask_activity(steered, steered["ask-1"], 0.0)[0] == "active"
+    assert ask_activity(steered, steered["ask-1"])[0] == "active"
 
     # Active: child ask has an active run -> parent ask is active.
     with_child = State().put(
@@ -269,73 +288,141 @@ def test_distinguishes_active_queued_and_idle_including_caps_spend_and_sibling_a
         Task(id="task-c", wait=until("run-c"), ask="ask-c", lane="lane-a", brief="Run", role="builder"),
         Run(id="run-c", wait=Wait(deadline=600.0), role="builder", about="task-c", lane="lane-a"),
     )
-    assert ask_activity(with_child, with_child["ask-p"], 0.0)[0] == "active"
+    assert ask_activity(with_child, with_child["ask-p"])[0] == "active"
 
-    # Idle: coordinator turn on the same lane explicitly for a DIFFERENT ask does not hide idle.
-    sibling_busy = State().put(
-        Lane(id="lane-a", wait=until("run-other"), channel="C1", run="run-other"),
-        Ask(id="ask-1", wait=OWNER, words="Idle one", source="ask-1", lane="lane-a", deliverable="Ship 1"),
-        Ask(id="ask-2", wait=until("run-other"), words="Active one", source="ask-2", lane="lane-a"),
-        Run(
-            id="run-other",
-            wait=Wait(deadline=600.0),
-            role="owner",
-            about="lane-a",
-            lane="lane-a",
-            asks=frozenset({"ask-2"}),
-        ),
+    # Cross-ask upstream: task in ask-1 waiting on task in ask-2 that is RUNNING -> active, or QUEUED -> queued!
+    cross_live = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("task-a"), words="Down", source="ask-1", lane="lane-a", deliverable="Ship"),
+        Ask(id="ask-2", wait=until("task-b"), words="Up", source="ask-2", lane="lane-a"),
+        Task(id="task-b", wait=until("run-b"), ask="ask-2", lane="lane-a", brief="Up", role="builder"),
+        Run(id="run-b", wait=Wait(deadline=600.0), role="builder", about="task-b", lane="lane-a"),
+        Task(id="task-a", wait=until("task-b"), ask="ask-1", lane="lane-a", brief="Down", after=("task-b",)),
     )
-    assert ask_activity(sibling_busy, sibling_busy["ask-1"], 0.0)[0] == "idle"
-    assert task_id in story.state.subjects
+    assert ask_activity(cross_live, cross_live["ask-1"])[0] == "active"
+    cross_queued = cross_live.drop("run-b").put(
+        Task(id="task-b", wait=OWNER, ask="ask-2", lane="lane-a", brief="Up", role="builder")
+    )
+    assert ask_activity(cross_queued, cross_queued["ask-1"])[0] == "queued"
+
+    # Transient work starting before IDLE_GRACE drops the armed Idle timer.
+    s_tr, ask_tr, run_tr = open_deliverable_story(deliverable="Ship", with_context=False)
+    s_tr.at = 100.0
+    s_tr("run.ended", run_tr, outcome="ok")
+    assert s_tr.state[f"idle-{ask_tr}"].wait == Wait(deadline=100.0 + IDLE_GRACE)
+    s_tr.at = 130.0
+    s_tr("task", ask_tr, brief="Start next step", role="builder")
+    assert f"idle-{ask_tr}" not in s_tr.state.subjects
+
+    # Sibling coordinator turn (explicitly for ask-2) does NOT hide stranded ask-1; firing queues pending wake once!
+    s_sib, ask1, run1 = open_deliverable_story(deliverable="Ship 1", with_context=False)
+    s_sib.at = 50.0
+    s_sib("run.ended", run1, outcome="ok")
+    assert s_sib.state[f"idle-{ask1}"].wait == Wait(deadline=50.0 + IDLE_GRACE)
+    s_sib("lane.asked", "lane-proj", text="Other ask")
+    run_other = s_sib.state["lane-proj"].run
+    assert run_other is not None and ask1 not in s_sib.state[run_other].asks
+    assert ask_activity(s_sib.state, s_sib.state[ask1])[0] == "stranded"
+    s_sib.at = 50.0 + IDLE_GRACE
+    eff_sib = s_sib("deadline.fired", f"idle-{ask1}", deadline=s_sib.at)
+    assert not any(e.kind == "operator.tell" for e in eff_sib)
+    assert s_sib.state[f"idle-{ask1}"].reported is True
+    assert ask1 in s_sib.state["lane-proj"].asks and s_sib.state.seq in s_sib.state["lane-proj"].pending
+    # Finishing sibling turn starts the queued wake for ask1; ending that wake without work does NOT loop!
+    eff_end = s_sib("run.ended", run_other, outcome="ok")
+    wake_run = next(e.data["run"] for e in eff_end if e.kind == "run.start" and e.data["role"] == "owner")
+    assert ask1 in s_sib.state[wake_run].asks
+    s_sib("run.ended", wake_run, outcome="ok")
+    assert s_sib.state[f"idle-{ask1}"].reported is True and not s_sib.state[f"idle-{ask1}"].open
+    assert s_sib.state["lane-proj"].run is None
 
 
-def test_avoids_transient_noise_between_turns_and_short_checkbacks() -> None:
-    # Work queued before IDLE_GRACE drops the armed Idle timer.
-    story, ask_id, run_id = open_deliverable_story(deliverable="Ship", with_context=False)
-    story.at = 100.0
-    story("run.ended", run_id, outcome="ok")
-    deadline = story.state[f"idle-{ask_id}"].wait.deadline
-    assert deadline == 100.0 + IDLE_GRACE
+def test_failed_ancestor_direct_transitive_and_withdrawn_decision_wakes_coordinator_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    log = Log(tmp_path / "log.db")
+    try:
+        state = State()
+        for at, kind, sub, data in (
+            (1.0, "budget.configured", BUDGET, DEFAULT),
+            (2.0, "lane.configured", "lane-proj", {"channel": "C1"}),
+            # No explicit deliverable: failed-ancestor blocked task MUST still be caught as stranded!
+            (3.0, "lane.asked", "lane-proj", {"text": "Run DAG", "deliverable": ""}),
+        ):
+            state, _ = log.append(state, at, kind, sub, data)
+        ask_id, run0 = "ask-3", state["lane-proj"].run
+        assert run0 is not None
+        state, _ = log.append(state, 4.0, "task", ask_id, {"brief": "upstream", "role": "research"})
+        up_id, up_run = f"task-{state.seq}", f"run-{state.seq}"
+        state, _ = log.append(state, 5.0, "task", ask_id, {"brief": "mid", "role": "research", "after": [up_id]})
+        mid_id = f"task-{state.seq}"
+        state, _ = log.append(state, 6.0, "task", ask_id, {"brief": "leaf", "role": "research", "after": [mid_id]})
+        leaf_id = f"task-{state.seq}"
+        state, _ = log.append(state, 7.0, "run.ended", run0, {"outcome": "ok"})
+        state, _ = log.append(state, 8.0, "run.ended", up_run, {"outcome": "failed", "result": "boom"})
+        # End the coordinator turn woken by upstream failure without fixing mid/leaf.
+        state, _ = log.append(state, 10.0, "run.ended", state["lane-proj"].run, {"outcome": "ok"})
 
-    story.at = 130.0
-    story("task", ask_id, brief="Start next step", role="builder")
-    assert f"idle-{ask_id}" not in story.state.subjects
+        st, failed, _ = ask_activity(state, state[ask_id])
+        assert st == "stranded"
+        assert any(f"{mid_id} ({up_id}: failed)" == f for f in failed)
+        assert any(f"{leaf_id} ({mid_id}: blocked)" == f for f in failed)
+        assert state[f"idle-{ask_id}"].wait == Wait(deadline=10.0 + IDLE_GRACE)
 
-    # Short scheduled check-back fires before IDLE_GRACE and wakes lane cleanly without operator alert.
-    short_s, ask_s, run_s = open_deliverable_story(deliverable="Poll once", with_context=False)
-    short_s.at = 200.0
-    short_s("task", ask_s, brief="Quick check", at=260.0)
-    chk_id = f"task-{short_s.state.seq}"
-    short_s("run.ended", run_s, outcome="ok")
-    assert short_s.state[f"idle-{ask_s}"].wait == Wait(deadline=200.0 + IDLE_GRACE)
-    short_s.at = 260.0
-    woke = short_s("deadline.fired", chk_id, deadline=260.0)
-    assert any(e.kind == "run.start" for e in woke) and not any(e.kind == "operator.tell" for e in woke)
-    assert f"idle-{ask_s}" not in short_s.state.subjects
+        # Even if an unrelated open Decision is present, failed ancestor is STILL stranded!
+        state, _ = log.append(state, 11.0, "decide", ask_id, {"doc": QUESTION})
+        assert ask_activity(state, state[ask_id])[0] == "stranded"
+        assert state[f"idle-{ask_id}"].open
+
+        # Fire grace deadline -> wakes coordinator ONCE with failed-ancestor reasons in prompt!
+        due = 10.0 + IDLE_GRACE
+        state, woke = log.append(state, due, "deadline.fired", f"idle-{ask_id}", {"deadline": due})
+        starts = [e for _, e in woke if e.kind == "run.start" and e.data["role"] == "owner"]
+        assert len(starts) == 1 and not any(e.kind == "operator.tell" for _, e in woke)
+        payload = json.loads(run.prompt(state, starts[0].data))
+        ev = next(e for e in payload["events"] if e["kind"] == "deadline.fired" and e["subject"] == f"idle-{ask_id}")
+        assert any(f"{mid_id} ({up_id}: failed)" == r for r in ev["stranded"]["reasons"])
+
+        # Coordinator ignores failed ancestor and ends turn -> NO loop!
+        state, _ = log.append(state, due + 5.0, "run.ended", starts[0].data["run"], {"outcome": "ok"})
+        assert state[f"idle-{ask_id}"].reported is True and not state[f"idle-{ask_id}"].open
+
+        # Rewiring mid clears the failed ancestor -> mid starts running and Idle drops!
+        state, _ = log.append(state, due + 10.0, "task.updated", mid_id, {"after": []})
+        assert f"idle-{ask_id}" not in state.subjects
+        assert ask_activity(state, state[ask_id])[0] == "active"
+        assert dangling(state) == [] and stalled(state) == []
+    finally:
+        log.db.close()
+
+    # Withdrawn decision blocking task is also stranded.
+    s_wd, ask_w, run_w = open_deliverable_story(deliverable="", with_context=False)
+    s_wd("decide", ask_w, doc=QUESTION)
+    dec_w = f"dec-{s_wd.state.seq}"
+    s_wd("task", ask_w, brief="gated", role="research", after=[dec_w])
+    t_w = f"task-{s_wd.state.seq}"
+    s_wd("say", ask_w, doc=SAID, withdraws=dec_w)
+    s_wd("run.ended", run_w, outcome="ok")
+    st_w, failed_w, _ = ask_activity(s_wd.state, s_wd.state[ask_w])
+    assert st_w == "stranded" and failed_w == [f"{t_w} ({dec_w}: withdrawn)"]
+    assert isinstance(s_wd.state.subjects.get(f"idle-{ask_w}"), Idle)
 
 
 @pytest.mark.anyio
-async def test_operator_delivery_dedupes_across_restarts_and_signals_again_on_new_idle_episode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    posts_log = tmp_path / "cci_posts.log"
-    fake_cci = tmp_path / "cci"
-    fake_cci.write_text(
-        f"#!{sys.executable}\n"
-        "import json, pathlib, sys\n"
-        f"p = pathlib.Path({str(posts_log)!r})\n"
-        "rec = {'argv': sys.argv[1:], 'text': sys.stdin.read()}\n"
-        "with p.open('a') as f:\n"
-        "    f.write(json.dumps(rec) + '\\n')\n"
-        "print('#99')\n"
-    )
-    fake_cci.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
-
+async def test_daemon_wakes_once_across_restarts_spend_hold_and_new_episodes(tmp_path: Path) -> None:
     now = [1000.0]
+    started_owners: list[dict[str, Any]] = []
+    tells: list[dict[str, Any]] = []
 
     async def stub_start(id: str, effect: Effect, st: State) -> Outcome:
+        if effect.data["role"] == "owner":
+            started_owners.append(dict(effect.data))
         return "run.started", effect.data["run"], {"host": "local", "stream": "/s/stub.jsonl", "pid": 1}
+
+    async def stub_tell(id: str, effect: Effect, st: State) -> Outcome | None:
+        tells.append(dict(effect.data))
+        return None
 
     async def stub_check(id: str, effect: Effect, st: State) -> Outcome:
         return "run.alive", effect.data["run"], {"progress": "ok"}
@@ -343,26 +430,9 @@ async def test_operator_delivery_dedupes_across_restarts_and_signals_again_on_ne
     async def stub_follow(id: str, effect: Effect, st: State) -> Outcome:
         return "run.alive", effect.data["run"], {"progress": "ok"}
 
-    async def stub_ctx_read(id: str, effect: Effect, st: State) -> Outcome:
-        recs = [
-            {
-                "id": f"proj/QN{i:02d}",
-                "project": "proj",
-                "kind": "question",
-                "path": f"context/proj/questions/QN{i:02d}.md",
-                "title": f"Row {i}",
-                "status": "ruled" if i == 1 else "open",
-                "cites": [],
-                "lane": "lane-proj",
-            }
-            for i in range(1, 79)
-        ]
-        return "context.indexed", "o/docs", {**effect.data, "commit": "c1", "records": recs, "removed": []}
-
     execs = {
         **EXECUTORS,
-        "operator.tell": meta.tell,
-        "context.read": stub_ctx_read,
+        "operator.tell": stub_tell,
         "run.start": stub_start,
         "run.check": stub_check,
         "run.follow": stub_follow,
@@ -375,20 +445,18 @@ async def test_operator_delivery_dedupes_across_restarts_and_signals_again_on_ne
     db_path = tmp_path / "log.db"
     d1 = Daemon(Log(db_path), execs, now=lambda: now[0])
     d1.submit("budget.configured", BUDGET, DEFAULT)
-    d1.submit("lane.configured", "lane-proj", {"channel": "C1", "context": "o/docs:context/proj"})
-    d1.submit("lane.asked", "lane-proj", {"text": "Finish rows", "deliverable": "Resolve 78 decision rows"})
+    d1.submit("lane.configured", "lane-proj", {"channel": "C1"})
+    d1.submit("lane.asked", "lane-proj", {"text": "Finish migration", "deliverable": "Finish migration"})
     ask_id = f"ask-{d1.state.seq}"
     run1 = d1.state["lane-proj"].run
     assert run1 is not None
-    d1.submit("decide", ask_id, {"doc": QUESTION})
-    dec_id = f"dec-{d1.state.seq}"
     await settle(d1)
+    assert len(started_owners) == 1
 
     # End coordinator run -> Idle armed at 1000 + IDLE_GRACE.
     d1.submit("run.ended", run1, {"outcome": "ok"})
     await settle(d1)
     assert isinstance(d1.state[f"idle-{ask_id}"], Idle) and d1.state[f"idle-{ask_id}"].open
-    assert not posts_log.exists()
 
     # Restart BEFORE grace deadline: preserves deadline, emits nothing early.
     d1.log.db.close()
@@ -398,60 +466,87 @@ async def test_operator_delivery_dedupes_across_restarts_and_signals_again_on_ne
     d2.resume()
     await settle(d2)
     assert d2.state[f"idle-{ask_id}"].wait == Wait(deadline=1000.0 + IDLE_GRACE)
-    assert not posts_log.exists()
+    assert len(started_owners) == 1 and tells == []
 
-    # Cross grace deadline -> delivers ONCE via cci post to operator@ccu.
+    # Cross grace deadline -> wakes coordinator ONCE (no operator.tell!).
     now[0] = 1000.0 + IDLE_GRACE + 1.0
     d2.drain()
     await settle(d2)
-    sent = [json.loads(line) for line in posts_log.read_text().splitlines() if line.strip()]
-    assert len(sent) == 1
-    assert sent[0]["argv"][:8] == ["post", "--drive", "ccu", "--lane", "lane-proj", "--kind", "report", "--id"]
-    assert sent[0]["argv"][9:] == ["--to", "operator@ccu", "--path", "-"]
-    assert ask_id in sent[0]["text"] and dec_id in sent[0]["text"] and "Resolve 78 decision rows" in sent[0]["text"]
-    assert "77 open question records" in sent[0]["text"]
+    assert len(started_owners) == 2 and tells == []
+    wake_run = d2.state["lane-proj"].run
+    assert wake_run is not None
     assert d2.state[f"idle-{ask_id}"].reported is True and not d2.state[f"idle-{ask_id}"].open
 
-    # Repeated checks, decision resurface, and daemon restart AFTER reporting emit NO duplicate.
-    assert "Idle asks (1):" in spend.live(d2.state, now[0])
-    dec_due = d2.state[dec_id].wait.deadline
-    assert dec_due is not None
-    now[0] = dec_due
-    d2.drain()
+    # Wake turn does nothing and ends -> NO re-arm, NO loop even across daemon restart!
+    now[0] += 10.0
+    d2.submit("run.ended", wake_run, {"outcome": "ok"})
     await settle(d2)
+    assert d2.state[f"idle-{ask_id}"].reported is True and not d2.state[f"idle-{ask_id}"].open
     d2.log.db.close()
 
-    now[0] += 500.0
+    now[0] += IDLE_GRACE + 500.0
     d3 = Daemon(Log(db_path), execs, now=lambda: now[0])
     d3.started()
     d3.resume()
+    d3.drain()
     await settle(d3)
-    assert len(posts_log.read_text().splitlines()) == 1
+    assert len(started_owners) == 2 and tells == []
 
-    # New idle episode: answering decision wakes lane -> active (drops Idle) -> turn ends -> signals AGAIN once.
-    d3.submit("decision.answered", dec_id, {"answer": "Wait for Friday"})
+    # New episode via Decision: opening drops Idle; answering wakes coordinator -> ending stranded wakes ONCE again!
+    d3.submit("decide", ask_id, {"doc": QUESTION})
+    dec_id = f"dec-{d3.state.seq}"
     await settle(d3)
     assert f"idle-{ask_id}" not in d3.state.subjects
-    run2 = d3.state["lane-proj"].run
-    assert run2 is not None
+    d3.submit("decision.answered", dec_id, {"answer": "Wait for Friday"})
+    await settle(d3)
+    assert len(started_owners) == 3
+    run3 = d3.state["lane-proj"].run
+    assert run3 is not None
     now[0] += 30.0
-    d3.submit("run.ended", run2, {"outcome": "ok"})
+    d3.submit("run.ended", run3, {"outcome": "ok", "dollars": 1.5})
     await settle(d3)
     assert isinstance(d3.state[f"idle-{ask_id}"], Idle) and d3.state[f"idle-{ask_id}"].open
+
+    # Hold the second wake behind spend ceiling -> stays reported=True (no loop after Raise answered and turn ends!).
+    d3.submit("budget.configured", BUDGET, DEFAULT | {"ceilings": {"0": 100.0, "1": 100.0, "2": 1.0}})
     now[0] += IDLE_GRACE + 1.0
     d3.drain()
     await settle(d3)
-    all_sent = [json.loads(line) for line in posts_log.read_text().splitlines() if line.strip()]
-    assert len(all_sent) == 2
-    assert "Waits: none recorded" in all_sent[1]["text"]
-    assert "77 open question records" in all_sent[1]["text"]
+    assert d3.state[f"idle-{ask_id}"].reported is True and not d3.state[f"idle-{ask_id}"].open
+    held_run = d3.state["lane-proj"].run
+    assert held_run is not None and d3.state[held_run].held is not None
+    assert len(started_owners) == 3
+    raise_card = next(d for d in d3.state.live(Decision) if d.lane == "lane-proj")
+    d3.submit("decision.answered", raise_card.id, {"answer": raise_card.label})
+    await settle(d3)
+    assert len(started_owners) == 4 and d3.state[held_run].held is None
+    now[0] += 10.0
+    d3.submit("run.ended", held_run, {"outcome": "ok"})
+    await settle(d3)
+    # Unread decision.answered in held_run.inbox runs one follow-up turn; ending it still does NOT loop!
+    if (follow := d3.state["lane-proj"].run) is not None:
+        now[0] += 10.0
+        d3.submit("run.ended", follow, {"outcome": "ok"})
+        await settle(d3)
+    assert d3.state[f"idle-{ask_id}"].reported is True and not d3.state[f"idle-{ask_id}"].open
+    assert d3.state["lane-proj"].run is None and tells == []
+
+    # Changing deliverable while reported=True starts a fresh episode; clearing deliverable drops Idle.
+    now[0] += 20.0
+    d3.submit("ask.deliverable", ask_id, {"deliverable": "Finish phase 2"})
+    assert isinstance(d3.state[f"idle-{ask_id}"], Idle) and d3.state[f"idle-{ask_id}"].open
+    d3.submit("ask.deliverable", ask_id, {"deliverable": ""})
+    assert f"idle-{ask_id}" not in d3.state.subjects
+
+    assert d3.state.defects == {}
+    assert dangling(d3.state) == [] and stalled(d3.state) == []
+    assert Log(db_path).replay() == d3.state
+    assert Log(db_path).replay(rebuild=True) == d3.state
     d3.log.db.close()
 
 
-def test_closing_ask_clearing_deliverable_repo_config_and_legacy_upgrade(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Closing ask drops Idle and prevents signal.
+def test_stopped_lanes_closing_ask_legacy_upgrade_and_nonnumeric_ask_id(tmp_path: Path) -> None:
+    # 1. Closing ask drops Idle.
     story, ask_id, run_id = open_deliverable_story(deliverable="Ship it", with_context=False)
     story.at = 10.0
     story("run.ended", run_id, outcome="ok")
@@ -461,94 +556,51 @@ def test_closing_ask_clearing_deliverable_repo_config_and_legacy_upgrade(
     story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p9")
     assert not story.state[ask_id].open and f"idle-{ask_id}" not in story.state.subjects
 
-    # Clearing deliverable drops Idle when no open context records exist.
-    s2, ask2, run2 = open_deliverable_story(deliverable="Temp goal", with_context=False)
-    s2.at = 10.0
-    s2("run.ended", run2, outcome="ok")
-    assert f"idle-{ask2}" in s2.state.subjects
-    s2("ask.deliverable", ask2, deliverable="")
-    assert f"idle-{ask2}" not in s2.state.subjects
+    # 2. Stopping a lane drops Idle and NEVER wakes the stopped lane.
+    s_stop, ask_s, run_s = open_deliverable_story(deliverable="Stop me", with_context=False)
+    s_stop.at = 10.0
+    s_stop("run.ended", run_s, outcome="ok")
+    assert s_stop.state[f"idle-{ask_s}"].open
+    s_stop("lane.stopped", "lane-proj", why="cancelled")
+    assert f"idle-{ask_s}" not in s_stop.state.subjects
+    assert s_stop.state["lane-proj"].run is None and s_stop.state["lane-proj"].pending == ()
+    # Even if a stale Idle subject existed on a stopped lane, wake_idle drops it and emits nothing!
+    stale = Idle(id=f"idle-{ask_s}", wait=Wait(deadline=99.0), target=ask_s, lane="lane-proj")
+    after_wake, effs = pages.wake_idle(
+        s_stop.state.put(stale), Event(99, 99.0, "deadline.fired", stale.id, {"deadline": 99.0}), stale
+    )
+    assert stale.id not in after_wake.subjects and effs == []
 
-    # Repo-configured deliverables[lane] triggers without ask.deliverable.
-    monkeypatch.setitem(changes.REPOS, "o/r", Repo("o/r", {"deliverables": {"lane-proj": "Repo-level goal"}}))
-    s3, ask3, run3 = open_deliverable_story(deliverable="", with_context=False)
-    s3.at = 20.0
-    s3("run.ended", run3, outcome="ok")
-    assert isinstance(s3.state[f"idle-{ask3}"], Idle)
-    assert "Repo-level goal" in spend.live(s3.state, 20.0)
-
-    # Legacy saved state (no Idle rows) loads cleanly and daemon.started arms Idle after grace (no immediate burst).
+    # 3. Legacy saved state (no Idle rows) + pre-upgrade stale Idle rows on legitimately waiting asks.
     log = Log(tmp_path / "legacy.db")
-    base = State().put(
-        Lane(id="lane-leg", wait=OWNER, channel="C1"),
-        Ask(id="ask-99", wait=OWNER, words="Old ask", source="ask-99", lane="lane-leg", deliverable="Finish old"),
-    )
-    log.db.execute("begin immediate")
-    with log.db:
-        log.persist(State(), base, {}, full=True)
-    loaded = log.replay()
-    assert "idle-ask-99" not in loaded.subjects
-    state, effs = log.append(loaded, 5000.0, "daemon.started", "daemon", {"following": []})
-    assert not any(e.kind == "operator.tell" for _, e in effs)
-    assert state["idle-ask-99"] == Idle(
-        id="idle-ask-99", wait=Wait(deadline=5000.0 + IDLE_GRACE), target="ask-99", lane="lane-leg"
-    )
-    log.db.close()
-
-
-def test_idle_reuses_graph_state_for_blocked_and_unverified_dependencies() -> None:
-    story, ask_id, run_id = open_deliverable_story(deliverable="Ship verified DAG", with_context=False)
-    # Upstream task fails -> blocks downstream task.
-    story("task", ask_id, brief="upstream", role="research")
-    up_id, up_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
-    story("task", ask_id, brief="downstream", role="research", after=[up_id])
-    down_id = f"task-{story.state.seq}"
-    story("run.ended", run_id, outcome="ok")
-    story("run.ended", up_run, outcome="failed", result="check failed")
-    assert story.state[up_id].outcome == "failed"
-    # End the coordinator wake caused by upstream failing.
-    if story.state["lane-proj"].run:
-        story("run.ended", story.state["lane-proj"].run, outcome="ok")
-
-    # Downstream is blocked on failed upstream -> ask is IDLE (not queued!) and names the graph blocker.
-    st, rem, waits = ask_activity(story.state, story.state[ask_id], at=100.0)
-    assert st == "idle"
-    assert any(f"{down_id} (blocked by {up_id}: failed)" in w for w in waits)
-    assert isinstance(story.state.subjects.get(f"idle-{ask_id}"), Idle)
-    assert f"blocked by {up_id}: failed" in spend.live(story.state, 100.0)
-
-    # Rewiring downstream via task.updated unblocks and starts it, dropping Idle.
-    story("task.updated", down_id, after=[])
-    assert f"idle-{ask_id}" not in story.state.subjects
-    assert ask_activity(story.state, story.state[ask_id], at=110.0)[0] == "active"
-
-    # Separate ask waiting on a decision edge via --after reports idle with the decision under waits.
-    s2, ask2, run2 = open_deliverable_story(deliverable="Decision gated", with_context=False)
-    s2("decide", ask2, doc=QUESTION)
-    dec2 = f"dec-{s2.state.seq}"
-    s2("task", ask2, brief="gated", role="research", after=[dec2])
-    s2("run.ended", run2, outcome="ok")
-    st2, _, waits2 = ask_activity(s2.state, s2.state[ask2], at=50.0)
-    assert st2 == "idle" and any(dec2 in w for w in waits2)
-    assert isinstance(s2.state.subjects.get(f"idle-{ask2}"), Idle)
-
-
-def test_idle_entries_handles_nonnumeric_ask_id_at_daemon_started(tmp_path: Path) -> None:
-    log = Log(tmp_path / "nonnum.db")
     try:
-        state = State().put(
-            Lane(id="lane-a", wait=OWNER, channel="web/lane-a"),
+        base = State().put(
+            Lane(id="lane-leg", wait=OWNER, channel="C1"),
+            Ask(id="ask-99", wait=OWNER, words="Stranded", source="ask-99", lane="lane-leg", deliverable="Finish old"),
             Ask(
-                id="ask-custom",
-                wait=OWNER,
-                words="finish migration",
-                source="ask-custom",
-                lane="lane-a",
-                deliverable="Ship it",
+                id="ask-wait",
+                wait=until("dec-1"),
+                words="Waiting",
+                source="ask-wait",
+                lane="lane-leg",
+                deliverable="Wait on owner",
             ),
+            Decision(id="dec-1", wait=OWNER, ask="ask-wait", lane="lane-leg", doc=QUESTION),
+            Idle(id="idle-ask-wait", wait=Wait(deadline=6000.0), target="ask-wait", lane="lane-leg"),
+            Ask(id="ask-custom", wait=OWNER, words="Custom", source="ask-custom", lane="lane-leg", deliverable="Ship"),
         )
-        state, _ = log.append(state, 100.0, "daemon.started", "daemon", {"following": []})
+        log.db.execute("begin immediate")
+        with log.db:
+            log.persist(State(), base, {}, full=True)
+        loaded = log.replay()
+        assert "idle-ask-99" not in loaded.subjects and "idle-ask-wait" in loaded.subjects
+        state, effs = log.append(loaded, 5000.0, "daemon.started", "daemon", {"following": []})
+        assert not any(e.kind in ("operator.tell", "run.start") for _, e in effs)
+        assert state["idle-ask-99"] == Idle(
+            id="idle-ask-99", wait=Wait(deadline=5000.0 + IDLE_GRACE), target="ask-99", lane="lane-leg"
+        )
+        assert "idle-ask-wait" not in state.subjects
         assert isinstance(state.subjects.get("idle-ask-custom"), Idle)
-        assert [a.id for a, *_ in idle_entries(state, 100.0)] == ["ask-custom"]
+        assert "idle-ask-custom" in stranded_targets(state)
     finally:
         log.db.close()

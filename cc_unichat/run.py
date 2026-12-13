@@ -33,7 +33,7 @@ from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task
-from .pages import AskSummary, ask_status, ask_summaries, deliverable_items, runs_by, slotless
+from .pages import AskSummary, ask_activity, ask_status, ask_summaries, deliverable_items, runs_by, slotless
 from .speak import ROLES, flat, prefix, system, told, worker_rules
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
@@ -402,6 +402,11 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
         return {"long_running": {"task": r.about, "hours": hours, "host": r.host}}
     if event.kind == "deadline.fired" and isinstance(task := state.subjects.get(event.subject), Task):
         return {"task": task.id, "brief": task.brief}
+    if event.kind == "deadline.fired" and event.subject.startswith("idle-"):
+        if isinstance(ask := state.subjects.get(event.subject.removeprefix("idle-")), Ask):
+            _, failed, _ = ask_activity(state, ask)
+            why = failed or ["no active, queued, or waited work"]
+            return {"stranded": {"ask": ask.id, "deliverable": context.deliverable_of(ask), "reasons": why}}
     if event.kind in ("run.ended", "deadline.fired") and isinstance(r := state.subjects.get(event.subject), Run):
         if r.open or not isinstance(task := state.subjects.get(r.about), Task):
             return {}
