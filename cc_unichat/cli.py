@@ -550,44 +550,38 @@ def check(kind: str, doc: str) -> None:
     click.echo(json.dumps({"ok": True, "kind": kind}))
 
 
-def load_json(stream: IO[str], hint: str = "DEFINITION") -> Any:
-    try:
-        return json.load(stream)
-    except ValueError as err:
-        raise click.BadParameter(str(err), param_hint=hint) from None
-
-
 @main.group(name="drive")
 def drive_group() -> None:
     """Validate, start, and revise drives, or permanently stop a whole lane."""
 
 
-@drive_group.command(name="check")
-@click.argument("target")
-@click.argument("definition", type=click.File())
-def drive_check(target: str, definition: IO[str]) -> None:
-    """Dry-run drive start for DEFINITION (JSON file or `-`) against TARGET with no side effects."""
-    click.echo(rpc("drive.check", target, drive=load_json(definition))["text"])
+def drive_command(name: str, help_text: str) -> click.Command:
+    kind = {"check": "drive.check", "start": "drive.started", "revise": "drive.revised"}[name]
+    key, arg = ("revise", "spec") if name == "revise" else ("drive", "definition")
+    params: list[click.Parameter] = [click.Argument(["target"]), click.Argument([arg], type=click.File())]
+    if name != "check":
+        params.append(click.Option(["--ledger"], metavar="LINE", help="Append one line to the lane's ledger."))
+
+    def callback(target: str, ledger: str | None = None, **kw: Any) -> None:
+        try:
+            raw = json.load(kw[arg])
+        except ValueError as err:
+            raise click.BadParameter(str(err), param_hint=arg.upper()) from None
+        data = {key: raw} | ({"ledger": ledger} if ledger is not None else {})
+        if name == "check":
+            click.echo(rpc(kind, target, **data)["text"])
+        else:
+            send(kind, target, **data)
+
+    return click.Command(name, callback=callback, params=params, help=help_text)
 
 
-@drive_group.command(name="start")
-@click.argument("target")
-@click.argument("definition", type=click.File())
-@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
-def drive_start(target: str, definition: IO[str], ledger: str | None) -> None:
-    """Compile DEFINITION (JSON file or `-`) on the daemon and atomically dispatch its tasks on TARGET."""
-    send("drive.started", target, drive=load_json(definition), **({"ledger": ledger} if ledger is not None else {}))
-
-
-@drive_group.command(name="revise")
-@click.argument("target")
-@click.argument("spec", type=click.File())
-@click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
-def drive_revise(target: str, spec: IO[str], ledger: str | None) -> None:
-    """Apply partial drive revision SPEC (JSON file or `-`) to TARGET without disturbing active work."""
-    send("drive.revised", target, revise=load_json(spec, "SPEC"), **({"ledger": ledger} if ledger is not None else {}))
-
-
+for spec in (
+    ("check", "Dry-run drive start for DEFINITION (JSON file or `-`) against TARGET with no side effects."),
+    ("start", "Compile DEFINITION (JSON file or `-`) on the daemon and atomically dispatch its tasks on TARGET."),
+    ("revise", "Apply partial drive revision SPEC (JSON file or `-`) to TARGET without disturbing active work."),
+):
+    drive_group.add_command(drive_command(*spec))
 drive_group.add_command(stop_lane, name="stop")
 
 
