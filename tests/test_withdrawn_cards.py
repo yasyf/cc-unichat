@@ -5,12 +5,14 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from cc_unichat import daemon, log, reduce, slack
 from cc_unichat.changes import Approval
 from cc_unichat.doc import Doc
 from cc_unichat.model import OWNER, WEB, Decision, Effect, Event, Post, State
 from tests.test_changes import APPROVAL, CARD, H1, H2, H3, PR, built, grade, pull, read
-from tests.test_reduce import ASKED, routed
+from tests.test_reduce import ASKED, Story, routed
 
 ROOT_C1 = "https://acme.slack.com/archives/C1/p1700000000000100"
 ROOT_C2 = "https://acme.slack.com/archives/C2/p1700000000000200"
@@ -791,3 +793,101 @@ def test_seeded_combined_withdrawals_moves_delayed_receipts_restarts_and_dashboa
                 effs = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Drop."}]}, withdraws="ask-1")
                 assert [e for e in effs if e.kind == "publish"] == []
             check_step(effs)
+
+
+@pytest.mark.anyio
+async def test_raise_card_digest_receipts_survive_resurface_channel_move_and_stop(tmp_path: Path) -> None:
+    from cc_unichat.slack import Slack
+    from cc_unichat.spend import BUDGET, Raise
+    from tests.test_slack import Fake, flag
+    from tests.test_spend import CAPPED, NY, lane
+
+    # 1. Resurfaced Raise card keeps its single waiting reminder when spend rises and settles on receipt.
+    story = Story()
+    story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(story, 1)
+    lane(story, 2)
+    run1, run2 = story.state["lane-1"].run, story.state["lane-2"].run
+    assert run1 is not None and run2 is not None
+    story("run.ended", run1, outcome="ok", dollars=1.0)
+    raised = next(story.state.live(Raise))
+    p1 = next(p for p in story.state.of(Post) if p.about == raised.id)
+    fake = Fake()
+    channel = Slack(fake, tmp_path / "pics1")
+    r1 = await channel.publish(p1, story.state)
+    assert story(r1[0], r1[1], **r1[2]) == []
+
+    dl = story.state[raised.id].wait.deadline
+    assert dl is not None
+    story.at = dl
+    assert story("deadline.fired", raised.id, deadline=dl) == [Effect("publish", {"post": p1.id})]
+    r_resurf = await channel.publish(story.state[p1.id], story.state)
+    assert story(r_resurf[0], r_resurf[1], **r_resurf[2]) == []
+
+    spend_effs = story("run.ended", run2, outcome="ok", dollars=2.0)
+    assert [e for e in spend_effs if e.kind == "publish"] == [Effect("publish", {"post": p1.id})]
+    rem = [b for b in story.state[p1.id].doc["blocks"] if b.get("kind") == "status"]
+    assert len(rem) == 1 and str(rem[0]["text"]).startswith("Still waiting on you")
+    assert "$3.00" in story.state[p1.id].doc["blocks"][0]["happened"]
+    r_upd = await channel.publish(story.state[p1.id], story.state)
+    assert story(r_upd[0], r_upd[1], **r_upd[2]) == []
+
+    # 2. Delayed $1 Raise receipt on C1 after spend rises to $3 and lane moves to C2 folds C1 to C2 cleanly.
+    mv = Story()
+    mv("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(mv, 1)
+    lane(mv, 2)
+    mr1, mr2 = mv.state["lane-1"].run, mv.state["lane-2"].run
+    assert mr1 is not None and mr2 is not None
+    mv("run.ended", mr1, outcome="ok", dollars=1.0)
+    m_raise = next(mv.state.live(Raise))
+    mp1 = next(p for p in mv.state.of(Post) if p.about == m_raise.id)
+    fake2 = Fake()
+    ch2 = Slack(fake2, tmp_path / "pics2")
+    stale_c1 = await ch2.publish(mp1, mv.state)
+    # Spend rises while C1 send is still in flight -> no duplicate publish, doc/digest updated in place.
+    assert [e for e in mv("run.ended", mr2, outcome="ok", dollars=2.0) if e.kind == "publish"] == []
+    assert "$3.00" in mv.state[mp1.id].doc["blocks"][0]["happened"]
+
+    # Lane moves to C2: lane.configured creates the C2 root with $3.00; confirming it folds pending C1,
+    # and the delayed $1.00 C1 receipt renders as a folded stub pointing to C2 with no buttons.
+    move_effs = mv("lane.configured", "lane-1", channel="C2")
+    mp2_id = f"post-{mv.state.seq}.{m_raise.id}"
+    assert Effect("publish", {"post": mp2_id}) in move_effs
+    assert not mv.state[mp1.id].folded
+    c2_receipt = await ch2.publish(mv.state[mp2_id], mv.state)
+    mv(c2_receipt[0], c2_receipt[1], **c2_receipt[2])
+    assert mv.state[mp1.id].folded is True and mv.state[mp1.id].cover == mp2_id
+
+    late = mv(stale_c1[0], stale_c1[1], **stale_c1[2])
+    assert mv.state[mp1.id].folded is True and mv.state[mp1.id].cover == mp2_id
+    assert [e for e in late if e.kind == "publish"] == [Effect("publish", {"post": mp1.id})]
+    folded_receipt = await ch2.publish(mv.state[mp1.id], mv.state)
+    assert '"type": "actions"' not in flag(fake2.sent("edit")[-1], "--blocks")
+    assert mv(folded_receipt[0], folded_receipt[1], **folded_receipt[2]) == []
+    assert not mv.state[mp2_id].folded and "$3.00" in mv.state[mp2_id].doc["blocks"][0]["happened"]
+
+    # 3. Pending Raise updated to $3 then withdrawn by lane.stopped: late $1 receipt renders Withdrawn without revival.
+    st = Story()
+    st("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(st, 1)
+    lane(st, 2)
+    sr1, sr2 = st.state["lane-1"].run, st.state["lane-2"].run
+    assert sr1 is not None and sr2 is not None
+    st("run.ended", sr1, outcome="ok", dollars=1.0)
+    old_r = next(st.state.live(Raise))
+    old_p = next(p for p in st.state.of(Post) if p.about == old_r.id)
+    fake3 = Fake()
+    ch3 = Slack(fake3, tmp_path / "pics3")
+    stale_old = await ch3.publish(old_p, st.state)
+    st("run.ended", sr2, outcome="ok", dollars=2.0)
+    st("lane.stopped", "lane-1", why="cancelled")
+    live_raises = list(st.state.live(Raise))
+    assert len(live_raises) == 1 and live_raises[0].id != old_r.id
+    effs = st(stale_old[0], stale_old[1], **stale_old[2])
+    assert [e for e in effs if e.kind == "publish"] == [Effect("publish", {"post": old_p.id})]
+    done_old = await ch3.publish(st.state[old_p.id], st.state)
+    assert "Withdrawn:" in flag(fake3.sent("edit")[-1], "--blocks")
+    assert '"type": "actions"' not in flag(fake3.sent("edit")[-1], "--blocks")
+    assert st(done_old[0], done_old[1], **done_old[2]) == []
+    assert not st.state[old_r.id].open
