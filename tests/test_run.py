@@ -7488,3 +7488,33 @@ async def test_apfs_concurrent_publication_race_and_fallback(
         assert (fb / ".git").is_file() and not (fb / "partial").exists() and worktrees(clone) == 2
         await run.cleanup_checkouts(eid, tmp_path / "no-gate")
         assert not fb.exists() and worktrees(clone) == 1
+
+
+async def test_apfs_evicts_older_prepared_trees_on_publication(
+    clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", home := tmp_path / "home")
+    home.mkdir()
+    monkeypatch.setattr(run, "APFS", run.APFS or ("cp", "-Rp"))
+
+    def git(*argv: str) -> str:
+        cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(clone), *argv]
+        return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+
+    shas = [git("rev-parse", "HEAD")]
+    for i in range(2):
+        git("commit", "-q", "--allow-empty", "-m", f"c{i}")
+        shas.append(git("rev-parse", "HEAD"))
+    git("push", "-q", "origin", "HEAD")
+    sha_a, sha_b, sha_c = shas
+
+    await run.checkout("other-1", clone, "o/other", sha_a)
+    other_prep = home / "checkouts" / ".prepared" / "o" / "other" / sha_a
+    live_a = await run.checkout("live-a", clone, "o/mono", sha_a)
+    await run.checkout("w-b", clone, "o/mono", sha_b)
+
+    base = home / "checkouts" / ".prepared" / "o" / "mono"
+    assert (base / sha_a).is_dir() and (base / sha_b).is_dir()
+    await run.checkout("w-c", clone, "o/mono", sha_c)
+    assert not (base / sha_a).exists() and (base / sha_b).is_dir() and (base / sha_c).is_dir()
+    assert other_prep.is_dir() and (live_a / ".git").is_dir()
