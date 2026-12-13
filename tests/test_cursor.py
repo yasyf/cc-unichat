@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import stat
 from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -3065,3 +3068,86 @@ async def test_cursor_follower_stop_during_open_stream_and_during_429_retry_afte
         if daemon_b.timer:
             daemon_b.timer.cancel()
         daemon_b.log.db.close()
+async def test_cursor_stream_creation_follow_and_settle_use_mode_0600_and_preserve_existing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chunks = [
+        sse("assistant", {"text": "working on it"}, eid="ev-1"),
+        sse("status", {"status": "FINISHED"}, eid="ev-2"),
+        sse("done", {}, eid="ev-3"),
+    ]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == "/v1/agents":
+            return httpx.Response(
+                200, json={"agent": {"id": "bc-mode", "url": "https://cursor.com/a/bc-mode"}, "run": {"id": "r-1"}}
+            )
+        if req.method == "GET" and req.url.path == "/v1/agents/bc-mode/stream":
+            return httpx.Response(200, stream=SSEStream(chunks), headers={"content-type": "text/event-stream"})
+        if req.method == "GET" and req.url.path == "/v1/agents/bc-mode/runs/r-1":
+            return httpx.Response(200, json={"status": "FINISHED", "result": "all done"})
+        if req.method == "GET" and req.url.path == "/v1/agents/bc-mode/usage":
+            return httpx.Response(200, json={"totalCostUsd": 0.01, "inputTokens": 10, "outputTokens": 5})
+        if req.method == "GET" and req.url.path == "/v1/agents/bc-mode":
+            return httpx.Response(200, json={"status": "FINISHED", "result": "all done", "usage": {"totalUsd": 0.01}})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, handler)
+    runs = run.HOME / "runs"
+
+    real_chmod = os.chmod
+    resolved = runs.resolve()
+
+    def guarded_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        target = Path(os.fsdecode(path)).resolve() if not isinstance(path, int) else None
+        if target is None or target == resolved or resolved in target.parents:
+            raise AssertionError(f"chmod must not be called on {path!r}")
+        real_chmod(path, mode, *args, **kwargs)
+
+    state = task_state()
+    eff = Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1", "lane": "lane-a"})
+
+    monkeypatch.setattr(os, "chmod", guarded_chmod)
+    old = os.umask(0o000)
+    try:
+        kind, _, data = await run.start("20.0", eff, state)
+        assert kind == "run.started"
+        stream = Path(data["stream"])
+        assert stat.S_IMODE(runs.stat().st_mode) == 0o700
+        assert stat.S_IMODE(stream.stat().st_mode) == 0o600
+        assert os.umask(0o000) == 0o000
+
+        live_state = state.put(replace(state["run-1"], stream=str(stream), host=data["host"], model=data["model"]))
+        fk, _, fdata = await run.follow(
+            "20.1", Effect("run.follow", {"run": "run-1", "stream": str(stream), "offset": 0}), live_state
+        )
+        assert fk == "run.ended" and fdata["outcome"] == "ok" and fdata["result"] == "all done"
+        assert stat.S_IMODE(stream.stat().st_mode) == 0o600
+        kinds = [json.loads(line)["type"] for line in stream.read_text().splitlines()]
+        assert kinds == ["ccu.start", "cursor.assistant", "cursor.status", "result", "ccu.exit"]
+
+        # cursor_settle creates a missing file atomically at 0600.
+        head = json.loads(stream.read_text().splitlines()[0])
+        fresh = runs / "21.0.jsonl"
+        sk, _, sdata = await run.cursor_settle(
+            run.cursor_client(), fresh, head, live_state["run-1"], status="FINISHED", result="done"
+        )
+        assert sk == "run.ended" and sdata["outcome"] == "ok"
+        assert stat.S_IMODE(fresh.stat().st_mode) == 0o600
+    finally:
+        os.umask(old)
+
+    # Pre-existing 0644 stream keeps its content and 0644 mode when cursor_settle appends.
+    legacy = runs / "22.0.jsonl"
+    legacy.write_text(json.dumps(head) + "\n")
+    real_chmod(legacy, 0o644)
+    old = os.umask(0o000)
+    try:
+        lk, _, ldata = await run.cursor_settle(
+            run.cursor_client(), legacy, head, live_state["run-1"], status="FINISHED", result="legacy ok"
+        )
+    finally:
+        os.umask(old)
+    assert lk == "run.ended" and ldata["outcome"] == "ok"
+    assert stat.S_IMODE(legacy.stat().st_mode) == 0o644
+    assert [json.loads(line)["type"] for line in legacy.read_text().splitlines()] == ["ccu.start", "result", "ccu.exit"]
