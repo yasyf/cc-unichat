@@ -3442,7 +3442,7 @@ function planSync() {
     }
     if (qFocused) {
       const decPageId = `page-${qFocused.id}`;
-      if (decPageId in (view.pages ?? {}) && pageTouches(view.pages[decPageId], decPageId, staleIds)) ids.add(decPageId);
+      if (pageTouches(view.pages?.[decPageId], decPageId, staleIds)) ids.add(decPageId);
     }
   } else if (route.page === 'now') {
     for (const id of staleIds) if (isAskId(id) || isTaskId(id) || isRunId(id) || isChangeId(id) || isDecId(id)) ids.add(id);

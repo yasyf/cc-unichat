@@ -792,11 +792,11 @@ def sync_view(
             else:
                 out.setdefault("asks", {})[id] = None
                 dead_t = {t.id for t in state.of(Task) if t.ask == id and not t.open}
-                out.setdefault("tasks", {}).update(dict.fromkeys(dead_t))
                 for d in state.of(Decision):
                     if d.ask == id and not d.open and undo_until(state, d.id) is None:
                         out.setdefault("decisions", {})[d.id] = None
                 if dead_t:
+                    out.setdefault("tasks", {}).update(dict.fromkeys(dead_t))
                     for r in state.of(Run):
                         if (
                             r.role != "judge"
@@ -1001,7 +1001,7 @@ class Web:
                     else {"error": FORBIDDEN}
                 )
                 reply = response(200 if signed else 403, SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode())
-            elif method == "GET" and api:
+            elif method == "GET" and api and path != "/api/sync":
                 s, out = self.daemon.state, {"error": FORBIDDEN}
                 if signed and path.startswith("/api/run/"):
                     r = s.subjects.get(unquote(path[9:-6]))
