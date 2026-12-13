@@ -1095,8 +1095,9 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
         return done
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
     why = None if code is not None else f"lost: cursor run {rid or aid} ended with status {status}"
+    fallback = f"cursor run {rid or aid} ended with status {status}" if status == "ERROR" else why
     rec = {"type": "result", "subtype": "success" if code == 0 else "error", "is_error": code != 0}
-    rec |= {"result": res or why or f"cursor run {rid or aid} ended with status {status}", "session_id": aid} | paid
+    rec |= {"result": res or fallback, "session_id": aid} | paid
     ex = {"type": "ccu.exit", "code": code} | ({"why": why} if why else {}) | ({"status": status} if status else {})
     with path.open("a") as out:
         out.write(json.dumps(rec) + "\n" + json.dumps(ex) + "\n")
@@ -1494,12 +1495,7 @@ async def release(id: str, effect: Effect, state: State) -> Outcome:
         bad |= not hosts.holds(r) or (hosts.host(r) == CURSOR) != (drv is CURSOR_HOST)
     if bad or (want and run_ws and run_ws != want):
         raise RuntimeError(f"release target mismatch: {ws!r} != {want!r}")
-    since = seq(r.id) if isinstance(r, Run) else 0
-    done = (
-        isinstance(rel, Release)
-        and rel.workspace is None
-        and reduce.workspace_released(state, ws, since=since, legacy=True)
-    )
+    done = isinstance(rel, Release) and rel.workspace is None and reduce.workspace_released(state, ws)
     return "host.released", rid, await drv.release(stream, head, state, done=done)
 
 
