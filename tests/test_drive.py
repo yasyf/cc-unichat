@@ -314,15 +314,27 @@ async def test_daemon_check_dry_run_stateful_refs_json_file_or_stdin_only(
     ext_task = f"task-{daemon.state.seq}"
     daemon.submit("decide", prep_ask, {"doc": ASKED})
     ext_dec = f"dec-{daemon.state.seq}"
-    daemon.submit(
-        "drive.revised",
-        "lane-a",
-        {"revise": {"kinds": {"lane-kind": {"worker": "research", "criteria": [{"text": "Grounded"}]}}}},
+    assert "has no active drive" in (
+        refuse_revise(
+            daemon.state,
+            "lane-a",
+            {"kinds": {"lane-kind": {"worker": "research", "criteria": [{"text": "Grounded"}]}}},
+        )
+        or ""
+    )
+    assert "has no drive" in (
+        refuse_revise(
+            daemon.state,
+            prep_ask,
+            {"kinds": {"lane-kind": {"worker": "research", "criteria": [{"text": "Grounded"}]}}},
+        )
+        or ""
     )
     defn = {
         "deliverable": "Stateful dry-run drive",
+        "kinds": {"drive-kind": {"worker": "research", "criteria": [{"text": "Grounded"}]}},
         "items": [
-            {"id": "k1", "kind": "lane-kind", "brief": "Uses lane kind"},
+            {"id": "k1", "kind": "drive-kind", "brief": "Uses drive-local kind"},
             {"id": "jroot", "worker": "job", "brief": "Root job", "command": "pytest -q"},
             {"id": "after_ext", "worker": "builder", "brief": "After existing refs", "after": [ext_task, ext_dec]},
         ],
@@ -941,7 +953,11 @@ def test_partial_revise_started_unstarted_split_kind_amendments_and_remove_crite
             }
         },
     )
-    assert state["lane-a"].kinds["research"]["revision"] == 2
+    assert not hasattr(state["lane-a"], "kinds")
+    assert state[state[r_run].ask].kinds["research"] == {
+        "checks": [{"command": "echo v3", "id": "c3"}],
+        "worker": "research",
+    }
     assert state[f"{r_over}.check.c3"].open
     assert state[r_over].needs["children"] == [f"{r_over}.check.c3", f"{r_over}.review"]
     assert state[f"{r_over}.review"].open and state[f"{r_over}.review"].after == (f"{r_over}.check.c3",)
@@ -1194,7 +1210,10 @@ async def test_disposable_offline_store_cli_check_start_mid_run_revise_and_stop(
             rv = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "revise", "lane-drive", str(rev_file)])
             assert rv.exit_code == 0, rv.output
             rev_out = json.loads(rv.output)
-            assert rev_out["kinds"] == {"research": 2} and "extra" in rev_out["tasks"]
+            assert rev_out["ask"] == started_out["ask"] and "extra" in rev_out["tasks"]
+            assert daemon.state[started_out["ask"]].kinds["research"]["criteria"] == [
+                {"text": "Cite p95 and p99 latency"}
+            ]
             assert daemon.state[r1_run].open and not hosts.run_fenced(daemon.state, daemon.state[r1_run])
             assert daemon.state[r1_id].priority == 8
             assert daemon.state[r1_id].needs["criteria"] == [{"id": "c1", "text": "Cite p95 and p99 latency"}]
@@ -1288,7 +1307,7 @@ def test_revise_edge_cases_teardown_cycles_limits_role_verify_block_successors_a
     assert "missing_teardown" in (refuse_revise(story.state, ask1, {"items": [{"id": "td", "after": []}]}) or "")
     assert "cannot remove kind 'used'" in (refuse_revise(story.state, ask1, {"kinds": {"used": None}}) or "")
     story("drive.revised", ask1, revise={"kinds": {"unused": None}})
-    assert "unused" not in story.state["lane-a"].kinds
+    assert "unused" not in story.state[ask1].kinds
 
     story("drive.revised", ask1, revise={"limits": {"workers": None}})
     assert "pool_limit" not in story.state[plain].needs
@@ -1308,12 +1327,23 @@ def test_revise_edge_cases_teardown_cycles_limits_role_verify_block_successors_a
 
     story("lane.asked", "lane-a", text="Second drive")
     ask2 = f"ask-{story.state.seq}"
-    conflict = {
-        "deliverable": "Conflicting kind",
+    same_name = {
+        "deliverable": "Independent same-name kind",
         "kinds": {"used": {"worker": "research"}},
         "items": [{"id": "x", "kind": "used", "brief": "X"}],
     }
-    assert "conflict" in (refuse_start(story.state, ask2, conflict) or "")
+    assert refuse_start(story.state, ask2, same_name) is None
+    story("drive.started", ask2, drive=same_name)
+    assert story.state[ask1].kinds["used"]["worker"] == "builder"
+    assert story.state[ask2].kinds["used"]["worker"] == "research"
+    story("lane.asked", "lane-a", text="Third drive without kinds")
+    ask3 = f"ask-{story.state.seq}"
+    assert "unknown kind 'used'" in (
+        refuse_start(
+            story.state, ask3, {"deliverable": "No inherit", "items": [{"id": "x", "kind": "used", "brief": "X"}]}
+        )
+        or ""
+    )
 
     tpath = tmp_path / "bad.toml"
     tpath.write_text('deliverable = "x"\n')
@@ -1579,10 +1609,15 @@ def test_revised_kind_new_check_retains_drive_limit_with_two_drives_unrelated_wo
     d2_j1 = f"task-{state.seq}.j1"
     assert live_run(state, d2_j1)
 
+    ask_d1 = state[r1].ask
+    assert "has multiple active drives" in (
+        refuse_revise(state, "lane-a", {"kinds": {"research": {"checks": [{"id": "c_new", "command": "pytest -q"}]}}})
+        or ""
+    )
     step(
         10.0,
         "drive.revised",
-        "lane-a",
+        ask_d1,
         {"revise": {"kinds": {"research": {"checks": [{"id": "c_new", "command": "pytest -q"}]}}}},
     )
     c1, c2 = f"{r1}.check.c_new", f"{r2}.check.c_new"
@@ -1744,17 +1779,33 @@ def test_review_118032_atomically_refuse_edits_affecting_running_checks_and_succ
     wrev, wrev_r = f"task-{s1}.with_rev", f"task-{s1}.with_rev.review"
     plain, qdown = f"task-{s1}.plain", f"task-{s1}.queued_down"
 
-    # Start a second drive on lane-a sharing kind 'shared'.
+    # Start a second drive on lane-a: cannot inherit Drive 1's kind 'shared', but CAN define its own 'shared'.
     story("lane.asked", "lane-a", text="Drive 2 ask")
     ask2 = f"ask-{story.state.seq}"
     story("run.ended", story.state["lane-a"].run, outcome="ok")
+    assert "unknown kind 'shared'" in (
+        refuse_start(
+            story.state,
+            ask2,
+            {"deliverable": "No cross-drive inherit", "items": [{"id": "d2a", "kind": "shared", "brief": "Nope"}]},
+        )
+        or ""
+    )
     defn2 = {
-        "deliverable": "Drive 2 sharing kind",
+        "deliverable": "Drive 2 own same-name kind",
+        "kinds": {
+            "shared": {
+                "worker": "find",
+                "criteria": [{"text": "Drive 2 shared V1", "check": "d2c"}],
+                "checks": [{"id": "d2c", "command": "echo d2v1"}],
+            }
+        },
         "items": [{"id": "d2a", "kind": "shared", "brief": "Drive 2 item"}],
     }
     story("drive.started", ask2, drive=defn2)
+    d2a = f"task-{story.state.seq}.d2a"
 
-    # 1. Running check c1 on 'a': edits/removals/prepends/kind-edits are NOT refused and do NOT interrupt c1!
+    # 1. Running check c1 on 'a': edits/removals/prepends/kind-edits on ask1 are NOT refused and do NOT interrupt c1!
     ask1 = story.state[a].ask
     story("run.ended", live_run(story.state, a), outcome="ok", result="built")
     c1_run = live_run(story.state, a_c1)
@@ -1764,8 +1815,7 @@ def test_review_118032_atomically_refuse_edits_affecting_running_checks_and_succ
         {"items": [{"id": "a", "checks": [{"id": "c0", "command": "echo pre"}, {"id": "c1", "command": "echo v1"}]}]},
         {"kinds": {"shared": {"checks": [{"id": "c1", "command": "echo kind-changed"}]}}},
     ):
-        target = ask2 if "kinds" in ok_rev else ask1
-        assert refuse_revise(story.state, target, ok_rev) is None, ok_rev
+        assert refuse_revise(story.state, ask1, ok_rev) is None, ok_rev
     assert story.state[c1_run].open and not hosts.run_fenced(story.state, story.state[c1_run])
 
     # Safe edit while c1 is running: append c2 AFTER c1 + boost priority -> accepted, c1 undisturbed!
@@ -1809,13 +1859,20 @@ def test_review_118032_atomically_refuse_edits_affecting_running_checks_and_succ
     err_succ_direct = refuse_revise(story.state, ask1, {"items": [{"id": "a", "verify": True}]})
     assert err_succ_direct and "down1" in err_succ_direct and down1 in err_succ_direct
 
-    # Editing shared kind via Drive 2 (ask2) while Drive 1's down1 is running -> REFUSED atomically by name!
-    # First clear 'a' back? No, 'a' still inherits 'criteria' from kind 'shared' (only overrode 'checks')!
-    err_succ_shared = refuse_revise(
-        story.state, ask2, {"kinds": {"shared": {"criteria": [{"text": "New unchecked criterion"}]}}}
+    # Editing ask1's kind 'shared' while Drive 1's down1 is running -> REFUSED atomically by name!
+    err_succ_kind = refuse_revise(
+        story.state, ask1, {"kinds": {"shared": {"criteria": [{"text": "New unchecked criterion"}]}}}
     )
-    assert err_succ_shared and "down1" in err_succ_shared and down1 in err_succ_shared
+    assert err_succ_kind and "down1" in err_succ_kind and down1 in err_succ_kind
     assert story.state[down1_run].open and not hosts.run_fenced(story.state, story.state[down1_run])
+
+    # Editing Drive 2's same-name kind 'shared' via ask2 SUCCEEDS without touching Drive 1's down1 or ask1.kinds!
+    eff_d2 = story("drive.revised", ask2, revise={"kinds": {"shared": {"criteria": [{"text": "Drive 2 V2"}]}}})
+    assert not any(e.kind == "run.stop" for e in eff_d2)
+    assert story.state[down1_run].open and not hosts.run_fenced(story.state, story.state[down1_run])
+    assert story.state[ask1].kinds["shared"]["criteria"] == [{"check": "c1", "text": "Shared V1"}]
+    assert story.state[ask2].kinds["shared"]["criteria"] == [{"text": "Drive 2 V2"}]
+    assert story.state[d2a].needs["criteria"] == [{"id": "c1", "text": "Drive 2 V2"}]
 
     # Transitive running successor + external running task also refused by name!
     story("task", ask1, brief="External watcher on over", after=[over_c])
@@ -2709,7 +2766,7 @@ async def test_running_drive_and_revised_dependencies_survive_replay_and_rebuild
                 },
             }
         )
-        assert "seq" in rev2 and rev2["kinds"] == {"research": 2} and "added" in rev2["tasks"]
+        assert "seq" in rev2 and rev2["ask"] == st["ask"] and "added" in rev2["tasks"]
         added_id = rev2["tasks"]["added"]
         expected = daemon.state
         assert expected["lane-a"].ledger == ("d-start", "d-rev1")
@@ -2723,7 +2780,8 @@ async def test_running_drive_and_revised_dependencies_survive_replay_and_rebuild
         assert expected[td_id].brief == "Tear down sandbox cleanly"
         assert expected[td_id].after == (f"{r1_id}.review", added_id)
         assert set(expected[td_id].needs["always_after"]) == {f"{r1_id}.review", added_id}
-        assert "unused" not in expected["lane-a"].kinds and expected["lane-a"].kinds["research"]["revision"] == 2
+        assert "unused" not in expected[st["ask"]].kinds
+        assert expected[st["ask"]].kinds["research"]["criteria"] == [{"text": "Cite p95 and p99"}]
         assert not any(r.about in (added_id, td_id) for r in expected.of(Run))
 
         # Accepted drive events persist compact resolved plans only (no raw drive/revise or untouched items).
@@ -2733,7 +2791,7 @@ async def test_running_drive_and_revised_dependencies_survive_replay_and_rebuild
             assert "plan" in ev.data and "drive" not in ev.data and "revise" not in ev.data
         rev1_plan = drive_evs[1].data["plan"]
         assert "kinds" not in rev1_plan and "deleted" not in rev1_plan
-        assert [sp["id"] for sp in rev1_plan["plans"][0]["items"]] == ["sib"]
+        assert [sp["id"] for sp in rev1_plan["items"]] == ["sib"]
 
         # Roll saved state back to pre-drive snapshot so Log(db).replay() exercises tail-fold too.
         with daemon.log.db:
@@ -2771,7 +2829,7 @@ async def test_running_drive_and_revised_dependencies_survive_replay_and_rebuild
             assert [r.id for r in rebuilt.of(Run) if r.about == sib_id] == [sib_run]
             assert rebuilt[td_id].after == (f"{r1_id}.review", added_id)
             assert rebuilt[f"task-{s0}.r1"].needs["max_rework"] == 5
-            assert rebuilt["lane-a"].kinds["research"]["fields"]["max_rework"] == 5
+            assert rebuilt[st["ask"]].kinds["research"]["max_rework"] == 5
 
         # Keep tightened schema without tripwires: NEW invalid live calls are refused cleanly.
         try:
@@ -3939,7 +3997,7 @@ async def test_packaged_drive_schema_valid_invalid_start_check_revise_and_replay
             }
         )
         assert "seq" in rv1 and set(rv1["tasks"]) == {"a", "b", "c"}
-        assert "spare" not in daemon.state["lane-a"].kinds
+        assert "spare" not in daemon.state[st["ask"]].kinds
         assert daemon.state[rv1["tasks"]["b"]].after == ()
         assert "limits" not in daemon.state[rv1["tasks"]["b"]].needs
         assert Log(db).replay() == daemon.state
@@ -4690,7 +4748,8 @@ async def test_live_amendments_during_work_check_review_queued_siblings_and_repl
                 },
             }
         )
-        assert "seq" in rv_kind and rv_kind["kinds"] == {"impl": 2} and stops == []
+        assert "seq" in rv_kind and rv_kind["ask"] == ask_id and stops == []
+        assert daemon.state[ask_id].kinds["impl"]["checks"] == [{"command": "echo v2", "id": "c1"}]
         # Active check & active review are NOT interrupted and keep original V1 command/brief!
         assert daemon.state[dc_chk_r0].open and not hosts.run_fenced(daemon.state, daemon.state[dc_chk_r0])
         assert daemon.state[f"{dc}.check.c1"].needs["command"] == "echo v1"
@@ -5072,6 +5131,345 @@ async def test_deferred_gate_rewiring_removal_teardown_advisory_undo_and_graph_r
         assert not any(t.lane == "lane-stop" for t in daemon.state.live(Task))
         assert Log(db).replay() == daemon.state and Log(db).replay(rebuild=True) == daemon.state
         assert daemon.state.defects == {"host.lost:box": 1}
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_drive_local_kinds_simultaneous_same_name_revision_overrides_prompts_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simultaneous drives keep same-name kinds isolated, avoid repeated criteria in prompts, drop stale_upstreams,
+    enforce atomic invalid-last refusal, honor effective overrides and pending amendments, and replay cleanly."""
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    stops: list[str] = []
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        if effect.kind == "run.stop":
+            stops.append(effect.data["run"])
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    db = tmp_path / "local_kinds.db"
+    daemon = Daemon(Log(db), execs, now=lambda: 100.0)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        daemon.submit("lane.asked", "lane-a", {"text": "Drive one"})
+        ask1 = f"ask-{daemon.state.seq}"
+        daemon.submit("run.ended", daemon.state["lane-a"].run, {"outcome": "ok"})
+        daemon.submit("lane.asked", "lane-a", {"text": "Drive two"})
+        ask2 = f"ask-{daemon.state.seq}"
+        daemon.submit("run.ended", daemon.state["lane-a"].run, {"outcome": "ok"})
+        daemon.submit("lane.asked", "lane-a", {"text": "Drive three"})
+        ask3 = f"ask-{daemon.state.seq}"
+        daemon.submit("run.ended", daemon.state["lane-a"].run, {"outcome": "ok"})
+        daemon.submit("task", ask3, {"brief": "Ordinary non-drive task", "needs": {"custom": "keep-me"}})
+        ordinary_task = f"task-{daemon.state.seq}"
+        pre_rows = daemon.log.db.execute("select id, kind, data from subjects").fetchall()
+        pre_meta = daemon.log.db.execute("select key, value from state").fetchall()
+
+        assert not hasattr(daemon.state["lane-a"], "kinds")
+        assert "stale_upstreams" not in drive.RUNTIME_NEEDS
+
+        d1_crit1, d1_over_crit, d2_crit1 = "D1-UNIQUE-CRIT-V1", "D1-OVERRIDE-ONLY", "D2-UNIQUE-CRIT-V1"
+        d1_def = {
+            "deliverable": "Drive 1 deliverable",
+            "kinds": {
+                "research": {
+                    "worker": "research",
+                    "criteria": [{"text": "D1 check green", "check": "c1"}, {"text": d1_crit1}],
+                    "checks": [{"id": "c1", "command": "echo d1-v1"}],
+                    "max_rework": 1,
+                },
+                "unused": {"worker": "find"},
+            },
+            "items": [
+                {"id": "r1", "kind": "research", "brief": "D1 inherits research"},
+                {
+                    "id": "r_over",
+                    "kind": "research",
+                    "worker": "builder",
+                    "brief": "D1 overrides criteria and worker",
+                    "criteria": [{"text": d1_over_crit}],
+                    "checks": [],
+                },
+                {
+                    "id": "r_clear",
+                    "kind": "research",
+                    "brief": "D1 clears criteria and checks",
+                    "criteria": None,
+                    "checks": [],
+                    "verify": None,
+                },
+                {
+                    "id": "done_dep",
+                    "worker": "find",
+                    "brief": "Will close before fence_dependents",
+                    "after": ["r_over"],
+                },
+            ],
+        }
+        d2_def = {
+            "deliverable": "Drive 2 deliverable",
+            "kinds": {
+                "research": {
+                    "worker": "find",
+                    "criteria": [{"text": d2_crit1}],
+                    "max_rework": 3,
+                },
+                "unused": {"worker": "builder"},
+                "shielded": {"worker": "find"},
+            },
+            "items": [
+                {
+                    "id": "r1",
+                    "kind": "research",
+                    "brief": "D2 own research item",
+                },
+                {
+                    "id": "r_shield",
+                    "kind": "shielded",
+                    "worker": "builder",
+                    "brief": "D2 overrides worker so kind worker edit allowed",
+                },
+                {"id": "r_wait", "kind": "shielded", "brief": "D2 unstarted shielded item", "after": ["r1"]},
+            ],
+        }
+        st1 = daemon.answer({"kind": "drive.started", "subject": ask1, "data": {"drive": d1_def}})
+        st2 = daemon.answer({"kind": "drive.started", "subject": ask2, "data": {"drive": d2_def}})
+        assert "seq" in st1 and "seq" in st2
+        assert daemon.state[ask1].kinds["research"]["worker"] == "research"
+        assert daemon.state[ask2].kinds["research"]["worker"] == "find"
+        assert "revision" not in daemon.state[ask1].kinds["research"]
+        assert "kind" not in daemon.state[st1["tasks"]["r1"]].needs
+
+        # Third drive cannot inherit 'research' from ask1 or ask2; lane-level and no-drive kind revisions are refused.
+        no_inherit = daemon.answer(
+            {
+                "kind": "drive.started",
+                "subject": ask3,
+                "data": {
+                    "drive": {"deliverable": "No inherit", "items": [{"id": "x", "kind": "research", "brief": "X"}]}
+                },
+            }
+        )
+        assert "refused" in no_inherit and "unknown kind 'research'" in no_inherit["refused"]
+        ambig = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": "lane-a",
+                "data": {"revise": {"kinds": {"research": {"criteria": [{"text": "Ambiguous"}]}}}},
+            }
+        )
+        assert "refused" in ambig and "has multiple active drives" in ambig["refused"]
+        no_drv = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask3,
+                "data": {"revise": {"kinds": {"k": {"worker": "find"}}}},
+            }
+        )
+        assert "refused" in no_drv and "has no drive" in no_drv["refused"]
+
+        # Prompt checks: criteria appear ONCE per drive prompt, zero cross-drive leakage, non-drive needs preserved.
+        d1_r1, d1_over, d1_clear, d1_dep = (st1["tasks"][k] for k in ("r1", "r_over", "r_clear", "done_dep"))
+        d2_r1, d2_shield, d2_wait = (st2["tasks"][k] for k in ("r1", "r_shield", "r_wait"))
+        p_d1 = run.prompt(
+            daemon.state, {"run": live_run(daemon.state, d1_r1), "about": d1_r1, "role": "research"}
+        ).decode()
+        p_d1_over = run.prompt(
+            daemon.state, {"run": live_run(daemon.state, d1_over), "about": d1_over, "role": "builder"}
+        ).decode()
+        p_d2 = run.prompt(daemon.state, {"run": live_run(daemon.state, d2_r1), "about": d2_r1, "role": "find"}).decode()
+        p_ord = json.loads(
+            run.prompt(
+                daemon.state, {"run": live_run(daemon.state, ordinary_task), "about": ordinary_task, "role": "builder"}
+            ).decode()
+        )
+        assert p_ord["projection"]["subject"]["needs"] == {"custom": "keep-me"}
+        assert p_d1.count(d1_crit1) == 1 and d2_crit1 not in p_d1 and d1_over_crit not in p_d1
+        assert p_d1_over.count(d1_over_crit) == 1 and d1_crit1 not in p_d1_over and d2_crit1 not in p_d1_over
+        assert p_d2.count(d2_crit1) == 1 and d1_crit1 not in p_d2 and d1_over_crit not in p_d2
+        for raw_p in (p_d1, p_d1_over, p_d2):
+            proj = json.loads(raw_p)["projection"]
+            assert not (set(proj["subject"]["needs"]) & {"criteria", "spec", "pending"})
+            assert all("kinds" not in row for row in proj["lineage"])
+
+        # Complete d1_r1 work -> check -> review, and d2_r1 work -> review, and inspect BOTH review prompts!
+        daemon.submit("run.ended", live_run(daemon.state, d1_r1), {"outcome": "ok", "result": "d1 work ok"})
+        d1_chk_r0 = live_run(daemon.state, f"{d1_r1}.check.c1")
+        daemon.submit("run.ended", live_run(daemon.state, d2_r1), {"outcome": "ok", "result": "d2 work ok"})
+        d2_rev_r0 = live_run(daemon.state, f"{d2_r1}.review")
+        p_d2_rev = run.prompt(daemon.state, {"run": d2_rev_r0, "about": f"{d2_r1}.review", "role": "review"}).decode()
+        assert p_d2_rev.count(d2_crit1) == 1 and d1_crit1 not in p_d2_rev and d1_over_crit not in p_d2_rev
+        d2_rev_proj = json.loads(p_d2_rev)["projection"]
+        assert "criteria" not in d2_rev_proj["subject"]["needs"]
+        assert all("kinds" not in row for row in d2_rev_proj["lineage"])
+
+        # Effective override guard: ask1 refuses editing 'worker' via 'research' (d1_r1 inherits it);
+        # ask2 allows deleting its own 'unused' kind without affecting ask1's 'unused', and allows editing
+        # d1_r1's kind criteria while d1_chk_r0 is running (pending amendment) without touching ask2!
+        bad_w = daemon.answer(
+            {"kind": "drive.revised", "subject": ask1, "data": {"revise": {"kinds": {"research": {"worker": "find"}}}}}
+        )
+        assert "refused" in bad_w and "cannot edit worker via kind 'research'" in bad_w["refused"]
+
+        # Atomic invalid-last refusal with valid kind edit + valid item edit + invalid last item: zero state change!
+        seq0, ev0, st0 = daemon.state.seq, len(daemon.log.events()), daemon.state
+        bad_last = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask1,
+                "data": {
+                    "revise": {
+                        "kinds": {"research": {"criteria": [{"text": "Should not land"}]}},
+                        "items": [
+                            {"id": "r1", "priority": 9},
+                            {"id": "bad_last", "worker": "implement", "brief": "Missing repo"},
+                        ],
+                    }
+                },
+            }
+        )
+        assert "refused" in bad_last
+        assert daemon.state.seq == seq0 and len(daemon.log.events()) == ev0 and daemon.state == st0
+
+        # Revise ask1's 'research' while d1_chk_r0 runs and delete ask1's 'unused': pending on d1_r1, ask2 untouched!
+        d1_crit2 = "D1-UNIQUE-CRIT-V2"
+        rv1 = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask1,
+                "data": {
+                    "revise": {
+                        "kinds": {
+                            "unused": None,
+                            "research": {
+                                "criteria": [{"text": "D1 check v2", "check": "c1"}, {"text": d1_crit2}],
+                                "checks": [{"id": "c1", "command": "echo d1-v2"}],
+                            },
+                        }
+                    }
+                },
+            }
+        )
+        assert "seq" in rv1 and stops == []
+        assert "unused" not in daemon.state[ask1].kinds and "unused" in daemon.state[ask2].kinds
+        assert daemon.state[d1_chk_r0].open and "pending" in daemon.state[d1_r1].needs
+        assert daemon.state[d1_over].needs["criteria"] == [{"id": "c1", "text": d1_over_crit}]
+        assert "criteria" not in daemon.state[d1_clear].needs
+        assert daemon.state[ask2].kinds["research"]["criteria"] == [{"text": d2_crit1}]
+        assert daemon.state[d2_rev_r0].open and d2_crit1 in daemon.state[f"{d2_r1}.review"].brief
+
+        # Finish d1_chk_r0 -> pending V2 check flushes, runs, passes -> V2 review prompt has ONLY d1_crit2 once!
+        daemon.submit("run.ended", d1_chk_r0, {"outcome": "ok", "result": "v1 stale"})
+        assert "pending" not in daemon.state[d1_r1].needs
+        daemon.submit("run.ended", live_run(daemon.state, f"{d1_r1}.check.c1"), {"outcome": "ok", "result": "v2 ok"})
+        d1_rev_r0 = live_run(daemon.state, f"{d1_r1}.review")
+        p_d1_rev = run.prompt(daemon.state, {"run": d1_rev_r0, "about": f"{d1_r1}.review", "role": "review"}).decode()
+        assert p_d1_rev.count(d1_crit2) == 1 and d1_crit1 not in p_d1_rev and d2_crit1 not in p_d1_rev
+
+        # Rework fencing + prompt check: failing d1_rev_r0 reworks d1_r1 with d1_crit2 appearing ONCE!
+        daemon.submit("run.ended", d1_rev_r0, {"outcome": "ok", "result": _verdict(False, "c2", "missing p99")})
+        d1_r1_rw = live_run(daemon.state, d1_r1)
+        p_d1_rw = run.prompt(daemon.state, {"run": d1_r1_rw, "about": d1_r1, "role": "research"}).decode()
+        assert p_d1_rw.count(d1_crit2) == 1 and d1_crit1 not in p_d1_rw and d2_crit1 not in p_d1_rw
+        assert not (set(json.loads(p_d1_rw)["projection"]["subject"]["needs"]) & {"criteria", "spec", "pending"})
+
+        # Close d1_over -> review -> d1_dep finishes; then revise d1_over criteria to verify NO stale_upstreams written!
+        daemon.submit("run.ended", live_run(daemon.state, d1_over), {"outcome": "ok", "result": "over ok"})
+        daemon.submit(
+            "run.ended",
+            live_run(daemon.state, f"{d1_over}.review"),
+            {"outcome": "ok", "result": _verdict(True, "c1", "over verified")},
+        )
+        daemon.submit("run.ended", live_run(daemon.state, d1_dep), {"outcome": "ok", "result": "dep done"})
+        assert not daemon.state[d1_dep].open
+        rv_over = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask1,
+                "data": {"revise": {"items": [{"id": "r_over", "criteria": [{"text": "D1-OVER-V2"}]}]}},
+            }
+        )
+        assert "seq" in rv_over and "stale_upstreams" not in daemon.state[d1_dep].needs
+
+        # Revising ask2: started r_shield overrides worker so editing shielded.worker succeeds and updates r_wait;
+        # revising ask2.research leaves ask1.research untouched!
+        rv2 = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask2,
+                "data": {
+                    "revise": {
+                        "kinds": {
+                            "research": {"criteria": [{"text": "D2-UNIQUE-CRIT-V2"}]},
+                            "shielded": {"worker": "research"},
+                        }
+                    }
+                },
+            }
+        )
+        assert "seq" in rv2 and stops == []
+        assert daemon.state[d2_shield].role == "builder" and daemon.state[d2_wait].role == "research"
+        assert daemon.state[ask2].kinds["research"]["criteria"] == [{"text": "D2-UNIQUE-CRIT-V2"}]
+        assert daemon.state[ask1].kinds["research"]["criteria"] == [
+            {"check": "c1", "text": "D1 check v2"},
+            {"text": d1_crit2},
+        ]
+        # Detaching ask2's last item from 'shielded' and deleting 'shielded' in one revision succeeds cleanly!
+        rv2_del = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask2,
+                "data": {
+                    "revise": {
+                        "kinds": {"unused": None},
+                        "items": [{"id": "r_wait", "kind": None, "worker": "find"}],
+                    }
+                },
+            }
+        )
+        assert "seq" in rv2_del and "unused" not in daemon.state[ask2].kinds and daemon.state[d2_wait].role == "find"
+        assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+
+        # Roll back saved subjects/state and verify BOTH tail-fold and rebuild replay cleanly with compiler disabled!
+        expected = daemon.state
+        with daemon.log.db:
+            daemon.log.db.execute("delete from subjects")
+            daemon.log.db.executemany("insert into subjects values(?,?,?)", pre_rows)
+            daemon.log.db.execute("delete from state")
+            daemon.log.db.executemany("insert into state values(?,?)", pre_meta)
+
+        def forbidden(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("stored drive plan must replay without recompiling")
+
+        with monkeypatch.context() as mp:
+            for attr in (
+                "validator",
+                "validate_schema",
+                "compile_drive",
+                "validate_fields",
+                "merge_kinds",
+                "plan_start",
+                "plan_revise",
+            ):
+                mp.setattr(drive, attr, forbidden)
+            mp.setattr(hosts, "valid_work", forbidden)
+            replayed = Log(db).replay()
+            rebuilt = Log(db).replay(rebuild=True)
+            assert replayed == expected and replayed.defects == {}
+            assert rebuilt == expected and rebuilt.defects == {}
+            assert rebuilt[ask1].kinds != rebuilt[ask2].kinds
+            assert rebuilt[ask1].kinds["research"]["worker"] == "research"
+            assert rebuilt[ask2].kinds["research"]["worker"] == "find"
     finally:
         for t in list(daemon.running):
             t.cancel()
