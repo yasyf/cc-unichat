@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import time
+import weakref
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import asdict
@@ -15,8 +16,8 @@ from . import changes, clock, context, doc, drive, hosts, pages, picture, prcard
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
-from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
-from .run import PROGRESS, ask_facts
+from .model import Ask, Decision, Effect, Event, Lane, Release, Run, State, Task
+from .run import PROGRESS, ask_facts, header
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT, PUT_WAIT = 60.0, 25.0
@@ -177,6 +178,19 @@ def short_change(change: Change) -> dict[str, Any]:
     return asdict(change) | {"prs": prs, "comments": notes, "heard": len(change.heard)}
 
 
+def release_match(state: State, id: str, effect: Effect, *, current: bool) -> Release | None:
+    rel = state.subjects.get(effect.data["release"])
+    if not (isinstance(rel, Release) and rel.open and rel.stream == effect.data["stream"]):
+        return None
+    return None if current and rel.seq and (h := id.partition(".")[0]).isdigit() and int(h) != rel.seq else rel
+
+
+def release_key(state: State, rel: Release, effect: Effect) -> str:
+    if not (ws := reduce.release_ws(state, rel)) and (raw := effect.data.get("stream")):
+        ws = (h := header(Path(raw))[0]).get("workspace") or h.get("agent_id")
+    return f"ws:{ws}" if ws else f"rel:{rel.id}"
+
+
 class Daemon:
     def __init__(
         self,
@@ -193,6 +207,7 @@ class Daemon:
         self.timer: asyncio.TimerHandle | None = None
         self.running: set[asyncio.Task[None]] = set()
         self.follows: dict[str, asyncio.Task[None]] = {}
+        self.releasing: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self.watchers: list[Watcher] = []
         self.drift = now() - time.monotonic()
 
@@ -264,6 +279,16 @@ class Daemon:
         return self.live_run(run_id)
 
     async def execute(self, id: str, effect: Effect) -> None:
+        if effect.kind != "host.release":
+            return await self.run_effect(id, effect)
+        if (rel := release_match(self.state, id, effect, current=True)) is None:
+            return self.log.drop(id)
+        async with self.releasing.setdefault(release_key(self.state, rel, effect), asyncio.Lock()):
+            if (rel := release_match(self.state, id, effect, current=True)) is None:
+                return self.log.drop(id)
+            await self.run_effect(id, effect, rel=rel)
+
+    async def run_effect(self, id: str, effect: Effect, *, rel: Release | None = None) -> None:
         if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
             self.log.drop(id)
             return
@@ -283,13 +308,21 @@ class Daemon:
             self.follows.pop(id, None)
             if tok is not None:
                 PROGRESS.reset(tok)
-        if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
-            outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
-        if outcome is None:
-            self.log.drop(id)
-            return
+        cur = release_match(self.state, id, effect, current=False) if rel else None
+        same = cur and cur.workspace == rel.workspace and (cur.seq == rel.seq or cur.tries > rel.tries)
+        if (rel and not same) or outcome is None:
+            return self.log.drop(id)
         kind, subject, data = outcome
-        if kind == "run.ended":
+        if kind == "run.ended" and not (run := self.state[subject]).open:
+            claimed = reduce.claimed_ws(self.state, run, data)
+            paid = spend.late_usage(run, data)
+            if paid and claimed:
+                self.submit("run.usage", run.id, paid)
+            elif paid:
+                kind, subject, data = "run.usage", run.id, paid
+            elif not claimed:
+                return self.log.drop(id)
+        elif kind == "run.ended":
             data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
         elif kind == "run.alive" and "offset" not in data and effect.kind == "run.check":
             if self.live_run(subject) and (stream := self.state[subject].stream):

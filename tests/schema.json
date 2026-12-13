@@ -1138,6 +1138,10 @@
       "default": false,
       "type": "str"
     },
+    "seq": {
+      "default": true,
+      "type": "int"
+    },
     "stream": {
       "default": false,
       "type": "str"
@@ -1157,6 +1161,10 @@
     "wait": {
       "default": false,
       "type": "Wait | None"
+    },
+    "workspace": {
+      "default": true,
+      "type": "str | None"
     }
   },
   "Ruling": {
@@ -1222,6 +1230,10 @@
       "default": true,
       "type": "float | None"
     },
+    "handed": {
+      "default": true,
+      "type": "frozenset[str]"
+    },
     "head": {
       "default": true,
       "type": "str | None"
@@ -1273,6 +1285,10 @@
     "released": {
       "default": true,
       "type": "bool | None"
+    },
+    "released_seq": {
+      "default": true,
+      "type": "int"
     },
     "result": {
       "default": true,
