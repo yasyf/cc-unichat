@@ -29,7 +29,7 @@ class Curation(Subject):
 
 
 def shown(state: State, lane: str, *, folded: bool = False) -> list[Post]:
-    posts = (p for p in state.of(Post) if p.ref and not (p.gone or p.where.startswith(WEB)))
+    posts = (p for p in state.of(Post) if p.ref and not (p.gone or reduce.post_channel(p) == WEB))
     kept = (p for p in posts if (folded or not p.folded) and lane_of(state, p.about) == lane)
     return sorted((p for p in kept if not isinstance(state.subjects.get(p.about), Decision)), key=post_key)
 

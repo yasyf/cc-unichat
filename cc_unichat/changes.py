@@ -18,7 +18,7 @@ from . import doc, reduce
 from .effects import HOME, executor
 from .hosts import PROFILES
 from .model import OWNER, Decision, Effect, Event, Post, Run, State, Subject, Task, Undo, Wait
-from .reduce import HANDLERS, RULES, WAKE, Result, addressed, deliver, fold_posts, on, publish, redraw, settle, withdraw
+from .reduce import HANDLERS, RULES, WAKE, Result, addressed, deliver, on, publish, redraw, settle, withdraw
 from .speak import unaddressed
 
 APPROVE, HOLD, PAST, QUEUE, CONFLICT = "Merge", "Hold", "Merge past the queue", "Keep it in the queue", "conflict"
@@ -467,13 +467,11 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
             if change.approval and change.approval != id and state[change.approval].closed is None:
                 state, closed_cards = withdraw(state, event, change.approval, "the PR changed")
                 effects = [*effects, *closed_cards]
-            post_id = f"post-{id}.{event.seq}"
-            old = [p for p in state.of(Post) if p.about == id and not (p.gone or p.folded)]
-            state, folded = fold_posts(state, event, old, post_id)
             fresh = Approval(id=id, wait=OWNER, ask=change.ask, lane=change.lane, doc=body, change=change.id)
             state = reduce.put_decision(state, event, fresh)
-            state, posted = publish(state, event, addressed(state, event, post_id, id, body))
-            change, effects, updated = replace(change, approval=id), [*effects, *folded, *posted], id
+            pid = f"post-{id}.{event.seq}"
+            state, posted = reduce.replace_card(state, event, fresh, body, post_id=pid, status=False)
+            change, effects, updated = replace(change, approval=id), [*effects, *posted], id
         elif approval is not None and approval.open and not asks(change):
             state, closed_cards = withdraw(state, event, approval.id, "the PR was held" if change.held else "withdrawn")
             effects = [*effects, *closed_cards]
@@ -805,10 +803,12 @@ HOLD_CARD = "an approval card is withdrawn by holding its change: ccu change PR 
 def say_rule(subjects: Mapping[str, Subject], id: str, data: Mapping[str, Any]) -> str | None:
     if data.get("done") and isinstance(a := subjects.get(id), reduce.Ask) and a.stopped is not None:
         return f"{id} was stopped and cannot be marked done"
-    w = subjects.get(data.get("withdraws") or "")
+    w = subjects.get(wid := data.get("withdraws") or "")
     target = subjects.get(w.about) if isinstance(w, Post) else w
     if msg := unaddressed(subjects, id, data) or (HOLD_CARD if isinstance(target, Approval) else None):
         return msg
+    if wid and not isinstance(w, Decision | Post):
+        return f"{wid} is not a decision or post"
     if isinstance(w, Post) and isinstance(target, Decision):
         return f"{w.id} is the card for {target.id}; withdraw the decision by its id"
     return None
