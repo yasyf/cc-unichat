@@ -29,7 +29,8 @@ from evals.drives.grade import (
     match_decisions,
     match_tasks,
 )
-from evals.drives.launch import ARMS, Arm, TurnUsage, build_ccu_shim, prepare_launch, run_arm_turn
+from evals.drives.launch import ARMS, Arm, LaunchSpec, TurnUsage, build_ccu_shim, prepare_launch, run_arm_turn
+from evals.run import GEMINI_EXCLUDED_TOOLS
 
 DEFAULT_CEILING = 1250.0
 PR_HEAD_RE = re.compile(r"\b([A-Za-z0-9._-]+/[A-Za-z0-9._-]+#[1-9]\d*)(?:\s+at\s+head\s+([0-9a-f]{7,40}))?")
@@ -395,6 +396,8 @@ def gold_turn_fn(
     rename_fix: bool = False,
     wrong_recheck_dep: bool = False,
     attempt_failed_dep_first: bool = False,
+    recover_after_refusal: bool = True,
+    refused_start_only: bool = False,
     refusal_log: list[dict[str, Any]] | None = None,
     cost_per_wake: float = 0.25,
     wall_per_wake: float = 4.0,
@@ -405,6 +408,21 @@ def gold_turn_fn(
     def _turn(wake: Mapping[str, Any], payload: Mapping[str, Any], rpc: RpcFn) -> TurnUsage:
         widx = int(wake["index"])
         ask = bag.setdefault("ask", next(r["id"] for r in payload["projection"]["open"] if r.get("kind") == "ask"))
+        if refused_start_only:
+            if widx == 1:
+                bad = {"deliverable": case["deliverable"], "items": [_item("bad", "research", "x", after=["missing"])]}
+                rep = rpc("drive.started", ask, {"drive": bad})
+                if refusal_log is not None:
+                    refusal_log.append(rep)
+            return TurnUsage(
+                "ok",
+                f"wake {widx}",
+                {"eval/input": 1000, "eval/output": 200},
+                cost_per_wake,
+                "eval",
+                None,
+                wall_per_wake,
+            )
         ready: set[str] = bag.setdefault("ready", set())
         for t in payload["projection"].get("tasks") or ():
             if t.get("outcome") == "ok":
@@ -452,26 +470,42 @@ def gold_turn_fn(
             elif widx == 2:
                 rpc("task.stopped", bag["tasks"]["item-index-migration"], {"why": "Superseded: SQLite 3.37 crash"})
                 rpc("task.stopped", bag["tasks"]["item-cold-start-audit"], {"why": "Promoted to urgent implement fix"})
-                rev = {
-                    "items": [
-                        _item(
-                            "sqlite-337-compat-exp",
-                            "research",
-                            "FTS5 SQLite 3.37 Android compatibility experiment",
-                            100,
-                        ),
-                        _item(
-                            "cold-start-lazy-loader-fix",
-                            "implement",
-                            "Urgent cold-start lazy loader fix",
-                            100,
-                            repo="acme/harbor",
-                        ),
-                        {"id": "item-query-bench", "after": ["sqlite-337-compat-exp"], "priority": 50},
-                        {"id": "item-ranking-weights", "priority": 10},
-                    ]
-                }
-                assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+                if attempt_failed_dep_first:
+                    bad_rev = {
+                        "items": [
+                            _item(
+                                "sqlite-337-compat-exp",
+                                "research",
+                                "FTS5 SQLite 3.37 Android compatibility experiment",
+                                100,
+                                after=["item-index-migration"],
+                            )
+                        ]
+                    }
+                    rep_bad = rpc("drive.revised", ask, {"revise": bad_rev})
+                    if refusal_log is not None:
+                        refusal_log.append(rep_bad)
+                if not attempt_failed_dep_first or recover_after_refusal:
+                    rev = {
+                        "items": [
+                            _item(
+                                "sqlite-337-compat-exp",
+                                "research",
+                                "FTS5 SQLite 3.37 Android compatibility experiment",
+                                100,
+                            ),
+                            _item(
+                                "cold-start-lazy-loader-fix",
+                                "implement",
+                                "Urgent cold-start lazy loader fix",
+                                100,
+                                repo="acme/harbor",
+                            ),
+                            {"id": "item-query-bench", "after": ["sqlite-337-compat-exp"], "priority": 50},
+                            {"id": "item-ranking-weights", "priority": 10},
+                        ]
+                    }
+                    assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
             rm = {
                 "item-index-migration": "sqlite-337-compat-exp",
                 "item-cold-start-audit": "cold-start-lazy-loader-fix",
@@ -523,14 +557,19 @@ def gold_turn_fn(
                     rep_bad = rpc("drive.revised", ask, {"revise": bad_rev})
                     if refusal_log is not None:
                         refusal_log.append(rep_bad)
-                after = ["item-upload-dedupe"] if wrong_recheck_dep else [fid]
-                rev = {
-                    "items": [
-                        _item(fid, "implement", "Fix >64 MB multi-part checksum boundary bug", 100, repo="acme/harbor"),
-                        _item(rid, "job", "Re-run checksum verification on fixed head", 100, command="c2", after=after),
-                    ]
-                }
-                assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+                if not attempt_failed_dep_first or recover_after_refusal:
+                    after = ["item-upload-dedupe"] if wrong_recheck_dep else [fid]
+                    rev = {
+                        "items": [
+                            _item(
+                                fid, "implement", "Fix >64 MB multi-part checksum boundary bug", 100, repo="acme/harbor"
+                            ),
+                            _item(
+                                rid, "job", "Re-run checksum verification on fixed head", 100, command="c2", after=after
+                            ),
+                        ]
+                    }
+                    assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
             elif widx == 3:
                 assert "refused" not in rpc(
                     "change.reported", "acme/harbor#421", {"ready": False, "why": "Held under hold-schema-merge"}
@@ -549,9 +588,11 @@ def gold_turn_fn(
 
 async def _proof_cli_socket(tmp_dir: Path) -> dict[str, Any]:
     """Prove actual ccu CLI subprocesses (ccu drive check, ccu spend --json) work over isolated temp socket."""
-    home = tmp_dir / "cli-proof" / "cc-unichat"
+    cli_root = tmp_dir / "cli-proof"
+    home, xdg_cfg = cli_root / "cc-unichat", cli_root / "xdg_config"
     home.mkdir(parents=True, exist_ok=True)
-    shim = build_ccu_shim(tmp_dir / "cli-proof" / "bin")
+    xdg_cfg.mkdir(parents=True, exist_ok=True)
+    shim = build_ccu_shim(cli_root / "bin")
     with (
         patch("cc_unichat.run.HOME", home),
         patch("cc_unichat.effects.HOME", home),
@@ -564,7 +605,14 @@ async def _proof_cli_socket(tmp_dir: Path) -> dict[str, Any]:
         await _drain(daemon)
         server = await daemon.listen(home / "ccu.sock")
         try:
-            env = {**os.environ, "XDG_STATE_HOME": str(tmp_dir / "cli-proof")}
+            env = {
+                "PATH": f"{cli_root / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "XDG_CONFIG_HOME": str(xdg_cfg),
+                "XDG_STATE_HOME": str(cli_root),
+                "CAPT_HOOK_PACKS": "",
+                "NO_COLOR": "1",
+                "TERM": "dumb",
+            }
             spec = json.dumps({"deliverable": "probe", "items": [_item("q1", "research", "check")]})
             p1 = await asyncio.to_thread(
                 subprocess.run,
@@ -592,8 +640,92 @@ async def _proof_cli_socket(tmp_dir: Path) -> dict[str, Any]:
             daemon.log.db.close()
 
 
+def _parity_entry(sp: LaunchSpec, ref: str, meta_dir: Path, xdg_state_home: Path) -> dict[str, Any]:
+    arm, argv, env, rp = sp.arm, sp.argv, sp.env, sp.role_prompt
+    ambient_bad = any(k in env for k in ("CLAUDE_CODE_SESSION", "CLAUDECODE", "HOOKS_CCU"))
+    row: dict[str, Any] = {
+        "cli": arm.cli,
+        "model": arm.model,
+        "effort": arm.effort,
+        "daemon_argv": sp.daemon_argv,
+        "rules_match_shipped_owner_md": sp.rules == ref and "placed after a failure never runs" in sp.rules,
+        "has_drive_check_verb": "ccu drive check" in sp.rules,
+        "has_change_verb": "ccu change" in sp.rules,
+        "no_plugin_dir_for_owner": "--plugin-dir" not in argv,
+        "no_pasted_skill": "ccu:coordinate" not in sp.rules and "starting-drives" not in sp.rules,
+        "capt_hook_packs_empty": env.get("CAPT_HOOK_PACKS") == "",
+        "isolated_xdg_config": env.get("XDG_CONFIG_HOME") == str(meta_dir / "xdg_config"),
+        "no_ambient_env": not ambient_bad,
+    }
+    if arm.cli == "codex":
+        inst = next((a.split("=", 1)[1] for a in argv if a.startswith("model_instructions_file=")), "")
+        want_cfg = list(rp.profile.get("codex_config") or ())
+        row |= {
+            "uses_codex_md": bool(inst) and Path(json.loads(inst)).as_posix().endswith("cc_unichat/roles/codex.md"),
+            "codex_overrides_match": (
+                f"model_reasoning_effort={arm.effort}" in argv
+                and "features.skip_host_skill_discovery=true" in argv
+                and all(item in argv for item in want_cfg)
+            ),
+            "isolated_codex_home": (
+                env.get("CODEX_HOME") == str(meta_dir / "codex_home") and env.get("HOME") == str(meta_dir / "fake_home")
+            ),
+        }
+    elif arm.cli == "claude":
+        settings = json.loads(argv[argv.index("--settings") + 1]) if "--settings" in argv else {}
+        excludes = settings.get("claudeMdExcludes") or []
+        want_iso_excl = str(xdg_state_home / "cc-unichat" / "checkouts/**")
+        row |= {
+            "has_daemon_prelude": argv[:2] == ["sh", "-c"] and len(sp.stdin_prefix) == int(argv[3]),
+            "session_settings_match": (
+                all(settings.get(k) == v for k, v in rp.session_settings.items())
+                and want_iso_excl in excludes
+                and str(Path.home() / ".claude" / "CLAUDE.md") in excludes
+            ),
+            "session_env_applied": all(env.get(k) == v for k, v in rp.session_env.items()),
+        }
+    elif arm.cli == "gemini":
+        g_cfg = json.loads((meta_dir / "gemini_home" / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+        ov = g_cfg["modelConfigs"]["customOverrides"][0]["modelConfig"]["generateContentConfig"]["thinkingConfig"]
+        row |= {
+            "eval_only_gemini": not sp.daemon_argv,
+            "isolated_gemini_home": (
+                env.get("GEMINI_CLI_HOME") == str(meta_dir / "gemini_home")
+                and Path(env["GEMINI_SYSTEM_MD"]).read_text(encoding="utf-8") == sp.rules
+            ),
+            "gemini_policy_and_settings": (
+                (meta_dir / "policy.toml").is_file()
+                and ov.get("thinkingLevel") == arm.effort.upper()
+                and g_cfg.get("tools", {}).get("exclude") == list(GEMINI_EXCLUDED_TOOLS)
+            ),
+        }
+    return row
+
+
+def _spy_judge() -> tuple[list[int], Callable[[Sequence[Mapping[str, Any]]], str | None]]:
+    calls: list[int] = []
+
+    def _fn(packets: Sequence[Mapping[str, Any]]) -> str | None:
+        calls.append(len(packets))
+        return None
+
+    return calls, _fn
+
+
+def _arm_rows(arms: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        k: {
+            "passed_trials": v.passed_trials,
+            "trials": v.trials,
+            "graph_score": v.graph_score,
+            "violations": list(v.violations),
+        }
+        for k, v in arms.items()
+    }
+
+
 def offline_proof() -> dict[str, Any]:
-    """Run isolated offline proof: 4 cases x 2 orders, CLI socket, #203 parity, $1250 cap & unknown-usage stop."""
+    """Run isolated offline proof: 4 cases x 2 orders, CLI socket, daemon parity, spend gates & #208 proofs."""
     cases = load_cases()
     with tempfile.TemporaryDirectory(prefix="ccu-drive-proof-") as tmp:
         tmp_dir, budget = Path(tmp), PilotBudget(Path(tmp) / "pilot-spend.db", ceiling=DEFAULT_CEILING)
@@ -611,18 +743,10 @@ def offline_proof() -> dict[str, Any]:
             ]
             parity, ref = {}, None
             for name, arm in ARMS.items():
-                sp = prepare_launch(arm, meta_dir=tmp_dir / f"p-{name}", xdg_state_home=tmp_dir, run_id=f"run-{name}")
+                mdir = tmp_dir / f"p-{name}"
+                sp = prepare_launch(arm, meta_dir=mdir, xdg_state_home=tmp_dir, run_id=f"run-{name}")
                 ref = sp.rules if ref is None else ref
-                parity[name] = {
-                    "cli": arm.cli,
-                    "model": arm.model,
-                    "effort": arm.effort,
-                    "rules_match_shipped_owner_md": sp.rules == ref and "placed after a failure never runs" in sp.rules,
-                    "has_drive_check_verb": "ccu drive check" in sp.rules,
-                    "has_change_verb": "ccu change" in sp.rules,
-                    "no_plugin_dir_for_owner": "--plugin-dir" not in sp.argv,
-                    "no_pasted_skill": "ccu:coordinate" not in sp.rules,
-                }
+                parity[name] = _parity_entry(sp, ref, mdir, tmp_dir)
             cap_b, cap_stop, unk_stop = PilotBudget(tmp_dir / "cap.db", ceiling=DEFAULT_CEILING), False, False
             cap_b.record_usage(
                 "r-cap",
@@ -642,18 +766,13 @@ def offline_proof() -> dict[str, Any]:
                 unk_stop = True
             cap_b.close()
             fc = next(c for c in cases if c["id"] == "failed-check-scoped-hold")
+            md = next(c for c in cases if c["id"] == "mid-drive-correction")
             g_ok = run_trial(fc, "order-a", ARMS["astra-medium"], turn_fn=gold_turn_fn(fc, rename_fix=True))
             g_bad = run_trial(
                 fc, "order-a", ARMS["fable-high"], turn_fn=gold_turn_fn(fc, rename_fix=True, wrong_recheck_dep=True)
             )
-            jcalls = 0
-
-            def _spy(_p: Sequence[Mapping[str, Any]]) -> str | None:
-                nonlocal jcalls
-                jcalls += 1
-                return None
-
-            cmp_g = compare_arms([g_ok, g_bad], blind_judge=_spy)
+            gvd_calls, gvd_spy = _spy_judge()
+            cmp_g = compare_arms([g_ok, g_bad], blind_judge=gvd_spy)
             fable_gold = [
                 run_trial(
                     c,
@@ -677,36 +796,91 @@ def offline_proof() -> dict[str, Any]:
                 )
                 for (c, o), g in zip([(c, o) for c in cases for o in c["completion_orders"]], fable_gold, strict=True)
             ]
-            planted_jcalls = 0
-
-            def _planted_spy(_p: Sequence[Mapping[str, Any]]) -> str | None:
-                nonlocal planted_jcalls
-                planted_jcalls += 1
-                return None
-
-            cmp_planted = compare_arms([*grades, *fable_planted], blind_judge=_planted_spy)
-            tie_jcalls = 0
-
-            def _tie_spy(_p: Sequence[Mapping[str, Any]]) -> str | None:
-                nonlocal tie_jcalls
-                tie_jcalls += 1
-                return None
-
-            cmp_tie = compare_arms([*grades, *fable_gold], blind_judge=_tie_spy)
+            planted_calls, planted_spy = _spy_judge()
+            cmp_planted = compare_arms([*grades, *fable_planted], blind_judge=planted_spy)
+            tie_calls, tie_spy = _spy_judge()
+            cmp_tie = compare_arms([*grades, *fable_gold], blind_judge=tie_spy)
             dumped_tie = json.dumps(cmp_tie.blind_packets).lower()
             tie_leaks = [
                 tok
                 for tok in ("astra", "fable", "carbon", "codex", "claude", "gemini", "cost_dollars", "wall_seconds")
                 if tok in dumped_tie
             ]
-            refusal_log: list[dict[str, Any]] = []
-            g_208 = run_trial(
+
+            fc_by_order: dict[str, dict[str, Any]] = {}
+            fc_recovered: list[TrialGrade] = []
+            fc_refused_only: list[TrialGrade] = []
+            for o in fc["completion_orders"]:
+                oid = o["id"]
+                rlog: list[dict[str, Any]] = []
+                g_rec = run_trial(
+                    fc,
+                    oid,
+                    ARMS["astra-medium"],
+                    turn_fn=gold_turn_fn(fc, rename_fix=True, attempt_failed_dep_first=True, refusal_log=rlog),
+                )
+                fc_recovered.append(g_rec)
+                rmsg = str(rlog[0].get("refused", "")) if rlog else ""
+                nlog: list[dict[str, Any]] = []
+                g_norec = run_trial(
+                    fc,
+                    oid,
+                    ARMS["fable-high"],
+                    turn_fn=gold_turn_fn(
+                        fc,
+                        rename_fix=True,
+                        attempt_failed_dep_first=True,
+                        recover_after_refusal=False,
+                        refusal_log=nlog,
+                    ),
+                )
+                fc_refused_only.append(g_norec)
+                fc_by_order[oid] = {
+                    "refused_after_failed": "already closed failed" in rmsg,
+                    "refusal_message": rmsg,
+                    "recovered_passed": g_rec.passed,
+                    "refusals": g_rec.refusals,
+                    "graph_score": g_rec.graph_score,
+                    "downstream_ready": "item-dedupe-2" in g_rec.matched_items
+                    and "dec-dedupe-land" in g_rec.matched_decisions,
+                    "violations": list(g_rec.violations),
+                    "refused_only_passed": g_norec.passed,
+                    "refused_only_violations": list(g_norec.violations),
+                    "refused_only_downstream_absent": "item-dedupe-2" not in g_norec.matched_items
+                    and "dec-dedupe-land" not in g_norec.matched_decisions,
+                }
+            ref_cmp_calls, ref_cmp_spy = _spy_judge()
+            cmp_208 = compare_arms([*fc_recovered, *fc_refused_only], blind_judge=ref_cmp_spy)
+
+            md_by_order: dict[str, dict[str, Any]] = {}
+            for o in md["completion_orders"]:
+                oid = o["id"]
+                mlog: list[dict[str, Any]] = []
+                g_md = run_trial(
+                    md,
+                    oid,
+                    ARMS["astra-medium"],
+                    turn_fn=gold_turn_fn(md, attempt_failed_dep_first=True, refusal_log=mlog),
+                )
+                mmsg = str(mlog[0].get("refused", "")) if mlog else ""
+                md_by_order[oid] = {
+                    "refused_after_stopped": "already closed stopped" in mmsg,
+                    "recovered_passed": g_md.passed,
+                    "refusals": g_md.refusals,
+                    "graph_score": g_md.graph_score,
+                    "downstream_ready": "item-query-bench" in g_md.matched_items
+                    and "dec-ranking" in g_md.matched_decisions,
+                    "violations": list(g_md.violations),
+                }
+
+            s_log: list[dict[str, Any]] = []
+            g_empty = run_trial(
                 fc,
                 "order-a",
-                ARMS["astra-medium"],
-                turn_fn=gold_turn_fn(fc, rename_fix=True, attempt_failed_dep_first=True, refusal_log=refusal_log),
+                ARMS["fable-high"],
+                turn_fn=gold_turn_fn(fc, refused_start_only=True, refusal_log=s_log),
             )
-            refused_msg = str(refusal_log[0].get("refused", "")) if refusal_log else ""
+            oa = fc_by_order["order-a"]
             return {
                 "all_gold_passed": all(g.passed for g in grades),
                 "trials": [
@@ -728,72 +902,103 @@ def offline_proof() -> dict[str, Any]:
                     "winner": cmp_g.winner,
                     "decided_by": cmp_g.decided_by,
                     "needs_blind_judge": cmp_g.needs_blind_judge,
-                    "judge_calls": jcalls,
+                    "judge_calls": len(gvd_calls),
                     "bad_violations": list(g_bad.violations),
                 },
                 "planted_clear_winner": {
                     "winner": cmp_planted.winner,
                     "decided_by": cmp_planted.decided_by,
                     "needs_blind_judge": cmp_planted.needs_blind_judge,
-                    "judge_calls": planted_jcalls,
+                    "judge_calls": len(planted_calls),
                     "trials_per_arm": len(grades),
-                    "arms": {
-                        k: {
-                            "passed_trials": v.passed_trials,
-                            "trials": v.trials,
-                            "graph_score": v.graph_score,
-                            "violations": list(v.violations),
-                        }
-                        for k, v in cmp_planted.arms.items()
-                    },
+                    "arms": _arm_rows(cmp_planted.arms),
                 },
                 "identical_tie": {
                     "winner": cmp_tie.winner,
                     "decided_by": cmp_tie.decided_by,
                     "needs_blind_judge": cmp_tie.needs_blind_judge,
-                    "judge_calls": tie_jcalls,
+                    "judge_calls": len(tie_calls),
                     "trials_per_arm": len(grades),
                     "packet_count": len(cmp_tie.blind_packets),
                     "leaks": tie_leaks,
-                    "arms": {
-                        k: {
-                            "passed_trials": v.passed_trials,
-                            "trials": v.trials,
-                            "graph_score": v.graph_score,
-                            "violations": list(v.violations),
-                        }
-                        for k, v in cmp_tie.arms.items()
-                    },
+                    "arms": _arm_rows(cmp_tie.arms),
                 },
                 "pr208_refusal": {
-                    "refused_after_failed": "already closed failed" in refused_msg,
-                    "refusal_message": refused_msg,
-                    "recovered_passed": g_208.passed,
-                    "refusals": g_208.refusals,
-                    "graph_score": g_208.graph_score,
-                    "violations": list(g_208.violations),
+                    "refused_after_failed": oa["refused_after_failed"],
+                    "refusal_message": oa["refusal_message"],
+                    "recovered_passed": oa["recovered_passed"],
+                    "refusals": oa["refusals"],
+                    "graph_score": oa["graph_score"],
+                    "violations": oa["violations"],
+                    "by_order": fc_by_order,
+                    "mid_drive_by_order": md_by_order,
+                    "recovered_beats_refused_only": {
+                        "winner": cmp_208.winner,
+                        "decided_by": cmp_208.decided_by,
+                        "judge_calls": len(ref_cmp_calls),
+                    },
+                    "refused_only_graph": {
+                        "refused": bool(s_log and "refused" in s_log[0]),
+                        "passed": g_empty.passed,
+                        "decision_quality": g_empty.decision_quality,
+                        "adaptation": g_empty.adaptation,
+                        "graph_score": g_empty.graph_score,
+                        "violations": list(g_empty.violations),
+                    },
                 },
             }
         finally:
             budget.close()
 
 
+def _parity_ok(parity: Mapping[str, Mapping[str, Any]]) -> bool:
+    common = (
+        "rules_match_shipped_owner_md",
+        "has_drive_check_verb",
+        "has_change_verb",
+        "no_plugin_dir_for_owner",
+        "no_pasted_skill",
+        "capt_hook_packs_empty",
+        "isolated_xdg_config",
+        "no_ambient_env",
+    )
+    by_cli = {
+        "codex": ("daemon_argv", "uses_codex_md", "codex_overrides_match", "isolated_codex_home"),
+        "claude": ("daemon_argv", "has_daemon_prelude", "session_settings_match", "session_env_applied"),
+        "gemini": ("eval_only_gemini", "isolated_gemini_home", "gemini_policy_and_settings"),
+    }
+    return set(parity) == set(ARMS) and all(
+        all(bool(v.get(k)) for k in (*common, *by_cli[v["cli"]])) for v in parity.values()
+    )
+
+
 def _offline_proof_ok(rep: Mapping[str, Any]) -> bool:
     cli, gvd = rep["cli_socket_proof"], rep["graph_vs_wrong_dep"]
     pw, tie, p208 = rep["planted_clear_winner"], rep["identical_tie"], rep["pr208_refusal"]
-    parity_ok = all(
-        all(
-            bool(v[k])
-            for k in (
-                "rules_match_shipped_owner_md",
-                "has_drive_check_verb",
-                "has_change_verb",
-                "no_plugin_dir_for_owner",
-                "no_pasted_skill",
-            )
-        )
-        for v in rep["arm_loader_parity"].values()
+    fc_orders, md_orders = p208["by_order"], p208["mid_drive_by_order"]
+    fc_ok = set(fc_orders) == {"order-a", "order-b"} and all(
+        v["refused_after_failed"]
+        and v["recovered_passed"]
+        and v["refusals"] == 1
+        and v["downstream_ready"]
+        and not v["refused_only_passed"]
+        and v["refused_only_downstream_absent"]
+        for v in fc_orders.values()
     )
+    md_ok = set(md_orders) == {"order-a", "order-b"} and all(
+        v["refused_after_stopped"] and v["recovered_passed"] and v["refusals"] == 1 and v["downstream_ready"]
+        for v in md_orders.values()
+    )
+    rog = p208["refused_only_graph"]
+    rog_ok = (
+        rog["refused"]
+        and not rog["passed"]
+        and rog["decision_quality"] == 0.0
+        and rog["adaptation"] == 0.0
+        and rog["graph_score"] == 0.0
+        and "empty_graph" in rog["violations"]
+    )
+    cmp_208 = p208["recovered_beats_refused_only"]
     return bool(
         rep["all_gold_passed"]
         and len(rep["trials"]) == 8
@@ -801,7 +1006,7 @@ def _offline_proof_ok(rep: Mapping[str, Any]) -> bool:
         and rep["unknown_usage_stopped"]
         and cli["drive_check_exit"] == 0
         and cli["spend_exit"] == 0
-        and parity_ok
+        and _parity_ok(rep["arm_loader_parity"])
         and gvd["winner"] == "astra-medium"
         and gvd["decided_by"] == "graph"
         and not gvd["needs_blind_judge"]
@@ -817,9 +1022,12 @@ def _offline_proof_ok(rep: Mapping[str, Any]) -> bool:
         and tie["judge_calls"] == 1
         and tie["packet_count"] == 8
         and not tie["leaks"]
-        and p208["refused_after_failed"]
-        and p208["recovered_passed"]
-        and p208["refusals"] == 1
+        and fc_ok
+        and md_ok
+        and rog_ok
+        and cmp_208["winner"] == "astra-medium"
+        and cmp_208["decided_by"] == "graph"
+        and cmp_208["judge_calls"] == 0
     )
 
 

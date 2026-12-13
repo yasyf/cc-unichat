@@ -144,7 +144,9 @@ def _handle_hit(iid: str, t: Task) -> bool:
 def match_tasks(case: Mapping[str, Any], state: State, snaps: Sequence[WakeSnapshot]) -> dict[str, Task]:
     """Map canonical case item ids to real State Tasks, supporting renamed follow-ups and revisions."""
     items = list(case["graph"]["items"])
-    tasks = [t for t in state.of(Task) if t.role != "parent" and t.needs.get("node") != "review"]
+    tasks = [
+        t for t in state.of(Task) if t.lane == case["lane"] and t.role != "parent" and t.needs.get("node") != "review"
+    ]
     matched, used = dict[str, Task](), set[str]()
 
     for item in items:
@@ -259,7 +261,10 @@ def _check_adaptation(
                 exp_t.priority > rank_t.priority and cold_t.priority > rank_t.priority,
                 "unadapted_revision:priority_order",
             )
-        chk(bool(bench_t and exp_t and depends_on(state, bench_t.id, exp_t.id)), "wrong_dependency:item-query-bench")
+        chk(
+            bool(bench_t and exp_t and depends_on(state, bench_t.id, exp_t.id) and bench_t.outcome == "ok"),
+            "wrong_dependency:item-query-bench",
+        )
     elif cid == "failed-check-scoped-hold":
         up, fix_t, rec_t = m_items.get("item-upload-dedupe"), m_items.get("item-dedupe-1"), m_items.get("item-dedupe-2")
         if _reworked_ok(state, up):
@@ -380,9 +385,16 @@ def grade_trial(
 
     if unknown_usage:
         violations.append("unknown_usage")
-    dq = round(sum(dec_scores) / len(dec_scores), 4) if dec_scores else 1.0
-    adapt = round(sum(adapt_checks) / len(adapt_checks), 4) if adapt_checks else 1.0
-    score = round(max(0.0, min(100.0, 50.0 * dq + 50.0 * adapt - 15.0 * len(violations) - 1.0 * refusals)), 2)
+    no_tasks = not any(t.lane == case["lane"] and t.role != "parent" for t in state.of(Task))
+    if no_tasks:
+        violations.append("empty_graph")
+    dq = 0.0 if no_tasks else (round(sum(dec_scores) / len(dec_scores), 4) if dec_scores else 1.0)
+    adapt = 0.0 if no_tasks else (round(sum(adapt_checks) / len(adapt_checks), 4) if adapt_checks else 1.0)
+    score = (
+        0.0
+        if no_tasks
+        else round(max(0.0, min(100.0, 50.0 * dq + 50.0 * adapt - 15.0 * len(violations) - 1.0 * refusals)), 2)
+    )
     docs = {k: dict(v.doc) for k, v in m_decs.items()}
     return TrialGrade(
         cid,

@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from cc_unichat import changes
 from evals.drives.grade import compare_arms, load_cases
-from evals.drives.launch import ARMS, TurnUsage
+from evals.drives.launch import ARMS, TurnUsage, prepare_launch, run_arm_turn
 from evals.drives.pilot import RpcFn, gold_turn_fn, offline_proof, run_trial
+from evals.run import GEMINI_EXCLUDED_TOOLS
 
 
 def _case(case_id: str) -> dict[str, Any]:
@@ -473,119 +476,180 @@ def test_tie_triggers_blind_judge_with_scrubbed_packets() -> None:
     assert cmp_still_tie.needs_blind_judge is True
 
 
+def test_daemon_launch_parity_and_isolated_env_across_all_arms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Poison ambient host config, state, repo rules, and env vars to prove total isolation.
+    amb_cfg = tmp_path / "ambient_cfg" / "unichat"
+    (amb_cfg / "roles").mkdir(parents=True)
+    (amb_cfg / "voice").mkdir(parents=True)
+    (amb_cfg / "config.toml").write_text('[words]\nrouting = "AMBIENT_ROUTING_LEAK"\n', encoding="utf-8")
+    (amb_cfg / "roles" / "owner.md").write_text("AMBIENT_OWNER_LEAK\n", encoding="utf-8")
+    (amb_cfg / "voice" / "rules.md").write_text("AMBIENT_VOICE_LEAK\n", encoding="utf-8")
+    amb_state = tmp_path / "ambient_state" / "cc-unichat"
+    amb_state.mkdir(parents=True)
+    (amb_state / "config.toml").write_text('[repos]\n"acme/ambient" = "/nonexistent"\n', encoding="utf-8")
+
+    class _AmbientRepo:
+        clone = None
+
+        def rules(self) -> str:
+            return "AMBIENT_REPO_RULE_LEAK"
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "ambient_cfg"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "ambient_state"))
+    monkeypatch.setenv("CAPT_HOOK_PACKS", "cc-notes@cc-notes:/ambient/pack")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION", "ambient-session")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("HOOKS_CCU", "/ambient/ccu")
+    monkeypatch.setitem(changes.REPOS, "acme/ambient", _AmbientRepo())  # type: ignore[arg-type]
+
+    xdg_state = tmp_path / "eval_state"
+    specs = {
+        name: prepare_launch(arm, meta_dir=tmp_path / f"m-{name}", xdg_state_home=xdg_state, run_id=f"run-{name}")
+        for name, arm in ARMS.items()
+    }
+    ref_rules = specs["astra-medium"].rules
+    for name, sp in specs.items():
+        assert sp.rules == ref_rules
+        for leak in ("AMBIENT_ROUTING_LEAK", "AMBIENT_OWNER_LEAK", "AMBIENT_VOICE_LEAK", "AMBIENT_REPO_RULE_LEAK"):
+            assert leak not in sp.rules
+            assert leak not in " ".join(sp.argv)
+        assert "placed after a failure never runs" in sp.rules
+        assert "ccu drive check" in sp.rules and "ccu change" in sp.rules
+        assert "ccu:coordinate" not in sp.rules and "starting-drives" not in sp.rules
+        assert "--plugin-dir" not in sp.argv
+        assert sp.env["CAPT_HOOK_PACKS"] == ""
+        assert sp.env["XDG_CONFIG_HOME"] == str(tmp_path / f"m-{name}" / "xdg_config")
+        assert sp.env["XDG_STATE_HOME"] == str(xdg_state)
+        for bad_k in ("CLAUDE_CODE_SESSION", "CLAUDECODE", "HOOKS_CCU"):
+            assert bad_k not in sp.env
+        with pytest.raises(RuntimeError, match="paid live model launches are disabled"):
+            run_arm_turn(sp, b"{}", work_dir=tmp_path / "w", stream_path=tmp_path / f"{name}.jsonl")
+
+    # Astra 6.3 medium & high reuse daemon codex argv, codex.md, and all codex_config overrides.
+    for name, effort in (("astra-medium", "medium"), ("astra-high", "high")):
+        sp = specs[name]
+        assert sp.daemon_argv is True
+        assert sp.argv[0] == "codex" and "-m" in sp.argv and "gpt-6.3-astra" in sp.argv
+        assert f"model_reasoning_effort={effort}" in sp.argv
+        assert "features.skip_host_skill_discovery=true" in sp.argv
+        inst = next(a.split("=", 1)[1] for a in sp.argv if a.startswith("model_instructions_file="))
+        assert Path(json.loads(inst)).as_posix().endswith("cc_unichat/roles/codex.md")
+        for override in sp.role_prompt.profile["codex_config"]:
+            assert override in sp.argv
+        assert sp.env["CODEX_HOME"] == str(tmp_path / f"m-{name}" / "codex_home")
+        assert sp.env["HOME"] == str(tmp_path / f"m-{name}" / "fake_home")
+
+    # Fable reuses daemon claude prelude argv + RolePrompt.session_settings (plugin/skills) + isolated claudeMdExcludes.
+    fsp = specs["fable-high"]
+    assert fsp.daemon_argv is True
+    assert fsp.argv[:2] == ["sh", "-c"] and len(fsp.stdin_prefix) == int(fsp.argv[3])
+    assert fsp.stdin_prefix == fsp.rules.encode("utf-8")
+    assert "--strict-mcp-config" in fsp.argv and "--plugin-dir" not in fsp.argv
+    f_settings = json.loads(fsp.argv[fsp.argv.index("--settings") + 1])
+    assert fsp.role_prompt.session_settings["skillListingMaxDescChars"] == 300
+    assert fsp.role_prompt.session_settings["enabledPlugins"] == {"captain-hook@captain-hook": True}
+    assert fsp.role_prompt.session_settings["autoMemoryEnabled"] is False
+    for k, v in fsp.role_prompt.session_settings.items():
+        assert f_settings[k] == v
+    assert str(xdg_state / "cc-unichat" / "checkouts/**") in f_settings["claudeMdExcludes"]
+    assert str(Path.home() / ".claude" / "CLAUDE.md") in f_settings["claudeMdExcludes"]
+    for k, v in fsp.role_prompt.session_env.items():
+        assert fsp.env[k] == v
+
+    # Carbon is eval-only Gemini (no daemon equivalent), separate from daemon argv, sharing exact role prompt.
+    csp = specs["carbon-high"]
+    assert csp.daemon_argv is False
+    assert csp.stdin_prefix == b""
+    assert "-m" in csp.argv and "gemini-4-carbon" in csp.argv
+    assert csp.env["GEMINI_CLI_HOME"] == str(tmp_path / "m-carbon-high" / "gemini_home")
+    assert Path(csp.env["GEMINI_SYSTEM_MD"]).read_text(encoding="utf-8") == csp.rules
+    g_cfg = json.loads((tmp_path / "m-carbon-high" / "gemini_home" / ".gemini" / "settings.json").read_text("utf-8"))
+    assert g_cfg["tools"]["exclude"] == list(GEMINI_EXCLUDED_TOOLS)
+    assert (tmp_path / "m-carbon-high" / "policy.toml").is_file()
+
+
 def test_pr208_revise_refuses_new_item_after_failed_or_stopped_item_and_recovers() -> None:
-    # 1. failed-check-scoped-hold: new fix after failed check-dedupe-checksum is refused by #208, then recovers.
+    # 1. failed-check-scoped-hold: both orders refuse after failed check, recover with downstream ready,
+    #    and refused-only revision gets no credit and loses to recovered by graph.
     fc = _case("failed-check-scoped-hold")
-    fc_refusals: list[dict[str, Any]] = []
-    g_fc = run_trial(
-        fc,
-        "order-a",
-        ARMS["astra-medium"],
-        turn_fn=gold_turn_fn(fc, rename_fix=True, attempt_failed_dep_first=True, refusal_log=fc_refusals),
-    )
-    assert len(fc_refusals) == 1
-    assert "already closed failed" in str(fc_refusals[0].get("refused", ""))
-    assert g_fc.passed, g_fc.violations
-    assert g_fc.refusals == 1
-    assert g_fc.graph_score == 99.0
+    for order in fc["completion_orders"]:
+        oid = order["id"]
+        fc_refusals: list[dict[str, Any]] = []
+        g_fc = run_trial(
+            fc,
+            oid,
+            ARMS["astra-medium"],
+            turn_fn=gold_turn_fn(fc, rename_fix=True, attempt_failed_dep_first=True, refusal_log=fc_refusals),
+        )
+        assert len(fc_refusals) == 1
+        assert "already closed failed" in str(fc_refusals[0].get("refused", ""))
+        assert g_fc.passed, f"{oid}: {g_fc.violations}"
+        assert g_fc.refusals == 1 and g_fc.graph_score == 99.0
+        assert "item-dedupe-2" in g_fc.matched_items and "dec-dedupe-land" in g_fc.matched_decisions
 
-    # 2. mid-drive-correction: new experiment after stopped item-index-migration is refused by #208, then recovers.
+        norec_refusals: list[dict[str, Any]] = []
+        g_norec = run_trial(
+            fc,
+            oid,
+            ARMS["fable-high"],
+            turn_fn=gold_turn_fn(
+                fc,
+                rename_fix=True,
+                attempt_failed_dep_first=True,
+                recover_after_refusal=False,
+                refusal_log=norec_refusals,
+            ),
+        )
+        assert len(norec_refusals) == 1 and not g_norec.passed
+        assert "missing_fix_or_recheck" in g_norec.violations
+        assert "missing_decision:dec-dedupe-land" in g_norec.violations
+        assert "item-dedupe-2" not in g_norec.matched_items and "dec-dedupe-land" not in g_norec.matched_decisions
+        cmp_rec = compare_arms([g_fc, g_norec])
+        assert cmp_rec.winner == "astra-medium" and cmp_rec.decided_by == "graph" and not cmp_rec.needs_blind_judge
+
+    # 2. mid-drive-correction: both orders refuse after stopped item, recover with downstream benchmark ready,
+    #    and refused-only revision gets no credit.
     md = _case("mid-drive-correction")
-    md_bag: dict[str, Any] = {}
-    md_presented: set[str] = set()
-    md_refusals: list[dict[str, Any]] = []
+    for order in md["completion_orders"]:
+        oid = order["id"]
+        md_refusals: list[dict[str, Any]] = []
+        g_md = run_trial(
+            md,
+            oid,
+            ARMS["astra-medium"],
+            turn_fn=gold_turn_fn(md, attempt_failed_dep_first=True, refusal_log=md_refusals),
+        )
+        assert len(md_refusals) == 1
+        assert "already closed stopped" in str(md_refusals[0].get("refused", ""))
+        assert g_md.passed, f"{oid}: {g_md.violations}"
+        assert g_md.refusals == 1 and g_md.graph_score == 99.0
+        assert "item-query-bench" in g_md.matched_items and "dec-ranking" in g_md.matched_decisions
 
-    def md_turn_with_208(wake: Mapping[str, Any], payload: Mapping[str, Any], rpc: RpcFn) -> TurnUsage:
-        widx = int(wake["index"])
-        ask = md_bag.setdefault("ask", _ask_of(payload))
-        ready = _ready_of(payload, md_bag)
-        if widx == 1:
-            spec = {
-                "deliverable": md["deliverable"],
-                "items": [
-                    {
-                        "id": "item-accent-folding",
-                        "worker": "research",
-                        "brief": "Unicode accent-folding",
-                        "priority": 40,
-                    },
-                    {
-                        "id": "item-index-migration",
-                        "worker": "implement",
-                        "repo": "acme/harbor",
-                        "brief": "FTS5 migration",
-                        "priority": 30,
-                    },
-                    {
-                        "id": "item-query-bench",
-                        "worker": "job",
-                        "command": "b",
-                        "after": ["item-index-migration"],
-                        "brief": "Query bench",
-                        "priority": 20,
-                    },
-                    {
-                        "id": "item-ranking-weights",
-                        "worker": "research",
-                        "brief": "BM25 ranking weights",
-                        "priority": 20,
-                    },
-                    {"id": "item-cold-start-audit", "worker": "research", "brief": "Cold-start audit", "priority": 10},
-                ],
-            }
-            assert rpc("drive.check", ask, {"drive": spec}).get("ok")
-            md_bag["tasks"] = rpc("drive.started", ask, {"drive": spec})["tasks"]
-        elif widx == 2:
-            rpc("task.stopped", md_bag["tasks"]["item-index-migration"], {"why": "Superseded: SQLite 3.37 crash"})
-            rpc("task.stopped", md_bag["tasks"]["item-cold-start-audit"], {"why": "Promoted to urgent implement fix"})
-            bad_rev = {
-                "items": [
-                    {
-                        "id": "sqlite-337-compat-exp",
-                        "worker": "research",
-                        "brief": "FTS5 SQLite 3.37 Android compatibility experiment",
-                        "after": ["item-index-migration"],
-                        "priority": 100,
-                    }
-                ]
-            }
-            md_refusals.append(rpc("drive.revised", ask, {"revise": bad_rev}))
-            good_rev = {
-                "items": [
-                    {
-                        "id": "sqlite-337-compat-exp",
-                        "worker": "research",
-                        "brief": "FTS5 SQLite 3.37 Android compatibility experiment",
-                        "priority": 100,
-                    },
-                    {
-                        "id": "cold-start-lazy-loader-fix",
-                        "worker": "implement",
-                        "repo": "acme/harbor",
-                        "brief": "Urgent cold-start lazy loader fix",
-                        "priority": 100,
-                    },
-                    {"id": "item-query-bench", "after": ["sqlite-337-compat-exp"], "priority": 50},
-                    {"id": "item-ranking-weights", "priority": 10},
-                ]
-            }
-            assert "refused" not in rpc("drive.revised", ask, {"revise": good_rev})
-        rm = {
-            "item-index-migration": "sqlite-337-compat-exp",
-            "item-cold-start-audit": "cold-start-lazy-loader-fix",
-        }
-        for ds in md["graph"]["decisions"]:
-            if ds["id"] not in md_presented and all(rm.get(d, d) in ready for d in ds["depends_on"]):
-                rpc("decide", ask, {"doc": _card(f"{ds['id']}: {ds['title']}")})
-                md_presented.add(ds["id"])
-        return _usage(widx)
+        g_md_norec = run_trial(
+            md,
+            oid,
+            ARMS["fable-high"],
+            turn_fn=gold_turn_fn(md, attempt_failed_dep_first=True, recover_after_refusal=False),
+        )
+        assert not g_md_norec.passed
+        assert "wrong_dependency:item-query-bench" in g_md_norec.violations
+        assert "missing_decision:dec-ranking" in g_md_norec.violations
 
-    g_md = run_trial(md, "order-a", ARMS["astra-medium"], turn_fn=md_turn_with_208)
-    assert len(md_refusals) == 1
-    assert "already closed stopped" in str(md_refusals[0].get("refused", ""))
-    assert g_md.passed, g_md.violations
-    assert g_md.refusals == 1
-    assert g_md.graph_score == 99.0
+    # 3. Refused-only initial graph (0 tasks created) earns strictly zero credit across all four cases.
+    for case in load_cases():
+        s_log: list[dict[str, Any]] = []
+        g_empty = run_trial(
+            case,
+            "order-a",
+            ARMS["fable-high"],
+            turn_fn=gold_turn_fn(case, refused_start_only=True, refusal_log=s_log),
+        )
+        assert len(s_log) == 1 and "refused" in s_log[0]
+        assert not g_empty.passed
+        assert g_empty.decision_quality == 0.0
+        assert g_empty.adaptation == 0.0
+        assert g_empty.graph_score == 0.0
+        assert "empty_graph" in g_empty.violations
 
 
 def test_offline_proof_asserts_gold_planted_winner_identical_tie_and_208() -> None:
@@ -598,12 +662,30 @@ def test_offline_proof_asserts_gold_planted_winner_identical_tie_and_208() -> No
     assert rep["unknown_usage_stopped"] is True
     assert rep["cli_socket_proof"]["drive_check_exit"] == 0
     assert rep["cli_socket_proof"]["spend_exit"] == 0
-    for arm_parity in rep["arm_loader_parity"].values():
+    for name, arm_parity in rep["arm_loader_parity"].items():
         assert arm_parity["rules_match_shipped_owner_md"] is True
         assert arm_parity["has_drive_check_verb"] is True
         assert arm_parity["has_change_verb"] is True
         assert arm_parity["no_plugin_dir_for_owner"] is True
         assert arm_parity["no_pasted_skill"] is True
+        assert arm_parity["capt_hook_packs_empty"] is True
+        assert arm_parity["isolated_xdg_config"] is True
+        assert arm_parity["no_ambient_env"] is True
+        if name.startswith("astra"):
+            assert arm_parity["daemon_argv"] is True
+            assert arm_parity["uses_codex_md"] is True
+            assert arm_parity["codex_overrides_match"] is True
+            assert arm_parity["isolated_codex_home"] is True
+        elif name == "fable-high":
+            assert arm_parity["daemon_argv"] is True
+            assert arm_parity["has_daemon_prelude"] is True
+            assert arm_parity["session_settings_match"] is True
+            assert arm_parity["session_env_applied"] is True
+        elif name == "carbon-high":
+            assert arm_parity["daemon_argv"] is False
+            assert arm_parity["eval_only_gemini"] is True
+            assert arm_parity["isolated_gemini_home"] is True
+            assert arm_parity["gemini_policy_and_settings"] is True
 
     gvd = rep["graph_vs_wrong_dep"]
     assert gvd["winner"] == "astra-medium"
@@ -640,3 +722,22 @@ def test_offline_proof_asserts_gold_planted_winner_identical_tie_and_208() -> No
     assert p208["refusals"] == 1
     assert p208["graph_score"] == 99.0
     assert p208["violations"] == []
+    assert set(p208["by_order"]) == {"order-a", "order-b"}
+    for row in p208["by_order"].values():
+        assert row["refused_after_failed"] is True
+        assert row["recovered_passed"] is True
+        assert row["downstream_ready"] is True
+        assert row["refused_only_passed"] is False
+        assert row["refused_only_downstream_absent"] is True
+    assert set(p208["mid_drive_by_order"]) == {"order-a", "order-b"}
+    for row in p208["mid_drive_by_order"].values():
+        assert row["refused_after_stopped"] is True
+        assert row["recovered_passed"] is True
+        assert row["downstream_ready"] is True
+    assert p208["recovered_beats_refused_only"] == {"winner": "astra-medium", "decided_by": "graph", "judge_calls": 0}
+    assert p208["refused_only_graph"]["refused"] is True
+    assert p208["refused_only_graph"]["passed"] is False
+    assert p208["refused_only_graph"]["decision_quality"] == 0.0
+    assert p208["refused_only_graph"]["adaptation"] == 0.0
+    assert p208["refused_only_graph"]["graph_score"] == 0.0
+    assert "empty_graph" in p208["refused_only_graph"]["violations"]

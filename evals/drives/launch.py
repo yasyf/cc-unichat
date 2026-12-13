@@ -3,23 +3,30 @@ from __future__ import annotations
 import copy
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
-from cc_unichat import changes, hosts, run
+from cc_unichat import changes, config, hosts, run
 from cc_unichat.model import OWNER, Run
+from evals.run import (
+    GEMINI_EXCLUDED_TOOLS,
+    RolePrompt,
+    compute_dollars,
+    load_models,
+    resolve_host_bin,
+    write_gemini_policy,
+    write_gemini_settings,
+)
 
 PROJECT_FILE = Path(__file__).resolve().parents[1] / "project.md"
-CARBON_PRICES = {"input": 4.0, "cached_input": 0.2, "output": 20.0}
-GEMINI_EXCL = "google_web_search web_fetch write_todos save_memory activate_skill ask_user get_internal_docs".split()
-GEMINI_DENY = "/ ~ gh git curl wget ssh scp nc open osascript security".split()
 
 
 @dataclass(frozen=True)
@@ -45,6 +52,8 @@ class LaunchSpec:
     stdin_prefix: bytes
     rules: str
     env: dict[str, str]
+    role_prompt: RolePrompt
+    daemon_argv: bool = True
 
 
 @dataclass(frozen=True)
@@ -64,30 +73,45 @@ def _rules_from(argv: list[str], lead: bytes) -> str:
     return str(json.loads(next(a.split("=", 1)[1] for a in argv if a.startswith("developer_instructions="))))
 
 
-def _write_gemini_files(meta_dir: Path, arm: Arm, rules: str) -> tuple[Path, Path, Path]:
-    g_home = meta_dir / "gemini_home"
-    cfg = g_home / ".gemini" / "settings.json"
-    cfg.parent.mkdir(parents=True, exist_ok=True)
-    thinking = {"includeThoughts": True, "thinkingLevel": arm.effort.upper()}
-    ov = {"match": {"model": arm.model}, "modelConfig": {"generateContentConfig": {"thinkingConfig": thinking}}}
-    settings = {
-        "security": {"auth": {"selectedType": "gemini-api-key"}, "folderTrust": {"enabled": False}},
-        "general": {"enableAutoUpdate": False},
-        "privacy": {"usageStatisticsEnabled": False},
-        "hooksConfig": {"enabled": False},
-        "tools": {"exclude": GEMINI_EXCL},
-        "modelConfigs": {"customOverrides": [ov]},
-    }
-    cfg.write_text(json.dumps(settings, indent=2), encoding="utf-8")
-    sys_md, policy = meta_dir / "system.md", meta_dir / "policy.toml"
-    sys_md.write_text(rules, encoding="utf-8")
-    policy.write_text(
-        f'[[rule]]\ntoolName = "run_shell_command"\ncommandPrefix = {json.dumps(GEMINI_DENY)}\n'
-        'denyMessage = "Network tools and host paths are outside this eval."\ndecision = "deny"\npriority = 700\n\n'
-        '[[rule]]\ntoolName = "run_shell_command"\nallowRedirection = true\ndecision = "allow"\npriority = 600\n',
-        encoding="utf-8",
-    )
-    return g_home, sys_md, policy
+def _gemini_cmd() -> list[str]:
+    found = resolve_host_bin("gemini", required=False)
+    if not found:
+        return ["gemini"]
+    gbin = Path(found).resolve()
+    with gbin.open("rb") as fh:
+        first = fh.readline(256)
+    if first.startswith(b"#!") and b"node" in first:
+        return [resolve_host_bin("node", required=False) or "node", str(gbin)]
+    return [str(gbin)]
+
+
+@contextmanager
+def _isolated_package_config(meta_dir: Path, xdg_state_home: Path) -> Iterator[dict[str, Any]]:
+    xdg_cfg = meta_dir / "xdg_config"
+    prompt_state = meta_dir / "prompt_state"
+    xdg_cfg.mkdir(parents=True, exist_ok=True)
+    prompt_state.mkdir(parents=True, exist_ok=True)
+    iso_home = xdg_state_home / "cc-unichat"
+
+    def _clear_caches() -> None:
+        config.found.cache_clear()
+        config.repo_file.cache_clear()
+        config.layers.cache_clear()
+
+    with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_cfg), "XDG_STATE_HOME": str(prompt_state)}):
+        _clear_caches()
+        try:
+            pkg = copy.deepcopy(config.layers()[0][0])
+            with (
+                patch.dict(config.SETTINGS, pkg, clear=True),
+                patch.dict(hosts.PROFILES, pkg, clear=True),
+                patch.dict(run.PROFILES, pkg, clear=True),
+                patch.dict(changes.REPOS, {}, clear=True),
+                patch.object(run, "HOME", iso_home),
+            ):
+                yield pkg
+        finally:
+            _clear_caches()
 
 
 def build_ccu_shim(bin_dir: Path) -> Path:
@@ -105,45 +129,82 @@ def build_ccu_shim(bin_dir: Path) -> Path:
 def prepare_launch(
     arm: Arm, *, meta_dir: Path, xdg_state_home: Path, run_id: str, project_rules: str | None = None
 ) -> LaunchSpec:
-    """Build launch argv/prefix/env via shipped run.command (#203 parity) plus eval-only Gemini."""
+    """Build launch argv/prefix/env via shipped daemon run.command plus eval-only Gemini (no daemon equivalent)."""
     proj = PROJECT_FILE.read_text(encoding="utf-8") if project_rules is None else project_rules
     meta_dir.mkdir(parents=True, exist_ok=True)
-    shim_dir = meta_dir / "bin"
+    shim_dir, xdg_cfg, tmp_dir = meta_dir / "bin", meta_dir / "xdg_config", meta_dir / "tmp"
+    xdg_cfg.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
     build_ccu_shim(shim_dir)
     base = {
         "PATH": f"{shim_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "XDG_CONFIG_HOME": str(xdg_cfg),
         "XDG_STATE_HOME": str(xdg_state_home),
+        "TMPDIR": str(tmp_dir),
+        "CAPT_HOOK_PACKS": "",
         "CCU_RUN": run_id,
         "NO_COLOR": "1",
         "TERM": "dumb",
     }
-    with patch.dict(changes.REPOS, {}, clear=True):
+    with _isolated_package_config(meta_dir, xdg_state_home) as pkg:
+        session = pkg["session"]
+        prof = copy.deepcopy(pkg["role"]["owner"]) | {"model": arm.model, "effort": arm.effort}
+        if arm.cli != "codex":
+            prof.pop("instructions", None)
+            prof.pop("codex_config", None)
         if arm.cli in ("codex", "claude"):
-            prof = copy.deepcopy(hosts.PROFILES["role"]["owner"]) | {"model": arm.model, "effort": arm.effort}
-            if arm.cli == "claude":
-                prof.pop("instructions", None)
-                prof.pop("codex_config", None)
-            with patch.dict(hosts.PROFILES, {"role": {**hosts.PROFILES["role"], "owner": prof}}):
-                argv, lead = run.command("owner", None, True, project_rules=proj)
-            env = {**base, **hosts.PROFILES["session"]["env"]}
+            hosts.PROFILES["role"]["owner"] = prof
+            run.PROFILES["role"]["owner"] = prof
+            argv, lead = run.command("owner", None, True, project_rules=proj)
+            rules = _rules_from(argv, lead)
+            rp = RolePrompt(
+                system_prompt=rules,
+                plugin_dir=str(run.PLUGIN),
+                profile=dict(prof),
+                session_env=dict(session["env"]),
+                session_settings=dict(session["settings"]),
+            )
+            env = {**base, **rp.session_env}
             if arm.cli == "codex":
-                (ch := meta_dir / "codex_home").mkdir(parents=True, exist_ok=True)
-                env |= {"CODEX_HOME": str(ch)}
+                fake_home, codex_home = meta_dir / "fake_home", meta_dir / "codex_home"
+                fake_home.mkdir(parents=True, exist_ok=True)
+                codex_home.mkdir(parents=True, exist_ok=True)
+                env |= {"HOME": str(fake_home), "CODEX_HOME": str(codex_home)}
                 if key := os.environ.get("OPENAI_API_KEY"):
                     env["OPENAI_API_KEY"] = key
             else:
                 env["HOME"] = str(Path.home())
-            return LaunchSpec(arm, argv, lead, _rules_from(argv, lead), env)
+            return LaunchSpec(arm, argv, lead, rules, env, rp, daemon_argv=True)
         if arm.cli == "gemini":
             rules = _rules_from(*run.command("owner", None, True, project_rules=proj))
-            g_home, sys_md, policy = _write_gemini_files(meta_dir, arm, rules)
-            gbin = shutil.which("gemini") or "gemini"
+            rp = RolePrompt(
+                system_prompt=rules,
+                plugin_dir=str(run.PLUGIN),
+                profile=dict(prof),
+                session_env=dict(session["env"]),
+                session_settings=dict(session["settings"]),
+            )
+            g_home, sys_md, policy = meta_dir / "gemini_home", meta_dir / "system.md", meta_dir / "policy.toml"
+            sys_md.write_text(rules, encoding="utf-8")
+            write_gemini_policy(policy, "owner")
+            write_gemini_settings(g_home / ".gemini" / "settings.json", arm.model, arm.effort, GEMINI_EXCLUDED_TOOLS)
             flags = ("-e", "none", "-o", "stream-json", "--skip-trust", "--policy", str(policy))
-            argv = [gbin, "-m", arm.model, *flags, "--approval-mode", "yolo", "-p", ""]
+            argv = [
+                *_gemini_cmd(),
+                "-m",
+                arm.model,
+                *flags,
+                "--approval-mode",
+                "yolo",
+                "--include-directories",
+                str(meta_dir),
+                "-p",
+                "",
+            ]
             env = base | {"HOME": str(Path.home()), "GEMINI_CLI_HOME": str(g_home), "GEMINI_SYSTEM_MD": str(sys_md)}
             if key := os.environ.get("GEMINI_API_KEY"):
                 env["GEMINI_API_KEY"] = key
-            return LaunchSpec(arm, argv, b"", rules, env)
+            return LaunchSpec(arm, argv, b"", rules, env, rp, daemon_argv=False)
     raise ValueError(f"unsupported arm cli: {arm.cli}")
 
 
@@ -166,8 +227,9 @@ def parse_gemini_usage(raw: bytes, model: str, exit_code: int, wall_seconds: flo
         return TurnUsage(outcome, text, {}, None, model, session, wall_seconds)
     in_t, cached = int(stats.get("input_tokens") or 0), int(stats.get("cached") or 0)
     raw_o, tot = int(stats.get("output_tokens") or 0), int(stats.get("total_tokens") or 0)
-    out_t, uncached, p = (max(raw_o, tot - in_t) if tot else raw_o), max(0, in_t - cached), CARBON_PRICES
-    usd = round((uncached * p["input"] + cached * p["cached_input"] + out_t * p["output"]) / 1e6, 6)
+    out_t, uncached = (max(raw_o, tot - in_t) if tot else raw_o), max(0, in_t - cached)
+    _, _, prices = load_models()
+    usd = compute_dollars(model, prices, in_t, cached, 0, out_t, None)
     toks = {f"{model}/input": uncached, f"{model}/cache_read": cached, f"{model}/output": out_t}
     return TurnUsage(outcome, text, toks, usd if sum(toks.values()) > 0 else None, model, session, wall_seconds)
 
