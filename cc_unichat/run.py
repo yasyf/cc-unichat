@@ -32,7 +32,7 @@ from .changes import CHANGE_ID, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, ide
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
-from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task
+from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Release, Ruling, Run, State, Subject, Task
 from .pages import AskSummary, ask_status, ask_summaries, deliverable_items, runs_by, slotless
 from .speak import ROLES, flat, prefix, system, told, worker_rules
 
@@ -662,63 +662,34 @@ def header(stream: Path) -> tuple[dict[str, Any], int]:
     return parse_json(line) if line.endswith(b"\n") else {}, len(line)
 
 
-async def start_job(
-    id: str, data: Mapping[str, Any], state: State, stream: Path, gate: Path, head: dict[str, Any]
-) -> Outcome:
-    task: Task = state[data["about"]]
-    kind, ref, cmd = task.needs.get("host", BOX), task.needs.get("ref"), task.needs["command"]
-    step = "ccu-" + id.replace(".", "-")
-    try:
-        if kind == "local":
-            trees: list[Path] = []
-            env = await inherited_env({"CCU_RUN": data["run"]}, verify=not gate.exists())
-            if task.repo and not gate.exists():
-                if not (clone := repo(task.repo).clone):
-                    raise RuntimeError(NO_CLONE.format(task.repo))
-                trees = [await checkout(id, clone, task.repo, ref)]
-            if not gate.exists():
-                stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
-            pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
-            return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
-        if not head:
-            await refresh_remote_config(claim := remote("pool", "claim", step))
-            c = json.loads(await output(*claim))
-            head = {"type": "ccu.start", "driver": BOX, "host": c["machine"], "workspace": c["workspace"], "step": step}
-        if not gate.exists():
-            stream.write_text(json.dumps(head) + "\n")
-            await keyed(head["host"], PROFILES["hosts"].get("box_keys"))
-        script = box_script(cmd, ref=ref, repo=task.repo)
-        argv = [*remote("step", "--id", head["step"], head["host"]), "--", "python3", "-c", JOB_PY, script]
-        pid = detach(argv, stream, b"", gate)
-    except Exception as error:
-        if "workspace" in head:
-            await output(*remote("destroy", head["workspace"]))
-        return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
-    extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
-    return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"]} | extra
+def box_claim(head: Mapping[str, Any], state: State, run: Run, found: Any = None) -> tuple[str | None, bool]:
+    ws, reused = head.get("workspace"), run.role != JOB and bool(found or head.get("kept"))
+    return (ws if host_driver(head) is BOX_HOST and isinstance(ws, str) and ws and not reused else None), reused
 
 
 @executor("run.start")
 async def start(id: str, effect: Effect, state: State) -> Outcome:
-    data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
-    gate, head, cur = stream.with_suffix(".pid"), header(stream)[0], state[data["run"]]
-    if not gate.exists() and not head.get("agent_id") and (not cur.open or reduce.task_stopped(state, cur)):
-        extra = reduce.stopped_outcome(state, cur) or {"outcome": "stopped", "result": "stopped before start"}
-        return "run.ended", data["run"], extra
-    if not gate.exists() and not head.get("agent_id") and spend.stopped(state, cur, time.time()):
-        return "run.held", data["run"], dict(data)
+    data, stream, me = effect.data, HOME / "runs" / f"{id}.jsonl", state[effect.data["run"]]
+    gate, head = stream.with_suffix(".pid"), header(stream)[0]
+    if not gate.exists() and not head.get("agent_id"):
+        ws, _ = box_claim(head, state, me)
+        claim = {"stream": str(stream), "workspace": ws} if ws else {}
+        if not me.open or reduce.task_stopped(state, me):
+            extra = reduce.stopped_outcome(state, me) or {"outcome": "stopped", "result": "stopped before start"}
+            return "run.ended", me.id, extra | claim
+        if spend.stopped(state, me, time.time()):
+            return "run.held", me.id, dict(data) | claim
     stream.parent.mkdir(parents=True, exist_ok=True)
-    if data["role"] == JOB:
-        return await start_job(id, data, state, stream, gate, head)
-    profile, read = PROFILES["role"][data["role"]], len(state[data["run"]].inbox)
-    bound = lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
-    found: tuple[str, dict[str, Any]] | None = None
+    is_job, step, had_head = me.role == JOB, "ccu-" + id.replace(".", "-"), bool(head)
+    profile, read = (None, 0) if is_job else (PROFILES["role"][me.role], len(me.inbox))
+    bound = None if is_job else lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
+    found, fork, stdin, trees = None, None, b"", []
     try:
         sub = state.subjects.get(data["about"])
         fresh = isinstance(sub, Task) and sub.needs.get("node") == "review"
-        resuming = not fresh and profile.get("resume", True)
+        resuming = not fresh and bool(profile) and profile.get("resume", True)
         project_rules = await context.rules_for(bound.context) if bound and bound.context else ""
-        if profile["host"] == CURSOR:
+        if profile and profile["host"] == CURSOR:
             if not head.get("agent_id"):
                 await remember_secrets()
                 task, client = state[data["about"]], cursor_client()
@@ -763,37 +734,45 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 stream.write_text(json.dumps(head) + "\n")
             started = {"stream": str(stream), "pid": None, "host": head["host"], "model": head["model"], "read": read}
             return "run.started", data["run"], started
-        sprite, step = profile["host"] == "remote", "ccu-" + id.replace(".", "-")
-        local = {} if sprite else await environment(data["run"], data["role"], verify=not gate.exists())
-        owner = data["role"] == "owner"
-        since = bound.curated if owner and bound else 0.0
-        prior = warm_run(state, data["about"], time.time(), since=since) if resuming and not sprite else None
-        resume, events_only, changed = prior.session if prior else None, False, None
-        if owner:
-            current = projection(state, data["about"])
-            if prior is not None:
-                sent_run, sent = SENT.get(data["about"], (None, {}))
-                if sent_run == prior.id:
-                    changed, events_only = projection_diff(sent, current), True
-                else:
-                    resume = None
-            if not gate.exists():
-                SENT[data["about"]] = (data["run"], current)
-        cold = owner and not events_only and bound and bound.context
-        notes = await context.notes_for(bound.context, bound.id) if cold else None
-        body = prompt(state, data, resumed=events_only, changed=changed, notes=notes)
-        picked, root = bound.model if bound else None, not (bound and bound.parent)
-        had_head = bool(head)
-        found = await kept(state, data["about"]) if sprite and not had_head and not fresh else None
-        resume = found["session"] if found and not found["step"] else resume
-        fork = live_session(state[data["fork"]]) if data.get("fork") else None
-        argv, lead = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
-        want_trees = not sprite and profile.get("checkout") and not gate.exists()
-        repo_name, ref = (sub.repo, sub.needs.get("ref")) if isinstance(sub, Task) else (None, None)
-        trees = await checkouts(id, repo_name, ref) if want_trees else []
+        if is_job:
+            task: Task = state[data["about"]]
+            sprite, ref, cmd = task.needs.get("host", BOX) != "local", task.needs.get("ref"), task.needs["command"]
+            local = {} if sprite else await inherited_env({"CCU_RUN": data["run"]}, verify=not gate.exists())
+            if not sprite and task.repo and not gate.exists():
+                if not (clone := repo(task.repo).clone):
+                    raise RuntimeError(NO_CLONE.format(task.repo))
+                trees = [await checkout(id, clone, task.repo, ref)]
+        else:
+            sprite, owner = profile["host"] == "remote", data["role"] == "owner"
+            local = {} if sprite else await environment(data["run"], data["role"], verify=not gate.exists())
+            since = bound.curated if owner and bound else 0.0
+            prior = warm_run(state, data["about"], time.time(), since=since) if resuming and not sprite else None
+            resume, events_only, changed = prior.session if prior else None, False, None
+            if owner:
+                current = projection(state, data["about"])
+                if prior is not None:
+                    sent_run, sent = SENT.get(data["about"], (None, {}))
+                    if sent_run == prior.id:
+                        changed, events_only = projection_diff(sent, current), True
+                    else:
+                        resume = None
+                if not gate.exists():
+                    SENT[data["about"]] = (data["run"], current)
+            cold = owner and not events_only and bound and bound.context
+            notes = await context.notes_for(bound.context, bound.id) if cold else None
+            body = prompt(state, data, resumed=events_only, changed=changed, notes=notes)
+            picked, root = bound.model if bound else None, not (bound and bound.parent)
+            found = await kept(state, data["about"]) if sprite and not had_head and not fresh else None
+            resume = found["session"] if found and not found["step"] else resume
+            fork = live_session(state[data["fork"]]) if data.get("fork") else None
+            argv, lead = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
+            want_trees = not sprite and profile.get("checkout") and not gate.exists()
+            repo_name, ref = (sub.repo, sub.needs.get("ref")) if isinstance(sub, Task) else (None, None)
+            trees = await checkouts(id, repo_name, ref) if want_trees else []
+            stdin = lead + body
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
-            head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
+            head |= {"model": profile["model"]} if profile and codex.is_codex(profile["model"]) else {}
             head |= {"base": codex.token_usage(HOME / "codex", fork)} if fork else {}
         elif found:
             head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
@@ -802,9 +781,17 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             await refresh_remote_config(claim := remote("pool", "claim", step))
             c = json.loads(await output(*claim))
             head = {"type": "ccu.start", "host": c["machine"], "workspace": c["workspace"], "step": step}
+            head |= {"driver": BOX} if is_job else {}
         if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
-        if sprite:
+        if is_job and sprite:
+            if not gate.exists():
+                await keyed(head["host"], PROFILES["hosts"].get("box_keys"))
+            script = box_script(cmd, ref=ref, repo=task.repo)
+            argv = [*remote("step", "--id", head["step"], head["host"]), "--", "python3", "-c", JOB_PY, script]
+        elif is_job:
+            argv = [sys.executable, "-c", JOB_PY, cmd]
+        elif sprite:
             said = await output(*remote("keys", "push", head["host"]))
             try:
                 pushed(head["host"], said)
@@ -817,23 +804,23 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
-        roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
-        local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
-        pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees)
+        else:
+            roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
+            local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
+        pid = detach(argv, stream, stdin, gate, None if sprite else local, trees)
     except Exception as error:
-        prior_ws = {
-            r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace
-        }
-        if "workspace" in head and head["workspace"] not in prior_ws:
-            await output(*remote("destroy", head["workspace"]))
         if not gate.exists() and (made := HOME / "checkouts" / id).exists():
             shutil.rmtree(made)
             for target in (r for r in REPOS.values() if r.clone):
                 await output("git", "-C", str(target.clone), "worktree", "prune")
-        outcome = "lost" if found or head.get("workspace") in prior_ws else "unstarted"
-        return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
+        ws, reused = box_claim(head, state, me, found)
+        ok = bool(ws) and host_driver(d := header(stream)[0]) is BOX_HOST and d.get("workspace") == ws
+        out = {"outcome": "lost" if reused else "unstarted", "result": f"{type(error).__name__}: {error}"}
+        claim = {"stream": str(stream) if ok else "", "workspace": ws} if ws else {}
+        return "run.ended", me.id, out | claim
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
-    return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
+    started = {"stream": str(stream), "pid": pid, "host": head["host"]} | ({} if is_job else {"read": read}) | extra
+    return "run.started", data["run"], started
 
 
 def summary(event: Mapping[str, Any]) -> str | None:
@@ -1103,12 +1090,8 @@ STEP_PROBE = (
 )
 
 
-async def box_workspaces() -> list[dict[str, Any]]:
-    return json.loads(await output(*remote("status")))["workspaces"] or []
-
-
-def attach_argv(head: Mapping[str, Any], offset: int) -> list[str]:
-    return remote("step", "attach", head["host"], head["step"], "--offset", str(offset))
+async def box_present(ws: str) -> bool:
+    return any(w.get("name") == ws for w in json.loads(await output(*remote("status")))["workspaces"] or [])
 
 
 async def step_state(box_host: str, step: str) -> tuple[str, str]:
@@ -1128,21 +1111,16 @@ async def step_state(box_host: str, step: str) -> tuple[str, str]:
 async def kept(state: State, about: str) -> dict[str, Any] | None:
     """Where a lost builder's work lives: its step, which `step --id` follows if it started and starts if it never did,
     or, once that step ended unfinished, its session to resume on the same box."""
-    ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
-    last = max(ended, key=lambda r: r.finished, default=None)
-    if not (last and last.outcome == "lost" and last.host and last.stream):
+    if not ((r := reduce.retained(state, about)) and r.host and (step := header(p := Path(r.stream))[0].get("step"))):
         return None
     with suppress(Exception):
-        if not any(w.get("name") == last.workspace for w in await box_workspaces()):
+        if not await box_present(r.workspace):
             return None
-    if not (step := header(stream := Path(last.stream))[0].get("step")):
-        return None
-    at = {"host": last.host, "workspace": last.workspace, "step": step, "session": None}
-    if (st := await step_state(last.host, step))[0] != "ended" or st[1] == "0":
+    at = {"host": r.host, "workspace": r.workspace, "step": step, "session": None}
+    if (st := await step_state(r.host, step))[0] != "ended" or st[1] == "0":
         return at
-    lines = stream.read_bytes().splitlines()
-    session = next((s for line in lines if isinstance(s := parse_json(line).get("session_id"), str)), None)
-    return at | {"step": None, "session": session}
+    sids = (s for x in p.read_bytes().splitlines() if isinstance(s := parse_json(x).get("session_id"), str))
+    return at | {"step": None, "session": next(sids, None)}
 
 
 class Host:
@@ -1166,7 +1144,9 @@ class Host:
             with suppress(ProcessLookupError):
                 os.killpg(run.pid, signal.SIGTERM)
 
-    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
+    async def release(
+        self, stream: Path, head: Mapping[str, Any], state: State, *, done: bool = False
+    ) -> dict[str, Any]:
         return {"host": head.get("host"), "workspace": head.get("workspace")}
 
 
@@ -1212,28 +1192,32 @@ class BoxHost(Host):
             if (ap := read_pid(gate)) and await ours(ap, stream):
                 return "run.alive", run.id, {"pid": ap} | step
             box_host, workspace = head["host"], head.get("workspace")
-            if not (workspace and any(w.get("name") == workspace for w in await box_workspaces())):
+            if not (workspace and await box_present(workspace)):
                 return ended_from(run, inspect_stream(stream), stream) or closed(
                     stream, run.id, result, why=f"lost: box {box_host} ({workspace or '?'}) is gone"
                 )
             gate.unlink(missing_ok=True)
-            argv = attach_argv(head, size - skip)
+            argv = remote("step", "attach", head["host"], head["step"], "--offset", str(size - skip))
             return "run.alive", run.id, {"pid": detach(argv, stream, b"", gate)} | step
 
         task = ATTACHING[run.id] = asyncio.create_task(reattach())
         task.add_done_callback(lambda _: ATTACHING.pop(run.id, None))
         return await asyncio.shield(task)
 
-    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
-        workspace = head.get("workspace")
-        shared = bool(workspace and any(r.workspace == workspace for r in state.live(Run)))
-        if workspace and not shared:
+    async def release(
+        self, stream: Path, head: Mapping[str, Any], state: State, *, done: bool = False
+    ) -> dict[str, Any]:
+        ws = head.get("workspace")
+        shared = bool(ws and reduce.workspace_held(state, ws))
+        if ws and not shared and not done:
             try:
-                await output(*remote("destroy", workspace))
-            except RuntimeError:
-                if any(w["name"] == workspace for w in await box_workspaces()):
-                    raise
-        return {"host": head.get("host"), "workspace": workspace} | ({"shared": True} if shared else {})
+                await output(*remote("destroy", ws))
+            except Exception as error:
+                with suppress(Exception):
+                    if isinstance(error, RuntimeError) and not await box_present(ws):
+                        return {"host": head.get("host"), "workspace": ws}
+                raise RuntimeError(f"destroy {ws}: {error}") from error
+        return {"host": head.get("host"), "workspace": ws} | ({"shared": True} if shared else {})
 
 
 class CursorHost(Host):
@@ -1281,10 +1265,12 @@ class CursorHost(Host):
         await client.cancel(aid, rid)
         return await cursor_paid(client, head, rid)
 
-    async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
+    async def release(
+        self, stream: Path, head: Mapping[str, Any], state: State, *, done: bool = False
+    ) -> dict[str, Any]:
         aid, host_name = head["agent_id"], head["host"]
         shared = any(r.host == host_name for r in state.live(Run))
-        if not shared:
+        if not shared and not done:
             await cursor_client().archive(aid)
         return {"host": host_name, "workspace": aid} | ({"shared": True} if shared else {})
 
@@ -1361,8 +1347,27 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
 
 @executor("host.release")
 async def release(id: str, effect: Effect, state: State) -> Outcome:
-    stream, head = (p := Path(effect.data["stream"])), header(p)[0]
-    return "host.released", effect.data["release"], await host_driver(head).release(stream, head, state)
+    raw, rid = effect.data["stream"], effect.data["release"]
+    rel, r = state.subjects.get(rid), state.subjects.get(rid.removeprefix("release-"))
+    run_ws, want = (rw := reduce.release_ws(state, r)), reduce.release_ws(state, rel) or rw
+    stream, head = Path(raw), header(Path(raw))[0] if raw else ({"workspace": want, "step": ""} if want else {})
+    drv = host_driver(head)
+    ws = head.get("workspace") if drv is BOX_HOST else head.get("agent_id") if drv is CURSOR_HOST else None
+    bad = not (isinstance(ws, str) and ws) or (isinstance(rel, Release) and rel.stream != raw)
+    bad |= bool(raw) and head.get("type") != "ccu.start"
+    bad |= (drv is CURSOR_HOST and (bool(want) or head.get("host") != f"{CURSOR}:{ws}")) or (bool(want) and ws != want)
+    if isinstance(r, Run):
+        bad |= (bool(r.stream) and r.stream != raw) or (bool(raw) and bool(r.host) and head.get("host") != r.host)
+        bad |= not hosts.holds(r) or (hosts.host(r) == CURSOR) != (drv is CURSOR_HOST)
+    if bad or (want and run_ws and run_ws != want):
+        raise RuntimeError(f"release target mismatch: {ws!r} != {want!r}")
+    since = seq(r.id) if isinstance(r, Run) else 0
+    done = (
+        isinstance(rel, Release)
+        and rel.workspace is None
+        and reduce.workspace_released(state, ws, since=since, legacy=True)
+    )
+    return "host.released", rid, await drv.release(stream, head, state, done=done)
 
 
 def read_pid(path: Path) -> int | None:
