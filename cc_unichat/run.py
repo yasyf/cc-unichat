@@ -60,6 +60,7 @@ MAC_GIT, GUARD_TIMEOUT = "/usr/bin/git", 10.0
 GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
 PRIVATE = partial(os.open, mode=0o600)
 PUBLIC_GIT = "https://github.com"
+APFS = ("cp", "-cRp") if sys.platform == "darwin" else ()
 PUBLIC_ENV = (
     "PATH TMPDIR SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE LANG LC_ALL LC_CTYPE "
     "HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy"
@@ -646,22 +647,52 @@ async def output(*argv: str) -> bytes:
     return said.encode()
 
 
-async def fetched(tree: Path) -> str:
+async def fetched(clone: Path) -> str:
     said = ""
     for _ in range(3):
-        code, said = await spawned("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", "HEAD")
-        if not code:
-            return "FETCH_HEAD"
+        try:
+            return await context.fetch(clone, "HEAD", track=False)
+        except RuntimeError as error:
+            said = str(error)
     now, why = time.strftime("%Y-%m-%d %H:%M:%S %Z"), f" ({s})" if (s := " ".join(said.split())) else ""
-    print(f"{now} ccu: warning: fetch failed for {tree}{why}; using origin/HEAD", file=sys.stderr, flush=True)
-    return "origin/HEAD"
+    print(f"{now} ccu: warning: fetch failed for {clone}{why}; using origin/HEAD", file=sys.stderr, flush=True)
+    return (await context.git(clone, "rev-parse", "origin/HEAD^{commit}")).strip()
+
+
+async def prepared(clone: Path, name: str, sha: str) -> Path:
+    (base := HOME / "checkouts" / ".prepared" / name).mkdir(parents=True, exist_ok=True)
+    if (ready := base / sha).is_dir():
+        return ready
+    scratch = base / f".tmp-{uuid.uuid4().hex}"
+    try:
+        await output("git", "-c", "init.defaultRefFormat=files", "init", "-q", str(scratch))
+        common = (await context.git(clone, "rev-parse", "--path-format=absolute", "--git-common-dir")).strip()
+        (scratch / ".git/objects/info/alternates").write_text(f"{common}/objects\n")
+        url = (await context.git(clone, "remote", "get-url", "origin")).strip()
+        await context.git(scratch, "remote", "add", "origin", url)
+        refs = await context.git(clone, "for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes/origin")
+        (scratch / ".git/packed-refs").write_text(refs)
+        if not (head := await spawned("git", "-C", str(clone), "symbolic-ref", "-q", "refs/remotes/origin/HEAD"))[0]:
+            await context.git(scratch, "symbolic-ref", "refs/remotes/origin/HEAD", head[1].strip())
+        await context.git(scratch, "checkout", "-q", "--detach", sha)
+        try:
+            os.rename(scratch, ready)
+        except OSError:
+            if not ready.is_dir():
+                raise
+        return ready
+    finally:
+        if scratch.exists():
+            await asyncio.to_thread(shutil.rmtree, scratch, ignore_errors=True)
 
 
 async def checkout(id: str, clone: Path | None, name: str, ref: str | None = None) -> Path:
     tree = HOME / "checkouts" / id / name.rpartition("/")[2]
+    if tree.exists() and clone is not None and (tree / ".git").is_file():
+        await context.git(clone, "worktree", "remove", "--force", str(tree))
+    elif tree.exists():
+        await asyncio.to_thread(shutil.rmtree, tree)
     if clone is None:
-        if tree.exists():
-            await asyncio.to_thread(shutil.rmtree, tree)
         empty = str(tree.parent / ".empty")
         env = {k: v for k in PUBLIC_ENV if (v := os.environ.get(k)) is not None}
         env |= {"HOME": empty, "XDG_CONFIG_HOME": empty, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
@@ -670,12 +701,14 @@ async def checkout(id: str, clone: Path | None, name: str, ref: str | None = Non
         if code:
             raise RuntimeError(f"public HTTPS checkout of {name} failed: {said.strip() or f'exit {code}'}")
         return tree
-    if tree.exists():
-        await output("git", "-C", str(clone), "worktree", "remove", "--force", str(tree))
-    await output("git", "-C", str(clone), "worktree", "add", "-q", "--detach", "--no-checkout", str(tree))
-    if ref:
-        await output("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", ref)
-    await output("git", "-C", str(tree), "reset", "-q", "--hard", "FETCH_HEAD" if ref else await fetched(tree))
+    sha = await context.fetch(clone, ref, track=False) if ref else await fetched(clone)
+    if APFS:
+        tree.parent.mkdir(parents=True, exist_ok=True)
+        if not (await spawned(*APFS, str(await prepared(clone, name, sha)), str(tree)))[0]:
+            return tree
+        await asyncio.to_thread(shutil.rmtree, tree, ignore_errors=True)
+    await context.git(clone, "worktree", "add", "-q", "--detach", "--no-checkout", str(tree))
+    await context.git(tree, "reset", "-q", "--hard", sha)
     return tree
 
 
