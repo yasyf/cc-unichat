@@ -886,8 +886,8 @@ def started(state: State, event: Event) -> Result:
     ws = ["workspace"] * (run.open or ls)
     kept = {k: data[k] for k in ("host", "attach", "model", "stream", *ws) if k in data}
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open or ls else None
-    state, rel = (state, []) if run.open or ls or not holds(run) else release(state, event, run.id, data["stream"])
     lapses, fin = (max(run.lapses, 1), None if not run.open else run.finished) if ls else (run.lapses, run.finished)
+    was_open = run.open
     run = replace(
         run,
         **kept,
@@ -897,6 +897,18 @@ def started(state: State, event: Event) -> Result:
         finished=fin,
         read=max(run.read, data.get("read", 0)),
     )
+    rel: list[Effect] = []
+    if not was_open and not ls and holds(run):
+        dws = data.get("workspace")
+        fence = t.needs.get("fence_seq", 0) if isinstance(t := state.subjects.get(run.about), Task) else 0
+        rels = (state.subjects.get(x.id.removeprefix("release-")) for x in (state.live(model.Release) if dws else ()))
+        sibs = (r for r in state.of(Run) if dws and r.about == run.about and r.workspace == dws and seq(r.id) >= fence)
+        done = any(r.outcome == "lost" and r.released is True for r in sibs)
+        busy = dws and (workspace_held(state, dws) or any(isinstance(r, Run) and r.workspace == dws for r in rels))
+        if done or busy:
+            run = replace(run, released=done)
+        else:
+            state, rel = release(state, event, run.id, data["stream"])
     stop = [Effect("run.stop", {"run": run.id}), *([] if ls or host(run) == CURSOR else rel)]
     state = state.put(run)
     if ls:
