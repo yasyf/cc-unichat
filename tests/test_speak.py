@@ -1074,3 +1074,114 @@ def test_late_publish_successes_duplicate_failures_and_replay_with_canvas_histor
     assert replayed["dec-15"].open and replayed["post-15"].ref == ref2 and replayed["post-15"].returned == ()
     assert replayed["lane-a"].run is not None
     assert replayed.defects == {"effect.failed:canvas": 1, "effect.failed:publish": 2}
+
+
+async def test_no_paid_rewrite_when_lane_has_no_open_ask_while_closing_delivery_and_active_rewrites_stay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = bounds(time.time(), "UTC")[0] + 10.0
+    calls: list[dict[str, Any]] = []
+    published: list[str] = []
+
+    async def fake_run(spec: Any, *, backend: Any) -> spawnllm.Response:
+        doc = json.loads(spec.prompt)
+        calls.append(doc)
+        shorter = said(f"Short: {doc['blocks'][0]['text']}")
+        raw = json.dumps(
+            {
+                "response": f"```json\n{json.dumps(shorter)}\n```",
+                "stats": {
+                    "models": {
+                        "gemini-4-neon": {"tokens": {"prompt": 400, "candidates": 60, "thoughts": 40, "cached": 0}},
+                    }
+                },
+            }
+        )
+        return spawnllm.Response(
+            spec=spec,
+            output=spawnllm.Output(raw=raw),
+            result=spawnllm.Result(raw=f"```json\n{json.dumps(shorter)}\n```"),
+        )
+
+    monkeypatch.setattr(spawnllm, "run", fake_run)
+
+    async def stub(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]] | None:
+        if effect.kind == "publish":
+            published.append(effect.data["post"])
+            return "post.published", effect.data["post"], {"ref": f"C1/{id}"}
+        if effect.kind == "react":
+            return "reacted", effect.data["ref"], {"emoji": effect.data["emoji"]}
+        return None
+
+    table = {k: stub for k in ("publish", "react", "judge", "title", "run.start", "run.stop", "operator.tell")} | {
+        "rewrite": judge.rewrite
+    }
+    daemon = Daemon(Log(tmp_path / "rewrite.db"), table, lambda: now)
+
+    async def drain() -> None:
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+        if daemon.timer:
+            daemon.timer.cancel()
+
+    try:
+        daemon.submit("budget.configured", BUDGET, DEFAULT)
+
+        # Throwaway lane with sole ask: closing answer delivers and closes ask with zero paid rewrite.
+        daemon.submit("owner.said", "C1/1.0", {"text": "throwaway", "channel": "C1"})
+        ask_closed = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", ask_closed, {"question": "route", "lane": "lane-throwaway", "channel": "C1"})
+        closing_doc = said("Throwaway lane finished.")
+        daemon.submit("say", ask_closed, {"doc": closing_doc, "done": True})
+        closing_post = f"post-{daemon.state.seq}"
+        await drain()
+        assert closing_post in published and not daemon.state[ask_closed].open
+        assert daemon.state[closing_post].doc == closing_doc and calls == []
+
+        # Post on already-closed lane or stopped lane also delivers without scheduling rewrite.
+        late_doc = said("Follow-up after close.")
+        daemon.submit("say", ask_closed, {"doc": late_doc})
+        late_post = f"post-{daemon.state.seq}"
+        daemon.submit("lane.stopped", "lane-throwaway", {"why": "throwaway done"})
+        stopped_doc = said("Note on stopped lane.")
+        daemon.submit("say", "lane-throwaway", {"doc": stopped_doc})
+        stopped_post = f"post-{daemon.state.seq}"
+        await drain()
+        assert late_post in published and stopped_post in published and calls == []
+
+        # Active lane still rewrites, and closing one of two open asks still rewrites while the other remains open.
+        daemon.submit("owner.said", "C2/2.0", {"text": "active one", "channel": "C2"})
+        ask_a = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", ask_a, {"question": "route", "lane": "lane-active", "channel": "C2"})
+        active_doc = said("Active update.")
+        daemon.submit("say", ask_a, {"doc": active_doc})
+        active_post = f"post-{daemon.state.seq}"
+        await drain()
+        assert daemon.state[active_post].doc == said("Short: Active update.") and calls == [active_doc]
+
+        # Open ask on lane-active does not cause rewrites on closed/stopped lane-throwaway.
+        daemon.submit("say", ask_closed, {"doc": said("Still closed.")})
+        await drain()
+        assert calls == [active_doc]
+
+        daemon.submit("owner.said", "C2/3.0", {"text": "active two", "channel": "C2"})
+        ask_b = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", ask_b, {"question": "route", "lane": "lane-active", "channel": "C2"})
+        shared_doc = said("First ask done while second stays open.")
+        daemon.submit("say", ask_a, {"doc": shared_doc, "done": True})
+        shared_post = f"post-{daemon.state.seq}"
+        await drain()
+        assert not daemon.state[ask_a].open and daemon.state[ask_b].open
+        assert daemon.state[shared_post].doc == said("Short: First ask done while second stays open.")
+        assert calls == [active_doc, shared_doc]
+    finally:
+        daemon.log.db.close()
+
+    # Closing post publish refusal still reopens the sole ask without rewrite.
+    story = routed()
+    effects = story("say", "ask-1", doc=said("Closing."), done=True)
+    assert "rewrite" not in story.kinds(effects)
+    refused = {"kind": "publish", "error": "SlackRefused('cant_post')", "refused": {"post": f"post-{story.state.seq}"}}
+    story("run.ended", "run-2", outcome="ok")
+    woke = story("effect.failed", "9.0", **refused)
+    assert story.state["ask-1"].open and "run.start" in story.kinds(woke)

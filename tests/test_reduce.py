@@ -192,7 +192,6 @@ def test_a_final_answer_publishes_at_once_then_closes_the_ask_and_marks_the_mess
     assert effects == [
         Effect("publish", {"post": "post-3"}),
         Effect("judge", {"question": "advice", "about": "post-3"}),
-        Effect("rewrite", {"post": "post-3", "doc": SAID}),
     ]
     assert story.state["post-3"].channel == "C1"
     assert story.state["ask-1"].wait == until("post-3")
