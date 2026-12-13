@@ -1457,6 +1457,54 @@ async def test_a_local_job_filters_kept_secrets_from_its_environment(
     }
 
 
+async def test_research_and_local_job_environments_exclude_undeclared_service_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user_home = tmp_path / "user-home"
+    user_home.mkdir()
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setitem(PROFILES, "secrets", {})
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-openai")
+    monkeypatch.setenv("EXA_API_KEY", "dummy-exa")
+    exa_mcp = {"exa": {"type": "http", "url": "https://mcp.example/mcp", "headers": {"x-api-key": "${EXA_API_KEY:-}"}}}
+    monkeypatch.setitem(PROFILES["role"], "research", PROFILES["role"]["research"] | {"mcp": exa_mcp})
+
+    research = await environment("run-research", "research")
+
+    keys = ("OPENAI_API_KEY", "EXA_API_KEY", "CCU_RUN")
+    script = f"import json, os; print(json.dumps({{k: os.environ.get(k) for k in {keys!r}}}))"
+    probe = f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+    task = Task(
+        id="task-1",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="service key check",
+        role=run.JOB,
+        needs={"command": probe, "host": "local"},
+    )
+    started_run = Run(id="run-1", wait=OWNER, about="task-1", lane="lane-a", role=run.JOB)
+    state = State().put(lane, task, started_run)
+    effect = Effect("run.start", {"run": "run-1", "about": "task-1", "role": run.JOB, "lane": "lane-a"})
+    kind, subject, data = await run.start("1.0", effect, state)
+    assert (kind, subject) == ("run.started", "run-1") and data["host"] == "local"
+    running = replace(started_run, stream=data["stream"], pid=data["pid"], host="local")
+    end_kind, end_subject, end_data = await follow_ended("1.1", running, state)
+    assert (end_kind, end_subject, end_data["outcome"]) == ("run.ended", "run-1", "ok")
+    assert {
+        "research_has_openai": "OPENAI_API_KEY" in research,
+        "research_exa": research.get("EXA_API_KEY"),
+        "job": json.loads(end_data["result"].strip().splitlines()[-1]),
+    } == {
+        "research_has_openai": False,
+        "research_exa": "dummy-exa",
+        "job": {"OPENAI_API_KEY": None, "EXA_API_KEY": None, "CCU_RUN": "run-1"},
+    }
+
+
 def seed_public_and_private_repos(root: Path, base_env: dict[str, str]) -> tuple[Path, Path]:
     def git(*argv: str) -> None:
         subprocess.run(["git", *argv], cwd=root, env=base_env, check=True, capture_output=True)
