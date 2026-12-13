@@ -11,7 +11,7 @@ from .doc import Change, Doc
 from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, reachable, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
-JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
+JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT, INFRA_RETRIES = 20.0, 600.0, 60.0, 3, 2
 PUBLISH_LEASE, PUBLISH_TRIES, RELEASE_LEASE, RELEASE_TRIES, UNDO_WINDOW = 30.0, 3, 120.0, 3, 600.0
 UNDO_PASSED = "the ten minutes to undo this answer have passed; reply in the thread to change it"
 MAIN = "lane-main"
@@ -680,8 +680,17 @@ def retried(state: State, event: Event, run: Run) -> State:
         lost = isinstance(ask := state.subjects.get(id), Ask) and unheard(state, ask, heard) and not active[ask.id]
         if run.outcome == "ok" and not lost:
             continue
-        missed = [(id in r.asks if id else not r.asks) and (lost or r.outcome != "ok") for r in turns]
-        if not (missed + [False]).index(False) % 2:
+        if run.outcome == "infra":
+            infra = [(id in r.asks if id else not r.asks) and r.outcome == "infra" for r in turns]
+            over = (infra + [False]).index(False) > INFRA_RETRIES
+        else:
+            missed = [
+                (id in r.asks if id else not r.asks) and (lost or r.outcome != "ok")
+                for r in turns
+                if r.outcome != "infra"
+            ]
+            over = not (missed + [False]).index(False) % 2
+        if over:
             state = state.defect("owner.unanswered" if run.outcome == "ok" else "turn.failed")
         elif busy:
             state = state.put(replace(lane := state[run.lane], asks=lane.asks | {id} - {None}))
@@ -729,8 +738,15 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                     lost = outcome == "lost"
                     kept = lost and host(run) == "remote"
                     state = state.defect(f"host.lost:{host(run)}") if lost else state
-                    if tried == 1 and (outcome == "unstarted" or lost):
+                    if (outcome == "infra" and tried <= INFRA_RETRIES) or (
+                        tried == 1 and outcome in ("unstarted", "lost")
+                    ):
                         state = state.put(replace(task, wait=OWNER))
+                    elif outcome == "infra":
+                        why = text or f"infra failure on {task.id}"
+                        state, ce = close_children(state, event, task, "unstarted", why)
+                        state, more = complete_task(state, event, task, "unstarted", why=why, wake=True)
+                        effects = [*ce, *more]
                     else:
                         state, effects = finish_task_run(state, event, task, run, outcome, text)
             state, more = schedule(state, event)

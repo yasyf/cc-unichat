@@ -1920,12 +1920,170 @@ async def test_verify_push_guard_fails_closed_on_missing_disabled_tampered_and_b
         await run.verify_push_guard(base | {"PATH": str(bad_utf8_bin)}, home)
     assert "SECRET_BIN_BYTES" not in str(utf8_exc.value)
 
-    # 8. Hanging git times out cleanly with TimeoutError.
+    # 8. Hanging git times out cleanly with TimeoutError reporting actual timeout.
     hang_bin = tmp_path / "hang-bin"
     write_script(hang_bin / "git", f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
     monkeypatch.setattr(run, "GUARD_TIMEOUT", 0.2)
-    with pytest.raises(RuntimeError, match="TimeoutError"):
+    with pytest.raises(run.GuardTimeoutError, match=r"TimeoutError after 0\.2s"):
         await run.verify_push_guard(base | {"PATH": str(hang_bin)}, home)
+
+
+async def test_git_guard_timeout_does_not_consume_worker_retry_and_fails_closed_bounded(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_git = shutil.which("git")
+    assert real_git
+    user_home = tmp_path / "user-home"
+    user_home.mkdir()
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setattr(run, "GUARD_TIMEOUT", 0.15)
+    monkeypatch.setattr(run.sys, "platform", "linux")
+
+    # 1. Transient guard timeout recovers without consuming worker's unstarted retry or skipping validation.
+    flag = tmp_path / "timed-out-once"
+    flaky_bin = tmp_path / "flaky-bin"
+    write_script(
+        flaky_bin / "git",
+        f"#!{sys.executable}\n"
+        "import os, sys, time\n"
+        f"p = {str(flag)!r}\n"
+        "if 'hook' in sys.argv and not os.path.exists(p):\n"
+        "    open(p, 'w').close()\n"
+        "    time.sleep(5)\n"
+        f"os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n",
+    )
+    monkeypatch.setenv("PATH", f"{flaky_bin}{os.pathsep}{os.environ['PATH']}")
+
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+    ask = Ask(id="ask-1", wait=OWNER, words="guard timeout", source="C1/1", lane="lane-a")
+    task = Task(id="task-1", wait=OWNER, ask="ask-1", lane="lane-a", brief="op", role="operator")
+    r1 = Run(id="run-1", wait=OWNER, about="task-1", lane="lane-a", role="operator")
+    state = State().put(lane, ask, task, r1)
+    eff1 = Effect("run.start", {"run": "run-1", "about": "task-1", "role": "operator", "lane": "lane-a"})
+
+    k1, s1_id, d1 = await run.start("1.0", eff1, state)
+    assert (k1, s1_id, d1["outcome"]) == ("run.ended", "run-1", "infra")
+    assert "TimeoutError after 0.15s" in d1["result"]
+    assert list((run.HOME / "runs").iterdir()) == [] and list(fakes.iterdir()) == []
+
+    st1, effs1 = reduce.reduce(state, Event(10, 1.0, k1, s1_id, d1))
+    [start2] = [e for e in effs1 if e.kind == "run.start" and e.data["about"] == "task-1"]
+    assert st1["task-1"].open
+
+    # An unrelated unstarted failure on attempt 2 STILL gets the worker's own retry.
+    st2, effs2 = reduce.reduce(
+        st1, Event(11, 2.0, "run.ended", start2.data["run"], {"outcome": "unstarted", "result": "transient spawn"})
+    )
+    [start3] = [e for e in effs2 if e.kind == "run.start" and e.data["about"] == "task-1"]
+    assert st2["task-1"].open
+
+    # Attempt 3 passes real push guard validation and launches cleanly.
+    k3, s3_id, d3 = await run.start("11.0", start3, st2)
+    assert (k3, s3_id, d3["host"]) == ("run.started", start3.data["run"], "local")
+    end_k, _, end_d = await follow_ended(
+        "11.1", replace(st2[start3.data["run"]], stream=d3["stream"], pid=d3["pid"], host="local"), st2
+    )
+    assert (end_k, end_d["outcome"]) == ("run.ended", "ok")
+
+    # 2. Persistent hanging git fails closed after bounded INFRA_RETRIES for worker, local job, owner, and drive check.
+    hang_bin = tmp_path / "hang-bin"
+    write_script(hang_bin / "git", f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+    monkeypatch.setenv("PATH", f"{hang_bin}{os.pathsep}{os.environ['PATH']}")
+
+    st_p = State().put(lane, ask, task, r1)
+    cur_eff: Effect | None = eff1
+    attempts = 0
+    while cur_eff is not None:
+        attempts += 1
+        kp, sp_id, dp = await run.start(f"2{attempts}.0", cur_eff, st_p)
+        assert (kp, dp["outcome"]) == ("run.ended", "infra") and "TimeoutError after 0.15s" in dp["result"]
+        st_p, peffs = reduce.reduce(st_p, Event(20 + attempts, float(attempts), kp, sp_id, dp))
+        starts = [e for e in peffs if e.kind == "run.start" and e.data["about"] == "task-1"]
+        cur_eff = starts[0] if starts else None
+        assert attempts <= reduce.INFRA_RETRIES + 2
+    assert attempts == reduce.INFRA_RETRIES + 1
+    assert not st_p["task-1"].open and st_p["task-1"].outcome == "unstarted"
+    assert "TimeoutError after 0.15s" in (st_p["task-1"].why or "")
+
+    # Local job also emits infra on timeout, never executes command, and stops after bounded retries.
+    marker = tmp_path / "never-ran"
+    jtask = Task(
+        id="task-2",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="job",
+        role=run.JOB,
+        needs={"command": f"touch {shlex.quote(str(marker))}", "host": "local"},
+    )
+    jrun = Run(id="run-2", wait=OWNER, about="task-2", lane="lane-a", role=run.JOB)
+    jst = State().put(lane, ask, jtask, jrun)
+    jeff: Effect | None = Effect("run.start", {"run": "run-2", "about": "task-2", "role": run.JOB, "lane": "lane-a"})
+    j_attempts = 0
+    while jeff is not None:
+        j_attempts += 1
+        jk, jsid, jd = await run.start(f"3{j_attempts}.0", jeff, jst)
+        assert (jk, jd["outcome"]) == ("run.ended", "infra") and "TimeoutError after 0.15s" in jd["result"]
+        jst, jeffs = reduce.reduce(jst, Event(30 + j_attempts, float(j_attempts), jk, jsid, jd))
+        jstarts = [e for e in jeffs if e.kind == "run.start" and e.data["about"] == "task-2"]
+        jeff = jstarts[0] if jstarts else None
+    assert j_attempts == reduce.INFRA_RETRIES + 1
+    assert not marker.exists() and not jst["task-2"].open and jst["task-2"].outcome == "unstarted"
+
+    # Drive check exhausting infra retries closes unstarted with zero rework consumed.
+    wtask = Task(
+        id="task-40.a",
+        wait=None,
+        ask="ask-1",
+        lane="lane-a",
+        brief="work",
+        role="builder",
+        outcome="ok",
+        needs={"node": "work", "item": "a", "reworks": 0, "max_rework": 2, "children": ["task-40.a.check.c1"]},
+    )
+    ctask = Task(
+        id="task-40.a.check.c1",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="check",
+        role=run.JOB,
+        needs={"node": "check", "work": "task-40.a", "check_id": "c1", "command": "true", "host": "local"},
+    )
+    crun = Run(id="run-40", wait=OWNER, about="task-40.a.check.c1", lane="lane-a", role=run.JOB)
+    cst = State().put(lane, ask, wtask, ctask, crun)
+    ceff: Effect | None = Effect(
+        "run.start", {"run": "run-40", "about": "task-40.a.check.c1", "role": run.JOB, "lane": "lane-a"}
+    )
+    c_attempts = 0
+    while ceff is not None:
+        c_attempts += 1
+        ck, csid, cd = await run.start(f"4{c_attempts}.0", ceff, cst)
+        assert (ck, cd["outcome"]) == ("run.ended", "infra")
+        cst, ceffs = reduce.reduce(cst, Event(40 + c_attempts, float(c_attempts), ck, csid, cd))
+        cstarts = [e for e in ceffs if e.kind == "run.start" and e.data["about"] == "task-40.a.check.c1"]
+        ceff = cstarts[0] if cstarts else None
+    assert c_attempts == reduce.INFRA_RETRIES + 1
+    assert not cst["task-40.a.check.c1"].open and cst["task-40.a.check.c1"].outcome == "unstarted"
+    assert cst["task-40.a"].needs["reworks"] == 0 and not cst["task-40.a"].open
+
+    # Owner turn stays bounded without mutating SENT on persistent guard timeout.
+    run.SENT.pop("lane-a", None)
+    orun = Run(id="run-50", wait=OWNER, about="lane-a", lane="lane-a", role="owner", asks=frozenset({"ask-1"}))
+    ost = State().put(replace(lane, run="run-50"), ask, orun)
+    oeff: Effect | None = Effect(
+        "run.start", {"run": "run-50", "about": "lane-a", "role": "owner", "lane": "lane-a", "events": []}
+    )
+    o_attempts = 0
+    while oeff is not None:
+        o_attempts += 1
+        ok_k, ok_s, ok_d = await run.start(f"5{o_attempts}.0", oeff, ost)
+        assert (ok_k, ok_d["outcome"]) == ("run.ended", "infra") and "lane-a" not in run.SENT
+        ost, oeffs = reduce.reduce(ost, Event(50 + o_attempts, float(o_attempts), ok_k, ok_s, ok_d))
+        ostarts = [e for e in oeffs if e.kind == "run.start" and e.data["role"] == "owner"]
+        oeff = ostarts[0] if ostarts else None
+    assert o_attempts == reduce.INFRA_RETRIES + 1 and ost.defects.get("turn.failed") == 1
 
 
 MIN_MAC_GIT = (2, 54)

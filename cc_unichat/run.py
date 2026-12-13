@@ -325,6 +325,9 @@ async def remember_secrets(*, fresh: bool = False) -> list[str]:
     return missing
 
 
+class GuardTimeoutError(RuntimeError): ...
+
+
 async def verify_push_guard(env: Mapping[str, str], home: Path) -> None:
     script = home.resolve() / "pre-push"
     if not (script.is_file() and os.access(script, os.R_OK | os.X_OK) and script.read_bytes() == PRE_PUSH.encode()):
@@ -345,7 +348,10 @@ async def verify_push_guard(env: Mapping[str, str], home: Path) -> None:
                     await asyncio.wait_for(spawned(git_bin, "--git-dir", str(probe), *a, env=clean), GUARD_TIMEOUT)
                     for a in checks
                 ]
-            except (OSError, TimeoutError, UnicodeError) as error:
+            except TimeoutError:
+                msg = f"push guard failed for {git_bin} (TimeoutError after {GUARD_TIMEOUT:g}s); {GUARD_HINT}"
+                raise GuardTimeoutError(msg) from None
+            except (OSError, UnicodeError) as error:
                 raise RuntimeError(f"push guard failed for {git_bin} ({type(error).__name__}); {GUARD_HINT}") from None
             if code != 0 or "command\tccu-history" not in out.splitlines():
                 why = f"exit {code}" if code else "disabled" if "disabled\tccu-history" in out else "inactive"
@@ -702,7 +708,8 @@ async def start_job(
     except Exception as error:
         if "workspace" in head:
             await output(*remote("destroy", head["workspace"]))
-        return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
+        out = "infra" if isinstance(error, GuardTimeoutError) else "unstarted"
+        return "run.ended", data["run"], {"outcome": out, "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
     extra |= {"keys_missing": gone} if (gone := MISSING.get(head["host"])) else {}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"]} | extra
@@ -836,7 +843,13 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             shutil.rmtree(made)
             for target in (r for r in REPOS.values() if r.clone):
                 await output("git", "-C", str(target.clone), "worktree", "prune")
-        outcome = "lost" if found or head.get("workspace") in prior_ws else "unstarted"
+        outcome = (
+            "lost"
+            if found or head.get("workspace") in prior_ws
+            else "infra"
+            if isinstance(error, GuardTimeoutError)
+            else "unstarted"
+        )
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
     extra |= {"keys_missing": gone} if (gone := MISSING.get(head["host"])) else {}
