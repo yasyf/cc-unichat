@@ -1,17 +1,34 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from cc_unichat import changes, pages, run, spend
+from cc_unichat import changes, context, hosts, marks, meta, pages, reduce, run, spend
 from cc_unichat.changes import Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Task, Wait, until
+from cc_unichat.model import (
+    OWNER,
+    Ask,
+    Decision,
+    Effect,
+    Event,
+    Lane,
+    Post,
+    Record,
+    Run,
+    State,
+    Subject,
+    Task,
+    Wait,
+    until,
+)
 from cc_unichat.pages import IDLE_GRACE, Idle, ask_activity, stranded_targets
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
@@ -604,3 +621,404 @@ def test_stopped_lanes_closing_ask_legacy_upgrade_and_nonnumeric_ask_id(tmp_path
         assert "idle-ask-custom" in stranded_targets(state)
     finally:
         log.db.close()
+
+
+def test_task_waits_linear_on_150_task_chain_and_handles_diamonds_and_cycles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = [0]
+    orig = hosts.blockers
+
+    def counted_blockers(s: State, t: Task) -> tuple[list[str], list[str]]:
+        calls[0] += 1
+        return orig(s, t)
+
+    monkeypatch.setattr(hosts, "blockers", counted_blockers)
+    monkeypatch.setattr(pages, "blockers", counted_blockers)
+
+    def make_chain(n: int, *, failed_root: bool, deliverable: str) -> State:
+        subs: list[Subject] = [
+            Lane(id="lane-proj", wait=OWNER, channel="C1"),
+            Ask(id="ask-1", wait=OWNER, words="Chain", source="ask-1", lane="lane-proj", deliverable=deliverable),
+        ]
+        prev: str | None = None
+        if failed_root:
+            subs.append(
+                Task(id="task-0", wait=None, ask="ask-1", lane="lane-proj", brief="t0", outcome="failed", why="boom")
+            )
+            prev = "task-0"
+        for i in range(1, n + 1):
+            tid = f"task-{i}"
+            subs.append(
+                Task(
+                    id=tid,
+                    wait=until(prev) if prev else OWNER,
+                    ask="ask-1",
+                    lane="lane-proj",
+                    brief=f"t{i}",
+                    after=(prev,) if prev else (),
+                )
+            )
+            prev = tid
+        return State().put(*subs)
+
+    for deliverable in ("Ship chain", ""):
+        queued_chain = make_chain(150, failed_root=False, deliverable=deliverable)
+        calls[0] = 0
+        targets = stranded_targets(queued_chain)
+        assert calls[0] == 150
+        if deliverable:
+            assert targets["idle-ask-1"][1] == "queued" and targets["idle-ask-1"][2] == []
+        else:
+            assert targets == {}
+
+        calls[0] = 0
+        st, reasons, work_live = ask_activity(queued_chain, queued_chain["ask-1"])
+        assert calls[0] == 150 and (st, reasons, work_live) == ("queued", [], True)
+
+        failed_chain = make_chain(150, failed_root=True, deliverable=deliverable)
+        calls[0] = 0
+        targets = stranded_targets(failed_chain)
+        assert calls[0] == 150
+        _, st, reasons, work_live = targets["idle-ask-1"]
+        assert st == "stranded" and work_live is False and len(reasons) == 150
+        assert reasons[0] == "task-1 (task-0: failed)"
+        assert reasons[1] == "task-2 (task-1: blocked)"
+        assert reasons[-1] == "task-150 (task-149: blocked)"
+
+        calls[0] = 0
+        st2, reasons2, work_live2 = ask_activity(failed_chain, failed_chain["ask-1"])
+        assert calls[0] == 150 and (st2, reasons2, work_live2) == (st, reasons, work_live)
+
+    diamond = State().put(
+        Lane(id="lane-d", wait=OWNER, channel="C1"),
+        Ask(id="ask-d", wait=OWNER, words="Diamond", source="ask-d", lane="lane-d", deliverable="Ship"),
+        Decision(id="dec-d", wait=OWNER, ask="ask-d", lane="lane-d", doc=QUESTION),
+        Task(id="task-fail", wait=None, ask="ask-d", lane="lane-d", brief="fail", outcome="failed", why="nope"),
+        Task(id="task-root", wait=until("dec-d"), ask="ask-d", lane="lane-d", brief="root", after=("dec-d",)),
+        Task(id="task-left", wait=until("task-root"), ask="ask-d", lane="lane-d", brief="left", after=("task-root",)),
+        Task(
+            id="task-right",
+            wait=until("task-root", "task-fail"),
+            ask="ask-d",
+            lane="lane-d",
+            brief="right",
+            after=("task-root", "task-fail"),
+        ),
+        Task(
+            id="task-leaf",
+            wait=until("task-left", "task-right"),
+            ask="ask-d",
+            lane="lane-d",
+            brief="leaf",
+            after=("task-left", "task-right"),
+        ),
+    )
+    calls[0] = 0
+    st_d, reasons_d, _ = ask_activity(diamond, diamond["ask-d"])
+    assert calls[0] == 4 and st_d == "stranded"
+    assert sorted(reasons_d) == [
+        "task-leaf (task-left: blocked, task-right: blocked)",
+        "task-right (task-root: blocked, task-fail: failed)",
+    ]
+
+    # Cyclic task graph terminates cleanly without poisoning memo for siblings or cycle members.
+    cyclic = State().put(
+        Lane(id="lane-c", wait=OWNER, channel="C1"),
+        Ask(id="ask-c", wait=OWNER, words="Cycle", source="ask-c", lane="lane-c", deliverable="Ship"),
+        Decision(id="dec-c", wait=OWNER, ask="ask-c", lane="lane-c", doc=QUESTION),
+        Task(
+            id="task-a", wait=until("task-b", "dec-c"), ask="ask-c", lane="lane-c", brief="a", after=("task-b", "dec-c")
+        ),
+        Task(id="task-b", wait=until("task-c"), ask="ask-c", lane="lane-c", brief="b", after=("task-c",)),
+        Task(id="task-c", wait=until("task-a"), ask="ask-c", lane="lane-c", brief="c", after=("task-a",)),
+        Task(id="task-ok", wait=until("dec-c"), ask="ask-c", lane="lane-c", brief="ok", after=("dec-c",)),
+    )
+    blk: dict[str, tuple[list[str], list[str]]] = {}
+    memo: dict[str, tuple[bool, bool, bool, bool]] = {}
+    assert pages.task_waits(cyclic, cyclic["task-a"], {}, None, blk, memo) == (False, False, False, True)
+    assert pages.task_waits(cyclic, cyclic["task-b"], {}, None, blk, memo) == (False, False, False, True)
+    assert ask_activity(cyclic, cyclic["ask-c"]) == ("waiting", [], True)
+
+
+def test_hot_paths_do_not_scan_historical_subjects() -> None:
+    class CountedSubjects(Mapping[str, Subject]):
+        def __init__(self, data: Mapping[str, Subject]) -> None:
+            self._data = data
+            self.scans = 0
+
+        def __getitem__(self, key: str) -> Subject:
+            return self._data[key]
+
+        def __contains__(self, key: object) -> bool:
+            return key in self._data
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def __iter__(self) -> Iterator[str]:
+            self.scans += 1
+            return iter(self._data)
+
+    subs: list[Subject] = [
+        spend.Budget(id=BUDGET, wait=None, ceilings={"0": 500.0, "1": 500.0, "2": 500.0}, meta=0.15, zone="UTC"),
+        Lane(id="lane-proj", wait=OWNER, channel="C1", run="run-live", context="o/docs:context/proj"),
+        Ask(
+            id="ask-1",
+            wait=until("run-live"),
+            words="Ship",
+            source="https://s/archives/C1/p1",
+            lane="lane-proj",
+            deliverable="Ship it",
+        ),
+        Run(
+            id="run-live",
+            wait=Wait(deadline=1000.0),
+            role="owner",
+            about="lane-proj",
+            lane="lane-proj",
+            asks=frozenset({"ask-1"}),
+            started=100.0,
+        ),
+        Ask(id="ask-2", wait=until("dec-1"), words="Wait", source="ask-2", lane="lane-proj", deliverable="Wait"),
+        Ask(id="ask-nogoal", wait=OWNER, words="No goal", source="ask-nogoal", lane="lane-proj"),
+        Decision(id="dec-1", wait=OWNER, ask="ask-2", lane="lane-proj", doc=QUESTION),
+        Post(id="post-1", wait=None, about="dec-1", channel="C1", doc=QUESTION, at=1.0, ref="https://s/p1"),
+        Task(id="task-live", wait=OWNER, ask="ask-1", lane="lane-proj", brief="work", after=("task-h-0",)),
+        Ask(id="ask-closed", wait=None, words="Done", source="ask-closed", lane="lane-proj", deliverable="Old"),
+        meta.Defect(id="defect-1.0", wait=None, signatures=("boom",), tasked=1),
+        spend.Raise(
+            id="dec-raise",
+            wait=None,
+            ask="ask-closed",
+            lane="lane-proj",
+            doc=QUESTION,
+            key="2",
+            day="1970-01-01",
+            amount=100.0,
+            label="Raise $100 today",
+            answer="Raise $100 today",
+        ),
+        Record(
+            id="proj/QN01",
+            wait=None,
+            kind="question",
+            path="context/proj/QN01.md",
+            title="Q",
+            status="open",
+            lane="lane-proj",
+            commit="c1",
+        ),
+    ]
+    for i in range(1000):
+        subs.append(Task(id=f"task-h-{i}", wait=None, ask="ask-closed", lane="lane-proj", brief=f"t{i}", outcome="ok"))
+        subs.append(
+            Run(
+                id=f"run-h-{i}",
+                wait=None,
+                role="builder",
+                about=f"task-h-{i}",
+                lane="lane-proj",
+                outcome="ok",
+                finished=10.0,
+            )
+        )
+        subs.append(
+            Post(
+                id=f"post-h-{i}", wait=None, about=f"ask-h-{i}", channel="C1", doc=SAID, at=10.0, ref=f"https://s/h{i}"
+            )
+        )
+        subs.append(
+            Record(
+                id=f"proj/DONE{i}",
+                wait=None,
+                kind="question",
+                path=f"context/proj/D{i}.md",
+                title="D",
+                status="done",
+                lane="lane-proj",
+                commit="c1",
+            )
+        )
+    base = State(seq=100, defects={"boom": 1}).put(*subs)
+    cache = base._index()
+    counted = CountedSubjects(base.subjects)
+    st = State(subjects=counted, seq=base.seq, defects=base.defects, _cache=cache)
+
+    assert "idle-ask-1" in stranded_targets(st)
+    assert ask_activity(st, st["ask-1"])[0] == "active"
+    assert ask_activity(st, st["ask-2"])[0] == "waiting"
+    assert run.returned(st, Event(50, 900.0, "deadline.fired", "idle-ask-1", {"deadline": 900.0})) == {
+        "stranded": {"ask": "ask-1", "deliverable": "Ship it", "reasons": ["no active, queued, or waited work"]}
+    }
+    assert run.returned(st, Event(51, 900.0, "deadline.fired", "idle-ask-closed", {"deadline": 900.0})) == {}
+    assert hosts.queued(st) == [st["task-live"]]
+    assert hosts.running(st, st["task-live"]) == ([], 3)
+    assert reduce.waiting(st, st["ask-1"]) == {"task-live"}
+    assert reduce.lane_work(st)[0] == [st["lane-proj"]]
+    assert reduce.sync_waits(st)[1] == []
+    assert marks.note(st, st["ask-1"]) == "Reading your message"
+    assert meta.clusters(st) == [st["defect-1.0"]]
+    assert meta.tallied(st, st, Event(101, 200.0, "run.alive", "run-live", {}), [])[1] == []
+    assert context.deviations(st, st, Event(101, 200.0, "run.alive", "run-live", {}), [])[1] == []
+    assert spend.ceiling(st, "2", 100.0) == 600.0
+    assert counted.scans == 0
+
+
+def test_hot_index_decision_posts_records_deviations_and_saved_state_restart_parity(tmp_path: Path) -> None:
+    # Decision with BOTH published post and later returned post is NOT rejected; only-returned IS rejected.
+    mixed_dec = State().put(
+        Lane(id="lane-a", wait=OWNER, channel="C1"),
+        Ask(id="ask-1", wait=until("dec-1"), words="Decide", source="ask-1", lane="lane-a", deliverable="Ship"),
+        Decision(id="dec-1", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION),
+        Post(id="post-1", wait=None, about="dec-1", channel="C1", doc=QUESTION, at=1.0, ref="https://s/p1"),
+        Post(id="post-2", wait=None, about="dec-1", channel="C1", doc=QUESTION, at=2.0, returned=("redraw err",)),
+    )
+    assert ask_activity(mixed_dec, mixed_dec["ask-1"])[0] == "waiting"
+    only_ret = mixed_dec.drop("post-1")
+    assert ask_activity(only_ret, only_ret["ask-1"])[0] == "stranded"
+
+    closed_dec = mixed_dec.put(replace(mixed_dec["dec-1"], wait=None, answer="Wait for Friday", answered_at=3.0))
+    reopened_dec = closed_dec.put(replace(closed_dec["dec-1"], wait=OWNER, answer=None, answered_at=None))
+    assert ask_activity(reopened_dec, reopened_dec["ask-1"])[0] == "waiting"
+
+    # Record open -> done leaves hot index and drops Idle; deviation record closes when its lane closes.
+    story, ask_id, run_id = open_deliverable_story(deliverable="", with_context=True)
+    rec = Record(
+        id="proj/QN02",
+        wait=None,
+        kind="question",
+        path="context/proj/questions/QN02.md",
+        title="Open Q",
+        status="open",
+        lane="lane-proj",
+        commit="c1",
+    )
+    dev = Record(
+        id="proj/DV01",
+        wait=until("lane-proj"),
+        kind="deviation",
+        path="context/proj/DV01.md",
+        title="Dev",
+        status="open",
+        lane="lane-proj",
+        commit="c1",
+    )
+    story.state = story.state.put(rec)
+    story.at = 100.0
+    story("run.ended", run_id, outcome="ok")
+    assert f"idle-{ask_id}" in story.state.subjects and "proj/QN02" in story.state._index()
+
+    done_rec_state = story.state.put(replace(rec, status="done"))
+    assert "proj/QN02" not in done_rec_state._index()
+    ev_sync = Event(999, 150.0, "daemon.started", "daemon", {"following": []})
+    synced, _ = pages.watch_idle(story.state, done_rec_state, ev_sync, [])
+    assert f"idle-{ask_id}" not in synced.subjects
+
+    closed_lane_state = State().put(
+        Lane(id="lane-closed", wait=None, channel="C9"),
+        replace(dev, id="p/DV9", wait=until("lane-closed"), path="p/DV9.md", lane="lane-closed"),
+    )
+    synced_dev = reduce.sync_lanes(State(), closed_lane_state)
+    assert not synced_dev["p/DV9"].open
+
+    # Restart from existing saved SQLite state starts with _cache=None and matches full rebuild parity.
+    log = Log(tmp_path / "restart.db")
+    try:
+        s = State()
+        for at, kind, sub, data in (
+            (10.0, "budget.configured", BUDGET, DEFAULT),
+            (20.0, "lane.configured", "lane-proj", {"channel": "C1"}),
+            (30.0, "lane.asked", "lane-proj", {"text": "Ship", "deliverable": "Ship"}),
+        ):
+            s, _ = log.append(s, at, kind, sub, data)
+        aid, r1 = "ask-3", s["lane-proj"].run
+        assert r1 is not None
+        s, _ = log.append(s, 40.0, "decide", aid, {"doc": QUESTION})
+        did, pid = f"dec-{s.seq}", f"post-{s.seq}"
+        s, _ = log.append(s, 41.0, "post.published", pid, {"ref": "https://acme.slack.com/archives/C1/p1"})
+        s, _ = log.append(s, 42.0, "run.alive", r1, {"progress": "working"})
+        s, _ = log.append(s, 43.0, "task", aid, {"brief": "build it", "role": "builder"})
+        tid = f"task-{s.seq}"
+        s, _ = log.append(s, 50.0, "run.ended", r1, {"outcome": "ok", "dollars": 0.5})
+        s, _ = log.append(s, 60.0, "decision.answered", did, {"answer": "Wait for Friday"})
+        s, _ = log.append(s, 65.0, "decision.undone", did, {})
+    finally:
+        log.db.close()
+
+    reopened = Log(tmp_path / "restart.db")
+    try:
+        loaded = reopened.replay()
+        assert loaded._cache is None
+        assert loaded == s
+        loaded, _ = reopened.append(loaded, 70.0, "daemon.started", "daemon", {"following": []})
+        trun = next(r.id for r in loaded.live(Run) if r.about == tid)
+        loaded, _ = reopened.append(loaded, 75.0, "run.alive", trun, {"progress": "building"})
+        loaded, _ = reopened.append(loaded, 80.0, "run.ended", trun, {"outcome": "ok", "dollars": 0.25})
+        assert loaded == Log(tmp_path / "restart.db").replay(rebuild=True)
+    finally:
+        reopened.db.close()
+
+
+def test_no_eviction_unknown_run_defects_and_stepwise_unindexed_parity() -> None:
+    indexed = State()
+    unindexed = State()
+    at = 100.0
+    seq_no = 0
+
+    def step(kind: str, subject: str, data: dict[str, Any]) -> tuple[State, list[Effect]]:
+        nonlocal indexed, unindexed, at, seq_no
+        seq_no += 1
+        at += 5.0
+        ev = Event(seq_no, at, kind, subject, data)
+        # Force unindexed reference to start without any cached _cache on every single step.
+        ref_in = State(subjects=unindexed.subjects, seq=unindexed.seq, defects=unindexed.defects)
+        idx_out, idx_eff = reduce.reduce(indexed, ev)
+        ref_out, ref_eff = reduce.reduce(ref_in, ev)
+        assert idx_out == ref_out
+        assert idx_eff == ref_eff
+        assert idx_out.defects == ref_out.defects
+        assert dict(idx_out._index()) == dict(State(subjects=ref_out.subjects)._index())
+        indexed, unindexed = idx_out, ref_out
+        return idx_out, idx_eff
+
+    step("budget.configured", BUDGET, DEFAULT)
+    step("lane.configured", "lane-a", {"channel": "C1"})
+    step("lane.asked", "lane-a", {"text": "Ship feature", "deliverable": "Ship feature"})
+    aid, r_owner = "ask-3", indexed["lane-a"].run
+    assert r_owner is not None
+    step("task", aid, {"brief": "first step", "role": "builder"})
+    t1 = f"task-{seq_no}"
+    r1 = f"run-{seq_no}"
+    step("run.started", r1, {"stream": "/tmp/r1", "host": "local", "pid": 10})
+    step("run.alive", r1, {"progress": "compiling"})
+    # First lost outcome retries; second lost outcome finishes task.
+    step("run.ended", r1, {"outcome": "lost", "result": "lost: boom"})
+    assert indexed[t1].open and r1 in indexed.subjects
+    r1_retry = next(r.id for r in indexed.live(Run) if r.about == t1)
+    step("task", aid, {"brief": "second step", "role": "builder", "after": [t1]})
+    t2 = f"task-{seq_no}"
+    assert hosts.generations(indexed, [indexed[t2]])[t2] == hosts.generations(indexed)[t2] == 1
+    step("run.ended", r1_retry, {"outcome": "ok", "dollars": 0.4, "tokens": {"m/input": 10}})
+    assert not indexed[t1].open and r1_retry in indexed.subjects
+    assert hosts.generations(indexed, [indexed[t2]])[t2] == hosts.generations(indexed)[t2] == 1
+
+    # No eviction: closed runs stay in subjects and re-ending/alive is a defect-free no-op.
+    defects_before = dict(indexed.defects)
+    _, eff_closed_end = step("run.ended", r1_retry, {"outcome": "ok"})
+    _, eff_closed_alive = step("run.alive", r1_retry, {"progress": "late"})
+    assert eff_closed_end == [] and eff_closed_alive == [] and dict(indexed.defects) == defects_before
+
+    # Unknown runs still record exact KeyError defects.
+    step("run.ended", "run-does-not-exist", {"outcome": "ok"})
+    step("run.alive", "run-does-not-exist", {"progress": "x"})
+    step("run.started", "run-does-not-exist", {"stream": "/tmp/none"})
+    assert indexed.defects["run.ended:KeyError"] == 1
+    assert indexed.defects["run.alive:KeyError"] == 1
+    assert indexed.defects["run.started:KeyError"] == 1
+
+    # Lane stop + closed ask on stopped lane + daemon.started parity.
+    step("run.ended", r_owner, {"outcome": "ok", "dollars": 0.2})
+    step("lane.stopped", "lane-a", {"why": "done"})
+    step("lane.asked", "lane-a", {"text": "after stop"})
+    step("daemon.started", "daemon", {"following": []})
