@@ -3696,6 +3696,7 @@ class MatchedGroupBudgetGuard:
         self._reservations: dict[str, MatchedGroupReservation] = {}
         self._active_run: tuple[str, str, int, bool] | None = None
         self._attempts: dict[tuple[str, str], int] = {}
+        self._run_attributed_by_key: dict[tuple[str, str], Decimal] = {}
         self._completed_arms: dict[str, list[str]] = {}
         self._admitted_groups: list[str] = []
         self._settled_groups: list[str] = []
@@ -3938,12 +3939,20 @@ class MatchedGroupBudgetGuard:
         judges_d = _to_decimal_usd(judges_usd, "judges_usd")
         self._spent_judges += judges_d
         self._attributed_total += judges_d
+        key = (group_id, arm)
+        if key in self._run_attributed_by_key:
+            self._run_attributed_by_key[key] += judges_d
+            observed = self._run_attributed_by_key[key]
+            self._highest_single_run = (
+                observed if self._highest_single_run is None else max(self._highest_single_run, observed)
+            )
         return {
             "group_id": group_id,
             "arm": arm,
             "judges_usd": round(float(judges_d), 6),
             "usage_reported": True,
             "spent_usd": self.spent_usd,
+            "highest_single_run_usd": self.highest_single_run_usd,
         }
 
     def settle_run(
@@ -4088,6 +4097,7 @@ class MatchedGroupBudgetGuard:
         self._attributed_total += attr_d + judges_d
 
         observed_single = attr_d + judges_d
+        self._run_attributed_by_key[(group_id, arm)] = observed_single
         self._highest_single_run = (
             observed_single if self._highest_single_run is None else max(self._highest_single_run, observed_single)
         )
@@ -4236,6 +4246,8 @@ def run_matched_pilot(
     max_wall_seconds: float = PER_RUN_MAX_WALL_SECONDS,
     max_retries: int = 1,
     runtime_revision: str = "",
+    on_run_completed: Callable[[MatchedGroupSpec, str, MultiWakeRunResult, MatchedGroupBudgetGuard], None]
+    | None = None,
 ) -> PilotExecutionReport:
     """Execute baseline and matched groups with fail-closed auth, prompt parity, and $1,250 reservations."""
     if max_retries not in (0, 1):
@@ -4342,6 +4354,8 @@ def run_matched_pilot(
                     unreported_wakes=result.unreported_usage_wakes,
                 )
                 if result.succeeded:
+                    if on_run_completed is not None:
+                        on_run_completed(grp, arm, result, guard)
                     arm_done = True
                     break
                 if attempt_idx > max_retries:
@@ -5120,4 +5134,746 @@ def build_arm_evaluation_report(
         time=build_time_report(arm_runs),
         adaptation=build_adaptation_report(cases, arm_runs),
         rubric=build_rubric_report(arm_verdicts, expected_trace_ids=arm_tids),
+    )
+
+
+VALID_ORDER_PAIRINGS: frozenset[str] = frozenset({"counterbalanced_trials", "paired_orders"})
+
+
+@dataclass(frozen=True, slots=True)
+class PilotExperimentPlan:
+    """Offline-tested plan: 2 independent baseline runs for noise, then 2 counterbalanced matched trials."""
+
+    cases: tuple[str, ...]
+    baseline_cases: tuple[str, ...]
+    arms: tuple[str, ...]
+    baseline_arm: str
+    baseline_runs_per_case: int
+    matched_trials_per_case: int
+    order_pairing: str
+    ceiling_usd: float
+    baseline_groups: tuple[MatchedGroupSpec, ...]
+    matched_groups: tuple[MatchedGroupSpec, ...]
+    all_groups: tuple[MatchedGroupSpec, ...]
+    estimated_baseline_usd: float | None
+    estimated_matched_usd: float | None
+    estimated_total_usd: float | None
+    fits_in_ceiling: bool | None
+    prompt_parity: PromptParityReport | None = None
+    live_execution_authorized: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cases": list(self.cases),
+            "baseline_cases": list(self.baseline_cases),
+            "arms": list(self.arms),
+            "baseline_arm": self.baseline_arm,
+            "baseline_runs_per_case": self.baseline_runs_per_case,
+            "matched_trials_per_case": self.matched_trials_per_case,
+            "order_pairing": self.order_pairing,
+            "ceiling_usd": self.ceiling_usd,
+            "baseline_group_ids": [g.group_id for g in self.baseline_groups],
+            "matched_group_ids": [g.group_id for g in self.matched_groups],
+            "total_groups": len(self.all_groups),
+            "estimated_baseline_usd": self.estimated_baseline_usd,
+            "estimated_matched_usd": self.estimated_matched_usd,
+            "estimated_total_usd": self.estimated_total_usd,
+            "fits_in_ceiling": self.fits_in_ceiling,
+            "prompt_parity": self.prompt_parity.to_dict() if self.prompt_parity is not None else None,
+            "live_execution_authorized": self.live_execution_authorized,
+        }
+
+
+def build_pilot_experiment_plan(
+    cases: Sequence[Any],
+    arm_configs: Mapping[str, eval_run.ModelConfig],
+    *,
+    baseline_arm: str = DEFAULT_BASELINE_ARM,
+    baseline_cases: Sequence[str] | None = None,
+    baseline_runs_per_case: int = 2,
+    baseline_order: str = "order-a",
+    matched_trials_per_case: int = 2,
+    order_pairing: str = "counterbalanced_trials",
+    ceiling_usd: float | Decimal = PILOT_BUDGET_CEILING_USD,
+    arm_estimates: Mapping[str, GroupArmEstimate] | None = None,
+    baseline_estimate: GroupArmEstimate | None = None,
+    arm_system_prompts: Mapping[str, str] | None = None,
+    check_prompt_parity: bool = False,
+) -> PilotExperimentPlan:
+    """Build an offline-tested plan: 2 independent baseline runs for noise, then 2 counterbalanced matched trials.
+
+    Baseline groups run the unchanged baseline arm independently with opening dedup disabled and are
+    included inside the same $1,250 ceiling alongside matched trials and retries. Matched trials
+    counterbalance completion orders across cases and repeats and rotate arm launch order across groups.
+    """
+    case_list = tuple(cases)
+    if not case_list:
+        raise ValueError("cases must be non-empty")
+    case_ids = tuple(c.id for c in case_list)
+    if len(set(case_ids)) != len(case_ids):
+        raise ValueError(f"duplicate case ids in plan: {list(case_ids)}")
+    case_map = {c.id: c for c in case_list}
+
+    arms = tuple(arm_configs)
+    if len(arms) < 2:
+        raise ValueError(f"pilot plan requires at least 2 arms, got {list(arms)}")
+    if baseline_arm not in arm_configs:
+        raise ValueError(f"baseline_arm {baseline_arm!r} must be present in arm_configs {list(arms)}")
+    if baseline_runs_per_case < 2:
+        raise ValueError(
+            f"baseline_runs_per_case must be >= 2 to measure noise on unchanged baseline, got {baseline_runs_per_case}"
+        )
+    if matched_trials_per_case != 2:
+        raise ValueError(f"matched_trials_per_case must be 2 per existing design, got {matched_trials_per_case}")
+    if order_pairing not in VALID_ORDER_PAIRINGS:
+        raise ValueError(f"invalid order_pairing {order_pairing!r}; expected one of {sorted(VALID_ORDER_PAIRINGS)}")
+
+    ceiling_dec = _to_decimal_usd(ceiling_usd, "ceiling_usd")
+    if ceiling_dec <= Decimal("0") or ceiling_dec > HARD_CEILING_DEC:
+        raise ValueError(f"ceiling_usd must be in (0, {PILOT_BUDGET_CEILING_USD}], got {ceiling_usd!r}")
+
+    for c in case_list:
+        missing_orders = [oid for oid in REQUIRED_ORDERS if oid not in c.orders]
+        if missing_orders:
+            raise ValueError(f"case {c.id!r} missing required orders {missing_orders}")
+    if baseline_order not in REQUIRED_ORDERS:
+        raise ValueError(f"baseline_order {baseline_order!r} must be one of {list(REQUIRED_ORDERS)}")
+
+    resolved_baseline_cases = tuple(baseline_cases) if baseline_cases is not None else case_ids
+    if not resolved_baseline_cases or len(set(resolved_baseline_cases)) != len(resolved_baseline_cases):
+        raise ValueError(f"baseline_cases must be non-empty and distinct, got {list(resolved_baseline_cases)}")
+    if unknown_bc := [cid for cid in resolved_baseline_cases if cid not in case_map]:
+        raise ValueError(f"unknown baseline_cases {unknown_bc}; expected subset of {list(case_ids)}")
+
+    if arm_estimates is not None:
+        if set(arm_estimates) != set(arms):
+            raise ValueError(f"arm_estimates keys {sorted(arm_estimates)} must match arms {sorted(arms)}")
+
+    base_arm_est = baseline_estimate or (arm_estimates[baseline_arm] if arm_estimates is not None else None)
+    baseline_est_map = {baseline_arm: base_arm_est} if base_arm_est is not None else None
+
+    baseline_groups: list[MatchedGroupSpec] = []
+    for cid in resolved_baseline_cases:
+        for b_rep in range(1, baseline_runs_per_case + 1):
+            baseline_groups.append(
+                MatchedGroupSpec(
+                    group_id=f"baseline:{cid}:{baseline_order}:r{b_rep}",
+                    case_id=cid,
+                    order_id=baseline_order,
+                    repeat=b_rep,
+                    kind="baseline",
+                    arm_estimates=baseline_est_map,
+                    arms=(baseline_arm,),
+                    allow_opening_dedup=False,
+                    phase="baseline",
+                )
+            )
+
+    matched_groups: list[MatchedGroupSpec] = []
+    group_counter = 0
+    if order_pairing == "counterbalanced_trials":
+        # Two matched trials per case per arm, counterbalanced across cases and trials:
+        # even cases run (order-a, order-b); odd cases run (order-b, order-a).
+        for trial_idx in range(matched_trials_per_case):
+            repeat_num = trial_idx + 1
+            for case_idx, cid in enumerate(case_ids):
+                order_seq = REQUIRED_ORDERS if case_idx % 2 == 0 else tuple(reversed(REQUIRED_ORDERS))
+                oid = order_seq[trial_idx]
+                rot = group_counter % len(arms)
+                rotated_arms = arms[rot:] + arms[:rot]
+                group_counter += 1
+                matched_groups.append(
+                    MatchedGroupSpec(
+                        group_id=f"matched:{cid}:{oid}:r{repeat_num}",
+                        case_id=cid,
+                        order_id=oid,
+                        repeat=repeat_num,
+                        kind="matched_group",
+                        arm_estimates=arm_estimates,
+                        arms=rotated_arms,
+                        allow_opening_dedup=True,
+                        phase="matched",
+                    )
+                )
+    else:
+        # Paired-order counterbalanced design: 2 independent repeats per case, each pairing both orders
+        # in counterbalanced start order so the second order reuses the shared wake-1 opening once.
+        for repeat_num in range(1, matched_trials_per_case + 1):
+            for case_idx, cid in enumerate(case_ids):
+                flip = (case_idx + (repeat_num - 1)) % 2 == 1
+                order_seq = tuple(reversed(REQUIRED_ORDERS)) if flip else REQUIRED_ORDERS
+                for oid in order_seq:
+                    rot = group_counter % len(arms)
+                    rotated_arms = arms[rot:] + arms[:rot]
+                    group_counter += 1
+                    matched_groups.append(
+                        MatchedGroupSpec(
+                            group_id=f"matched:{cid}:{oid}:r{repeat_num}",
+                            case_id=cid,
+                            order_id=oid,
+                            repeat=repeat_num,
+                            kind="matched_group",
+                            arm_estimates=arm_estimates,
+                            arms=rotated_arms,
+                            allow_opening_dedup=True,
+                            phase="matched",
+                        )
+                    )
+
+    est_base_dec: Decimal | None = None
+    est_matched_dec: Decimal | None = None
+    est_total_dec: Decimal | None = None
+    fits: bool | None = None
+    if base_arm_est is not None and arm_estimates is not None:
+        est_base_dec = base_arm_est.total_dec(include_judge=True) * Decimal(len(baseline_groups))
+        one_group_dec = sum((arm_estimates[a].total_dec(include_judge=True) for a in arms), Decimal("0"))
+        est_matched_dec = one_group_dec * Decimal(len(matched_groups))
+        est_total_dec = est_base_dec + est_matched_dec
+        fits = est_total_dec <= ceiling_dec
+
+    parity_report: PromptParityReport | None = None
+    if check_prompt_parity or arm_system_prompts is not None:
+        prompts_to_check = arm_system_prompts if arm_system_prompts is not None else {}
+        parity_report = verify_pilot_prompt_parity(arm_configs, prompts_to_check)
+
+    all_groups = (*baseline_groups, *matched_groups)
+    return PilotExperimentPlan(
+        cases=case_ids,
+        baseline_cases=resolved_baseline_cases,
+        arms=arms,
+        baseline_arm=baseline_arm,
+        baseline_runs_per_case=baseline_runs_per_case,
+        matched_trials_per_case=matched_trials_per_case,
+        order_pairing=order_pairing,
+        ceiling_usd=round(float(ceiling_dec), 6),
+        baseline_groups=tuple(baseline_groups),
+        matched_groups=tuple(matched_groups),
+        all_groups=all_groups,
+        estimated_baseline_usd=round(float(est_base_dec), 6) if est_base_dec is not None else None,
+        estimated_matched_usd=round(float(est_matched_dec), 6) if est_matched_dec is not None else None,
+        estimated_total_usd=round(float(est_total_dec), 6) if est_total_dec is not None else None,
+        fits_in_ceiling=fits,
+        prompt_parity=parity_report,
+        live_execution_authorized=False,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class BaselineNoiseMeasurement:
+    """Measured judge disagreement and run-to-run spread from 2 independent runs of unchanged baseline."""
+
+    baseline_arm: str
+    baseline_cases: tuple[str, ...]
+    independent_runs: int
+    dual_judged_runs: int
+    mean_baseline_score: float | None
+    judge_noise: float | None
+    twice_judge_noise: float | None
+    run_spread: float | None
+    complete: bool
+    errors: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "baseline_arm": self.baseline_arm,
+            "baseline_cases": list(self.baseline_cases),
+            "independent_runs": self.independent_runs,
+            "dual_judged_runs": self.dual_judged_runs,
+            "mean_baseline_score": self.mean_baseline_score,
+            "judge_noise": self.judge_noise,
+            "twice_judge_noise": self.twice_judge_noise,
+            "run_spread": self.run_spread,
+            "complete": self.complete,
+            "errors": list(self.errors),
+        }
+
+
+def measure_baseline_noise(
+    baseline_runs: Sequence[MultiWakeRunResult],
+    baseline_verdicts: Sequence[JudgeRubricVerdict],
+    *,
+    baseline_arm: str = DEFAULT_BASELINE_ARM,
+    expected_baseline_cases: Sequence[str] = (),
+    min_runs_per_case: int = 2,
+) -> BaselineNoiseMeasurement:
+    """Measure judge noise and run-to-run spread from two independent runs of the unchanged baseline."""
+    errors: list[str] = []
+    relevant_runs = [
+        r for r in baseline_runs if r.phase == "baseline" and (r.arm or r.trace.config) == baseline_arm and r.succeeded
+    ]
+    independent_runs = [r for r in relevant_runs if r.provenance.reused_wakes == 0]
+    if len(independent_runs) < len(relevant_runs):
+        errors.append("baseline runs must be independent with zero shared-opening reuse")
+
+    by_trace: dict[str, dict[str, JudgeRubricVerdict]] = {}
+    for v in baseline_verdicts:
+        if v.phase != "baseline" or v.arm != baseline_arm:
+            continue
+        slot_map = by_trace.setdefault(v.trace_id, {})
+        if v.judge_slot in slot_map:
+            errors.append(f"duplicate baseline judge verdict for {v.trace_id}:{v.judge_slot}")
+            continue
+        slot_map[v.judge_slot] = v
+
+    cases_seen = list(dict.fromkeys([*expected_baseline_cases, *(r.trace.case_id for r in independent_runs)]))
+    judge_deltas: list[float] = []
+    trace_means: list[float] = []
+    per_case_means: dict[str, list[float]] = {cid: [] for cid in cases_seen}
+
+    for run_res in independent_runs:
+        tid = run_res.trace.trace_id
+        slots = by_trace.get(tid, {})
+        if len(slots) != REQUIRED_JUDGES_PER_SCORED_RUN:
+            errors.append(f"baseline trace {tid!r} requires {REQUIRED_JUDGES_PER_SCORED_RUN} judge verdicts")
+            continue
+        s_names = sorted(slots)
+        s_a, s_b = slots[s_names[0]].score, slots[s_names[1]].score
+        judge_deltas.append(abs(s_a - s_b))
+        mean_s = (s_a + s_b) / 2.0
+        trace_means.append(mean_s)
+        per_case_means.setdefault(run_res.trace.case_id, []).append(mean_s)
+
+    if not cases_seen:
+        errors.append("no baseline cases provided or observed")
+
+    run_spreads: list[float] = []
+    for cid in cases_seen:
+        scores = per_case_means.get(cid, [])
+        if len(scores) < min_runs_per_case:
+            errors.append(
+                f"baseline case {cid!r} has {len(scores)} dual-judged independent runs (need >= {min_runs_per_case})"
+            )
+        else:
+            run_spreads.append(max(scores) - min(scores))
+
+    judge_noise = round(statistics.fmean(judge_deltas), 6) if judge_deltas else None
+    twice_noise = round(2.0 * judge_noise, 6) if judge_noise is not None else None
+    run_spread = round(statistics.fmean(run_spreads), 6) if run_spreads else None
+    mean_score = round(statistics.fmean(trace_means), 6) if trace_means else None
+    complete = not errors and judge_noise is not None and run_spread is not None
+
+    return BaselineNoiseMeasurement(
+        baseline_arm=baseline_arm,
+        baseline_cases=tuple(cases_seen),
+        independent_runs=len(independent_runs),
+        dual_judged_runs=len(trace_means),
+        mean_baseline_score=mean_score,
+        judge_noise=judge_noise,
+        twice_judge_noise=twice_noise,
+        run_spread=run_spread,
+        complete=complete,
+        errors=tuple(dict.fromkeys(errors)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PairwiseArmComparison:
+    """Pairwise comparison enforcing no winner within 2x measured judge noise (and combined noise floor)."""
+
+    arm_a: str
+    arm_b: str
+    mean_score_a: float | None
+    mean_score_b: float | None
+    signed_mean_gap: float | None
+    mean_gap: float | None
+    baseline_judge_noise: float | None
+    matched_judge_noise: float | None
+    measured_judge_noise: float | None
+    twice_judge_noise: float | None
+    effective_run_spread: float | None
+    combined_noise_threshold: float | None
+    status: str
+    winner: str | None
+    undecided_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class WinnerComparisonReport:
+    """Full multi-arm winner comparison with strict 2x measured judge noise guard."""
+
+    arms: tuple[str, ...]
+    cases: tuple[str, ...]
+    baseline_noise: BaselineNoiseMeasurement
+    arm_mean_scores: Mapping[str, float | None]
+    pairwise: tuple[PairwiseArmComparison, ...]
+    decided_pairs: tuple[tuple[str, str], ...]
+    undecided_pairs: tuple[tuple[str, str], ...]
+    status: str
+    winner: str | None
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "arms": list(self.arms),
+            "cases": list(self.cases),
+            "baseline_noise": self.baseline_noise.to_dict(),
+            "arm_mean_scores": dict(self.arm_mean_scores),
+            "pairwise": [p.to_dict() for p in self.pairwise],
+            "decided_pairs": [list(p) for p in self.decided_pairs],
+            "undecided_pairs": [list(p) for p in self.undecided_pairs],
+            "status": self.status,
+            "winner": self.winner,
+            "reason": self.reason,
+        }
+
+
+def compare_arms_with_noise_guard(
+    arms: Sequence[str],
+    case_ids: Sequence[str],
+    matched_runs: Sequence[MultiWakeRunResult],
+    matched_verdicts: Sequence[JudgeRubricVerdict],
+    baseline_noise: BaselineNoiseMeasurement,
+    *,
+    required_trials: int = 2,
+    expected_orders_per_trial: int = 1,
+) -> WinnerComparisonReport:
+    """Compare matched arms and refuse to declare any winner within twice measured judge noise."""
+    arm_tuple = tuple(arms)
+    case_tuple = tuple(case_ids)
+
+    by_trace: dict[str, dict[str, JudgeRubricVerdict]] = {}
+    for v in matched_verdicts:
+        if v.phase != "matched":
+            continue
+        slot_map = by_trace.setdefault(v.trace_id, {})
+        if v.judge_slot in slot_map:
+            raise ValueError(f"duplicate matched judge verdict for {v.trace_id}:{v.judge_slot}")
+        slot_map[v.judge_slot] = v
+
+    # Aggregate dual-judged matched runs per (case_id, arm, repeat)
+    cell_scores: dict[tuple[str, str, int], dict[str, float]] = {}
+    cell_judge_deltas: dict[tuple[str, str], list[float]] = {}
+    for r in matched_runs:
+        if r.phase != "matched" or not r.succeeded:
+            continue
+        arm_name = r.arm or r.trace.config
+        if arm_name not in arm_tuple or r.trace.case_id not in case_tuple:
+            continue
+        slots = by_trace.get(r.trace.trace_id, {})
+        if len(slots) != REQUIRED_JUDGES_PER_SCORED_RUN:
+            continue
+        s_names = sorted(slots)
+        s_a, s_b = slots[s_names[0]].score, slots[s_names[1]].score
+        mean_s = (s_a + s_b) / 2.0
+        cell_scores.setdefault((r.trace.case_id, arm_name, r.trace.repeat), {})[r.trace.order_id] = mean_s
+        cell_judge_deltas.setdefault((r.trace.case_id, arm_name), []).append(abs(s_a - s_b))
+
+    repeat_means: dict[tuple[str, str], dict[int, float]] = {}
+    for (cid, arm_name, rep), order_map in cell_scores.items():
+        if len(order_map) >= expected_orders_per_trial:
+            repeat_means.setdefault((cid, arm_name), {})[rep] = statistics.fmean(order_map.values())
+
+    arm_means: dict[str, float | None] = {}
+    arm_complete: dict[str, bool] = {}
+    for arm_name in arm_tuple:
+        per_case: list[float] = []
+        complete = True
+        for cid in case_tuple:
+            reps = repeat_means.get((cid, arm_name), {})
+            if len(reps) < required_trials:
+                complete = False
+            if reps:
+                per_case.append(statistics.fmean(reps.values()))
+        arm_complete[arm_name] = complete and len(case_tuple) > 0
+        arm_means[arm_name] = round(statistics.fmean(per_case), 6) if (complete and per_case) else None
+
+    pairwise: list[PairwiseArmComparison] = []
+    decided_pairs: list[tuple[str, str]] = []
+    undecided_pairs: list[tuple[str, str]] = []
+    wins_by_arm: dict[str, int] = {a: 0 for a in arm_tuple}
+
+    for i, arm_a in enumerate(arm_tuple):
+        for arm_b in arm_tuple[i + 1 :]:
+            pair_deltas: list[float] = []
+            pair_spreads: list[float] = []
+            for cid in case_tuple:
+                pair_deltas.extend(cell_judge_deltas.get((cid, arm_a), ()))
+                pair_deltas.extend(cell_judge_deltas.get((cid, arm_b), ()))
+                for a_name in (arm_a, arm_b):
+                    rep_vals = list(repeat_means.get((cid, a_name), {}).values())
+                    if len(rep_vals) >= 2:
+                        pair_spreads.append(max(rep_vals) - min(rep_vals))
+
+            matched_jn = round(statistics.fmean(pair_deltas), 6) if pair_deltas else None
+            base_jn = baseline_noise.judge_noise
+            if base_jn is not None and matched_jn is not None:
+                measured_jn: float | None = max(base_jn, matched_jn)
+            else:
+                measured_jn = base_jn if base_jn is not None else matched_jn
+            twice_jn = round(2.0 * measured_jn, 6) if measured_jn is not None else None
+
+            matched_spread = round(statistics.fmean(pair_spreads), 6) if pair_spreads else None
+            base_spread = baseline_noise.run_spread
+            if base_spread is not None and matched_spread is not None:
+                eff_spread: float | None = max(base_spread, matched_spread)
+            else:
+                eff_spread = base_spread if base_spread is not None else matched_spread
+
+            combined_thresh = (
+                round(2.0 * (measured_jn + eff_spread), 6)
+                if (measured_jn is not None and eff_spread is not None)
+                else twice_jn
+            )
+
+            ma = arm_means[arm_a]
+            mb = arm_means[arm_b]
+            if not baseline_noise.complete or base_jn is None:
+                pairwise.append(
+                    PairwiseArmComparison(
+                        arm_a=arm_a,
+                        arm_b=arm_b,
+                        mean_score_a=ma,
+                        mean_score_b=mb,
+                        signed_mean_gap=round(ma - mb, 6) if (ma is not None and mb is not None) else None,
+                        mean_gap=round(abs(ma - mb), 6) if (ma is not None and mb is not None) else None,
+                        baseline_judge_noise=base_jn,
+                        matched_judge_noise=matched_jn,
+                        measured_judge_noise=measured_jn,
+                        twice_judge_noise=twice_jn,
+                        effective_run_spread=eff_spread,
+                        combined_noise_threshold=combined_thresh,
+                        status="incomplete",
+                        winner=None,
+                        undecided_reason=(
+                            "baseline noise not measured (requires 2 independent dual-judged baseline runs)"
+                        ),
+                    )
+                )
+                continue
+
+            if not (arm_complete[arm_a] and arm_complete[arm_b]) or ma is None or mb is None or twice_jn is None:
+                pairwise.append(
+                    PairwiseArmComparison(
+                        arm_a=arm_a,
+                        arm_b=arm_b,
+                        mean_score_a=ma,
+                        mean_score_b=mb,
+                        signed_mean_gap=None,
+                        mean_gap=None,
+                        baseline_judge_noise=base_jn,
+                        matched_judge_noise=matched_jn,
+                        measured_judge_noise=measured_jn,
+                        twice_judge_noise=twice_jn,
+                        effective_run_spread=eff_spread,
+                        combined_noise_threshold=combined_thresh,
+                        status="incomplete",
+                        winner=None,
+                        undecided_reason="incomplete matched trials or dual-judge verdicts",
+                    )
+                )
+                continue
+
+            signed_gap = round(ma - mb, 6)
+            abs_gap = round(abs(signed_gap), 6)
+            if abs_gap <= twice_jn + 1e-9:
+                status = "undecided"
+                pair_winner = None
+                reason = f"mean gap {abs_gap:.4f} is within 2x measured judge noise ({twice_jn:.4f})"
+                undecided_pairs.append((arm_a, arm_b))
+            elif combined_thresh is not None and abs_gap <= combined_thresh + 1e-9:
+                status = "undecided"
+                pair_winner = None
+                reason = (
+                    f"mean gap {abs_gap:.4f} is within 2 * (measured_judge_noise + run_spread) ({combined_thresh:.4f})"
+                )
+                undecided_pairs.append((arm_a, arm_b))
+            else:
+                status = "decided"
+                pair_winner = arm_a if signed_gap > 0 else arm_b
+                reason = None
+                decided_pairs.append((arm_a, arm_b))
+                wins_by_arm[pair_winner] += 1
+
+            pairwise.append(
+                PairwiseArmComparison(
+                    arm_a=arm_a,
+                    arm_b=arm_b,
+                    mean_score_a=ma,
+                    mean_score_b=mb,
+                    signed_mean_gap=signed_gap,
+                    mean_gap=abs_gap,
+                    baseline_judge_noise=base_jn,
+                    matched_judge_noise=matched_jn,
+                    measured_judge_noise=measured_jn,
+                    twice_judge_noise=twice_jn,
+                    effective_run_spread=eff_spread,
+                    combined_noise_threshold=combined_thresh,
+                    status=status,
+                    winner=pair_winner,
+                    undecided_reason=reason,
+                )
+            )
+
+    all_arms_complete = baseline_noise.complete and all(arm_complete.values())
+    needed_wins = len(arm_tuple) - 1
+    dominant = [a for a, w in wins_by_arm.items() if needed_wins > 0 and w == needed_wins]
+    if not all_arms_complete:
+        overall_status = "incomplete"
+        overall_winner: str | None = None
+        overall_reason = "incomplete baseline noise measurement or matched trials"
+    elif len(dominant) == 1:
+        overall_status = "decided"
+        overall_winner = dominant[0]
+        overall_reason = f"{overall_winner} beat all {needed_wins} other arm(s) beyond 2x measured noise"
+    else:
+        overall_status = "undecided"
+        overall_winner = None
+        overall_reason = "no arm beat every competitor beyond 2x measured judge noise and run spread"
+
+    return WinnerComparisonReport(
+        arms=arm_tuple,
+        cases=case_tuple,
+        baseline_noise=baseline_noise,
+        arm_mean_scores=arm_means,
+        pairwise=tuple(pairwise),
+        decided_pairs=tuple(decided_pairs),
+        undecided_pairs=tuple(undecided_pairs),
+        status=overall_status,
+        winner=overall_winner,
+        reason=overall_reason,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ExperimentExecutionReport:
+    """Complete offline/fail-closed experiment report with separate metrics, noise guard, and $1,250 budget."""
+
+    plan: PilotExperimentPlan
+    baseline_runs: tuple[MultiWakeRunResult, ...]
+    matched_runs: tuple[MultiWakeRunResult, ...]
+    run_reports: tuple[RunEvaluationReport, ...]
+    baseline_report: ArmEvaluationReport
+    arm_reports: Mapping[str, ArmEvaluationReport]
+    baseline_noise: BaselineNoiseMeasurement
+    comparison: WinnerComparisonReport
+    admitted_groups: tuple[str, ...]
+    settled_groups: tuple[str, ...]
+    refused_groups: tuple[GroupAdmissionDecision, ...]
+    incomplete_groups: Mapping[str, str]
+    stopped_reason: str | None
+    budget_report: dict[str, Any]
+    prompt_parity: PromptParityReport | None
+    live_execution_authorized: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "plan": self.plan.to_dict(),
+            "baseline_report": self.baseline_report.to_dict(),
+            "arm_reports": {arm: rep.to_dict() for arm, rep in self.arm_reports.items()},
+            "run_reports": [r.to_dict() for r in self.run_reports],
+            "baseline_noise": self.baseline_noise.to_dict(),
+            "comparison": self.comparison.to_dict(),
+            "admitted_groups": list(self.admitted_groups),
+            "settled_groups": list(self.settled_groups),
+            "refused_groups": [g.to_dict() for g in self.refused_groups],
+            "incomplete_groups": dict(self.incomplete_groups),
+            "stopped_reason": self.stopped_reason,
+            "budget_report": dict(self.budget_report),
+            "prompt_parity": self.prompt_parity.to_dict() if self.prompt_parity is not None else None,
+            "live_execution_authorized": self.live_execution_authorized,
+        }
+
+
+def execute_pilot_experiment_plan(
+    plan: PilotExperimentPlan,
+    cases: Mapping[str, Any],
+    arm_configs: Mapping[str, eval_run.ModelConfig],
+    providers: Mapping[str, ProviderClient],
+    *,
+    judge_fn: Callable[[MultiWakeRunResult], Sequence[JudgeRubricVerdict]] | None = None,
+    budget_guard: MatchedGroupBudgetGuard | None = None,
+    deduplicator: OpeningDeduplicator | None = None,
+    authorization: LiveAuthorization | None = None,
+    system_prompt: str | None = None,
+    arm_system_prompts: Mapping[str, str] | None = None,
+    require_prompt_parity: bool = False,
+    require_judge_cost_reported: bool = False,
+    wave_mode: str = "order_policy",
+    max_wall_seconds: float = PER_RUN_MAX_WALL_SECONDS,
+    max_retries: int = 1,
+    runtime_revision: str = "",
+) -> ExperimentExecutionReport:
+    """Execute a ``PilotExperimentPlan`` under the $1,250 budget guard with separate reports and noise guard."""
+    guard = budget_guard or MatchedGroupBudgetGuard(plan.arms, ceiling_usd=plan.ceiling_usd)
+    all_verdicts: list[JudgeRubricVerdict] = []
+
+    def _score_and_charge(
+        grp: MatchedGroupSpec, arm: str, run_res: MultiWakeRunResult, active_guard: MatchedGroupBudgetGuard
+    ) -> None:
+        if judge_fn is None:
+            return
+        verdicts = tuple(judge_fn(run_res))
+        all_verdicts.extend(verdicts)
+        for v in verdicts:
+            if v.judges_usd is not None:
+                active_guard.record_judge_charges(grp.group_id, arm, judges_usd=v.judges_usd)
+            elif require_judge_cost_reported:
+                active_guard.record_judge_charges(grp.group_id, arm, judges_usd=None)
+
+    pilot_exec = run_matched_pilot(
+        cases,
+        arm_configs,
+        providers,
+        plan.all_groups,
+        budget_guard=guard,
+        deduplicator=deduplicator,
+        authorization=authorization,
+        system_prompt=system_prompt,
+        arm_system_prompts=arm_system_prompts,
+        require_prompt_parity=require_prompt_parity,
+        wave_mode=wave_mode,
+        max_wall_seconds=max_wall_seconds,
+        max_retries=max_retries,
+        runtime_revision=runtime_revision,
+        on_run_completed=_score_and_charge if judge_fn is not None else None,
+    )
+
+    baseline_runs = tuple(r for r in pilot_exec.runs if r.phase == "baseline")
+    matched_runs = tuple(r for r in pilot_exec.runs if r.phase != "baseline")
+
+    baseline_verdicts = tuple(v for v in all_verdicts if v.phase == "baseline")
+    matched_verdicts = tuple(v for v in all_verdicts if v.phase == "matched")
+
+    baseline_noise = measure_baseline_noise(
+        baseline_runs,
+        baseline_verdicts,
+        baseline_arm=plan.baseline_arm,
+        expected_baseline_cases=plan.baseline_cases,
+        min_runs_per_case=plan.baseline_runs_per_case,
+    )
+    expected_orders = 2 if plan.order_pairing == "paired_orders" else 1
+    comparison = compare_arms_with_noise_guard(
+        plan.arms,
+        plan.cases,
+        matched_runs,
+        matched_verdicts,
+        baseline_noise,
+        required_trials=plan.matched_trials_per_case,
+        expected_orders_per_trial=expected_orders,
+    )
+
+    run_reports = tuple(build_run_evaluation_report(cases, r, all_verdicts) for r in pilot_exec.runs)
+    baseline_report = build_arm_evaluation_report(plan.baseline_arm, cases, baseline_runs, baseline_verdicts)
+    arm_reports = {arm: build_arm_evaluation_report(arm, cases, matched_runs, matched_verdicts) for arm in plan.arms}
+
+    return ExperimentExecutionReport(
+        plan=plan,
+        baseline_runs=baseline_runs,
+        matched_runs=matched_runs,
+        run_reports=run_reports,
+        baseline_report=baseline_report,
+        arm_reports=arm_reports,
+        baseline_noise=baseline_noise,
+        comparison=comparison,
+        admitted_groups=pilot_exec.admitted_groups,
+        settled_groups=pilot_exec.settled_groups,
+        refused_groups=pilot_exec.refused_groups,
+        incomplete_groups=pilot_exec.incomplete_groups,
+        stopped_reason=pilot_exec.stopped_reason,
+        budget_report=guard.report(),
+        prompt_parity=pilot_exec.prompt_parity,
+        live_execution_authorized=pilot_exec.live_execution_authorized,
     )

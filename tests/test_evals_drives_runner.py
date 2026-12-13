@@ -1585,3 +1585,491 @@ def test_separate_reporting_of_tool_rejections_cost_per_wake_time_adaptation_and
     assert rb.mean_rubric_score == pytest.approx(0.87)
     assert rb.judge_abs_disagreement == pytest.approx(0.06)
     assert rb.per_judge_means == {"judge-a": pytest.approx(0.84), "judge-b": pytest.approx(0.90)}
+
+
+def _make_second_case() -> runner.RunnerDriveCase:
+    base = _make_three_wake_case()
+    return runner.RunnerDriveCase(
+        id="second-drive-case",
+        title="Second three wake drive",
+        lane="lane-eval-2",
+        ask_id="ask-2",
+        deliverable=base.deliverable,
+        initial_brief=base.initial_brief,
+        graph=base.graph,
+        wakes=base.wakes,
+        orders=base.orders,
+        canned_workers=base.canned_workers,
+    )
+
+
+def test_pilot_experiment_plan_baseline_noise_and_counterbalanced_matched_trials() -> None:
+    c1 = _make_three_wake_case()
+    c2 = _make_second_case()
+    configs = _four_arm_configs()
+    arms = tuple(configs)
+    est = {arm: runner.GroupArmEstimate(run_usd=10.0, retry_usd=5.0, judge_usd=1.0) for arm in arms}
+
+    # Validation guards
+    with pytest.raises(ValueError, match="1250"):
+        runner.build_pilot_experiment_plan((c1, c2), configs, ceiling_usd=1250.01)
+    with pytest.raises(ValueError, match="baseline_runs_per_case"):
+        runner.build_pilot_experiment_plan((c1, c2), configs, baseline_runs_per_case=1)
+    with pytest.raises(ValueError, match="matched_trials_per_case"):
+        runner.build_pilot_experiment_plan((c1, c2), configs, matched_trials_per_case=3)
+
+    # Default counterbalanced_trials: 2 independent baseline runs per case + 2 matched trials per case counterbalanced
+    plan = runner.build_pilot_experiment_plan((c1, c2), configs, arm_estimates=est, ceiling_usd=1250.0)
+    assert plan.live_execution_authorized is False
+    assert plan.baseline_arm == "astra:medium"
+    assert len(plan.baseline_groups) == 4  # 2 cases x 2 independent baseline runs
+    assert all(g.kind == "baseline" and g.allow_opening_dedup is False for g in plan.baseline_groups)
+    assert all(g.arms == ("astra:medium",) for g in plan.baseline_groups)
+
+    # 2 cases x 2 matched trials = 4 matched groups, counterbalanced across cases and trials
+    assert len(plan.matched_groups) == 4
+    c1_orders = [g.order_id for g in plan.matched_groups if g.case_id == c1.id]
+    c2_orders = [g.order_id for g in plan.matched_groups if g.case_id == c2.id]
+    assert c1_orders == ["order-a", "order-b"]
+    assert c2_orders == ["order-b", "order-a"]
+    # Arm launch order rotates across matched groups while every group covers all 4 arms
+    assert all(set(g.arms or ()) == set(arms) for g in plan.matched_groups)
+    assert plan.matched_groups[0].arms != plan.matched_groups[1].arms
+    assert plan.fits_in_ceiling is True
+    assert plan.estimated_baseline_usd == pytest.approx(4 * 16.0)
+    assert plan.estimated_matched_usd == pytest.approx(4 * 4 * 16.0)
+    assert plan.estimated_total_usd == pytest.approx(4 * 16.0 + 16 * 16.0)
+
+    # Paired-order counterbalanced mode: 2 repeats x 2 orders per case with flipped starting order
+    paired = runner.build_pilot_experiment_plan(
+        (c1, c2), configs, order_pairing="paired_orders", arm_estimates=est, ceiling_usd=1250.0
+    )
+    assert len(paired.matched_groups) == 8
+    c1_r1 = [g.order_id for g in paired.matched_groups if g.case_id == c1.id and g.repeat == 1]
+    c1_r2 = [g.order_id for g in paired.matched_groups if g.case_id == c1.id and g.repeat == 2]
+    c2_r1 = [g.order_id for g in paired.matched_groups if g.case_id == c2.id and g.repeat == 1]
+    assert c1_r1 == ["order-a", "order-b"]
+    assert c1_r2 == ["order-b", "order-a"]
+    assert c2_r1 == ["order-b", "order-a"]
+
+
+def test_winner_noise_guard_blocks_winner_within_twice_measured_judge_noise_and_declares_clear_winner() -> None:
+    c1 = _make_three_wake_case()
+    c2 = _make_second_case()
+    cases = {c1.id: c1, c2.id: c2}
+    configs = _four_arm_configs()
+    arms = tuple(configs)
+    est = {arm: runner.GroupArmEstimate(run_usd=10.0, retry_usd=5.0, judge_usd=1.0) for arm in arms}
+    plan = runner.build_pilot_experiment_plan((c1, c2), configs, arm_estimates=est, ceiling_usd=1250.0)
+
+    def make_providers() -> dict[str, runner.ProviderClient]:
+        out: dict[str, runner.ProviderClient] = {}
+        for arm in arms:
+
+            def _make_h(arm_name: str) -> object:
+                def _h(req: runner.ProviderWakeRequest) -> runner.ProviderWakeResponse:
+                    target_case = cases[req.case_id]
+                    h, _ = _make_simple_drive_handler(target_case, wake1_usd=3.0, wake2_usd=2.0, wake3_usd=2.0)
+                    return h(req)  # type: ignore[operator]
+
+                return _h
+
+            out[arm] = FakeCoordinatorProvider(f"exp-{arm}", _make_h(arm))
+        return out
+
+    # Case 1: Gap at or below 2x measured judge noise -> MUST NOT declare a winner!
+    # Baseline judge noise = |0.75 - 0.65| = 0.10 -> 2x judge noise = 0.20 (run_spread = 0.0)
+    # Matched means: fable:high=0.90, astra:high=0.70 (gap == 0.20 == 2x noise!), astra:medium=0.72, carbon:high=0.74
+    noisy_scores = {"fable:high": 0.90, "astra:high": 0.70, "astra:medium": 0.72, "carbon:high": 0.74}
+
+    def noisy_judge(res: runner.MultiWakeRunResult) -> tuple[runner.JudgeRubricVerdict, ...]:
+        if res.phase == "baseline":
+            return (
+                runner.JudgeRubricVerdict(
+                    res.trace.trace_id,
+                    res.trace.case_id,
+                    res.trace.order_id,
+                    res.arm,
+                    res.trace.repeat,
+                    "judge-a",
+                    0.75,
+                    phase="baseline",
+                    judges_usd=0.50,
+                ),
+                runner.JudgeRubricVerdict(
+                    res.trace.trace_id,
+                    res.trace.case_id,
+                    res.trace.order_id,
+                    res.arm,
+                    res.trace.repeat,
+                    "judge-b",
+                    0.65,
+                    phase="baseline",
+                    judges_usd=0.50,
+                ),
+            )
+        base = noisy_scores[res.arm]
+        return (
+            runner.JudgeRubricVerdict(
+                res.trace.trace_id,
+                res.trace.case_id,
+                res.trace.order_id,
+                res.arm,
+                res.trace.repeat,
+                "judge-a",
+                base + 0.01,
+                phase="matched",
+                judges_usd=0.50,
+            ),
+            runner.JudgeRubricVerdict(
+                res.trace.trace_id,
+                res.trace.case_id,
+                res.trace.order_id,
+                res.arm,
+                res.trace.repeat,
+                "judge-b",
+                base - 0.01,
+                phase="matched",
+                judges_usd=0.50,
+            ),
+        )
+
+    rep_undecided = runner.execute_pilot_experiment_plan(
+        plan, cases, configs, make_providers(), judge_fn=noisy_judge, system_prompt="sys"
+    )
+    assert rep_undecided.baseline_noise.complete is True
+    assert rep_undecided.baseline_noise.judge_noise == pytest.approx(0.10)
+    assert rep_undecided.baseline_noise.twice_judge_noise == pytest.approx(0.20)
+    assert rep_undecided.comparison.winner is None
+    assert rep_undecided.comparison.status == "undecided"
+    assert all(p.winner is None for p in rep_undecided.comparison.pairwise)
+    # Baseline spend ($28) + matched spend ($112) + judge spend (20 runs * $1 = $20) all counted inside $1,250 cap
+    assert rep_undecided.budget_report["spent_baseline_usd"] == pytest.approx(4 * 7.0)
+    assert rep_undecided.budget_report["spent_runs_usd"] == pytest.approx(16 * 7.0)
+    assert rep_undecided.budget_report["spent_judges_usd"] == pytest.approx(20 * 1.0)
+    assert rep_undecided.budget_report["spent_usd"] == pytest.approx(160.0)
+
+    # Case 2: Clear winner strictly beyond 2 * (measured_judge_noise + run_spread)
+    # Baseline judge noise = 0.02, run_spread = 0.02 -> combined threshold = 2*(0.02+0.02) = 0.08
+    # fable:high = 0.95 beats all others (<= 0.70) by >= 0.25 > 0.08!
+    clear_scores = {"fable:high": 0.95, "astra:high": 0.70, "astra:medium": 0.68, "carbon:high": 0.65}
+
+    def clear_judge(res: runner.MultiWakeRunResult) -> tuple[runner.JudgeRubricVerdict, ...]:
+        if res.phase == "baseline":
+            center = 0.68 if res.trace.repeat == 1 else 0.70
+            return (
+                runner.JudgeRubricVerdict(
+                    res.trace.trace_id,
+                    res.trace.case_id,
+                    res.trace.order_id,
+                    res.arm,
+                    res.trace.repeat,
+                    "judge-a",
+                    center + 0.01,
+                    phase="baseline",
+                    judges_usd=0.25,
+                ),
+                runner.JudgeRubricVerdict(
+                    res.trace.trace_id,
+                    res.trace.case_id,
+                    res.trace.order_id,
+                    res.arm,
+                    res.trace.repeat,
+                    "judge-b",
+                    center - 0.01,
+                    phase="baseline",
+                    judges_usd=0.25,
+                ),
+            )
+        center = clear_scores[res.arm]
+        return (
+            runner.JudgeRubricVerdict(
+                res.trace.trace_id,
+                res.trace.case_id,
+                res.trace.order_id,
+                res.arm,
+                res.trace.repeat,
+                "judge-a",
+                center + 0.01,
+                phase="matched",
+                judges_usd=0.25,
+            ),
+            runner.JudgeRubricVerdict(
+                res.trace.trace_id,
+                res.trace.case_id,
+                res.trace.order_id,
+                res.arm,
+                res.trace.repeat,
+                "judge-b",
+                center - 0.01,
+                phase="matched",
+                judges_usd=0.25,
+            ),
+        )
+
+    rep_decided = runner.execute_pilot_experiment_plan(
+        plan, cases, configs, make_providers(), judge_fn=clear_judge, system_prompt="sys"
+    )
+    assert rep_decided.baseline_noise.complete is True
+    assert rep_decided.baseline_noise.judge_noise == pytest.approx(0.02)
+    assert rep_decided.baseline_noise.run_spread == pytest.approx(0.02)
+    assert rep_decided.comparison.status == "decided"
+    assert rep_decided.comparison.winner == "fable:high"
+    # Every arm report exposes all 5 dimensions separately
+    for arm in arms:
+        arm_dict = rep_decided.arm_reports[arm].to_dict()
+        assert set(arm_dict) >= {"tool_rejections", "cost_per_wake", "time", "adaptation", "rubric"}
+        assert arm_dict["cost_per_wake"]["actual_total_dollars"] == pytest.approx(4 * 7.0)
+        assert arm_dict["rubric"]["mean_rubric_score"] == pytest.approx(clear_scores[arm])
+
+
+def test_paired_orders_experiment_charges_shared_openings_once_and_counts_baseline_judge_cost_in_cap() -> None:
+    c1 = _make_three_wake_case()
+    cases = {c1.id: c1}
+    configs = _four_arm_configs()
+    arms = tuple(configs)
+    est = {arm: runner.GroupArmEstimate(run_usd=10.0, retry_usd=0.0, judge_usd=2.0) for arm in arms}
+    plan = runner.build_pilot_experiment_plan(
+        (c1,), configs, order_pairing="paired_orders", arm_estimates=est, ceiling_usd=250.0
+    )
+
+    providers: dict[str, runner.ProviderClient] = {}
+    for arm in arms:
+        h, _ = _make_simple_drive_handler(c1, wake1_usd=6.0, wake2_usd=2.0, wake3_usd=2.0)
+        providers[arm] = FakeCoordinatorProvider(f"po-{arm}", h)
+
+    def cheap_judge(res: runner.MultiWakeRunResult) -> tuple[runner.JudgeRubricVerdict, ...]:
+        return (
+            runner.JudgeRubricVerdict(
+                res.trace.trace_id,
+                res.trace.case_id,
+                res.trace.order_id,
+                res.arm,
+                res.trace.repeat,
+                "judge-a",
+                0.80,
+                phase=res.phase,
+                judges_usd=1.0,
+            ),
+            runner.JudgeRubricVerdict(
+                res.trace.trace_id,
+                res.trace.case_id,
+                res.trace.order_id,
+                res.arm,
+                res.trace.repeat,
+                "judge-b",
+                0.80,
+                phase=res.phase,
+                judges_usd=1.0,
+            ),
+        )
+
+    rep = runner.execute_pilot_experiment_plan(
+        plan, cases, configs, providers, judge_fn=cheap_judge, system_prompt="sys"
+    )
+    assert rep.stopped_reason is None
+    assert len(rep.baseline_runs) == 2
+    # Baseline runs never share openings
+    assert all(r.provenance.reused_wakes == 0 for r in rep.baseline_runs)
+    # Matched runs: 2 repeats x 2 orders x 4 arms = 16 runs; 8 second-order runs reuse wake 1 ($6 each = $48 saved!)
+    assert len(rep.matched_runs) == 16
+    assert rep.budget_report["shared_opening_savings_usd"] == pytest.approx(8 * 6.0)
+    assert rep.budget_report["spent_baseline_usd"] == pytest.approx(2 * 10.0)
+    assert rep.budget_report["spent_runs_usd"] == pytest.approx(8 * 10.0 + 8 * 4.0)
+    assert rep.budget_report["spent_judges_usd"] == pytest.approx(18 * 2.0)
+    assert rep.budget_report["spent_usd"] == pytest.approx(20.0 + 112.0 + 36.0)
+
+    # Tight budget cap proves baseline + baseline judge spend blocks matched group BEFORE launch
+    tight_plan = runner.build_pilot_experiment_plan(
+        (c1,), configs, order_pairing="counterbalanced_trials", arm_estimates=est, ceiling_usd=50.0
+    )
+    providers_tight: dict[str, runner.ProviderClient] = {}
+    for arm in arms:
+        h, _ = _make_simple_drive_handler(c1, wake1_usd=6.0, wake2_usd=2.0, wake3_usd=2.0)
+        providers_tight[arm] = FakeCoordinatorProvider(f"tight-{arm}", h)
+    # Baseline 2 runs * ($10 run + $2 judges) = $24 spent; matched group 1 needs $48 -> $24+$48=$72 > $50 -> REFUSED!
+    tight_rep = runner.execute_pilot_experiment_plan(
+        tight_plan, cases, configs, providers_tight, judge_fn=cheap_judge, system_prompt="sys"
+    )
+    assert tight_rep.stopped_reason == "budget_ceiling_exceeded"
+    assert len(tight_rep.baseline_runs) == 2
+    assert len(tight_rep.matched_runs) == 0
+    assert len(tight_rep.refused_groups) == 1
+    assert tight_rep.budget_report["spent_usd"] == pytest.approx(24.0)
+
+
+def test_noise_guard_edge_cases_unreported_judge_cost_and_experiment_prompt_parity_gate() -> None:
+    c1 = _make_three_wake_case()
+    cases = {c1.id: c1}
+
+    # 1) Deferred judge charge updates highest_single_run_usd; unreported judge cost blocks next group fail-closed
+    arms_3 = ("astra:medium", "astra:high", "fable:high")
+    supported_configs = {
+        "astra:medium": eval_run.ModelConfig(
+            name="astra-medium", cli="codex", model="gpt-6.3-astra", effort="medium", plugin=True
+        ),
+        "astra:high": eval_run.ModelConfig(
+            name="astra-high", cli="codex", model="gpt-6.3-astra", effort="high", plugin=True
+        ),
+        "fable:high": eval_run.ModelConfig(name="fable-high", cli="claude", model="fable", effort="high", plugin=True),
+    }
+    prod_prompts = runner.resolve_production_prompts_for_arms(supported_configs)
+    est_3 = {arm: runner.GroupArmEstimate(run_usd=10.0, retry_usd=2.0, judge_usd=2.0) for arm in arms_3}
+    plan_3 = runner.build_pilot_experiment_plan(
+        (c1,),
+        supported_configs,
+        arm_estimates=est_3,
+        arm_system_prompts=prod_prompts,
+        check_prompt_parity=True,
+        ceiling_usd=500.0,
+    )
+    assert plan_3.prompt_parity is not None and plan_3.prompt_parity.all_verified is True
+
+    # Unreported judge usage on baseline blocks matched groups when require_judge_cost_reported=True
+    provs_3 = {
+        arm: FakeCoordinatorProvider(
+            f"p3-{arm}", _make_simple_drive_handler(c1, wake1_usd=4.0, wake2_usd=3.0, wake3_usd=3.0)[0]
+        )
+        for arm in arms_3
+    }
+
+    def unreported_judge(res: runner.MultiWakeRunResult) -> tuple[runner.JudgeRubricVerdict, ...]:
+        return (
+            runner.JudgeRubricVerdict(
+                res.trace.trace_id,
+                res.trace.case_id,
+                res.trace.order_id,
+                res.arm,
+                res.trace.repeat,
+                "judge-a",
+                0.80,
+                phase=res.phase,
+                judges_usd=None,
+            ),
+            runner.JudgeRubricVerdict(
+                res.trace.trace_id,
+                res.trace.case_id,
+                res.trace.order_id,
+                res.arm,
+                res.trace.repeat,
+                "judge-b",
+                0.80,
+                phase=res.phase,
+                judges_usd=None,
+            ),
+        )
+
+    unrep_j = runner.execute_pilot_experiment_plan(
+        plan_3,
+        cases,
+        supported_configs,
+        provs_3,
+        judge_fn=unreported_judge,
+        arm_system_prompts=prod_prompts,
+        require_prompt_parity=True,
+        require_judge_cost_reported=True,
+    )
+    assert unrep_j.stopped_reason == "unreported_usage_blocks_launch"
+    assert len(unrep_j.baseline_runs) == 1
+    assert len(unrep_j.matched_runs) == 0
+    assert unrep_j.budget_report["has_unreported_usage"] is True
+    assert unrep_j.budget_report["inferred_spend_usd"] is None
+    assert unrep_j.comparison.status == "incomplete"
+    assert unrep_j.comparison.winner is None
+
+    # 2) Matched judge noise > baseline judge noise still blocks winner within 2x matched judge noise,
+    #    and deferred judge charges roll into highest_single_run_usd ($10 run + $2 judges = $12).
+    provs_3b = {
+        arm: FakeCoordinatorProvider(
+            f"p3b-{arm}", _make_simple_drive_handler(c1, wake1_usd=4.0, wake2_usd=3.0, wake3_usd=3.0)[0]
+        )
+        for arm in arms_3
+    }
+
+    def matched_noisy_judge(res: runner.MultiWakeRunResult) -> tuple[runner.JudgeRubricVerdict, ...]:
+        if res.phase == "baseline":
+            # Tiny baseline judge noise = 0.01
+            return (
+                runner.JudgeRubricVerdict(
+                    res.trace.trace_id,
+                    res.trace.case_id,
+                    res.trace.order_id,
+                    res.arm,
+                    res.trace.repeat,
+                    "judge-a",
+                    0.705,
+                    phase="baseline",
+                    judges_usd=1.0,
+                ),
+                runner.JudgeRubricVerdict(
+                    res.trace.trace_id,
+                    res.trace.case_id,
+                    res.trace.order_id,
+                    res.arm,
+                    res.trace.repeat,
+                    "judge-b",
+                    0.695,
+                    phase="baseline",
+                    judges_usd=1.0,
+                ),
+            )
+        # Large matched judge noise = 0.12 (2x = 0.24) while gap between arms is 0.20 <= 0.24 -> NO WINNER!
+        center = 0.90 if res.arm == "fable:high" else 0.70
+        return (
+            runner.JudgeRubricVerdict(
+                res.trace.trace_id,
+                res.trace.case_id,
+                res.trace.order_id,
+                res.arm,
+                res.trace.repeat,
+                "judge-a",
+                center + 0.06,
+                phase="matched",
+                judges_usd=1.0,
+            ),
+            runner.JudgeRubricVerdict(
+                res.trace.trace_id,
+                res.trace.case_id,
+                res.trace.order_id,
+                res.arm,
+                res.trace.repeat,
+                "judge-b",
+                center - 0.06,
+                phase="matched",
+                judges_usd=1.0,
+            ),
+        )
+
+    rep_mnoise = runner.execute_pilot_experiment_plan(
+        plan_3,
+        cases,
+        supported_configs,
+        provs_3b,
+        judge_fn=matched_noisy_judge,
+        arm_system_prompts=prod_prompts,
+        require_prompt_parity=True,
+        require_judge_cost_reported=True,
+    )
+    assert rep_mnoise.prompt_parity is not None and rep_mnoise.prompt_parity.all_verified is True
+    assert rep_mnoise.budget_report["highest_single_run_usd"] == pytest.approx(12.0)
+    assert rep_mnoise.comparison.winner is None
+    assert rep_mnoise.comparison.status == "undecided"
+    assert all(p.measured_judge_noise == pytest.approx(0.12) for p in rep_mnoise.comparison.pairwise)
+
+    # 3) Including carbon:high (cli='gemini') under require_prompt_parity=True fails closed BEFORE budget reservation
+    configs_4 = _four_arm_configs()
+    est_4 = {arm: runner.GroupArmEstimate(run_usd=10.0) for arm in configs_4}
+    plan_4 = runner.build_pilot_experiment_plan((c1,), configs_4, arm_estimates=est_4, ceiling_usd=500.0)
+    provs_4 = {arm: FakeCoordinatorProvider(f"p4-{arm}", _make_simple_drive_handler(c1)[0]) for arm in configs_4}
+    guard_4 = runner.MatchedGroupBudgetGuard(tuple(configs_4), ceiling_usd=500.0)
+    with pytest.raises(runner.PromptParityError, match="carbon"):
+        runner.execute_pilot_experiment_plan(
+            plan_4,
+            cases,
+            configs_4,
+            provs_4,
+            budget_guard=guard_4,
+            arm_system_prompts=prod_prompts | {"carbon:high": prod_prompts["fable:high"]},
+            require_prompt_parity=True,
+        )
+    assert guard_4.committed_usd == 0.0
