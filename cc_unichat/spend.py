@@ -183,8 +183,8 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
         tokens = dict(was.tokens if not take or raw_tok is None else {k: max(0, v) for k, v in raw_tok.items()})
         if not (paid and (late or event.kind == "run.ended")):
             partial = has_usage(dollars, tokens) and (event.kind == "run.alive" or not cur.open)
-            kind = "partial" if partial else was.usage
-            return state.put(replace(cur, dollars=dollars, tokens=tokens, usage=kind)), effects
+            kind, sid = "partial" if partial else was.usage, cur.session or d.get("session") or was.session
+            return state.put(replace(cur, dollars=dollars, tokens=tokens, usage=kind, session=sid)), effects
         is_scoped, sid = bool(d.get("scoped")), session_of(was, d)
         peers = [r for r in before.of(Run) if sid is not None and r.id != was.id and session_of(r) == sid]
         by_start = all(r.started is not None for r in (was, *peers))
@@ -196,7 +196,8 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
         later_cum = [r for r in peers if order(r) > order(was) and cumulative(r)]
         ear_usd, ear_tok = sum(r.dollars for r in earlier), sum((Counter(r.tokens) for r in earlier), Counter())
         if later_cum:
-            covered = [r for r in peers if order(r) <= order(max(later_cum, key=order))]
+            cut = order(max(later_cum, key=order))
+            covered = [r for r in peers if order(r) <= cut or (not is_scoped and (r.open or r.usage == "partial"))]
             base_usd, base_tok = (was.dollars, dict(was.tokens)) if session_of(was) == sid else (0.0, {})
             cov_usd = base_usd + sum(r.dollars for r in covered)
             cov_tok = sum((Counter(r.tokens) for r in covered), Counter(base_tok))
@@ -208,14 +209,15 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
                     for k, v in tokens.items()
                     if (ex := max(0, (ear_tok[k] + v if is_scoped else v) - cov_tok[k]))
                 }
-        elif not is_scoped and earlier:
+        elif not is_scoped and (sub := [r for r in peers if order(r) < order(was) or r.open or r.usage == "partial"]):
+            sub_usd, sub_tok = sum(r.dollars for r in sub), sum((Counter(r.tokens) for r in sub), Counter())
             if raw_usd is not None:
-                dollars = max(0.0, dollars - ear_usd)
+                dollars = max(0.0, dollars - sub_usd)
             if raw_tok is not None:
-                tokens = {k: max(0, v - ear_tok[k]) for k, v in tokens.items()}
-        kind = "scoped" if is_scoped else "cumulative"
-        extra = {k: getattr(cur, k) or d.get(k) for k in (("model", "session") if late else ())}
-        return state.put(replace(cur, dollars=dollars, tokens=tokens, usage=kind, **extra)), effects
+                tokens = {k: max(0, v - sub_tok[k]) for k, v in tokens.items()}
+        kind, sess = "scoped" if is_scoped else "cumulative", cur.session or d.get("session") or was.session
+        extra = {"model": cur.model or d.get("model")} if late else {}
+        return state.put(replace(cur, dollars=dollars, tokens=tokens, usage=kind, session=sess, **extra)), effects
     if event.kind in ("judge.answered", "post.rewritten") and (calls := d.get("spent")):
         lane = lane_of(state, event.subject)
         for n, call in enumerate(calls):

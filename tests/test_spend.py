@@ -966,3 +966,136 @@ def test_late_usage_randomized_fuzz_invariants_and_replay_parity(tmp_path: Path)
             assert dict(rebuilt[rid].tokens) == dict(st[rid].tokens)
             assert rebuilt[rid].usage == st[rid].usage
         log.db.close()
+
+
+def test_lost_run_late_cumulative_does_not_double_charge_open_resumer_heartbeat(tmp_path: Path) -> None:
+    import json
+    from dataclasses import replace
+
+    from cc_unichat.log import Log, schema
+
+    # codex119553 C1: lost A ($0.30 hb) + open resumer B ($0.50 hb) + A late cumulative $1.40 -> $1.40 (not $1.90).
+    story = Story()
+    lane(story, 1)
+    story("run.ended", "run-2", outcome="ok")
+    story("task", "ask-1", brief="a", role="implement", repo="o/r")
+    a = next(r.id for r in story.state.live(Run) if r.role == "implement")
+    story("run.started", a, host="cursor:bc-c1", stream="/s/1.jsonl")
+    story("run.alive", a, offset=1, dollars=0.3, tokens={"gemini/input": 30})
+    story("run.ended", a, outcome="lost")
+    finished_a = story.state[a].finished
+
+    story("task", "ask-1", brief="b", role="implement", repo="o/r")
+    b = next(r.id for r in story.state.live(Run) if r.role == "implement")
+    story("run.started", b, host="cursor:bc-c1", stream="/s/2.jsonl")
+    story("run.alive", b, offset=1, dollars=0.5, tokens={"gemini/input": 50})
+    assert story.state[b].open
+
+    assert story("run.usage", a, dollars=1.4, tokens={"gemini/input": 140}, session="bc-c1") == []
+    assert not story.state[a].open and story.state[a].outcome == "lost" and story.state[a].finished == finished_a
+    assert story.state[a].dollars == pytest.approx(0.9) and story.state[a].tokens == {"gemini/input": 90}
+    assert story.state[b].open and story.state[b].dollars == pytest.approx(0.5)
+    assert summary(story.state, 0.0)["dollars"] == pytest.approx(1.4)
+
+    # Repeat $9.00 report on settled A changes nothing; B later ending at cumulative $2.00 reconciles cleanly.
+    assert story("run.usage", a, dollars=9.0, tokens={"gemini/input": 900}, session="bc-c1") == []
+    assert summary(story.state, 0.0)["dollars"] == pytest.approx(1.4)
+    story("run.ended", b, outcome="ok", dollars=2.0, tokens={"gemini/input": 200}, session="bc-c1")
+    assert story.state[b].dollars == pytest.approx(1.1) and story.state[b].tokens == {"gemini/input": 110}
+    assert summary(story.state, 0.0)["dollars"] == pytest.approx(2.0)
+
+    # Same C1 accounting when open B carries session on state or via run.alive, and clamping when report < B's hb.
+    for via_alive, report, want_a, want_tot in ((False, 1.4, 0.9, 1.4), (True, 1.4, 0.9, 1.4), (True, 0.4, 0.0, 0.5)):
+        s2 = Story()
+        lane(s2, 1)
+        s2("run.alive", "run-2", offset=1, dollars=0.3, tokens={"opus/input": 30})
+        s2("run.ended", "run-2", outcome="lost")
+        s2("task", "ask-1", brief="resumer")
+        rb = next(r.id for r in s2.state.live(Run) if r.role == "builder")
+        if via_alive:
+            s2("run.alive", rb, offset=1, dollars=0.5, tokens={"opus/input": 50}, session="s-c1")
+        else:
+            s2.state = s2.state.put(replace(s2.state[rb], session="s-c1"))
+            s2("run.alive", rb, offset=1, dollars=0.5, tokens={"opus/input": 50})
+        s2("run.usage", "run-2", dollars=report, tokens={"opus/input": int(round(report * 100))}, session="s-c1")
+        assert s2.state["run-2"].dollars == pytest.approx(want_a)
+        assert s2.state[rb].dollars == pytest.approx(0.5)
+        assert summary(s2.state, 0.0)["dollars"] == pytest.approx(want_tot)
+
+    # Contrast: late SCOPED $1.40 on A while B is open with $0.50 adds A's own $1.40 -> $1.90.
+    s3 = Story()
+    lane(s3, 1)
+    s3("run.ended", "run-2", outcome="ok")
+    s3("task", "ask-1", brief="a", role="implement", repo="o/r")
+    sa = next(r.id for r in s3.state.live(Run) if r.role == "implement")
+    s3("run.started", sa, host="cursor:bc-sc", stream="/s/1.jsonl")
+    s3("run.alive", sa, offset=1, dollars=0.3, tokens={"gemini/input": 30})
+    s3("run.ended", sa, outcome="lost")
+    s3("task", "ask-1", brief="b", role="implement", repo="o/r")
+    sb = next(r.id for r in s3.state.live(Run) if r.role == "implement")
+    s3("run.started", sb, host="cursor:bc-sc", stream="/s/2.jsonl")
+    s3("run.alive", sb, offset=1, dollars=0.5, tokens={"gemini/input": 50})
+    s3("run.usage", sa, dollars=1.4, tokens={"gemini/input": 140}, session="bc-sc", scoped=True)
+    assert s3.state[sa].dollars == pytest.approx(1.4) and s3.state[sb].dollars == pytest.approx(0.5)
+    assert summary(s3.state, 0.0)["dollars"] == pytest.approx(1.9)
+
+    # Three-run chain with later cumulative R2 ($1.00) plus open resumer R3 ($0.50): late R1 cumulative $2.00 -> $2.00.
+    s4 = Story()
+    lane(s4, 1)
+    s4("run.ended", "run-2", outcome="ok")
+    s4("task", "ask-1", brief="r1", role="implement", repo="o/r")
+    r1 = next(r.id for r in s4.state.live(Run) if r.role == "implement")
+    s4("run.started", r1, host="cursor:bc-3", stream="/s/1.jsonl")
+    s4("run.alive", r1, offset=1, dollars=0.3, tokens={"gemini/input": 30})
+    s4("run.ended", r1, outcome="lost")
+    s4("task", "ask-1", brief="r2", role="implement", repo="o/r")
+    r2 = next(r.id for r in s4.state.live(Run) if r.role == "implement")
+    s4("run.started", r2, host="cursor:bc-3", stream="/s/2.jsonl")
+    s4("run.ended", r2, outcome="ok", dollars=1.0, tokens={"gemini/input": 100}, session="bc-3")
+    s4("task", "ask-1", brief="r3", role="implement", repo="o/r")
+    r3 = next(r.id for r in s4.state.live(Run) if r.role == "implement")
+    s4("run.started", r3, host="cursor:bc-3", stream="/s/3.jsonl")
+    s4("run.alive", r3, offset=1, dollars=0.5, tokens={"gemini/input": 50})
+    s4("run.usage", r1, dollars=2.0, tokens={"gemini/input": 200}, session="bc-3")
+    assert s4.state[r1].dollars == pytest.approx(0.8) and s4.state[r2].dollars == pytest.approx(0.7)
+    assert s4.state[r3].dollars == pytest.approx(0.5)
+    assert summary(s4.state, 0.0)["dollars"] == pytest.approx(2.0)
+
+    # Pre-upgrade saved state with open resumer heartbeat (usage=None) + SQLite replay parity.
+    db = tmp_path / "c1-upgrade.db"
+    log = Log(db)
+    st = State()
+    st, _ = log.append(st, 0.0, "owner.said", "C1/1.0", {"text": "work", "channel": "C1"})
+    st, _ = log.append(st, 1.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-1", "channel": "C1"})
+    st, _ = log.append(st, 2.0, "run.ended", "run-2", {"outcome": "ok"})
+    st, _ = log.append(st, 3.0, "task", "ask-1", {"brief": "a", "role": "implement", "repo": "o/r"})
+    ua = next(r.id for r in st.live(Run) if r.role == "implement")
+    st, _ = log.append(st, 4.0, "run.started", ua, {"host": "cursor:bc-up-c1", "stream": "/s/1.jsonl"})
+    st, _ = log.append(st, 5.0, "run.alive", ua, {"offset": 1, "dollars": 0.3, "tokens": {"gemini/input": 30}})
+    st, _ = log.append(st, 6.0, "run.ended", ua, {"outcome": "lost"})
+    st, _ = log.append(st, 7.0, "task", "ask-1", {"brief": "b", "role": "implement", "repo": "o/r"})
+    ub = next(r.id for r in st.live(Run) if r.role == "implement")
+    st, _ = log.append(st, 8.0, "run.started", ub, {"host": "cursor:bc-up-c1", "stream": "/s/2.jsonl"})
+    st, _ = log.append(st, 9.0, "run.alive", ub, {"offset": 1, "dollars": 0.5, "tokens": {"gemini/input": 50}})
+    old_schema = schema()
+    old_schema["Run"].pop("usage", None)
+    log.db.execute("update state set value = ? where key = 'schema'", (json.dumps(old_schema, sort_keys=True),))
+    for rid, raw in log.db.execute("select id, data from subjects where kind = 'Run'").fetchall():
+        d = json.loads(raw)
+        if rid == ub:
+            d.pop("usage", None)
+            log.db.execute("update subjects set data = ? where id = ?", (json.dumps(d), rid))
+    log.db.close()
+
+    upgraded = Log(db)
+    try:
+        st = upgraded.replay(rebuild=False)
+        assert st[ub].open and st[ub].usage is None and st[ub].dollars == pytest.approx(0.5)
+        st, _ = upgraded.append(st, 10.0, "run.usage", ua, {"dollars": 1.4, "tokens": {"gemini/input": 140}})
+        assert st[ua].dollars == pytest.approx(0.9) and st[ub].dollars == pytest.approx(0.5)
+        assert summary(st, 10.0)["dollars"] == pytest.approx(1.4)
+        rebuilt = upgraded.replay(rebuild=True)
+        assert rebuilt[ua].dollars == pytest.approx(0.9) and rebuilt[ub].dollars == pytest.approx(0.5)
+        assert summary(rebuilt, 10.0)["dollars"] == pytest.approx(1.4)
+    finally:
+        upgraded.db.close()
