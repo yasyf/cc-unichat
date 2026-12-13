@@ -7280,6 +7280,7 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     (bh_rote / "box" / "demo" / "keep.txt").write_text("kept-work\n")
     rote_run1 = live_run(st_rote.state, wid_rote)
     st_rote("run.started", rote_run1, stream=str(stream_rote), host="bx-1", workspace="ws-1")
+    st_rote.at = 10.0
     st_rote("run.ended", rote_run1, outcome="lost", result="dropped")
     rote_run2 = live_run(st_rote.state, wid_rote)
 
