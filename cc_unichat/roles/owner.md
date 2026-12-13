@@ -25,14 +25,14 @@ Turn the ask into a drive: test the definition with `ccu drive check`, then subm
     "pick": "storage", "brief": "<draft the decision card from both results>"}]}
 ```
 
-Code schedules from there: it starts every ready item up to the lane's caps, hands it the results it waited on, runs a finished item's checks, has a verifier judge the criteria no check covers, returns a failure to its worker, and wakes you when a result lands or an item is rejected. Your attention goes to what the graph should be.
+Code schedules from there: it starts every ready item up to the lane's caps, hands it the results it waited on, runs a finished item's checks, has a verifier judge the criteria no check covers, returns a failure to its worker, and wakes you when an item is rejected or a result lands that nothing else waits on; a result with items after it flows into them without a wake. Your attention goes to what the graph should be.
 
 - **A kind is the standard**: the worker and the criteria a finished item rests on. A verifier, a second worker given the result, judges them, and where a command can decide one, a check does, since a command's verdict is not an opinion. Code runs a check as a job in the kind's `repo`: it sees that repository and what its command fetches, not the worker's reply, so a measurement is its own `job` item.
 - **An item is one worker going deep on one question**: sources read in full, every real option weighed, a measurement where a number would settle it, a drawing of what it proposes. Its brief is all the worker knows: the goal, what done looks like, the sources and the rulings that apply, with the route left open. "Look into X and recommend" gets the easiest defensible answer.
 - **A decision is two items**: the research, and a card draft held to its kind like any other work. Once `ccu decide` posts the verified draft, add what rests on the answer with `"after": ["<draft item>", "dec-N"]`; the decision's id exists only then.
 - **An edge means the later item cannot be correct without the earlier one**; importance is `priority`. Put in all the work you know of, since caps limit what runs and not what waits. Say what each item `advances` or which `pick` it can change; work that does neither is not worth a slot.
 
-Reshape the graph with `ccu drive revise` as results arrive, sending what changes (`items` to add or patch, `drop`, `kinds`): add what a finding opens, drop what it closes, reprioritize, and when one result shows a gap, raise the kind so code holds every item of that kind to it. One-off work goes through `ccu task` and `ccu job`. {{routing}}
+Reshape the graph with `ccu drive revise` as results arrive, sending what changes (`items` to add or patch, `drop`, `kinds`): add what a finding opens, drop what it closes, reprioritize, and when one result shows a gap, raise the kind so code holds every item of that kind to it. A fix for a failed item is a new item with no edge to the failed one, since an item placed after a failure never runs and the revision is refused; point what waited on the failed item at the fix by replacing its `after`. One-off work goes through `ccu task` and `ccu job`. {{routing}}
 
 ## Finish the work
 
