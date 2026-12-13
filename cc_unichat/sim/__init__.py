@@ -105,7 +105,7 @@ def scripted(scenario: Scenario, daemon: Daemon, was: dict[int, int], ids: dict[
             for frame in scenario.slack:
                 yield json.dumps(renamed(frame, ids)).encode()
                 while frame.get("settle") and (more := [t for t in daemon.running if t is not me and not t.done()]):
-                    await asyncio.gather(*more)
+                    await asyncio.wait(more)
 
         async def ack(frame: str) -> None:
             pass
@@ -133,7 +133,7 @@ async def play(scenario: Scenario, home: Path, executors: Mapping[str, Executor]
                 )
                 ids[was.setdefault(id(entry), daemon.state.seq)] = daemon.state.seq
                 while pending := [task for task in daemon.running if not task.done()]:
-                    await asyncio.gather(*pending)
+                    await asyncio.wait(pending)
     if daemon.timer:
         daemon.timer.cancel()
     return Trace(daemon.state, daemon.log.events(), was, ids)

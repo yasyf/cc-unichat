@@ -275,8 +275,8 @@ class Log:
             self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
         return after, box
 
-    def pending(self) -> Outbox:
-        rows = self.db.execute("select id, kind, data from outbox order by rowid")
+    def pending(self, kind: str = "%") -> Outbox:
+        rows = self.db.execute("select id, kind, data from outbox where kind like ? order by rowid", (kind,))
         return [(id, Effect(kind, json.loads(data))) for id, kind, data in rows]
 
     def drop(self, *ids: str) -> None:
