@@ -27,7 +27,7 @@ from typing import Any, BinaryIO
 
 import httpx
 
-from . import codex, config, context, drive, effects, hosts, reduce, spend
+from . import codex, config, context, effects, hosts, reduce, spend
 from .changes import CHANGE_ID, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
@@ -53,7 +53,6 @@ ROW_FIELDS = tuple("id kind role status outcome title words supersedes head read
 PLUGIN = Path(__file__).with_name("plugin")
 MAC_GIT, GUARD_TIMEOUT = "/usr/bin/git", 10.0
 GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
-VERIFY_RULES = "Verify the artifact strictly against the provided criteria and return only a json:ccu-verdict block."
 Spool = tuple[dict[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None]
 
 
@@ -187,9 +186,14 @@ def projection(state: State, about: str) -> dict[str, Any]:
     ]
     slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
     out |= {"open": rows, "tasks": told, "runs": slim} | ({"caps": lane_caps(state, subject)} if is_lane else {})
-    tries = [r for r in state.of(Run) if r.about == about and r.finished is not None and isinstance(subject, Task)]
+    is_task = isinstance(subject, Task)
+    tries = (
+        [r for r in state.of(Run) if r.about == about and r.finished is not None]
+        if is_task and subject.needs.get("node") != "review"
+        else []
+    )
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
-    ev = hosts.dep_evidence(state, subject) if isinstance(subject, Task) else []
+    ev = hosts.dep_evidence(state, subject) if is_task else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
     if isinstance(subject, Task) and subject.needs.get("node") == "work":
         if crit := subject.needs.get("criteria"):
@@ -276,8 +280,6 @@ def command(
     project_rules: str = "",
     root: bool = True,
     fork: str | None = None,
-    *,
-    isolated: bool = False,
 ) -> tuple[list[str], bytes]:
     from .cli import usage
 
@@ -285,21 +287,17 @@ def command(
         base = command("owner", None, local, model, project_rules, root=root)[0][:-1]
         return [*base, "-c", codex.gate(PROFILES["role"][role]["verbs"]), "--ephemeral", "fork", fork, "-"], b""
     session, profile = PROFILES["session"], PROFILES["role"][role]
-
-    if isolated:
-        rules = VERIFY_RULES
-    else:
-        lead = system(role) if role in ROLES else f"{prefix()}\n\n{told(role)}"
-        lead = f"{lead}\n\n{config.text('roles/running.md')}" if role == "owner" else lead
-        verbs = profile.get("verbs", ["problem", "tell"])
-        lead = f"{lead}\n\n<usage>\n{usage() if role == 'owner' else usage(*verbs)}\n</usage>"
-        rules = "\n\n".join([lead, *filter(None, (*(r.rules() for r in REPOS.values()), project_rules))])
+    lead = system(role) if role in ROLES else f"{prefix()}\n\n{told(role)}"
+    lead = f"{lead}\n\n{config.text('roles/running.md')}" if role == "owner" else lead
+    verbs = profile.get("verbs", ["problem", "tell"])
+    lead = f"{lead}\n\n<usage>\n{usage() if role == 'owner' else usage(*verbs)}\n</usage>"
+    rules = "\n\n".join([lead, *filter(None, (*(r.rules() for r in REPOS.values()), project_rules))])
     if codex.is_codex(picked := profile["model"]):
-        if not isolated and profile.get("plugin"):
+        if profile.get("plugin"):
             skills = "\n\n".join(p.read_text().strip() for p in sorted((PLUGIN / "skills").glob("*/SKILL.md")))
             rules = f"{rules}\n\n{skills}" if skills else rules
-        inst = None if isolated else (codex.instructions_file(p) if (p := profile.get("instructions")) else None)
-        mcp = [] if isolated else [f"mcp_servers.{n}={codex.mcp_server(s)}" for n, s in profile.get("mcp", {}).items()]
+        inst = codex.instructions_file(p) if (p := profile.get("instructions")) else None
+        mcp = [f"mcp_servers.{n}={codex.mcp_server(s)}" for n, s in profile.get("mcp", {}).items()]
         cfg = [*profile.get("codex_config", ()), *mcp]
         return codex.argv(picked, profile["effort"], rules, resume=resume, instructions=inst, config=cfg), b""
     excluded = [str(Path.home() / ".claude" / "CLAUDE.md"), str(HOME / "checkouts/**")]
@@ -310,10 +308,9 @@ def command(
     argv += ["--strict-mcp-config"] if profile.get("strict_mcp", True) else []
     if (role != "owner" or root) and (advisor := (model if model and role == "owner" else profile.get("advisor"))):
         argv += ["--advisor", advisor]
-    argv += ["--plugin-dir", str(PLUGIN)] if not isolated and profile.get("plugin") else []
+    argv += ["--plugin-dir", str(PLUGIN)] if profile.get("plugin") else []
     argv += ["--settings", json.dumps(session["settings"] | extra), *profile.get("args", ())]
-    mcp_cfg = {} if isolated else profile.get("mcp", {})
-    argv += ["--mcp-config", json.dumps({"mcpServers": mcp_cfg}), *(("--resume", resume) * bool(resume))]
+    argv += ["--mcp-config", json.dumps({"mcpServers": profile.get("mcp", {})}), *(("--resume", resume) * bool(resume))]
     return [*session["prelude"], str(len(lead := rules.encode())), *argv], lead
 
 
@@ -366,11 +363,9 @@ async def inherited_env(extra: Mapping[str, str] | None = None, *, verify: bool 
     return env
 
 
-async def environment(run: str, role: str, *, verify: bool = False, isolated: bool = False) -> dict[str, str]:
+async def environment(run: str, role: str, *, verify: bool = False) -> dict[str, str]:
     session, profile = PROFILES["session"], PROFILES["role"][role]
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if codex.is_codex(profile["model"]) else {}
-    if isolated:
-        return await inherited_env(session["env"] | profile.get("env", {}) | extra, verify=verify)
     packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
     repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
     hooks = {
@@ -435,9 +430,6 @@ def prompt(
     notes: Mapping[str, str] | None = None,
 ) -> bytes:
     from .cli import usage
-
-    if isinstance(sub := state.subjects.get(data["about"]), Task) and sub.needs.get("isolated"):
-        return json.dumps(drive.verifier_input(state, sub), default=sorted).encode()
 
     log, run = Log(HOME / "log.db"), state[data["run"]]
     inbox = [s for s in run.inbox[run.read :] if s not in data.get("events", [])]
@@ -626,8 +618,9 @@ async def checkout(id: str, clone: Path, name: str, ref: str | None = None) -> P
     return tree
 
 
-async def checkouts(id: str) -> list[Path]:
-    return [await checkout(id, r.clone, r.name) for r in REPOS.values() if r.clone]
+async def checkouts(id: str, repo_name: str | None = None, ref: str | None = None) -> list[Path]:
+    ordered = sorted((r for r in REPOS.values() if r.clone), key=lambda r: r.name != repo_name)
+    return [await checkout(id, r.clone, r.name, ref if r.name == repo_name else None) for r in ordered]
 
 
 def detach(
@@ -715,14 +708,16 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     bound = lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
     found: tuple[str, dict[str, Any]] | None = None
     try:
-        isolated = isinstance(sub := state.subjects.get(data["about"]), Task) and bool(sub.needs.get("isolated"))
-        project_rules = "" if isolated else (await context.rules_for(bound.context) if bound and bound.context else "")
+        sub = state.subjects.get(data["about"])
+        fresh = isinstance(sub, Task) and sub.needs.get("node") == "review"
+        resuming = not fresh and profile.get("resume", True)
+        project_rules = await context.rules_for(bound.context) if bound and bound.context else ""
         if profile["host"] == CURSOR:
             if not head.get("agent_id"):
                 await remember_secrets()
                 task, client = state[data["about"]], cursor_client()
-                aid = data.get("agent_id") or task.needs.get("agent_id")
-                aid = aid or (warm(state, task.id, time.time(), cursor=True) if profile.get("resume", True) else None)
+                aid = None if fresh else (data.get("agent_id") or task.needs.get("agent_id"))
+                aid = aid or (warm(state, task.id, time.time(), cursor=True) if resuming else None)
                 text, env = prompt(state, data).decode(), None
                 if aid:
                     note = "\n\n".join(filter(None, (worker_rules(data["role"]), text)))
@@ -763,13 +758,10 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             started = {"stream": str(stream), "pid": None, "host": head["host"], "model": head["model"], "read": read}
             return "run.started", data["run"], started
         sprite, step = profile["host"] == "remote", "ccu-" + id.replace(".", "-")
-        local = (
-            {} if sprite else await environment(data["run"], data["role"], verify=not gate.exists(), isolated=isolated)
-        )
-        owner = data["role"] == "owner" and not isolated
-        resuming = not isolated and not sprite and profile.get("resume", True)
+        local = {} if sprite else await environment(data["run"], data["role"], verify=not gate.exists())
+        owner = data["role"] == "owner"
         since = bound.curated if owner and bound else 0.0
-        prior = warm_run(state, data["about"], time.time(), since=since) if resuming else None
+        prior = warm_run(state, data["about"], time.time(), since=since) if resuming and not sprite else None
         resume, events_only, changed = prior.session if prior else None, False, None
         if owner:
             current = projection(state, data["about"])
@@ -786,14 +778,13 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         body = prompt(state, data, resumed=events_only, changed=changed, notes=notes)
         picked, root = bound.model if bound else None, not (bound and bound.parent)
         had_head = bool(head)
-        found = await kept(state, data["about"]) if sprite and not had_head and not isolated else None
+        found = await kept(state, data["about"]) if sprite and not had_head and not fresh else None
         resume = found["session"] if found and not found["step"] else resume
-        fork = None if isolated else (live_session(state[data["fork"]]) if data.get("fork") else None)
-        argv, lead = command(
-            data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork, isolated=isolated
-        )
-        want_trees = not isolated and not sprite and profile.get("checkout") and not gate.exists()
-        trees = await checkouts(id) if want_trees else []
+        fork = live_session(state[data["fork"]]) if data.get("fork") else None
+        argv, lead = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
+        want_trees = not sprite and profile.get("checkout") and not gate.exists()
+        repo_name, ref = (sub.repo, sub.needs.get("ref")) if isinstance(sub, Task) else (None, None)
+        trees = await checkouts(id, repo_name, ref) if want_trees else []
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
@@ -817,8 +808,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
                 await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
                 await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
-            base_env = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
-            extra = {} if isolated else base_env
+            extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
