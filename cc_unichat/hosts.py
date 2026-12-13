@@ -12,12 +12,12 @@ from typing import Any
 import httpx
 
 from . import config
-from .model import Decision, Lane, Run, State, Task
+from .model import Decision, Lane, Release, Run, State, Task
 
 PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
 LOCAL, BOXES = PROFILES["hosts"]["local"], PROFILES["hosts"]["boxes"]
-META, CURSOR, CURSOR_API, JOB, BOX = "lane-meta", "cursor", "https://api.cursor.com", "job", "box"
+META, CURSOR, CURSOR_API, JOB, BOX, RELEASE_TRIES = "lane-meta", "cursor", "https://api.cursor.com", "job", "box", 3
 TERMINAL = frozenset({"FINISHED", "ERROR", "CANCELLED", "EXPIRED", "ARCHIVED"})
 CURSOR_OWNERS = frozenset(o.lower() for o in PROFILES["hosts"].get("cursor_owners", ()))
 CURSOR_ENVS: dict[str, dict[str, str]] = {}
@@ -118,11 +118,35 @@ def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
             return "missing"
 
 
+def stop_followup(state: State, tid: str) -> Task | None:
+    return next((t for t in state.of(Task) if t.needs.get("stop") == tid and (t.open or t.outcome == "ok")), None)
+
+
+def stop_releases(state: State, tid: str) -> list[Release]:
+    sub = state.subjects.get
+    rels = [(x, r) for x in state.live(Release) if isinstance(r := sub(x.id.removeprefix("release-")), Run)]
+    other = {r.workspace for _, r in rels if r.about != tid and r.workspace}
+    wss = {r.workspace for r in (state.of(Run) if other else ()) if r.about == tid and r.released is not True} & other
+    return sorted((x for x, r in rels if r.about == tid or r.workspace in wss), key=lambda r: r.id)
+
+
+def stop_blockers(state: State, tid: str) -> list[str]:
+    seen, cur, out = set(), tid, []
+    while cur and cur not in seen:
+        seen.add(cur)
+        out += [r.id for r in state.live(Run) if r.about == cur and r.role != "judge"]
+        out += [r.id for r in stop_releases(state, cur) if r.tries < RELEASE_TRIES]
+        cur = t.needs.get("stop") if isinstance(t := state.subjects.get(cur), Task) else None
+    return list(dict.fromkeys(out))
+
+
 def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
     w, f, always = [], [], set(task.needs.get("always_after") or ())
     for d in deps(task):
         if (st := dep_state(state, d, always=d in always)) != "ready":
             (w if st == "waiting" else f).append(d)
+    if st := task.needs.get("stop"):
+        w += stop_blockers(state, st)
     return w, f
 
 
