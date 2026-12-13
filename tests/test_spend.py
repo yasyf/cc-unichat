@@ -525,6 +525,59 @@ def test_spend_and_web_share_one_ask_attribution_including_page_rewrites_and_che
     assert rows["run-multi"]["for_title"] == pages.lane_name(state, "lane-a")
 
 
+def test_steered_drive_start_attributes_first_coordinator_wake_only_when_creating_sole_ask() -> None:
+    from cc_unichat.daemon import prepare
+    from cc_unichat.spend import ask_of
+
+    defn = {"deliverable": "Ship drive", "items": [{"id": "a", "worker": "research", "brief": "do it"}]}
+    story = Story()
+    story.at = time.time()
+
+    story("lane.configured", "lane-d", channel="C1")
+    story("cci.record", "cci:ccu", seq=1, to=["lane-d@ccu"], text="start drive")
+    first = story.state["lane-d"].run
+    assert first is not None and story.state[first].asks == frozenset()
+    prepared = prepare(story.state, "drive.started", "lane-d", {"run": first, "drive": defn}, local=True)
+    assert isinstance(prepared, dict)
+    story("drive.started", "lane-d", **prepared)
+    ask_d = prepared["plan"]["ask_id"]
+    story("run.ended", first, outcome="ok", dollars=0.25)
+    assert story.state[first].asks == frozenset({ask_d}) and ask_of(story.state, first) == ask_d
+
+    story("lane.configured", "lane-ext", channel="C2")
+    story("cci.record", "cci:ccu", seq=2, to=["lane-ext@ccu"], text="check")
+    ext = story.state["lane-ext"].run
+    assert ext is not None
+    story("drive.started", "lane-ext", drive=defn)
+    story("run.ended", ext, outcome="ok", dollars=0.10)
+    assert story.state[ext].asks == frozenset() and ask_of(story.state, ext) is None
+
+    story("lane.configured", "lane-busy", channel="C3")
+    story("lane.asked", "lane-busy", text="Existing ask")
+    ask_old = f"ask-{story.state.seq}"
+    owned = story.state["lane-busy"].run
+    assert owned is not None and story.state[owned].asks == frozenset({ask_old})
+    story("drive.started", "lane-busy", run=owned, drive=defn)
+    story("run.ended", owned, outcome="ok", dollars=0.30)
+    assert story.state[owned].asks == frozenset({ask_old}) and ask_of(story.state, owned) == ask_old
+
+    story("lane.configured", "lane-open", channel="C4")
+    story("lane.asked", "lane-open", text="Open ask")
+    story("run.ended", story.state["lane-open"].run, outcome="ok", dollars=0.0)
+    story("cci.record", "cci:ccu", seq=3, to=["lane-open@ccu"], text="also start drive")
+    steered_open = story.state["lane-open"].run
+    assert steered_open is not None and story.state[steered_open].asks == frozenset()
+    story("drive.started", "lane-open", run=steered_open, drive=defn)
+    story("run.ended", steered_open, outcome="ok", dollars=0.15)
+    assert story.state[steered_open].asks == frozenset() and ask_of(story.state, steered_open) is None
+
+    out = summary(story.state, story.at)
+    assert out["dollars"] == pytest.approx(0.80)
+    assert out["by"]["ask"][ask_d] == pytest.approx(0.25)
+    assert out["by"]["ask"][ask_old] == pytest.approx(0.30)
+    assert out["by"]["ask"]["unknown"] == pytest.approx(0.25)
+
+
 def test_lane_worker_caps_count_local_and_remote_task_roles_and_exclude_judge() -> None:
     story = Story()
     story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY, caps=4)
