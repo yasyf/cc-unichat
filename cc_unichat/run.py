@@ -1060,7 +1060,7 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
         if status not in TERMINAL:
             out = {"progress": kw.get("progress") or status}
             return "run.alive", run.id, out | ({"offset": path.stat().st_size} if kw.get("offset") else {})
-    if done := ended_from(run, inspect_stream(path), path):
+    if done := ended_from(run, inspect_stream(path, run.role), path):
         return done
     paid = await cursor_paid(client, head, rid)
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
@@ -1158,7 +1158,8 @@ class Host:
         if await ours(pid, stream):
             out: dict[str, Any] = {"pid": pid} if pid != run.pid else {}
             return "run.alive", run.id, out | ({"progress": info[4]} if info[4] else {})
-        return ended_from(run, inspect_stream(stream), stream) or await self.missing(run, stream, info, id, pid, state)
+        info = inspect_stream(stream, run.role)
+        return ended_from(run, info, stream) or await self.missing(run, stream, info, id, pid, state)
 
     async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
         why = f"lost: local process {pid} is gone" if pid else "lost: local process missing"
@@ -1230,7 +1231,7 @@ class BoxHost(Host):
                 return "run.alive", run.id, {"pid": ap} | step
             box_host, workspace = head["host"], head.get("workspace")
             if not (workspace and any(w.get("name") == workspace for w in await box_workspaces())):
-                return ended_from(run, inspect_stream(stream), stream) or closed(
+                return ended_from(run, inspect_stream(stream, run.role), stream) or closed(
                     stream, run.id, result, why=f"lost: box {box_host} ({workspace or '?'}) is gone"
                 )
             gate.unlink(missing_ok=True)
@@ -1315,8 +1316,8 @@ def host_driver(head: Mapping[str, Any]) -> Host:
 
 @executor("run.follow")
 async def follow(id: str, effect: Effect, state: State) -> Outcome:
-    run, info = state[effect.data["run"]], inspect_stream(path := Path(effect.data["stream"]))
-    return ended_from(run, info, path) or await host_driver(info[0]).follow(
+    run, path = state[effect.data["run"]], Path(effect.data["stream"])
+    return ended_from(run, info := inspect_stream(path, run.role), path) or await host_driver(info[0]).follow(
         run, path, info, effect.data["offset"], state
     )
 
@@ -1339,41 +1340,233 @@ def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
         queue.close()
 
 
-def paid_map(events: Sequence[Mapping[str, Any]]) -> dict[Any, tuple[float, dict[str, int]]]:
-    msgs = (e["message"] for e in events if e.get("type") == "assistant" and e["message"].get("usage"))
-    return {m.get("id"): cost(m) for m in msgs}
+BG_SUBTYPES = frozenset(("task_notification", "task_completed", "background_task_notification"))
+LIVE_TASK = frozenset(("running", "in_progress", "pending", "started"))
+CLEANUP_TOOLS = frozenset(("TaskStop", "KillShell"))
+VERDICT_MARK = "```json:ccu-verdict"
+BULLET = re.compile(r"^\s*(?:[-*+\u2022]\s+|\d+[.)]\s+)")
+BG_WORK = (
+    r"(?:the\s+)?(?:(?:full|background|remaining|other|running|green|passing|final)\s+)?"
+    r"(?:suites?|tests?|ci|builds?|watchers?|checks?|pytest|jobs?|runs?|results?|output|verification|completion|approval|review)"
+)
+CONDITIONAL = re.compile(
+    rf"(?i)(?:^|[.!?]\s+)(?:(?:verdict|decision|recommendation|status|update|updated|revised|final|review)\s*[:\-\u2013\u2014,]?\s+)?"
+    r"(?:(?:provisional|preliminary|tentative|conditional(?:ly)?)\s+"
+    r"(?:approv(?:e|ed|ing|al)|lgtm|ready|verdict|decision|recommendation|pass|reject(?:ed|ing)?)\b"
+    r"|(?:approv\w*|i\s+approve|lgtm|ready\s+to\s+(?:land|merge)|ready\s+for\s+merge|ship\s+it|looks?\s+good)\b"
+    rf"[^.\n!?]*\b(?:pending(?:$|[.,;!\-\u2013\u2014)]|\s+{BG_WORK}\b)"
+    r"|(?:if|once|until|assuming|provided|when)\s+(?:ci|tests?|checks?|builds?|it|they|the\b)|subject\s+to\b|on\s+condition\b)"
+    r"|(?:no\s+(?:blockers?|issues?)(?:\s+found)?|nothing\s+blocking|looks?\s+good)\s+(?:so\s+far|yet)\b"
+    r"|so\s+far\s*,?\s*(?:no\s+(?:blockers?|issues?)|nothing\s+blocking|looks?\s+good)\b"
+    r"|(?:verdict|decision|recommendation|review)\s*(?:[:\-\u2013\u2014]\s*|(?:is|remains?)\s+)"
+    r"(?:pending|tbd|provisional|preliminary|tentative|held|withheld|deferred|on\s+hold|incomplete|open|in\s+progress"
+    r"|not\s+(?:ready|final|done)\b)\b)"
+)
+WAITING = re.compile(
+    rf"(?i)(?:^(?:(?:i(?:'m|\s+am)|we(?:'re|\s+are)|currently|just)\s+(?:still\s+)?(?:waiting|polling)\b"
+    r"|still\s+(?:waiting|polling)\b|holding\s+off\b"
+    r"|not\s+(?:yet\s+)?(?:final(?:ized)?|(?:done|finished|ready)\s+yet)\b"
+    r"|no\s+(?:output|results?|verdict)\s+yet\b"
+    r"|(?:i(?:'ll|\s+will)|will)\s+(?:report|update|confirm|finalize|post|follow\s+up)\b"
+    rf"|waiting\s+(?:until\b|(?:on|for)\s+(?:it|them|{BG_WORK})(?:\s*(?:$|[.,;!\-\u2013\u2014(]|to\s+(?:finish|complete|pass|exit|return|clear|settle)\b|before\b)))"
+    rf"|polling\s+(?:(?:for\s+)?(?:it|them|{BG_WORK})|background\b)(?:\s*(?:$|[.,;!\-\u2013\u2014(]|until\b|for\b))"
+    rf"|{BG_WORK}\s+(?:[a-z0-9_-]+\s+)?(?:(?:is|are|was|were)\s+)?(?:still\s+)?(?:running|in\s+progress|kicked\s+off|pending)\b"
+    rf"|(?:pending|on\s+hold|blocked\s+waiting)\s+(?:(?:on|for|until)\s+)?{BG_WORK}\b"
+    rf"|blocked\s+(?:on|for)\s+{BG_WORK}\b)"
+    r"|(?:[;,\-\u2013\u2014]\s*)(?:(?:still\s+)?waiting(?:\s+(?:on|for|until)\b|\s*[.!)]?$)"
+    r"|(?:i(?:'ll|\s+will)|will)\s+(?:report|update|confirm|finalize)\b[^.\n]*\b(?:when|once|after|until)\b))"
+)
+VERDICT = re.compile(
+    r"(?i)^(?:(?:actually|correction|update|updated|revised|final|review)\s*[:,]?\s+)?"
+    r"(?:(?:approv(?:e|ed|ing)|i\s+approve|lgtm|ready\s+to\s+(?:land|merge)|ready\s+for\s+merge|ship\s+it"
+    r"|looks?\s+good\s+to\s+(?:land|merge)|(?:no|zero)\s+blockers|pass(?:ed)?"
+    r"|reject(?:ed|ing)?|i(?:'m|\s+am)?\s+reject(?:ing)?|i\s+reject|not\s+ready|blocked"
+    r"|(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+|a)\s+blockers?"
+    r"|changes\s+requested|request\s+changes|do\s+not\s+(?:merge|land)|fail(?:ed)?)(?:$|[.:!,\-\u2013\u2014\s])"
+    r"|(?:verdict|decision|recommendation)\s*[:\-\u2013\u2014]|(?:(?:\w+\s+)?(?:findings|blockers?))\s*[:\-\u2013\u2014])"
+)
+STANDS = re.compile(
+    r"(?i)\b(?:(?:verdict|review|findings?|reject(?:ion)?|approv(?:al|e)|blockers?|assessment|above)\s+"
+    r"(?:above\s+)?(?:still\s+)?(?:stands?|remains?\s+(?:unchanged|the\s+same)|is\s+unchanged)"
+    r"|(?:verdict|findings?|review)\s*[:\-\u2013\u2014]\s*unchanged)\b"
+)
+
+
+def _bare_verdict_json(body: str) -> bool:
+    s = body.strip()
+    return s.startswith("{") and s.endswith("}") and "verdict" in parse_json(s)
+
+
+def _has_ccu_verdict(body: str) -> bool:
+    return VERDICT_MARK in body or _bare_verdict_json(body)
+
+
+def _review_lines(body: str) -> list[str]:
+    raw = [ln for ln in body.splitlines() if ln.strip()]
+    top = [ln for ln in raw if not BULLET.match(ln)]
+    return [ln.lstrip(" \t#*>`_~-").replace("*", "").replace("_", "").strip() for ln in (top or raw)]
+
+
+def _is_provisional(body: str) -> bool:
+    if _has_ccu_verdict(body):
+        return False
+    return any(CONDITIONAL.search(ln) or WAITING.search(ln) for ln in _review_lines(body))
+
+
+def _is_verdict(body: str) -> bool:
+    if _has_ccu_verdict(body):
+        return True
+    if _is_provisional(body) or STANDS.search(body):
+        return False
+    return any(VERDICT.match(ln) and not ln.endswith("?") for ln in _review_lines(body))
+
+
+def _bg_user(e: Mapping[str, Any]) -> bool:
+    c = None if e.get("isMeta") or not isinstance(m := e.get("message"), Mapping) else m.get("content")
+    ok_l = isinstance(c, list) and all(isinstance(b, Mapping) and b.get("type") == "text" for b in c)
+    raw = [c] if isinstance(c, str) else [b.get("text") for b in c] if ok_l else ()
+    ts = [t for s in raw if isinstance(s, str) and (t := s.lstrip())]
+    bg = [
+        (t.startswith(("<task-notification>", "<task-notification ")) and "</task-notification>" in t)
+        or (t.startswith(("<system_notification>", "<system_notification ")) and "</system_notification>" in t)
+        for t in ts
+    ]
+    return any(bg) and all(ok or t.startswith("<system-reminder>") for ok, t in zip(bg, ts))
+
+
+def _is_tool_result_user(e: Mapping[str, Any]) -> bool:
+    c = (e.get("message") or {}).get("content") if not e.get("isMeta") else None
+    return isinstance(c, list) and any(isinstance(b, Mapping) and b.get("type") == "tool_result" for b in c)
+
+
+class ResultCollector:
+    def __init__(self, role: str | None = None) -> None:
+        self.role, self.ok, self.seq, self.last, self.exit_code = role, role == "review", 0, None, 0
+        self.active: list[Any] | None = None
+        self.saved: str | None = None
+        self.saved_verdict: str | None = None
+        self.paid: dict[Any, tuple[float, dict[str, int]]] = {}
+        self.tr = codex.Translator()
+
+    def _close(self) -> None:
+        row, self.active = self.active, None
+        if row and row[2] and not row[1] and row[3]:
+            body = "\n\n".join(row[3].values())
+            if _has_ccu_verdict(body):
+                self.saved = self.saved_verdict = body
+            elif not _is_provisional(body) and (not self.saved or _is_verdict(body)):
+                self.saved = body
+
+    def feed(self, raw: bytes | Mapping[str, Any]) -> Mapping[str, Any]:
+        ev = self.tr.translate(parse_json(raw)) if isinstance(raw, bytes) else raw
+        self.seq, kind = self.seq + 1, ev.get("type")
+        if kind == "assistant" and isinstance(m := ev.get("message"), Mapping) and m.get("usage"):
+            self.paid[m.get("id")] = cost(m)
+        if kind == "ccu.start":
+            claude = ev.get("driver") not in (CURSOR, BOX) and not codex.is_codex(ev.get("model") or "")
+            self.ok = self.role == "review" and claude
+        elif kind == "thread.started":
+            self.ok = False
+        elif kind == "ccu.exit":
+            self.exit_code = ev.get("code")
+        elif kind == "result":
+            self.last = ev
+            self._close()
+            ok = self.ok and ev.get("subtype") == "success" and not ev.get("is_error") and "exit" not in ev
+            if ok and isinstance(r := ev.get("result"), str) and (clean := r.strip()):
+                self.active = [None, 0, False, {"": clean}]
+        elif self.ok and not (ev.get("parent_tool_use_id") or ev.get("isSidechain")):
+            if kind == "assistant" and not ev.get("isMeta") and isinstance(m := ev.get("message"), Mapping):
+                mid = (0, x) if isinstance(x := m.get("id"), str) and x else (1, self.seq)
+                if not self.active or self.active[0] != mid:
+                    self._close()
+                    self.active = [mid, 0, False, {}]
+                row, c = self.active, m.get("content")
+                if m.get("stop_reason") not in (None, "end_turn"):
+                    row[1], row[3] = 2, {}
+                bs = [{"type": "text", "text": c}] if isinstance(c, str) else c if isinstance(c, list) else ()
+                for b in (b for b in bs if isinstance(b, Mapping)):
+                    if isinstance(bt := b.get("type"), str) and bt.endswith(("tool_use", "_tool_result")):
+                        row[1], row[3] = 2 if bt == "tool_use" or row[1] == 2 else int(bt.endswith("_tool_use")), {}
+                        if bt == "tool_use" and b.get("name") not in CLEANUP_TOOLS:
+                            self.saved = None
+                    elif bt == "text" and row[1] == 0 and isinstance(s := b.get("text"), str) and (t := s.strip()):
+                        row[3].setdefault(" ".join(t.split()), t)
+            elif kind == "system" and self.active:
+                if ev.get("subtype") in BG_SUBTYPES and ev.get("status") not in LIVE_TASK:
+                    self.active[2] = True
+                elif ev.get("subtype") == "hook_response" and ev.get("hook_event") in ("Stop", "SubagentStop"):
+                    bad = ev.get("exit_code") not in (None, 0) or ev.get("outcome") not in (None, "success")
+                    if bad or ev.get("decision") == "block":
+                        self.active = None
+            elif kind == "user":
+                if _bg_user(ev):
+                    if self.active:
+                        self.active[2] = True
+                elif _is_tool_result_user(ev):
+                    self.active = None
+                else:
+                    self.active = None
+                    if not ev.get("isMeta"):
+                        self.saved = self.saved_verdict = None
+        return ev
+
+    def finish(self) -> Mapping[str, Any] | None:
+        ok = (r := self.last) and r.get("subtype") == "success" and not r.get("is_error") and "exit" not in r
+        cand = self.saved or self.saved_verdict
+        if not (self.ok and self.exit_code == 0 and cand and ok):
+            return r
+        raw = r.get("result")
+        clean = raw.strip() if isinstance(raw, str) else ""
+        if clean and (_is_verdict(clean) or " ".join(clean.split()) == " ".join(cand.split())):
+            return r
+        merged = cand if not clean or _bare_verdict_json(cand) else f"{cand}\n\n{clean}"
+        return dict(r) | {"result": merged}
+
+
+def stream_result(events: Sequence[Mapping[str, Any]], *, role: str | None = None) -> Mapping[str, Any] | None:
+    collector = ResultCollector(role)
+    for event in events:
+        collector.feed(event)
+    return collector.finish()
 
 
 async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Awaitable[None]]) -> Outcome:
-    loop, progress, held = asyncio.get_running_loop(), None, b""
-    since, start, tr = loop.time(), offset, codex.Translator()
+    loop, progress, held, got_res = asyncio.get_running_loop(), None, b"", False
+    since, results = loop.time(), ResultCollector(run.role)
+
+    def ended(ev: Mapping[str, Any], pos: int) -> Outcome:
+        res = results.finish()
+        out = ending(res, ev["code"], pos, ev.get("why"), Path(spool.name))
+        return "run.ended", run.id, out | ({"context": spent(results.paid)["context"]} if res and results.paid else {})
+
     spool.seek(0)
-    prior = [tr.translate(parse_json(line)) for line in spool.read(offset).splitlines()]
-    result, paid = next((e for e in reversed(prior) if e.get("type") == "result"), None), paid_map(prior)
+    while (off := spool.tell()) < offset and (line := spool.readline(offset - off)):
+        if not line.endswith(b"\n"):
+            held = line
+            break
+        ev = results.feed(line)
+        if ev.get("type") == "ccu.exit":
+            return ended(ev, off + len(line))
+        got_res = ev.get("type") == "result"
+    offset = start = spool.tell() - len(held)
     while True:
-        *lines, held = (held + spool.read()).split(b"\n")
-        for line in lines:
-            offset += len(line) + 1
-            event = tr.translate(parse_json(line))
-            if event.get("type") == "assistant" and event["message"].get("usage"):
-                paid[event["message"].get("id")] = cost(event["message"])
-            match event.get("type"):
-                case "result":
-                    result = event
-                case "ccu.exit":
-                    out = ending(result, event["code"], offset, event.get("why"), Path(spool.name))
-                    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
-                case _:
-                    progress = summary(event) or progress
+        while chunk := spool.read(65536):
+            *lines, held = (held + chunk).split(b"\n")
+            for line in lines:
+                offset += len(line) + 1
+                if (ev := results.feed(line)).get("type") == "ccu.exit":
+                    return ended(ev, offset)
+                progress, got_res = summary(ev) or progress, ev.get("type") == "result"
         window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
-        due = None if result or offset == start else since + window - loop.time()
+        due = None if got_res or offset == start else since + window - loop.time()
         try:
             if due is not None and due <= 0:
                 raise TimeoutError
             await asyncio.wait_for(wake(), due)
         except TimeoutError:
             step = {"progress": progress} if progress and progress != run.progress else {}
-            return "run.alive", run.id, {"offset": offset, **spent(paid)} | step
+            return "run.alive", run.id, {"offset": offset, **spent(results.paid)} | step
 
 
 @executor("host.release")
@@ -1401,21 +1594,20 @@ def living(pid: int | None) -> bool:
             return False
 
 
-def inspect_stream(stream: Path) -> Spool:
+def inspect_stream(stream: Path, role: str | None = None) -> Spool:
     if not stream.is_file():
         return {}, 0, None, None, None, {}, 0, None
-    raw = stream.read_bytes()
-    first, sep, _ = raw.partition(b"\n")
-    head, skip = (parse_json(first), len(first) + 1) if sep else ({}, len(raw))
-    tr = codex.Translator(head.get("model") or "")
-    events = [tr.translate(parse_json(line)) for line in raw.splitlines()]
-    rev = list(reversed(events))
-    result = next((e for e in rev if e.get("type") == "result"), None)
-    exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
-    paid = paid_map(events)
-    progress = next((s for s in map(summary, rev) if s), None)
-    last_id = next((e["event_id"] for e in rev if e.get("event_id")), None)
-    return head, skip, result, exited, progress, paid, len(raw), last_id
+    head, skip, size, exited, progress, last_id, results = {}, 0, 0, None, None, None, ResultCollector(role)
+    with stream.open("rb") as fh:
+        for line in fh:
+            if not size:
+                head, skip = (parse_json(line), len(line)) if line.endswith(b"\n") else ({}, len(line))
+                if m := head.get("model"):
+                    results.tr.model = str(m)
+            size, event = size + len(line), results.feed(line)
+            exited = event if event.get("type") == "ccu.exit" else exited
+            progress, last_id = summary(event) or progress, event.get("event_id") or last_id
+    return head, skip, results.finish(), exited, progress, results.paid, size, last_id
 
 
 @executor("run.stop")
@@ -1424,7 +1616,7 @@ async def stop(id: str, effect: Effect, state: State) -> Outcome:
     extra = reduce.stopped_outcome(state, run) or {"result": "stopped: no heartbeat through its checks"}
     if not run.stream:
         return "run.ended", run.id, {"outcome": "lost", **extra}
-    stream, (head, _, found, *_) = (p := Path(run.stream)), inspect_stream(p)
+    stream, (head, _, found, *_) = (p := Path(run.stream)), inspect_stream(p, run.role)
     paid = await host_driver(head).stop(run, stream, head, state) or found
     kind, subject, data = closed(stream, run.id, paid, why=extra["result"])
     return kind, subject, {**data, **extra}
@@ -1450,5 +1642,5 @@ async def check(id: str, effect: Effect, state: State) -> Outcome:
     run: Run = state[effect.data["run"]]
     if not run.stream:
         return "run.ended", run.id, {"outcome": "lost", "result": "lost: run has no stream"}
-    info = inspect_stream(stream := Path(run.stream))
+    info = inspect_stream(stream := Path(run.stream), run.role)
     return ended_from(run, info, stream) or await host_driver(info[0]).probe(run, stream, info, id, state)
