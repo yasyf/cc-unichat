@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import io
 import json
 import math
@@ -6417,34 +6418,56 @@ def synthetic_stray_cmd(pid_file: Path, *, spam: bool = False) -> str:
     return f"{py} -c {shlex.quote(body)}"
 
 
+def assert_private_sidecars(stream: Path) -> None:
+    for sidecar in (stream, stream.with_suffix(".in"), stream.with_suffix(".log"), stream.with_suffix(".pid")):
+        assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600, sidecar.name
+
+
+async def run_local_job(eid: str, cmd: str, *, timeout: float = 4.0) -> tuple[Outcome, Path, float]:
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+    ask = Ask(id="ask-1", wait=OWNER, words="stray pipe", source="C1/1", lane="lane-a")
+    tid, rid = f"task-{eid}", f"run-{eid}"
+    task = Task(
+        id=tid,
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief=eid,
+        role=run.JOB,
+        needs={"command": cmd, "host": "local"},
+    )
+    job_run = Run(id=rid, wait=OWNER, about=tid, lane="lane-a", role=run.JOB)
+    state = State().put(lane, ask, task, job_run)
+    eff = Effect("run.start", {"run": rid, "about": tid, "role": run.JOB, "lane": "lane-a"})
+    t0 = time.monotonic()
+    with permissive_umask():
+        sk, _, sd = await run.start(eid, eff, state)
+    assert sk == "run.started" and sd["host"] == "local"
+    live = replace(job_run, stream=sd["stream"], pid=sd["pid"], host="local")
+    outcome = await follow_ended(f"{eid}.f", live, state, timeout=timeout)
+    return outcome, Path(sd["stream"]), time.monotonic() - t0
+
+
+def synthetic_boundary_payload(full_lines: int, tail_len: int = 52) -> tuple[bytes, list[str]]:
+    lines: list[str] = []
+    for i in range(full_lines):
+        if i == 712:
+            body = "a" * 24 + "\U00010348" + "b" * 56
+        elif i == 1424:
+            body = "a" * 55 + "\u2014" + "b" * 26
+        elif i == 2849:
+            body = "a" * 28 + "\u00e9" + "b" * 54
+        else:
+            body = "x" * 84
+        lines.append(f"L{i:05d}-{body}")
+    tail = f"L{full_lines:05d}-" + "z" * (tail_len - 7)
+    raw = ("\n".join(lines) + "\n" + tail).encode("utf-8")
+    return raw, [*lines, tail]
+
+
 async def test_local_job_finishes_without_waiting_on_stray_child_holding_output_pipe(
     fakes: Path, tmp_path: Path
 ) -> None:
-    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
-    ask = Ask(id="ask-1", wait=OWNER, words="stray pipe", source="C1/1", lane="lane-a")
-
-    async def run_local_job(eid: str, cmd: str) -> tuple[Outcome, Path, float]:
-        tid, rid = f"task-{eid}", f"run-{eid}"
-        task = Task(
-            id=tid,
-            wait=OWNER,
-            ask="ask-1",
-            lane="lane-a",
-            brief=eid,
-            role=run.JOB,
-            needs={"command": cmd, "host": "local"},
-        )
-        job_run = Run(id=rid, wait=OWNER, about=tid, lane="lane-a", role=run.JOB)
-        state = State().put(lane, ask, task, job_run)
-        eff = Effect("run.start", {"run": rid, "about": tid, "role": run.JOB, "lane": "lane-a"})
-        t0 = time.monotonic()
-        with permissive_umask():
-            sk, _, sd = await run.start(eid, eff, state)
-        assert sk == "run.started" and sd["host"] == "local"
-        live = replace(job_run, stream=sd["stream"], pid=sd["pid"], host="local")
-        outcome = await follow_ended(f"{eid}.f", live, state, timeout=4.0)
-        return outcome, Path(sd["stream"]), time.monotonic() - t0
-
     # 1. Subshell killed by trap leaves an orphaned child inheriting stdout/stderr (exit 0 + partial final line).
     orphan_pid = tmp_path / "orphan.pid"
     orphan_cmd = (
@@ -6704,3 +6727,170 @@ async def test_local_check_job_preserves_ccu_result_handoff_and_cleanup_with_str
     finally:
         await cleanup_pid(stray_pid)
     assert not run.living(run.read_pid(stray_pid))
+
+
+@pytest.mark.skipif(not hasattr(fcntl, "F_SETPIPE_SZ"), reason="Linux pipe resizing via F_SETPIPE_SZ")
+async def test_local_job_drains_enlarged_linux_pipe_with_and_without_silent_child(fakes: Path, tmp_path: Path) -> None:
+    raw, expected = synthetic_boundary_payload(11397, 52)
+    assert len(raw) == 1024 * 1024 and len(expected) == 11398
+    payload = tmp_path / "enlarged.bin"
+    payload.write_bytes(raw)
+    py = shlex.quote(sys.executable)
+
+    def burst_cmd(exit_code: int) -> str:
+        body = (
+            "import fcntl, os, pathlib; "
+            f"data = pathlib.Path({str(payload)!r}).read_bytes(); "
+            "fcntl.fcntl(1, fcntl.F_SETPIPE_SZ, 1024 * 1024); "
+            "assert fcntl.fcntl(1, fcntl.F_GETPIPE_SZ) >= 1024 * 1024; "
+            "v = memoryview(data); "
+            "exec('while v: v = v[os.write(1, v):]'); "
+            f"os._exit({exit_code})"
+        )
+        return f"{py} -c {shlex.quote(body)}"
+
+    # 1. Enlarged 1 MiB pipe without a silent child drains all 11,398 lines, split UTF-8, and exit 0.
+    (ok_k, _, ok_d), ok_stream, ok_elapsed = await run_local_job("jp-1m-plain", burst_cmd(0), timeout=8.0)
+    assert ok_k == "run.ended" and ok_d["outcome"] == "ok" and ok_elapsed < 8.0
+    assert ok_d["result"].endswith(expected[-1]) and len(ok_d["result"]) == 32000 and "\ufffd" not in ok_d["result"]
+    ok_events = [json.loads(line) for line in ok_stream.read_text().splitlines()]
+    ok_outs = [e["text"] for e in ok_events if e.get("type") == "job.out"]
+    ok_results = [e for e in ok_events if e.get("type") == "result"]
+    ok_exits = [e for e in ok_events if e.get("type") == "ccu.exit"]
+    assert ok_outs == expected
+    assert len(ok_results) == 1 and ok_results[0]["exit"] == 0 and not ok_results[0]["is_error"]
+    assert len(ok_exits) == 1 and ok_exits[0]["code"] == 0
+    assert_private_sidecars(ok_stream)
+
+    # 2. Enlarged 1 MiB pipe with a silent child holding stdout drains all 11,398 lines and preserves exit 7.
+    silent_pid = tmp_path / "enlarged-silent.pid"
+    silent_cmd = (
+        f"{synthetic_stray_cmd(silent_pid)} & while [ ! -s {shlex.quote(str(silent_pid))} ]; do :; done; {burst_cmd(7)}"
+    )
+    try:
+        (sk, _, sd), s_stream, s_elapsed = await run_local_job("jp-1m-silent", silent_cmd, timeout=8.0)
+        assert sk == "run.ended" and sd["outcome"] == "failed" and s_elapsed < 8.0
+        assert sd["result"].endswith(expected[-1]) and len(sd["result"]) == 32000 and "\ufffd" not in sd["result"]
+        s_events = [json.loads(line) for line in s_stream.read_text().splitlines()]
+        s_outs = [e["text"] for e in s_events if e.get("type") == "job.out"]
+        s_results = [e for e in s_events if e.get("type") == "result"]
+        s_exits = [e for e in s_events if e.get("type") == "ccu.exit"]
+        assert s_outs == expected
+        assert len(s_results) == 1 and s_results[0]["exit"] == 7 and s_results[0]["is_error"]
+        assert len(s_exits) == 1 and s_exits[0]["code"] == 7
+        assert_private_sidecars(s_stream)
+        assert (pid := run.read_pid(silent_pid)) is not None and run.living(pid)
+    finally:
+        await cleanup_pid(silent_pid)
+    assert not run.living(run.read_pid(silent_pid))
+
+    # 3. Continuous writer on an enlarged 1 MiB pipe remains bounded and exits on SIGPIPE.
+    spam_pid = tmp_path / "enlarged-spam.pid"
+    enlarge = f"{py} -c {shlex.quote('import fcntl; fcntl.fcntl(1, fcntl.F_SETPIPE_SZ, 1024 * 1024)')}"
+    spam_cmd = (
+        f"{enlarge}; echo enlarged-shell-done; "
+        f"{synthetic_stray_cmd(spam_pid, spam=True)} & "
+        f"while [ ! -s {shlex.quote(str(spam_pid))} ]; do :; done; "
+        "exit 0"
+    )
+    try:
+        (wk, _, wd), w_stream, w_elapsed = await run_local_job("jp-1m-spam", spam_cmd, timeout=8.0)
+        assert wk == "run.ended" and wd["outcome"] == "ok" and w_elapsed < 8.0
+        w_events = [json.loads(line) for line in w_stream.read_text().splitlines()]
+        w_results = [e for e in w_events if e.get("type") == "result"]
+        w_exits = [e for e in w_events if e.get("type") == "ccu.exit"]
+        assert len(w_results) == 1 and w_results[0]["exit"] == 0 and not w_results[0]["is_error"]
+        assert len(w_exits) == 1 and w_exits[0]["code"] == 0
+        assert any(e.get("type") == "job.out" and e.get("text") == "enlarged-shell-done" for e in w_events)
+        assert_private_sidecars(w_stream)
+        await until_true(lambda: not run.living(run.read_pid(spam_pid)))
+    finally:
+        await cleanup_pid(spam_pid)
+    assert not run.living(run.read_pid(spam_pid))
+
+
+async def test_local_job_preserves_split_utf8_exit_status_and_fallback_drain_bound(fakes: Path, tmp_path: Path) -> None:
+    raw, expected = synthetic_boundary_payload(1500, 32)
+    payload = tmp_path / "utf8.bin"
+    payload.write_bytes(raw)
+    py = shlex.quote(sys.executable)
+
+    # 1. Cross-platform split UTF-8 across 64 KiB/128 KiB read boundaries with a silent child and exit 5.
+    utf8_pid = tmp_path / "utf8.pid"
+    write_utf8 = f"{py} -c " + shlex.quote(
+        f"import os, pathlib; data = pathlib.Path({str(payload)!r}).read_bytes(); "
+        "v = memoryview(data); exec('while v: v = v[os.write(1, v):]'); os._exit(5)"
+    )
+    utf8_cmd = (
+        f"{synthetic_stray_cmd(utf8_pid)} & while [ ! -s {shlex.quote(str(utf8_pid))} ]; do :; done; {write_utf8}"
+    )
+    try:
+        (uk, _, ud), u_stream, u_elapsed = await run_local_job("jp-utf8", utf8_cmd, timeout=6.0)
+        assert uk == "run.ended" and ud["outcome"] == "failed" and u_elapsed < 6.0
+        assert ud["result"].endswith(expected[-1]) and len(ud["result"]) == 32000 and "\ufffd" not in ud["result"]
+        u_events = [json.loads(line) for line in u_stream.read_text().splitlines()]
+        u_outs = [e["text"] for e in u_events if e.get("type") == "job.out"]
+        u_results = [e for e in u_events if e.get("type") == "result"]
+        u_exits = [e for e in u_events if e.get("type") == "ccu.exit"]
+        assert u_outs == expected
+        assert len(u_results) == 1 and u_results[0]["exit"] == 5 and u_results[0]["is_error"]
+        assert len(u_exits) == 1 and u_exits[0]["code"] == 5
+        assert_private_sidecars(u_stream)
+    finally:
+        await cleanup_pid(utf8_pid)
+    assert not run.living(run.read_pid(utf8_pid))
+
+    # 2. Mac fallback (no fcntl.F_GETPIPE_SZ -> bound 2) preserves silent-child exit 9 and bounds spammer.
+    harness = (
+        "import sys, types; "
+        "sys.modules['fcntl'] = types.SimpleNamespace(); "
+        "code = sys.argv[1]; sys.argv = ['<job>', *sys.argv[2:]]; "
+        "exec(compile(code, '<job>', 'exec'), {'__name__': '__main__'})"
+    )
+
+    fb_pid = tmp_path / "fb-silent.pid"
+    fb_cmd = (
+        "echo fallback-line; "
+        f"{synthetic_stray_cmd(fb_pid)} & "
+        f"while [ ! -s {shlex.quote(str(fb_pid))} ]; do :; done; "
+        "printf 'fallback-tail'; exit 9"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", harness, run.JOB_PY, fb_cmd],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert proc.returncode == 9
+        fb_events = [json.loads(line) for line in proc.stdout.splitlines()]
+        assert [e["text"] for e in fb_events if e.get("type") == "job.out"] == ["fallback-line", "fallback-tail"]
+        fb_results = [e for e in fb_events if e.get("type") == "result"]
+        assert len(fb_results) == 1 and fb_results[0]["exit"] == 9 and fb_results[0]["is_error"]
+    finally:
+        await cleanup_pid(fb_pid)
+    assert not run.living(run.read_pid(fb_pid))
+
+    fb_spam_pid = tmp_path / "fb-spam.pid"
+    fb_spam_cmd = (
+        "echo fallback-done; "
+        f"{synthetic_stray_cmd(fb_spam_pid, spam=True)} & "
+        f"while [ ! -s {shlex.quote(str(fb_spam_pid))} ]; do :; done; "
+        "exit 0"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", harness, run.JOB_PY, fb_spam_cmd],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert proc.returncode == 0
+        sp_events = [json.loads(line) for line in proc.stdout.splitlines()]
+        sp_results = [e for e in sp_events if e.get("type") == "result"]
+        assert len(sp_results) == 1 and sp_results[0]["exit"] == 0 and not sp_results[0]["is_error"]
+        assert any(e.get("type") == "job.out" and e.get("text") == "fallback-done" for e in sp_events)
+        await until_true(lambda: not run.living(run.read_pid(fb_spam_pid)))
+    finally:
+        await cleanup_pid(fb_spam_pid)
+    assert not run.living(run.read_pid(fb_spam_pid))

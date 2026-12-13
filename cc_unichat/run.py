@@ -468,7 +468,7 @@ def prompt(
 
 
 JOB_PY = (
-    "import codecs, contextlib, io, json, os, select, signal, subprocess, sys, tempfile\n"
+    "import codecs, contextlib, fcntl, io, json, os, select, signal, subprocess, sys, tempfile\n"
     "p, wr, ww, kw = None, -1, -1, dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n"
     "def emit(c, **d): sys.exit(print(json.dumps({'type': 'result', 'exit': c, **d}), flush=True) or c)\n"
     "signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))\n"
@@ -508,7 +508,8 @@ JOB_PY = (
     "        while (b := rd(fd)) != b'':\n"
     "            if b: put(b)\n"
     "            if (code := p.poll()) is not None:\n"
-    "                for _ in range(2):\n"
+    "                op = getattr(fcntl, 'F_GETPIPE_SZ', None)\n"
+    "                for _ in range((fcntl.fcntl(fd, op) + 65535) // 65536 + 1 if op is not None else 2):\n"
     "                    if not (b := rd(fd)): break\n"
     "                    put(b)\n"
     "                break\n"
