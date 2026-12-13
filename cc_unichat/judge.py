@@ -23,9 +23,9 @@ from . import config, context, hosts, spend
 from .changes import Approval, Change
 from .doc import Doc, clean_title, title_rules, usable_title
 from .effects import Outcome, executor, wait
-from .model import OWNER, Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, dashboard, until
-from .pages import Page, answered_card, option_labels, page_title, run_titled
-from .reduce import AFTER, MAIN, Result, on, owning, unanswered
+from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, dashboard, until
+from .pages import Page, answered_card, option_labels, page_title, run_titled, stale
+from .reduce import AFTER, MAIN, Result, lane_stopped, on, owning, unanswered
 from .speak import flat, problems
 
 MODEL, JEV_DOLLARS_PER_TOKEN = "jev-1.14.0", 0.042 / 1_000_000
@@ -508,8 +508,23 @@ def titled(state: State, event: Event) -> Result:
     return state, []
 
 
+def skip_rewrite(state: State, effect: Effect) -> bool:
+    if effect.kind != "rewrite":
+        return False
+    if isinstance(sub := state.subjects.get(effect.data["post"]), Page):
+        return stale(state, effect)
+    if not isinstance(sub, Post) or sub.gone or sub.folded:
+        return True
+    closing = {q.about for q in state.live(Post) if q.done and not (q.ref or q.folded or q.gone)}
+    if (lane := spend.lane_of(state, sub.id)) is not None:
+        return lane_stopped(state, lane) or not any(a.lane == lane and a.id not in closing for a in state.live(Ask))
+    return not ((ask := owning(state, sub.about)) is not None and ask.open and ask.id not in closing)
+
+
 @executor("rewrite")
 async def rewrite(id: str, effect: Effect, state: State) -> Outcome | None:
+    if skip_rewrite(state, effect):
+        return None
     pid, doc, c, r = effect.data["post"], effect.data["doc"], (s := config.settings())["rewrite"], s["prices"]["gemini"]
     p = Run(id=f"run-{id}", wait=until(spend.BUDGET), role="judge", about=pid, lane=spend.lane_of(state, pid))
     if spend.stopped(state.put(p), p, time.time()):

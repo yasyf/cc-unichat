@@ -11,7 +11,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, drive, hosts, pages, picture, prcard, reduce, spend
+from . import changes, clock, context, doc, drive, hosts, judge, picture, prcard, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -226,18 +226,19 @@ class Daemon:
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
-        self.drop({id for id, effect in self.log.pending("rewrite") if pages.stale(self.state, effect)})
-        for id, effect in outbox:
+        dropped = self.drop({id for id, e in self.log.pending("rewrite") if judge.skip_rewrite(self.state, e)})
+        for id, effect in [item for item in outbox if item[0] not in dropped]:
             self.spawn(id, effect)
         self.arm()
         return self.state
 
-    def drop(self, ids: set[str]) -> None:
+    def drop(self, ids: set[str]) -> set[str]:
         if ids:
             self.log.drop(*ids)
             for task in [t for t in self.running if t.get_name() in ids]:
                 self.running.discard(task)
                 task.cancel()
+        return ids
 
     def spawn(self, id: str, effect: Effect) -> None:
         if any(task.get_name() == id for task in self.running):
@@ -248,7 +249,8 @@ class Daemon:
 
     async def execute(self, id: str, effect: Effect) -> None:
         try:
-            outcome = None if effect.kind == "canvas" else await self.executors[effect.kind](id, effect, self.state)
+            skip = effect.kind == "canvas" or judge.skip_rewrite(self.state, effect)
+            outcome = None if skip else await self.executors[effect.kind](id, effect, self.state)
         except Exception as error:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
@@ -287,6 +289,7 @@ class Daemon:
 
     def resume(self) -> None:
         self.flush()
+        self.drop({id for id, e in self.log.pending("rewrite") if judge.skip_rewrite(self.state, e)})
         for id, effect in self.log.pending():
             self.spawn(id, effect)
         self.arm()

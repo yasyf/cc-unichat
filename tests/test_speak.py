@@ -1074,3 +1074,254 @@ def test_late_publish_successes_duplicate_failures_and_replay_with_canvas_histor
     assert replayed["dec-15"].open and replayed["post-15"].ref == ref2 and replayed["post-15"].returned == ()
     assert replayed["lane-a"].run is not None
     assert replayed.defects == {"effect.failed:canvas": 1, "effect.failed:publish": 2}
+
+
+def gemini_rewrite_response(spec: Any, rewritten: dict[str, Any]) -> spawnllm.Response:
+    raw = json.dumps(
+        {
+            "response": f"```json\n{json.dumps(rewritten)}\n```",
+            "stats": {
+                "models": {
+                    "gemini-4-neon": {"tokens": {"prompt": 400, "candidates": 60, "thoughts": 40, "cached": 0}},
+                }
+            },
+        }
+    )
+    return spawnllm.Response(
+        spec=spec,
+        output=spawnllm.Output(raw=raw),
+        result=spawnllm.Result(raw=f"```json\n{json.dumps(rewritten)}\n```"),
+    )
+
+
+async def drain(daemon: Daemon) -> None:
+    while pending := [t for t in daemon.running if not t.done()]:
+        await asyncio.gather(*pending)
+    if daemon.timer:
+        daemon.timer.cancel()
+
+
+async def test_closing_answer_on_sole_ask_delivers_and_skips_paid_rewrite_while_other_open_asks_keep_rewriting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = bounds(time.time(), "UTC")[0] + 10.0
+    calls: list[dict[str, Any]] = []
+    published: list[str] = []
+    reactions: list[dict[str, Any]] = []
+    refuse_post: set[str] = set()
+
+    async def fake_run(spec: Any, *, backend: Any) -> spawnllm.Response:
+        doc = json.loads(spec.prompt)
+        calls.append(doc)
+        shorter = {"blocks": [{"kind": "text", "text": f"Short: {doc['blocks'][0]['text']}"}]}
+        return gemini_rewrite_response(spec, shorter)
+
+    monkeypatch.setattr(spawnllm, "run", fake_run)
+
+    async def stub(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]] | None:
+        if effect.kind == "publish":
+            pid = effect.data["post"]
+            if pid in refuse_post:
+                raise slack.Refused("cant_post")
+            published.append(pid)
+            return "post.published", pid, {"ref": f"C1/{id}"}
+        if effect.kind == "react":
+            reactions.append(dict(effect.data))
+            return "reacted", effect.data["ref"], {"emoji": effect.data["emoji"]}
+        return None
+
+    table = {k: stub for k in ("publish", "react", "judge", "title", "run.start", "run.stop", "operator.tell")} | {
+        "rewrite": judge.rewrite
+    }
+    daemon = Daemon(Log(tmp_path / "closed_vs_active.db"), table, lambda: now)
+    daemon.submit("budget.configured", BUDGET, DEFAULT)
+
+    # 1. Throwaway lane with a sole ask: closing answer delivers and closes ask, but skips paid rewrite.
+    daemon.submit("owner.said", "C1/1.0", {"text": "throwaway check", "channel": "C1"})
+    ask_throwaway = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask_throwaway, {"question": "route", "lane": "lane-throwaway", "channel": "C1"})
+    closing_doc = said("Throwaway lane finished cleanly.")
+    daemon.submit("say", ask_throwaway, {"doc": closing_doc, "done": True})
+    closing_post = f"post-{daemon.state.seq}"
+    await drain(daemon)
+
+    assert closing_post in published
+    assert not daemon.state[ask_throwaway].open
+    assert daemon.state[closing_post].ref is not None and daemon.state[closing_post].doc == closing_doc
+    assert any(r["ref"] == "C1/1.0" and r["emoji"] == "white_check_mark" for r in reactions)
+    assert calls == []
+    assert daemon.log.pending() == []
+
+    # 2. Posting again to the already-closed throwaway lane delivers the post and skips paid rewrite.
+    late_doc = said("Late follow-up on closed throwaway lane.")
+    daemon.submit("say", ask_throwaway, {"doc": late_doc})
+    late_post = f"post-{daemon.state.seq}"
+    await drain(daemon)
+
+    assert late_post in published and daemon.state[late_post].doc == late_doc
+    assert calls == []
+    direct_eff = Effect("rewrite", {"post": late_post, "doc": late_doc})
+    assert await judge.rewrite("99.0", direct_eff, daemon.state) is None
+    assert calls == []
+
+    # 3. Active lane with an open ask still rewrites normally, while closed throwaway lane still skips.
+    daemon.submit("owner.said", "C2/2.0", {"text": "active work", "channel": "C2"})
+    ask_active = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask_active, {"question": "route", "lane": "lane-active", "channel": "C2"})
+    active_doc = said("Active lane progress update.")
+    daemon.submit("say", ask_active, {"doc": active_doc})
+    active_post = f"post-{daemon.state.seq}"
+    await drain(daemon)
+
+    assert active_post in published
+    assert calls == [active_doc]
+    assert daemon.state[active_post].doc == said("Short: Active lane progress update.")
+
+    # Even with lane-active open, a post on closed lane-throwaway skips rewrite.
+    closed_again = said("Still closed in throwaway lane.")
+    daemon.submit("say", ask_throwaway, {"doc": closed_again})
+    await drain(daemon)
+    assert calls == [active_doc]
+
+    # 4. Lane with TWO open asks: closing ask-a delivers ask-a AND keeps rewriting because ask-b remains open.
+    daemon.submit("owner.said", "C3/3.0", {"text": "first open ask", "channel": "C3"})
+    ask_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask_a, {"question": "route", "lane": "lane-shared", "channel": "C3"})
+    daemon.submit("owner.said", "C3/4.0", {"text": "second open ask", "channel": "C3"})
+    ask_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask_b, {"question": "route", "lane": "lane-shared", "channel": "C3"})
+    shared_doc = said("First ask answered while second stays open.")
+    daemon.submit("say", ask_a, {"doc": shared_doc, "done": True})
+    shared_post = f"post-{daemon.state.seq}"
+    await drain(daemon)
+
+    assert shared_post in published
+    assert not daemon.state[ask_a].open and daemon.state[ask_b].open
+    assert calls == [active_doc, shared_doc]
+    assert daemon.state[shared_post].doc == said("Short: First ask answered while second stays open.")
+
+    # 5. Closing-answer publish failure still reopens the sole ask without calling paid rewrite.
+    daemon.submit("owner.said", "C4/5.0", {"text": "retry close", "channel": "C4"})
+    ask_retry = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask_retry, {"question": "route", "lane": "lane-retry", "channel": "C4"})
+    daemon.submit("run.ended", daemon.state["lane-retry"].run, {"outcome": "ok"})
+    next_post = f"post-{daemon.state.seq + 1}"
+    refuse_post.add(next_post)
+    daemon.submit("say", ask_retry, {"doc": said("Final answer that fails to post."), "done": True})
+    await drain(daemon)
+
+    assert daemon.state[ask_retry].open and daemon.state["lane-retry"].run is not None
+    assert calls == [active_doc, shared_doc]
+
+
+async def test_queued_and_in_flight_post_rewrites_skip_when_lane_closes_or_stops_including_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = bounds(time.time(), "UTC")[0] + 10.0
+
+    # Part 1: In-flight rewrite on an active ask is cancelled when say --done closes the sole ask.
+    started, gate = asyncio.Event(), asyncio.Event()
+    finished: list[str] = []
+
+    async def paused_run(spec: Any, *, backend: Any) -> spawnllm.Response:
+        started.set()
+        await gate.wait()
+        doc = json.loads(spec.prompt)
+        finished.append(doc["blocks"][0]["text"])
+        return gemini_rewrite_response(spec, said("Should never land."))
+
+    monkeypatch.setattr(spawnllm, "run", paused_run)
+
+    async def stub(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]] | None:
+        if effect.kind == "publish":
+            return "post.published", effect.data["post"], {"ref": f"C1/{id}"}
+        return None
+
+    table = {k: stub for k in ("publish", "react", "judge", "title", "run.start", "run.stop", "operator.tell")} | {
+        "rewrite": judge.rewrite
+    }
+    daemon = Daemon(Log(tmp_path / "inflight.db"), table, lambda: now)
+    daemon.submit("budget.configured", BUDGET, DEFAULT)
+    daemon.submit("owner.said", "C1/1.0", {"text": "work", "channel": "C1"})
+    ask_id = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask_id, {"question": "route", "lane": "lane-t", "channel": "C1"})
+    progress_doc = said("In-progress update.")
+    daemon.submit("say", ask_id, {"doc": progress_doc})
+    progress_post = f"post-{daemon.state.seq}"
+    await started.wait()
+
+    closing_doc = said("Final closing answer.")
+    daemon.submit("say", ask_id, {"doc": closing_doc, "done": True})
+    closing_post = f"post-{daemon.state.seq}"
+    gate.set()
+    await drain(daemon)
+
+    assert not daemon.state[ask_id].open
+    assert daemon.state[closing_post].ref is not None and daemon.state[closing_post].doc == closing_doc
+    assert daemon.state[progress_post].doc == progress_doc
+    assert finished == []
+    assert daemon.log.pending() == []
+    assert daemon.state.defects == {}
+
+    # Part 2: Queued rewrites sitting in SQLite outbox across restart (closed vs stopped vs active).
+    db_path = tmp_path / "resume.db"
+    log, state = Log(db_path), State()
+    state, _ = log.append(state, now, "budget.configured", BUDGET, DEFAULT)
+
+    # Closed lane with a queued rewrite in outbox.
+    state, _ = log.append(state, now, "owner.said", "C1/10.0", {"text": "closed ask", "channel": "C1"})
+    ask_closed = f"ask-{state.seq}"
+    state, _ = log.append(state, now, "judge.answered", ask_closed, {"question": "route", "lane": "lane-closed"})
+    closed_doc = said("Queued before close.")
+    state, _ = log.append(state, now, "say", ask_closed, {"doc": closed_doc})
+    closed_post = f"post-{state.seq}"
+    state, _ = log.append(state, now, "post.published", closed_post, {"ref": "C1/10.1"})
+    state, _ = log.append(state, now, "say", ask_closed, {"doc": said("Done."), "done": True})
+    done_post = f"post-{state.seq}"
+    state, _ = log.append(state, now, "post.published", done_post, {"ref": "C1/10.2"})
+    assert not state[ask_closed].open
+
+    # Stopped lane with a queued rewrite in outbox.
+    state, _ = log.append(state, now, "owner.said", "C2/20.0", {"text": "stopped ask", "channel": "C2"})
+    ask_stopped = f"ask-{state.seq}"
+    state, _ = log.append(state, now, "judge.answered", ask_stopped, {"question": "route", "lane": "lane-stopped"})
+    stopped_doc = said("Queued before stop.")
+    state, _ = log.append(state, now, "say", ask_stopped, {"doc": stopped_doc})
+    stopped_post = f"post-{state.seq}"
+    state, _ = log.append(state, now, "post.published", stopped_post, {"ref": "C2/20.1"})
+    state, _ = log.append(state, now, "lane.stopped", "lane-stopped", {"why": "throwaway done"})
+    assert not state[ask_stopped].open
+
+    # Active lane with a queued rewrite in outbox.
+    state, _ = log.append(state, now, "owner.said", "C3/30.0", {"text": "active ask", "channel": "C3"})
+    ask_live = f"ask-{state.seq}"
+    state, _ = log.append(state, now, "judge.answered", ask_live, {"question": "route", "lane": "lane-live"})
+    live_doc = said("Queued while active.")
+    state, _ = log.append(state, now, "say", ask_live, {"doc": live_doc})
+    live_post = f"post-{state.seq}"
+    state, _ = log.append(state, now, "post.published", live_post, {"ref": "C3/30.1"})
+    assert state[ask_live].open
+
+    # Verify all three rewrites are queued in outbox before resume().
+    queued_posts = {e.data["post"] for _, e in log.pending("rewrite")}
+    assert {closed_post, stopped_post, live_post} <= queued_posts
+    log.db.close()
+
+    resumed_calls: list[dict[str, Any]] = []
+
+    async def resume_run(spec: Any, *, backend: Any) -> spawnllm.Response:
+        doc = json.loads(spec.prompt)
+        resumed_calls.append(doc)
+        return gemini_rewrite_response(spec, said(f"Rewritten: {doc['blocks'][0]['text']}"))
+
+    monkeypatch.setattr(spawnllm, "run", resume_run)
+    restarted = Daemon(Log(db_path), table, lambda: now)
+    restarted.resume()
+    await drain(restarted)
+
+    assert resumed_calls == [live_doc]
+    assert restarted.state[live_post].doc == said("Rewritten: Queued while active.")
+    assert restarted.state[closed_post].doc == closed_doc
+    assert restarted.state[stopped_post].doc == stopped_doc
+    assert restarted.log.pending("rewrite") == []
+    assert restarted.state.defects == {}
