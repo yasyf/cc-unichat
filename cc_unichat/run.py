@@ -72,7 +72,7 @@ def warm_run(state: State, about: str, now: float, *, cursor: bool = False, sinc
     r = max(ended, key=lambda run: run.finished, default=None)
     window = codex.WARM if r and codex.is_codex(r.model or "") else WARM
     ok = r and r.outcome == "ok" and r.session and now - r.finished < window and (r.started or 0.0) >= since
-    return None if not ok or (cursor and f"release-{r.id}" in state.subjects) else r
+    return None if not ok or (cursor and (r.released or f"release-{r.id}" in state.subjects)) else r
 
 
 def warm(state: State, about: str, now: float, *, cursor: bool = False, since: float = 0.0) -> str | None:
