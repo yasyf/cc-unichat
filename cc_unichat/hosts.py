@@ -24,6 +24,14 @@ CURSOR_ENVS: dict[str, dict[str, str]] = {}
 ENV_INFLIGHT: dict[str, asyncio.Task[dict[str, str]]] = {}
 VALID_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
+HEX_SHA = re.compile(r"^[0-9a-fA-F]{7,40}$")
+SHA_SKIP = r"(?:(base|root|parent|old|prev(?:ious)?|from|sole\s+root)[\s_:-]+)?"
+SHA_LABEL = re.compile(
+    rf"(?<![A-Za-z0-9_-]){SHA_SKIP}(?:head(?:[\s_-]+sha)?|commit(?:[\s_-]+sha)?|sha)"
+    r"(?:\*{0,2}\s*[:=]\s*\*{0,2}|\s+)[`*]*([0-9a-fA-F]{7,40})[`*]*(?![0-9a-fA-F])",
+    re.IGNORECASE,
+)
+FULL_SHA = re.compile(rf"{SHA_SKIP}(?<![0-9a-fA-F])([0-9a-fA-F]{{40}})(?![0-9a-fA-F])", re.IGNORECASE)
 SSE = tuple[str | None, str, dict[str, Any]]
 
 
@@ -109,6 +117,30 @@ def latest_run(state: State, task_id: str) -> Run | None:
 
 def work_result(state: State, task: Task) -> str | None:
     return last.result if (last := latest_run(state, task.id)) else task.why
+
+
+def worker_sha(
+    text: str | None, state: State | None = None, wrun: Run | None = None, repo: str | None = None
+) -> str | None:
+    def good(v: Any) -> str | None:
+        return s if isinstance(v, str) and HEX_SHA.fullmatch(s := v.strip()) and set(s) != {"0"} else None
+
+    if text:
+        parsed = parse_json(text)
+        if hit := next((s for k in ("head_sha", "head", "commit", "sha") if (s := good(parsed.get(k)))), None):
+            return hit
+        for rx in (SHA_LABEL, FULL_SHA):
+            if hits := [m[2] for m in rx.finditer(text) if not m[1] and set(m[2]) != {"0"}]:
+                return hits[-1]
+        tail = next((ln.strip().strip("`.,") for ln in reversed(text.splitlines()) if ln.strip()), "")
+        if good(tail) and any(c.isdigit() for c in tail) and any(c.isalpha() for c in tail):
+            return tail
+    if state is not None and wrun is not None and repo:
+        from .changes import Change
+
+        ch = [c for c in state.of(Change) if c.run == wrun.id and c.repo.lower() == repo.lower() and good(c.head)]
+        return max(ch, key=lambda c: (c.active, seq(c.id))).head if ch else None
+    return None
 
 
 def gate_result(state: State, task: Task) -> str | None:

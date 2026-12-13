@@ -6828,3 +6828,413 @@ async def test_unstarted_check_bounded_retry_zero_rework_actionable_notice_and_r
         if d.timer:
             d.timer.cancel()
         d.log.db.close()
+
+
+def test_worker_sha_extracts_exact_head_and_ignores_base_numbers_and_wrong_repo() -> None:
+    s1, s2 = "a" * 40, "8649f8889ef8d2bddb04fc8ef8ae9bb3680e95bc"
+    assert hosts.worker_sha(json.dumps({"commit": "abc1234", "content": "ok"})) == "abc1234"
+    assert hosts.worker_sha(json.dumps({"head_sha": s2})) == s2
+    assert hosts.worker_sha(f"Base {s1}\nBranch: feat/x\n**Head SHA:** `{s2}`") == s2
+    assert hosts.worker_sha(f"sole root {s1}\nbase_sha: 1111111\ncommit: deadbeef01") == "deadbeef01"
+    assert hosts.worker_sha(f"Pushed {s2} without naming any branch") == s2
+    assert hosts.worker_sha("Done.\n8649f888") == "8649f888"
+    assert hosts.worker_sha("Checked 12345678 rows, 0 errors.") is None
+    assert hosts.worker_sha("SHA: " + "0" * 40) is None
+    assert hosts.worker_sha("defaced") is None
+    wr = Run(id="run-7", wait=None, role="implement", about="task-1.w", outcome="ok", finished=1.0)
+    st = State().put(
+        changes.Change(
+            id="o/right#1",
+            wait=OWNER,
+            repo="o/right",
+            number=1,
+            ask="ask-1",
+            lane="lane-a",
+            head=s2,
+            active=2.0,
+            run="run-7",
+        ),
+        changes.Change(
+            id="o/wrong#2",
+            wait=OWNER,
+            repo="o/wrong",
+            number=2,
+            ask="ask-1",
+            lane="lane-a",
+            head=s1,
+            active=9.0,
+            run="run-7",
+        ),
+    )
+    assert hosts.worker_sha("No sha in text", st, wr, "o/right") == s2
+    assert hosts.worker_sha("No sha in text", st, wr, "o/other") is None
+
+
+@pytest.mark.anyio
+async def test_local_and_box_checks_deliver_ccu_result_exact_sha_without_branch_fail_closed_and_clean_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run.effects, "HOME", home)
+    monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+
+    def git(*argv: str) -> str:
+        r = subprocess.run(
+            [real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip()
+
+    # Build two real bare remotes (o/right and o/wrong) and local clones.
+    remotes = tmp_path / "remotes"
+    remotes.mkdir()
+    clones: dict[str, Path] = {}
+    shas: dict[str, str] = {}
+    for slug, short in (("o/right", "right"), ("o/wrong", "wrong")):
+        bare = remotes / f"{short}.git"
+        pusher = tmp_path / f"push-{short}"
+        clone = tmp_path / f"clone-{short}"
+        git("init", "-q", "--bare", "-b", "main", str(bare))
+        git("clone", "-q", str(bare), str(pusher))
+        (pusher / "marker.txt").write_text(f"{short}-main\n")
+        git("-C", str(pusher), "add", "marker.txt")
+        git("-C", str(pusher), "commit", "-q", "-m", f"{short} main")
+        git("-C", str(pusher), "push", "-q", "origin", "main")
+        git("clone", "-q", str(bare), str(clone))
+        clones[slug] = clone
+        shas[f"{short}_main"] = git("-C", str(pusher), "rev-parse", "HEAD")
+        if short == "right":
+            # Round-0 commit on unmentioned branch feat/r0, Round-1 commit on unmentioned branch feat/r1!
+            for tag, br in (("r0", "feat/r0"), ("r1", "feat/r1")):
+                git("-C", str(pusher), "checkout", "-q", "-B", br, "main")
+                (pusher / "marker.txt").write_text(f"right-{tag}\n")
+                git("-C", str(pusher), "add", "marker.txt")
+                git("-C", str(pusher), "commit", "-q", "-m", f"right {tag}")
+                git("-C", str(pusher), "push", "-q", "origin", br)
+                shas[tag] = git("-C", str(pusher), "rev-parse", "HEAD")
+
+    monkeypatch.setitem(run.REPOS, "o/right", changes.Repo("o/right", {}, clones["o/right"]))
+    monkeypatch.setitem(run.REPOS, "o/wrong", changes.Repo("o/wrong", {}, clones["o/wrong"]))
+
+    # Helper to run start_job and wait for its local/box process to write ccu.exit.
+    async def run_job(eid: str, state: State, run_id: str, task_id: str) -> tuple[str, dict[str, Any]]:
+        eff = Effect("run.start", {"run": run_id, "role": hosts.JOB, "about": task_id, "lane": "lane-a"})
+        kind, _, data = await run.start(eid, eff, state)
+        if kind == "run.ended":
+            return kind, data
+        stream = Path(data["stream"])
+        for _ in range(200):
+            info = run.inspect_stream(stream)
+            if info[3] is not None:
+                done = run.ended_from(state[run_id], info, stream)
+                assert done is not None
+                return done[0], done[2]
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"job {run_id} did not exit in time")
+
+    capture = tmp_path / "cap"
+    capture.mkdir()
+    pwn = tmp_path / "pwned"
+    # Worker result with shell metacharacters, newlines, and ONLY exact SHA (no branch name!).
+    auth_r0 = f"Round 0 report: $(touch {pwn}) `id` 'q' \"dq\"\nHead SHA: {shas['r0']}"
+    auth_r1 = f"Round 1 fixed report: $(touch {pwn})\nPushed commit {shas['r1'][:10]}"
+
+    # Simulate worker stream with late background notice -> inspect_stream keeps auth_r0!
+    w_stream = home / "runs" / "w-r0.jsonl"
+    w_stream.parent.mkdir(parents=True, exist_ok=True)
+    w_rows = [
+        {"type": "ccu.start", "host": "local"},
+        {"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": auth_r0}]}},
+        {"type": "result", "subtype": "success", "is_error": False, "result": auth_r0, "modelUsage": {}},
+        {"type": "user", "message": {"role": "user", "content": "<task-notification>watcher done</task-notification>"}},
+        {"type": "assistant", "message": {"id": "m2", "content": [{"type": "text", "text": "Noted, watcher done."}]}},
+        {"type": "result", "subtype": "success", "is_error": False, "result": "Noted, watcher done.", "modelUsage": {}},
+        {"type": "ccu.exit", "code": 0},
+    ]
+    w_stream.write_text("\n".join(json.dumps(r) for r in w_rows) + "\n")
+    w_end = run.ended_from(
+        Run(id="run-w", wait=OWNER, role="implement", about="w"), run.inspect_stream(w_stream), w_stream
+    )
+    assert w_end is not None and w_end[2]["result"] == auth_r0
+
+    # 1. Local check receives exact CCU_RESULT (matching reviewer's dep_evidence), checks out exact SHA without branch,
+    #    no shell interpolation, 0o600 permissions, cleans up temp file + worktree!
+    probe_cmd = (
+        "python3 -c 'import os, pathlib, stat, subprocess; "
+        'p = pathlib.Path(os.environ["CCU_RESULT"]); '
+        f"d = pathlib.Path({json.dumps(str(capture))}); "
+        '(d / "loc.res").write_text(p.read_text()); '
+        '(d / "loc.path").write_text(str(p)); '
+        '(d / "loc.mode").write_text(oct(stat.S_IMODE(p.stat().st_mode))); '
+        'hd = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(); '
+        '(d / "loc.head").write_text(hd); '
+        '(d / "loc.marker").write_text(pathlib.Path("marker.txt").read_text().strip())\''
+    )
+    defn = {
+        "deliverable": "Verify CCU_RESULT and exact worker SHA checkout",
+        "items": [
+            {
+                "id": "impl",
+                "worker": "implement",
+                "repo": "o/right",
+                "brief": "Implement change",
+                "criteria": [{"text": "Local check passes", "check": "loc"}, {"text": "Reviewer agrees"}],
+                "checks": [{"id": "loc", "command": probe_cmd, "host": "local"}],
+                "max_rework": 1,
+            }
+        ],
+    }
+    story = setup_lane_story()
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    w_id, c_id, rev_id = f"task-{s}.impl", f"task-{s}.impl.check.loc", f"task-{s}.impl.review"
+    story("run.ended", live_run(story.state, w_id), outcome="ok", result=w_end[2]["result"])
+    c_run0 = live_run(story.state, c_id)
+    k0, d0 = await run_job("chk-loc-0", story.state, c_run0, c_id)
+    assert k0 == "run.ended" and d0["outcome"] == "ok"
+    assert not pwn.exists()
+    assert (capture / "loc.res").read_text() == auth_r0
+    assert (capture / "loc.mode").read_text() == "0o600"
+    assert (capture / "loc.head").read_text() == shas["r0"]
+    assert (capture / "loc.marker").read_text() == "right-r0"
+    assert not Path((capture / "loc.path").read_text()).exists()
+    assert not (home / "checkouts" / "chk-loc-0").exists()
+
+    # Exact parity with reviewer's dep_evidence!
+    story("run.ended", c_run0, outcome="ok", result="loc ok")
+    ev_for_rev = hosts.dep_evidence(story.state, story.state[rev_id])
+    assert ev_for_rev[0]["result"] == (capture / "loc.res").read_text()
+
+    # 2. Rework round 0 -> round 1: round 1 check gets auth_r1 and short SHA r1 (NO stale round 0!).
+    story("run.ended", live_run(story.state, rev_id), outcome="ok", result="missing verdict")
+    assert story.state[w_id].open and story.state[w_id].needs["reworks"] == 1
+    story("run.ended", live_run(story.state, w_id), outcome="ok", result=auth_r1)
+    c_run1 = live_run(story.state, c_id)
+    k1, d1 = await run_job("chk-loc-1", story.state, c_run1, c_id)
+    assert k1 == "run.ended" and d1["outcome"] == "ok"
+    assert (capture / "loc.res").read_text() == auth_r1
+    assert (capture / "loc.head").read_text() == shas["r1"]
+    assert (capture / "loc.marker").read_text() == "right-r1"
+    assert not Path((capture / "loc.path").read_text()).exists()
+
+    # 3. Local checkout error (nonexistent SHA / wrong repo): fails closed, command never runs, zero leaked worktrees!
+    ran_bad = capture / "bad-ran"
+    bad_cmd = f"touch {ran_bad}"
+    story_bad = setup_lane_story()
+    story_bad(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Fail closed on bad SHA",
+            "items": [
+                {
+                    "id": "bad",
+                    "worker": "implement",
+                    "repo": "o/wrong",
+                    "brief": "Reports SHA from o/right into o/wrong",
+                    "checks": [{"id": "c", "command": bad_cmd, "host": "local"}],
+                }
+            ],
+        },
+    )
+    sb = story_bad.state.seq
+    bw, bc = f"task-{sb}.bad", f"task-{sb}.bad.check.c"
+    story_bad("run.ended", live_run(story_bad.state, bw), outcome="ok", result=f"Head SHA: {shas['r0']}")
+    kb, db_res = await run_job("chk-bad-loc", story_bad.state, live_run(story_bad.state, bc), bc)
+    assert kb == "run.ended" and db_res["outcome"] == "unstarted"
+    assert not ran_bad.exists()
+    assert not (home / "checkouts" / "chk-bad-loc").exists()
+
+    # 3b. Unpushed local commit present only in clone object store (not on origin): STILL fails closed!
+    git("-C", str(clones["o/wrong"]), "commit", "-q", "--allow-empty", "-m", "unpushed-local-only")
+    unpushed_sha = git("-C", str(clones["o/wrong"]), "rev-parse", "HEAD")
+    story_up = setup_lane_story()
+    story_up(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Fail closed on unpushed local-only commit",
+            "items": [
+                {
+                    "id": "up",
+                    "worker": "implement",
+                    "repo": "o/wrong",
+                    "brief": "Unpushed local SHA",
+                    "checks": [{"id": "c", "command": bad_cmd, "host": "local"}],
+                }
+            ],
+        },
+    )
+    su = story_up.state.seq
+    upw, upc = f"task-{su}.up", f"task-{su}.up.check.c"
+    story_up("run.ended", live_run(story_up.state, upw), outcome="ok", result=f"Head SHA: {unpushed_sha}")
+    ku, du = await run_job("chk-unpushed", story_up.state, live_run(story_up.state, upc), upc)
+    assert ku == "run.ended" and du["outcome"] == "unstarted" and not ran_bad.exists()
+    assert not (home / "checkouts" / "chk-unpushed").exists()
+
+    # 4. Box check WITHOUT socket (no CCU_URL, fake cc-remote running step --stdin locally with git insteadOf):
+    #    Tests non-baked repo (box_repo != target_repo), baked repo (box_repo == target_repo), and checkout error.
+    box_clone = tmp_path / "box-baked"
+    git("clone", "-q", str(remotes / "right.git"), str(box_clone))
+    fake_remote = tmp_path / "fake-cc-remote"
+    fake_remote.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['pool', 'claim']:\n"
+        "    print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
+        "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']:\n"
+        "    pass\n"
+        "elif args[:1] == ['step']:\n"
+        "    cmd = args[args.index('--') + 1 :]\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
+        "    env['GIT_CONFIG_COUNT'] = '2'\n"
+        "    env['GIT_CONFIG_KEY_0'] = f'url.file://{os.environ[\"TEST_REMOTES\"]}/right.git.insteadOf'\n"
+        "    env['GIT_CONFIG_VALUE_0'] = 'https://github.com/o/right'\n"
+        "    env['GIT_CONFIG_KEY_1'] = f'url.file://{os.environ[\"TEST_REMOTES\"]}/wrong.git.insteadOf'\n"
+        "    env['GIT_CONFIG_VALUE_1'] = 'https://github.com/o/wrong'\n"
+        "    if cmd[0] == 'python3': cmd[0] = sys.executable\n"
+        "    raise SystemExit(subprocess.call(cmd, env=env))\n"
+    )
+    fake_remote.chmod(0o755)
+    monkeypatch.setenv("TEST_REMOTES", str(remotes))
+    monkeypatch.setattr(run, "remote", lambda *verb: [str(fake_remote), *verb])
+
+    # 4a. Box check with box_repo = o/wrong != target_repo o/right (isolated temp clone, no socket, exact short SHA!)
+    monkeypatch.setitem(
+        run.PROFILES,
+        "hosts",
+        run.PROFILES["hosts"] | {"box_checkout": str(tmp_path / "wrong-box"), "box_repo": "o/wrong"},
+    )
+    box_cmd = (
+        "python3 -c 'import os, pathlib, subprocess; "
+        'assert "CCU_URL" not in os.environ; '
+        'p = pathlib.Path(os.environ["CCU_RESULT"]); '
+        f"d = pathlib.Path({json.dumps(str(capture))}); "
+        '(d / "box.res").write_text(p.read_text()); '
+        '(d / "box.path").write_text(str(p)); '
+        '(d / "box.cwd").write_text(os.getcwd()); '
+        'hd = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(); '
+        '(d / "box.head").write_text(hd); '
+        '(d / "box.marker").write_text(pathlib.Path("marker.txt").read_text().strip())\''
+    )
+    story_box = setup_lane_story()
+    story_box(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Box check without socket",
+            "items": [
+                {
+                    "id": "bx",
+                    "worker": "implement",
+                    "repo": "o/right",
+                    "brief": "Box verified change",
+                    "checks": [{"id": "b", "command": box_cmd, "host": "box"}],
+                }
+            ],
+        },
+    )
+    sx = story_box.state.seq
+    bxw, bxc = f"task-{sx}.bx", f"task-{sx}.bx.check.b"
+    story_box("run.ended", live_run(story_box.state, bxw), outcome="ok", result=auth_r1)
+    kbx, dbx = await run_job("chk-box-0", story_box.state, live_run(story_box.state, bxc), bxc)
+    assert kbx == "run.ended" and dbx["outcome"] == "ok"
+    assert (capture / "box.res").read_text() == auth_r1
+    assert (capture / "box.head").read_text() == shas["r1"]
+    assert (capture / "box.marker").read_text() == "right-r1"
+    assert not Path((capture / "box.path").read_text()).exists()
+    assert not Path((capture / "box.cwd").read_text()).exists()
+
+    # 4b. Box check with box_repo == target_repo (uses box_checkout, preserves it, deletes CCU_RESULT!).
+    monkeypatch.setitem(
+        run.PROFILES,
+        "hosts",
+        run.PROFILES["hosts"] | {"box_checkout": str(box_clone), "box_repo": "o/right"},
+    )
+    kbx2, dbx2 = await run_job("chk-box-baked", story_box.state, live_run(story_box.state, bxc), bxc)
+    assert kbx2 == "run.ended" and dbx2["outcome"] == "ok"
+    assert (capture / "box.cwd").read_text() == str(box_clone) and box_clone.is_dir()
+    assert (capture / "box.head").read_text() == shas["r1"]
+    assert not Path((capture / "box.path").read_text()).exists()
+
+    # 4c. Box check checkout error (SHA from o/right checked in o/wrong): fails closed as unstarted, cmd never runs!
+    ran_box_bad = capture / "box-bad-ran"
+    story_bb = setup_lane_story()
+    story_bb(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Box check fails closed on checkout error",
+            "items": [
+                {
+                    "id": "bb",
+                    "worker": "implement",
+                    "repo": "o/wrong",
+                    "brief": "Bad SHA for o/wrong",
+                    "checks": [{"id": "c", "command": f"touch {ran_box_bad}", "host": "box"}],
+                }
+            ],
+        },
+    )
+    sbb = story_bb.state.seq
+    bbw, bbc = f"task-{sbb}.bb", f"task-{sbb}.bb.check.c"
+    story_bb("run.ended", live_run(story_bb.state, bbw), outcome="ok", result=f"Head SHA: {shas['r0']}")
+    kbb, dbb = await run_job("chk-box-bad", story_bb.state, live_run(story_bb.state, bbc), bbc)
+    assert kbb == "run.ended" and dbb["outcome"] == "unstarted" and "checkout failed" in dbb["result"]
+    assert not ran_box_bad.exists()
+
+    # 5. Ordinary local job (not a check): receives NO CCU_RESULT and runs normally.
+    ord_out = capture / "ord.env"
+    ord_cmd = (
+        "python3 -c 'import os, pathlib; "
+        f'pathlib.Path({json.dumps(str(ord_out))}).write_text(str("CCU_RESULT" in os.environ))\''
+    )
+    ord_task = Task(
+        id="task-ord",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="Ordinary job",
+        role=hosts.JOB,
+        needs={"command": ord_cmd, "host": "local"},
+    )
+    ord_run = Run(id="run-ord", wait=OWNER, role=hosts.JOB, about="task-ord", lane="lane-a", host="local")
+    ko, do = await run_job("ord-loc", State().put(ord_task, ord_run), "run-ord", "task-ord")
+    assert ko == "run.ended" and do["outcome"] == "ok" and ord_out.read_text() == "False"
+
+    # 6. Stopping a running local check cleans up BOTH CCU_RESULT temp file AND worktree!
+    stop_path = capture / "stop.path"
+    stop_cmd = f'printf "%s" "$CCU_RESULT" > {stop_path}; sleep 30'
+    st_stop = story.state.put(
+        replace(story.state[c_id], wait=OWNER, outcome=None, needs={**story.state[c_id].needs, "command": stop_cmd}),
+        Run(id="run-999", wait=OWNER, role=hosts.JOB, about=c_id, lane="lane-a", host="local"),
+    )
+    eff_s = Effect("run.start", {"run": "run-999", "role": hosts.JOB, "about": c_id, "lane": "lane-a"})
+    ks, _, ds = await run.start("chk-stop", eff_s, st_stop)
+    assert ks == "run.started", ds
+    for _ in range(100):
+        if stop_path.is_file() and stop_path.read_text():
+            break
+        await asyncio.sleep(0.02)
+    res_file = Path(stop_path.read_text())
+    assert res_file.is_file()
+    stopped_run = replace(st_stop["run-999"], stream=ds["stream"], pid=ds["pid"], host="local")
+    await run.stop("stop-1", Effect("run.stop", {"run": "run-999"}), st_stop.put(stopped_run))
+    for _ in range(100):
+        if not res_file.exists() and not (home / "checkouts" / "chk-stop").exists():
+            break
+        await asyncio.sleep(0.02)
+    assert not res_file.exists()
+    assert not (home / "checkouts" / "chk-stop").exists()
