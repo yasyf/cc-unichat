@@ -7261,3 +7261,83 @@ async def test_unstarted_check_neither_passes_nor_reworks_and_revise_recovers(
         if d.timer:
             d.timer.cancel()
         d.log.db.close()
+
+
+def test_structured_failed_reasons_exclude_passing_reasons_and_fail_closed() -> None:
+    review_task = Task(
+        id="task-1.x.review",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="Review x",
+        role="review",
+        needs={"node": "review", "criteria": [{"id": "c1", "text": "fast"}, {"id": "c2", "text": "tested"}]},
+    )
+
+    mixed = (
+        "Findings summary.\n```json:ccu-verdict\n"
+        + json.dumps(
+            {
+                "verdict": "fail",
+                "reasons": ["c1: p99=9ms verified over 10k ops"],
+                "failed": ["c2: missing teardown regression test"],
+            }
+        )
+        + "\n```"
+    )
+    ok, summary, fails = drive.evaluate_verdict(review_task, mixed)
+    assert ok is False
+    assert summary == "c2: missing teardown regression test"
+    assert fails == [
+        {"id": "review", "kind": "review", "status": "failed", "detail": "c2: missing teardown regression test"}
+    ]
+
+    only_failed = json.dumps({"verdict": "fail", "failed": ["c2: race on retry", "c3: leaked temp dir"]})
+    ok_f, sum_f, fails_f = drive.evaluate_verdict(review_task, only_failed)
+    assert ok_f is False and sum_f == "c2: race on retry; c3: leaked temp dir"
+    assert [f["detail"] for f in fails_f] == ["c2: race on retry", "c3: leaked temp dir"]
+
+    for bad_failed in ([], [""], None, "not-a-list"):
+        body = json.dumps({"verdict": "fail", "reasons": ["c1: p99=9ms verified"], "failed": bad_failed})
+        ok_b, sum_b, fails_b = drive.evaluate_verdict(review_task, body)
+        assert ok_b is False and sum_b == "review failed without reasons"
+        assert fails_b[0]["status"] == "missing_evidence"
+        assert "p99=9ms" not in sum_b and all("p99=9ms" not in f["detail"] for f in fails_b)
+
+    ok_p, sum_p, fails_p = drive.evaluate_verdict(
+        review_task,
+        json.dumps({"verdict": "pass", "reasons": ["c1: p99=9ms verified", "c2: teardown covered"], "failed": []}),
+    )
+    assert ok_p is True and sum_p == "c1: p99=9ms verified; c2: teardown covered" and fails_p == []
+
+    for bad_pass_failed in (["c2: broken"], [""], None, "none"):
+        body = json.dumps({"verdict": "pass", "reasons": ["c1: p99=9ms verified"], "failed": bad_pass_failed})
+        ok_c, sum_c, fails_c = drive.evaluate_verdict(review_task, body)
+        assert ok_c is False and fails_c[0]["status"] == "missing_evidence"
+        assert "pass verdict with failed reasons" in sum_c
+
+    story = setup_lane_story()
+    story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Mixed review rework",
+            "items": [
+                {
+                    "id": "w",
+                    "worker": "builder",
+                    "brief": "Build it",
+                    "criteria": [{"text": "Fast"}, {"text": "Tested"}],
+                }
+            ],
+        },
+    )
+    s = story.state.seq
+    wid, rev_id = f"task-{s}.w", f"task-{s}.w.review"
+    assert '"failed"' in story.state[rev_id].brief and "json:ccu-verdict" in story.state[rev_id].brief
+    story("run.ended", live_run(story.state, wid), outcome="ok", result="done")
+    story("run.ended", live_run(story.state, rev_id), outcome="ok", result=mixed)
+    assert story.state[wid].open and story.state[wid].needs["reworks"] == 1
+    assert story.state[wid].needs["failures"] == [
+        {"id": "review", "kind": "review", "status": "failed", "detail": "c2: missing teardown regression test"}
+    ]
