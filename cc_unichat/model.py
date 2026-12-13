@@ -214,6 +214,7 @@ class Record(Subject):
     repo: str = ""
     pr: int | None = None
     run: str | None = None
+    checked: str = ""
 
 
 @dataclass(frozen=True)
