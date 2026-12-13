@@ -328,9 +328,10 @@ def configured(state: State, event: Event) -> Result:
 
 @on("run.held")
 def unlaunched(state: State, event: Event) -> Result:
-    r = state[event.subject]
+    r = state.subjects.get(event.subject)
     if (
-        not r.open
+        not isinstance(r, Run)
+        or not r.open
         or r.held is not None
         or not state[r.about].open
         or reduce.lane_stopped(state, reduce.lane_of_run(state, r))
@@ -339,8 +340,56 @@ def unlaunched(state: State, event: Event) -> Result:
     return state.put(replace(r, held=dict(event.data), started=None)), []
 
 
+UNLOCK = frozenset(
+    "post.published decision.answered task task.stopped task.updated drive.revised lane.stopped "
+    "owner.deleted run.ended deadline.fired host.released judge.answered owner.said run.usage".split()
+)
+
+
+def prune(state: State, at: float) -> State:
+    zone, subs = budget(state).zone, state.subjects
+    start, end = bounds(at, zone)
+    cands, prior, cleanup, pinned, sessions, waits = [], 0, set(), set(), set(), set()
+    for s in subs.values():
+        if s.wait is not None:
+            waits.update(s.wait.until)
+            if isinstance(s, Task):
+                cleanup.update((c,) if isinstance(c := s.needs.get("cleanup_for"), str) else ())
+                sessions.update((a,) if isinstance(a := s.needs.get("agent_id"), str) and a else ())
+                for d in s.after:
+                    pinned.add(d)
+                    if isinstance(dt := subs.get(d), Task) and dt.needs.get("node") in ("check", "review"):
+                        if isinstance(w := subs.get(dt.needs.get("work") or ""), Task):
+                            pinned |= {w.id, *(w.needs.get("children") or ())}
+            elif isinstance(s, Run):
+                raw = (session_of(s, s.held), (s.held or {}).get("agent_id"))
+                sessions |= {v for v in raw if isinstance(v, str) and v}
+        elif isinstance(s, Run) and s.finished is not None and s.finished < start:
+            if not isinstance(t := subs.get(s.about), Task):
+                continue
+            prior += 1
+            if not t.open and isinstance(a := subs.get(t.ask), Ask) and not a.open:
+                if f"release-{s.id}" not in subs and s.released is not False and s.usage != "partial":
+                    if not (isinstance(fol := subs.get(t.needs.get("follow") or ""), Run) and fol.open):
+                        cands.append((s, t))
+    drop = [
+        r.id
+        for r, t in cands
+        if t.lane not in cleanup and t.id not in pinned and r.id not in waits and session_of(r) not in sessions
+    ]
+    return replace(state.drop(*drop) if drop else state, _day=(zone, start, end, prior - len(drop)))
+
+
+def pruned(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
+    d, zone = before._day, budget(state).zone
+    same = d is not None and d[0] == zone and d[1] <= event.at < d[2]
+    if same and (d[3] == 0 or state.subjects is before.subjects or event.kind not in UNLOCK):
+        return replace(state, _day=d), effects
+    return prune(state, event.at), effects
+
+
 HANDLERS["run.usage"] = lambda s, _: (s, [])
-AFTER.extend([record, gate])
+AFTER.extend([record, gate, pruned])
 WAKE[Budget] = lambda s, e, p: (s.put(replace(p, wait=Wait(deadline=bounds(e.at, p.zone)[1]))), [])
 
 

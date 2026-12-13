@@ -60,10 +60,12 @@ def reduce(state: State, event: Event) -> Result:
     except Exception as error:
         missed = event.kind == "decision.undone" and isinstance(error, PermissionError)
         new, effects = (state if missed else state.defect(f"{event.kind}:{type(error).__name__}")), []
+    day = None
     for after in AFTER:
         new, effects = after(state, new, event, effects)
+        day = new._day or day
     new = sync_lanes(state, new)
-    return replace(new, seq=event.seq), effects
+    return replace(new, seq=event.seq, _day=day), effects
 
 
 def start(ev: Event, role: str, about: str, lane: str | None, name: str | None = None, **kw: Any) -> tuple[Run, Effect]:
@@ -709,12 +711,17 @@ def retried(state: State, event: Event, run: Run) -> State:
     return state
 
 
+def finish_run(run: Run, event: Event, outcome: str, reason: str | None = None) -> Run:
+    d = event.data
+    text = d.get("result") if d.get("result") is not None else reason
+    run = replace(run, wait=None, outcome=outcome, tokens=d.get("tokens", {}), dollars=d.get("dollars", 0.0))
+    run = replace(run, model=d.get("model", run.model), session=d.get("session"), result=text)
+    return replace(run, finished=event.at, context=d.get("context", run.context), head=d.get("head"))
+
+
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
-    data = event.data
-    run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
-    text = data.get("result") if data.get("result") is not None else reason
-    run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
-    state = state.put(replace(run, finished=event.at, context=data.get("context", run.context), head=data.get("head")))
+    run = finish_run(run, event, outcome, reason)
+    text, state = run.result, state.put(run)
     match run.role:
         case "side":
             ask = state[run.about]
@@ -849,7 +856,9 @@ def follow(run: Run, offset: int) -> Effect:
 
 @on("run.started")
 def started(state: State, event: Event) -> Result:
-    run, data = state[event.subject], event.data
+    if not isinstance(run := state.subjects.get(event.subject), Run):
+        return state, []
+    data = event.data
     if not run.open and (run.stream is not None or data.get("stream") is None):
         return state, []
     lid = lane_of_run(state, run)
@@ -911,7 +920,7 @@ def daemon_started(state: State, event: Event) -> Result:
 
 @on("run.alive")
 def alive(state: State, event: Event) -> Result:
-    if not (run := state[event.subject]).open or task_stopped(state, run):
+    if not isinstance(run := state.subjects.get(event.subject), Run) or not run.open or task_stopped(state, run):
         return state, []
     data, lease, step = event.data, Wait(deadline=event.at + RUN_LEASE), event.data.get("progress") or run.progress
     stepped = event.at if step != run.progress else run.stepped
@@ -933,7 +942,9 @@ def alive(state: State, event: Event) -> Result:
 
 
 HANDLERS["box.ran"] = lambda s, e: (s.defect("box.failed") if e.data["exit"] is None else s, [])
-HANDLERS["run.ended"] = lambda s, e: ended(s, e, r, e.data["outcome"]) if (r := s[e.subject]).open else (s, [])
+HANDLERS["run.ended"] = lambda s, e: (
+    ended(s, e, r, e.data["outcome"]) if isinstance(r := s.subjects.get(e.subject), Run) and r.open else (s, [])
+)
 
 
 def label(state: State, doc: Mapping[str, Any]) -> str:

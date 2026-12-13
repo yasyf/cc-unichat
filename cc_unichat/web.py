@@ -190,10 +190,16 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
     if isinstance(s, Task):
         ask_tasks = [t.id for t in state.of(Task) if t.ask == s.ask] if s.ask else [s.id]
         _, absorbed = pages.units(state, ask_tasks)
-        runs = [r for r in state.of(Run) if r.role != "judge" and r.about == s.id]
+        runs = (
+            log.task_runs(s.id, state)
+            if not s.open and log is not None
+            else [r for r in state.of(Run) if r.role != "judge" and r.about == s.id]
+        )
         return {"kind": "task"} | task_row(state, s, runs, absorbed.get(s.id, ()), at)
     if isinstance(s, Change):
         return {"kind": "change"} | change_row(state, s, lane_names(state))
+    if s is None and log is not None and id.startswith("run-") and (s := log.run(id, state)) is not None:
+        state = state.put(s)
     if isinstance(s, Run):
         return {"kind": "run"} | run_row(state, s, lane_names(state), pages.produced(state))
     return {"kind": "decision"} | decision_row(state, s, at, pages.posts_by(state)) if isinstance(s, Decision) else None
@@ -508,10 +514,27 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
     return {"seq": event.seq, "at": event.at, "kind": kind, "subject": subject} | extra | said
 
 
-def history(events: Iterable[Event], state: State | None = None) -> list[dict[str, Any]]:
+def with_runs(events: Sequence[Event], state: State | None, log: Log | None) -> State | None:
+    if not (state and log):
+        return state
+    ids = {
+        rid
+        for e in events
+        if isinstance(
+            rid := e.subject if e.kind == "run.ended" else e.data.get("run") if e.kind == "change.reported" else None,
+            str,
+        )
+        and rid not in state.subjects
+    }
+    return state.put(*old.values()) if ids and (old := log.runs(ids, state)) else state
+
+
+def history(events: Iterable[Event], state: State | None = None, log: Log | None = None) -> list[dict[str, Any]]:
     """The timeline the history screen draws, read from the event log."""
-    names, seen, out = lane_names(state) if state else {}, set(), []
-    for m in (m for e in events if (m := moment(e, state, names))):
+    evs = list(events)
+    view = with_runs(evs, state, log)
+    names, seen, out = lane_names(view) if view else {}, set(), []
+    for m in (m for e in evs if (m := moment(e, view, names))):
         if m["kind"] not in ("merged", "run.ended") or m["subject"] not in seen:
             out.append(m)
             seen.update((m["subject"],) if m["kind"] in ("merged", "run.ended") else ())
@@ -609,9 +632,9 @@ class Web:
         names, full = lane_names(state), False
         rows: dict[str | int, dict[str, Any]] = {}
         while len(rows) < PAGE and (chunk := self.daemon.log.page(MOMENTS, after, cursor, PAGE)):
-            cursor, full = chunk[0].seq, len(chunk) == PAGE
+            cursor, full, view = chunk[0].seq, len(chunk) == PAGE, with_runs(chunk, state, self.daemon.log)
             for e in reversed(chunk):
-                if (m := moment(e, state, names)) is not None:
+                if (m := moment(e, view, names)) is not None:
                     rows[m["subject"] if m["kind"] in ("merged", "run.ended") else m["seq"]] = m
             if not full:
                 break
@@ -676,7 +699,7 @@ class Web:
             elif method == "GET" and api:
                 s, out = self.daemon.state, {"error": FORBIDDEN}
                 if signed and path.startswith("/api/run/"):
-                    r = s.subjects.get(unquote(path[9:-6]))
+                    r = s.subjects.get(rid := unquote(path[9:-6])) or self.daemon.log.run(rid, s)
                     p = Path(r.stream) if isinstance(r, Run) and r.stream else None
                     after = int(target.partition("after=")[2].split("&")[0] or 0)
                     out = steps(p, after) if p and p.is_file() else None
@@ -733,7 +756,7 @@ class Web:
         try:
             while True:
                 moved.clear()
-                lines, code = box_lines(self.daemon.state, task, seen)
+                lines, code = box_lines(self.daemon.state, task, seen, self.daemon.log)
                 said = [*lines[sent:], *[f"exit {code}"] * (code is not None)]
                 writer.write("".join(f"{line}\n" for line in said).encode())
                 sent = max(sent, len(lines))

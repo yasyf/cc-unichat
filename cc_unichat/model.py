@@ -236,15 +236,18 @@ class State:
     subjects: Mapping[str, Subject] = MappingProxyType({})
     seq: int = 0
     defects: Mapping[str, int] = MappingProxyType({})
+    _day: tuple[str, float, float, int] | None = field(default=None, repr=False, compare=False)
 
     def __getitem__(self, id: str) -> Any:
         return self.subjects[id]
 
     def put(self, *subjects: Subject) -> State:
-        return replace(self, subjects=MappingProxyType({**self.subjects, **{s.id: s for s in subjects}}))
+        return replace(self, subjects=MappingProxyType({**self.subjects, **{s.id: s for s in subjects}}), _day=None)
 
     def drop(self, *ids: str) -> State:
-        return replace(self, subjects=MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids}))
+        return replace(
+            self, subjects=MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids}), _day=None
+        )
 
     def of[S: Subject](self, cls: type[S]) -> Iterator[S]:
         return (s for s in self.subjects.values() if isinstance(s, cls))

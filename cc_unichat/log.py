@@ -4,17 +4,32 @@ import dataclasses
 import json
 import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .model import Effect, Event, Run, State, Subject, Undo, Wait, until
+from . import judge, spend
+from . import reduce as reducers
+from .hosts import JOB
+from .hosts import seq as id_seq
+from .model import Effect, Event, Run, State, Subject, Task, Undo, Wait, until
 from .reduce import reduce
 
-SCHEMA = """
+SESSION_SQL = (
+    "coalesce(json_extract(data, '$.session'), "
+    "case when json_extract(data, '$.host') like 'cursor:_%' then substr(json_extract(data, '$.host'), 8) end)"
+)
+SESSION_WHERE = (
+    "kind in ('run.started', 'run.alive', 'run.ended', 'run.usage') and "
+    "(json_extract(data, '$.session') is not null or json_extract(data, '$.host') like 'cursor:_%')"
+)
+SCHEMA = f"""
 pragma journal_mode = wal; pragma synchronous = normal;
 create table if not exists events (seq integer primary key, at real not null, kind text not null,
     subject text not null, data text not null);
+create index if not exists events_subject on events (subject, seq);
+create index if not exists events_session on events ({SESSION_SQL}) where {SESSION_WHERE};
 create table if not exists outbox (id text primary key, kind text not null, data text not null);
 create table if not exists subjects (id text primary key, kind text not null, data text not null);
 create table if not exists state (key text primary key, value text not null);
@@ -100,7 +115,7 @@ def decode(cls: type[Subject], data: str, known: Collection[str], moved: Collect
 
 
 def load_state(
-    db: sqlite3.Connection,
+    db: sqlite3.Connection, *, prune: bool = True
 ) -> tuple[State | None, dict[str, Any], dict[str, dict[str, str]], dict[str, set[str]]]:
     meta = dict(db.execute("select key, value from state where key in ('seq', 'defects', 'schema')"))
     if "seq" not in meta:
@@ -125,7 +140,10 @@ def load_state(
     if bad := next(((k, i) for i, k, _ in rows if k not in table), None):
         raise StateError(f"saved state cannot load {bad[0]} ({bad[1]}): unknown subject class")
     subjects = {id: decode(table[kind], data, current[kind], moved.get(kind, ()), id) for id, kind, data in rows}
-    return State(MappingProxyType(subjects), seq, MappingProxyType(defects)), saved, current, moved
+    state = State(MappingProxyType(subjects), seq, MappingProxyType(defects))
+    if prune and (row_at := db.execute("select at from events where seq = ?", (seq,)).fetchone()):
+        state = spend.prune(state, row_at[0])
+    return state, saved, current, moved
 
 
 def owned(state: State, effects: Sequence[Effect]) -> dict[str, tuple[str, State]]:
@@ -149,6 +167,62 @@ def unfired(state: State, before: float) -> State:
     stale = [s for s in state.subjects.values() if s.wait and s.wait.deadline is not None and s.wait.deadline < before]
     quiet = [dataclasses.replace(s, wait=dataclasses.replace(s.wait, deadline=None) or None) for s in stale]
     return state.put(*quiet).drop(*(s.id for s in stale if isinstance(s, Undo))) if quiet else state
+
+
+def run_spec(rid: str, state: State, live: bool = False) -> tuple[int, str, str, str | None, str | None] | None:
+    if live and isinstance(r := state.subjects.get(rid), Run):
+        t, info = state.subjects.get(r.about), (id_seq(rid), r.role, r.about, r.lane)
+    elif rid.startswith("run-") and (p := rid[4:].partition("-"))[0].isdigit():
+        if not isinstance(t := state.subjects.get(p[2] if p[1] else f"task-{p[0]}"), Task):
+            return None
+        info = (int(p[0]), t.role, t.id, t.lane)
+    else:
+        return None
+    return (*info, "local" if isinstance(t, Task) and t.role == JOB and t.needs.get("host") == "local" else None)
+
+
+def ev_sid(data: Mapping[str, Any]) -> str | None:
+    if sid := data.get("session"):
+        return sid
+    h = data.get("host")
+    return h[7:] if isinstance(h, str) and h.startswith("cursor:") and h[7:] else None
+
+
+def fold_run(mini: State, ev: Event, full: State) -> State:
+    d, r = ev.data, mini.subjects.get(ev.subject)
+    match ev.kind:
+        case "host.released":
+            return reducers.host_released(mini, ev)[0]
+        case "titled" if isinstance(r, Run):
+            return judge.titled(mini, ev)[0]
+        case "run.usage" if isinstance(r, Run):
+            return spend.record(mini, mini, ev, [])[0]
+        case "run.started" if isinstance(r, Run):
+            cur = reducers.started(mini, ev)[0]
+            return cur.put(replace(cur[r.id], started=ev.at)) if r.started is None else cur
+        case "run.held" if isinstance(r, Run) and r.open:
+            return mini.put(replace(r, started=None))
+        case "run.alive" if isinstance(r, Run) and r.open:
+            return spend.record(mini, reducers.alive(mini, ev)[0], ev, [])[0]
+        case "run.ended" if isinstance(r, Run) and r.open:
+            return spend.record(mini, mini.put(reducers.finish_run(r, ev, d["outcome"])), ev, [])[0]
+        case "deadline.fired" if isinstance(r, Run) and r.open:
+            if r.stream is not None and r.lapses < reducers.HEARTBEAT_LIMIT:
+                return mini.put(replace(r, lapses=r.lapses + 1))
+            stopped = isinstance(t := full.subjects.get(r.about), Task) and t.outcome == "stopped"
+            early = (
+                r.stream is None
+                and stopped
+                and (r.started is None or d.get("deadline", 0) < r.started + reducers.RUN_LEASE)
+            )
+            out = reducers.stopped_outcome(full, r) if early else {}
+            miss = f"lost: no heartbeat ({reducers.HEARTBEAT_LIMIT - 1} checks)"
+            why = out.get("result") or (
+                "lost: run never started" if r.stream is None else "lost: stop did not finish" if stopped else miss
+            )
+            u = reducers.finish_run(r, ev, out.get("outcome", "lost"), why)
+            return spend.record(mini, mini.put(u), ev, [])[0]
+    return mini
 
 
 class Log:
@@ -204,10 +278,14 @@ class Log:
         self.db.executemany(UPSERT_META, meta)
 
     def replay(self, *, rebuild: bool = False) -> State:
-        loaded, saved, cur, moved = (None, {}, {}, {}) if rebuild else load_state(self.db)
+        loaded, saved, cur, moved = (None, {}, {}, {}) if rebuild else load_state(self.db, prune=False)
         if loaded is not None:
             self.sent()
         state, began, last = (base := State() if loaded is None else loaded), {}, None
+        if loaded is not None and (
+            at := self.db.execute("select at from events where seq = ?", (base.seq,)).fetchone()
+        ):
+            state = spend.prune(state, at[0])
         for last in self.events(after=base.seq):
             try:
                 state, effects = reduce(state, last)
@@ -217,10 +295,11 @@ class Log:
                 raise StateError(f"saved state failed folding event seq {last.seq} ({last.kind}): {e}") from e
             began |= owned(state, effects)
         if loaded is None and last is not None:
-            state = unfired(state, last.at - 60.0)
+            state = spend.prune(unfired(state, last.at - 60.0), last.at)
         cand = {k: saved.get(k, {}) | cur.get(k, {}) for k in saved | cur} if loaded is not None else None
         merged = cand if cand is not None and cand != saved else None
-        if rebuild or (loaded is None and state.seq) or state.seq > base.seq or merged is not None:
+        pruned_saved = loaded is not None and state.subjects is not base.subjects
+        if rebuild or (loaded is None and state.seq) or state.seq > base.seq or pruned_saved or merged is not None:
             self.db.execute("begin immediate")
             with self.db:
                 self.persist(base, state, projected(began) if began else {}, full=loaded is None, refresh=merged)
@@ -228,6 +307,80 @@ class Log:
                     rows = [row(s) for s in state.subjects.values() if type(s).__name__ in moved]
                     self.db.executemany(UPSERT_SUB, rows)
         return state
+
+    def run(self, id: str, state: State) -> Run | None:
+        return state.subjects[id] if isinstance(state.subjects.get(id), Run) else self.runs((id,), state).get(id)
+
+    def task_runs(self, task_id: str, state: State) -> list[Run]:
+        live = {r.id: r for r in state.of(Run) if r.about == task_id and r.role != "judge"}
+        own = f"run-{task_id[5:]}" if task_id.startswith("task-") and task_id[5:].isdigit() else ""
+        sql = (
+            "select distinct subject from events where subject = ? "
+            "or (subject >= 'run-' and subject < 'run.' and subject like ?)"
+        )
+        found = {
+            s
+            for (s,) in self.db.execute(sql, (own, f"run-%-{task_id}"))
+            if s == own or ((p := s[4:].partition("-"))[0].isdigit() and p[2] == task_id)
+        }
+        old = self.runs(found - live.keys(), state) if found - live.keys() else {}
+        return sorted((live | old).values(), key=lambda r: id_seq(r.id))
+
+    def runs(self, ids: Collection[str], state: State) -> dict[str, Run]:
+        out: dict[str, Run] = {i: r for i in ids if isinstance(r := state.subjects.get(i), Run)}
+        todo = {i for i in ids if i not in out and i.startswith("run-")}
+        if not todo:
+            return out
+        if jevs := {int(p[0]) for r in todo if (p := r[4:].partition(".jev"))[1] and p[0].isdigit() and p[2].isdigit()}:
+            tmp = state
+            for e in self.events(sorted(jevs)):
+                tmp, _ = spend.record(tmp, tmp, e, [])
+            out |= {r: s for r in todo if isinstance(s := tmp.subjects.get(r), Run)}
+        if not (specs := {r: sp for r in todo if r not in out and (sp := run_spec(r, state)) is not None}):
+            return out
+        evs = self._run_events(specs)
+        if sids := {v for e in evs if (v := ev_sid(e.data))}:
+            marks = ", ".join("?" * len(sids))
+            q = f"select distinct subject from events where {SESSION_WHERE} and {SESSION_SQL} in ({marks})"
+            if extra := {
+                s: sp
+                for (s,) in self.db.execute(q, tuple(sids))
+                if s not in specs and (sp := run_spec(s, state, True)) is not None
+            }:
+                specs |= extra
+                evs = sorted([*evs, *self._run_events(extra)], key=lambda e: e.seq)
+        present = {e.subject for e in evs if e.subject in specs}
+        if not present:
+            return out
+        by_seq = {e.seq: e.at for e in self.events(list({specs[r][0] for r in present}))}
+        seeds = [
+            (
+                s,
+                0,
+                Run(
+                    id=r,
+                    wait=Wait(deadline=(at or 0.0) + reducers.RUN_LEASE),
+                    role=role,
+                    about=about,
+                    lane=lane,
+                    host=h,
+                    started=at,
+                ),
+            )
+            for r in present
+            for s, role, about, lane, h in (specs[r],)
+            for at in (by_seq.get(s),)
+        ]
+        mini = State()
+        for _, kind, item in sorted([*seeds, *((e.seq, 1, e) for e in evs)], key=lambda x: (x[0], x[1])):
+            mini = mini.put(item) if kind == 0 else fold_run(mini, item, state)
+        return out | {r: s for r in todo & present if isinstance(s := mini.subjects.get(r), Run) and not s.open}
+
+    def _run_events(self, specs: Mapping[str, Any]) -> list[Event]:
+        subs = [s for rid in specs for s in (rid, f"release-{rid}")]
+        marks = ", ".join("?" * len(subs))
+        q = f"select seq, at, kind, subject, data from events where subject in ({marks}) order by seq"
+        return [Event(s, a, k, sub, json.loads(d)) for s, a, k, sub, d in self.db.execute(q, subs)]
 
     def sent(self) -> Sent:
         out: Sent = {}

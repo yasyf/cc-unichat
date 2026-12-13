@@ -247,19 +247,27 @@ class Daemon:
         task.add_done_callback(self.running.discard)
 
     async def execute(self, id: str, effect: Effect) -> None:
+        view = self.state
+        if effect.kind in ("run.start", "run.follow", "run.check", "run.stop") and (rid := effect.data.get("run")):
+            if rid not in view.subjects:
+                if (old := self.log.run(rid, view)) is None:
+                    return self.log.drop(id)
+                view = view.put(old)
         try:
-            outcome = None if effect.kind == "canvas" else await self.executors[effect.kind](id, effect, self.state)
+            outcome = None if effect.kind == "canvas" else await self.executors[effect.kind](id, effect, view)
         except Exception as error:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
-        if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
-            outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
+        if outcome is not None and outcome[0] == "run.ended":
+            run = self.state.subjects.get(outcome[1]) or self.log.run(outcome[1], self.state)
+            if run is None or not run.open:
+                outcome = ("run.usage", run.id, p) if run and (p := spend.late_usage(run, outcome[2])) else None
         if outcome is None:
             self.log.drop(id)
             return
         kind, subject, data = outcome
-        if kind == "run.ended":
-            data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+        if kind == "run.ended" and isinstance(r := self.state.subjects.get(subject), Run):
+            data = {**data, **reduce.stopped_outcome(self.state, r)}
         elif kind == "run.alive" and "offset" not in data and effect.kind == "run.check":
             r = self.state.subjects.get(subject)
             if isinstance(r, Run) and r.open and r.stream and not reduce.task_stopped(self.state, r):
@@ -319,17 +327,23 @@ class Daemon:
             ties, subjects = ("lane", "ask", "about"), self.state.subjects.values()
             under = [s for s in subjects if subject in (getattr(s, f, None) for f in ties)]
             under = under if subject else [s for s in subjects if isinstance(s, Lane)]
-            return {s.id: f"{type(s).__name__} {'open' if s.open else 'closed'}" for s in under}
+            rows = {s.id: f"{type(s).__name__} {'open' if s.open else 'closed'}" for s in under}
+            if isinstance(t := self.state.subjects.get(subject), Task) and not t.open:
+                rows |= {r.id: "Run closed" for r in self.log.task_runs(subject, self.state) if r.id not in rows}
+            return rows
         if kind == "show":
             if (found := self.state.subjects.get(subject)) is not None:
                 if isinstance(found, Task):
-                    runs = [r.id for r in self.state.of(Run) if r.about == subject and r.role != "judge"]
+                    src = self.state.of(Run) if found.open else self.log.task_runs(subject, self.state)
+                    runs = [r.id for r in src if r.about == subject and r.role != "judge"]
                     gen = hosts.generations(self.state).get(found.id, 0) if found.after else 0
                     blk = hosts.blocked_by(self.state, found) if found.open else {}
                     return asdict(found) | {"runs": runs, "generation": gen} | ({"blocked_by": blk} if blk else {})
                 if isinstance(found, Change) and not data.get("json"):
                     return short_change(found)
                 return asdict(found) | ask_facts(self.state, found)
+            if subject.startswith("run-") and (old := self.log.run(subject, self.state)) is not None:
+                return asdict(old)
             bare = spend.hosts if data.get("json") else lambda s, t: {"text": spend.live(s, t)}
             return {"unknown": subject} if subject else bare(self.state, self.now())
         if kind == "inbox":
