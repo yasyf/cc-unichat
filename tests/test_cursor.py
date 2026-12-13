@@ -11,7 +11,7 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import changes, cli, config, hosts, run, spend, web
+from cc_unichat import changes, cli, config, effects, hosts, run, spend, web
 from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
@@ -1767,3 +1767,233 @@ async def test_late_cursor_stop_records_paid_usage_once_across_repeated_callback
             assert st[run_id].dollars == pytest.approx(5.7886) and st[run_id].tokens == expected_tokens
         finally:
             replayed.db.close()
+
+
+@pytest.mark.anyio
+async def test_cursor_follower_resumes_after_empty_sse_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+    last_ids: list[str | None] = []
+    waits: list[float] = []
+    stream_calls = 0
+
+    async def fake_wait(delay: float) -> None:
+        waits.append(delay)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal stream_calls
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents"):
+                return httpx.Response(201, json={"agent": {"id": "bc-drop"}, "run": {"id": "cr-drop"}})
+            case ("GET", "/v1/agents/bc-drop/stream"):
+                stream_calls += 1
+                last_ids.append(req.headers.get("Last-Event-ID"))
+                if stream_calls == 1:
+                    return httpx.Response(
+                        200, stream=SSEStream([sse("assistant", {"text": "Step 1"}, eid="1")], gate=gate)
+                    )
+                if stream_calls == 2:
+                    return httpx.Response(200, stream=SSEStream([]))
+                if stream_calls == 3:
+                    return httpx.Response(200, stream=SSEStream([sse("assistant", {"text": "Step 1"}, eid="1")]))
+                if stream_calls == 4:
+                    return httpx.Response(410)
+                chunks = [
+                    sse("assistant", {"text": "Step 2"}, eid="2"),
+                    sse("status", {"agentId": "bc-drop", "status": "FINISHED"}, eid="3"),
+                ]
+                return httpx.Response(200, stream=SSEStream(chunks))
+            case ("GET", "/v1/agents/bc-drop/runs/cr-drop"):
+                if stream_calls < 5:
+                    return httpx.Response(200, json={"id": "cr-drop", "status": "RUNNING"})
+                return httpx.Response(
+                    200, json={"id": "cr-drop", "status": "FINISHED", "result": "Done after empty reconnect"}
+                )
+            case ("GET", "/v1/agents/bc-drop/usage"):
+                return httpx.Response(200, json={"totalUsage": {"inputTokens": 500, "outputTokens": 200}})
+            case ("POST", "/v1/agents/bc-drop/archive"):
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    configure(tmp_path, monkeypatch, handler)
+    monkeypatch.setattr(run, "STEP", 0.02)
+    monkeypatch.setattr(effects, "wait", fake_wait)
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": start_or_stub,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(tmp_path / "home" / "log.db"), executors)
+    try:
+        daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+        await settle(daemon)
+        daemon.submit("task", "ask-1", {"brief": "fix it", "role": "implement", "repo": "o/r"})
+        await settle(daemon)
+        runs = [r for r in daemon.state.of(Run) if r.role == "implement"]
+        assert len(runs) == 1
+        assert runs[0].outcome == "ok" and runs[0].result == "Done after empty reconnect"
+        assert last_ids == [None, "1", "1", "1", "1"]
+        assert waits == [1.0, 2.0, 4.0]
+        assert runs[0].stream is not None
+        entries = [json.loads(line) for line in Path(runs[0].stream).read_text().splitlines()]
+        assert sum(1 for e in entries if e.get("event_id") == "1") == 1
+        assert sum(1 for e in entries if e.get("event_id") == "2") == 1
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_cursor_follower_emits_offset_after_persistent_empty_reconnects_and_retries_transient_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits: list[float] = []
+    status_calls = 0
+    permanent = False
+
+    async def fake_wait(delay: float) -> None:
+        waits.append(delay)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal status_calls
+        match (req.method, req.url.path):
+            case ("GET", "/v1/agents/bc-empty/stream"):
+                return httpx.Response(200, stream=SSEStream([]))
+            case ("GET", "/v1/agents/bc-empty/runs/cr-empty"):
+                status_calls += 1
+                if permanent:
+                    return httpx.Response(401, json={"error": "unauthorized"})
+                if status_calls == 2:
+                    return httpx.Response(503, json={"error": "unavailable"})
+                return httpx.Response(200, json={"id": "cr-empty", "status": "RUNNING"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, handler)
+    monkeypatch.setattr(effects, "wait", fake_wait)
+    stream = tmp_path / "home" / "run-1.jsonl"
+    head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:bc-empty", "agent_id": "bc-empty"}
+    stream.write_text(json.dumps(head | {"run_id": "cr-empty"}) + "\n")
+    live = Run(id="run-1", wait=Wait(deadline=100.0), role="implement", about="task-1", stream=str(stream))
+    state = task_state().put(live)
+
+    kind, subject, data = await run.follow(
+        "1.0", Effect("run.follow", {"run": "run-1", "stream": str(stream), "offset": 0}), state
+    )
+    assert kind == "run.alive" and subject == "run-1"
+    assert data["offset"] == stream.stat().st_size and data["progress"] == "RUNNING"
+    assert waits == [1.0, 2.0, 4.0, 8.0, 15.0]
+
+    waits.clear()
+    permanent = True
+    with pytest.raises(httpx.HTTPStatusError) as exc:
+        await run.follow(
+            "1.1", Effect("run.follow", {"run": "run-1", "stream": str(stream), "offset": data["offset"]}), state
+        )
+    assert exc.value.response.status_code == 401 and waits == []
+
+
+@pytest.mark.anyio
+async def test_daemon_run_check_restores_missing_cursor_follower_without_duplicating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1000.0]
+    outage = [True]
+    finish = [False]
+    stream_open = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def fast_wait(delay: float) -> None:
+        return None
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents"):
+                return httpx.Response(201, json={"agent": {"id": "bc-rec"}, "run": {"id": "cr-rec"}})
+            case ("GET", "/v1/agents/bc-rec/stream"):
+                if outage[0]:
+                    return httpx.Response(503)
+                stream_open.set()
+                return httpx.Response(200, stream=SSEStream([], gate=gate))
+            case ("GET", "/v1/agents/bc-rec/runs/cr-rec"):
+                if outage[0]:
+                    return httpx.Response(503)
+                if finish[0]:
+                    return httpx.Response(
+                        200, json={"id": "cr-rec", "status": "FINISHED", "result": "Recovered via run.check"}
+                    )
+                return httpx.Response(200, json={"id": "cr-rec", "status": "RUNNING"})
+            case ("GET", "/v1/agents/bc-rec/usage"):
+                return httpx.Response(200, json={"totalUsage": {"inputTokens": 100, "outputTokens": 50}})
+            case ("POST", "/v1/agents/bc-rec/archive"):
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    configure(tmp_path, monkeypatch, handler)
+    monkeypatch.setattr(effects, "wait", fast_wait)
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": start_or_stub,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(tmp_path / "home" / "log.db"), executors, now=lambda: now[0])
+    try:
+        daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+        await settle(daemon)
+        daemon.submit("task", "ask-1", {"brief": "fix it", "role": "implement", "repo": "o/r"})
+        await settle(daemon)
+
+        run_id = next(r.id for r in daemon.state.of(Run) if r.role == "implement")
+        assert daemon.state[run_id].open and daemon.log.pending("run.follow") == []
+
+        outage[0] = False
+        now[0] = daemon.state[run_id].wait.deadline
+        daemon.submit("deadline.fired", run_id, {"deadline": now[0]})
+        await asyncio.wait_for(stream_open.wait(), 2.0)
+        assert len(daemon.log.pending("run.follow")) == 1
+
+        await daemon.execute("dup-check", Effect("run.check", {"run": run_id}))
+        assert len(daemon.log.pending("run.follow")) == 1
+
+        finish[0] = True
+        gate.set()
+        await settle(daemon)
+        assert not daemon.state[run_id].open
+        assert daemon.state[run_id].outcome == "ok" and daemon.state[run_id].result == "Recovered via run.check"
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()

@@ -60,10 +60,7 @@ def valid_work(
         bad = [k for k in ("command", "host", "ref") if opts.get(k) is not None]
         checks = [
             (role == "implement" and not (isinstance(repo, str) and repo.strip()), "--role implement needs --repo"),
-            (
-                effort is not None and effort not in ("high", "xhigh"),
-                f"invalid effort {effort!r}: expected high or xhigh",
-            ),
+            (effort not in (None, "high", "xhigh"), f"invalid effort {effort!r}: expected high or xhigh"),
             (bool(bad), f"{role} worker cannot set {', '.join(bad)}"),
         ]
     bad_repo = repo is not None and (not isinstance(repo, str) or not VALID_REPO.fullmatch(repo))
@@ -414,7 +411,7 @@ class CursorCloud:
         hdrs = {"Authorization": f"Bearer {self.api_key}", "Accept": "text/event-stream"}
         hdrs |= {"Last-Event-ID": last_event_id} if last_event_id else {}
         async with httpx.AsyncClient(base_url=CURSOR_API, headers=hdrs, transport=self.transport) as c:
-            async with c.stream("GET", f"/v1/agents/{aid}/stream", timeout=None) as r:
+            async with c.stream("GET", f"/v1/agents/{aid}/stream", timeout=httpx.Timeout(30.0, read=120.0)) as r:
                 if r.status_code in (409, 410):
                     return
                 r.raise_for_status()

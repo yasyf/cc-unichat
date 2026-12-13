@@ -30,10 +30,8 @@ NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lan
 
 
 def normalize_change(subject: Any, data: Mapping[str, Any]) -> tuple[Any, Mapping[str, Any]]:
-    subject = changes.change_id(subject) if isinstance(subject, str) else subject
-    if isinstance(port_of := data.get("port_of"), str):
-        data = {**data, "port_of": changes.change_id(port_of)}
-    return subject, data
+    port = {"port_of": changes.change_id(p)} if isinstance(p := data.get("port_of"), str) else {}
+    return (changes.change_id(subject) if isinstance(subject, str) else subject), {**data, **port}
 
 
 def prepare(
@@ -228,14 +226,18 @@ class Daemon:
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
-        if stale := {id for id, effect in self.log.pending("rewrite") if pages.stale(self.state, effect)}:
-            self.log.drop(*stale)
-            for task in [t for t in self.running if t.get_name() in stale]:
-                task.cancel()
+        self.drop({id for id, effect in self.log.pending("rewrite") if pages.stale(self.state, effect)})
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()
         return self.state
+
+    def drop(self, ids: set[str]) -> None:
+        if ids:
+            self.log.drop(*ids)
+            for task in [t for t in self.running if t.get_name() in ids]:
+                self.running.discard(task)
+                task.cancel()
 
     def spawn(self, id: str, effect: Effect) -> None:
         if any(task.get_name() == id for task in self.running):
@@ -258,6 +260,11 @@ class Daemon:
         kind, subject, data = outcome
         if kind == "run.ended":
             data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+        elif kind == "run.alive" and "offset" not in data and effect.kind == "run.check":
+            r = self.state.subjects.get(subject)
+            if isinstance(r, Run) and r.open and r.stream and not reduce.task_stopped(self.state, r):
+                if not any(e.data["run"] == subject for _, e in self.log.pending("run.follow")):
+                    data = {**data, "offset": p.stat().st_size if (p := Path(r.stream)).is_file() else 0}
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 
     def arm(self) -> None:
@@ -294,11 +301,7 @@ class Daemon:
         extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at), ("stopping", stopping)) if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
         runs = {r.id for r in state.live(Run) if not r.lapses and not reduce.task_stopped(state, r)}
-        if stale := {id for id, e in pending if e.kind == "run.stop" and e.data["run"] in runs}:
-            self.log.drop(*stale)
-            for task in [t for t in self.running if t.get_name() in stale]:
-                self.running.discard(task)
-                task.cancel()
+        self.drop({id for id, e in pending if e.kind == "run.stop" and e.data["run"] in runs})
         return state
 
     async def listen(self, socket: Path) -> asyncio.Server:
