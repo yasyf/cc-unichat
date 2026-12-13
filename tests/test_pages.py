@@ -2023,12 +2023,13 @@ async def test_pending_rewrite_then_metadata_changing_trim_drops_pending_rejects
     )
     assert [{k: v for k, v in blk.items() if k != "id"} for blk in view["blocks"]] == [a, c, d]
 
-    # 3. Unstarted pending R1 effect is rejected before calling model.
+    # 3. The trim made R1 stale, so the daemon dropped it from the outbox before any second model call.
     stale_eff = Effect("rewrite", {"post": page_id, "doc": orig, "edit": edit1_seq})
-    assert await judge.rewrite("99.0", stale_eff, daemon.state) is None
+    assert pages.stale(daemon.state, stale_eff)
+    assert not [e for _, e in daemon.log.pending() if e.kind == "rewrite"]
     assert calls == 1
 
-    # 4. In-flight R1 completes after trim -> rejected by edit stamp, preserving trimmed metadata & blocks.
+    # 4. The trim cancelled in-flight R1, so no stale result or failure arrives and the trimmed page stands.
     publishes_before_stale = len(publishes)
     r1_gate.set()
     while pending := [t for t in daemon.running if not t.done()]:
@@ -2036,7 +2037,7 @@ async def test_pending_rewrite_then_metadata_changing_trim_drops_pending_rejects
     assert daemon.state[page_id].doc == trimmed
     assert daemon.state[page_id].edit == trim_seq
     assert len(publishes) == publishes_before_stale
-    assert any(r.model == "gemini-4-neon" for r in daemon.state.of(Run))
+    assert not any(r.model == "gemini-4-neon" for r in daemon.state.of(Run))
     assert daemon.state.defects == {}
 
     # 5. Second trim dropping head also skips rewrite and advances stamp.
@@ -2075,14 +2076,18 @@ async def test_trim_and_non_trim_aba_stale_page_rewrites_through_daemon_effect_p
     started = [asyncio.Event() for _ in range(4)]
     gates = [asyncio.Event() for _ in range(4)]
     outputs = [stale_rw, abc_rw, ax_rw, fresh_rw]
-    call_index = 0
+    call_index, cancelled = 0, []
 
     async def fake_run(spec: Any, *, backend: Any) -> spawnllm.Response:
         nonlocal call_index
         idx = call_index
         call_index += 1
         started[idx].set()
-        await gates[idx].wait()
+        try:
+            await gates[idx].wait()
+        except asyncio.CancelledError:
+            cancelled.append(idx)
+            raise
         return gemini_response(spec, outputs[idx])
 
     monkeypatch.setattr(spawnllm, "run", fake_run)
@@ -2105,31 +2110,26 @@ async def test_trim_and_non_trim_aba_stale_page_rewrites_through_daemon_effect_p
     daemon.submit("owner.said", "C1/1.0", {"text": "check latency", "channel": "C1"})
     daemon.submit("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"})
 
-    # Part 1 (trim-based A-B-A): [A, B] -> [A, B, C] -> [A, B] trim skips R3 and advances stamp.
+    # Part 1 (trim-based A-B-A): [A, B] -> [A, B, C] -> [A, B]; each newer edit cancels the in-flight rewrite
+    # (R1 by R2's edit, R2 by the trim), and the trim queues none, so neither stale result can land.
     daemon.submit("page", "ask-2", doc_ab)
     page_id, edit1_seq = f"page-{daemon.state.seq}", daemon.state.seq
     await started[0].wait()
     assert daemon.state[page_id].edit == edit1_seq
     daemon.submit("page", "ask-2", {"page": page_id, **doc_abc})
     await started[1].wait()
+    assert cancelled == [0]
     daemon.submit("page", "ask-2", {"page": page_id, **doc_ab})
     edit3_seq = daemon.state.seq
     assert daemon.state[page_id].edit == edit3_seq > edit1_seq
     for task in list(daemon.running):
         if task.get_name().startswith(f"{edit3_seq}."):
             await task
-    assert call_index == 2
+    assert call_index == 2 and cancelled == [0, 1]
+    assert not [e for _, e in daemon.log.pending() if e.kind == "rewrite"]
     publishes_before_stale = len(publishes)
 
-    # Stale R1 matches doc_ab == p.doc, yet is rejected because edit1_seq != edit3_seq.
     gates[0].set()
-    await next(t for t in daemon.running if t.get_name().startswith(f"{edit1_seq}."))
-    assert daemon.state[page_id].doc == doc_ab
-    assert daemon.state[page_id].edit == edit3_seq
-    assert "42.7 ms" in daemon.state[page_id].blocks[0]["text"]
-    assert "~43 ms" not in daemon.state[page_id].blocks[0]["text"]
-    assert len(publishes) == publishes_before_stale
-
     gates[1].set()
     while pending := [t for t in daemon.running if not t.done()]:
         await asyncio.gather(*pending)
@@ -2158,6 +2158,7 @@ async def test_trim_and_non_trim_aba_stale_page_rewrites_through_daemon_effect_p
     assert daemon.state[page_id].doc == fresh_rw
     assert daemon.state[page_id].edit > edit5_seq
     assert len(publishes) == publishes_before_r4 + 1
+    assert cancelled == [0, 1, 2]
     assert daemon.state.defects == {}
     assert Log(db_path).replay(rebuild=True) == daemon.state
 
@@ -2534,13 +2535,10 @@ async def test_page_rewrite_stamp_rejects_title_head_aba_repeated_edits_and_repl
     )
     after, eff = reduce(one, bad_ev)
     assert eff == [] and after["page-1"].title == "T"
-    monkeypatch.setattr(
-        spawnllm, "run", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("bool edit must not call model"))
-    )
-    assert (
-        await judge.rewrite("2.0", Effect("rewrite", {"post": "page-1", "doc": one["page-1"].doc, "edit": True}), one)
-        is None
-    )
+    assert pages.stale(one, Effect("rewrite", {"post": "page-1", "doc": one["page-1"].doc, "edit": True}))
+    assert not pages.stale(one, Effect("rewrite", {"post": "page-1", "doc": one["page-1"].doc, "edit": 1}))
+    assert not pages.stale(one, Effect("rewrite", {"post": "post-5", "doc": {"title": "T", "blocks": []}}))
+    assert not pages.stale(one, Effect("judge", {"post": "page-1", "edit": True}))
 
 
 async def test_old_pending_page_rewrite_effects_are_dropped_cleanly_without_calling_model(
@@ -2582,6 +2580,7 @@ async def test_old_pending_page_rewrite_effects_are_dropped_cleanly_without_call
     }
     daemon = Daemon(Log(db_path), table, lambda: now)
     assert daemon.state[page_id].edit == 0
+    daemon.started()
     daemon.resume()
     while pending := [t for t in daemon.running if not t.done()]:
         await asyncio.gather(*pending)
@@ -2606,8 +2605,7 @@ async def test_old_pending_page_rewrite_effects_are_dropped_cleanly_without_call
     assert daemon.state[page_id].doc == shorter
     assert daemon.state.defects == {}
 
-    # Also verify judge.rewrite drops unstamped, zero, or stale effects against a post-upgrade page before model call.
-    monkeypatch.setattr(spawnllm, "run", fail_if_called)
+    # Also verify the daemon counts unstamped, zero, or stale effects against a post-upgrade page as stale.
     cur_edit = daemon.state[page_id].edit
     assert cur_edit > 0
     for bad in (
@@ -2615,7 +2613,7 @@ async def test_old_pending_page_rewrite_effects_are_dropped_cleanly_without_call
         {"post": page_id, "doc": shorter, "edit": 0},
         {"post": page_id, "doc": shorter, "edit": cur_edit - 1},
     ):
-        assert await judge.rewrite("99.0", Effect("rewrite", bad), daemon.state) is None
+        assert pages.stale(daemon.state, Effect("rewrite", bad))
 
 
 async def test_stopped_lane_stays_asleep_across_metadata_trim_stale_and_matching_rewrites(
