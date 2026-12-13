@@ -19,6 +19,7 @@ import uuid
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime
 from itertools import groupby
@@ -31,6 +32,7 @@ from . import codex, config, context, effects, hosts, reduce, spend
 from .changes import CHANGE_ID, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
+from .judge import retry_after
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task
 from .pages import AskSummary, ask_activity, ask_status, ask_summaries, deliverable_items, runs_by, slotless
@@ -44,6 +46,7 @@ REFRESHING: dict[Path, asyncio.Lock] = {}
 RENEW, RENEW_TIMEOUT, MISSING_RETRY, MISSING_TRIES = PROFILES["hosts"]["renew_before"], 120.0, 300.0, 3
 REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
+PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset({"tokens", "dollars", "session", "offset"})
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
@@ -1202,7 +1205,7 @@ class Host:
         why = f"lost: local process {pid} is gone" if pid else "lost: local process missing"
         return closed(stream, run.id, info[2], why=why)
 
-    async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome:
+    async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome | None:
         with open(stream, "rb") as spool, watched(spool) as wake:
             return await appended(spool, run, offset, wake)
 
@@ -1252,7 +1255,7 @@ class BoxHost(Host):
         renew(info[0].get("host") or run.host, scope(info[0]))
         return await super().probe(run, stream, info, id, state)
 
-    async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome:
+    async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome | None:
         renew(info[0].get("host") or run.host, scope(info[0]))
         return await super().follow(run, stream, info, offset, state)
 
@@ -1295,53 +1298,107 @@ class CursorHost(Host):
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
         return await cursor_settle(cursor_client(), stream, info[0], run, progress=info[4], found=info[2])
 
-    async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome:
+    async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome | None:
         head, prog, last_id = info[0], info[4], info[7]
         aid, client, loop = head["agent_id"], cursor_client(), asyncio.get_running_loop()
-        since, waited, delay, term = loop.time(), 0.0, 1.0, {}
+        emit, reported = PROGRESS.get(), run.progress
+        lines = stream.read_bytes().splitlines() if stream.is_file() else ()
+        seen = {eid for line in lines if (eid := parse_json(line).get("event_id"))}
+        since, waited, delay, cooldown, term = loop.time(), 0.0, 1.0, 0.0, {}
         while True:
-            saw, opened = False, loop.time()
+            saw, tried, opened = False, False, loop.time()
             try:
-                if not term:
+                if not term and cooldown <= 0:
+                    tried = True
                     async with aclosing(client.stream(aid, last_event_id=last_id)) as it:
-                        while True:
-                            try:
-                                window = min(STEP, ALIVE) if prog and prog != run.progress else ALIVE
-                                if (due := None if not saw else opened + window - loop.time()) is not None and due <= 0:
-                                    raise TimeoutError
-                                eid, kind, data = await asyncio.wait_for(anext(it), due)
-                            except TimeoutError:
-                                step = {"progress": prog} if prog and prog != run.progress else {}
-                                return "run.alive", run.id, {"offset": stream.stat().st_size} | step
-                            except StopAsyncIteration:
-                                break
-                            if eid and eid == last_id:
-                                continue
-                            entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
-                            with stream.open("a") as out:
-                                out.write(json.dumps(entry) + "\n")
-                            saw, prog, last_id = True, summary(entry) or prog, eid or last_id
-                            if kind == "done":
-                                break
-                            if (kind == "status" and data.get("status") in TERMINAL) or kind in ("result", "error"):
-                                st = "ERROR" if kind == "error" else data.get("status", "FINISHED")
-                                txt = (data.get("message") or data.get("code")) if kind == "error" else data.get("text")
-                                term = {"status": st, "result": txt}
-                                break
-            except httpx.HTTPError:
-                pass
-            try:
-                res = await cursor_settle(client, stream, head, run, **(term or {"progress": prog, "offset": True}))
+                        pending: asyncio.Task[hosts.SSE] | None = None
+                        unreported, batch = False, opened
+                        try:
+                            while True:
+                                window = min(STEP, ALIVE) if prog and prog != reported else ALIVE
+                                due = None if not unreported else batch + window - loop.time()
+                                if due is None or due > 0:
+                                    pending = pending or asyncio.create_task(anext(it))
+                                    done, _ = await asyncio.wait({pending}, timeout=due)
+                                else:
+                                    done = set()
+                                if not done:
+                                    step = {"progress": prog} if prog and prog != reported else {}
+                                    if emit is None:
+                                        return "run.alive", run.id, {"offset": stream.stat().st_size} | step
+                                    if not emit(run.id, step):
+                                        return None
+                                    reported, unreported = prog or reported, False
+                                    continue
+                                task, pending = pending, None
+                                try:
+                                    eid, kind, data = task.result()
+                                except StopAsyncIteration:
+                                    break
+                                if kind == "done":
+                                    break
+                                if eid and eid in seen:
+                                    continue
+                                entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
+                                with stream.open("a") as out:
+                                    out.write(json.dumps(entry) + "\n")
+                                if eid:
+                                    seen.add(eid)
+                                batch = batch if unreported else loop.time()
+                                saw, unreported, prog, last_id = True, True, summary(entry) or prog, eid or last_id
+                                if (kind == "status" and data.get("status") in TERMINAL) or kind in ("result", "error"):
+                                    st = "ERROR" if kind == "error" else data.get("status", "FINISHED")
+                                    err_txt = data.get("message") or data.get("code")
+                                    term = {"status": st, "result": err_txt if kind == "error" else data.get("text")}
+                                    break
+                        finally:
+                            if pending is not None:
+                                pending.cancel()
+                                with suppress(BaseException):
+                                    await pending
             except httpx.HTTPError as e:
-                c = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else 500
-                if (left := ALIVE - max(loop.time() - since, waited)) <= 0 or (c < 500 and c not in (408, 429)):
+                if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 429:
+                    cooldown = max(cooldown, retry_after(e.response.headers.get("retry-after")) or 0.0)
+            if saw or (tried and loop.time() - opened >= ALIVE):
+                since, waited, delay = loop.time(), 0.0, 1.0
+            reset = False
+            try:
+                res = await cursor_settle(
+                    client, stream, head, run, **(term or {"progress": prog, "offset": emit is None})
+                )
+            except httpx.HTTPError as e:
+                st = e.response if isinstance(e, httpx.HTTPStatusError) else None
+                c = st.status_code if st is not None else 500
+                if c == 429 and st is not None and (ra := retry_after(st.headers.get("retry-after"))) and ra > 0:
+                    cooldown, step, reset = max(cooldown, ra), ra, True
+                elif (left := ALIVE - max(loop.time() - since, waited)) <= 0 or (c < 500 and c not in (408, 429)):
                     raise
+                else:
+                    step = min(delay, left)
             else:
-                left = ALIVE - max(loop.time() - since, waited)
-                if res[0] == "run.ended" or saw or left <= 0:
+                if res[0] == "run.ended":
                     return res
-            await effects.wait(step := min(delay, left))
-            waited, delay = waited + step, min(delay * 2, ALIVE)
+                left = ALIVE - max(loop.time() - since, waited)
+                if emit is None and cooldown <= 0 and (saw or left <= 0):
+                    return res
+                if emit is not None and (saw or left <= 0 or cooldown > 0):
+                    p = res[2].get("progress")
+                    if not emit(run.id, {"progress": p} if p and p != reported else {}):
+                        return None
+                    reported = p or reported
+                if saw:
+                    continue
+                if cooldown > 0 or left <= 0:
+                    step, reset = (min(ALIVE, cooldown) if cooldown > 0 else delay), True
+                else:
+                    step = min(delay, left)
+            t0 = loop.time()
+            await effects.wait(step)
+            cooldown = max(0.0, cooldown - max(loop.time() - t0, step))
+            if reset:
+                since, waited = loop.time(), 0.0
+            else:
+                waited, delay = waited + step, min(delay * 2, ALIVE)
             if done := ended_from(run, inspect_stream(stream), stream):
                 return done
 
@@ -1371,7 +1428,7 @@ def host_driver(head: Mapping[str, Any]) -> Host:
 
 
 @executor("run.follow")
-async def follow(id: str, effect: Effect, state: State) -> Outcome:
+async def follow(id: str, effect: Effect, state: State) -> Outcome | None:
     run, info = state[(d := effect.data)["run"]], inspect_stream(path := Path(d["stream"]))
     return ended_from(run, info, path) or await host_driver(info[0]).follow(run, path, info, d["offset"], state)
 
