@@ -127,15 +127,7 @@ def lineage_set(edges: Sequence[tuple[str, str]], *seeds: str) -> set[str]:
     for parent, child in edges:
         up[child].add(parent)
         down[parent].add(child)
-
-    def walk(adj: Mapping[str, set[str]]) -> set[str]:
-        found, todo = set(seeds), list(set(seeds))
-        while todo:
-            todo.extend(fresh := adj[todo.pop()] - found)
-            found |= fresh
-        return found
-
-    return walk(up) | walk(down)
+    return hosts.reachable(seeds, up.__getitem__) | hosts.reachable(seeds, down.__getitem__)
 
 
 def ruling_scopes(state: State, subject: Subject, seen: set[str], lane: str | None) -> set[str]:
@@ -189,17 +181,21 @@ def projection(state: State, about: str) -> dict[str, Any]:
     ]
     slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
     out |= {"open": rows, "tasks": told, "runs": slim} | ({"caps": lane_caps(state, subject)} if is_lane else {})
-    is_task = isinstance(subject, Task)
+    n = subject.needs if (is_task := isinstance(subject, Task)) else {}
     tries = (
         [r for r in state.of(Run) if r.about == about and r.finished is not None]
-        if is_task and subject.needs.get("node") != "review"
+        if is_task and n.get("node") != "review"
         else []
     )
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     ev = hosts.dep_evidence(state, subject) if is_task else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
-    if isinstance(subject, Task) and subject.needs.get("node") == "work":
-        if crit := subject.needs.get("criteria"):
+    if n.get("node") == "work":
+        out["result"] = (
+            "Your final message is the item result: include the deliverable itself,"
+            " never a pointer to a file on your machine."
+        )
+        if crit := n.get("criteria"):
             out["criteria"] = list(crit)
         if chks := [
             {"id": c.needs.get("check_id", c.id), "command": c.needs["command"], "host": c.needs.get("host", BOX)}
@@ -207,7 +203,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
             if c.needs.get("node") == "check" and "command" in c.needs
         ]:
             out["checks"] = chks
-    if isinstance(subject, Task) and ((n := subject.needs).get("failures") or n.get("history")):
+    if n.get("failures") or n.get("history"):
         out["rework"] = {"round": (r := n.get("reworks", 0)), "reworks": r, "max_rework": n.get("max_rework", 2)}
         out["rework"] |= {k: list(n.get(k) or ()) for k in ("failures", "history")}
     out |= {"rulings": [asdict(r) for r in applying]}
@@ -459,25 +455,40 @@ def prompt(
 
 
 JOB_PY = (
-    "import json, subprocess, sys\n"
-    "p = subprocess.Popen(['bash', '-lc', sys.argv[1]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,"
-    " text=True, errors='replace')\n"
-    "out = ''\n"
-    "for line in p.stdout or ():\n"
-    "    out = (out + line)[-32000:]\n"
-    "    print(json.dumps({'type': 'job.out', 'text': line.rstrip('\\r\\n')}), flush=True)\n"
-    "code = p.wait()\n"
-    "rec = {'type': 'result', 'subtype': 'success' if code == 0 else 'error', 'is_error': code != 0,"
-    " 'result': out or f'exit {code}', 'exit': code}\n"
-    "print(json.dumps(rec), flush=True)\n"
-    "sys.exit(code)\n"
+    "import contextlib, json, os, signal, subprocess, sys, tempfile\n"
+    "p, kw = None, dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')\n"
+    "def emit(c, **d): sys.exit(print(json.dumps({'type': 'result', 'exit': c, **d}), flush=True) or c)\n"
+    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))\n"
+    "try:\n"
+    "    env, cwd, sin = os.environ.copy(), None, None\n"
+    "    if len(sys.argv) > 3:\n"
+    "        r = subprocess.run(['bash', '-lc', sys.argv[3] + ' && pwd'], stdin=subprocess.DEVNULL, **kw)\n"
+    "        if r.returncode:\n"
+    "            emit(r.returncode, subtype='error', is_error=True, unstarted=True,"
+    " result=r.stdout.strip() or f'checkout exited {r.returncode}')\n"
+    "        cwd = r.stdout.strip().splitlines()[-1]\n"
+    "    cm = tempfile.NamedTemporaryFile('wb', prefix='ccu-result-') if len(sys.argv) > 2 else"
+    " contextlib.nullcontext()\n"
+    "    with cm as f:\n"
+    "        if f:\n"
+    "            f.write(sys.stdin.buffer.read()); f.flush()\n"
+    "            env['CCU_RESULT'], sin = f.name, subprocess.DEVNULL\n"
+    "        p = subprocess.Popen(['bash', '-lc', sys.argv[1]], stdin=sin, env=env, cwd=cwd, **kw)\n"
+    "        out = ''\n"
+    "        for line in p.stdout or ():\n"
+    "            out = (out + line)[-32000:]\n"
+    "            print(json.dumps({'type': 'job.out', 'text': line.rstrip('\\r\\n')}), flush=True)\n"
+    "        code = p.wait()\n"
+    "    emit(code, subtype='success' if code == 0 else 'error', is_error=code != 0, result=out or f'exit {code}')\n"
+    "finally:\n"
+    "    if p and p.poll() is None: p.terminate()\n"
 )
 
 
-def box_script(command: str, ref: str | None = None, repo: str | None = None) -> str:
+def box_script(command: str | None, ref: str | None = None, repo: str | None = None) -> str:
     hosts = PROFILES["hosts"]
     if repo is None and ref is None:
-        return command
+        return command or ""
     checkout, baked = hosts.get("box_checkout", ""), hosts.get("box_repo", "")
     if repo is None or (baked and repo.lower() == baked.lower()):
         if not checkout:
@@ -486,8 +497,8 @@ def box_script(command: str, ref: str | None = None, repo: str | None = None) ->
     else:
         tree, url = f"~/box/{shlex.quote(repo.rpartition('/')[2])}", shlex.quote(f"https://github.com/{repo}")
         at = f"git init -q {tree} && cd {tree} && git remote add origin {url}"
-    fetch = f"git fetch -q --depth 1 origin {shlex.quote(ref or 'HEAD')} && git checkout -q FETCH_HEAD"
-    return f"{at} && {fetch} && {command}"
+    prep = f"{at} && git fetch -q --depth 1 origin {shlex.quote(ref or 'HEAD')} && git checkout -q FETCH_HEAD"
+    return f"{prep} && {command}" if command is not None else prep
 
 
 def push_keys(machine: str, only: list[str] | None) -> list[str]:
@@ -634,6 +645,19 @@ async def checkouts(id: str, repo_name: str | None = None, ref: str | None = Non
     return [await checkout(id, r.clone, r.name, ref if r.name == repo_name else None) for r in ordered]
 
 
+async def cleanup_checkouts(id: str, gate: Path) -> None:
+    if not gate.exists() and (made := HOME / "checkouts" / id).exists():
+        shutil.rmtree(made)
+        for target in (r for r in REPOS.values() if r.clone):
+            await output("git", "-C", str(target.clone), "worktree", "prune")
+
+
+async def claim_box(step: str, **extra: Any) -> dict[str, Any]:
+    await refresh_remote_config(claim := remote("pool", "claim", step))
+    c = json.loads(await output(*claim))
+    return {"type": "ccu.start", **extra, "host": c["machine"], "workspace": c["workspace"], "step": step}
+
+
 def detach(
     argv: list[str],
     stream: Path,
@@ -641,13 +665,29 @@ def detach(
     gate: Path,
     env: Mapping[str, str] | None = None,
     trees: Sequence[Path] = (),
+    record: str | None = None,
 ) -> int:
     if gate.exists():
         return int(gate.read_text())
     claim = 'set -C; { echo $$ > "$0"; } 2> /dev/null || exit 0; set +C'
-    tidy = "".join(f"git -C {shlex.quote(str(t))} worktree remove --force {shlex.quote(str(t))}; " for t in trees)
+    tidy = "cd /; " * bool(trees) + "".join(
+        f"git -C {shlex.quote(str(t))} worktree remove --force {shlex.quote(str(t))}; " for t in trees
+    )
     tidy += f"rmdir {shlex.quote(str(trees[0].parent))}; " if trees else ""
-    script = f"{claim}; tidy() {{ :; {tidy}}}; trap 'tidy; exit 143' TERM; \"$@\"; echo '{EXIT}'$?'}}'; tidy"
+    pre, post = "", ""
+    if trees and record:
+        t0, ref = shlex.quote(str(trees[0])), shlex.quote(record)
+        pre = f"ccu_b=$(git -C {t0} rev-parse HEAD 2>/dev/null); "
+        post = (
+            f'ccu_h=$(git -C {t0} rev-parse HEAD 2>/dev/null); if [ -n "$ccu_h" ]; then '
+            f'ccu_n=$(git -C {t0} rev-list --count "$ccu_h" --not ${{ccu_b:+"$ccu_b"}} --remotes=origin 2>/dev/null); '
+            f'[ "${{ccu_n:-0}}" -gt 0 ] && git -C {t0} push -q origin "$ccu_h":{ref} >&2; '
+            """ccu_h=',"head":"'"$ccu_h"'"'; fi; """
+        )
+    script = (
+        f"{claim}; ccu_h=''; {pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; tidy; exit 143' TERM; "
+        f"\"$@\"; rc=$?; trap '' TERM; {post}tidy >&2; printf '{EXIT}%s%s}}\\n' \"$rc\" \"$ccu_h\""
+    )
     fed = stream.with_suffix(".in")
     fed.write_bytes(stdin)
     with fed.open("rb") as feed, stream.open("ab") as out, stream.with_suffix(".log").open("ab") as log:
@@ -668,6 +708,12 @@ async def start_job(
 ) -> Outcome:
     task: Task = state[data["about"]]
     kind, ref, cmd = task.needs.get("host", BOX), task.needs.get("ref"), task.needs["command"]
+    check = task.needs.get("node") == "check"
+    work = w if check and isinstance(w := state.subjects.get(task.needs.get("work") or ""), Task) else None
+    wrun = hosts.latest_run(state, work.id) if work is not None else None
+    stdin = ((wrun.result if wrun else work.why) or "").encode() if work is not None else b""
+    if wrun and wrun.head and (task.repo or (kind != "local" and PROFILES["hosts"].get("box_checkout"))):
+        ref = wrun.head
     step = "ccu-" + id.replace(".", "-")
     try:
         if kind == "local":
@@ -679,21 +725,20 @@ async def start_job(
                 trees = [await checkout(id, clone, task.repo, ref)]
             if not gate.exists():
                 stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
-            pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
+            pid = detach([sys.executable, "-c", JOB_PY, cmd, *(["check"] * check)], stream, stdin, gate, env, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
-        if not head:
-            await refresh_remote_config(claim := remote("pool", "claim", step))
-            c = json.loads(await output(*claim))
-            head = {"type": "ccu.start", "driver": BOX, "host": c["machine"], "workspace": c["workspace"], "step": step}
+        prep = box_script(None, ref=ref, repo=task.repo) if check else ""
+        head = head or await claim_box(step, driver=BOX)
         if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
             await keyed(head["host"], scope(head))
-        script = box_script(cmd, ref=ref, repo=task.repo)
-        argv = [*remote("step", "--id", head["step"], head["host"]), "--", "python3", "-c", JOB_PY, script]
-        pid = detach(argv, stream, b"", gate)
+        step_cmd = remote("step", "--id", head["step"], *(["--stdin"] * check), head["host"])
+        args = [cmd, "check", *([prep] if prep else [])] if check else [box_script(cmd, ref=ref, repo=task.repo)]
+        pid = detach([*step_cmd, "--", "python3", "-c", JOB_PY, *args], stream, stdin, gate)
     except Exception as error:
         if "workspace" in head:
             await output(*remote("destroy", head["workspace"]))
+        await cleanup_checkouts(id, gate)
         return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
     extra |= {"keys_missing": gone} if (gone := MISSING.get(head["host"])) else {}
@@ -801,9 +846,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
             head["step"] = found["step"] or step
         elif not had_head:
-            await refresh_remote_config(claim := remote("pool", "claim", step))
-            c = json.loads(await output(*claim))
-            head = {"type": "ccu.start", "host": c["machine"], "workspace": c["workspace"], "step": step}
+            head = await claim_box(step)
         if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
         if sprite:
@@ -817,19 +860,17 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
-        pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees)
+        record = f"refs/heads/ccu/{id}" if trees and (not repo_name or repo(repo_name).clone) else None
+        pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees, record)
     except Exception as error:
         ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
         if "workspace" in head and head["workspace"] not in ws:
             await output(*remote("destroy", head["workspace"]))
-        if not gate.exists() and (made := HOME / "checkouts" / id).exists():
-            shutil.rmtree(made)
-            for target in (r for r in REPOS.values() if r.clone):
-                await output("git", "-C", str(target.clone), "worktree", "prune")
+        await cleanup_checkouts(id, gate)
         outcome = "lost" if found or head.get("workspace") in ws else "unstarted"
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
-    extra |= {"keys_missing": gone} if (gone := MISSING.get(head["host"])) else {}
+    extra |= {"keys_missing": gone} if sprite and (gone := MISSING.get(head["host"])) else {}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
 
 
@@ -983,9 +1024,7 @@ def cost(message: Mapping[str, Any]) -> tuple[float, dict[str, int]]:
 
 
 def spent(paid: Mapping[str, tuple[float, dict[str, int]]]) -> dict[str, Any]:
-    tokens: Counter[str] = Counter()
-    for _, counts in paid.values():
-        tokens.update(counts)
+    tokens = sum((Counter(counts) for _, counts in paid.values()), Counter())
     last = list(paid.values())[-1][1] if paid else {}
     ctx = sum(v for k, v in last.items() if not k.endswith("/output"))
     return {"dollars": sum(dollars for dollars, _ in paid.values()), "tokens": dict(tokens), "context": ctx}
@@ -1008,6 +1047,8 @@ def ending(
         if code is not None and stream and (never := silent(stream)):
             return {"outcome": "unstarted", "offset": offset, "result": f"unstarted: {never}"}
         return {"outcome": "lost", "offset": offset} | ({"result": why} if why else {})
+    if result.get("unstarted"):
+        return {"outcome": "unstarted", "offset": offset, "result": result.get("result") or "unstarted"}
     usage = result.get("modelUsage", {})
     fields = {"input": "inputTokens", "output": "outputTokens", "cache_read": "cacheReadInputTokens"}
     fields |= {"cache_write": "cacheCreationInputTokens"}
@@ -1027,7 +1068,9 @@ def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | N
     if exited is None:
         return None
     out = ending(result, exited["code"], size, exited.get("why"), stream)
-    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
+    out |= {"context": spent(paid)["context"]} if result and paid else {}
+    out |= {"head": h} if out["outcome"] != "unstarted" and (h := exited.get("head")) else {}
+    return "run.ended", run.id, out
 
 
 async def cursor_paid(client: CursorCloud, head: Mapping[str, Any], rid: str | None) -> dict[str, Any]:
@@ -1068,34 +1111,21 @@ STEP_PROBE = (
     "steps = pathlib.Path.home() / '.cc-remote' / 'steps'\n"
     "d = steps / sys.argv[1]\n"
     "if d.parent != steps or not (lock := d / 'lock').is_file():\n"
-    "    print('ccu.step:unknown:no lock')\n"
-    "    raise SystemExit(0)\n"
-    "fd = os.open(lock, os.O_RDONLY)\n"
-    "try:\n"
-    "    try:\n"
-    "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
-    "    except BlockingIOError:\n"
-    "        print('ccu.step:running')\n"
-    "        raise SystemExit(0)\n"
-    "    fcntl.flock(fd, fcntl.LOCK_UN)\n"
+    "    raise SystemExit(print('ccu.step:unknown:no lock') or 0)\n"
+    "with os.fdopen(os.open(lock, os.O_RDONLY)) as f:\n"
+    "    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+    "    except BlockingIOError: raise SystemExit(print('ccu.step:running') or 0)\n"
+    "    fcntl.flock(f, fcntl.LOCK_UN)\n"
     "    if (ex := d / 'exit').is_file():\n"
     "        code = ex.read_text().strip()\n"
     "        print(f'ccu.step:ended:{code}' if code.lstrip('-').isdigit() else 'ccu.step:unknown:bad exit')\n"
     "    elif (pf := d / 'pid').is_file() and (raw := pf.read_text().strip()).isdigit() and int(raw) > 0:\n"
-    "        alive = False\n"
-    "        for target in (-int(raw), int(raw)):\n"
-    "            try:\n"
-    "                os.kill(target, 0)\n"
-    "                alive = True\n"
-    "            except ProcessLookupError:\n"
-    "                pass\n"
-    "            except PermissionError:\n"
-    "                alive = True\n"
-    "        print('ccu.step:running' if alive else 'ccu.step:ended:')\n"
-    "    else:\n"
-    "        print('ccu.step:unknown:no exit or pid')\n"
-    "finally:\n"
-    "    os.close(fd)\n"
+    "        def up(t):\n"
+    "            try: os.kill(t, 0); return True\n"
+    "            except ProcessLookupError: return False\n"
+    "            except PermissionError: return True\n"
+    "        print('ccu.step:running' if any(up(t) for t in (-int(raw), int(raw))) else 'ccu.step:ended:')\n"
+    "    else: print('ccu.step:unknown:no exit or pid')\n"
 )
 
 
@@ -1363,8 +1393,8 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
                 case "result":
                     result = event
                 case "ccu.exit":
-                    out = ending(result, event["code"], offset, event.get("why"), Path(spool.name))
-                    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
+                    if done := ended_from(run, ({}, 0, result, event, None, paid, offset, None), Path(spool.name)):
+                        return done
                 case _:
                     progress = summary(event) or progress
         window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
