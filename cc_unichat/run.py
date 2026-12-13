@@ -64,7 +64,7 @@ PUBLIC_ENV = (
     "PATH TMPDIR SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE LANG LC_ALL LC_CTYPE "
     "HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy"
 ).split()
-Spool = tuple[dict[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None]
+Spool = tuple[Mapping[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None]
 
 
 def warm_run(state: State, about: str, now: float, *, cursor: bool = False, since: float = 0.0) -> Run | None:
@@ -1286,7 +1286,7 @@ class Host:
         why = f"lost: local process {pid} is gone" if pid else "lost: local process missing"
         return closed(stream, run.id, info[2], why=why)
 
-    async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome | None:
+    async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
         with open(stream, "rb") as spool, watched(spool) as wake:
             return await appended(spool, run, offset, wake)
 
@@ -1336,9 +1336,9 @@ class BoxHost(Host):
         renew(info[0].get("host") or run.host, scope(info[0]))
         return await super().probe(run, stream, info, id, state)
 
-    async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome | None:
-        renew(info[0].get("host") or run.host, scope(info[0]))
-        return await super().follow(run, stream, info, offset, state)
+    async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
+        renew(head.get("host") or run.host, scope(head))
+        return await super().follow(run, stream, head, offset, state)
 
     async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
         if task := ATTACHING.get(run.id):
@@ -1379,12 +1379,12 @@ class CursorHost(Host):
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
         return await cursor_settle(cursor_client(), stream, info[0], run, progress=info[4], found=info[2])
 
-    async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome | None:
-        head, prog, last_id = info[0], info[4], info[7]
+    async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
+        seen: set[str] = set()
+        if done := ended_from(run, info := inspect_stream(stream, seen=seen), stream):
+            return done
         aid, client, loop = head["agent_id"], cursor_client(), asyncio.get_running_loop()
-        emit, reported = PROGRESS.get(), run.progress
-        lines = stream.read_bytes().splitlines() if stream.is_file() else ()
-        seen = {eid for line in lines if (eid := parse_json(line).get("event_id"))}
+        emit, reported, prog, last_id = PROGRESS.get(), run.progress, info[4], info[7]
         since, waited, delay, cooldown, term = loop.time(), 0.0, 1.0, 0.0, {}
         while True:
             saw, tried, opened = False, False, loop.time()
@@ -1503,8 +1503,8 @@ def host_driver(head: Mapping[str, Any]) -> Host:
 
 @executor("run.follow")
 async def follow(id: str, effect: Effect, state: State) -> Outcome | None:
-    run, info = state[(d := effect.data)["run"]], inspect_stream(path := Path(d["stream"]))
-    return ended_from(run, info, path) or await host_driver(info[0]).follow(run, path, info, d["offset"], state)
+    run, path = state[(d := effect.data)["run"]], Path(d["stream"])
+    return await host_driver(head := header(path)[0]).follow(run, path, head, d["offset"], state)
 
 
 @contextmanager
@@ -1525,22 +1525,15 @@ def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
         queue.close()
 
 
-def paid_map(events: Sequence[Mapping[str, Any]]) -> dict[Any, tuple[float, dict[str, int]]]:
-    msgs = (e["message"] for e in events if e.get("type") == "assistant" and e["message"].get("usage"))
-    return {m.get("id"): cost(m) for m in msgs}
-
-
 async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Awaitable[None]]) -> Outcome:
-    loop, progress, held = asyncio.get_running_loop(), None, b""
-    since, start, tr = loop.time(), offset, codex.Translator()
+    loop, tr, paid = asyncio.get_running_loop(), codex.Translator(), {}
+    since, start, pos, held = loop.time(), offset, 0, b""
+    result = at = exited = progress = None
     spool.seek(0)
-    prior = [tr.translate(parse_json(line)) for line in spool.read(offset).splitlines()]
-    result, paid = next((e for e in reversed(prior) if e.get("type") == "result"), None), paid_map(prior)
-    at = next((e.get("head") for e in reversed(prior) if e.get("type") == "ccu.head"), None)
     while True:
         *lines, held = (held + spool.read()).split(b"\n")
         for line in lines:
-            offset += len(line) + 1
+            pos += len(line) + 1
             event = tr.translate(parse_json(line))
             if event.get("type") == "assistant" and event["message"].get("usage"):
                 paid[event["message"].get("id")] = cost(event["message"])
@@ -1550,19 +1543,21 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
                 case "ccu.head":
                     at = event.get("head")
                 case "ccu.exit":
-                    ex = ({"head": at} if at else {}) | event
-                    if done := ended_from(run, ({}, 0, result, ex, None, paid, offset, None), Path(spool.name)):
-                        return done
-                case _:
+                    exited = event
+                case _ if pos > start:
                     progress = summary(event) or progress
+        if exited:
+            ex = {"head": at} | exited if at else exited
+            if done := ended_from(run, ({}, 0, result, ex, None, paid, pos, None), Path(spool.name)):
+                return done
         window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
         try:
-            if (due := None if result or offset == start else since + window - loop.time()) is not None and due <= 0:
+            if (due := None if result or pos <= start else since + window - loop.time()) is not None and due <= 0:
                 raise TimeoutError
             await asyncio.wait_for(wake(), due)
         except TimeoutError:
             step = {"progress": progress} if progress and progress != run.progress else {}
-            return "run.alive", run.id, {"offset": offset, **spent(paid)} | step
+            return "run.alive", run.id, {"offset": pos, **spent(paid)} | step
 
 
 @executor("host.release")
@@ -1590,22 +1585,25 @@ def living(pid: int | None) -> bool:
             return False
 
 
-def inspect_stream(stream: Path) -> Spool:
+def inspect_stream(stream: Path, *, seen: set[str] | None = None) -> Spool:
     if not stream.is_file():
         return {}, 0, None, None, None, {}, 0, None
     raw = stream.read_bytes()
     first, sep, _ = raw.partition(b"\n")
-    head, skip = (parse_json(first), len(first) + 1) if sep else ({}, len(raw))
-    tr = codex.Translator(head.get("model") or "")
+    tr = codex.Translator()
     events = [tr.translate(parse_json(line)) for line in raw.splitlines()]
+    head, skip = (events[0], len(first) + 1) if sep and events else ({}, len(raw))
     rev = list(reversed(events))
     result = next((e for e in rev if e.get("type") == "result"), None)
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
     if exited and (at := next((e.get("head") for e in rev if e.get("type") == "ccu.head"), None)):
         exited = {"head": at} | exited
     progress = next((s for s in map(summary, rev) if s), None)
-    last_id = next((e["event_id"] for e in rev if e.get("event_id")), None)
-    return head, skip, result, exited, progress, paid_map(events), len(raw), last_id
+    paid = {m.get("id"): cost(m) for e in events if e.get("type") == "assistant" and (m := e["message"]).get("usage")}
+    ids = [eid for e in events if (eid := e.get("event_id"))]
+    if seen is not None:
+        seen.update(ids)
+    return head, skip, result, exited, progress, paid, len(raw), ids[-1] if ids else None
 
 
 @executor("run.stop")

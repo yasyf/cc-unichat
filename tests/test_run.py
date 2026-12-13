@@ -4812,7 +4812,7 @@ async def test_a_hung_key_push_never_blocks_follow_or_probe_and_runs_one_push_pe
     monkeypatch.setattr(run.Host, "probe", ok)
     spool = lambda head: (head, 0, None, None, None, {}, 0, None)  # noqa: E731
     stream, box = tmp_path / "s.jsonl", Run(id="run-1", wait=Wait(deadline=1.0), role="builder", about="a", host="m-2")
-    assert await run.BOX_HOST.follow(box, stream, spool({"host": "m-1"}), 0, State()) == ("run.alive", "run-1", {})
+    assert await run.BOX_HOST.follow(box, stream, {"host": "m-1"}, 0, State()) == ("run.alive", "run-1", {})
     await started.wait()
     assert await run.BOX_HOST.probe(box, stream, spool({"host": "m-1"}), "9.0", State()) == ("run.alive", "run-1", {})
     run.KEYS["m-1"] = 0.0
@@ -7130,3 +7130,140 @@ async def test_checkout_keeps_configured_clones_and_falls_back_to_isolated_publi
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+async def test_follow_parses_stream_once_per_tick_preserving_offset_partials_progress_accounting_and_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "ALIVE", 0.04)
+    monkeypatch.setattr(run, "STEP", 0.02)
+    real_parse, real_inspect = run.parse_json, run.inspect_stream
+    parses, inspects = 0, 0
+
+    def count_parse(raw: bytes | str) -> dict[str, Any]:
+        nonlocal parses
+        parses += 1
+        return real_parse(raw)
+
+    def count_inspect(stream: Path, *, seen: set[str] | None = None) -> run.Spool:
+        nonlocal inspects
+        inspects += 1
+        return real_inspect(stream, seen=seen)
+
+    monkeypatch.setattr(run, "parse_json", count_parse)
+    monkeypatch.setattr(run, "inspect_stream", count_inspect)
+
+    def msg_line(i: int, file: str) -> bytes:
+        ev = {
+            "type": "assistant",
+            "message": {
+                "id": f"m{i}",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": file}}],
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+            },
+        }
+        return (json.dumps(ev) + "\n").encode()
+
+    complete = b"".join(msg_line(i, f"f{i}.py") for i in range(10))
+    line10 = msg_line(10, "partial.py")
+    path = spool(tmp_path, {"type": "ccu.start", "host": "local"}, complete + line10[:17])
+    living = Run(id="run-1", wait=Wait(deadline=1.0), role="owner", about="lane-a", stream=str(path))
+    state = State().put(living)
+
+    # Tick 1 (offset=0, trailing partial line): 1 header + 11 complete lines, 0 inspect_stream calls.
+    k1, _, d1 = await run.follow("1.0", Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": 0}), state)
+    unit = (100 * 2.0 + 10 * 10.0) / 1_000_000
+    assert (k1, d1["progress"], d1["offset"], d1["context"]) == (
+        "run.alive",
+        "Read f9.py",
+        path.stat().st_size - 17,
+        100,
+    )
+    assert d1["dollars"] == pytest.approx(10 * unit)
+    assert (parses, inspects) == (12, 0)
+
+    # Tick 2 (finish partial line + user line): 1 header + 13 lines, reassembled partial progress & cost.
+    user_line = b'{"type":"user","message":{"role":"user","content":[]}}\n'
+    with path.open("ab") as out:
+        out.write(line10[17:] + user_line)
+    parses = inspects = 0
+    k2, _, d2 = await run.follow(
+        "1.1", Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": d1["offset"]}), state
+    )
+    assert (k2, d2["progress"], d2["offset"]) == ("run.alive", "Read partial.py", path.stat().st_size)
+    assert d2["dollars"] == pytest.approx(11 * unit)
+    assert (parses, inspects) == (14, 0)
+
+    # Tick 3 (no-step line): prior progress must not leak; still 1 pass.
+    with path.open("ab") as out:
+        out.write(user_line)
+    parses = inspects = 0
+    k3, _, d3 = await run.follow(
+        "1.2", Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": d2["offset"]}), state
+    )
+    assert k3 == "run.alive" and "progress" not in d3 and d3["offset"] == path.stat().st_size
+    assert d3["dollars"] == pytest.approx(11 * unit) and (parses, inspects) == (15, 0)
+
+    # Terminal recovery (ccu.head + result + ccu.exit): works for both offset < exit and offset == EOF in 1 pass.
+    end_lines = (
+        b'{"type":"ccu.head","head":"deadbeef"}\n'
+        + json.dumps(
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": "done",
+                "session_id": "s-1",
+                "modelUsage": {"claude-sonnet-5-5": {"inputTokens": 1100, "outputTokens": 110, "costUSD": 0.42}},
+            }
+        ).encode()
+        + b"\n"
+        + (run.EXIT + "0}\n").encode()
+    )
+    with path.open("ab") as out:
+        out.write(end_lines)
+    for off in (d3["offset"], path.stat().st_size):
+        parses = inspects = 0
+        ke, _, de = await run.follow(
+            "1.3", Effect("run.follow", {"run": "run-1", "stream": str(path), "offset": off}), state
+        )
+        assert (ke, de["outcome"], de["head"], de["result"], de["dollars"], de["context"], de["offset"]) == (
+            "run.ended",
+            "ok",
+            "deadbeef",
+            "done",
+            0.42,
+            100,
+            path.stat().st_size,
+        )
+        assert (parses, inspects) == (18, 0)
+
+    # Cursor follow entry populates seen & last_id in one inspect_stream pass (no second read_bytes pass).
+    cstream = tmp_path / "cursor.jsonl"
+    chead = {"type": "ccu.start", "driver": run.CURSOR, "host": "cursor:bc-1", "agent_id": "bc-1", "run_id": "cr-1"}
+    clines = [chead] + [{"type": "cursor.assistant", "event_id": f"e{i}", "text": f"step {i}"} for i in range(5)]
+    cstream.write_bytes(b"".join((json.dumps(x) + "\n").encode() for x in clines))
+    seen_last: list[str | None] = []
+
+    class FakeCursor:
+        async def stream(self, aid: str, *, last_event_id: str | None = None) -> Any:
+            seen_last.append(last_event_id)
+            yield ("e4", "assistant", {"text": "dup"})
+            yield ("e5", "assistant", {"text": "fresh"})
+            yield ("e6", "status", {"status": "FINISHED", "text": "all done"})
+
+        async def usage_scoped(self, aid: str, rid: str | None) -> tuple[dict[str, int], float, bool]:
+            return ({"inputTokens": 50, "outputTokens": 5}, 0.05, True)
+
+    monkeypatch.setattr(run, "cursor_client", lambda: FakeCursor())
+    crun = Run(id="run-c", wait=Wait(deadline=1.0), role="implement", about="t-c", stream=str(cstream))
+    parses = inspects = 0
+    ck, _, cd = await run.follow(
+        "2.0", Effect("run.follow", {"run": "run-c", "stream": str(cstream), "offset": 0}), State().put(crun)
+    )
+    assert (ck, cd["outcome"], cd["result"], seen_last) == ("run.ended", "ok", "all done", ["e4"])
+    saved = [json.loads(line) for line in cstream.read_text().splitlines()]
+    assert [e.get("event_id") for e in saved if e.get("event_id")] == ["e0", "e1", "e2", "e3", "e4", "e5", "e6"]
+    # 1 header + 6 entry inspect_stream lines + 8 fresh cursor_settle inspect_stream lines (no duplicate seen pass).
+    assert (parses, inspects) == (1 + 6 + 8, 2)
