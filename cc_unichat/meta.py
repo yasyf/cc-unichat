@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .changes import spawned
+from .changes import Change, spawned
 from .effects import Outcome, executor, wait
-from .hosts import META
-from .model import OWNER, Ask, Effect, Event, Lane, State, Subject, Task, Wait, dashboard
-from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, on, schedule, settle
+from .hosts import META, seq
+from .model import OWNER, Ask, Effect, Event, Lane, Run, State, Subject, Task, Wait, dashboard
+from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, child_of, deliver, on, schedule, settle
 
 BLOCKING, REPORTED, BUS_DOWN, RETELL, tell_wait = "ask.", "reported: ", 75, 30.0, wait
 
@@ -24,6 +24,30 @@ def clusters(state: State) -> list[Defect]:
 
 def count(state: State, defect: Defect) -> int:
     return sum(state.defects.get(signature, 0) for signature in defect.signatures)
+
+
+def shipped_ask(state: State, defect: Defect) -> Ask | None:
+    if not (isinstance(ask := state.subjects.get(defect.ask or ""), Ask) and ask.open and ask.front is None):
+        return None
+    asks = {ask.id}
+    while extra := {a.id for a in state.of(Ask) if a.parent in asks and a.id not in asks}:
+        asks |= extra
+    if any(s.open and child_of(s) in asks for s in state.subjects.values()):
+        return None
+    if any((t := state.subjects.get(i)) and t.open and not isinstance(t, Run) for i in ask.wait.until):
+        return None
+    return ask if any(c.ask in asks and c.status == "merged" for c in state.of(Change)) else None
+
+
+def detach(state: State, event: Event, defect: Defect, pre: int, *, origin: int = 0) -> Result:
+    if count(state, defect) <= pre or not (ask := shipped_ask(state, defect)):
+        return state, []
+    state = state.put(detached := replace(defect, ask=None, tasked=pre))
+    if earns(state, detached) or not (ask.lane and ask.lane in state.subjects):
+        return state, []
+    if origin and origin != event.seq:
+        state = deliver(state, ask.lane, replace(event, seq=origin), ask.id, wake=False, live=True)
+    return settle(deliver(state, ask.lane, event, ask.id, live=True), ask.lane, event)
 
 
 def earns(state: State, defect: Defect) -> bool:
@@ -60,6 +84,9 @@ def tallied(before: State, state: State, event: Event, effects: list[Effect]) ->
         named = {d.id: d.signatures[0] for d in clusters(state)}
         judge = {"question": "defect", "about": defect.id, "defect": signature, "clusters": named}
         state, effects = state.put(defect), [*effects, *([Effect("judge", judge)] if reported else [])]
+    for d in [d for d in clusters(state) if d.ask] if before.defects is not state.defects else ():
+        state, more = detach(state, event, d, count(before, d))
+        effects = [*effects, *more]
     fixed = [d for d in clusters(state) if d.ask and (ask := state.subjects.get(d.ask)) and not ask.open]
     state = state.put(*(replace(d, ask=None, tasked=count(state, d)) for d in fixed))
     for defect in [d for d in clusters(state) if earns(state, d)]:
@@ -105,17 +132,19 @@ HANDLERS["problem"] = lambda state, event: (state.defect(f"{REPORTED}{event.data
 HANDLERS["tool.refused"] = lambda state, event: (state.defect(event.data["signature"]), [])
 
 
-def joined(state: State, defect: Defect, cluster: str) -> State:
+def joined(state: State, event: Event, defect: Defect, cluster: str) -> Result:
     defect = replace(defect, wait=None)
     if not (isinstance(into := state.subjects.get(cluster), Defect) and into.signatures and not into.open):
-        return state.put(defect)
-    return state.put(replace(into, signatures=(*into.signatures, *defect.signatures)), replace(defect, signatures=()))
+        return state.put(defect), []
+    pre = count(state, into)
+    merged = replace(into, signatures=(*into.signatures, *defect.signatures))
+    return detach(state.put(merged, replace(defect, signatures=())), event, merged, pre, origin=seq(defect.id))
 
 
 @on("judge:defect")
 def clustered(state: State, event: Event) -> Result:
     defect = state[event.subject]
-    return (joined(state, defect, event.data["cluster"]), []) if defect.open else (state, [])
+    return joined(state, event, defect, event.data["cluster"]) if defect.open else (state, [])
 
 
-WAKE[Defect] = lambda state, event, defect: (joined(state, defect, "new"), [])
+WAKE[Defect] = lambda state, event, defect: joined(state, event, defect, "new")
