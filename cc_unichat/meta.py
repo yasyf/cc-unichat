@@ -3,12 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from .changes import spawned
-from .effects import Outcome, executor
+from .effects import Outcome, executor, wait
 from .hosts import META
 from .model import OWNER, Ask, Effect, Event, Lane, State, Subject, Task, Wait, dashboard
 from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, on, schedule, settle
 
-BLOCKING, REPORTED = "ask.", "reported: "
+BLOCKING, REPORTED, BUS_DOWN, RETELL, tell_wait = "ask.", "reported: ", 75, 30.0, wait
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -90,14 +90,14 @@ async def tell(id: str, effect: Effect, state: State) -> Outcome:
     data = effect.data
     argv = ["--drive", "ccu", "--lane", data["lane"], "--kind", data.get("kind", "report"), "--id", f"ccu-{id}"]
     argv += ["--to", data.get("to", "operator@ccu"), "--path", "-"]
-    code, said = await spawned("cci", "post", *argv, stdin=data["text"], warned=True)
-    if code and "to" in data:
-        return "operator.told", data["about"], {"text": f"cci did not deliver to {data['to']}: {said.strip()}"}
-    if code:
+    while (posted := await spawned("cci", "post", *argv, stdin=data["text"], warned=True))[0] == BUS_DOWN:
+        await tell_wait(RETELL)  # cci stored nothing; the same --id lands the tell once its bus answers
+    code, said = posted
+    if code and "to" not in data:
         raise RuntimeError(f"cci post: {said.strip() or f'exited {code}'}")
-    if "to" in data and (notice := said.strip()):
-        return "operator.told", data["about"], {"text": f"cci stored the tell to {data['to']} and said: {notice}"}
-    return "operator.told", data["about"], {}
+    how = "did not deliver to {}:" if code else "stored the tell to {} and said:"
+    told = {"text": f"cci {how.format(data['to'])} {said.strip()}"} if "to" in data and (code or said.strip()) else {}
+    return "operator.told", data["about"], told
 
 
 HANDLERS["operator.told"] = lambda state, event: HANDLERS["tell"](state, event) if "text" in event.data else (state, [])
