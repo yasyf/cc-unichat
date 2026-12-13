@@ -576,7 +576,7 @@ async def test_cursor_late_launch_release_never_conflates_harness_with_external_
     def c_handler(req: httpx.Request) -> httpx.Response:
         if req.url.path.endswith("/cancel"):
             cancelled.append(req.url.path)
-            return httpx.Response(200, json={})
+            return httpx.Response(200, json={"status": "CANCELLED"})
         if req.url.path.endswith("/archive"):
             archived.append(req.url.path)
             return httpx.Response(200, json={})

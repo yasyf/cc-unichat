@@ -430,9 +430,16 @@ class CursorCloud:
                 if ev["data"] or "event" in ev:
                     yield ev.get("id"), ev.get("event", "message"), parse_json("\n".join(ev["data"]))
 
-    async def cancel(self, aid: str, rid: str | None = None) -> None:
-        if rid := rid or (await self.call("GET", f"/v1/agents/{aid}")).json().get("latestRunId"):
-            await self.call("POST", f"/v1/agents/{aid}/runs/{rid}/cancel", ok=(409,))
+    async def cancel(self, aid: str, rid: str | None = None) -> dict[str, Any]:
+        if not rid:
+            r = await self.call("GET", f"/v1/agents/{aid}", ok=(404,))
+            if r.status_code == 404:
+                return parse_json(r.content) | {"_code": 404}
+            rid = parse_json(r.content).get("latestRunId")
+        if rid:
+            r = await self.call("POST", f"/v1/agents/{aid}/runs/{rid}/cancel", ok=(404, 409))
+            return parse_json(r.content) | {"_code": r.status_code}
+        return {}
 
     async def archive(self, aid: str) -> None:
         await self.call("POST", f"/v1/agents/{aid}/archive")
