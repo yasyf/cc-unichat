@@ -96,7 +96,8 @@ def ask_of(state: State, id: str) -> str | None:
 
 
 def rank(state: State, run: Run) -> str:
-    found = state.subjects.get((lane := lane_of(state, run.id)) or "")
+    lane = run.lane if run.lane is not None else lane_of(state, run.about)
+    found = state.subjects.get(lane or "")
     return str(found.rank) if isinstance(found, Lane) else "0" if lane is None and run.role == "judge" else "2"
 
 
@@ -108,7 +109,7 @@ def spent(state: State, at: float, zone: str) -> list[Run]:
 
 def ceiling(state: State, key: str, at: float) -> float:
     day, typed = today(at, budget(state).zone), re.compile(rf"{RAISE} \$([\d,]+) today")
-    raises = [(r, typed.fullmatch(r.answer or "")) for r in state.of(Raise) if r.key == key and r.day == day]
+    raises = [(r, typed.fullmatch(r.answer or "")) for r in state.tracked(Raise) if r.key == key and r.day == day]
     raised = [r.amount if r.answer == r.label else float(m[1].replace(",", "")) for r, m in raises if m]
     return allowance(state, key, at) + sum(raised)
 
@@ -186,7 +187,7 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
             kind, sid = "partial" if partial else was.usage, cur.session or d.get("session") or was.session
             return state.put(replace(cur, dollars=dollars, tokens=tokens, usage=kind, session=sid)), effects
         is_scoped, sid = bool(d.get("scoped")), session_of(was, d)
-        peers = [r for r in before.of(Run) if sid is not None and r.id != was.id and session_of(r) == sid]
+        peers = [r for r in before.of(Run) if r.id != was.id and session_of(r) == sid] if sid is not None else []
         by_start = all(r.started is not None for r in (was, *peers))
 
         def order(r: Run) -> tuple[float, int, str] | tuple[int, str]:
@@ -251,8 +252,11 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
     if not (held or raises):
         return state, effects
     day = today(event.at, budget(state).zone)
-    blocked = {r.key for r in state.of(Raise) if r.day == day and (r.open or r.answer is not None)} if held else set()
-    stopping, released, gens = set(), [], generations(state)
+    blocked = (
+        {r.key for r in state.tracked(Raise) if r.day == day and (r.open or r.answer is not None)} if held else set()
+    )
+    stopping, released = set(), []
+    gens = generations(state, (t for r in held if isinstance(t := state.subjects.get(r.about), Task))) if held else {}
     for run in sorted(held, key=lambda r: run_order(state, gens, r)):
         if reduce.lane_stopped(state, lid := reduce.lane_of_run(state, run)):
             done = replace(run, wait=None, held=None, outcome="stopped", result=f"stopped: {state[lid].stopped}")

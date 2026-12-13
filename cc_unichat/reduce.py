@@ -412,21 +412,22 @@ def child_of(s: Subject) -> str | None:
 
 
 def waiting(state: State, ask: Ask) -> set[str]:
-    return {s.id for s in state.subjects.values() if s.open and child_of(s) == ask.id}
+    return {s.id for s in state.live(Subject) if child_of(s) == ask.id}
 
 
-def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
+def live_by(state: State, *, with_heard: bool = True) -> tuple[dict[str, list[Subject]], set[str]]:
     raw, heard, asks, kids, seen = defaultdict(list), set(), [], {}, set()
-    for s in state.subjects.values():
-        if s.open and isinstance(s, Run):
+    for s in state.live(Subject):
+        if isinstance(s, Run):
             for aid in s.asks if s.role == "owner" else (s.about,) if s.role == "side" else ():
                 raw[aid].append(s)
-        elif s.open and (p := child_of(s)) is not None:
+        elif (p := child_of(s)) is not None:
             raw[p].append(s)
-        if s.open and isinstance(s, Ask):
+        if isinstance(s, Ask):
             asks.append(s.id)
             raw[s.id] += [t for i in s.wait.until if (t := state.subjects.get(i)) and t.open and not isinstance(t, Run)]
-        if isinstance(s, Post) and not s.returned:
+    for s in state.of(Post) if with_heard else ():
+        if not s.returned:
             cur = getattr(state.subjects.get(s.about), "ask", None) or s.about
             while cur and cur not in heard:
                 heard.add(cur)
@@ -650,9 +651,13 @@ def finish_task_run(state: State, event: Event, task: Task, run: Run, outcome: s
 
 
 def sync_waits(state: State) -> tuple[State, list[Task]]:
+    by_task: dict[str, list[Run]] = defaultdict(list)
+    for r in state.live(Run):
+        if r.role != "judge" and not run_fenced(state, r):
+            by_task[r.about].append(r)
     updates, blocked = [], []
     for t in (t for t in state.live(Task) if deps(t) and t.wait.deadline is None and t.role != "parent"):
-        live = [r for r in state.live(Run) if r.about == t.id and r.role != "judge" and not run_fenced(state, r)]
+        live = by_task.get(t.id, ())
         waiting, failed = blockers(state, t)
         if waiting or failed:
             if not any(r.held is None for r in live) and t.wait != (want := OWNER if failed else until(*waiting)):
@@ -680,7 +685,13 @@ def flush_pending(state: State, event: Event, work: Task, outcome: str = "ok", w
 
 def schedule(state: State, event: Event) -> Result:
     effects: list[Effect] = []
-    for w in [t for t in state.of(Task) if "pending" in t.needs and not lane_stopped(state, t.lane)]:
+    pending = {
+        w.id: w
+        for t in state.live(Task)
+        for w in (t, state.subjects.get(t.needs.get("work") or ""))
+        if isinstance(w, Task) and "pending" in w.needs and not lane_stopped(state, w.lane)
+    }
+    for w in pending.values():
         state, more = flush_pending(state, event, w)
         effects += more
     state, _ = sync_waits(state)
@@ -774,9 +785,9 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                         state = deliver(state, task.lane, event, task.ask)
                         state, effects = settle(state, task.lane, event)
                 else:
+                    lost = outcome == "lost"
                     same = (r for r in state.of(Run) if r.about == task.id and seq(r.id) >= fence)
-                    tried = sum(r.outcome == outcome for r in same)
-                    lost, retry = outcome == "lost", tried == 1 and outcome in ("unstarted", "lost")
+                    retry = outcome in ("unstarted", "lost") and sum(r.outcome == outcome for r in same) == 1
                     kept = retry and lost and host(run) == "remote" and run.stream is not None
                     state = state.defect(f"host.lost:{host(run)}") if lost else state
                     if retry:
@@ -1545,13 +1556,11 @@ def effect_failed(state: State, event: Event) -> Result:
 
 
 def lane_work(state: State) -> tuple[list[Lane], set[str], dict[str, set[str]], set[str], list[Any]]:
-    lanes, decs, work, direct, devs = [], set(), {}, set(), []
+    lanes, decs, work, direct, devs = {}, set(), {}, set(), []
     parents = {a.parent for a in state.live(Ask) if a.parent}
-    for s in state.subjects.values():
-        if s.wait is None:
-            lanes += [s] if type(s) is Lane else []
-        elif type(s) is Lane:
-            lanes.append(s)
+    for s in state.live(Subject):
+        if type(s) is Lane:
+            lanes[s.id] = s
             direct.update((s.id,) if s.run else ())
         elif type(s) is model.Record and s.kind == "deviation":
             devs.append(s)
@@ -1566,7 +1575,10 @@ def lane_work(state: State) -> tuple[list[Lane], set[str], dict[str, set[str]], 
                     type(s) is Ask and (s.wait.owner or s.front or s.wait.deadline is not None or s.id in parents)
                 ):
                     direct.add(lid)
-    return lanes, decs, work, direct, devs
+    for lid in (*work, *(r.lane for r in devs if r.lane)):
+        if lid not in lanes and type(ln := state.subjects.get(lid)) is Lane:
+            lanes[lid] = ln
+    return list(lanes.values()), decs, work, direct, devs
 
 
 def closed_child(before: State, state: State, event: Event, effects: list[Effect]) -> Result:

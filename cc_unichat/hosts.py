@@ -73,7 +73,7 @@ def deps(task: Task) -> tuple[str, ...]:
     return tuple(dict.fromkeys(d for d in task.after if isinstance(d, str) and d))
 
 
-def generations(state: State) -> dict[str, int]:
+def generations(state: State, tasks: Iterable[Task] | None = None) -> dict[str, int]:
     memo: dict[str, int] = {}
 
     def depth(tid: str, stack: frozenset[str] = frozenset()) -> int:
@@ -85,7 +85,7 @@ def generations(state: State) -> dict[str, int]:
         g = max((depth(d, nxt) + 1 for d in deps(t) if isinstance(state.subjects.get(d), Task)), default=0)
         return memo.setdefault(tid, g)
 
-    return {t.id: depth(t.id) for t in state.of(Task)}
+    return {t.id: depth(t.id) for t in (state.of(Task) if tasks is None else tasks)}
 
 
 def run_fenced(state: State, run: Run) -> bool:
@@ -126,8 +126,13 @@ def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
     return w, f
 
 
-def blocked_by(state: State, task: Task) -> dict[str, str]:
-    w, f = blockers(state, task)
+def blocked_by(
+    state: State, task: Task, *, blk: Mapping[str, tuple[list[str], list[str]]] | None = None
+) -> dict[str, str]:
+    def get(t: Task) -> tuple[list[str], list[str]]:
+        return blk[t.id] if blk is not None and t.id in blk else blockers(state, t)
+
+    w, f = get(task)
     if not (w or f):
         return {}
     live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}
@@ -139,7 +144,7 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
             if isinstance(s := state.subjects[d], Decision):
                 out[d] = "open"
             else:
-                out[d] = "running" if d in live else "blocked" if any(blockers(state, s)) else "queued"
+                out[d] = "running" if d in live else "blocked" if any(get(s)) else "queued"
     return out
 
 
@@ -161,8 +166,14 @@ def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]
 
 def queued(state: State) -> list[Task]:
     busy = {r.about for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)}
-    stopped, gens = {ln.id for ln in state.of(Lane) if ln.stopped is not None}, generations(state)
-    waiting = [t for t in state.live(Task) if t.id not in busy and t.lane not in stopped and runnable(state, t)]
+    waiting = [
+        t
+        for t in state.live(Task)
+        if t.id not in busy
+        and not (isinstance(ln := state.subjects.get(t.lane), Lane) and ln.stopped is not None)
+        and runnable(state, t)
+    ]
+    gens = generations(state, waiting) if waiting else {}
     return sorted(waiting, key=lambda t: (t.rank, t.lane == META, *task_order(gens, t), t.id))
 
 
@@ -223,8 +234,14 @@ def running(state: State, task: Task, *, exclude: str | None = None) -> tuple[li
     if task.role == JOB:
         held, cap = [r.id for r in live if r.role == JOB], pool_cap(state, task, "jobs")
     else:
-        pool = {t.id for t in state.of(Task) if t.lane == task.lane and t.role != JOB}
-        held = [r.id for r in live if r.about in pool and capped(r.role)]
+        held = [
+            r.id
+            for r in live
+            if capped(r.role)
+            and isinstance(t := state.subjects.get(r.about), Task)
+            and t.lane == task.lane
+            and t.role != JOB
+        ]
         cap = pool_cap(state, task, "agents")
     if lim := task.needs.get("pool_limit"):
         dlim = min(cap, int(lim))
