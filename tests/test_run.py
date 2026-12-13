@@ -6884,3 +6884,249 @@ async def test_review_verdict_fallback_across_offset_and_restart(tmp_path: Path)
     assert (
         fdata["dollars"] == 0.33 and cdata["dollars"] == 0.33 and fdata["context"] == 2265 and cdata["context"] == 2265
     )
+
+
+async def test_checkout_keeps_configured_clones_and_falls_back_to_isolated_public_https(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlsplit
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    backend = str(Path(subprocess.check_output([real_git, "--exec-path"], text=True).strip()) / "git-http-backend")
+    assert Path(backend).is_file()
+    monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+    Log(run.HOME / "log.db").db.close()
+
+    def git(*argv: str) -> str:
+        return subprocess.run(
+            [real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    clones, shas = {}, {}
+    for name in ("mono", "docs"):
+        bare, clone, pusher = tmp_path / f"{name}.git", tmp_path / name, tmp_path / f"{name}-pusher"
+        git("init", "-q", "--bare", "-b", "main", str(bare))
+        git("clone", "-q", str(bare), str(pusher))
+        git("-C", str(pusher), "commit", "-q", "--allow-empty", "-m", f"{name} v1")
+        git("-C", str(pusher), "push", "-q", "origin", "main")
+        shas[name] = git("-C", str(pusher), "rev-parse", "HEAD")
+        git("-C", str(pusher), "commit", "-q", "--allow-empty", "-m", f"{name} v2")
+        git("-C", str(pusher), "push", "-q", "origin", "main")
+        git("clone", "-q", str(bare), str(clone))
+        clones[name] = clone
+        monkeypatch.setitem(REPOS, f"o/{name}", Repo(f"o/{name}", {}, clone))
+    monkeypatch.setitem(PROFILES["session"], "roots", {"DOCS_ROOT": "o/docs"})
+
+    srv_root, pub_pusher = tmp_path / "srv", tmp_path / "ccu-pusher"
+    pub_bare = srv_root / "yasyf" / "cc-unichat.git"
+    pub_bare.parent.mkdir(parents=True)
+    git("init", "-q", "--bare", "-b", "main", str(pub_bare))
+    git("-C", str(pub_bare), "config", "http.receivepack", "false")
+    git("-C", str(pub_bare), "config", "uploadpack.allowAnySHA1InWant", "true")
+    git("clone", "-q", str(pub_bare), str(pub_pusher))
+    git("-C", str(pub_pusher), "commit", "-q", "--allow-empty", "-m", "ccu v1")
+    git("-C", str(pub_pusher), "push", "-q", "origin", "main")
+    pub_sha1 = git("-C", str(pub_pusher), "rev-parse", "HEAD")
+    git("-C", str(pub_pusher), "commit", "-q", "--allow-empty", "-m", "ccu v2")
+    git("-C", str(pub_pusher), "push", "-q", "origin", "main")
+    pub_sha2 = git("-C", str(pub_pusher), "rev-parse", "HEAD")
+
+    seen: list[tuple[str, str | None]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a: Any) -> None:
+            pass
+
+        def handle_git(self) -> None:
+            seen.append((self.path, self.headers.get("Authorization")))
+            if self.path.startswith(("/o/private", "/o/missing")):
+                self.send_response(401 if self.path.startswith("/o/private") else 404)
+                self.end_headers()
+                return
+            u, body = urlsplit(self.path), self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            cgi = {
+                "PATH": os.environ["PATH"],
+                "GIT_PROJECT_ROOT": str(srv_root),
+                "GIT_HTTP_EXPORT_ALL": "1",
+                "PATH_INFO": u.path,
+                "QUERY_STRING": u.query,
+                "REQUEST_METHOD": self.command,
+                "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+                "CONTENT_LENGTH": str(len(body)),
+                "HTTP_GIT_PROTOCOL": self.headers.get("Git-Protocol", ""),
+            }
+            hdrs, _, payload = subprocess.run(
+                [backend], input=body, capture_output=True, env=cgi, check=True
+            ).stdout.partition(b"\r\n\r\n")
+            status, out_h = 200, []
+            for ln in hdrs.decode().splitlines():
+                hk, _, hv = ln.partition(":")
+                if hk.lower() == "status":
+                    status = int(hv.strip().split()[0])
+                else:
+                    out_h.append((hk, hv.strip()))
+            self.send_response(status)
+            for hk, hv in out_h:
+                self.send_header(hk, hv)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        do_GET = do_POST = handle_git
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(run, "PUBLIC_GIT", f"http://127.0.0.1:{port}")
+
+    fake_home, trap_hit = tmp_path / "user-home", fakes / "trap-hit"
+    fake_home.mkdir()
+    trap = tmp_path / "bin" / "trap-askpass"
+    trap.write_text(f"#!/bin/sh\necho hit >> {shlex.quote(str(trap_hit))}\necho decoy\n")
+    trap.chmod(0o755)
+    (fake_home / ".netrc").write_text("machine 127.0.0.1 login decoy password decoy\n")
+    (fake_home / ".gitconfig").write_text(
+        f"[credential]\n\thelper = !{trap}\n"
+        "[http]\n\textraHeader = Authorization: Basic ZGVjb3k6ZGVjb3k=\n"
+        f'[url "file://{tmp_path}/trap/"]\n\tinsteadOf = http://127.0.0.1:{port}/\n'
+    )
+    for k, v in (
+        ("HOME", str(fake_home)),
+        ("XDG_CONFIG_HOME", str(fake_home / ".config")),
+        ("GIT_ASKPASS", str(trap)),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "http.extraHeader"),
+        ("GIT_CONFIG_VALUE_0", "Authorization: Bearer decoy"),
+        ("GITHUB_TOKEN", "decoy-token"),
+    ):
+        monkeypatch.setenv(k, v)
+
+    def make_state(tag: str, role: str, repo_name: str | None, needs: dict[str, Any]) -> tuple[State, Effect, Run]:
+        ask = Ask(id=f"ask-{tag}", wait=OWNER, words="w", source=f"ask-{tag}", lane="lane-a")
+        lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+        task = Task(
+            id=f"task-{tag}", wait=OWNER, ask=ask.id, lane="lane-a", brief="b", role=role, repo=repo_name, needs=needs
+        )
+        r = Run(id=f"run-{tag}", wait=OWNER, role=role, about=task.id, lane="lane-a", host="local")
+        eff = Effect("run.start", {"run": r.id, "role": role, "about": task.id, "lane": "lane-a"})
+        return State().put(lane, ask, task, r), eff, r
+
+    async def launch(tag: str, role: str, repo_name: str | None, needs: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        st, eff, r = make_state(tag, role, repo_name, needs)
+        kind, _, data = await run.start(tag, eff, st)
+        if kind == "run.ended":
+            return kind, data
+        assert kind == "run.started"
+        stream = Path(data["stream"])
+        assert stat.S_IMODE(stream.stat().st_mode) == 0o600
+        await until_true(lambda: run.inspect_stream(stream)[3] is not None)
+        done = run.ended_from(r, run.inspect_stream(stream), stream)
+        assert done is not None
+        return done[0], done[2]
+
+    try:
+        # 1. Existing configured trees: no-repo gets all clones + DOCS_ROOT; named configured repo goes first at ref.
+        k, d = await launch("no-repo", "research", None, {})
+        assert k == "run.ended" and d["outcome"] == "ok" and Path((fakes / "cwd").read_text().strip()).name == "mono"
+        assert (fakes / "siblings").read_text().split() == ["docs", "mono"]
+        assert (fakes / "roots").read_text().strip() == str((run.HOME / "checkouts" / "no-repo" / "docs").resolve())
+        assert not (run.HOME / "checkouts" / "no-repo").exists()
+
+        k, d = await launch("cfg-ref", "research", "o/docs", {"ref": shas["docs"]})
+        assert k == "run.ended" and d["outcome"] == "ok" and Path((fakes / "cwd").read_text().strip()).name == "docs"
+        assert (fakes / "head").read_text().strip() == "docs v1"
+        assert (fakes / "siblings").read_text().split() == ["docs", "mono"]
+        assert (fakes / "roots").read_text().strip() == str((run.HOME / "checkouts" / "cfg-ref" / "docs").resolve())
+        assert seen == []
+
+        # 2. Unconfigured named repo gets public HTTPS first + configured siblings & roots + #214 head without push.
+        k, d = await launch("pub-work", "research", "yasyf/cc-unichat", {"node": "work"})
+        assert k == "run.ended" and d["outcome"] == "ok" and d["head"] == pub_sha2
+        assert (
+            Path((fakes / "cwd").read_text().strip()) == (run.HOME / "checkouts" / "pub-work" / "cc-unichat").resolve()
+        )
+        assert (fakes / "head").read_text().strip() == "ccu v2"
+        assert (fakes / "siblings").read_text().split() == ["cc-unichat", "docs", "mono"]
+        assert (fakes / "roots").read_text().strip() == str((run.HOME / "checkouts" / "pub-work" / "docs").resolve())
+        assert not (run.HOME / "checkouts" / "pub-work").exists()
+
+        # Local commit in a public drive work checkout records the new head without pushing to public HTTPS.
+        commit_py = (
+            "import json, subprocess; "
+            f"g = {json.dumps(real_git)}; "
+            "subprocess.run([g, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', "
+            "'-q', '--allow-empty', '-m', 'loc'], check=True); "
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'ok'}), flush=True)"
+        )
+        orig_cmd = run.command
+        monkeypatch.setattr(run, "command", lambda *a, **kw: ([sys.executable, "-c", commit_py], b""))
+        k, d = await launch("pub-commit", "research", "yasyf/cc-unichat", {"node": "work"})
+        monkeypatch.setattr(run, "command", orig_cmd)
+        assert k == "run.ended" and d["outcome"] == "ok" and d["head"] and d["head"] != pub_sha2
+        assert not (run.HOME / "checkouts" / "pub-commit").exists()
+
+        # 3. Exact ref on non-work public checkout records no head; restart re-checkout over existing tree succeeds.
+        k, d = await launch("pub-rev", "review", "yasyf/cc-unichat", {"node": "review", "ref": pub_sha1})
+        assert k == "run.ended" and d["outcome"] == "ok" and "head" not in d
+        assert (fakes / "head").read_text().strip() == "ccu v1"
+        assert (fakes / "siblings").read_text().split() == ["cc-unichat", "docs", "mono"]
+        assert not (run.HOME / "checkouts" / "pub-rev").exists()
+
+        first = await run.checkouts("pub-retry", "yasyf/cc-unichat")
+        second = await run.checkouts("pub-retry", "yasyf/cc-unichat")
+        assert first == second and [t.name for t in second] == ["cc-unichat", "mono", "docs"]
+        await run.cleanup_checkouts("pub-retry", tmp_path / "no-gate")
+        assert not (run.HOME / "checkouts" / "pub-retry").exists()
+
+        # 4. Private/missing public repo fails closed without auth and cleans up; #193 local job refusal preserved.
+        for bad in ("o/private", "o/missing"):
+            k, d = await launch(f"bad-{bad.split('/')[1]}", "research", bad, {})
+            assert (
+                k == "run.ended"
+                and d["outcome"] == "unstarted"
+                and f"public HTTPS checkout of {bad} failed" in d["result"]
+            )
+            assert not (run.HOME / "checkouts" / f"bad-{bad.split('/')[1]}").exists()
+        assert any(
+            "yasyf/cc-unichat has no clone under [repos]" in m
+            for m in run.hosts.valid_work(run.JOB, {"command": "true", "host": "local", "repo": "yasyf/cc-unichat"})
+        )
+        k, d = await launch("loc-job", run.JOB, "yasyf/cc-unichat", {"command": "true", "host": "local"})
+        assert (
+            k == "run.ended"
+            and d["outcome"] == "unstarted"
+            and "yasyf/cc-unichat has no clone under [repos]" in d["result"]
+        )
+
+        # 5. Cleanup on launch failure and live SIGTERM stop removes both public checkout and configured worktrees.
+        orig_detach = run.detach
+        monkeypatch.setattr(run, "detach", lambda *a, **kw: (_ for _ in ()).throw(OSError("spawn failed")))
+        k, d = await launch("pub-fail", "research", "yasyf/cc-unichat", {})
+        monkeypatch.setattr(run, "detach", orig_detach)
+        assert k == "run.ended" and d["outcome"] == "unstarted" and not (run.HOME / "checkouts" / "pub-fail").exists()
+
+        gate_file = tmp_path / "stop.gate"
+        monkeypatch.setenv("FAKE_GATE", str(gate_file))
+        st_s, eff_s, r_s = make_state("pub-stop", "research", "yasyf/cc-unichat", {})
+        sk, _, sd = await run.start("pub-stop", eff_s, st_s)
+        assert sk == "run.started"
+        await until_true(
+            lambda: (
+                (run.HOME / "runs" / "pub-stop.pid").exists()
+                and (fakes / "cwd").read_text().strip().endswith("pub-stop/cc-unichat")
+            )
+        )
+        live_s = st_s.put(replace(r_s, stream=sd["stream"], pid=sd["pid"]))
+        await run.stop("pub-stop-s", Effect("run.stop", {"run": r_s.id}), live_s)
+        await until_true(lambda: not (run.HOME / "checkouts" / "pub-stop").exists())
+
+        assert not trap_hit.exists()
+        assert seen and all(auth is None for _, auth in seen)
+        assert all("git-receive-pack" not in path for path, _ in seen)
+        assert all(worktrees(c) == 1 for c in clones.values())
+    finally:
+        srv.shutdown()
+        srv.server_close()
