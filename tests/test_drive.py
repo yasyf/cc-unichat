@@ -2597,3 +2597,20 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
         if d2.timer:
             d2.timer.cancel()
         d2.log.db.close()
+
+
+def test_coordinator_guidance_directs_same_turn_drive_revise_for_posted_cards() -> None:
+    from cc_unichat import config, speak
+    from tests.test_run import rules_of
+
+    expected = (
+        "After `ccu decide` posts a verified ordinary draft card, in that same turn use `ccu drive revise` "
+        'to add dependent items with `after: ["<draft>", "<decision>"]`; never predeclare them before the '
+        "decision exists."
+    )
+    owner_only = config.text("roles/owner.md")
+    prompt = rules_of(run.command("owner", None, True))
+    assert owner_only.count(expected) == 1
+    assert speak.system("owner").count(expected) == 1
+    assert prompt.count(expected) == 1
+    assert "card" not in drive.ITEM_KEYS and "card" not in drive.KIND_KEYS
