@@ -528,7 +528,13 @@ async def test_failed_context_write_and_read_wake_lane_with_identity(
     state, woke = log.append(state, 4.0, fk, fs, fd)
     assert state["store-v2/CH01"].status == "failed"
     assert state.defects == {}
-    assert [e.kind for _, e in woke] == ["run.start"]
+    assert [e.kind for _, e in woke] == ["run.start", "context.read"]
+    assert woke[1][1].data == {
+        "repo": "o/docs",
+        "ids": ["store-v2/CH01"],
+        "reconcile": True,
+        "lane": "lane-store",
+    }
     payload = json.loads(run.prompt(state, woke[0][1].data))
     assert payload["events"][0]["kind"] == "context.failed"
     assert payload["events"][0]["data"]["id"] == "store-v2/CH01"
@@ -549,7 +555,13 @@ async def test_failed_context_write_and_read_wake_lane_with_identity(
     )
     assert state["store-v2/CH02"].status == "failed"
     assert state.defects == {"effect.failed:context.write": 1}
-    assert [e.kind for _, e in ef_woke] == ["run.start"]
+    assert [e.kind for _, e in ef_woke] == ["run.start", "context.read"]
+    assert ef_woke[1][1].data == {
+        "repo": "o/docs",
+        "ids": ["store-v2/CH02"],
+        "reconcile": True,
+        "lane": "lane-store",
+    }
     ef_payload = json.loads(run.prompt(state, ef_woke[0][1].data))
     assert ef_payload["events"][0]["context"]["record"] == "store-v2/CH02"
     assert "blocked" in ef_payload["events"][0]["context"]["error"]
@@ -1218,7 +1230,13 @@ def test_red_check_on_daemon_pr_marks_record_failed_and_wakes_lane(
 
     state, woke = log.append(state, 5.0, hk, hs, hd)
     assert (state["store-v2/CH01"].status, state["store-v2/CH01"].pr) == ("failed", None)
-    assert [e.kind for _, e in woke] == ["run.start"]
+    assert [e.kind for _, e in woke] == ["run.start", "context.read"]
+    assert woke[1][1].data == {
+        "repo": "o/docs",
+        "ids": ["store-v2/CH01"],
+        "reconcile": True,
+        "lane": "lane-store",
+    }
     payload = json.loads(run.prompt(state, woke[0][1].data))
     assert payload["events"][0]["kind"] == "context.failed"
     assert payload["events"][0]["data"]["id"] == "store-v2/CH01"
@@ -1790,7 +1808,7 @@ def test_check_failed_fires_only_for_required_non_cancelled_checks(
 
     state, woke = log.append(state, 5.0, fk, fs, fd)
     assert state["store-v2/CH01"].status == "failed"
-    assert [e.kind for _, e in woke] == ["run.start"]
+    assert [e.kind for _, e in woke] == ["run.start", "context.read"]
     assert dangling(state) == [] and stalled(state) == []
     assert log.replay()["store-v2/CH01"] == state["store-v2/CH01"]
 
@@ -2922,7 +2940,13 @@ def test_closed_unmerged_context_pr_clears_pending_records_via_webhook_and_cci(
     state, woke = log.append(state, 5.0, hk, hs, hd)
     assert (state["store-v2/CH01"].status, state["store-v2/CH01"].pr) == ("failed", None)
     assert (state["store-v2/CH02"].status, state["store-v2/CH02"].pr) == ("failed", None)
-    assert [e.kind for _, e in woke] == ["run.start"]
+    assert [e.kind for _, e in woke] == ["run.start", "context.read"]
+    assert woke[1][1].data == {
+        "repo": "o/docs",
+        "ids": ["store-v2/CH01", "store-v2/CH02"],
+        "reconcile": True,
+        "lane": "lane-store",
+    }
     assert log.replay()["store-v2/CH01"] == state["store-v2/CH01"]
 
     rec_again = Recorder(state)
@@ -3036,7 +3060,20 @@ async def test_missed_github_events_reconcile_closed_merged_and_open_context_prs
     assert (rec3.status, rec3.commit, rec3.pr) == ("open", sha, None)
 
     _, after_out = reduce(state, Event(100, 13.0, "github.missed", "github", {}))
-    assert after_out == [Effect("context.pr", {"repo": "o/docs", "number": 41})]
+    assert after_out == [
+        Effect("context.pr", {"repo": "o/docs", "number": 41}),
+        Effect("context.read", {"repo": "o/docs", "ids": ["store-v2/CH02"], "reconcile": True}),
+    ]
+    rec_out = await context.read("100.1", after_out[1], state)
+    assert rec_out is not None
+    state, _ = log.append(state, 13.5, *rec_out)
+    assert (state["store-v2/CH02"].status, state["store-v2/CH02"].commit, state["store-v2/CH02"].checked) == (
+        "failed",
+        "",
+        sha,
+    )
+    _, quiet_out = reduce(state, Event(101, 14.0, "github.missed", "github", {}))
+    assert quiet_out == [Effect("context.pr", {"repo": "o/docs", "number": 41})]
     assert dangling(state) == [] and stalled(state) == []
     assert log.replay() == state
 
@@ -3345,3 +3382,995 @@ async def test_context_read_cancellation_releases_mirror_lock_for_waiters(
     assert [r["id"] for r in data["records"]] == ["store-v2/CH01"]
     assert git(context.checkout_dir("o/docs", tmp_path), "rev-parse", "HEAD") == sha
     assert "refs/ccu/" not in git(clone, "for-each-ref")
+
+
+@pytest.mark.anyio
+async def test_failed_context_updates_restore_main_records_after_refusal_closure_and_effect_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    obs = clone / "context/store-v2/observations"
+    rulings = clone / "context/store-v2/rulings"
+    obs.mkdir(parents=True)
+    rulings.mkdir(parents=True)
+    (obs / "OB001-runtime.md").write_text(
+        "---\nid: OB001\nkind: observation\nstatus: open\ncites: [RL001]\nlane: lane-store\n---\n# Main runtime OB1\n"
+    )
+    (obs / "OB002-runtime.md").write_text(
+        "---\nid: OB002\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Main runtime OB2\n"
+    )
+    (obs / "OB003-untouched.md").write_text(
+        "---\nid: OB003\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Untouched OB3\n"
+    )
+    (rulings / "RL001-keep.md").write_text(
+        "---\nid: RL001\nkind: ruling\nstatus: ruled\nlane: lane-store\nsource: ask-1\n---\n"
+        "# Main ruling\n> Keep main ruling.\n"
+    )
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed main")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    log = Log(tmp_path / "log.db")
+    state, cfg_out = log.append(
+        State(), 1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}
+    )
+    read_id, read_eff = next(item for item in cfg_out if item[1].kind == "context.read")
+    state, _ = log.append(state, 2.0, *await context.read(read_id, read_eff, state))
+    state, _ = log.append(
+        state, 3.0, "ruling", "lane-store", {"words": "Owner standing ruling", "scope": "lane-store", "source": "dm"}
+    )
+    owner_ruling_id = f"ruling-{state.seq}"
+    assert state["lane-store"].indexed == sha1
+    assert state["ruling-store-v2/RL001"].at == 2.0
+
+    seen_git: list[tuple[str, ...]] = []
+    real_git, real_spawned = context.git, context.spawned
+
+    async def spy_git(path: Path, *args: str) -> str:
+        seen_git.append(args)
+        return await real_git(path, *args)
+
+    async def spy_spawned(*argv: str, **kw: Any) -> tuple[int, str]:
+        if argv and argv[0] == "git" and any(op in argv for op in ("show", "grep")):
+            seen_git.append(argv)
+        return await real_spawned(*argv, **kw)
+
+    monkeypatch.setattr(context, "git", spy_git)
+    monkeypatch.setattr(context, "spawned", spy_spawned)
+
+    bad_ob1 = "---\nid: OB001\nkind: observation\nstatus: open\ncites: [RQ999]\n---\n# Refused stale title\n"
+    state, put_out = log.append(state, 4.0, "context.put", "lane-store", {"name": "OB001-runtime.md", "text": bad_ob1})
+    assert state["store-v2/OB001"].status == "pending" and state["store-v2/OB001"].title == "Refused stale title"
+    fk, fs, fd = await context.write(put_out[0][0], put_out[0][1], state)
+    assert fk == "context.failed" and "is on main: pass --read" in fd["error"]
+    state, fail_out = log.append(state, 5.0, fk, fs, fd)
+    assert state["store-v2/OB001"].status == "failed"
+    assert [e.kind for _, e in fail_out] == ["run.start", "context.read"]
+    assert fail_out[1][1].data == {
+        "repo": "o/docs",
+        "ids": ["store-v2/OB001"],
+        "reconcile": True,
+        "lane": "lane-store",
+    }
+    payload = json.loads(run.prompt(state, fail_out[0][1].data))
+    assert payload["events"][0]["kind"] == "context.failed" and "pass --read" in payload["events"][0]["data"]["error"]
+    state, _ = log.append(state, 5.5, "run.ended", fail_out[0][1].data["run"], {"outcome": "ok"})
+
+    seen_git.clear()
+    out1 = await context.read(fail_out[1][0], fail_out[1][1], state)
+    assert out1 is not None
+    state, rec_out = log.append(state, 6.0, *out1)
+    assert rec_out == []
+    assert not any(args and args[0] == "ls-tree" for args in seen_git)
+    assert not any("grep" in args for args in seen_git)
+    assert [a[-1] for a in seen_git if "show" in a] == [f"{sha1}:context/store-v2/observations/OB001-runtime.md"]
+    ob1 = state["store-v2/OB001"]
+    assert (ob1.title, ob1.status, ob1.cites, ob1.commit, ob1.pr, ob1.checked) == (
+        "Main runtime OB1",
+        "open",
+        ("RL001",),
+        sha1,
+        None,
+        "",
+    )
+    assert state["lane-store"].indexed == sha1
+
+    bad_ob2 = "---\nid: OB002\nkind: observation\n---\n# Closed PR OB2 title\n"
+    bad_rl1 = "---\nid: RL001\nkind: ruling\nstatus: superseded\n---\n# Closed PR ruling title\n"
+    bad_new = "---\nkind: observation\n---\n# Absent brand new OB4\n"
+    state, put2 = log.append(
+        state,
+        7.0,
+        "context.put",
+        "lane-store",
+        {
+            "files": [
+                {"name": "OB002-runtime.md", "text": bad_ob2},
+                {"name": "RL001-keep.md", "text": bad_rl1},
+                {"name": "new.md", "text": bad_new},
+            ]
+        },
+    )
+    state, _ = log.append(
+        state,
+        8.0,
+        "context.written",
+        "store-v2/OB002",
+        {
+            "repo": "o/docs",
+            "path": "context/store-v2/observations/OB002-runtime.md",
+            "op": put2[0][1].data["op"],
+            "ids": ["store-v2/OB002", "store-v2/RL001", "store-v2/OB004"],
+            "pr": "https://github.com/o/docs/pull/1021",
+        },
+    )
+    closed_body = json.dumps(
+        {
+            "action": "closed",
+            "pull_request": {**PULL["pull_request"], "number": 1021, "merged": False, "state": "closed"},
+            "repository": {"full_name": "o/docs"},
+        }
+    ).encode()
+    rec_hook = Recorder(state)
+    assert webhook.take(rec_hook, KEY, headers(closed_body), closed_body) == 200
+    state, closed_out = log.append(state, 9.0, *rec_hook.submitted[0])
+    assert [e.kind for _, e in closed_out] == ["run.start", "context.read"]
+    state, _ = log.append(state, 9.5, "run.ended", closed_out[0][1].data["run"], {"outcome": "ok"})
+
+    seen_git.clear()
+    out2 = await context.read(closed_out[1][0], closed_out[1][1], state)
+    assert out2 is not None
+    state, _ = log.append(state, 10.0, *out2)
+    assert not any(args and args[0] == "ls-tree" for args in seen_git)
+    assert state["store-v2/OB002"].title == "Main runtime OB2" and state["store-v2/OB002"].status == "open"
+    assert state["store-v2/RL001"].title == "Main ruling" and state["store-v2/RL001"].status == "ruled"
+    assert state["ruling-store-v2/RL001"].at == 2.0 and state["ruling-store-v2/RL001"].words == "Keep main ruling."
+    assert state[owner_ruling_id].words == "Owner standing ruling"
+    ob4 = state["store-v2/OB004"]
+    assert (ob4.status, ob4.commit, ob4.pr, ob4.checked) == ("failed", "", None, sha1)
+
+    state, put3 = log.append(state, 11.0, "context.put", "lane-store", {"name": "OB001-runtime.md", "text": bad_ob1})
+    state, ef_out = log.append(
+        state, 12.0, "effect.failed", put3[0][0], {"kind": "context.write", "error": "Refused('blocked')"}
+    )
+    assert state.defects == {"effect.failed:context.write": 1}
+    assert state[put3[0][1].data["op"]].error == "Refused('blocked')"
+    assert [e.kind for _, e in ef_out] == ["run.start", "context.read"]
+    state, _ = log.append(state, 12.5, "run.ended", ef_out[0][1].data["run"], {"outcome": "ok"})
+    out3 = await context.read(ef_out[1][0], ef_out[1][1], state)
+    assert out3 is not None
+    state, _ = log.append(state, 13.0, *out3)
+    assert state["store-v2/OB001"].title == "Main runtime OB1" and state["store-v2/OB001"].status == "open"
+    assert state[put3[0][1].data["op"]].error == "Refused('blocked')"
+    assert any(
+        "store-v2/OB001 [observation open] Main runtime OB1" in row
+        for row in context.index_rows(state, "o/docs:context/store-v2")
+    )
+    assert dangling(state) == [] and stalled(state) == []
+    assert log.replay() == state and log.replay(rebuild=True) == state
+
+
+@pytest.mark.anyio
+async def test_reconciliation_heals_seven_already_failed_cases_with_changed_slugs_and_suppresses_repeated_absent_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    obs = clone / "context/store-v2/observations"
+    plans = clone / "context/store-v2/plans"
+    rulings = clone / "context/store-v2/rulings"
+    other_obs = clone / "context/other-proj/observations"
+    for d in (obs, plans, rulings, other_obs):
+        d.mkdir(parents=True)
+
+    (obs / "OB001-healthy.md").write_text("---\nid: OB001\nkind: observation\nstatus: open\n---\n# Healthy untouched\n")
+    (rulings / "RL001-base.md").write_text(
+        "---\nid: RL001\nkind: ruling\nstatus: ruled\n---\n# Base ruling\n> Base rule.\n"
+    )
+    (rulings / "RL002-new.md").write_text(
+        "---\nid: RL002\nkind: ruling\nstatus: ruled\nsupersedes: RL001\n---\n# New ruling\n> Superseding rule.\n"
+    )
+    five_ids = ["OB300", "OB306", "OB307", "OB308", "OB309"]
+    for oid in five_ids:
+        body_note = "\nid: OB298\n" if oid == "OB300" else ""
+        head = f"---\nid: {oid}\nkind: observation\nstatus: open\nlane: lane-store\n---\n"
+        (obs / f"{oid}-main.md").write_text(f"{head}# Authoritative {oid}\n{body_note}")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "base commit")
+    sha0 = git(clone, "rev-parse", "HEAD")
+
+    (obs / "OB298-runtime-title.md").write_text(
+        "---\nid: OB298\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Runtime title OB298\n"
+    )
+    (obs / "OB299-runtime-title.md").write_text(
+        "---\nid: OB299\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Runtime title OB299\n"
+    )
+    (obs / "OB299-hold-design.md").write_text(
+        "---\nid: OB401\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Different ID under failed slug\n"
+    )
+    (obs / "OB2980-similar.md").write_text(
+        "---\nid: OB2980\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Prefix-similar ID\n"
+    )
+    (obs / "OB400-unindexed.md").write_text(
+        "---\nid: OB400\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Unindexed later commit\n"
+    )
+    (other_obs / "OB298-other-project.md").write_text(
+        "---\nid: OB298\nkind: observation\nstatus: open\nlane: lane-other\n---\n# Wrong project OB298\n"
+    )
+    (other_obs / "OB999-other-only.md").write_text(
+        "---\nid: OB999\nkind: observation\nstatus: open\nlane: lane-other\n---\n# Exists only in other project\n"
+    )
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "add OB298 OB299 changed slugs and traps")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    log = Log(tmp_path / "log.db")
+    state, _ = replay(
+        log,
+        State(),
+        [
+            (1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}),
+            (
+                2.0,
+                "context.indexed",
+                "o/docs",
+                {
+                    "commit": sha0,
+                    "base": "context/store-v2",
+                    "project": "store-v2",
+                    "records": [
+                        {
+                            "id": "store-v2/OB001",
+                            "project": "store-v2",
+                            "kind": "observation",
+                            "path": "context/store-v2/observations/OB001-healthy.md",
+                            "title": "Healthy untouched",
+                            "status": "open",
+                            "cites": [],
+                            "lane": "lane-store",
+                        },
+                        {
+                            "id": "store-v2/RL001",
+                            "project": "store-v2",
+                            "kind": "ruling",
+                            "path": "context/store-v2/rulings/RL001-base.md",
+                            "title": "Base ruling",
+                            "status": "ruled",
+                            "cites": [],
+                            "lane": "lane-store",
+                            "words": "Base rule.",
+                        },
+                        {
+                            "id": "store-v2/RL002",
+                            "project": "store-v2",
+                            "kind": "ruling",
+                            "path": "context/store-v2/rulings/RL002-new.md",
+                            "title": "New ruling",
+                            "status": "ruled",
+                            "cites": [],
+                            "lane": "lane-store",
+                            "words": "Superseding rule.",
+                            "supersedes": "RL001",
+                        },
+                        *[
+                            {
+                                "id": f"store-v2/{oid}",
+                                "project": "store-v2",
+                                "kind": "observation",
+                                "path": f"context/store-v2/observations/{oid}-main.md",
+                                "title": f"Authoritative {oid}",
+                                "status": "open",
+                                "cites": [],
+                                "lane": "lane-store",
+                            }
+                            for oid in five_ids
+                        ],
+                    ],
+                },
+            ),
+            (3.0, "ruling", "lane-store", {"words": "Direct owner ruling", "scope": "lane-store", "source": "dm"}),
+        ],
+    )
+    direct_ruling = f"ruling-{state.seq}"
+
+    state = state.put(
+        Record(
+            id="store-v2/OB298",
+            wait=None,
+            kind="observation",
+            path="context/store-v2/observations/OB298-hold-design.md",
+            title="Hold design OB298",
+            status="failed",
+            lane="lane-store",
+            commit="",
+            repo="o/docs",
+        ),
+        Record(
+            id="store-v2/OB299",
+            wait=None,
+            kind="observation",
+            path="context/store-v2/observations/OB299-hold-design.md",
+            title="Hold design OB299",
+            status="failed",
+            lane="lane-store",
+            commit="",
+            repo="o/docs",
+        ),
+        Record(
+            id="store-v2/OB999",
+            wait=None,
+            kind="observation",
+            path="context/store-v2/observations/OB999-missing-here.md",
+            title="Absent in store-v2",
+            status="failed",
+            lane="lane-store",
+            commit="",
+            repo="o/docs",
+        ),
+    )
+    state, _ = replay(
+        log,
+        state,
+        [
+            (
+                6.0,
+                "context.put",
+                "lane-store",
+                {
+                    "files": [
+                        {
+                            "name": f"{oid}-main.md",
+                            "text": f"---\nid: {oid}\nkind: observation\n---\n# Closed PR wrong {oid}\n",
+                        }
+                        for oid in five_ids
+                    ]
+                },
+            ),
+            (
+                7.0,
+                "context.written",
+                "store-v2/OB300",
+                {
+                    "repo": "o/docs",
+                    "path": "context/store-v2/observations/OB300-main.md",
+                    "op": f"ctx-op-{state.seq + 1}",
+                    "ids": [f"store-v2/{oid}" for oid in five_ids],
+                    "pr": "o/docs/pull/1021",
+                },
+            ),
+            (
+                8.0,
+                "context.failed",
+                "store-v2/OB300",
+                {
+                    "op": "context.closed",
+                    "id": "store-v2/OB300",
+                    "ids": [f"store-v2/{oid}" for oid in five_ids],
+                    "repo": "o/docs",
+                    "path": "context/store-v2/observations/OB300-main.md",
+                    "paths": [f"context/store-v2/observations/{oid}-main.md" for oid in five_ids],
+                    "lane": "lane-store",
+                    "pr": 1021,
+                    "error": "PR #1021 closed without merging",
+                },
+            ),
+            (
+                9.0,
+                "context.put",
+                "lane-store",
+                {"name": "absent.md", "text": "---\nkind: chunk\n---\n# Never landed\n"},
+            ),
+            (
+                9.2,
+                "context.failed",
+                "store-v2/CH01",
+                {
+                    "op": "context.write",
+                    "op_id": f"ctx-op-{state.seq + 4}",
+                    "id": "store-v2/CH01",
+                    "repo": "o/docs",
+                    "path": "context/store-v2/plans/CH01-never-landed.md",
+                    "lane": "lane-store",
+                    "error": "closed without merging",
+                },
+            ),
+            (9.4, "context.put", "lane-store", {"name": "open.md", "text": "---\nkind: chunk\n---\n# Still open\n"}),
+            (
+                9.6,
+                "context.written",
+                "store-v2/CH02",
+                {
+                    "repo": "o/docs",
+                    "path": "context/store-v2/plans/CH02-still-open.md",
+                    "op": f"ctx-op-{state.seq + 6}",
+                    "pr": "o/docs/pull/50",
+                },
+            ),
+        ],
+    )
+    while state["lane-store"].run:
+        state, _ = log.append(state, 9.8, "run.ended", state["lane-store"].run, {"outcome": "ok"})
+
+    seen_git: list[tuple[str, ...]] = []
+    real_git, real_spawned = context.git, context.spawned
+
+    async def spy_git(path: Path, *args: str) -> str:
+        seen_git.append(args)
+        return await real_git(path, *args)
+
+    async def spy_spawned(*argv: str, **kw: Any) -> tuple[int, str]:
+        if argv and argv[0] == "git" and any(op in argv for op in ("show", "grep")):
+            seen_git.append(argv)
+        return await real_spawned(*argv, **kw)
+
+    monkeypatch.setattr(context, "git", spy_git)
+    monkeypatch.setattr(context, "spawned", spy_spawned)
+
+    state, missed_out = log.append(state, 10.0, "github.missed", "github", {})
+    _, woke_out = reduce(state, Event(99, 10.5, "host.woke", "host", {}))
+    assert [e for _, e in missed_out] == woke_out
+    assert [e.kind for _, e in missed_out] == ["context.pr", "context.read"]
+    read_id, read_eff = missed_out[1]
+    want_ids = sorted(
+        ["store-v2/CH01", "store-v2/OB298", "store-v2/OB299", "store-v2/OB999", *(f"store-v2/{o}" for o in five_ids)]
+    )
+    assert read_eff.data == {"repo": "o/docs", "ids": want_ids, "reconcile": True}
+
+    out = await context.read(read_id, read_eff, state)
+    assert out is not None
+    state, after_rec = log.append(state, 11.0, *out)
+    assert after_rec == []
+    assert not any(args and args[0] == "ls-tree" for args in seen_git)
+    shown = {a[-1].split(":", 1)[1] for a in seen_git if "show" in a}
+    assert "context/store-v2/observations/OB001-healthy.md" not in shown
+    assert "context/store-v2/observations/OB400-unindexed.md" not in shown
+    assert "context/store-v2/observations/OB2980-similar.md" not in shown
+    assert not any(p.startswith("context/other-proj/") for p in shown)
+
+    for oid in ("OB298", "OB299"):
+        rec = state[f"store-v2/{oid}"]
+        assert (rec.path, rec.title, rec.status, rec.commit, rec.pr, rec.checked) == (
+            f"context/store-v2/observations/{oid}-runtime-title.md",
+            f"Runtime title {oid}",
+            "open",
+            sha1,
+            None,
+            "",
+        )
+    for oid in five_ids:
+        rec = state[f"store-v2/{oid}"]
+        assert (rec.title, rec.status, rec.commit, rec.pr, rec.checked) == (
+            f"Authoritative {oid}",
+            "open",
+            sha1,
+            None,
+            "",
+        )
+    assert (state["store-v2/CH01"].status, state["store-v2/CH01"].commit, state["store-v2/CH01"].checked) == (
+        "failed",
+        "",
+        sha1,
+    )
+    assert (state["store-v2/OB999"].status, state["store-v2/OB999"].commit, state["store-v2/OB999"].checked) == (
+        "failed",
+        "",
+        sha1,
+    )
+    assert (state["store-v2/CH02"].status, state["store-v2/CH02"].pr) == ("pending", 50)
+    assert state["lane-store"].indexed == sha0
+    assert "store-v2/OB400" not in state.subjects and "store-v2/OB401" not in state.subjects
+    assert "other-proj/OB298" not in state.subjects and "other-proj/OB999" not in state.subjects
+    assert state["ruling-store-v2/RL001"].at == 2.0 and state["ruling-store-v2/RL002"].at == 2.0
+    assert state[direct_ruling].words == "Direct owner ruling"
+
+    seen_git.clear()
+    before_three = state
+    for step, kind, sub in (
+        (11.1, "github.missed", "github"),
+        (11.2, "host.woke", "host"),
+        (11.3, "github.missed", "github"),
+    ):
+        state, rep_out = log.append(state, step, kind, sub, {})
+        assert [e for _, e in rep_out] == [Effect("context.pr", {"repo": "o/docs", "number": 50})]
+    assert seen_git == []
+    assert state.subjects == before_three.subjects
+    assert await context.read("dup.0", read_eff, state) is None
+
+    state, m_out = log.append(state, 11.5, "context.merged", "o/docs", {"commit": sha1})
+    state, _ = log.append(state, 11.6, *await context.read(m_out[0][0], m_out[0][1], state))
+    assert state["lane-store"].indexed == sha1 and state["store-v2/OB400"].title == "Unindexed later commit"
+
+    state, p_same = log.append(
+        state,
+        11.7,
+        "context.put",
+        "lane-store",
+        {"name": "OB300-main.md", "text": "---\nid: OB300\nkind: observation\n---\n# Stale at unchanged cursor\n"},
+    )
+    state, f_same = log.append(
+        state,
+        11.8,
+        "context.failed",
+        "store-v2/OB300",
+        {
+            "op": "context.write",
+            "op_id": p_same[0][1].data["op"],
+            "id": "store-v2/OB300",
+            "repo": "o/docs",
+            "path": "context/store-v2/observations/OB300-main.md",
+            "lane": "lane-store",
+            "error": "refused",
+        },
+    )
+    state, _ = log.append(state, 11.85, "run.ended", f_same[0][1].data["run"], {"outcome": "ok"})
+    assert (state["store-v2/OB300"].status, state["store-v2/OB300"].checked) == ("failed", "")
+    state, same_missed = log.append(state, 11.9, "github.missed", "github", {})
+    assert same_missed[1][1].data == {"repo": "o/docs", "ids": ["store-v2/OB300"], "reconcile": True}
+    seen_git.clear()
+    out_same = await context.read(same_missed[1][0], same_missed[1][1], state)
+    assert out_same is not None
+    state, _ = log.append(state, 11.95, *out_same)
+    assert not any(args and args[0] == "ls-tree" for args in seen_git)
+    assert (state["store-v2/OB300"].title, state["store-v2/OB300"].status, state["store-v2/OB300"].commit) == (
+        "Authoritative OB300",
+        "open",
+        sha1,
+    )
+    for step, kind, sub in (
+        (12.0, "github.missed", "github"),
+        (12.1, "host.woke", "host"),
+        (12.2, "github.missed", "github"),
+    ):
+        state, rep_out = log.append(state, step, kind, sub, {})
+        assert [e for _, e in rep_out] == [Effect("context.pr", {"repo": "o/docs", "number": 50})]
+    assert dangling(state) == [] and stalled(state) == []
+
+    # Saved-state upgrade compatibility: a pre-checked persisted Record row loads with checked == "".
+    raw_schema = json.loads(log.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    raw_schema["Record"].pop("checked", None)
+    raw_ch01 = json.loads(log.db.execute("select data from subjects where id = 'store-v2/CH01'").fetchone()[0])
+    raw_ch01.pop("checked", None)
+    with log.db:
+        log.db.execute("update state set value = ? where key = 'schema'", (json.dumps(raw_schema),))
+        log.db.execute("update subjects set data = ? where id = 'store-v2/CH01'", (json.dumps(raw_ch01),))
+    upgraded = Log(tmp_path / "log.db").replay()
+    assert upgraded["store-v2/CH01"].status == "failed" and upgraded["store-v2/CH01"].checked == ""
+
+
+@pytest.mark.anyio
+async def test_failed_background_reconcile_read_is_transient_and_wakes_no_unrelated_or_stopped_lanes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    obs = clone / "context/store-v2/observations"
+    stop_dev = clone / "context/stopped-proj/lanes/lane-stopped"
+    for d in (obs, stop_dev):
+        d.mkdir(parents=True)
+    (obs / "OB298-runtime-title.md").write_text(
+        "---\nid: OB298\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Runtime OB298\n"
+    )
+    (stop_dev / "DV-lane-stopped-01.md").write_text(
+        "---\nid: DV-lane-stopped-01\nkind: deviation\nstatus: open\ncites: [RL001]\nlane: lane-stopped\n---\n"
+        "# Stopped lane deviation\n"
+    )
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    log = Log(tmp_path / "log.db")
+    state, _ = replay(
+        log,
+        State(),
+        [
+            (1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}),
+            (
+                1.1,
+                "context.indexed",
+                "o/docs",
+                {"commit": sha1, "base": "context/store-v2", "project": "store-v2", "records": []},
+            ),
+            (1.2, "lane.configured", "lane-other-open", {"model": "fable", "context": "o/docs:context/other-open"}),
+            (1.3, "lane.asked", "lane-other-open", {"text": "keep open"}),
+            (1.5, "lane.configured", "lane-other-idle", {"model": "fable", "context": "o/docs:context/other-idle"}),
+            (1.6, "lane.configured", "lane-stopped", {"model": "fable", "context": "o/docs:context/stopped-proj"}),
+            (1.7, "lane.stopped", "lane-stopped", {"why": "done"}),
+        ],
+    )
+    while state["lane-other-open"].run:
+        state, _ = log.append(state, 1.8, "run.ended", state["lane-other-open"].run, {"outcome": "ok"})
+    assert state["lane-other-open"].open and state["lane-other-open"].run is None
+    assert not state["lane-other-idle"].open and state["lane-other-idle"].stopped is None
+    assert state["lane-stopped"].stopped == "done" and not state["lane-stopped"].open
+
+    state = state.put(
+        Record(
+            id="store-v2/OB298",
+            wait=None,
+            kind="observation",
+            path="context/store-v2/observations/OB298-hold-design.md",
+            title="Hold design",
+            status="failed",
+            lane="lane-store",
+            commit="",
+            repo="o/docs",
+        ),
+        Record(
+            id="store-v2/CH01",
+            wait=None,
+            kind="chunk",
+            path="context/store-v2/plans/CH01-absent.md",
+            title="Never landed",
+            status="failed",
+            lane="lane-store",
+            commit="",
+            repo="o/docs",
+        ),
+        Record(
+            id="stopped-proj/DV-lane-stopped-01",
+            wait=None,
+            kind="deviation",
+            path="context/stopped-proj/lanes/lane-stopped/DV-lane-stopped-01.md",
+            title="Failed deviation",
+            status="failed",
+            lane="lane-stopped",
+            commit="",
+            repo="o/docs",
+        ),
+        Record(
+            id="stopped-proj/CH01",
+            wait=None,
+            kind="chunk",
+            path="context/stopped-proj/plans/CH01-absent.md",
+            title="Stopped absent",
+            status="failed",
+            lane="lane-stopped",
+            commit="",
+            repo="o/docs",
+        ),
+    )
+
+    real_fetch, real_spawned = context.fetch, context.spawned
+
+    # 1. Transient fetch timeout on github.missed background reconcile read.
+    async def timeout_fetch(c: Path, ref: str = "HEAD", *, track: bool = True, timeout: float | None = None) -> str:
+        raise TimeoutError("git fetch timed out")
+
+    monkeypatch.setattr(context, "fetch", timeout_fetch)
+    state, m1 = log.append(state, 2.0, "github.missed", "github", {})
+    assert [e.kind for _, e in m1] == ["context.read"]
+    fk1, fs1, fd1 = await context.read(m1[0][0], m1[0][1], state)
+    assert (fk1, fs1, fd1["op"], fd1["reconcile"]) == ("context.failed", "o/docs", "context.read", True)
+    state, f1_out = log.append(state, 2.5, fk1, fs1, fd1)
+    assert f1_out == []
+    assert state["lane-other-open"].run is None and state["lane-other-open"].pending == ()
+    assert state["lane-other-idle"].run is None and not state["lane-other-idle"].open
+    assert (
+        state["lane-stopped"].stopped == "done" and state["lane-stopped"].run is None and not state["lane-stopped"].open
+    )
+    assert state["lane-store"].run is None and state["lane-store"].pending == ()
+    assert state["store-v2/OB298"].checked == "" and state["store-v2/CH01"].checked == ""
+
+    # 2. Transient git show I/O error on host.woke retry.
+    monkeypatch.setattr(context, "fetch", real_fetch)
+
+    async def broken_show(*argv: str, **kw: Any) -> tuple[int, str]:
+        if argv and argv[0] == "git" and "show" in argv:
+            return 128, "fatal: unable to read object"
+        return await real_spawned(*argv, **kw)
+
+    monkeypatch.setattr(context, "spawned", broken_show)
+    state, m2 = log.append(state, 3.0, "host.woke", "host", {})
+    assert [e.kind for _, e in m2] == ["context.read"]
+    fk2, fs2, fd2 = await context.read(m2[0][0], m2[0][1], state)
+    assert (fk2, fd2["reconcile"]) == ("context.failed", True) and "unable to read object" in fd2["error"]
+    state, f2_out = log.append(state, 3.5, fk2, fs2, fd2)
+    assert f2_out == []
+    assert state["store-v2/CH01"].checked == "" and state["stopped-proj/CH01"].checked == ""
+
+    # 3. Transient git grep failure (exit 128) on next github.missed retry.
+    async def broken_grep(*argv: str, **kw: Any) -> tuple[int, str]:
+        if argv and argv[0] == "git" and "grep" in argv:
+            return 128, "fatal: bad tree object"
+        return await real_spawned(*argv, **kw)
+
+    monkeypatch.setattr(context, "spawned", broken_grep)
+    state, m3 = log.append(state, 4.0, "github.missed", "github", {})
+    assert [e.kind for _, e in m3] == ["context.read"]
+    fk3, fs3, fd3 = await context.read(m3[0][0], m3[0][1], state)
+    assert (fk3, fd3["reconcile"]) == ("context.failed", True) and "bad tree object" in fd3["error"]
+    state, f3_out = log.append(state, 4.5, fk3, fs3, fd3)
+    assert f3_out == []
+    assert state["store-v2/OB298"].checked == "" and state["store-v2/CH01"].checked == ""
+
+    # 4. Lane-tagged background reconcile read failure also wakes no lane.
+    lane_eff = Effect(
+        "context.read", {"repo": "o/docs", "ids": ["store-v2/OB298"], "reconcile": True, "lane": "lane-store"}
+    )
+    fk4, fs4, fd4 = await context.read("4.9", lane_eff, state)
+    assert (fk4, fs4, fd4["lane"], fd4["reconcile"]) == ("context.failed", "lane-store", "lane-store", True)
+    state, f4_out = log.append(state, 4.9, fk4, fs4, fd4)
+    assert f4_out == [] and state["lane-store"].run is None and state["lane-store"].pending == ()
+
+    # 5. Once transient failures clear, next github.missed recovers OB298 and stopped deviation without waking
+    #    lane-stopped, confirms absent records once, and suppresses the next three github.missed/host.woke.
+    monkeypatch.setattr(context, "spawned", real_spawned)
+    state, m4 = log.append(state, 5.0, "github.missed", "github", {})
+    assert [e.kind for _, e in m4] == ["context.read"]
+    ok = await context.read(m4[0][0], m4[0][1], state)
+    assert ok is not None
+    state, ok_out = log.append(state, 5.5, *ok)
+    assert ok_out == []
+    assert (state["store-v2/OB298"].path, state["store-v2/OB298"].title, state["store-v2/OB298"].status) == (
+        "context/store-v2/observations/OB298-runtime-title.md",
+        "Runtime OB298",
+        "open",
+    )
+    dev = state["stopped-proj/DV-lane-stopped-01"]
+    assert (dev.status, dev.wait, dev.commit) == ("open", None, sha1)
+    assert (
+        state["lane-stopped"].stopped == "done" and state["lane-stopped"].run is None and not state["lane-stopped"].open
+    )
+    assert state["lane-other-open"].run is None and state["lane-other-idle"].run is None
+    assert (state["store-v2/CH01"].status, state["store-v2/CH01"].checked) == ("failed", sha1)
+    assert (state["stopped-proj/CH01"].status, state["stopped-proj/CH01"].checked) == ("failed", sha1)
+
+    for step, kind, sub in (
+        (6.0, "github.missed", "github"),
+        (6.1, "host.woke", "host"),
+        (6.2, "github.missed", "github"),
+    ):
+        state, quiet = log.append(state, step, kind, sub, {})
+        assert quiet == []
+    assert any(e.kind == "context.failed" and e.data.get("reconcile") for e in log.events())
+    assert dangling(state) == [] and stalled(state) == []
+
+
+@pytest.mark.anyio
+async def test_reconciliation_and_stale_failures_preserve_concurrent_newer_pending_and_merged_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    obs = clone / "context/store-v2/observations"
+    obs.mkdir(parents=True)
+    for oid in ("OB300", "OB301", "OB302"):
+        (obs / f"{oid}-main.md").write_text(
+            f"---\nid: {oid}\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Main v1 {oid}\n"
+        )
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "v1")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha1 = git(clone, "rev-parse", "HEAD")
+
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    log = Log(tmp_path / "log.db")
+    state, cfg_out = log.append(
+        State(), 1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}
+    )
+    read_id, read_eff = next(item for item in cfg_out if item[1].kind == "context.read")
+    state, _ = log.append(state, 2.0, *await context.read(read_id, read_eff, state))
+
+    state, put1 = log.append(
+        state,
+        3.0,
+        "context.put",
+        "lane-store",
+        {"name": "OB300-main.md", "text": "---\nid: OB300\nkind: observation\n---\n# Failed v1\n"},
+    )
+    fail1 = {
+        "op": "context.write",
+        "op_id": put1[0][1].data["op"],
+        "id": "store-v2/OB300",
+        "repo": "o/docs",
+        "path": "context/store-v2/observations/OB300-main.md",
+        "lane": "lane-store",
+        "error": "stale",
+    }
+    state, fail1_out = log.append(state, 4.0, "context.failed", "store-v2/OB300", fail1)
+    state, _ = log.append(state, 4.5, "run.ended", fail1_out[0][1].data["run"], {"outcome": "ok"})
+    rk1, rs1, rd1 = await context.read(fail1_out[1][0], fail1_out[1][1], state)
+
+    state, put2 = log.append(
+        state,
+        5.0,
+        "context.put",
+        "lane-store",
+        {"name": "OB300-main.md", "text": "---\nid: OB300\nkind: observation\n---\n# Newer pending v2\n"},
+    )
+    state, _ = log.append(
+        state,
+        6.0,
+        "context.written",
+        "store-v2/OB300",
+        {
+            "repo": "o/docs",
+            "path": "context/store-v2/observations/OB300-main.md",
+            "op": put2[0][1].data["op"],
+            "pr": "o/docs/pull/1050",
+        },
+    )
+    state, _ = log.append(state, 7.0, rk1, rs1, rd1 | {"absent": ["store-v2/OB300"]})
+    assert (
+        state["store-v2/OB300"].title,
+        state["store-v2/OB300"].status,
+        state["store-v2/OB300"].pr,
+        state["store-v2/OB300"].checked,
+    ) == ("Newer pending v2", "pending", 1050, "")
+
+    state, old_put = log.append(
+        state,
+        8.0,
+        "context.put",
+        "lane-store",
+        {"name": "OB301-main.md", "text": "---\nid: OB301\nkind: observation\n---\n# Older in-flight\n"},
+    )
+    state, new_put = log.append(
+        state,
+        9.0,
+        "context.put",
+        "lane-store",
+        {"name": "OB301-main.md", "text": "---\nid: OB301\nkind: observation\n---\n# Newer in-flight\n"},
+    )
+    stale_fail = {
+        "op": "context.write",
+        "op_id": old_put[0][1].data["op"],
+        "id": "store-v2/OB301",
+        "repo": "o/docs",
+        "path": "context/store-v2/observations/OB301-main.md",
+        "lane": "lane-store",
+        "error": "old write refused",
+    }
+    state, stale_out = log.append(state, 10.0, "context.failed", "store-v2/OB301", stale_fail)
+    assert [e.kind for _, e in stale_out] == ["run.start"]
+    assert state["store-v2/OB301"].status == "pending" and state["store-v2/OB301"].title == "Newer in-flight"
+    assert new_put[0][1].data["op"] in state.subjects
+    state, _ = log.append(state, 10.5, "run.ended", stale_out[0][1].data["run"], {"outcome": "ok"})
+
+    state, _ = log.append(
+        state,
+        10.8,
+        "context.written",
+        "store-v2/OB301",
+        {
+            "repo": "o/docs",
+            "path": "context/store-v2/observations/OB301-main.md",
+            "op": old_put[0][1].data["op"],
+            "pr": "o/docs/pull/1059",
+        },
+    )
+    assert state["store-v2/OB301"].pr is None
+
+    state, _ = log.append(
+        state,
+        11.0,
+        "context.written",
+        "store-v2/OB301",
+        {
+            "repo": "o/docs",
+            "path": "context/store-v2/observations/OB301-main.md",
+            "op": new_put[0][1].data["op"],
+            "pr": "o/docs/pull/1060",
+        },
+    )
+    state, put_302 = log.append(
+        state,
+        12.0,
+        "context.put",
+        "lane-store",
+        {"name": "OB302-main.md", "text": "---\nid: OB302\nkind: observation\n---\n# Old PR 1021 OB302\n"},
+    )
+    state, _ = log.append(
+        state,
+        13.0,
+        "context.written",
+        "store-v2/OB302",
+        {
+            "repo": "o/docs",
+            "path": "context/store-v2/observations/OB302-main.md",
+            "op": put_302[0][1].data["op"],
+            "pr": "o/docs/pull/1021",
+        },
+    )
+    closed_shared = {
+        "op": "context.closed",
+        "id": "store-v2/OB301",
+        "path": "context/store-v2/observations/OB301-main.md",
+        "ids": ["store-v2/OB301", "store-v2/OB302"],
+        "paths": [
+            "context/store-v2/observations/OB301-main.md",
+            "context/store-v2/observations/OB302-main.md",
+        ],
+        "repo": "o/docs",
+        "lane": "lane-store",
+        "pr": 1021,
+        "error": "PR #1021 closed without merging",
+    }
+    state, shared_out = log.append(state, 14.0, "context.failed", "store-v2/OB301", closed_shared)
+    assert [e.kind for _, e in shared_out] == ["run.start", "context.read"]
+    assert shared_out[1][1].data["ids"] == ["store-v2/OB302"]
+    assert (state["store-v2/OB301"].status, state["store-v2/OB301"].pr, state["store-v2/OB301"].title) == (
+        "pending",
+        1060,
+        "Newer in-flight",
+    )
+    state, _ = log.append(state, 14.5, "run.ended", shared_out[0][1].data["run"], {"outcome": "ok"})
+    out_302 = await context.read(shared_out[1][0], shared_out[1][1], state)
+    assert out_302 is not None
+    state, _ = log.append(state, 15.0, *out_302)
+    assert (state["store-v2/OB302"].title, state["store-v2/OB302"].status, state["store-v2/OB302"].commit) == (
+        "Main v1 OB302",
+        "open",
+        sha1,
+    )
+
+    # Confirm an absent failed record, then verify a later context.merged still recovers it when it lands.
+    state, put_abs = log.append(
+        state, 15.2, "context.put", "lane-store", {"name": "abs.md", "text": "---\nkind: chunk\n---\n# Later landed\n"}
+    )
+    state, fail_abs = log.append(
+        state,
+        15.3,
+        "context.failed",
+        "store-v2/CH01",
+        {
+            "op": "context.write",
+            "op_id": put_abs[0][1].data["op"],
+            "id": "store-v2/CH01",
+            "repo": "o/docs",
+            "path": "context/store-v2/plans/CH01-later-landed.md",
+            "lane": "lane-store",
+            "error": "refused",
+        },
+    )
+    state, _ = log.append(state, 15.4, "run.ended", fail_abs[0][1].data["run"], {"outcome": "ok"})
+    abs_out = await context.read(fail_abs[1][0], fail_abs[1][1], state)
+    assert abs_out is not None
+    state, _ = log.append(state, 15.5, *abs_out)
+    assert (state["store-v2/CH01"].status, state["store-v2/CH01"].checked) == ("failed", sha1)
+
+    (obs / "OB300-main.md").write_text(
+        "---\nid: OB300\nkind: observation\nstatus: open\nlane: lane-store\n---\n# Merged v2 OB300\n"
+    )
+    plans = clone / "context/store-v2/plans"
+    plans.mkdir(parents=True, exist_ok=True)
+    (plans / "CH01-later-landed.md").write_text(
+        "---\nid: CH01\nkind: chunk\nstatus: open\nlane: lane-store\n---\n# Merged CH01\n"
+    )
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "v2")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    sha2 = git(clone, "rev-parse", "HEAD")
+    state, m_out = log.append(state, 16.0, "context.merged", "o/docs", {"commit": sha2, "number": 1050})
+    state, _ = log.append(state, 17.0, *await context.read(m_out[0][0], m_out[0][1], state))
+    assert (state["store-v2/OB300"].title, state["store-v2/OB300"].commit) == ("Merged v2 OB300", sha2)
+    assert (
+        state["store-v2/CH01"].title,
+        state["store-v2/CH01"].status,
+        state["store-v2/CH01"].commit,
+        state["store-v2/CH01"].checked,
+    ) == ("Merged CH01", "open", sha2, "")
+    state, _ = log.append(state, 18.0, rk1, rs1, rd1)
+    assert (state["store-v2/OB300"].title, state["store-v2/OB300"].commit) == ("Merged v2 OB300", sha2)
+    assert state["lane-store"].indexed == sha2
+    assert dangling(state) == [] and stalled(state) == []
+    assert log.replay() == state and log.replay(rebuild=True) == state
