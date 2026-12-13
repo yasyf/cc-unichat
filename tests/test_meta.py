@@ -187,3 +187,28 @@ async def test_a_tell_to_a_lane_no_session_reads_comes_back_with_what_cci_said(
     assert seen.read_text() == f"{argv}\nreview attached\nthe rest"
     read = await meta.tell("e2", Effect("operator.tell", told | {"to": "stall-fix"}), State())
     assert read == ("operator.told", "run-1", {})
+
+
+@pytest.mark.anyio
+async def test_a_tell_cci_could_not_store_is_retold_under_the_same_id_until_its_bus_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen, fake, waits = tmp_path / "seen", tmp_path / "cci", []
+    fake.write_text(
+        f"#!{sys.executable}\nimport sys, pathlib\nseen = pathlib.Path({str(seen)!r})\n"
+        "tries = seen.read_text().splitlines() if seen.exists() else []\n"
+        "seen.write_text(chr(10).join([*tries, ' '.join(sys.argv[1:]) + ' ' + sys.stdin.read()]))\n"
+        "if len(tries) < 2: sys.exit(print('cci: the bus is down, this post was NOT stored', file=sys.stderr) or 75)\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+
+    async def waited(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(meta, "tell_wait", waited)
+    told = {"about": "idle-ask-1", "lane": "lane-a", "text": "Idle ask ask-1"}
+    assert await meta.tell("9.0", Effect("operator.tell", told), State()) == ("operator.told", "idle-ask-1", {})
+    argv = "post --drive ccu --lane lane-a --kind report --id ccu-9.0 --to operator@ccu --path - Idle ask ask-1"
+    assert seen.read_text().splitlines() == [argv] * 3
+    assert waits == [meta.RETELL] * 2
