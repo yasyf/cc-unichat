@@ -33,6 +33,7 @@ from evals.drives.grade import (
     match_tasks,
 )
 from evals.drives.launch import ARMS, Arm, LaunchSpec, TurnUsage, build_ccu_shim, prepare_launch, run_arm_turn
+from evals.drives.transcript import TrialRecorder, checkpoint_db, default_trials_dir, extract_secret_values
 from evals.run import GEMINI_EXCLUDED_TOOLS
 
 DEFAULT_CEILING = 1250.0
@@ -102,10 +103,16 @@ def append_trial(path: Path, grade: TrialGrade) -> None:
             rf.seek(-1, os.SEEK_END)
             need_nl = rf.read(1) != b"\n"
     line = ("\n" if need_nl else "") + json.dumps(asdict(grade)) + "\n"
-    with path.open("a", encoding="utf-8") as f:
-        f.write(line)
-        f.flush()
-        os.fsync(f.fileno())
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        fh = os.fdopen(fd, "a", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 class PilotBudget:
@@ -422,42 +429,84 @@ async def _run_trial_async(
     budget: PilotBudget | None = None,
     allow_paid: bool = False,
     require_tokens: bool = True,
+    log_dir: Path | None = None,
 ) -> TrialGrade:
     order = next(o for o in case["completion_orders"] if o["id"] == order_id)
     wakes, lane_id = list(case["wakes"]), str(case["lane"])
     cur_at, refusals, total_wall, unknown = [float(wakes[0]["at"])], 0, 0.0, False
     pending_owner, snaps = dict[str, Mapping[str, Any]](), list[WakeSnapshot]()
+    effective_log_dir = log_dir if log_dir is not None else (default_trials_dir() if allow_paid else None)
+    recorder = TrialRecorder(
+        case=case,
+        order_id=order_id,
+        repeat=repeat,
+        arm_name=arm.name,
+        arm_cli=arm.cli,
+        arm_model=arm.model,
+        arm_effort=arm.effort,
+        log_dir=effective_log_dir,
+    )
+    transcript_path: Path | None = None
+    final_state, final_events = State(), list[Any]()
 
     with tempfile.TemporaryDirectory(prefix=f"ccu-drive-{case['id']}-") as tmp:
         tmp_dir, home = Path(tmp), Path(tmp) / "cc-unichat"
-        home.mkdir(parents=True, exist_ok=True)
+        os.chmod(tmp_dir, 0o700)
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(home, 0o700)
         with (
             patch("cc_unichat.run.HOME", home),
             patch("cc_unichat.effects.HOME", home),
             patch.dict(changes.REPOS, {}, clear=True),
         ):
-            daemon = Daemon(Log(home / "log.db"), _offline_executors(lane_id, pending_owner), now=lambda: cur_at[0])
-            ceil, caps0 = (budget.ceiling if budget else DEFAULT_CEILING), wakes[0]["caps"]
-            cfg = {"ceilings": {"0": ceil, "1": ceil, "2": ceil}, "meta": 1.0, "zone": "America/Los_Angeles"}
-            daemon.submit(
-                "budget.configured", spend.BUDGET, cfg | {"caps": int(caps0["agents"]), "job_caps": int(caps0["jobs"])}
-            )
-            daemon.submit("lane.configured", lane_id, {"brief": case["initial_brief"]})
-            await _drain(daemon)
-
-            orig = daemon.answer
-
-            def counted(req: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
-                nonlocal refusals
-                rep = orig(req, local=local)
-                refusals += int("refused" in rep)
-                return rep
-
-            daemon.answer = counted  # type: ignore[method-assign]
-            server = await daemon.listen(home / "ccu.sock") if turn_fn is None else None
+            daemon: Daemon | None = None
+            server: asyncio.Server | None = None
+            trial_status = "completed"
+            trial_error: BaseException | None = None
+            active_wake: dict[str, Any] = {"wake_index": 0, "wake_id": ""}
+            any_turn_failed = False
             try:
+                daemon = Daemon(Log(home / "log.db"), _offline_executors(lane_id, pending_owner), now=lambda: cur_at[0])
+                ceil, caps0 = (budget.ceiling if budget else DEFAULT_CEILING), wakes[0]["caps"]
+                cfg = {"ceilings": {"0": ceil, "1": ceil, "2": ceil}, "meta": 1.0, "zone": "America/Los_Angeles"}
+                daemon.submit(
+                    "budget.configured",
+                    spend.BUDGET,
+                    cfg | {"caps": int(caps0["agents"]), "job_caps": int(caps0["jobs"])},
+                )
+                daemon.submit("lane.configured", lane_id, {"brief": case["initial_brief"]})
+                await _drain(daemon)
+
+                orig_answer = daemon.answer
+                orig_respond = daemon.respond
+
+                async def tracked_respond(req: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
+                    nonlocal refusals
+                    wall_at, mono_at = time.time(), time.monotonic()
+                    rep = await orig_respond(req, local=local)
+                    refusals += int("refused" in rep)
+                    recorder.record_command(
+                        source="socket",
+                        wake_index=int(active_wake["wake_index"]),
+                        wake_id=str(active_wake["wake_id"]),
+                        at=cur_at[0],
+                        wall_at=wall_at,
+                        mono_at=mono_at,
+                        kind=str(req.get("kind") or ""),
+                        subject=str(req.get("subject") or ""),
+                        arguments=dict(req.get("data") or {}),
+                        response=dict(rep),
+                    )
+                    return rep
+
+                if turn_fn is None:
+                    daemon.respond = tracked_respond  # type: ignore[method-assign]
+                    server = await daemon.listen(home / "ccu.sock")
+
                 for wake in wakes:
                     wid, widx = str(wake["id"]), int(wake["index"])
+                    active_wake["wake_index"], active_wake["wake_id"] = widx, wid
+                    wake_entry = recorder.start_wake(wake)
                     _advance_clock(daemon, cur_at, float(wake["at"]))
                     if widx > 1:
                         await _deliver_wave(daemon, case, order, wid, snaps)
@@ -486,17 +535,42 @@ async def _run_trial_async(
                         pbytes = json.dumps(payload, default=sorted).encode("utf-8")
 
                         def rpc_call(kind: str, sub: str, data: Mapping[str, Any] = ()) -> dict[str, Any]:
-                            return daemon.answer(
-                                {"kind": kind, "subject": sub, "data": {"run": owner_rid, **dict(data)}}, local=True
+                            nonlocal refusals
+                            wall_at, mono_at = time.time(), time.monotonic()
+                            req_data = {"run": owner_rid, **dict(data)}
+                            rep = orig_answer({"kind": kind, "subject": sub, "data": req_data}, local=True)
+                            refusals += int("refused" in rep)
+                            recorder.record_command(
+                                source="rpc",
+                                wake_index=widx,
+                                wake_id=wid,
+                                at=cur_at[0],
+                                wall_at=wall_at,
+                                mono_at=mono_at,
+                                kind=kind,
+                                subject=sub,
+                                arguments=req_data,
+                                response=dict(rep),
                             )
+                            return rep
 
+                        turn_started_wall = time.time()
                         if turn_fn is not None:
                             u = turn_fn(wake, payload, rpc_call)
                         else:
+                            meta_dir = tmp_dir / f"meta-w{widx}"
+                            cmd_log = meta_dir / "ccu-cli.jsonl"
                             spec = prepare_launch(
-                                arm, meta_dir=tmp_dir / f"meta-w{widx}", xdg_state_home=tmp_dir, run_id=owner_rid
+                                arm,
+                                meta_dir=meta_dir,
+                                xdg_state_home=tmp_dir,
+                                run_id=owner_rid,
+                                cmd_log=cmd_log,
                             )
+                            recorder.add_secrets(extract_secret_values(spec.env))
+                            recorder.register_cli_log(widx, wid, cur_at[0], cmd_log)
                             stream = home / "runs" / f"{owner_rid}.jsonl"
+                            recorder.register_stream(widx, owner_rid, stream)
                             u = await asyncio.to_thread(
                                 run_arm_turn,
                                 spec,
@@ -505,8 +579,26 @@ async def _run_trial_async(
                                 stream_path=stream,
                                 allow_paid=allow_paid,
                             )
+                        turn_finished_wall = time.time()
 
                         total_wall += u.wall_seconds
+                        any_turn_failed = any_turn_failed or (u.outcome != "ok")
+                        recorder.record_turn(
+                            wake_entry,
+                            run_id=owner_rid,
+                            outcome=u.outcome,
+                            result=u.result,
+                            wall_seconds=u.wall_seconds,
+                            started_wall=turn_started_wall,
+                            finished_wall=turn_finished_wall,
+                            unknown_usage=False,
+                            exit_code=u.exit_code,
+                            diagnostics=u.diagnostics,
+                            tokens=u.tokens,
+                            dollars=u.dollars,
+                            model=u.model,
+                            session=u.session,
+                        )
                         try:
                             if budget is not None:
                                 rkey = f"{case['id']}-{order_id}-{arm.name}-r{repeat}-{owner_rid}"
@@ -515,13 +607,21 @@ async def _run_trial_async(
                                 _check_usage(owner_rid, u, require_tokens=require_tokens)
                         except UnknownUsageError:
                             unknown = True
+                            if wake_entry["coordinator_turn"] is not None:
+                                wake_entry["coordinator_turn"]["unknown_usage"] = True
                             daemon.submit(
                                 "run.ended",
                                 owner_rid,
-                                {"outcome": "failed", "result": "unknown usage", "dollars": 0.0, "tokens": {}},
+                                {
+                                    "outcome": "failed",
+                                    "result": u.result or "unknown usage",
+                                    "dollars": 0.0,
+                                    "tokens": {},
+                                },
                             )
                             await _drain(daemon)
                             snaps.append(_snapshot(daemon.state, wake))
+                            recorder.finish_wake(wake_entry)
                             break
                         end = {
                             "outcome": u.outcome,
@@ -535,18 +635,45 @@ async def _run_trial_async(
                     if widx == 1:
                         await _deliver_wave(daemon, case, order, wid, snaps)
                     snaps.append(_snapshot(daemon.state, wake))
+                    recorder.finish_wake(wake_entry)
+            except BaseException as exc:
+                trial_error = exc
+                trial_status = "interrupted" if isinstance(exc, KeyboardInterrupt | asyncio.CancelledError) else "error"
+                raise
             finally:
                 if server is not None:
                     server.close()
                     await server.wait_closed()
-                if daemon.timer:
-                    daemon.timer.cancel()
-                for t in list(daemon.running):
-                    t.cancel()
-                if daemon.running:
-                    await asyncio.gather(*list(daemon.running), return_exceptions=True)
-                final_state, final_events = daemon.state, daemon.log.events()
-                daemon.log.db.close()
+                if daemon is not None:
+                    if daemon.timer:
+                        daemon.timer.cancel()
+                    for t in list(daemon.running):
+                        t.cancel()
+                    if daemon.running:
+                        await asyncio.gather(*list(daemon.running), return_exceptions=True)
+                    final_state, final_events = daemon.state, daemon.log.events()
+                    checkpoint_db(daemon.log.db)
+                    daemon.log.db.close()
+                final_status = (
+                    trial_status
+                    if trial_error is not None
+                    else "unknown_usage"
+                    if unknown
+                    else "failed"
+                    if any_turn_failed
+                    else "completed"
+                )
+                transcript_path = recorder.persist(
+                    final_state,
+                    final_events,
+                    db_path=home / "log.db",
+                    status=final_status,
+                    error=trial_error,
+                    unknown_usage=unknown,
+                    model_wall_seconds=total_wall,
+                )
+                if trial_error is not None and transcript_path is not None:
+                    trial_error.add_note(f"transcript_path: {transcript_path}")
 
     return grade_trial(
         case,
@@ -559,6 +686,7 @@ async def _run_trial_async(
         wall_seconds=total_wall,
         refusals=refusals,
         unknown_usage=unknown,
+        transcript_path=str(transcript_path) if transcript_path is not None else None,
     )
 
 
@@ -572,6 +700,7 @@ def run_trial(
     budget: PilotBudget | None = None,
     allow_paid: bool = False,
     require_tokens: bool = True,
+    log_dir: Path | None = None,
 ) -> TrialGrade:
     return asyncio.run(
         _run_trial_async(
@@ -583,6 +712,7 @@ def run_trial(
             budget=budget,
             allow_paid=allow_paid,
             require_tokens=require_tokens,
+            log_dir=log_dir,
         )
     )
 
@@ -597,8 +727,12 @@ def run_pilot(
     allow_paid: bool = False,
     turn_fn_for: Callable[[Mapping[str, Any], str, Arm, int], TurnFn] | None = None,
     require_tokens: bool = True,
+    log_dir: Path | None = None,
 ) -> list[TrialGrade]:
     """Run pilot trials, checking saved spend before each and appending each completed trial immediately."""
+    effective_log_dir = (
+        log_dir if log_dir is not None else (out_path.parent / f"{out_path.stem}.trials" if allow_paid else None)
+    )
     grades: list[TrialGrade] = []
     for r in range(1, max(1, repeat) + 1):
         for c in cases:
@@ -617,11 +751,15 @@ def run_pilot(
                         turn_fn=tf,
                         allow_paid=allow_paid,
                         require_tokens=require_tokens,
+                        log_dir=effective_log_dir,
                     )
                     append_trial(out_path, grade)
                     grades.append(grade)
                     if grade.unknown_usage:
-                        raise UnknownUsageError(f"{c['id']}/{order_id}/{arm.name}/r{r}: unknown usage; stopping pilot")
+                        note = f" (transcript: {grade.transcript_path})" if grade.transcript_path else ""
+                        raise UnknownUsageError(
+                            f"{c['id']}/{order_id}/{arm.name}/r{r}: unknown usage; stopping pilot{note}"
+                        )
     return grades
 
 
@@ -1356,6 +1494,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--ceiling", type=float, default=DEFAULT_CEILING)
     p.add_argument("--live-paid", action="store_true", help="Explicitly authorize paid model launches.")
     p.add_argument("--out", type=Path, help="Append-only JSONL path for trials (or JSON path for --offline-proof).")
+    p.add_argument(
+        "--log-dir",
+        type=Path,
+        help="Private directory for durable per-trial logs (defaults beside --out for --live-paid).",
+    )
     args = p.parse_args(argv)
     if args.offline_proof:
         rep = offline_proof()
@@ -1370,7 +1513,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("--live-paid requires --out <trials.jsonl> so completed trials are persisted")
     cases = load_cases([c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None)
     arms = [ARMS[a.strip()] for a in args.arms.split(",") if a.strip()]
-    grades = run_pilot(cases, arms, args.out, repeat=args.repeat, ceiling=args.ceiling, allow_paid=True)
+    grades = run_pilot(
+        cases, arms, args.out, repeat=args.repeat, ceiling=args.ceiling, allow_paid=True, log_dir=args.log_dir
+    )
     cmp_r = compare_arms(grades)
     out = {
         "winner": cmp_r.winner,
@@ -1380,6 +1525,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "total_spent": saved_spend(args.out),
         "saved_trials_path": str(args.out),
         "saved_trials_count": len(load_saved_trials(args.out)),
+        "transcript_paths": [g.transcript_path for g in grades if g.transcript_path],
         "arms": {k: asdict(v) for k, v in cmp_r.arms.items()},
         "trials": [asdict(g) for g in grades],
     }

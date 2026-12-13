@@ -53,6 +53,7 @@ class TrialGrade:
     matched_decisions: Mapping[str, str] = field(default_factory=dict)
     decision_docs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     rubric: Mapping[str, Any] = field(default_factory=dict)
+    transcript_path: str | None = None
 
     @property
     def passed(self) -> bool:
@@ -398,6 +399,7 @@ def grade_trial(
     wall_seconds: float = 0.0,
     refusals: int = 0,
     unknown_usage: bool = False,
+    transcript_path: str | None = None,
 ) -> TrialGrade:
     """Grade one trial from its real reducer State graph, wake snapshots, and ccu spend records."""
     violations, adapt_checks = list[str](), list[bool]()
@@ -496,6 +498,7 @@ def grade_trial(
         {k: v.id for k, v in m_decs.items()},
         docs,
         dict(case.get("rubric") or {}),
+        transcript_path,
     )
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -10,13 +11,14 @@ import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 from cc_unichat import changes, config, hosts, run
 from cc_unichat.model import OWNER, Run
+from evals.drives.transcript import extract_secret_values, redact_secrets, safe_excerpt
 from evals.run import (
     GEMINI_EXCLUDED_TOOLS,
     RolePrompt,
@@ -66,6 +68,8 @@ class TurnUsage:
     model: str | None
     session: str | None
     wall_seconds: float
+    exit_code: int | None = None
+    diagnostics: Mapping[str, Any] = field(default_factory=dict)
 
 
 def _rules_from(argv: list[str], lead: bytes) -> str:
@@ -115,12 +119,15 @@ def _isolated_package_config(meta_dir: Path, xdg_state_home: Path) -> Iterator[d
             _clear_caches()
 
 
-def build_ccu_shim(bin_dir: Path) -> Path:
+def build_ccu_shim(bin_dir: Path, *, cmd_log: Path | None = None) -> Path:
     bin_dir.mkdir(parents=True, exist_ok=True)
     shim, root = bin_dir / "ccu", Path(__file__).resolve().parents[2]
+    if cmd_log is not None:
+        exec_line = f'exec "{sys.executable}" -m evals.drives.transcript _ccu_wrap {shlex.quote(str(cmd_log))} "$@"\n'
+    else:
+        exec_line = f'exec "{sys.executable}" -m cc_unichat "$@"\n'
     shim.write_text(
-        f'#!/bin/sh\nexport PYTHONPATH="{root}${{PYTHONPATH:+:$PYTHONPATH}}"\n'
-        f'exec "{sys.executable}" -m cc_unichat "$@"\n',
+        f'#!/bin/sh\nexport PYTHONPATH="{root}${{PYTHONPATH:+:$PYTHONPATH}}"\n{exec_line}',
         encoding="utf-8",
     )
     shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -128,7 +135,13 @@ def build_ccu_shim(bin_dir: Path) -> Path:
 
 
 def prepare_launch(
-    arm: Arm, *, meta_dir: Path, xdg_state_home: Path, run_id: str, project_rules: str | None = None
+    arm: Arm,
+    *,
+    meta_dir: Path,
+    xdg_state_home: Path,
+    run_id: str,
+    project_rules: str | None = None,
+    cmd_log: Path | None = None,
 ) -> LaunchSpec:
     """Build launch argv/prefix/env via shipped daemon run.command plus eval-only Gemini (no daemon equivalent)."""
     proj = PROJECT_FILE.read_text(encoding="utf-8") if project_rules is None else project_rules
@@ -136,7 +149,7 @@ def prepare_launch(
     shim_dir, xdg_cfg, tmp_dir = meta_dir / "bin", meta_dir / "xdg_config", meta_dir / "tmp"
     xdg_cfg.mkdir(parents=True, exist_ok=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    build_ccu_shim(shim_dir)
+    build_ccu_shim(shim_dir, cmd_log=cmd_log)
     base = {
         "PATH": f"{shim_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         "XDG_CONFIG_HOME": str(xdg_cfg),
@@ -235,19 +248,36 @@ def parse_gemini_usage(raw: bytes, model: str, exit_code: int, wall_seconds: flo
     return TurnUsage(outcome, text, toks, usd if sum(toks.values()) > 0 else None, model, session, wall_seconds)
 
 
+def _write_stream_0600(path: Path, data: bytes) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fh = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        fh.write(data)
+        fh.flush()
+
+
 def parse_stream_usage(arm: Arm, stream_path: Path, exit_code: int, wall_seconds: float) -> TurnUsage:
     if arm.cli == "gemini":
-        return parse_gemini_usage(stream_path.read_bytes(), arm.model, exit_code, wall_seconds)
+        return replace(
+            parse_gemini_usage(stream_path.read_bytes(), arm.model, exit_code, wall_seconds), exit_code=exit_code
+        )
     info = run.inspect_stream(stream_path)
     out = run.ended_from(Run(id="eval", wait=OWNER, role="owner", about="eval"), info, stream_path)
     if out is None:
-        return TurnUsage("failed", "", {}, None, arm.model, None, wall_seconds)
+        return TurnUsage("failed", "", {}, None, arm.model, None, wall_seconds, exit_code=exit_code)
     data, toks, raw_u = out[2], dict(out[2].get("tokens") or {}), out[2].get("dollars")
     if (not raw_u) and isinstance(info[2], Mapping) and isinstance(info[2].get("total_cost_usd"), int | float):
         raw_u = float(info[2]["total_cost_usd"])
     usd = float(raw_u) if isinstance(raw_u, int | float) and sum(toks.values()) > 0 and raw_u > 0 else None
     res, mod = str(data.get("result") or ""), data.get("model") or arm.model
-    return TurnUsage(str(data.get("outcome") or "failed"), res, toks, usd, mod, data.get("session"), wall_seconds)
+    outcome = "failed" if exit_code != 0 else str(data.get("outcome") or "failed")
+    return TurnUsage(outcome, res, toks, usd, mod, data.get("session"), wall_seconds, exit_code=exit_code)
 
 
 def run_arm_turn(
@@ -262,14 +292,91 @@ def run_arm_turn(
     """Execute one live coordinator turn; hard-refuses unless allow_paid=True."""
     if not allow_paid:
         raise RuntimeError("paid live model launches are disabled (pass allow_paid=True only when authorized)")
-    work_dir.mkdir(parents=True, exist_ok=True)
-    stream_path.parent.mkdir(parents=True, exist_ok=True)
-    t0, body = time.monotonic(), spec.stdin_prefix + prompt_bytes
-    with tempfile.TemporaryFile("w+b") as feed:
-        feed.write(body)
-        feed.seek(0)
-        proc = subprocess.run(spec.argv, stdin=feed, capture_output=True, env=spec.env, cwd=work_dir, timeout=timeout)
-    wall = round(time.monotonic() - t0, 3)
+    work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stream_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    extra_sec = extract_secret_values(spec.env)
     head = json.dumps({"type": "ccu.start", "host": "local", "model": spec.arm.model}).encode() + b"\n"
-    stream_path.write_bytes(head + proc.stdout + f"\n{run.EXIT}{proc.returncode}}}\n".encode())
-    return parse_stream_usage(spec.arm, stream_path, proc.returncode, wall)
+    t0, body = time.monotonic(), spec.stdin_prefix + prompt_bytes
+    try:
+        with tempfile.TemporaryFile("w+b") as feed:
+            feed.write(body)
+            feed.seek(0)
+            proc = subprocess.run(
+                spec.argv, stdin=feed, capture_output=True, env=spec.env, cwd=work_dir, timeout=timeout
+            )
+    except subprocess.TimeoutExpired as exc:
+        wall = round(time.monotonic() - t0, 3)
+        out_b = exc.stdout if isinstance(exc.stdout, bytes) else (exc.stdout or "").encode("utf-8", errors="replace")
+        err_b = exc.stderr if isinstance(exc.stderr, bytes) else (exc.stderr or "").encode("utf-8", errors="replace")
+        clean_out = redact_secrets(out_b.decode("utf-8", errors="replace"), extra_sec).encode("utf-8")
+        _write_stream_0600(stream_path, head + clean_out + b"\n")
+        diag: dict[str, Any] = {
+            "exit_code": None,
+            "timed_out": True,
+            "timeout_seconds": timeout,
+            "signal": None,
+            "stdout_bytes": len(out_b),
+            "stderr_bytes": len(err_b),
+            "stderr_excerpt": safe_excerpt(err_b, extra_secrets=extra_sec),
+            "stdout_tail": safe_excerpt(out_b, limit=2000, extra_secrets=extra_sec),
+            "wall_seconds": wall,
+        }
+        return TurnUsage(
+            "failed",
+            f"CLI timed out after {timeout}s",
+            {},
+            None,
+            spec.arm.model,
+            None,
+            wall,
+            exit_code=None,
+            diagnostics=diag,
+        )
+    except OSError as exc:
+        wall = round(time.monotonic() - t0, 3)
+        err_msg = redact_secrets(str(exc), extra_sec)
+        _write_stream_0600(stream_path, head)
+        diag = {
+            "exit_code": None,
+            "timed_out": False,
+            "signal": None,
+            "error_type": type(exc).__name__,
+            "error_message": err_msg,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stderr_excerpt": "",
+            "wall_seconds": wall,
+        }
+        return TurnUsage(
+            "failed",
+            f"{type(exc).__name__}: {err_msg}",
+            {},
+            None,
+            spec.arm.model,
+            None,
+            wall,
+            exit_code=None,
+            diagnostics=diag,
+        )
+
+    wall = round(time.monotonic() - t0, 3)
+    clean_stdout = redact_secrets(proc.stdout.decode("utf-8", errors="replace"), extra_sec).encode("utf-8")
+    _write_stream_0600(stream_path, head + clean_stdout + f"\n{run.EXIT}{proc.returncode}}}\n".encode())
+    parsed = parse_stream_usage(spec.arm, stream_path, proc.returncode, wall)
+    diag = {
+        "exit_code": proc.returncode,
+        "timed_out": False,
+        "signal": -proc.returncode if proc.returncode < 0 else None,
+        "stdout_bytes": len(proc.stdout),
+        "stderr_bytes": len(proc.stderr),
+        "stderr_excerpt": safe_excerpt(proc.stderr, extra_secrets=extra_sec),
+        "wall_seconds": wall,
+    }
+    if proc.returncode != 0 or parsed.dollars is None:
+        diag["stdout_tail"] = safe_excerpt(proc.stdout, limit=2000, extra_secrets=extra_sec)
+    return replace(
+        parsed,
+        result=redact_secrets(parsed.result, extra_sec),
+        exit_code=proc.returncode,
+        diagnostics=diag,
+    )
