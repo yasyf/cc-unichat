@@ -6211,3 +6211,442 @@ async def test_appended_emits_alive_on_step_change_with_step_floor_and_keeps_ali
         kind2, _, data2 = await asyncio.wait_for(task2, 0.5)
     assert kind2 == "run.alive" and data2["progress"] == "Grep ALIVE"
     assert loop.time() - t_change < 0.25
+
+
+def _jsonl(*events: dict[str, Any]) -> bytes:
+    return b"".join((json.dumps(e) + "\n").encode() for e in events)
+
+
+def _write_spool(parent: Path, name: str, head: dict[str, Any], body: bytes) -> Path:
+    (sub := parent / name).mkdir(parents=True, exist_ok=True)
+    return spool(sub, head, body)
+
+
+def _rev_res(text: str, *, ok: bool = True, cost_usd: float = 0.05) -> dict[str, Any]:
+    mu = {"inputTokens": 25, "outputTokens": 120, "cacheReadInputTokens": 400, "cacheCreationInputTokens": 80}
+    return {
+        "type": "result",
+        "subtype": "success" if ok else "error",
+        "is_error": not ok,
+        "result": text,
+        "session_id": "sess-review-1",
+        "total_cost_usd": cost_usd,
+        "modelUsage": {"claude-opus-5-5": mu | {"costUSD": cost_usd}},
+    }
+
+
+def _rev_asst(mid: str, content: Any, *, stop: str | None = "end_turn", **extra: Any) -> dict[str, Any]:
+    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+    msg: dict[str, Any] = {"id": mid, "role": "assistant", "stop_reason": stop, "content": blocks}
+    if usage := extra.pop("usage", None):
+        msg |= {"model": "claude-opus-5-5", "usage": usage}
+    return {"type": "assistant", "message": msg, **extra}
+
+
+def _rev_user(content: Any, **extra: Any) -> dict[str, Any]:
+    return {"type": "user", "message": {"role": "user", "content": content}, **extra}
+
+
+def _rev_notif(subtype: str = "task_notification", status: str = "completed", **extra: Any) -> dict[str, Any]:
+    return {"type": "system", "subtype": subtype, "task_id": "bg_1", "status": status, **extra}
+
+
+FAIL_VERDICT = 'Three blockers.\n```json:ccu-verdict\n{"verdict": "fail", "reasons": ["B1", "B2", "B3"]}\n```'
+PASS_VERDICT = (
+    'All cleared.\n```json:ccu-verdict\n{"verdict": "pass", "reasons": ["Verified B1-B3 do not reproduce"]}\n```'
+)
+BARE_VERDICT = '{"verdict": "fail", "reasons": ["B1 failed in Chrome"]}'
+USAGE_125 = {"input_tokens": 5, "output_tokens": 18, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20}
+
+
+@pytest.mark.parametrize(
+    ("name", "notice", "two_results"),
+    [
+        ("system", _rev_notif(), False),
+        ("task_completed", _rev_notif("task_completed"), False),
+        ("background_task_notification", _rev_notif("background_task_notification"), False),
+        ("user_str", _rev_user("<task-notification><task-id>bg_1</task-id>done</task-notification>"), False),
+        ("system_notification", _rev_user("<system_notification>done</system_notification>"), False),
+        (
+            "user_blocks",
+            _rev_user(
+                [
+                    {"type": "text", "text": "<task-notification>done</task-notification>"},
+                    {"type": "text", "text": "<system-reminder>keep short</system-reminder>"},
+                ]
+            ),
+            False,
+        ),
+        ("result_system", _rev_notif(), True),
+        ("result_user", _rev_user("<task-notification>done</task-notification>"), True),
+    ],
+)
+async def test_review_verdict_recovery_boundaries_and_accounting(
+    tmp_path: Path, name: str, notice: dict[str, Any], two_results: bool
+) -> None:
+    ack = "Background watcher finished cleanly."
+    events: list[dict[str, Any]] = [
+        _rev_asst("m1", FAIL_VERDICT, usage=USAGE_125),
+        *([_rev_res(FAIL_VERDICT, cost_usd=0.04)] if two_results else ()),
+        notice,
+        _rev_asst("m2", ack, usage=USAGE_125),
+        _rev_res(ack, cost_usd=0.05),
+        {"type": "ccu.exit", "code": 0},
+    ]
+    path = _write_spool(tmp_path, name, {"type": "ccu.start", "host": "local"}, _jsonl(*events))
+    review_run = Run(
+        id="run-7", wait=Wait(deadline=1.0), role="review", about="task-7", lane="lane-a", stream=str(path)
+    )
+    inspected = run.ended_from(review_run, run.inspect_stream(path, review_run.role), path)
+    assert inspected is not None
+    _, _, data = inspected
+    assert (data["outcome"], data["result"]) == ("ok", f"{FAIL_VERDICT}\n\n{ack}")
+    assert data["dollars"] == pytest.approx(0.05)
+    assert (data["session"], data["model"], data["context"]) == ("sess-review-1", "claude-opus-5-5", 125)
+
+    async def never() -> None:
+        raise AssertionError("complete stream should not wait")
+
+    with path.open("rb") as fh:
+        assert await run.appended(fh, review_run, 0, never) == inspected
+
+
+def test_review_verdict_cleanup_revision_bare_json_and_exclusions(tmp_path: Path) -> None:
+    head = {"type": "ccu.start", "host": "local"}
+    rev_task = Task(id="task-1.review", wait=OWNER, ask="ask-1", lane="lane-a", role="review", brief="review")
+
+    def check_case(name: str, events: list[dict[str, Any]]) -> str:
+        path = _write_spool(tmp_path, name, head, _jsonl(*events, {"type": "ccu.exit", "code": 0}))
+        got = run.inspect_stream(path, "review")[2]["result"]
+        assert run.stream_result([head, *events, {"type": "ccu.exit", "code": 0}], role="review")["result"] == got
+        return got
+
+    # Cleanup tool after displaced verdict keeps verdict; bare JSON stays valid JSON; revision replaces old verdict.
+    cleaned = check_case(
+        "cleanup",
+        [
+            _rev_asst("m1", FAIL_VERDICT),
+            _rev_res(FAIL_VERDICT, cost_usd=0.40),
+            _rev_user("<task-notification>watcher exited</task-notification>"),
+            _rev_asst("m2", [{"type": "tool_use", "id": "tu-2", "name": "Bash", "input": {"command": "kill 999"}}]),
+            _rev_user([{"type": "tool_result", "tool_use_id": "tu-2", "content": "killed"}]),
+            _rev_asst("m3", "Watcher cleaned up."),
+            _rev_res("Watcher cleaned up.", cost_usd=0.45),
+        ],
+    )
+    assert cleaned == f"{FAIL_VERDICT}\n\nWatcher cleaned up."
+    ok, _, fails = drive.evaluate_verdict(rev_task, cleaned)
+    assert not ok and len(fails) == 3
+
+    revised = check_case(
+        "revise",
+        [
+            _rev_asst("m1", FAIL_VERDICT),
+            _rev_res(FAIL_VERDICT),
+            _rev_user("<task-notification>pytest passed</task-notification>"),
+            _rev_asst("m2", PASS_VERDICT),
+            _rev_res(PASS_VERDICT),
+        ],
+    )
+    assert revised == PASS_VERDICT and drive.evaluate_verdict(rev_task, revised)[0]
+
+    # Revised verdict followed by a later non-verdict turn without another notice does not resurrect stale fail verdict.
+    assert (
+        check_case(
+            "revise-superseded",
+            [
+                _rev_asst("m1", FAIL_VERDICT),
+                _rev_notif(),
+                _rev_asst("m2", PASS_VERDICT),
+                _rev_res(PASS_VERDICT),
+                _rev_asst("m3", "Summary only."),
+                _rev_res("Summary only."),
+            ],
+        )
+        == "Summary only."
+    )
+
+    bare = check_case("bare", [_rev_asst("m1", BARE_VERDICT), _rev_notif(), _rev_res("Watcher exited cleanly.")])
+    assert bare == BARE_VERDICT and not drive.evaluate_verdict(rev_task, bare)[0]
+
+    # Advisor server-tool turn drops pre-tool progress and preserves verdict; empty ack leaves no trailing whitespace.
+    advisor = check_case(
+        "advisor",
+        [
+            _rev_asst(
+                "m1",
+                [
+                    {"type": "text", "text": "PROGRESS_CONSULTING_ADVISOR"},
+                    {"type": "server_tool_use", "id": "srv_1", "name": "advisor", "input": {}},
+                    {"type": "advisor_tool_result", "tool_use_id": "srv_1", "content": "ok"},
+                    {"type": "text", "text": FAIL_VERDICT},
+                ],
+            ),
+            _rev_notif(),
+            _rev_res(""),
+        ],
+    )
+    assert advisor == FAIL_VERDICT and "PROGRESS_" not in advisor
+
+    # Interim/conditional approvals, prose corrections, and structural exclusions are never promoted.
+    for tag, evs, want in (
+        (
+            "conditional",
+            [
+                _rev_asst("m1", "Approve pending CI."),
+                _rev_res("Approve pending CI."),
+                _rev_notif(),
+                _rev_res("Watcher exited."),
+            ],
+            "Watcher exited.",
+        ),
+        (
+            "no-blockers-so-far",
+            [_rev_asst("m1", "No blockers so far."), _rev_notif(), _rev_res("Reject.\n\n1. Bug.")],
+            "Reject.\n\n1. Bug.",
+        ),
+        (
+            "prose-correction",
+            [_rev_asst("m1", "Approve. Looks clean."), _rev_notif(), _rev_res("Not ready: test failed.")],
+            "Not ready: test failed.",
+        ),
+        ("no-bg-notice", [_rev_asst("m1", FAIL_VERDICT), _rev_res(FAIL_VERDICT), _rev_res("Approve.")], "Approve."),
+        (
+            "user-prompt-clears",
+            [_rev_asst("m1", FAIL_VERDICT), _rev_notif(), _rev_user("Summarize status"), _rev_res("Summary.")],
+            "Summary.",
+        ),
+        (
+            "meta-ignored",
+            [
+                _rev_asst("m1", FAIL_VERDICT),
+                _rev_user("<task-notification>x</task-notification>", isMeta=True),
+                _rev_res("Noted."),
+            ],
+            "Noted.",
+        ),
+        (
+            "tool-result-ignored",
+            [
+                _rev_asst("m1", FAIL_VERDICT),
+                _rev_user(
+                    [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": "<task-notification>x</task-notification>",
+                        }
+                    ]
+                ),
+                _rev_res("Noted."),
+            ],
+            "Noted.",
+        ),
+        (
+            "running-notif-ignored",
+            [_rev_asst("m1", FAIL_VERDICT), _rev_notif(status="running"), _rev_res("Noted.")],
+            "Noted.",
+        ),
+        (
+            "max-tokens-excluded",
+            [_rev_asst("m1", FAIL_VERDICT, stop="max_tokens"), _rev_notif(), _rev_res("Noted.")],
+            "Noted.",
+        ),
+        (
+            "stop-hook-block",
+            [
+                _rev_asst("m1", FAIL_VERDICT),
+                {"type": "system", "subtype": "hook_response", "hook_event": "Stop", "decision": "block"},
+                _rev_notif(),
+                _rev_res("Noted."),
+            ],
+            "Noted.",
+        ),
+        (
+            "subagent-sidechain",
+            [
+                _rev_asst("m1", FAIL_VERDICT, parent_tool_use_id="tu"),
+                _rev_asst("m2", FAIL_VERDICT, isSidechain=True),
+                _rev_notif(),
+                _rev_res("Noted."),
+            ],
+            "Noted.",
+        ),
+        (
+            "unclosed-server-tool",
+            [
+                _rev_asst(
+                    "m1",
+                    [
+                        {"type": "text", "text": FAIL_VERDICT},
+                        {"type": "server_tool_use", "id": "s1", "name": "advisor", "input": {}},
+                    ],
+                ),
+                _rev_notif(),
+                _rev_res("Noted."),
+            ],
+            "Noted.",
+        ),
+    ):
+        assert check_case(tag, evs) == want, tag
+
+
+async def test_review_verdict_role_driver_failure_scoping_and_restart_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "ALIVE", 0.05)
+    monkeypatch.setattr(run, "STEP", 0.05)
+    ack = "  Watcher finished;  exact spacing preserved.\n"
+    body = _jsonl(
+        _rev_asst("m1", FAIL_VERDICT, usage=USAGE_125), _rev_notif(), _rev_res(ack), {"type": "ccu.exit", "code": 0}
+    )
+
+    # Non-review roles, spoofed header role, Cursor, Box job, Codex, and non-zero exits stay untouched.
+    p_local = _write_spool(tmp_path, "local", {"type": "ccu.start", "host": "local", "role": "review"}, body)
+    p_remote = _write_spool(
+        tmp_path, "remote", {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-1"}, body
+    )
+    p_box = _write_spool(tmp_path, "box", {"type": "ccu.start", "driver": "box", "host": "m-1", "step": "ccu-1"}, body)
+    p_cursor = _write_spool(
+        tmp_path, "cursor", {"type": "ccu.start", "driver": "cursor", "host": "cursor:bc-1", "agent_id": "bc-1"}, body
+    )
+    p_codex = _write_spool(
+        tmp_path,
+        "codex",
+        {"type": "ccu.start", "host": "local", "model": "gpt-6.3-astra"},
+        _jsonl(
+            {"type": "thread.started", "thread_id": "t-1"},
+            {"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": FAIL_VERDICT}},
+            _rev_notif(),
+            {"type": "item.completed", "item": {"id": "i2", "type": "agent_message", "text": "All done."}},
+            {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 10}},
+            {"type": "ccu.exit", "code": 0},
+        ),
+    )
+    p_nz = _write_spool(
+        tmp_path,
+        "nz",
+        {"type": "ccu.start", "host": "local"},
+        _jsonl(_rev_asst("m1", FAIL_VERDICT), _rev_notif(), _rev_res(ack), {"type": "ccu.exit", "code": 1}),
+    )
+    expected_merged = f"{FAIL_VERDICT}\n\n{ack.strip()}"
+    assert run.inspect_stream(p_local, "review")[2]["result"] == expected_merged
+    assert run.inspect_stream(p_remote, "review")[2]["result"] == expected_merged
+    for role in (None, "operator", "owner", "side", "builder", "rote", "implement", "find", "research", "job"):
+        assert run.inspect_stream(p_local, role)[2]["result"] == ack
+    assert run.inspect_stream(p_box, "review")[2]["result"] == ack
+    assert run.inspect_stream(p_cursor, "review")[2]["result"] == ack
+    assert run.inspect_stream(p_codex, "review")[2]["result"] == "All done."
+    assert run.inspect_stream(p_nz, "review")[2]["result"] == ack
+
+    # ended_from does not reread a deleted spool.
+    rev_run = Run(id="run-15", wait=Wait(deadline=1.0), role="review", about="t", stream=str(p_local))
+    rev_info = run.inspect_stream(p_local, rev_run.role)
+    p_local.unlink()
+    assert run.ended_from(rev_run, rev_info, p_local)[2]["result"] == expected_merged
+
+    # Mid-line offsets, daemon restart (follow/check), heartbeat after result #0, and 5,000-wake bounded streaming.
+    head = (json.dumps({"type": "ccu.start", "host": "local"}) + "\n").encode()
+    raw_lines = [
+        head,
+        *(
+            (json.dumps(e) + "\n").encode()
+            for e in (
+                _rev_asst("n1", "Approve pending CI."),
+                _rev_res("Approve pending CI.", cost_usd=0.01),
+                _rev_notif(),
+                _rev_asst("m1", FAIL_VERDICT, usage=USAGE_125),
+                _rev_notif(),
+                _rev_asst("m2", "Watcher exited.", usage=USAGE_125),
+                _rev_res("Watcher exited.", cost_usd=0.05),
+                {"type": "ccu.exit", "code": 0},
+            )
+        ),
+    ]
+    p_mid = tmp_path / "mid.jsonl"
+    p_mid.write_bytes(b"".join(raw_lines))
+    mid_run = Run(id="run-11", wait=Wait(deadline=1.0), role="review", about="t", stream=str(p_mid))
+    expected = run.ended_from(mid_run, run.inspect_stream(p_mid, mid_run.role), p_mid)
+    assert expected is not None and expected[2]["result"] == f"{FAIL_VERDICT}\n\nWatcher exited."
+
+    async def never() -> None:
+        raise AssertionError("complete stream should not wait")
+
+    offset = 0
+    for chunk in raw_lines[:-1]:
+        for pos in (offset, offset + len(chunk) // 2):
+            with p_mid.open("rb") as fh:
+                assert await run.appended(fh, mid_run, pos, never) == expected
+        offset += len(chunk)
+
+    partial = tmp_path / "partial.jsonl"
+    partial.write_bytes(b"".join(raw_lines[:-3]))
+    live_run = Run(id="run-12", wait=Wait(deadline=1.0), role="review", about="t", stream=str(partial))
+
+    async def stall() -> None:
+        await asyncio.sleep(5)
+
+    with partial.open("rb") as fh:
+        alive_kind, _, alive_data = await run.appended(fh, live_run, 0, stall)
+    assert alive_kind == "run.alive" and alive_data["offset"] == partial.stat().st_size
+    with partial.open("ab") as out:
+        out.write(b"".join(raw_lines[-3:]))
+    resumed_follow = await run.follow(
+        "12.1",
+        Effect("run.follow", {"run": "run-12", "stream": str(partial), "offset": alive_data["offset"]}),
+        State().put(live_run),
+    )
+    resumed_check = await run.check("12.2", Effect("run.check", {"run": "run-12"}), State().put(live_run))
+    assert resumed_follow[2]["result"] == f"{FAIL_VERDICT}\n\nWatcher exited." and resumed_check == resumed_follow
+
+    # Heartbeats resume after result #0 when a background notice wakes further tool work.
+    hb_path = tmp_path / "hb.jsonl"
+    hb_init = _jsonl(
+        {"type": "ccu.start", "host": "local"},
+        _rev_asst("m1", "Approve pending CI.", usage=USAGE_125),
+        _rev_res("Approve pending CI."),
+    )
+    hb_path.write_bytes(hb_init)
+    hb_run = Run(id="run-hb", wait=Wait(deadline=1.0), role="review", about="t", stream=str(hb_path))
+    ev_wake = asyncio.Event()
+
+    async def wake_hb() -> None:
+        await ev_wake.wait()
+        ev_wake.clear()
+
+    with hb_path.open("rb") as fh:
+        hb_task = asyncio.create_task(run.appended(fh, hb_run, len(hb_init), wake_hb))
+        await asyncio.sleep(0.02)
+        assert not hb_task.done()
+        with hb_path.open("ab") as out:
+            out.write(
+                _jsonl(
+                    _rev_notif(),
+                    _rev_asst(
+                        "m2",
+                        [{"type": "tool_use", "id": "tu-1", "name": "Read", "input": {"file_path": "run.py"}}],
+                        usage=USAGE_125,
+                    ),
+                )
+            )
+        ev_wake.set()
+        hb_kind, _, hb_data = await asyncio.wait_for(hb_task, 1.0)
+    assert hb_kind == "run.alive" and hb_data["progress"] == "Read run.py" and hb_data["dollars"] > 0
+
+    big = tmp_path / "big.jsonl"
+    with big.open("wb") as fh:
+        fh.write(head)
+        for i in range(5000):
+            fh.write((json.dumps(_rev_asst(f"p{i}", f"Still waiting ({i + 1}/5000).")) + "\n").encode())
+            if i % 500 == 0:
+                fh.write((json.dumps(_rev_notif()) + "\n").encode())
+        fh.write(
+            _jsonl(
+                _rev_asst("mf", FAIL_VERDICT), _rev_notif(), _rev_res("Watcher done."), {"type": "ccu.exit", "code": 0}
+            )
+        )
+    big_run = Run(id="run-19", wait=Wait(deadline=1.0), role="review", about="t", stream=str(big))
+    big_ended = run.ended_from(big_run, run.inspect_stream(big, big_run.role), big)
+    with big.open("rb") as fh:
+        assert await run.appended(fh, big_run, 0, never) == big_ended
+    assert big_ended is not None and big_ended[2]["result"] == f"{FAIL_VERDICT}\n\nWatcher done."

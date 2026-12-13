@@ -29,6 +29,7 @@ import httpx
 
 from . import codex, config, context, effects, hosts, reduce, spend
 from .changes import CHANGE_ID, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
+from .drive import VERDICT_RE
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
@@ -1050,7 +1051,7 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
         if status not in TERMINAL:
             out = {"progress": kw.get("progress") or status}
             return "run.alive", run.id, out | ({"offset": path.stat().st_size} if kw.get("offset") else {})
-    if done := ended_from(run, inspect_stream(path), path):
+    if done := ended_from(run, inspect_stream(path, run.role), path):
         return done
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
     why = None if code is not None else (res or f"lost: cursor run {rid or aid} ended with status {status}")
@@ -1143,7 +1144,8 @@ class Host:
         if await ours(pid, stream):
             out: dict[str, Any] = {"pid": pid} if pid != run.pid else {}
             return "run.alive", run.id, out | ({"progress": info[4]} if info[4] else {})
-        return ended_from(run, inspect_stream(stream), stream) or await self.missing(run, stream, info, id, pid, state)
+        info = inspect_stream(stream, run.role)
+        return ended_from(run, info, stream) or await self.missing(run, stream, info, id, pid, state)
 
     async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
         why = f"lost: local process {pid} is gone" if pid else "lost: local process missing"
@@ -1215,7 +1217,7 @@ class BoxHost(Host):
                 return "run.alive", run.id, {"pid": ap} | step
             box_host, workspace = head["host"], head.get("workspace")
             if not (workspace and any(w.get("name") == workspace for w in await box_workspaces())):
-                return ended_from(run, inspect_stream(stream), stream) or closed(
+                return ended_from(run, inspect_stream(stream, run.role), stream) or closed(
                     stream, run.id, result, why=f"lost: box {box_host} ({workspace or '?'}) is gone"
                 )
             gate.unlink(missing_ok=True)
@@ -1289,7 +1291,7 @@ class CursorHost(Host):
                     return res
             await effects.wait(step := min(delay, left))
             waited, delay = waited + step, min(delay * 2, ALIVE)
-            if done := ended_from(run, inspect_stream(stream), stream):
+            if done := ended_from(run, inspect_stream(stream, run.role), stream):
                 return done
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
@@ -1319,7 +1321,8 @@ def host_driver(head: Mapping[str, Any]) -> Host:
 
 @executor("run.follow")
 async def follow(id: str, effect: Effect, state: State) -> Outcome:
-    run, info = state[(d := effect.data)["run"]], inspect_stream(path := Path(d["stream"]))
+    run, path = state[(d := effect.data)["run"]], Path(d["stream"])
+    info = inspect_stream(path, run.role)
     return ended_from(run, info, path) or await host_driver(info[0]).follow(run, path, info, d["offset"], state)
 
 
@@ -1341,35 +1344,139 @@ def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
         queue.close()
 
 
-def paid_map(events: Sequence[Mapping[str, Any]]) -> dict[Any, tuple[float, dict[str, int]]]:
-    msgs = (e["message"] for e in events if e.get("type") == "assistant" and e["message"].get("usage"))
-    return {m.get("id"): cost(m) for m in msgs}
+BG_SUBTYPES = frozenset(("task_notification", "task_completed", "background_task_notification"))
+LIVE_TASK = frozenset(("running", "in_progress", "pending", "started"))
+BG_TAGS = (("<task-notification", "</task-notification>"), ("<system_notification", "</system_notification>"))
+
+
+def _bare_verdict(body: str) -> bool:
+    return (s := body.strip()).startswith("{") and s.endswith("}") and "verdict" in parse_json(s)
+
+
+def _has_verdict(body: str) -> bool:
+    return bool(VERDICT_RE.search(body)) or _bare_verdict(body)
+
+
+def _bg_notice(ev: Mapping[str, Any]) -> bool:
+    if ev.get("type") == "system":
+        return ev.get("subtype") in BG_SUBTYPES and ev.get("status") not in LIVE_TASK
+    if ev.get("type") != "user" or ev.get("isMeta") or not isinstance(m := ev.get("message"), Mapping):
+        return False
+    c = m.get("content")
+    ok = isinstance(c, list) and all(isinstance(b, Mapping) and b.get("type") == "text" for b in c)
+    raw = [c] if isinstance(c, str) else [b.get("text") for b in c] if ok else ()
+    ts = [t for s in raw if isinstance(s, str) and (t := s.lstrip())]
+    bg = [any(t.startswith((f"{a}>", f"{a} ")) and b in t for a, b in BG_TAGS) for t in ts]
+    return any(bg) and all(hit or t.startswith("<system-reminder>") for hit, t in zip(bg, ts))
+
+
+def _verdict_of(ev: Mapping[str, Any]) -> str | None:
+    if ev.get("type") == "result":
+        ok = ev.get("subtype") == "success" and not ev.get("is_error") and "exit" not in ev
+        return t if ok and isinstance(r := ev.get("result"), str) and (t := r.strip()) and _has_verdict(t) else None
+    m = ev.get("message")
+    if ev.get("isMeta") or not isinstance(m, Mapping) or m.get("stop_reason") not in (None, "end_turn"):
+        return None
+    c = m.get("content")
+    bs = [{"type": "text", "text": c}] if isinstance(c, str) else c if isinstance(c, list) else ()
+    parts, open_srv = [], False
+    for b in (b for b in bs if isinstance(b, Mapping)):
+        if isinstance(bt := b.get("type"), str) and bt.endswith(("tool_use", "_tool_result")):
+            if bt == "tool_use":
+                return None
+            open_srv = bt.endswith("_tool_use")
+            parts.clear()
+        elif not open_srv and bt == "text" and isinstance(s := b.get("text"), str) and (t := s.strip()):
+            parts.append(t)
+    return body if not open_srv and parts and _has_verdict(body := "\n\n".join(parts)) else None
+
+
+def _step_review(
+    ev: Mapping[str, Any], claude: bool, pending: str | None, saved: str | None
+) -> tuple[bool, str | None, str | None]:
+    kind = ev.get("type")
+    if kind == "ccu.start":
+        return ev.get("driver") not in (CURSOR, BOX) and not codex.is_codex(ev.get("model") or ""), None, None
+    if kind == "thread.started":
+        return False, None, None
+    if not claude or ev.get("parent_tool_use_id") or ev.get("isSidechain"):
+        return claude, pending, saved
+    if _bg_notice(ev):
+        return claude, None, pending or saved
+    if kind in ("result", "assistant"):
+        return claude, (v := _verdict_of(ev)), None if v else saved
+    if kind == "system" and ev.get("subtype") == "hook_response" and ev.get("hook_event") in ("Stop", "SubagentStop"):
+        bad = ev.get("exit_code") not in (None, 0) or ev.get("outcome") not in (None, "success")
+        return claude, None if bad or ev.get("decision") == "block" else pending, saved
+    if kind == "user" and not ev.get("isMeta"):
+        c = (ev.get("message") or {}).get("content")
+        is_tr = isinstance(c, list) and any(isinstance(b, Mapping) and b.get("type") == "tool_result" for b in c)
+        return claude, None, saved if is_tr else None
+    return claude, pending, saved
+
+
+def _merge_verdict(last: Mapping[str, Any], saved: str) -> Mapping[str, Any]:
+    ok = last.get("subtype") == "success" and not last.get("is_error") and "exit" not in last
+    clean = raw.strip() if isinstance(raw := last.get("result"), str) else ""
+    if not ok or (clean and (_has_verdict(clean) or " ".join(clean.split()) == " ".join(saved.split()))):
+        return last
+    return dict(last) | {"result": saved if not clean or _bare_verdict(saved) else f"{saved}\n\n{clean}"}
+
+
+def stream_result(events: Sequence[Mapping[str, Any]], *, role: str | None = None) -> Mapping[str, Any] | None:
+    last, exited, claude, pending, saved = None, None, role == "review", None, None
+    for ev in events:
+        last = ev if ev.get("type") == "result" else last
+        exited = ev if ev.get("type") == "ccu.exit" else exited
+        if role == "review":
+            claude, pending, saved = _step_review(ev, claude, pending, saved)
+    ok = role == "review" and claude and last and saved and (exited is None or exited.get("code") == 0)
+    return _merge_verdict(last, saved) if ok and last and saved else last
 
 
 async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Awaitable[None]]) -> Outcome:
-    loop, progress, held = asyncio.get_running_loop(), None, b""
-    since, start, tr = loop.time(), offset, codex.Translator()
+    loop, progress, held, got_res = asyncio.get_running_loop(), None, b"", False
+    since, tr, result, paid = loop.time(), codex.Translator(), None, {}
+    claude, pending, saved = run.role == "review", None, None
+
+    def finish(ev: Mapping[str, Any], pos: int) -> Outcome:
+        ok = run.role == "review" and claude and result and saved and ev.get("code") == 0
+        res = _merge_verdict(result, saved) if ok and result and saved else result
+        out = ending(res, ev["code"], pos, ev.get("why"), Path(spool.name))
+        return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if res and paid else {})
+
+    def feed(line: bytes, track: bool) -> Mapping[str, Any]:
+        nonlocal result, progress, got_res, claude, pending, saved
+        ev = tr.translate(parse_json(line))
+        if ev.get("type") == "assistant" and isinstance(m := ev.get("message"), Mapping) and m.get("usage"):
+            paid[m.get("id")] = cost(m)
+        if ev.get("type") == "result":
+            result = ev
+        elif track:
+            progress = summary(ev) or progress
+        if run.role == "review":
+            claude, pending, saved = _step_review(ev, claude, pending, saved)
+        got_res = ev.get("type") == "result"
+        return ev
+
     spool.seek(0)
-    prior = [tr.translate(parse_json(line)) for line in spool.read(offset).splitlines()]
-    result, paid = next((e for e in reversed(prior) if e.get("type") == "result"), None), paid_map(prior)
+    while (off := spool.tell()) < offset and (line := spool.readline(offset - off)):
+        if not line.endswith(b"\n"):
+            held = line
+            break
+        if (ev := feed(line, False)).get("type") == "ccu.exit":
+            return finish(ev, off + len(line))
+    offset = start = spool.tell() - len(held)
     while True:
-        *lines, held = (held + spool.read()).split(b"\n")
-        for line in lines:
-            offset += len(line) + 1
-            event = tr.translate(parse_json(line))
-            if event.get("type") == "assistant" and event["message"].get("usage"):
-                paid[event["message"].get("id")] = cost(event["message"])
-            match event.get("type"):
-                case "result":
-                    result = event
-                case "ccu.exit":
-                    out = ending(result, event["code"], offset, event.get("why"), Path(spool.name))
-                    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
-                case _:
-                    progress = summary(event) or progress
+        while chunk := spool.read(65536):
+            *lines, held = (held + chunk).split(b"\n")
+            for line in lines:
+                offset += len(line) + 1
+                if (ev := feed(line, True)).get("type") == "ccu.exit":
+                    return finish(ev, offset)
         window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
         try:
-            if (due := None if result or offset == start else since + window - loop.time()) is not None and due <= 0:
+            if (due := None if got_res or offset == start else since + window - loop.time()) is not None and due <= 0:
                 raise TimeoutError
             await asyncio.wait_for(wake(), due)
         except TimeoutError:
@@ -1402,20 +1509,27 @@ def living(pid: int | None) -> bool:
             return False
 
 
-def inspect_stream(stream: Path) -> Spool:
+def inspect_stream(stream: Path, role: str | None = None) -> Spool:
     if not stream.is_file():
         return {}, 0, None, None, None, {}, 0, None
-    raw = stream.read_bytes()
-    first, sep, _ = raw.partition(b"\n")
-    head, skip = (parse_json(first), len(first) + 1) if sep else ({}, len(raw))
-    tr = codex.Translator(head.get("model") or "")
-    events = [tr.translate(parse_json(line)) for line in raw.splitlines()]
-    rev = list(reversed(events))
-    result = next((e for e in rev if e.get("type") == "result"), None)
-    exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
-    progress = next((s for s in map(summary, rev) if s), None)
-    last_id = next((e["event_id"] for e in rev if e.get("event_id")), None)
-    return head, skip, result, exited, progress, paid_map(events), len(raw), last_id
+    head, skip, size, result, exited, progress, last_id = {}, 0, 0, None, None, None, None
+    paid, tr, claude, pending, saved = {}, codex.Translator(), role == "review", None, None
+    with stream.open("rb") as fh:
+        for line in fh:
+            if not size:
+                head, skip = (parse_json(line), len(line)) if line.endswith(b"\n") else ({}, len(line))
+            size, ev = size + len(line), tr.translate(parse_json(line))
+            if ev.get("type") == "assistant" and isinstance(m := ev.get("message"), Mapping) and m.get("usage"):
+                paid[m.get("id")] = cost(m)
+            result = ev if ev.get("type") == "result" else result
+            exited = ev if ev.get("type") == "ccu.exit" else exited
+            progress = summary(ev) or progress
+            last_id = ev.get("event_id") or last_id
+            if role == "review":
+                claude, pending, saved = _step_review(ev, claude, pending, saved)
+    if role == "review" and claude and result and saved and exited and exited.get("code") == 0:
+        result = _merge_verdict(result, saved)
+    return head, skip, result, exited, progress, paid, size, last_id
 
 
 @executor("run.stop")
@@ -1424,7 +1538,7 @@ async def stop(id: str, effect: Effect, state: State) -> Outcome:
     extra = reduce.stopped_outcome(state, run) or {"result": "stopped: no heartbeat through its checks"}
     if not run.stream:
         return "run.ended", run.id, {"outcome": "lost", **extra}
-    stream, (head, _, found, *_) = (p := Path(run.stream)), inspect_stream(p)
+    stream, (head, _, found, *_) = (p := Path(run.stream)), inspect_stream(p, run.role)
     paid = await host_driver(head).stop(run, stream, head, state) or found
     kind, subject, data = closed(stream, run.id, paid, why=extra["result"])
     return kind, subject, {**data, **extra}
@@ -1450,5 +1564,5 @@ async def check(id: str, effect: Effect, state: State) -> Outcome:
     run: Run = state[effect.data["run"]]
     if not run.stream:
         return "run.ended", run.id, {"outcome": "lost", "result": "lost: run has no stream"}
-    info = inspect_stream(stream := Path(run.stream))
+    info = inspect_stream(stream := Path(run.stream), run.role)
     return ended_from(run, info, stream) or await host_driver(info[0]).probe(run, stream, info, id, state)
