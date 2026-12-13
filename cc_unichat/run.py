@@ -432,15 +432,13 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
             else {}
         )
         if task.needs.get("node") == "check" and task.outcome == "unstarted" and work is not None:
-            art |= {
-                "check_unstarted": {
-                    "work": work.id,
-                    "item": task.needs.get("item"),
-                    "check": task.needs.get("check_id", task.id),
-                    "host": task.needs.get("host", BOX),
-                    "reworks": int(work.needs.get("reworks", 0)),
-                    "action": "check never started (no rework spent, criterion ungraded); fix host or ccu drive revise",
-                }
+            art["check_unstarted"] = {
+                "work": work.id,
+                "item": task.needs.get("item"),
+                "check": task.needs.get("check_id", task.id),
+                "host": task.needs.get("host", BOX),
+                "reworks": int(work.needs.get("reworks", 0)),
+                "action": "check never started (no rework spent, criterion ungraded); fix host or ccu drive revise",
             }
         return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why | art
     return {}
@@ -481,18 +479,74 @@ def prompt(
 
 
 JOB_PY = (
-    "import json, subprocess, sys\n"
-    "p = subprocess.Popen(['bash', '-lc', sys.argv[1]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,"
+    "import json, os, re, shutil, signal, subprocess, sys, tempfile\n"
+    "res_path = tmp_dir = p = None\n"
+    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))\n"
+    "emit = lambda rec: print(json.dumps(rec), flush=True)\n"
+    "git = lambda d, *a: subprocess.run(['git', '-C', d, *a], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,"
     " text=True, errors='replace')\n"
-    "out = ''\n"
-    "for line in p.stdout or ():\n"
-    "    out = (out + line)[-32000:]\n"
-    "    print(json.dumps({'type': 'job.out', 'text': line.rstrip('\\r\\n')}), flush=True)\n"
-    "code = p.wait()\n"
-    "rec = {'type': 'result', 'subtype': 'success' if code == 0 else 'error', 'is_error': code != 0,"
-    " 'result': out or f'exit {code}', 'exit': code}\n"
-    "print(json.dumps(rec), flush=True)\n"
-    "sys.exit(code)\n"
+    "def fail_co(m):\n"
+    "    emit({'type': 'result', 'subtype': 'error', 'is_error': True, 'unstarted': True,"
+    " 'result': f'checkout failed: {m}', 'exit': 1})\n"
+    "    sys.exit(1)\n"
+    "try:\n"
+    "    env, cwd, stdin = os.environ.copy(), None, None\n"
+    "    if len(sys.argv) > 2 and sys.argv[2] == 'check':\n"
+    "        cfg = json.loads(sys.stdin.read() or '{}')\n"
+    "        with tempfile.NamedTemporaryFile('w', encoding='utf-8', newline='', prefix='ccu-result-',"
+    " suffix='.txt', delete=False) as f:\n"
+    "            f.write(cfg.get('result') or '')\n"
+    "            res_path = f.name\n"
+    "        env['CCU_RESULT'], stdin = res_path, subprocess.DEVNULL\n"
+    "        repo, ref = cfg.get('repo'), cfg.get('ref')\n"
+    "        if repo or ref:\n"
+    "            bc, br = cfg.get('box_checkout') or '', cfg.get('box_repo') or ''\n"
+    "            if repo is None or (br and repo.lower() == br.lower()):\n"
+    "                if not bc: fail_co('ccu box needs --repo or [hosts] box_checkout')\n"
+    "                cwd = os.path.expanduser(bc)\n"
+    "                if not os.path.isdir(cwd): fail_co(f'missing checkout {cwd}')\n"
+    "            else:\n"
+    "                tmp_dir = cwd = tempfile.mkdtemp(prefix='ccu-box-')\n"
+    "                for a in (('init', '-q'), ('remote', 'add', 'origin', cfg['url'])):\n"
+    "                    r = git(cwd, *a)\n"
+    "                    if r.returncode: fail_co(r.stdout.strip() or f'git {a[0]} exited {r.returncode}')\n"
+    "            want = ref or 'HEAD'\n"
+    "            is_sha = bool(cfg.get('exact_sha') or re.fullmatch(r'[0-9a-fA-F]{7,40}', want))\n"
+    "            had = is_sha and git(cwd, 'cat-file', '-e', f'{want}^{{commit}}').returncode == 0\n"
+    "            r = None if had else git(cwd, 'fetch', '-q', '--no-tags', '--depth', '1', 'origin', want)\n"
+    "            if r is not None and r.returncode == 0:\n"
+    "                target = 'FETCH_HEAD'\n"
+    "            elif is_sha:\n"
+    "                r = git(cwd, 'fetch', '-q', '--no-tags', 'origin', '+refs/heads/*:refs/remotes/origin/*')\n"
+    "                if r.returncode: fail_co(r.stdout.strip() or f'git fetch exited {r.returncode}')\n"
+    "                rv = git(cwd, 'rev-parse', '--verify', f'{want}^{{commit}}')\n"
+    "                sha = rv.stdout.strip()\n"
+    "                on_orig = git(cwd, 'for-each-ref', '--contains', sha, 'refs/remotes/origin').stdout.strip()\n"
+    "                if rv.returncode or not sha.lower().startswith(want.lower()) or not on_orig:\n"
+    "                    fail_co(sha or f'commit {want} not found in {repo or cwd}')\n"
+    "                target = sha\n"
+    "            else:\n"
+    "                fail_co(r.stdout.strip() or f'git fetch {want} exited {r.returncode}')\n"
+    "            co = git(cwd, 'checkout', '-q', '--force', '--detach', target)\n"
+    "            if co.returncode: fail_co(co.stdout.strip() or f'git checkout exited {co.returncode}')\n"
+    "            if is_sha:\n"
+    "                hd = git(cwd, 'rev-parse', 'HEAD')\n"
+    "                if hd.returncode or not hd.stdout.strip().lower().startswith(want.lower()):\n"
+    "                    fail_co(f'HEAD {hd.stdout.strip()} != {want}')\n"
+    "    p = subprocess.Popen(['bash', '-lc', sys.argv[1]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,"
+    " stdin=stdin, env=env, cwd=cwd, text=True, errors='replace')\n"
+    "    out = ''\n"
+    "    for line in p.stdout or ():\n"
+    "        out = (out + line)[-32000:]\n"
+    "        emit({'type': 'job.out', 'text': line.rstrip('\\r\\n')})\n"
+    "    code = p.wait()\n"
+    "    emit({'type': 'result', 'subtype': 'success' if code == 0 else 'error', 'is_error': code != 0,"
+    " 'result': out or f'exit {code}', 'exit': code})\n"
+    "    sys.exit(code)\n"
+    "finally:\n"
+    "    if p is not None and p.poll() is None: p.terminate()\n"
+    "    if res_path and os.path.exists(res_path): os.unlink(res_path)\n"
+    "    if tmp_dir and os.path.exists(tmp_dir): shutil.rmtree(tmp_dir, ignore_errors=True)\n"
 )
 
 
@@ -632,15 +686,55 @@ async def fetched(tree: Path) -> str:
     return "origin/HEAD"
 
 
-async def checkout(id: str, clone: Path, name: str, ref: str | None = None) -> Path:
+async def checkout(id: str, clone: Path, name: str, ref: str | None = None, *, strict: bool = False) -> Path:
     tree = HOME / "checkouts" / id / name.rpartition("/")[2]
     if tree.exists():
         await output("git", "-C", str(clone), "worktree", "remove", "--force", str(tree))
     await output("git", "-C", str(clone), "worktree", "add", "-q", "--detach", "--no-checkout", str(tree))
     if ref:
-        await output("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", ref)
-    await output("git", "-C", str(tree), "reset", "-q", "--hard", "FETCH_HEAD" if ref else await fetched(tree))
+        is_sha = bool(hosts.HEX_SHA.fullmatch(ref))
+        had = is_sha and (await spawned("git", "-C", str(tree), "cat-file", "-e", f"{ref}^{{commit}}"))[0] == 0
+        code, said = (
+            (1, "")
+            if had
+            else await spawned("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", ref)
+        )
+        if not code:
+            target = "FETCH_HEAD"
+        elif is_sha:
+            await output(
+                "git", "-C", str(tree), "fetch", "-q", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*"
+            )
+            sha = (await output("git", "-C", str(tree), "rev-parse", "--verify", f"{ref}^{{commit}}")).decode().strip()
+            on_origin = (
+                (await output("git", "-C", str(tree), "for-each-ref", "--contains", sha, "refs/remotes/origin"))
+                .decode()
+                .strip()
+            )
+            if not sha.lower().startswith(ref.lower()) or not on_origin:
+                raise RuntimeError(f"commit {ref} not found on origin for {name}")
+            target = sha
+        else:
+            raise RuntimeError(f"git fetch exited {code}: {said.strip()}")
+    elif strict:
+        await output("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", "HEAD")
+        target = "FETCH_HEAD"
+    else:
+        target = await fetched(tree)
+    await output("git", "-C", str(tree), "reset", "-q", "--hard", target)
+    if ref and hosts.HEX_SHA.fullmatch(ref):
+        actual = (await output("git", "-C", str(tree), "rev-parse", "HEAD")).decode().strip()
+        if not actual.lower().startswith(ref.lower()):
+            raise RuntimeError(f"checked out {actual}, expected {ref}")
     return tree
+
+
+async def cleanup_checkouts(id: str, gate: Path) -> None:
+    if not gate.exists() and (made := HOME / "checkouts" / id).exists():
+        shutil.rmtree(made, ignore_errors=True)
+        for target in (r for r in REPOS.values() if r.clone):
+            with suppress(Exception):
+                await output("git", "-C", str(target.clone), "worktree", "prune")
 
 
 async def checkouts(id: str, repo_name: str | None = None, ref: str | None = None) -> list[Path]:
@@ -682,19 +776,30 @@ async def start_job(
 ) -> Outcome:
     task: Task = state[data["about"]]
     kind, ref, cmd = task.needs.get("host", BOX), task.needs.get("ref"), task.needs["command"]
+    is_check = task.needs.get("node") == "check"
+    work = w if is_check and isinstance(w := state.subjects.get(task.needs.get("work") or ""), Task) else None
+    res = hosts.work_result(state, work) if work is not None else None
+    wrun = hosts.latest_run(state, work.id) if work is not None else None
+    target_repo = task.repo or (work.repo if work is not None else None)
+    sha = hosts.worker_sha(res, state, wrun, target_repo) if is_check and target_repo else None
+    target_ref = (sha or ref) if target_repo else ref
     step = "ccu-" + id.replace(".", "-")
     try:
         if kind == "local":
             trees: list[Path] = []
             env = await inherited_env({"CCU_RUN": data["run"]}, verify=not gate.exists())
-            if task.repo and not gate.exists():
-                if not (clone := repo(task.repo).clone):
-                    raise RuntimeError(NO_CLONE.format(task.repo))
-                trees = [await checkout(id, clone, task.repo, ref)]
+            if target_repo and not gate.exists():
+                if not (clone := repo(target_repo).clone):
+                    raise RuntimeError(NO_CLONE.format(target_repo))
+                trees = [await checkout(id, clone, target_repo, target_ref, strict=is_check)]
             if not gate.exists():
                 stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
-            pid = detach([sys.executable, "-c", JOB_PY, cmd], stream, b"", gate, env, trees)
+            job_argv = [sys.executable, "-c", JOB_PY, cmd, *(["check"] if is_check else [])]
+            stdin = json.dumps({"result": res or ""}).encode() if is_check else b""
+            pid = detach(job_argv, stream, stdin, gate, env, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
+        if is_check and target_repo is None and target_ref is not None and not PROFILES["hosts"].get("box_checkout"):
+            raise RuntimeError("ccu box needs --repo or [hosts] box_checkout")
         if not head:
             await refresh_remote_config(claim := remote("pool", "claim", step))
             c = json.loads(await output(*claim))
@@ -702,12 +807,29 @@ async def start_job(
         if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
             await keyed(head["host"], PROFILES["hosts"].get("box_keys"))
-        script = box_script(cmd, ref=ref, repo=task.repo)
-        argv = [*remote("step", "--id", head["step"], head["host"]), "--", "python3", "-c", JOB_PY, script]
-        pid = detach(argv, stream, b"", gate)
+        if is_check:
+            hcfg, cfg = PROFILES["hosts"], {"result": res or ""}
+            if target_repo or target_ref:
+                cfg |= {
+                    "repo": target_repo,
+                    "ref": target_ref,
+                    "exact_sha": bool(sha),
+                    "box_checkout": hcfg.get("box_checkout", ""),
+                    "box_repo": hcfg.get("box_repo", ""),
+                    "url": f"https://github.com/{target_repo}" if target_repo else "",
+                }
+            step_cmd = remote("step", "--id", head["step"], "--stdin", head["host"])
+            pid = detach(
+                [*step_cmd, "--", "python3", "-c", JOB_PY, cmd, "check"], stream, json.dumps(cfg).encode(), gate
+            )
+        else:
+            script = box_script(cmd, ref=ref, repo=task.repo)
+            argv = [*remote("step", "--id", head["step"], head["host"]), "--", "python3", "-c", JOB_PY, script]
+            pid = detach(argv, stream, b"", gate)
     except Exception as error:
         if "workspace" in head:
             await output(*remote("destroy", head["workspace"]))
+        await cleanup_checkouts(id, gate)
         return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"]} | extra
@@ -841,10 +963,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         }
         if "workspace" in head and head["workspace"] not in prior_ws:
             await output(*remote("destroy", head["workspace"]))
-        if not gate.exists() and (made := HOME / "checkouts" / id).exists():
-            shutil.rmtree(made)
-            for target in (r for r in REPOS.values() if r.clone):
-                await output("git", "-C", str(target.clone), "worktree", "prune")
+        await cleanup_checkouts(id, gate)
         outcome = "lost" if found or head.get("workspace") in prior_ws else "unstarted"
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
@@ -1026,6 +1145,8 @@ def ending(
         if code is not None and stream and (never := silent(stream)):
             return {"outcome": "unstarted", "offset": offset, "result": f"unstarted: {never}"}
         return {"outcome": "lost", "offset": offset} | ({"result": why} if why else {})
+    if result.get("unstarted"):
+        return {"outcome": "unstarted", "offset": offset, "result": result.get("result") or "unstarted"}
     usage = result.get("modelUsage", {})
     fields = {"input": "inputTokens", "output": "outputTokens", "cache_read": "cacheReadInputTokens"}
     fields |= {"cache_write": "cacheCreationInputTokens"}
@@ -1338,64 +1459,57 @@ def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
 
 
 BG_SUBTYPES = frozenset(("task_notification", "task_completed", "background_task_notification"))
-BG_TAGS = ("<task-notification>", "<system_notification>")
-VERDICT_MARK = "```json:ccu-verdict"
-
-
-def is_bg_notice(event: Mapping[str, Any]) -> bool:
-    if event.get("parent_tool_use_id"):
-        return False
-    if event.get("type") == "system":
-        return event.get("subtype") in BG_SUBTYPES
-    if event.get("type") != "user":
-        return False
-    content = (event.get("message") or {}).get("content")
-    if isinstance(content, str):
-        return any(tag in content for tag in BG_TAGS)
-    if isinstance(content, list):
-        has_tr = any(isinstance(b, Mapping) and b.get("type") == "tool_result" for b in content)
-        texts = (b.get("text") or "" for b in content if isinstance(b, Mapping) and b.get("type") == "text")
-        return not has_tr and any(tag in t for t in texts for tag in BG_TAGS)
-    return False
+BG_TAGS, VERDICT_MARK = ("<task-notification>", "<system_notification>"), "```json:ccu-verdict"
 
 
 class ResultTracker:
     def __init__(self) -> None:
         self.raw: dict[str, Any] | None = None
-        self.auth: str | None = None
-        self.pending: str | None = None
-        self.saved: str | None = None
-        self.notice: bool = False
+        self.auth = self.pending = self.pending_id = self.saved = None
+        self.notice = False
 
     def feed(self, event: Mapping[str, Any]) -> None:
         if event.get("parent_tool_use_id"):
             return
         et = event.get("type")
-        if is_bg_notice(event):
+        if et == "system" and event.get("subtype") in BG_SUBTYPES:
             if not self.notice:
                 self.saved, self.notice = self.pending or self.auth, True
-            return
-        if et == "assistant":
-            blocks = c if isinstance(c := (event.get("message") or {}).get("content"), list) else ()
-            tools = [b.get("name") for b in blocks if isinstance(b, Mapping) and b.get("type") == "tool_use"]
-            texts = [b.get("text") or "" for b in blocks if isinstance(b, Mapping) and b.get("type") == "text"]
-            body = "\n".join(t for t in texts if t.strip()).strip()
-            if any(name != "TaskStop" for name in tools):
-                self.pending = None
-                if self.notice:
-                    self.notice, self.saved = False, None
-            elif not tools and body and not self.notice:
-                self.pending = body
-            return
-        if et == "user":
+        elif et == "user":
             content = (event.get("message") or {}).get("content")
-            has_tr = isinstance(content, list) and any(
+            if isinstance(content, list) and any(
                 isinstance(b, Mapping) and b.get("type") == "tool_result" for b in content
+            ):
+                return
+            texts = (
+                [content]
+                if isinstance(content, str)
+                else [
+                    b.get("text") or ""
+                    for b in (content if isinstance(content, list) else ())
+                    if isinstance(b, Mapping) and b.get("type") == "text"
+                ]
             )
-            if not has_tr:
-                self.notice, self.saved, self.pending = False, None, None
-            return
-        if et == "result":
+            if any(tag in t for t in texts for tag in BG_TAGS):
+                if not self.notice:
+                    self.saved, self.notice = self.pending or self.auth, True
+            else:
+                self.notice, self.saved, self.pending, self.pending_id = False, None, None, None
+        elif et == "assistant":
+            msg = event.get("message") or {}
+            raw = msg.get("content")
+            blocks = [b for b in (raw if isinstance(raw, list) else ()) if isinstance(b, Mapping)]
+            tools = [b.get("name") for b in blocks if b.get("type") == "tool_use"]
+            body = "\n".join(
+                t for b in blocks if b.get("type") == "text" and (t := b.get("text") or "").strip()
+            ).strip()
+            if any(name != "TaskStop" for name in tools):
+                self.pending, self.pending_id, self.notice, self.saved = None, None, False, None
+            elif not tools and body and not self.notice:
+                mid = msg.get("id")
+                join = mid is not None and mid == self.pending_id and self.pending
+                self.pending, self.pending_id = (f"{self.pending}\n{body}" if join else body), mid
+        elif et == "result":
             self.raw = dict(event)
             if event.get("is_error") or event.get("subtype") != "success":
                 return
@@ -1404,10 +1518,8 @@ class ResultTracker:
                 self.auth = rtext if VERDICT_MARK in rtext and VERDICT_MARK not in self.saved else self.saved
             elif self.auth and VERDICT_MARK in self.auth and VERDICT_MARK not in rtext:
                 return
-            elif rtext.strip():
-                self.auth = rtext
-            elif self.pending:
-                self.auth = self.pending
+            elif rtext.strip() or self.pending:
+                self.auth = rtext if rtext.strip() else self.pending
 
     @property
     def result(self) -> dict[str, Any] | None:
