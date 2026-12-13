@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import time
@@ -192,6 +193,7 @@ class Daemon:
         self.state = State() if defer else replay(log)
         self.timer: asyncio.TimerHandle | None = None
         self.running: set[asyncio.Task[None]] = set()
+        self.cancelling: set[str] = set()
         self.follows: dict[str, asyncio.Task[None]] = {}
         self.watchers: list[Watcher] = []
         self.drift = now() - time.monotonic()
@@ -234,6 +236,13 @@ class Daemon:
                 for id in ids:
                     if (task := self.follows.pop(id, None)) and task is not asyncio.current_task():
                         task.cancel()
+        for id, effect in self.log.pending("run.start"):
+            if id in self.cancelling or self.live_run(effect.data["run"]):
+                continue
+            for task in [t for t in self.running if t.get_name() == id]:
+                if inspect.getcoroutinestate(task.get_coro()) == "CORO_SUSPENDED":
+                    self.cancelling.add(id)
+                    task.cancel("stopped")
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()
@@ -251,7 +260,7 @@ class Daemon:
             return
         task = asyncio.create_task(self.execute(id, effect), name=id)
         self.running.add(task)
-        task.add_done_callback(self.running.discard)
+        task.add_done_callback(lambda t: (self.running.discard(t), self.cancelling.discard(id)))
 
     def live_run(self, run_id: str) -> bool:
         r = self.state.subjects.get(run_id)
@@ -272,8 +281,11 @@ class Daemon:
             if effect.kind == "run.follow" and (me := asyncio.current_task()) is not None:
                 self.follows[id] = me
             outcome = None if effect.kind == "canvas" else await self.executors[effect.kind](id, effect, self.state)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as err:
             if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
+                return
+            if id in self.cancelling and err.args == ("stopped",):
+                self.log.drop(id)
                 return
             raise
         except Exception as error:
