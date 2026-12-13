@@ -1163,9 +1163,22 @@ async def _serve_kit(tmp_path: Path, db_name: str, *, check_docs: bool = False) 
             {"kind": "text", "text": "Final rollout sign-off section."},
         ],
     }
+    short_cost_kit = {
+        "title": "Short cost kit page",
+        "blocks": [{"kind": "text", "text": "Short note."}, {"kind": "cost"}],
+    }
+    long_cost_kit = {
+        "title": "Long cost kit page",
+        "blocks": [
+            {"kind": "text", "text": "\n\n".join(f"Section {i}: Rollout notes." for i in range(1, 18))},
+            {"kind": "cost"},
+        ],
+    }
     if check_docs:
         pages.check(short_kit)
         pages.check(long_kit)
+        pages.check(short_cost_kit)
+        pages.check(long_cost_kit)
     return await _serve_events(
         tmp_path,
         [
@@ -1175,6 +1188,8 @@ async def _serve_kit(tmp_path: Path, db_name: str, *, check_docs: bool = False) 
             ("page", "ask-2", short_kit),
             ("page", "ask-2", long_kit),
             ("page", "ask-2", {"title": "Failed mount page", "blocks": [failing_applet]}),
+            ("page", "ask-2", short_cost_kit),
+            ("page", "ask-2", long_cost_kit),
         ],
         db_name,
     )
@@ -2274,3 +2289,156 @@ async def test_dashboard_actual_print_media_and_pdf_suppress_nav_and_preserve_sc
         for bad in forbidden_pdf:
             assert bad not in kit_text, f"{tag} kit PDF leaked nav text {bad!r}"
         assert "Offscreen applet rendered" in kit_text and "Final rollout sign-off section." in kit_text
+
+
+@pytest.mark.parametrize(
+    ("tag", "size", "min_left", "min_long_h"), [("desk", (1280, 720), 190, 900), ("mob", (390, 720), None, 1000)]
+)
+async def test_dashboard_drive_cost_kit_pages_render_unclipped_past_720px(
+    tmp_path: Path,
+    drawn: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tag: str,
+    size: tuple[int, int],
+    min_left: float | None,
+    min_long_h: int,
+) -> None:
+    base = await _serve_kit(tmp_path, f"cost-kit-{tag}.db", check_docs=tag == "desk")
+    probe = _ChromeProbe(monkeypatch)
+    probe.post_js = DASHBOARD_POST_PROBE
+
+    await picture.capture(
+        f"{base}#/page/page-7", tmp_path / f"cost-short-{tag}", size=size, wait=live.READY, clip=_full_box
+    )
+    p_short = probe.post[-1]
+    assert p_short["imgSize"][0] == size[0] and p_short["imgSize"][1] >= 720
+    assert len(p_short["frames"]) == 1 and p_short["frames"][0]["kitState"] == "ready"
+    f_short = p_short["frames"][0]
+    assert not f_short["pixels"]["oob"] and f_short["pixels"]["ink"] > 500
+
+    await picture.capture(
+        f"{base}#/page/page-8", tmp_path / f"cost-long-{tag}", size=size, wait=live.READY, clip=_full_box
+    )
+    p_long = probe.post[-1]
+    assert p_long["imgSize"][0] == size[0] and p_long["imgSize"][1] >= p_long["scrollHeight"]
+    assert p_long["imgSize"][1] > min_long_h and p_long["imgSize"][1] > p_short["imgSize"][1]
+    assert len(p_long["frames"]) == 1 and p_long["frames"][0]["kitState"] == "ready"
+    f_long = p_long["frames"][0]
+    frect = f_long["rect"]
+    assert frect[1] > 720 and frect[3] - frect[1] >= 120
+    if min_left is not None:
+        assert frect[0] >= min_left
+    assert frect[3] <= p_long["footer"]["rect"][1] + 2
+    assert not f_long["pixels"]["oob"] and f_long["pixels"]["ink"] > 500
+
+
+async def test_dashboard_forced_arch_growth_waits_past_main_thread_stall_before_capture(
+    tmp_path: Path, drawn: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = await _serve_decision(tmp_path, _tall_decision(), "lane-claims", "tall-stall.db")
+    probe = _ChromeProbe(monkeypatch)
+    probe.post_js = DASHBOARD_POST_PROBE
+    probe.init_js = """(() => {
+      let nudged = false, stalled = false;
+      const origST = window.setTimeout;
+      window.setTimeout = function(fn, ms, ...args) {
+        const id = origST.call(this, fn, ms, ...args);
+        if (ms === 60 && nudged && !stalled) {
+          stalled = true;
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            const t = performance.now();
+            while (performance.now() - t < 150) {}
+          }));
+        }
+        return id;
+      };
+      window.addEventListener("resize", () => {
+        if (nudged || window.innerHeight <= 720) return;
+        nudged = true;
+        for (const p of document.querySelectorAll("cc-page")) {
+          const host = p.shadowRoot?.querySelector("[data-cc-arch-key]");
+          if (host) host.style.width = `${host.getBoundingClientRect().width - 2}px`;
+        }
+      });
+    })();"""
+    await picture.capture(
+        f"{base}#/page/page-dec-3", tmp_path / "tall-390-stall", size=(390, 720), wait=live.READY, clip=_full_box
+    )
+    p_grow = probe.post[-1]
+    assert len(probe.resizes) >= 3 and probe.resizes[0] == 720 and probe.resizes[-1] > probe.resizes[1]
+    assert p_grow["arches"][0]["canvasHeight"] >= 750
+    assert p_grow["imgSize"][0] == 390 and p_grow["imgSize"][1] == p_grow["scrollHeight"] >= 4300
+    _assert_visual_captions(p_grow, ("Ten-stage pipeline",), max_bottom=p_grow["footer"]["rect"][1] + 2)
+    _assert_text_visible(
+        p_grow["lastSection"],
+        expected=("Dual-write", "Copy once"),
+        min_ink=8,
+        min_top=720,
+        max_bottom=p_grow["footer"]["rect"][1] + 2,
+    )
+
+
+@pytest.mark.parametrize("mode", ["stalled", "flapping-grow"])
+async def test_dashboard_stalled_or_flapping_frames_yield_image_within_single_deadline(
+    tmp_path: Path, drawn: list[str], monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    stalled_applet = {
+        "kind": "custom",
+        "title": "Stalled applet",
+        "height": 80,
+        "code": "kit.live(() => new Promise(() => {}));",
+    }
+    base = await _serve_events(
+        tmp_path,
+        [
+            ("owner.said", "sim/1", {"text": "stalled frame check", "channel": "C1"}),
+            ("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+            (
+                "page",
+                "ask-1",
+                {
+                    "title": f"Unsettled frame ({mode})",
+                    "blocks": [
+                        {"kind": "text", "text": "\n\n".join(f"Section {i}: Parity notes." for i in range(1, 25))},
+                        stalled_applet,
+                        {"kind": "text", "text": "Bottom marker after unsettled frame."},
+                    ],
+                },
+            ),
+        ],
+        f"unsettled-{mode}.db",
+    )
+    probe = _ChromeProbe(monkeypatch)
+    probe.post_js = DASHBOARD_POST_PROBE
+    if mode == "flapping-grow":
+        probe.init_js = """(() => {
+          setInterval(() => {
+            for (const p of document.querySelectorAll("cc-page")) {
+              const f = p.shadowRoot?.querySelector("iframe[data-cc-frame]");
+              if (f) f.dataset.kitState = f.dataset.kitState === "ready" ? "drawing" : "ready";
+            }
+          }, 25);
+          addEventListener("resize", () => {
+            const m = document.getElementById("main");
+            if (m) m.style.minHeight = `${Math.ceil(window.innerHeight * 1.25)}px`;
+          });
+        })();"""
+    t0 = time.monotonic()
+    _, png = await picture.capture(
+        f"{base}#/page/page-3", tmp_path / f"unsettled-{mode}", size=(390, 720), wait=live.READY, clip=_full_box
+    )
+    assert time.monotonic() - t0 < 15
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    probed = probe.post[-1]
+    assert probed["imgSize"][0] == 390 and probed["imgSize"][1] > 1200
+    if mode == "stalled":
+        assert len(probe.resizes) >= 2 and probed["imgSize"][1] >= probed["scrollHeight"]
+        _assert_text_visible(
+            probed["lastSection"],
+            expected=("Bottom marker after unsettled frame.",),
+            min_ink=8,
+            min_top=720,
+            max_bottom=probed["footer"]["rect"][1] + 2,
+        )
+    else:
+        assert len(probe.resizes) == 5 and probed["imgSize"][1] > 2000
