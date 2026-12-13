@@ -7122,6 +7122,8 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
         "args = sys.argv[1:]\n"
         "if args[:2] == ['pool', 'claim']:\n"
         "    print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
+        "elif args[:1] == ['status']:\n"
+        "    print(json.dumps({'workspaces': [{'name': 'ws-1'}]}))\n"
         "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']:\n"
         "    pass\n"
         "elif args[:1] == ['step']:\n"
@@ -7135,7 +7137,7 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
         f"    env['GIT_CONFIG_KEY_0'] = 'url.file://{bare}.insteadOf'\n"
         "    env['GIT_CONFIG_VALUE_0'] = 'https://github.com/o/demo'\n"
         "    if cmd[0] == 'python3': cmd[0] = sys.executable\n"
-        "    raise SystemExit(subprocess.call(cmd, env=env))\n"
+        "    raise SystemExit(subprocess.call(cmd, env=env, cwd=env['HOME']))\n"
     )
     fake_remote.chmod(0o755)
     monkeypatch.setattr(run, "remote", lambda *verb: [str(fake_remote), *verb])
@@ -7190,19 +7192,24 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
         assert ek == "run.ended"
         return st, wid, cid, stream, data
 
-    def commit_worker(rel: str, content: str, *, push_ref: str | None = None, reply: str = "box reply") -> str:
-        push = (
-            f"subprocess.run([g, '-C', str(d), 'push', '-q', 'origin', 'HEAD:{push_ref}'], check=True); "
-            if push_ref
-            else ""
-        )
+    def commit_worker(
+        rel: str,
+        content: str,
+        *,
+        push_ref: str | None = None,
+        reply: str = "box reply",
+        expect: tuple[str, str] | None = None,
+    ) -> str:
+        push = f"subprocess.run([g, 'push', '-q', 'origin', 'HEAD:{push_ref}'], check=True); " if push_ref else ""
+        check = f"assert pathlib.Path({expect[0]!r}).read_text() == {expect[1]!r}; " if expect else ""
         return (
             "import json, os, pathlib, subprocess; "
             f"g = {json.dumps(real_git)}; "
-            f"d = pathlib.Path(os.environ['HOME']) / {json.dumps(rel)}; "
-            f"(d / 'marker.txt').write_text({json.dumps(content)}); "
-            "subprocess.run([g, '-C', str(d), 'add', 'marker.txt'], check=True); "
-            "subprocess.run([g, '-C', str(d), 'commit', '-q', '-m', 'box-commit'], check=True); "
+            f"assert pathlib.Path.cwd().resolve() == (pathlib.Path(os.environ['HOME']) / {json.dumps(rel)}).resolve(); "
+            f"{check}"
+            f"pathlib.Path('marker.txt').write_text({json.dumps(content)}); "
+            "subprocess.run([g, 'add', 'marker.txt'], check=True); "
+            "subprocess.run([g, 'commit', '-q', '-m', 'box-commit'], check=True); "
             f"{push}"
             f"print(json.dumps({{'type': 'result', 'subtype': 'success', 'is_error': False, 'result': {reply!r}}}), "
             "flush=True)"
@@ -7257,10 +7264,10 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     assert (capture / "chk.marker").read_text() == "box-worker-commit"
     assert (capture / "chk.res").read_text() == "box deliverable"
 
-    bh_rote = set_box_home("rote", clone_rel="box/demo")
+    bh_rote = set_box_home("rote")
     other_hosts = run.PROFILES["hosts"] | {"box_checkout": "~/other", "box_repo": "o/other"}
     monkeypatch.setitem(run.PROFILES, "hosts", other_hosts)
-    _, _, _, _, rote_data = await run_box_work(
+    st_rote, wid_rote, _, stream_rote, rote_data = await run_box_work(
         "bx-rote",
         commit_worker("box/demo", "rote-commit\n"),
         role="rote",
@@ -7269,6 +7276,29 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
     rote_sha = git("-C", str(bh_rote / "box" / "demo"), "rev-parse", "HEAD")
     assert rote_data["outcome"] == "ok" and rote_sha != main2 and rote_data["head"] == rote_sha
     assert git("-C", str(bare), "rev-parse", "refs/heads/ccu/bx-rote") == rote_sha
+
+    (bh_rote / "box" / "demo" / "keep.txt").write_text("kept-work\n")
+    rote_run1 = live_run(st_rote.state, wid_rote)
+    st_rote("run.started", rote_run1, stream=str(stream_rote), host="bx-1", workspace="ws-1")
+    st_rote("run.ended", rote_run1, outcome="lost", result="dropped")
+    rote_run2 = live_run(st_rote.state, wid_rote)
+
+    async def ended_step(box_host: str, step: str) -> tuple[str, str]:
+        return "ended", "1"
+
+    monkeypatch.setattr(run, "step_state", ended_step)
+    kept_py = commit_worker("box/demo", "kept-commit\n", expect=("keep.txt", "kept-work\n"))
+    monkeypatch.setattr(run, "command", lambda *a, **kw: ([sys.executable, "-c", kept_py], b""))
+    kept_eff = Effect("run.start", {"run": rote_run2, "role": "rote", "about": wid_rote, "lane": "lane-a"})
+    kk, _, kstart = await run.start("bx-kept", kept_eff, st_rote.state)
+    assert kk == "run.started"
+    assert json.loads(Path(kstart["stream"]).read_bytes().splitlines()[0]).get("kept") is True
+    kek, kept_data = await wait_exit(Path(kstart["stream"]), st_rote.state[rote_run2])
+    kept_sha = git("-C", str(bh_rote / "box" / "demo"), "rev-parse", "HEAD")
+    assert kek == "run.ended" and kept_data["outcome"] == "ok" and kept_data["head"] == kept_sha
+    assert git("-C", str(bh_rote / "box" / "demo"), "rev-parse", "HEAD~1") == rote_sha
+    assert (bh_rote / "box" / "demo" / "keep.txt").read_text() == "kept-work\n"
+    assert git("-C", str(bare), "rev-parse", "refs/heads/ccu/bx-kept") == kept_sha
 
     set_box_home("nocommit", clone_rel="baked")
     monkeypatch.setitem(run.PROFILES, "hosts", baked_hosts)
@@ -7349,7 +7379,7 @@ async def test_only_box_drive_work_items_record_and_push_head(
     main1 = git("-C", str(pusher), "rev-parse", "HEAD")
 
     box_home_file = tmp_path / "box-home.txt"
-    sha_file = tmp_path / "committed.sha"
+    sha_file, cwd_file = tmp_path / "committed.sha", tmp_path / "committed.cwd"
     fake_remote = tmp_path / "fake-cc-remote"
     fake_remote.write_text(
         f"#!{sys.executable}\n"
@@ -7366,8 +7396,11 @@ async def test_only_box_drive_work_items_record_and_push_head(
         "    env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
         f"    env['HOME'] = open({json.dumps(str(box_home_file))}).read().strip()\n"
         "    env['GIT_CONFIG_NOSYSTEM'] = '1'\n"
+        "    env['GIT_CONFIG_COUNT'] = '1'\n"
+        f"    env['GIT_CONFIG_KEY_0'] = 'url.file://{bare}.insteadOf'\n"
+        "    env['GIT_CONFIG_VALUE_0'] = 'https://github.com/o/demo'\n"
         "    if cmd[0] == 'python3': cmd[0] = sys.executable\n"
-        "    raise SystemExit(subprocess.call(cmd, env=env))\n"
+        "    raise SystemExit(subprocess.call(cmd, env=env, cwd=env['HOME']))\n"
     )
     fake_remote.chmod(0o755)
     monkeypatch.setattr(run, "remote", lambda *verb: [str(fake_remote), *verb])
@@ -7377,25 +7410,27 @@ async def test_only_box_drive_work_items_record_and_push_head(
     commit_py = (
         "import json, os, pathlib, subprocess; "
         f"g = {json.dumps(real_git)}; "
-        "d = pathlib.Path(os.environ['HOME']) / 'baked'; "
-        "(d / 'marker.txt').write_text(f\"box-{os.environ['CCU_RUN']}\\n\"); "
-        "subprocess.run([g, '-C', str(d), 'add', 'marker.txt'], check=True); "
-        "subprocess.run([g, '-C', str(d), 'commit', '-q', '-m', 'box-local'], check=True); "
-        "sha = subprocess.check_output([g, '-C', str(d), 'rev-parse', 'HEAD'], text=True).strip(); "
+        f"pathlib.Path({json.dumps(str(cwd_file))}).write_text(str(pathlib.Path.cwd().resolve())); "
+        "pathlib.Path('marker.txt').write_text(f\"box-{os.environ['CCU_RUN']}\\n\"); "
+        "subprocess.run([g, 'add', 'marker.txt'], check=True); "
+        "subprocess.run([g, 'commit', '-q', '-m', 'box-local'], check=True); "
+        "sha = subprocess.check_output([g, 'rev-parse', 'HEAD'], text=True).strip(); "
         f"pathlib.Path({json.dumps(str(sha_file))}).write_text(sha); "
         "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'ok'}), flush=True)"
     )
     monkeypatch.setattr(run, "command", lambda *a, **kw: ([sys.executable, "-c", commit_py], b""))
 
-    def fresh_box(name: str) -> Path:
+    def fresh_box(name: str, *, clone: bool = True) -> Path:
         bh = tmp_path / f"box-{name}"
         bh.mkdir()
-        git("clone", "-q", str(bare), str(bh / "baked"))
+        if clone:
+            git("clone", "-q", str(bare), str(bh / "baked"))
         box_home_file.write_text(str(bh))
         return bh
 
     async def start_and_wait(eid: str, state: State, role: str, task_id: str) -> tuple[dict[str, Any], str]:
         sha_file.unlink(missing_ok=True)
+        cwd_file.unlink(missing_ok=True)
         run_id = live_run(state, task_id)
         eff = Effect("run.start", {"run": run_id, "role": role, "about": task_id, "lane": "lane-a"})
         kind, _, started = await run.start(eid, eff, state)
@@ -7410,7 +7445,7 @@ async def test_only_box_drive_work_items_record_and_push_head(
             await asyncio.sleep(0.02)
         raise AssertionError(f"run {run_id} did not exit in time")
 
-    fresh_box("ord")
+    bh_ord = fresh_box("ord")
     ord_story = setup_lane_story()
     ord_story("lane.asked", "lane-a", text="Commit on box")
     ask_id = f"ask-{ord_story.state.seq}"
@@ -7418,9 +7453,26 @@ async def test_only_box_drive_work_items_record_and_push_head(
     ord_story("task", ask_id, brief="Commit on box and do not push", role="builder", repo="o/demo")
     ord_tid = f"task-{ord_story.state.seq}"
     ord_data, ord_sha = await start_and_wait("box-ord", ord_story.state, "builder", ord_tid)
+    assert cwd_file.read_text() == str((bh_ord / "baked").resolve())
     assert ord_data["outcome"] == "ok" and ord_sha != main1 and "head" not in ord_data
     assert git("-C", str(bare), "for-each-ref", "--format=%(refname)").splitlines() == ["refs/heads/main"]
     assert subprocess.run([real_git, "-C", str(bare), "cat-file", "-e", ord_sha]).returncode != 0
+
+    bh_other = fresh_box("ord-other", clone=False)
+    other_hosts = run.PROFILES["hosts"] | {"box_checkout": "~/other", "box_repo": "o/other"}
+    monkeypatch.setitem(run.PROFILES, "hosts", other_hosts)
+    other_story = setup_lane_story()
+    other_story("lane.asked", "lane-a", text="Commit on other repo box")
+    other_ask = f"ask-{other_story.state.seq}"
+    other_story("run.ended", other_story.state["lane-a"].run, outcome="ok")
+    other_story("task", other_ask, brief="Commit on other repo and do not push", role="builder", repo="o/demo")
+    other_tid = f"task-{other_story.state.seq}"
+    other_data, other_sha = await start_and_wait("box-ord-other", other_story.state, "builder", other_tid)
+    assert cwd_file.read_text() == str((bh_other / "box" / "demo").resolve())
+    assert other_data["outcome"] == "ok" and other_sha != main1 and "head" not in other_data
+    assert git("-C", str(bare), "for-each-ref", "--format=%(refname)").splitlines() == ["refs/heads/main"]
+    assert subprocess.run([real_git, "-C", str(bare), "cat-file", "-e", other_sha]).returncode != 0
+    monkeypatch.setitem(run.PROFILES, "hosts", baked_hosts)
 
     bh_job = fresh_box("job")
     job_cmd = "echo job-local > marker.txt && git add marker.txt && git commit -q -m job-local"
@@ -7453,7 +7505,7 @@ async def test_only_box_drive_work_items_record_and_push_head(
     assert git("-C", str(bare), "for-each-ref", "--format=%(refname)").splitlines() == ["refs/heads/main"]
     assert subprocess.run([real_git, "-C", str(bare), "cat-file", "-e", job_sha]).returncode != 0
 
-    fresh_box("work")
+    bh_work = fresh_box("work")
     drv_story = setup_lane_story()
     drv_story(
         "drive.started",
@@ -7475,13 +7527,15 @@ async def test_only_box_drive_work_items_record_and_push_head(
     s = drv_story.state.seq
     wid, cid, rid = f"task-{s}.w", f"task-{s}.w.check.c1", f"task-{s}.w.review"
     wrk_data, wrk_sha = await start_and_wait("box-work", drv_story.state, "builder", wid)
+    assert cwd_file.read_text() == str((bh_work / "baked").resolve())
     assert wrk_data["outcome"] == "ok" and wrk_sha != main1 and wrk_data["head"] == wrk_sha
     assert git("-C", str(bare), "rev-parse", "refs/heads/ccu/box-work") == wrk_sha
 
     drv_story("run.ended", live_run(drv_story.state, wid), outcome="ok", result="done", head=wrk_sha)
     drv_story("run.ended", live_run(drv_story.state, cid), outcome="ok", result="ok")
-    fresh_box("rev")
+    bh_rev = fresh_box("rev")
     rev_data, rev_sha = await start_and_wait("box-rev", drv_story.state, "builder", rid)
+    assert cwd_file.read_text() == str((bh_rev / "baked").resolve())
     assert rev_data["outcome"] == "ok" and rev_sha != main1 and "head" not in rev_data
     assert sorted(git("-C", str(bare), "for-each-ref", "--format=%(refname)").splitlines()) == [
         "refs/heads/ccu/box-work",
