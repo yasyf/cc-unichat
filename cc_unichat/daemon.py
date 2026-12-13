@@ -16,7 +16,7 @@ from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
-from .run import PROGRESS, ask_facts
+from .run import CURRENT, PROGRESS, ask_facts
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT, PUT_WAIT = 60.0, 25.0
@@ -270,6 +270,7 @@ class Daemon:
             self.log.drop(id)
             return
         tok = PROGRESS.set(self.progress) if effect.kind == "run.follow" else None
+        cur = CURRENT.set(lambda: self.state) if effect.kind == "run.start" else None
         try:
             if effect.kind == "run.follow" and (me := asyncio.current_task()) is not None:
                 self.follows[id] = me
@@ -285,13 +286,15 @@ class Daemon:
             self.follows.pop(id, None)
             if tok is not None:
                 PROGRESS.reset(tok)
+            if cur is not None:
+                CURRENT.reset(cur)
         if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
             outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
         if outcome is None:
             self.log.drop(id)
             return
         kind, subject, data = outcome
-        if kind == "run.ended":
+        if kind == "run.ended" and not (effect.kind == "run.start" and data.get("outcome") == "unstarted"):
             data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
         elif kind == "run.alive" and "offset" not in data and effect.kind == "run.check":
             if self.live_run(subject) and (stream := self.state[subject].stream):
