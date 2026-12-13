@@ -498,18 +498,21 @@ JOB_PY = (
 )
 
 
+def box_tree(repo: str | None) -> tuple[str, bool]:
+    checkout, baked = PROFILES["hosts"].get("box_checkout", ""), PROFILES["hosts"].get("box_repo", "")
+    if repo is None or (baked and repo.lower() == baked.lower()):
+        return checkout, True
+    return f"~/box/{repo.rpartition('/')[2]}", False
+
+
 def box_script(command: str | None, ref: str | None = None, repo: str | None = None) -> str:
-    hosts = PROFILES["hosts"]
     if repo is None and ref is None:
         return command or ""
-    checkout, baked = hosts.get("box_checkout", ""), hosts.get("box_repo", "")
-    if repo is None or (baked and repo.lower() == baked.lower()):
-        if not checkout:
-            raise RuntimeError("ccu box needs --repo or [hosts] box_checkout")
-        at = f"cd {checkout}"
-    else:
-        tree, url = f"~/box/{shlex.quote(repo.rpartition('/')[2])}", shlex.quote(f"https://github.com/{repo}")
-        at = f"git init -q {tree} && cd {tree} && git remote add origin {url}"
+    tree, baked = box_tree(repo)
+    if baked and not tree:
+        raise RuntimeError("ccu box needs --repo or [hosts] box_checkout")
+    q, url = f"~/box/{shlex.quote(tree.removeprefix('~/box/'))}", shlex.quote(f"https://github.com/{repo}")
+    at = f"cd {tree}" if baked else f"git init -q {q} && cd {q} && git remote add origin {url}"
     prep = f"{at} && git fetch -q --depth 1 origin {shlex.quote(ref or 'HEAD')} && git checkout -q FETCH_HEAD"
     return f"{prep} && {command}" if command is not None else prep
 
@@ -676,6 +679,18 @@ def write_private(path: Path, data: str | bytes, mode: str = "w") -> None:
         out.write(data)
 
 
+def head_hooks(tree: str, ref: str, *, base: bool = True) -> tuple[str, str]:
+    t = f'"$HOME/"{shlex.quote(tree[2:])}' if tree.startswith("~/") else shlex.quote(tree)
+    pre, not_b = (f"ccu_b=$(git -C {t} rev-parse HEAD 2>/dev/null); ", '${ccu_b:+"$ccu_b"} ') if base else ("", "")
+    post = (
+        f'ccu_h=$(git -C {t} rev-parse HEAD 2>/dev/null); if [ -n "$ccu_h" ]; then '
+        f'ccu_n=$(git -C {t} rev-list --count "$ccu_h" --not {not_b}--remotes=origin 2>/dev/null); '
+        f'[ "${{ccu_n:-0}}" -gt 0 ] && git -C {t} push -q origin "$ccu_h":{shlex.quote(ref)} >&2; '
+        """printf '{"type":"ccu.head","head":"%s"}\\n' "$ccu_h"; fi; """
+    )
+    return pre, post
+
+
 def detach(
     argv: list[str],
     stream: Path,
@@ -692,19 +707,10 @@ def detach(
         f"git -C {shlex.quote(str(t))} worktree remove --force {shlex.quote(str(t))}; " for t in trees
     )
     tidy += f"rmdir {shlex.quote(str(trees[0].parent))}; " if trees else ""
-    pre, post = "", ""
-    if trees and record:
-        t0, ref = shlex.quote(str(trees[0])), shlex.quote(record)
-        pre = f"ccu_b=$(git -C {t0} rev-parse HEAD 2>/dev/null); "
-        post = (
-            f'ccu_h=$(git -C {t0} rev-parse HEAD 2>/dev/null); if [ -n "$ccu_h" ]; then '
-            f'ccu_n=$(git -C {t0} rev-list --count "$ccu_h" --not ${{ccu_b:+"$ccu_b"}} --remotes=origin 2>/dev/null); '
-            f'[ "${{ccu_n:-0}}" -gt 0 ] && git -C {t0} push -q origin "$ccu_h":{ref} >&2; '
-            """ccu_h=',"head":"'"$ccu_h"'"'; fi; """
-        )
+    pre, post = head_hooks(str(trees[0]), record) if trees and record else ("", "")
     script = (
-        f"{claim}; ccu_h=''; {pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; tidy; exit 143' TERM; "
-        f"\"$@\"; rc=$?; trap '' TERM; {post}tidy >&2; printf '{EXIT}%s%s}}\\n' \"$rc\" \"$ccu_h\""
+        f"{claim}; {pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; tidy; exit 143' TERM; "
+        f"\"$@\"; rc=$?; trap '' TERM; {post}tidy >&2; printf '{EXIT}%s}}\\n' \"$rc\""
     )
     fed, err = stream.with_suffix(".in"), stream.with_suffix(".log")
     write_private(fed, stdin, "wb")
@@ -875,6 +881,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
             extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
+            if node == "work" and (tree := box_tree(repo_name)[0]):
+                pre, post = head_hooks(tree, f"refs/heads/ccu/{id}", base=not head.get("kept"))
+                argv = ["sh", "-c", f'{pre}"$@"; rc=$?; {post}exit "$rc"', "_", *argv]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
@@ -1054,7 +1063,8 @@ def silent(stream: Path) -> str | None:
     """Why a fresh step that exited having written nothing past its head never ran: the last line its follower said.
     A step on a kept box holds earlier work, so its silence is a loss, never a start to throw away."""
     first, _, rest = stream.read_bytes().partition(b"\n")
-    if parse_json(first).get("kept") or any(parse_json(line).get("type") != "ccu.exit" for line in rest.splitlines()):
+    meta = ("ccu.exit", "ccu.head")
+    if parse_json(first).get("kept") or any(parse_json(line).get("type") not in meta for line in rest.splitlines()):
         return None
     said = err.read_text(errors="replace") if (err := stream.with_suffix(".log")).is_file() else ""
     return (said.strip().splitlines() or ["it wrote nothing"])[-1][:300]
@@ -1460,6 +1470,7 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
     spool.seek(0)
     prior = [tr.translate(parse_json(line)) for line in spool.read(offset).splitlines()]
     result, paid = next((e for e in reversed(prior) if e.get("type") == "result"), None), paid_map(prior)
+    at = next((e.get("head") for e in reversed(prior) if e.get("type") == "ccu.head"), None)
     while True:
         *lines, held = (held + spool.read()).split(b"\n")
         for line in lines:
@@ -1470,8 +1481,11 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
             match event.get("type"):
                 case "result":
                     result = event
+                case "ccu.head":
+                    at = event.get("head")
                 case "ccu.exit":
-                    if done := ended_from(run, ({}, 0, result, event, None, paid, offset, None), Path(spool.name)):
+                    ex = ({"head": at} if at else {}) | event
+                    if done := ended_from(run, ({}, 0, result, ex, None, paid, offset, None), Path(spool.name)):
                         return done
                 case _:
                     progress = summary(event) or progress
@@ -1521,6 +1535,8 @@ def inspect_stream(stream: Path) -> Spool:
     rev = list(reversed(events))
     result = next((e for e in rev if e.get("type") == "result"), None)
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
+    if exited and (at := next((e.get("head") for e in rev if e.get("type") == "ccu.head"), None)):
+        exited = {"head": at} | exited
     progress = next((s for s in map(summary, rev) if s), None)
     last_id = next((e["event_id"] for e in rev if e.get("event_id")), None)
     return head, skip, result, exited, progress, paid_map(events), len(raw), last_id
