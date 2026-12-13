@@ -25,6 +25,7 @@ ENV_INFLIGHT: dict[str, asyncio.Task[dict[str, str]]] = {}
 VALID_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
 SSE = tuple[str | None, str, dict[str, Any]]
+Slots = dict[str | None, list[tuple[str, Task | None]]]
 
 
 def reachable(starts: Iterable[str], adj: Callable[[str], Iterable[str]]) -> set[str]:
@@ -224,27 +225,23 @@ def drive_key(task: Task) -> int | None:
     return seq(task.id) if task.needs.get("node") and "." in task.id else None
 
 
-def running(state: State, task: Task, *, exclude: str | None = None) -> tuple[list[str], int]:
-    live = [r for r in state.live(Run) if r.held is None and r.id != exclude]
-    if task.role == JOB:
-        held, cap = [r.id for r in live if r.role == JOB], pool_cap(state, task, "jobs")
-    else:
-        pool = {t.id for t in state.of(Task) if t.lane == task.lane and t.role != JOB}
-        held = [r.id for r in live if r.about in pool and capped(r.role)]
-        cap = pool_cap(state, task, "agents")
+def occupancy(state: State, runs: Iterable[Run] | None = None, *, exclude: str | None = None) -> Slots:
+    occ: Slots = {}
+    for r in (r for r in (state.live(Run) if runs is None else runs) if r.held is None and r.id != exclude):
+        if r.role == JOB:
+            occ.setdefault(None, []).append((r.id, t if isinstance(t := state.subjects.get(r.about), Task) else None))
+        if capped(r.role) and isinstance(t := state.subjects.get(r.about), Task) and t.role != JOB:
+            occ.setdefault(t.lane, []).append((r.id, t))
+    return occ
+
+
+def running(state: State, task: Task, *, exclude: str | None = None, occ: Slots | None = None) -> tuple[list[str], int]:
+    pool = (occupancy(state, exclude=exclude) if occ is None else occ).get(None if task.role == JOB else task.lane, ())
+    held, cap = [r for r, _ in pool], pool_cap(state, task, "jobs" if task.role == JOB else "agents")
     if lim := task.needs.get("pool_limit"):
-        dlim = min(cap, int(lim))
-        if (drive := drive_key(task)) is None:
-            return held, dlim
-        dheld = [
-            r
-            for r in held
-            if isinstance(t := state.subjects.get(state[r].about), Task)
-            and t.lane == task.lane
-            and drive_key(t) == drive
-        ]
-        if len(dheld) >= dlim or len(held) < cap:
-            return dheld, dlim
+        dlim, drive = min(cap, int(lim)), drive_key(task)
+        dheld = held if drive is None else [r for r, t in pool if t and t.lane == task.lane and drive_key(t) == drive]
+        return (dheld, dlim) if drive is None or len(dheld) >= dlim or len(held) < cap else (held, cap)
     return held, cap
 
 
@@ -263,13 +260,12 @@ def local(run: Run) -> bool:
 
 
 def lane_caps(state: State, lane: Lane) -> dict[str, Any]:
-    used, cap = running(state, Task(id="", wait=None, ask="", lane=lane.id, brief="", rank=lane.rank))
-    jobs, job_cap = running(state, Task(id="", wait=None, ask="", lane=lane.id, brief="", rank=lane.rank, role=JOB))
-    loc = sum(1 for r in state.live(Run) if r.held is None and local(r))
+    live = [r for r in state.live(Run) if r.held is None]
+    occ, t = occupancy(state, live), Task(id="", wait=None, ask="", lane=lane.id, brief="", rank=lane.rank)
     return {
-        "agents": {"in_use": len(used), "cap": cap, "scope": "lane"},
-        "jobs": {"in_use": len(jobs), "cap": job_cap, "scope": "shared"},
-        "local": {"in_use": loc, "cap": PROFILES["hosts"]["local"], "scope": "machine"},
+        "agents": {"in_use": len(occ.get(lane.id, ())), "cap": pool_cap(state, t, "agents"), "scope": "lane"},
+        "jobs": {"in_use": len(occ.get(None, ())), "cap": pool_cap(state, t, "jobs"), "scope": "shared"},
+        "local": {"in_use": sum(1 for r in live if local(r)), "cap": PROFILES["hosts"]["local"], "scope": "machine"},
     }
 
 
