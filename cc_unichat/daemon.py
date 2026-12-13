@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import time
@@ -16,7 +17,7 @@ from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
-from .run import ask_facts
+from .run import ask_facts, has_receipt
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT, PUT_WAIT = 60.0, 25.0
@@ -177,6 +178,11 @@ def short_change(change: Change) -> dict[str, Any]:
     return asdict(change) | {"prs": prs, "comments": notes, "heard": len(change.heard)}
 
 
+def stale_start(state: State, effect: Effect) -> bool:
+    r = state.subjects.get(effect.data["run"])
+    return not isinstance(r, Run) or not r.open or reduce.task_stopped(state, r)
+
+
 class Daemon:
     def __init__(
         self,
@@ -192,6 +198,7 @@ class Daemon:
         self.state = State() if defer else replay(log)
         self.timer: asyncio.TimerHandle | None = None
         self.running: set[asyncio.Task[None]] = set()
+        self.cancelling: set[str] = set()
         self.watchers: list[Watcher] = []
         self.drift = now() - time.monotonic()
 
@@ -227,6 +234,18 @@ class Daemon:
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
         self.drop({id for id, effect in self.log.pending("rewrite") if pages.stale(self.state, effect)})
+        for id, effect in self.log.pending("run.start"):
+            if id in self.cancelling or not stale_start(self.state, effect):
+                continue
+            for task in [t for t in self.running if t.get_name() == id]:
+                if inspect.getcoroutinestate(task.get_coro()) == "CORO_CREATED":
+                    if has_receipt(id):
+                        continue
+                    self.running.discard(task)
+                    self.log.drop(id)
+                else:
+                    self.cancelling.add(id)
+                task.cancel("stopped")
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()
@@ -244,11 +263,16 @@ class Daemon:
             return
         task = asyncio.create_task(self.execute(id, effect), name=id)
         self.running.add(task)
-        task.add_done_callback(self.running.discard)
+        task.add_done_callback(lambda t: (self.running.discard(t), self.cancelling.discard(id)))
 
     async def execute(self, id: str, effect: Effect) -> None:
         try:
             outcome = None if effect.kind == "canvas" else await self.executors[effect.kind](id, effect, self.state)
+        except asyncio.CancelledError as err:
+            if id not in self.cancelling or err.args != ("stopped",):
+                raise
+            self.log.drop(id)
+            return
         except Exception as error:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
