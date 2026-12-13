@@ -16,7 +16,7 @@ from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
-from .run import ask_facts
+from .run import PROGRESS, ask_facts
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT, PUT_WAIT = 60.0, 25.0
@@ -227,6 +227,9 @@ class Daemon:
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
         self.drop({id for id, effect in self.log.pending("rewrite") if pages.stale(self.state, effect)})
+        if kind in ("run.ended", "deadline.fired") and isinstance(r := self.state.subjects.get(subject), Run):
+            if not r.open:
+                self.drop({id for id, e in self.log.pending("run.follow") if e.data["run"] == subject})
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()
@@ -246,12 +249,30 @@ class Daemon:
         self.running.add(task)
         task.add_done_callback(self.running.discard)
 
+    def live_run(self, run_id: str) -> bool:
+        r = self.state.subjects.get(run_id)
+        return isinstance(r, Run) and r.open and not reduce.task_stopped(self.state, r)
+
+    def progress(self, run_id: str, data: Mapping[str, Any]) -> bool:
+        if not self.live_run(run_id):
+            return False
+        self.submit("run.alive", run_id, data)
+        return self.live_run(run_id)
+
     async def execute(self, id: str, effect: Effect) -> None:
+        tok = PROGRESS.set(self.progress) if effect.kind == "run.follow" else None
         try:
             outcome = None if effect.kind == "canvas" else await self.executors[effect.kind](id, effect, self.state)
+        except asyncio.CancelledError:
+            if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
+                return
+            raise
         except Exception as error:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
+        finally:
+            if tok is not None:
+                PROGRESS.reset(tok)
         if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
             outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
         if outcome is None:
@@ -261,10 +282,9 @@ class Daemon:
         if kind == "run.ended":
             data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
         elif kind == "run.alive" and "offset" not in data and effect.kind == "run.check":
-            r = self.state.subjects.get(subject)
-            if isinstance(r, Run) and r.open and r.stream and not reduce.task_stopped(self.state, r):
+            if self.live_run(subject) and (stream := self.state[subject].stream):
                 if not any(e.data["run"] == subject for _, e in self.log.pending("run.follow")):
-                    data = {**data, "offset": p.stat().st_size if (p := Path(r.stream)).is_file() else 0}
+                    data = {**data, "offset": p.stat().st_size if (p := Path(stream)).is_file() else 0}
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 
     def arm(self) -> None:
