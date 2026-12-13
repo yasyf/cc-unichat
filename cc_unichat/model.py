@@ -168,6 +168,7 @@ class Run(Subject):
     session: str | None = None
     started: float | None = None
     finished: float | None = None
+    head: str | None = None
     held: Mapping[str, Any] | None = None
     lapses: int = 0
     result: str | None = None

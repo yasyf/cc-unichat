@@ -586,12 +586,19 @@ def finish_task_run(state: State, event: Event, task: Task, run: Run, outcome: s
     from . import drive
 
     node, clean = task.needs.get("node"), (text or "").strip()
+    unstarted = node == "check" and outcome == "unstarted"
     if outcome != "stopped":
-        if node == "check" and outcome != "ok":
+        if unstarted:
+            work = state.subjects.get(task.needs.get("work") or "")
+            if isinstance(work, Task) and (sp := work.needs.get("pending")) is not None:
+                want = {f"{work.id}.check.{c['id']}": c["fp"] for c in sp.get("checks", ())}
+                if task.needs.get("fp") != want.get(task.id):
+                    return flush_pending(state, event, work)
+        elif node == "check" and outcome != "ok":
             cid = task.needs.get("check_id", task.id)
             fail = [{"id": cid, "kind": "check", "status": outcome, "detail": clean or outcome}]
             return rework_or_fail(state, event, task, clean or f"check {cid} {outcome}", fail)
-        if node == "review":
+        elif node == "review":
             if run.role != task.role or outcome != "ok":
                 if run.role != task.role:
                     d = f"reviewer {run.id} ran as {run.role}, expected {task.role}"
@@ -603,9 +610,11 @@ def finish_task_run(state: State, event: Event, task: Task, run: Run, outcome: s
             ok, summary, fails = drive.evaluate_verdict(task, text)
             return complete_task(state, event, task, "ok") if ok else rework_or_fail(state, event, task, summary, fails)
     ce: list[Effect] = []
-    if outcome == "stopped" or (node == "work" and outcome != "ok"):
-        state, ce = close_children(state, event, task, outcome, clean or f"{node or 'task'} {task.id} {outcome}")
-    state, more = complete_task(state, event, task, outcome, why=text if outcome == "stopped" else None)
+    why = clean or f"{node or 'task'} {task.id} {outcome}"
+    if outcome == "stopped" or unstarted or (node == "work" and outcome != "ok"):
+        state, ce = close_children(state, event, task, outcome, why)
+    note = why if unstarted else text if outcome == "stopped" else None
+    state, more = complete_task(state, event, task, outcome, why=note, wake=True if unstarted else None)
     return state, [*ce, *more]
 
 
@@ -705,7 +714,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
-    state = state.put(replace(run, finished=event.at, context=data.get("context", run.context)))
+    state = state.put(replace(run, finished=event.at, context=data.get("context", run.context), head=data.get("head")))
     match run.role:
         case "side":
             ask = state[run.about]
