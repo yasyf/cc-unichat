@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
+import time
 from collections.abc import Awaitable, Callable, Mapping
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -31,3 +34,15 @@ async def wait(seconds: float) -> None:
             await done
         finally:
             h.cancel()
+
+
+def retry_after(raw: str | None) -> float | None:
+    if not (val := (raw or "").strip()):
+        return None
+    try:
+        return max(0.0, s) if math.isfinite(s := float(val)) else None
+    except ValueError:
+        try:
+            return max(0.0, dt.timestamp() - time.time()) if (dt := parsedate_to_datetime(val)).tzinfo else None
+        except (TypeError, ValueError):
+            return None

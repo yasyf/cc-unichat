@@ -37,6 +37,8 @@ from .pages import AskSummary, ask_activity, ask_status, ask_summaries, delivera
 from .speak import ROLES, flat, prefix, system, told, worker_rules
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
+FOLLOW_BACKOFF, follow_wait = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0), effects.wait
+TRANSIENT = (httpx.HTTPError, httpx.StreamError, TimeoutError)
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
@@ -1060,6 +1062,8 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
     if done := ended_from(run, inspect_stream(path), path):
         return done
     paid = await cursor_paid(client, head, rid)
+    if done := ended_from(run, inspect_stream(path), path):
+        return done
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
     why = None if code is not None else (res or f"lost: cursor run {rid or aid} ended with status {status}")
     rec = {"type": "result", "subtype": "success" if code == 0 else "error", "is_error": code != 0}
@@ -1240,40 +1244,109 @@ class BoxHost(Host):
         return {"host": head.get("host"), "workspace": workspace} | ({"shared": True} if shared else {})
 
 
+def cursor_retry_delay(err: BaseException, attempt: int, floor: float = 0.0) -> float | None:
+    if isinstance(err, httpx.HTTPStatusError):
+        if (code := err.response.status_code) not in (408, 429) and not (300 <= code < 400 or 500 <= code < 600):
+            return None
+        return max(FOLLOW_BACKOFF[attempt], effects.retry_after(err.response.headers.get("retry-after")) or 0.0, floor)
+    return max(FOLLOW_BACKOFF[attempt], floor) if isinstance(err, TRANSIENT) else None
+
+
 class CursorHost(Host):
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
         return await cursor_settle(cursor_client(), stream, info[0], run, progress=info[4], found=info[2])
 
-    async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome:
+    async def follow(
+        self,
+        run: Run,
+        stream: Path,
+        info: Spool,
+        offset: int,
+        state: State,
+        seen_ids: set[str] | None = None,
+        last_seen: Sequence[Mapping[str, Any]] | None = None,
+    ) -> Outcome:
         head, progress, last_id = info[0], info[4], info[7]
-        aid, client, saw, since = head["agent_id"], cursor_client(), False, (loop := asyncio.get_running_loop()).time()
-        try:
-            async with aclosing(client.stream(aid, last_event_id=last_id)) as it:
-                while True:
-                    try:
-                        window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
-                        due = None if not saw else since + window - loop.time()
-                        if due is not None and due <= 0:
-                            raise TimeoutError
-                        eid, kind, data = await asyncio.wait_for(anext(it), due)
-                    except TimeoutError:
-                        step = {"progress": progress} if progress and progress != run.progress else {}
-                        return "run.alive", run.id, {"offset": stream.stat().st_size} | step
-                    except StopAsyncIteration:
-                        break
-                    entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
-                    with stream.open("a") as out:
-                        out.write(json.dumps(entry) + "\n")
-                    saw, progress = True, summary(entry) or progress
-                    if kind == "done":
-                        break
-                    if (kind == "status" and data.get("status") in TERMINAL) or kind in ("result", "error"):
-                        st = "ERROR" if kind == "error" else data.get("status", "FINISHED")
-                        txt = (data.get("message") or data.get("code")) if kind == "error" else data.get("text")
-                        return await cursor_settle(client, stream, head, run, status=st, result=txt)
-        except httpx.HTTPError:
-            pass
-        return await cursor_settle(client, stream, head, run, progress=progress, offset=saw)
+        aid, client, loop = head["agent_id"], cursor_client(), asyncio.get_running_loop()
+        if seen_ids is None or last_seen is None:
+            _, seen_ids, last_seen = scan_stream(stream)
+        ids = set(seen_ids)
+        seen = {last_id: {json.dumps(e, sort_keys=True) for e in last_seen}} if last_id else {}
+        loaded = not (ids - seen.keys())
+        since, waited, attempt, terminal = loop.time(), 0.0, 0, {}
+        while True:
+            err: BaseException | None = None
+            saw, sent_id, stream_err, stream_ra = False, last_id, None, 0.0
+            if not terminal:
+                opened = loop.time()
+                try:
+                    async with aclosing(client.stream(aid, last_event_id=last_id)) as it:
+                        while True:
+                            try:
+                                window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
+                                if (due := opened + window - loop.time()) <= 0:
+                                    raise TimeoutError
+                                eid, kind, data = await asyncio.wait_for(anext(it), due)
+                            except TimeoutError:
+                                if not saw:
+                                    break
+                                step = {"progress": progress} if progress and progress != run.progress else {}
+                                return "run.alive", run.id, {"offset": stream.stat().st_size} | step
+                            except StopAsyncIteration:
+                                break
+                            entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
+                            line = json.dumps(entry, sort_keys=True) if eid else json.dumps(entry)
+                            if eid and eid in ids:
+                                if not loaded and eid not in seen:
+                                    loaded = True
+                                    for b in stream.read_bytes().splitlines():
+                                        if isinstance(k := (e := parse_json(b)).get("event_id"), str) and k:
+                                            seen.setdefault(k, set()).add(json.dumps(e, sort_keys=True))
+                                if line in seen.get(eid, ()):
+                                    continue
+                            with stream.open("a") as out:
+                                out.write(line + "\n")
+                            if eid:
+                                ids.add(eid)
+                                seen.setdefault(eid, set()).add(line)
+                            saw = saw or not (eid and eid == sent_id)
+                            progress, last_id = summary(entry) or progress, eid or last_id
+                            if kind == "done":
+                                break
+                            if (kind == "status" and data.get("status") in TERMINAL) or kind in ("result", "error"):
+                                st = "ERROR" if kind == "error" else data.get("status", "FINISHED")
+                                txt = (data.get("message") or data.get("code")) if kind == "error" else data.get("text")
+                                terminal = {"status": st, "result": txt}
+                                break
+                except httpx.HTTPStatusError as e:
+                    if (code := e.response.status_code) == 429 or (code != 404 and cursor_retry_delay(e, 0) is None):
+                        err = e
+                    elif code != 404 and (ra := effects.retry_after(e.response.headers.get("retry-after"))):
+                        stream_err, stream_ra = e, ra
+                except (httpx.HTTPError, httpx.StreamError):
+                    pass
+            if done := ended_from(run, inspect_stream(stream), stream):
+                return done
+            if err is None:
+                kw = terminal or {"progress": progress, "offset": True}
+                try:
+                    outcome = await cursor_settle(client, stream, head, run, **kw)
+                except TRANSIENT as e:
+                    err = e
+            elapsed = max(loop.time() - since, waited)
+            window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
+            if err is None and outcome[0] == "run.ended":
+                return outcome
+            if (err := err or stream_err) is None:
+                if elapsed >= window or attempt >= len(FOLLOW_BACKOFF):
+                    return outcome
+                delay = min(FOLLOW_BACKOFF[attempt], window - elapsed)
+            elif attempt >= len(FOLLOW_BACKOFF) or (delay := cursor_retry_delay(err, attempt, stream_ra)) is None:
+                raise err
+            await follow_wait(delay)
+            waited, attempt = elapsed + delay, attempt + 1
+            if done := ended_from(run, inspect_stream(stream), stream):
+                return done
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         aid, client = head["agent_id"], cursor_client()
@@ -1302,10 +1375,12 @@ def host_driver(head: Mapping[str, Any]) -> Host:
 
 @executor("run.follow")
 async def follow(id: str, effect: Effect, state: State) -> Outcome:
-    run, info = state[effect.data["run"]], inspect_stream(path := Path(effect.data["stream"]))
-    return ended_from(run, info, path) or await host_driver(info[0]).follow(
-        run, path, info, effect.data["offset"], state
-    )
+    run, (info, ids, last) = state[(d := effect.data)["run"]], scan_stream(path := Path(d["stream"]))
+    if done := ended_from(run, info, path):
+        return done
+    if isinstance(driver := host_driver(info[0]), CursorHost):
+        return await driver.follow(run, path, info, d["offset"], state, ids, last)
+    return await driver.follow(run, path, info, d["offset"], state)
 
 
 @contextmanager
@@ -1388,9 +1463,9 @@ def living(pid: int | None) -> bool:
             return False
 
 
-def inspect_stream(stream: Path) -> Spool:
+def scan_stream(stream: Path) -> tuple[Spool, set[str], list[Mapping[str, Any]]]:
     if not stream.is_file():
-        return {}, 0, None, None, None, {}, 0, None
+        return ({}, 0, None, None, None, {}, 0, None), set(), []
     raw = stream.read_bytes()
     first, sep, _ = raw.partition(b"\n")
     head, skip = (parse_json(first), len(first) + 1) if sep else ({}, len(raw))
@@ -1399,10 +1474,15 @@ def inspect_stream(stream: Path) -> Spool:
     rev = list(reversed(events))
     result = next((e for e in rev if e.get("type") == "result"), None)
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
-    paid = paid_map(events)
     progress = next((s for s in map(summary, rev) if s), None)
-    last_id = next((e["event_id"] for e in rev if e.get("event_id")), None)
-    return head, skip, result, exited, progress, paid, len(raw), last_id
+    ids = {eid for e in events if isinstance(eid := e.get("event_id"), str) and eid}
+    last_id = next((eid for e in rev if isinstance(eid := e.get("event_id"), str) and eid), None) if ids else None
+    last_seen = [e for e in events if e.get("event_id") == last_id] if last_id else []
+    return (head, skip, result, exited, progress, paid_map(events), len(raw), last_id), ids, last_seen
+
+
+def inspect_stream(stream: Path) -> Spool:
+    return scan_stream(stream)[0]
 
 
 @executor("run.stop")
