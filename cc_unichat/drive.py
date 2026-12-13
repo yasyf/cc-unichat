@@ -103,8 +103,9 @@ def work_gate(work: Task) -> str:
     return kids[-1] if kids else work.id
 
 
-def yield_deps(subjects: Mapping[str, Subject], task: Task) -> tuple[str, ...]:
-    return tuple(d for d in task.after if isinstance(s := subjects.get(d), Task) and s.needs.get("for") == task.id)
+def yield_deps(subjects: Mapping[str, Subject], id: str) -> tuple[str, ...]:
+    after = t.after if isinstance(t := subjects.get(id), Task) else ()
+    return tuple(d for d in after if isinstance(s := subjects.get(d), Task) and s.needs.get("for") == id)
 
 
 def ask_works(subjects: Mapping[str, Subject], ask_id: str) -> list[Task]:
@@ -339,10 +340,7 @@ def compile_drive(
             extra[td_wid] = tuple(dict.fromkeys([*extra[td_wid], og]))
             td_owners.setdefault(td, []).append(og)
 
-    graph = {
-        k: tuple(dict.fromkeys((*v, *(yield_deps(subs, t) if isinstance(t := subs.get(k), Task) else ()))))
-        for k, v in extra.items()
-    }
+    graph = {k: tuple(dict.fromkeys((*v, *yield_deps(subs, k)))) for k, v in extra.items()}
     for sp in specs:
         sp["deps"] = extra[sp["work_id"]]
         if owners := td_owners.get(sp["id"]):
@@ -485,7 +483,7 @@ def next_work(
         kept = {k: v for k, v in cur.needs.items() if k not in MUTABLE_NEEDS}
         kept |= {k: new_n[k] for k in MUTABLE_NEEDS if k in new_n}
         return replace(cur, priority=sp["task"]["priority"], needs=kept | rt)
-    after = tuple(dict.fromkeys((*sp.get("deps", ()), *yield_deps(subjects, cur))))
+    after = tuple(dict.fromkeys((*sp.get("deps", ()), *yield_deps(subjects, cur.id))))
     w = (until(*after) if after else OWNER) if rewait else cur.wait
     return replace(cur, wait=w, after=after, **{**sp["task"], "needs": new_n | rt})
 
@@ -613,7 +611,7 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
         if iid in started:
             bad = ["worker" if k == "role" else k for k in TASK_IMMUTABLE if getattr(work, k) != tf[k]]
             bad += [k for k in NEEDS_IMMUTABLE if work.needs.get(k) != nn.get(k)]
-            yd = set(yield_deps(subjects, work))
+            yd = set(yield_deps(subjects, work.id))
             if {gmap.get(d, d) for d in work.after if d not in yd} != set(sp["deps"]) or {
                 gmap.get(d, d) for d in work.needs.get("always_after") or ()
             } != set(nn.get("always_after") or ()):

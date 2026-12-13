@@ -797,10 +797,8 @@ def task_waits(
             case Task() as t if t.wait.deadline is None and t.role != "parent":
                 rs = [r for r in by.get(u, ()) if r.open]
                 act |= any(r.held is None for r in rs)
-                if blockers(state, t)[1]:
-                    bad = True
-                else:
-                    qd |= bool(rs) or not blockers(state, t)[0]
+                bad |= bool(failed := blockers(state, t)[1])
+                qd |= not failed and (bool(rs) or not blockers(state, t)[0])
             case Decision() as d if d.open and not rejected(state, d, posts):
                 dec = True
     return act, qd, bad, dec
@@ -829,8 +827,6 @@ def ask_activity(state: State, ask: Ask, pre: tuple[Any, Any, Any] | None = None
                 work_live |= s.role != "owner" or s.lane != ask.lane
             case Post():
                 active = True
-            case Task() if s.role == "parent" and any(reduce.lane_stopped(state, u) for u in s.wait.until):
-                failed.append(f"{s.id} (stopped parent)")
             case Task() if s.wait.deadline is None and s.role != "parent":
                 a_up, q_up, bad, d_up = task_waits(state, s, by, posts)
                 active, queued_w, work_live = active or a_up, queued_w or q_up, work_live or a_up or q_up
@@ -838,9 +834,7 @@ def ask_activity(state: State, ask: Ask, pre: tuple[Any, Any, Any] | None = None
                     failed.append(f"{s.id} ({', '.join(f'{k}: {v}' for k, v in blocked_by(state, s).items())})")
                 else:
                     waited, prog_wait = waited or d_up, prog_wait or d_up
-            case Decision() if rejected(state, s, posts):
-                pass
-            case _ if not isinstance(s, Run):
+            case _ if not isinstance(s, Run) and not (isinstance(s, Decision) and rejected(state, s, posts)):
                 waited, prog_wait = True, prog_wait or not isinstance(s, Raise)
     st = "active" if active else "queued" if queued_w else "stranded" if failed or not waited else "waiting"
     return st, failed, work_live or (prog_wait and not failed)
@@ -869,8 +863,6 @@ def watch_idle(before: State, after: State, event: Event, effects: list[Effect])
     if before.subjects is after.subjects and event.kind != "daemon.started":
         return after, effects
     existing, by_id = list(after.of(Idle)), stranded_targets(after)
-    if not by_id and not existing:
-        return after, effects
     due = Wait(deadline=event.at + IDLE_GRACE)
     drops = {
         s.id
