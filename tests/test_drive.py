@@ -7010,6 +7010,7 @@ async def test_local_and_box_checks_deliver_ccu_result_exact_sha_without_branch_
     assert (capture / "loc.marker").read_text() == "right-r0"
     assert not Path((capture / "loc.path").read_text()).exists()
     assert not (home / "checkouts" / "chk-loc-0").exists()
+    assert len(git("-C", str(clones["o/right"]), "worktree", "list").splitlines()) == 1
 
     # Exact parity with reviewer's dep_evidence!
     story("run.ended", c_run0, outcome="ok", result="loc ok")
@@ -7027,6 +7028,8 @@ async def test_local_and_box_checks_deliver_ccu_result_exact_sha_without_branch_
     assert (capture / "loc.head").read_text() == shas["r1"]
     assert (capture / "loc.marker").read_text() == "right-r1"
     assert not Path((capture / "loc.path").read_text()).exists()
+    assert not (home / "checkouts" / "chk-loc-1").exists()
+    assert len(git("-C", str(clones["o/right"]), "worktree", "list").splitlines()) == 1
 
     # 3. Local checkout error (nonexistent SHA / wrong repo): fails closed, command never runs, zero leaked worktrees!
     ran_bad = capture / "bad-ran"
@@ -7231,10 +7234,181 @@ async def test_local_and_box_checks_deliver_ccu_result_exact_sha_without_branch_
     res_file = Path(stop_path.read_text())
     assert res_file.is_file()
     stopped_run = replace(st_stop["run-999"], stream=ds["stream"], pid=ds["pid"], host="local")
-    await run.stop("stop-1", Effect("run.stop", {"run": "run-999"}), st_stop.put(stopped_run))
-    for _ in range(100):
-        if not res_file.exists() and not (home / "checkouts" / "chk-stop").exists():
-            break
-        await asyncio.sleep(0.02)
+    ks_end, _, ds_end = await run.stop("stop-1", Effect("run.stop", {"run": "run-999"}), st_stop.put(stopped_run))
+    assert ks_end == "run.ended" and ds_end["outcome"] == "lost"
     assert not res_file.exists()
     assert not (home / "checkouts" / "chk-stop").exists()
+    assert len(git("-C", str(clones["o/right"]), "worktree", "list").splitlines()) == 1
+
+
+@pytest.mark.anyio
+async def test_check_cleanup_completes_before_reporting_completion_on_success_failure_and_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run.effects, "HOME", home)
+    monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+
+    # Wrap git so `worktree remove` is deliberately slow (simulating macOS); completion must still wait for cleanup.
+    shim_bin = tmp_path / "bin"
+    shim_bin.mkdir()
+    slow_log = tmp_path / "slow-git.log"
+    shim_git = shim_bin / "git"
+    shim_git.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, subprocess, sys, time\n"
+        "args = sys.argv[1:]\n"
+        "if 'worktree' in args and 'remove' in args:\n"
+        "    time.sleep(0.15)\n"
+        f"    with pathlib.Path({str(slow_log)!r}).open('a') as f: f.write('remove\\n')\n"
+        f"raise SystemExit(subprocess.call([{real_git!r}, *args]))\n"
+    )
+    shim_git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{shim_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    def git(*argv: str) -> str:
+        r = subprocess.run(
+            [real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip()
+
+    bare, pusher, clone = tmp_path / "remote.git", tmp_path / "pusher", tmp_path / "clone"
+    git("init", "-q", "--bare", "-b", "main", str(bare))
+    git("clone", "-q", str(bare), str(pusher))
+    (pusher / "f.txt").write_text("v1\n")
+    git("-C", str(pusher), "add", "f.txt")
+    git("-C", str(pusher), "commit", "-q", "-m", "v1")
+    git("-C", str(pusher), "push", "-q", "origin", "main")
+    sha = git("-C", str(pusher), "rev-parse", "HEAD")
+    git("clone", "-q", str(bare), str(clone))
+    monkeypatch.setitem(run.REPOS, "o/r", changes.Repo("o/r", {}, clone))
+
+    capture = tmp_path / "cap"
+    capture.mkdir()
+
+    def make_check_state(tag: str, cmd: str, host: str = "local") -> tuple[State, str, str]:
+        story = setup_lane_story()
+        story(
+            "drive.started",
+            "lane-a",
+            drive={
+                "deliverable": f"Cleanup proof {tag}",
+                "items": [
+                    {
+                        "id": tag,
+                        "worker": "implement",
+                        "repo": "o/r",
+                        "brief": f"Item {tag}",
+                        "checks": [{"id": "c", "command": cmd, "host": host}],
+                    }
+                ],
+            },
+        )
+        s = story.state.seq
+        w_id, c_id = f"task-{s}.{tag}", f"task-{s}.{tag}.check.c"
+        story("run.ended", live_run(story.state, w_id), outcome="ok", result=f"Head SHA: {sha}")
+        return story.state, live_run(story.state, c_id), c_id
+
+    async def await_exit_immediately(eid: str, state: State, run_id: str, task_id: str) -> tuple[str, dict[str, Any]]:
+        eff = Effect("run.start", {"run": run_id, "role": hosts.JOB, "about": task_id, "lane": "lane-a"})
+        kind, _, data = await run.start(eid, eff, state)
+        assert kind == "run.started", data
+        stream = Path(data["stream"])
+        # Poll tightly so we observe ccu.exit within ~1ms of it being written — far faster than the 150ms git remove.
+        for _ in range(5000):
+            info = run.inspect_stream(stream)
+            if info[3] is not None:
+                done = run.ended_from(state[run_id], info, stream)
+                assert done is not None
+                return done[0], done[2]
+            await asyncio.sleep(0.001)
+        raise AssertionError(f"job {run_id} did not exit in time")
+
+    # 1. Success (exit 0): immediately upon ccu.exit, both CCU_RESULT and worktree checkout are already gone.
+    ok_cmd = (
+        f'printf "%s" "$CCU_RESULT" > {capture}/ok.path; pwd > {capture}/ok.cwd; test "$(git rev-parse HEAD)" = ' + sha
+    )
+    st_ok, r_ok, c_ok = make_check_state("ok", ok_cmd)
+    k_ok, d_ok = await await_exit_immediately("slow-ok", st_ok, r_ok, c_ok)
+    assert k_ok == "run.ended" and d_ok["outcome"] == "ok"
+    assert not Path((capture / "ok.path").read_text()).exists()
+    assert not (home / "checkouts" / "slow-ok").exists()
+    assert not Path((capture / "ok.cwd").read_text().strip()).exists()
+    assert len(git("-C", str(clone), "worktree", "list").splitlines()) == 1
+
+    # 2. Failure (exit 7): immediately upon ccu.exit, both CCU_RESULT and worktree checkout are already gone.
+    fail_cmd = f'printf "%s" "$CCU_RESULT" > {capture}/fail.path; pwd > {capture}/fail.cwd; exit 7'
+    st_fl, r_fl, c_fl = make_check_state("fail", fail_cmd)
+    k_fl, d_fl = await await_exit_immediately("slow-fail", st_fl, r_fl, c_fl)
+    assert k_fl == "run.ended" and d_fl["outcome"] == "failed"
+    assert not Path((capture / "fail.path").read_text()).exists()
+    assert not (home / "checkouts" / "slow-fail").exists()
+    assert not Path((capture / "fail.cwd").read_text().strip()).exists()
+    assert len(git("-C", str(clone), "worktree", "list").splitlines()) == 1
+
+    # 3. Stop (run.stop): immediately upon run.stop returning, both CCU_RESULT and worktree checkout are already gone.
+    stop_ready = capture / "stop.path"
+    stop_cmd = f'pwd > {capture}/stop.cwd; printf "%s" "$CCU_RESULT" > {stop_ready}; sleep 30'
+    st_st, r_st, c_st = make_check_state("stop", stop_cmd)
+    ks, _, ds = await run.start(
+        "slow-stop", Effect("run.start", {"run": r_st, "role": hosts.JOB, "about": c_st, "lane": "lane-a"}), st_st
+    )
+    assert ks == "run.started", ds
+    for _ in range(200):
+        if stop_ready.is_file() and stop_ready.read_text():
+            break
+        await asyncio.sleep(0.01)
+    stop_res = Path(stop_ready.read_text())
+    assert stop_res.is_file() and (home / "checkouts" / "slow-stop").is_dir()
+    live = replace(st_st[r_st], stream=ds["stream"], pid=ds["pid"], host="local")
+    k_st, _, d_st = await run.stop("stop-slow", Effect("run.stop", {"run": r_st}), st_st.put(live))
+    assert k_st == "run.ended" and d_st["outcome"] == "lost"
+    assert not stop_res.exists()
+    assert not (home / "checkouts" / "slow-stop").exists()
+    assert not Path((capture / "stop.cwd").read_text().strip()).exists()
+    assert len(git("-C", str(clone), "worktree", "list").splitlines()) == 1
+    assert len(slow_log.read_text().splitlines()) == 3
+
+    # 4. Box check failure (exit 3): immediately upon ccu.exit, both CCU_RESULT and isolated box tmp_dir are gone.
+    fake_remote = tmp_path / "fake-cc-remote"
+    fake_remote.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['pool', 'claim']:\n"
+        "    print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
+        "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']:\n"
+        "    pass\n"
+        "elif args[:1] == ['step']:\n"
+        "    cmd = args[args.index('--') + 1 :]\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
+        "    env['GIT_CONFIG_COUNT'] = '1'\n"
+        f"    env['GIT_CONFIG_KEY_0'] = 'url.file://{bare}.insteadOf'\n"
+        "    env['GIT_CONFIG_VALUE_0'] = 'https://github.com/o/r'\n"
+        "    if cmd[0] == 'python3': cmd[0] = sys.executable\n"
+        "    raise SystemExit(subprocess.call(cmd, env=env))\n"
+    )
+    fake_remote.chmod(0o755)
+    monkeypatch.setattr(run, "remote", lambda *verb: [str(fake_remote), *verb])
+    monkeypatch.setitem(
+        run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_checkout": str(tmp_path / "other"), "box_repo": "o/other"}
+    )
+    bfail_cmd = f'printf "%s" "$CCU_RESULT" > {capture}/bfail.path; pwd > {capture}/bfail.cwd; exit 3'
+    st_bf, r_bf, c_bf = make_check_state("bfail", bfail_cmd, host="box")
+    k_bf, d_bf = await await_exit_immediately("slow-bfail", st_bf, r_bf, c_bf)
+    assert k_bf == "run.ended" and d_bf["outcome"] == "failed"
+    assert not Path((capture / "bfail.path").read_text()).exists()
+    assert not Path((capture / "bfail.cwd").read_text().strip()).exists()

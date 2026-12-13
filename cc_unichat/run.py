@@ -482,7 +482,19 @@ JOB_PY = (
     "emit = lambda rec: print(json.dumps(rec), flush=True)\n"
     "git = lambda d, *a: subprocess.run(['git', '-C', d, *a], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,"
     " text=True, errors='replace')\n"
+    "def cleanup():\n"
+    "    global res_path, tmp_dir\n"
+    "    if p is not None and p.poll() is None:\n"
+    "        p.terminate()\n"
+    "        try: p.wait(timeout=2)\n"
+    "        except subprocess.TimeoutExpired: p.kill(); p.wait()\n"
+    "    if res_path:\n"
+    "        try: os.unlink(res_path)\n"
+    "        except FileNotFoundError: pass\n"
+    "        res_path = None\n"
+    "    if tmp_dir: shutil.rmtree(tmp_dir, ignore_errors=True); tmp_dir = None\n"
     "def fail_co(m):\n"
+    "    cleanup()\n"
     "    emit({'type': 'result', 'subtype': 'error', 'is_error': True, 'unstarted': True,"
     " 'result': f'checkout failed: {m}', 'exit': 1})\n"
     "    sys.exit(1)\n"
@@ -537,13 +549,13 @@ JOB_PY = (
     "        out = (out + line)[-32000:]\n"
     "        emit({'type': 'job.out', 'text': line.rstrip('\\r\\n')})\n"
     "    code = p.wait()\n"
+    "    cleanup()\n"
     "    emit({'type': 'result', 'subtype': 'success' if code == 0 else 'error', 'is_error': code != 0,"
     " 'result': out or f'exit {code}', 'exit': code})\n"
     "    sys.exit(code)\n"
     "finally:\n"
-    "    if p is not None and p.poll() is None: p.terminate()\n"
-    "    if res_path and os.path.exists(res_path): os.unlink(res_path)\n"
-    "    if tmp_dir and os.path.exists(tmp_dir): shutil.rmtree(tmp_dir, ignore_errors=True)\n"
+    "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "    cleanup()\n"
 )
 
 
@@ -734,8 +746,8 @@ async def checkout(id: str, clone: Path, name: str, ref: str | None = None, *, s
     return tree
 
 
-async def cleanup_checkouts(id: str, gate: Path) -> None:
-    if not gate.exists() and (made := HOME / "checkouts" / id).exists():
+async def cleanup_checkouts(id: str, gate: Path | None = None) -> None:
+    if (gate is None or not gate.exists()) and (made := HOME / "checkouts" / id).exists():
         shutil.rmtree(made, ignore_errors=True)
         for target in (r for r in REPOS.values() if r.clone):
             with suppress(Exception):
@@ -758,9 +770,22 @@ def detach(
     if gate.exists():
         return int(gate.read_text())
     claim = 'set -C; { echo $$ > "$0"; } 2> /dev/null || exit 0; set +C'
-    tidy = "".join(f"git -C {shlex.quote(str(t))} worktree remove --force {shlex.quote(str(t))}; " for t in trees)
-    tidy += f"rmdir {shlex.quote(str(trees[0].parent))}; " if trees else ""
-    script = f"{claim}; tidy() {{ :; {tidy}}}; trap 'tidy; exit 143' TERM; \"$@\"; echo '{EXIT}'$?'}}'; tidy"
+    tidy = "cd /; " if trees else ""
+    for t in trees:
+        q = shlex.quote(str(t))
+        tidy += (
+            f"g=$(git -C {q} rev-parse --git-common-dir 2>/dev/null); "
+            f"git -C {q} worktree remove --force {q} || "
+            f'{{ chmod -R u+w {q} 2>/dev/null; rm -rf {q}; [ -n "$g" ] && git --git-dir="$g" worktree prune; }}; '
+        )
+    if trees:
+        p = shlex.quote(str(trees[0].parent))
+        tidy += f"rmdir {p} 2>/dev/null || rm -rf {p}; "
+    script = (
+        f"{claim}; tidy() {{ :; {tidy}}}; "
+        f"trap 'trap \"\" TERM; tidy; exit 143' TERM; "
+        f"\"$@\"; rc=$?; trap '' TERM; tidy; echo '{EXIT}'$rc'}}'"
+    )
     fed = stream.with_suffix(".in")
     fed.write_bytes(stdin)
     with fed.open("rb") as feed, stream.open("ab") as out, stream.with_suffix(".log").open("ab") as log:
@@ -1284,6 +1309,39 @@ async def kept(state: State, about: str) -> dict[str, Any] | None:
     return at | {"step": None, "session": session}
 
 
+STOP_WAIT = 5.0
+
+
+@contextmanager
+def proc_exit(pid: int) -> Iterator[asyncio.Event]:
+    loop, done, q = asyncio.get_running_loop(), asyncio.Event(), None
+    if hasattr(select, "kqueue"):
+        q = select.kqueue()
+        try:
+            ev = select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT, select.KQ_NOTE_EXIT)
+            q.control([ev], 0)
+        except ProcessLookupError:
+            q.close()
+            done.set()
+            yield done
+            return
+        fd = q.fileno()
+        loop.add_reader(fd, lambda: q.control(None, 1, 0) and (loop.remove_reader(fd), done.set()))
+    else:
+        try:
+            fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            done.set()
+            yield done
+            return
+        loop.add_reader(fd, lambda: (loop.remove_reader(fd), done.set()))
+    try:
+        yield done
+    finally:
+        loop.remove_reader(fd)
+        q.close() if q is not None else os.close(fd)
+
+
 class Host:
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
         pid = run.pid or read_pid(stream.with_suffix(".pid"))
@@ -1301,9 +1359,19 @@ class Host:
             return await appended(spool, run, offset, wake)
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
-        if await ours(run.pid, stream):
-            with suppress(ProcessLookupError):
-                os.killpg(run.pid, signal.SIGTERM)
+        pid = run.pid or read_pid(stream.with_suffix(".pid"))
+        if pid is not None and await ours(pid, stream):
+            with proc_exit(pid) as gone:
+                with suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGTERM)
+                try:
+                    await asyncio.wait_for(gone.wait(), STOP_WAIT)
+                except TimeoutError:
+                    with suppress(ProcessLookupError):
+                        os.killpg(pid, signal.SIGKILL)
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(gone.wait(), 2.0)
+            await cleanup_checkouts(stream.stem)
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         return {"host": head.get("host"), "workspace": head.get("workspace")}
