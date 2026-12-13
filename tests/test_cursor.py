@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Callable
-from dataclasses import replace
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -314,8 +313,10 @@ async def test_cursor_stream_timeout_resumes_with_last_event_id_and_410_falls_ba
     monkeypatch.setattr(run, "ALIVE", 0.02)
     gate = asyncio.Event()
     stream_headers: list[str | None] = []
+    status_calls = 0
 
     def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal status_calls
         match (req.method, req.url.path):
             case ("POST", "/v1/agents"):
                 body = json.loads(req.content)
@@ -330,6 +331,9 @@ async def test_cursor_stream_timeout_resumes_with_last_event_id_and_410_falls_ba
                     return httpx.Response(200, stream=SSEStream(chunks, gate=gate))
                 return httpx.Response(410, json={"error": {"code": "stream_expired"}})
             case ("GET", "/v1/agents/bc-7/runs/run-7"):
+                status_calls += 1
+                if status_calls == 1:
+                    return httpx.Response(200, json={"id": "run-7", "status": "RUNNING"})
                 return httpx.Response(200, json={"id": "run-7", "status": "FINISHED", "result": "done after 410"})
             case ("GET", "/v1/agents/bc-7/usage"):
                 return httpx.Response(404)
@@ -349,16 +353,22 @@ async def test_cursor_stream_timeout_resumes_with_last_event_id_and_410_falls_ba
         host=started["host"],
     )
 
-    k1, _, d1 = await run.follow(
-        "3.1", Effect("run.follow", {"run": "run-1", "stream": started["stream"], "offset": 0}), state.put(live)
-    )
-    assert k1 == "run.alive" and d1["progress"] == "Read hosts.py"
+    alive: list[dict[str, Any]] = []
 
-    k2, _, d2 = await run.follow(
-        "3.2",
-        Effect("run.follow", {"run": "run-1", "stream": started["stream"], "offset": d1["offset"]}),
-        state.put(live),
-    )
+    def emit(rid: str, payload: Mapping[str, Any]) -> bool:
+        assert rid == "run-1"
+        alive.append(dict(payload))
+        gate.set()
+        return True
+
+    tok = run.PROGRESS.set(emit)
+    try:
+        k2, _, d2 = await run.follow(
+            "3.1", Effect("run.follow", {"run": "run-1", "stream": started["stream"], "offset": 0}), state.put(live)
+        )
+    finally:
+        run.PROGRESS.reset(tok)
+    assert alive[0] == {"progress": "Read hosts.py"} and all("offset" not in p for p in alive)
     assert stream_headers == [None, "evt-1"]
     assert k2 == "run.ended" and d2["outcome"] == "ok" and d2["result"] == "done after 410"
 
@@ -1486,7 +1496,8 @@ async def test_cursor_follow_emits_alive_on_step_change_with_step_floor_and_keep
 ) -> None:
     monkeypatch.setattr(run, "ALIVE", 30.0)
     monkeypatch.setattr(run, "STEP", 0.06)
-    gate1, gate2 = asyncio.Event(), asyncio.Event()
+    queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+    stream = QueueStream(queue)
     calls = 0
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -1496,11 +1507,7 @@ async def test_cursor_follow_emits_alive_on_step_change_with_step_floor_and_keep
                 return httpx.Response(201, json={"agent": {"id": "bc-step"}, "run": {"id": "run-step"}})
             case ("GET", "/v1/agents/bc-step/stream"):
                 calls += 1
-                if calls == 1:
-                    chunks = [sse("tool_call", {"name": "Read", "args": {"path": "hosts.py"}}, eid="e1")]
-                    return httpx.Response(200, stream=SSEStream(chunks, gate=gate1))
-                chunks = [sse("status", {"status": "RUNNING"}, eid="e2")]
-                return httpx.Response(200, stream=SSEStream(chunks, gate=gate2))
+                return httpx.Response(200, stream=stream)
             case ("GET", "/v1/agents/bc-step/runs/run-step"):
                 return httpx.Response(200, json={"id": "run-step", "status": "RUNNING"})
         raise AssertionError(f"unexpected {req.method} {req.url}")
@@ -1518,30 +1525,38 @@ async def test_cursor_follow_emits_alive_on_step_change_with_step_floor_and_keep
         stream=started["stream"],
         host=started["host"],
     )
+    emitted: list[dict[str, Any]] = []
+    got = asyncio.Event()
+
+    def emit(rid: str, payload: Mapping[str, Any]) -> bool:
+        assert rid == "run-1"
+        emitted.append(dict(payload))
+        got.set()
+        return True
+
     loop = asyncio.get_running_loop()
-    t0 = loop.time()
-    k1, _, d1 = await asyncio.wait_for(
+    tok = run.PROGRESS.set(emit)
+    task = asyncio.create_task(
         run.follow(
             "1.1", Effect("run.follow", {"run": "run-1", "stream": started["stream"], "offset": 0}), state.put(live)
-        ),
-        1.0,
-    )
-    assert k1 == "run.alive" and d1["progress"] == "Read hosts.py"
-    assert 0.04 <= loop.time() - t0 < 1.0
-
-    same = replace(live, progress="Read hosts.py")
-    task2 = asyncio.create_task(
-        run.follow(
-            "1.2",
-            Effect("run.follow", {"run": "run-1", "stream": started["stream"], "offset": d1["offset"]}),
-            state.put(same),
         )
     )
-    await asyncio.sleep(0.12)
-    assert not task2.done()
-    task2.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task2
+    run.PROGRESS.reset(tok)
+    try:
+        t0 = loop.time()
+        queue.put_nowait(sse("tool_call", {"name": "Read", "args": {"path": "hosts.py"}}, eid="e1"))
+        await asyncio.wait_for(got.wait(), 1.0)
+        assert emitted == [{"progress": "Read hosts.py"}]
+        assert 0.04 <= loop.time() - t0 < 1.0
+        assert calls == 1 and not task.done()
+
+        queue.put_nowait(sse("status", {"status": "RUNNING"}, eid="e2"))
+        await asyncio.sleep(0.12)
+        assert len(emitted) == 1 and calls == 1 and not task.done()
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
 
 @pytest.mark.anyio
@@ -2341,19 +2356,25 @@ async def test_cursor_follower_emits_offset_after_persistent_empty_reconnects_an
     live = Run(id="run-1", wait=Wait(deadline=100.0), role="implement", about="task-1", stream=str(stream))
     state = task_state().put(live)
 
-    kind, subject, data = await run.follow(
-        "1.0", Effect("run.follow", {"run": "run-1", "stream": str(stream), "offset": 0}), state
-    )
-    assert kind == "run.alive" and subject == "run-1"
-    assert data["offset"] == stream.stat().st_size and data["progress"] == "RUNNING"
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    def emit(rid: str, payload: Mapping[str, Any]) -> bool:
+        emitted.append((rid, dict(payload)))
+        return False
+
+    tok = run.PROGRESS.set(emit)
+    try:
+        res = await run.follow("1.0", Effect("run.follow", {"run": "run-1", "stream": str(stream), "offset": 0}), state)
+    finally:
+        run.PROGRESS.reset(tok)
+    assert res is None
+    assert emitted == [("run-1", {"progress": "RUNNING"})]
     assert waits == [1.0, 2.0, 4.0, 8.0, 15.0]
 
     waits.clear()
     permanent = True
     with pytest.raises(httpx.HTTPStatusError) as exc:
-        await run.follow(
-            "1.1", Effect("run.follow", {"run": "run-1", "stream": str(stream), "offset": data["offset"]}), state
-        )
+        await run.follow("1.1", Effect("run.follow", {"run": "run-1", "stream": str(stream), "offset": 0}), state)
     assert exc.value.response.status_code == 401 and waits == []
 
 
@@ -2586,8 +2607,13 @@ async def test_cursor_follower_keeps_one_stream_open_across_many_step_and_alive_
             assert daemon.state[run_id].progress == f"Edit f{i}.py"
             assert stream_opens == 1 and live_stream.anext_cancels == 0
 
+        monkeypatch.setattr(run, "STEP", 2.0)
+        monkeypatch.setattr(run, "ALIVE", 30.0)
+        t_end = loop.time()
+        queue.put_nowait(sse("tool_call", {"name": "Bash", "args": {"cmd": "pytest"}}, eid="s-8"))
         queue.put_nowait(sse("status", {"agentId": "bc-one", "status": "FINISHED"}, eid="end"))
         await asyncio.wait_for(settle(daemon), 2.0)
+        assert loop.time() - t_end < 0.5
 
         assert stream_opens == 1 and live_stream.anext_cancels == 0 and live_stream.closed
         assert len(follow_ids) == 1
@@ -2597,6 +2623,8 @@ async def test_cursor_follower_keeps_one_stream_open_across_many_step_and_alive_
         assert not got.open and got.outcome == "ok" and got.result == "Single stream ok"
         assert got.dollars == pytest.approx(0.87) and got.usage == "scoped"
         assert archived == ["/v1/agents/bc-one/archive"]
+        entries = [json.loads(line) for line in Path(got.stream).read_text().splitlines()]
+        assert [sum(1 for e in entries if e.get("event_id") == k) for k in ("s-8", "end")] == [1, 1]
     finally:
         if daemon.timer:
             daemon.timer.cancel()
