@@ -431,6 +431,17 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
             if wrun and wrun.result is not None
             else {}
         )
+        if task.needs.get("node") == "check" and task.outcome == "unstarted" and work is not None:
+            art |= {
+                "check_unstarted": {
+                    "work": work.id,
+                    "item": task.needs.get("item"),
+                    "check": task.needs.get("check_id", task.id),
+                    "host": task.needs.get("host", BOX),
+                    "reworks": int(work.needs.get("reworks", 0)),
+                    "action": "check never started (no rework spent, criterion ungraded); fix host or ccu drive revise",
+                }
+            }
         return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why | art
     return {}
 
