@@ -23,6 +23,9 @@ from cc_unichat.model import Decision, Effect, Lane, Run, State, Task
 from evals.drives.grade import (
     TrialGrade,
     WakeSnapshot,
+    _handle_hit,
+    _role_ok,
+    _tokens,
     compare_arms,
     grade_trial,
     load_cases,
@@ -161,23 +164,111 @@ async def _drain(daemon: Daemon) -> None:
         await asyncio.wait(pending)
 
 
+def _actual_kinds(task: Task) -> tuple[str, ...]:
+    if task.needs.get("node") == "check":
+        return ("check", "job")
+    if task.role == hosts.JOB:
+        return ("job", "check", "experiment")
+    if task.role == "implement":
+        return ("implement",)
+    if task.role == "builder":
+        return ("implement", "experiment", "research")
+    return ("research", "experiment")
+
+
+def _rework_item_id(case: Mapping[str, Any], base_iid: str, *, is_check: bool) -> str | None:
+    items = list(case["graph"]["items"])
+    by_id = {i["id"]: i for i in items}
+    if (base := by_id.get(base_iid)) is None:
+        return None
+    fail_chk = base_iid if base.get("kind") == "check" else base.get("required_check")
+    if fail_chk is None:
+        fail_chk = next(
+            (i["id"] for i in items if i.get("kind") == "check" and base_iid in (i.get("depends_on") or ())), None
+        )
+    if fail_chk is None:
+        return None
+    fix = next((i for i in items if fail_chk in (i.get("depends_on") or ()) and i.get("kind") != "check"), None)
+    if fix is None:
+        return None
+    if not is_check:
+        return str(fix["id"])
+    if rec := fix.get("required_check"):
+        return str(rec)
+    rec_item = next((i for i in items if i.get("kind") == "check" and fix["id"] in (i.get("depends_on") or ())), None)
+    return str(rec_item["id"]) if rec_item is not None else None
+
+
+def _task_item_maps(
+    case: Mapping[str, Any], state: State, snaps: Sequence[WakeSnapshot]
+) -> tuple[dict[str, str], dict[str, str]]:
+    matched = match_tasks(case, state, snaps)
+    tid_to_iid: dict[str, str] = {}
+    for iid, task in matched.items():
+        if task.needs.get("node") == "work" and int(task.needs.get("reworks", 0)) >= 1:
+            if (rw := _rework_item_id(case, iid, is_check=False)) and rw not in matched:
+                tid_to_iid[task.id] = rw
+                continue
+        if task.needs.get("node") == "check":
+            work = state.subjects.get(task.needs.get("work") or "")
+            if isinstance(work, Task) and int(work.needs.get("reworks", 0)) >= 1:
+                if (rw := _rework_item_id(case, iid, is_check=True)) and rw not in matched:
+                    tid_to_iid[task.id] = rw
+                    continue
+        tid_to_iid[task.id] = iid
+
+    superseded: dict[str, str] = {}
+    revised_items = [i for i in case["graph"]["items"] if i.get("revised_kind")]
+    if revised_items:
+        tasks = [
+            t
+            for t in state.of(Task)
+            if t.open
+            and t.lane == case["lane"]
+            and t.role != "parent"
+            and t.needs.get("node") != "review"
+            and t.id not in tid_to_iid
+        ]
+        used = set(tid_to_iid)
+        for item in revised_items:
+            iid, orig_kind = str(item["id"]), str(item["kind"])
+            itoks = _tokens(f"{iid} {item['title']}")
+            cands = [t for t in tasks if t.id not in used and _role_ok(orig_kind, t)]
+            hits = [t for t in cands if _handle_hit(iid, t)]
+            if not hits:
+                hits = [
+                    t
+                    for t in cands
+                    if len(itoks & _tokens(f"{t.needs.get('item', '')} {t.id} {t.title or ''} {t.brief}")) >= 2
+                ]
+            for t in sorted(hits, key=lambda x: hosts.seq(x.id)):
+                used.add(t.id)
+                if iid in matched:
+                    superseded[t.id] = iid
+                else:
+                    tid_to_iid[t.id] = iid
+                    matched[iid] = t
+    return tid_to_iid, superseded
+
+
 async def _deliver_wave(
     daemon: Daemon, case: Mapping[str, Any], order: Mapping[str, Any], wake_id: str, snaps: Sequence[WakeSnapshot]
 ) -> None:
     waves = order.get("waves") or {}
-    if not (wave := waves.get(wake_id) or []):
+    wave = waves.get(wake_id) or []
+    is_w1 = bool(case.get("wakes")) and str(case["wakes"][0]["id"]) == wake_id
+    if not wave and is_w1:
         return
-    canned = {(w["item_id"], w["kind"]): w for w in case.get("canned_workers") or ()}
+    canned_by_item: dict[str, list[Mapping[str, Any]]] = {}
+    for w in case.get("canned_workers") or ():
+        canned_by_item.setdefault(str(w["item_id"]), []).append(w)
 
     def live_workers() -> dict[str, Run]:
         return {
             r.about: r for r in daemon.state.live(Run) if r.held is None and r.role not in ("owner", "side", "judge")
         }
 
-    def finish(item_id: str, kind: str, run_obj: Run) -> None:
-        spec = canned.get((item_id, kind)) or next((v for (i, _), v in canned.items() if i == item_id), None)
-        if spec is None:
-            return
+    def finish_spec(spec: Mapping[str, Any], run_obj: Run) -> None:
         summary = str(spec["summary"])
         for m in PR_HEAD_RE.finditer(summary):
             daemon.answer(
@@ -186,32 +277,97 @@ async def _deliver_wave(
         out = "ok" if spec["status"] == "ok" else "failed"
         daemon.submit("run.ended", run_obj.id, {"outcome": out, "result": summary, "dollars": 0.0, "tokens": {}})
 
+    def finish_unmatched(run_obj: Run) -> None:
+        task = daemon.state.subjects.get(run_obj.about)
+        node = task.needs.get("node") if isinstance(task, Task) else None
+        item_lbl = (task.needs.get("item") or task.id) if isinstance(task, Task) else run_obj.about
+        if node == "review":
+            verdict = json.dumps({"verdict": "pass", "reasons": [f"Verified completed output for {item_lbl}."]})
+            res = f"```json:ccu-verdict\n{verdict}\n```"
+        elif node == "check":
+            cid = task.needs.get("check_id", task.id) if isinstance(task, Task) else run_obj.about
+            res = f"PASSED: unscripted check {cid} for {item_lbl} completed (no case evidence produced)."
+        else:
+            res = f"Completed unscripted {run_obj.role} task {item_lbl} (no case evidence produced)."
+        daemon.submit("run.ended", run_obj.id, {"outcome": "ok", "result": res, "dollars": 0.0, "tokens": {}})
+
+    def finish_matched(item_id: str, run_obj: Run, *, wave_kind: str | None = None) -> None:
+        task = daemon.state.subjects.get(run_obj.about)
+        specs = canned_by_item.get(item_id) or []
+        if isinstance(task, Task) and specs:
+            kinds = _actual_kinds(task)
+            by_kind = {str(w["kind"]): w for w in specs}
+            if task.role == "builder" and wave_kind in by_kind and wave_kind in kinds:
+                spec: Mapping[str, Any] | None = by_kind[wave_kind]
+            else:
+                spec = next((by_kind[k] for k in kinds if k in by_kind), None)
+            if spec is not None:
+                finish_spec(spec, run_obj)
+                return
+            expected = "/".join(str(w["kind"]) for w in specs)
+            msg = f"FAILED: {item_id} ran as {task.role}, incompatible with expected kind ({expected})."
+            daemon.submit("run.ended", run_obj.id, {"outcome": "failed", "result": msg, "dollars": 0.0, "tokens": {}})
+            return
+        if specs:
+            finish_spec(specs[0], run_obj)
+            return
+        finish_unmatched(run_obj)
+
+    async def drain_unmatched() -> None:
+        budget = max(32, 4 * len(list(daemon.state.of(Task))))
+        for _ in range(budget):
+            tid_to_iid, superseded = _task_item_maps(case, daemon.state, snaps)
+            running = live_workers()
+            extras = [
+                (tid, r) for tid, r in sorted(running.items(), key=lambda kv: hosts.seq(kv[0])) if tid not in tid_to_iid
+            ]
+            if not extras:
+                break
+            for tid, r in extras:
+                if not daemon.state[r.id].open:
+                    continue
+                if (siid := superseded.get(tid)) is not None:
+                    finish_matched(siid, r)
+                else:
+                    finish_unmatched(r)
+                await _drain(daemon)
+
     if order.get("selection_mode") == "rank_running":
         pref = [*wave, *(pair for wid, entries in waves.items() if wid != wake_id for pair in entries)]
         rank, kinds = {i: n for n, (i, _) in enumerate(pref)}, dict(pref)
-        tid_to_iid = {t.id: iid for iid, t in match_tasks(case, daemon.state, snaps).items()}
-        rows = [
-            (rank.get(iid, 10_000), iid, kinds.get(iid, "research"), r)
-            for tid, r in live_workers().items()
-            if (iid := tid_to_iid.get(tid))
-        ]
-        for _, iid, kind, r in sorted(rows, key=lambda x: x[0])[: len(wave)]:
-            finish(iid, kind, r)
+        delivered = 0
+        while delivered < len(wave):
+            await drain_unmatched()
+            tid_to_iid, _ = _task_item_maps(case, daemon.state, snaps)
+            rows = [
+                (rank.get(iid, 10_000), hosts.seq(tid), iid, kinds.get(iid), r)
+                for tid, r in live_workers().items()
+                if (iid := tid_to_iid.get(tid))
+            ]
+            if not rows:
+                break
+            _, _, iid, wkind, r = min(rows, key=lambda x: (x[0], x[1]))
+            finish_matched(iid, r, wave_kind=wkind)
             await _drain(daemon)
+            delivered += 1
+        await drain_unmatched()
         return
 
     for item_id, kind in wave:
-        matched, running = match_tasks(case, daemon.state, snaps), live_workers()
-        if (task := matched.get(item_id)) is not None and task.id in running:
-            finish(item_id, kind, running[task.id])
+        await drain_unmatched()
+        tid_to_iid, _ = _task_item_maps(case, daemon.state, snaps)
+        running = live_workers()
+        hits = [
+            tid
+            for tid, iid in sorted(tid_to_iid.items(), key=lambda kv: hosts.seq(kv[0]))
+            if iid == item_id and tid in running
+        ]
+        for tid in hits:
+            if not daemon.state[running[tid].id].open:
+                continue
+            finish_matched(item_id, running[tid], wave_kind=kind)
             await _drain(daemon)
-        elif case["id"] == "failed-check-scoped-hold" and item_id in ("item-dedupe-1", "item-dedupe-2"):
-            up = matched.get("item-upload-dedupe")
-            if up is not None and up.needs.get("reworks", 0) >= 1:
-                targets = [up.id] if item_id == "item-dedupe-1" else list(up.needs.get("children") or ())
-                if hit := next((t for t in targets if t in running), None):
-                    finish(item_id, kind, running[hit])
-                    await _drain(daemon)
+    await drain_unmatched()
 
 
 def _offline_executors(lane_id: str, pending_owner: dict[str, Mapping[str, Any]]) -> dict[str, Executor]:

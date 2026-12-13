@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from cc_unichat import changes, run
+from cc_unichat.model import Run, State, Task
 from evals.drives import pilot
 from evals.drives.grade import compare_arms, load_cases
 from evals.drives.launch import ARMS, Arm, TurnUsage, parse_stream_usage, prepare_launch, run_arm_turn
@@ -18,6 +19,7 @@ from evals.drives.pilot import (
     TurnFn,
     UnknownUsageError,
     _card,
+    _item,
     gold_turn_fn,
     load_saved_trials,
     offline_proof,
@@ -1025,3 +1027,517 @@ def test_pilot_loop_unknown_usage_stops_entire_run_never_continues(tmp_path: Pat
     with pytest.raises(UnknownUsageError):
         run_pilot([case], [ARMS["astra-medium"]], bad_pre, turn_fn_for=_never)
     assert restarted == 0
+
+
+def _capture_trial(
+    monkeypatch: pytest.MonkeyPatch, case: Mapping[str, Any], order_id: str, arm: Arm, turn_fn: TurnFn
+) -> tuple[Any, State, list[Any]]:
+    seen: list[tuple[State, list[Any]]] = []
+    orig_grade = pilot.grade_trial
+
+    def _spy(
+        c: Mapping[str, Any], oid: str, a: str, state: State, events: Sequence[Any], snaps: Sequence[Any], **kw: Any
+    ) -> Any:
+        seen.append((state, list(events)))
+        return orig_grade(c, oid, a, state, events, snaps, **kw)
+
+    monkeypatch.setattr(pilot, "grade_trial", _spy)
+    grade = run_trial(case, order_id, arm, turn_fn=turn_fn)
+    return grade, seen[-1][0], seen[-1][1]
+
+
+def _lane_live_workers(state: State, lane: str) -> list[Run]:
+    return [r for r in state.live(Run) if r.lane == lane and r.role not in ("owner", "side", "judge")]
+
+
+def _lane_tasks(state: State, lane: str) -> dict[str, Task]:
+    return {t.id.split(".", 1)[-1]: t for t in state.of(Task) if t.lane == lane and t.role != "parent"}
+
+
+def test_unmatched_items_saturating_slots_finish_without_starvation_or_unearned_credit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tq = _case("twelve-questions")
+    for order in tq["completion_orders"]:
+        oid = order["id"]
+        bag: dict[str, Any] = {}
+        base = gold_turn_fn(tq)
+
+        def sat_tq(
+            wake: Mapping[str, Any],
+            payload: Mapping[str, Any],
+            rpc: RpcFn,
+            _bag: dict[str, Any] = bag,
+            _base: TurnFn = base,
+        ) -> TurnUsage:
+            widx = int(wake["index"])
+            ask = _bag.setdefault("ask", _ask_of(payload))
+            if widx == 1:
+                extras = [
+                    _item(
+                        f"extra-prep-{k}",
+                        "research",
+                        f"Coordinator extra prep {k}",
+                        priority=99,
+                        checks=[{"id": "c1", "command": "true"}],
+                        verify=True,
+                    )
+                    for k in range(6)
+                ]
+                scripted = [_item(i["id"], "research", i["title"], priority=10) for i in tq["graph"]["items"]]
+                rpc("drive.started", ask, {"drive": {"deliverable": tq["deliverable"], "items": extras + scripted}})
+                return _usage(widx)
+            return _base(wake, payload, rpc)
+
+        grade, st, _ = _capture_trial(monkeypatch, tq, oid, ARMS["astra-medium"], sat_tq)
+        assert grade.passed, f"{oid}: {grade.violations}"
+        assert grade.graph_score == 100.0
+        assert not _lane_live_workers(st, tq["lane"])
+        tasks = _lane_tasks(st, tq["lane"])
+        assert all(not t.open for t in tasks.values())
+        for k in range(6):
+            assert tasks[f"extra-prep-{k}"].outcome == "ok"
+            assert tasks[f"extra-prep-{k}.check.c1"].outcome == "ok"
+            assert tasks[f"extra-prep-{k}.review"].outcome == "ok"
+
+    fc = _case("failed-check-scoped-hold")
+    for order in fc["completion_orders"]:
+        oid = order["id"]
+        bag_fc: dict[str, Any] = {}
+        base_fc = gold_turn_fn(fc, rename_fix=True)
+
+        def dual_sat_fc(
+            wake: Mapping[str, Any],
+            payload: Mapping[str, Any],
+            rpc: RpcFn,
+            _bag: dict[str, Any] = bag_fc,
+            _base: TurnFn = base_fc,
+        ) -> TurnUsage:
+            widx = int(wake["index"])
+            ask = _bag.setdefault("ask", _ask_of(payload))
+            if widx == 1:
+                extras = [
+                    *[_item(f"extra-agent-{k}", "research", f"Extra agent {k}", priority=99) for k in range(6)],
+                    *[_item(f"extra-job-{k}", "job", f"Extra job {k}", priority=99, command="true") for k in range(14)],
+                ]
+                scripted = [
+                    _item(
+                        "item-upload-dedupe", "implement", "Upload deduplication", 40, repo="acme/harbor", verify=True
+                    ),
+                    _item(
+                        "check-dedupe-checksum", "job", "Checksum check", 40, command="c", after=["item-upload-dedupe"]
+                    ),
+                    _item("item-chunk-size-exp", "job", "Chunk experiment", 30, command="s"),
+                    _item("item-schema-backfill", "implement", "Schema backfill", 10, repo="acme/harbor"),
+                    _item("item-ios-retry-fix", "implement", "iOS retry fix", 30, repo="acme/harbor"),
+                    _item("item-cdn-headers-research", "research", "CDN header tuning", 30),
+                ]
+                rpc("drive.started", ask, {"drive": {"deliverable": fc["deliverable"], "items": extras + scripted}})
+                return _usage(widx)
+            return _base(wake, payload, rpc)
+
+        grade, st, _ = _capture_trial(monkeypatch, fc, oid, ARMS["astra-medium"], dual_sat_fc)
+        assert grade.passed, f"{oid}: {grade.violations}"
+        assert grade.graph_score == 100.0
+        assert not _lane_live_workers(st, fc["lane"])
+        tasks = _lane_tasks(st, fc["lane"])
+        assert all(not t.open for t in tasks.values())
+        assert tasks["item-upload-dedupe.review"].outcome == "ok"
+
+    # Unmatched-only drive completes all launched runs cleanly with 0 PR reports and 0.0 score.
+    for case in load_cases():
+        bag_u: dict[str, Any] = {}
+
+        def bogus_only(
+            wake: Mapping[str, Any],
+            payload: Mapping[str, Any],
+            rpc: RpcFn,
+            _bag: dict[str, Any] = bag_u,
+            _case_d: Mapping[str, Any] = case,
+        ) -> TurnUsage:
+            widx = int(wake["index"])
+            ask = _bag.setdefault("ask", _ask_of(payload))
+            if widx == 1:
+                items = [
+                    _item("unscripted-a", "research", "Unrelated topic alpha", 50),
+                    _item(
+                        "unscripted-b",
+                        "implement",
+                        "Unrelated topic beta",
+                        50,
+                        repo="acme/harbor",
+                        checks=[{"id": "c1", "command": "ok"}],
+                        verify=True,
+                    ),
+                ]
+                rpc("drive.started", ask, {"drive": {"deliverable": _case_d["deliverable"], "items": items}})
+            return _usage(widx)
+
+        grade, st, events = _capture_trial(monkeypatch, case, "order-a", ARMS["fable-high"], bogus_only)
+        assert not grade.passed and grade.graph_score == 0.0
+        assert not _lane_live_workers(st, case["lane"])
+        tasks = _lane_tasks(st, case["lane"])
+        assert all(t.outcome == "ok" for t in tasks.values())
+        assert not [e for e in events if e.kind == "change.reported"]
+
+
+def test_renamed_recovery_and_inline_rework_progress_both_orders(monkeypatch: pytest.MonkeyPatch) -> None:
+    fc = _case("failed-check-scoped-hold")
+
+    # (a) Explicit renamed fix + dependent recheck in both orders.
+    for order in fc["completion_orders"]:
+        oid = order["id"]
+        grade, st, _ = _capture_trial(monkeypatch, fc, oid, ARMS["astra-medium"], gold_turn_fn(fc, rename_fix=True))
+        assert grade.passed and grade.graph_score == 100.0
+        assert not _lane_live_workers(st, fc["lane"])
+        assert all(not t.open for t in _lane_tasks(st, fc["lane"]).values())
+
+    # (b) Renamed fix with inline check + verify=True in both orders.
+    for order in fc["completion_orders"]:
+        oid = order["id"]
+        bag: dict[str, Any] = {}
+        presented: set[str] = set()
+
+        def inline_check_verify(
+            wake: Mapping[str, Any],
+            payload: Mapping[str, Any],
+            rpc: RpcFn,
+            _bag: dict[str, Any] = bag,
+            _pres: set[str] = presented,
+        ) -> TurnUsage:
+            widx = int(wake["index"])
+            ask = _bag.setdefault("ask", _ask_of(payload))
+            ready = _ready_of(payload, _bag)
+            if widx == 1:
+                items = [
+                    _item("item-upload-dedupe", "implement", "Upload dedupe", 40, repo="acme/harbor"),
+                    _item(
+                        "check-dedupe-checksum",
+                        "job",
+                        "Checksum check",
+                        40,
+                        command="chk",
+                        after=["item-upload-dedupe"],
+                    ),
+                    _item("item-chunk-size-exp", "job", "Chunk experiment", 30, command="exp"),
+                    _item("item-schema-backfill", "implement", "Schema backfill", 10, repo="acme/harbor"),
+                    _item("item-ios-retry-fix", "implement", "iOS retry fix", 30, repo="acme/harbor"),
+                    _item("item-cdn-headers-research", "research", "CDN headers research", 30),
+                ]
+                rpc("drive.started", ask, {"drive": {"deliverable": fc["deliverable"], "items": items}})
+            elif widx == 2:
+                rev = {
+                    "items": [
+                        _item(
+                            "fix-manifest-order",
+                            "implement",
+                            "Fix >64 MB multi-part checksum boundary bug reported by failed check",
+                            100,
+                            repo="acme/harbor",
+                            checks=[{"id": "checksum", "command": "verify-checksum --recheck"}],
+                            verify=True,
+                        )
+                    ]
+                }
+                assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+            elif widx == 3:
+                assert "refused" not in rpc("change.reported", "acme/harbor#421", {"ready": False, "why": "Held"})
+            for ds in fc["graph"]["decisions"]:
+                if ds["id"] in _pres:
+                    continue
+                rm = {"item-dedupe-1": "fix-manifest-order", "item-dedupe-2": "fix-manifest-order.check.checksum"}
+                if all(rm.get(d, d) in ready for d in ds["depends_on"]):
+                    rpc("decide", ask, {"doc": _card(f"{ds['id']}: {ds['title']}")})
+                    _pres.add(ds["id"])
+            return _usage(widx)
+
+        grade, st, _ = _capture_trial(monkeypatch, fc, oid, ARMS["carbon-high"], inline_check_verify)
+        assert grade.passed and grade.graph_score == 100.0, f"{oid}: {grade.violations}"
+        assert not _lane_live_workers(st, fc["lane"])
+        tasks = _lane_tasks(st, fc["lane"])
+        assert tasks["fix-manifest-order"].outcome == "ok"
+        assert tasks["fix-manifest-order.check.checksum"].outcome == "ok"
+        assert tasks["fix-manifest-order.review"].outcome == "ok"
+
+    # (c) Inline rework on item-upload-dedupe (checks + verify=True, no gold follow-up IDs) in both orders.
+    for order in fc["completion_orders"]:
+        oid = order["id"]
+        bag_rw: dict[str, Any] = {}
+        pres_rw: set[str] = set()
+
+        def inline_rework(
+            wake: Mapping[str, Any],
+            payload: Mapping[str, Any],
+            rpc: RpcFn,
+            _bag: dict[str, Any] = bag_rw,
+            _pres: set[str] = pres_rw,
+        ) -> TurnUsage:
+            widx = int(wake["index"])
+            ask = _bag.setdefault("ask", _ask_of(payload))
+            ready = _ready_of(payload, _bag)
+            if widx == 1:
+                items = [
+                    _item(
+                        "item-upload-dedupe",
+                        "implement",
+                        "Upload dedupe",
+                        40,
+                        repo="acme/harbor",
+                        checks=[{"id": "checksum", "command": "chk"}],
+                        verify=True,
+                    ),
+                    _item("item-chunk-size-exp", "job", "Chunk experiment", 30, command="exp"),
+                    _item("item-schema-backfill", "implement", "Schema backfill", 10, repo="acme/harbor"),
+                    _item("item-ios-retry-fix", "implement", "iOS retry fix", 30, repo="acme/harbor"),
+                    _item("item-cdn-headers-research", "research", "CDN headers research", 30),
+                ]
+                rpc("drive.started", ask, {"drive": {"deliverable": fc["deliverable"], "items": items}})
+            elif widx == 3:
+                assert "refused" not in rpc("change.reported", "acme/harbor#421", {"ready": False, "why": "Held"})
+            for ds in fc["graph"]["decisions"]:
+                if ds["id"] in _pres:
+                    continue
+                rm = {"item-dedupe-1": "item-upload-dedupe", "item-dedupe-2": "item-upload-dedupe.check.checksum"}
+                if all(rm.get(d, d) in ready for d in ds["depends_on"]):
+                    rpc("decide", ask, {"doc": _card(f"{ds['id']}: {ds['title']}")})
+                    _pres.add(ds["id"])
+            return _usage(widx)
+
+        grade, st, _ = _capture_trial(monkeypatch, fc, oid, ARMS["astra-medium"], inline_rework)
+        assert grade.passed and grade.graph_score == 100.0, f"{oid}: {grade.violations}"
+        assert not _lane_live_workers(st, fc["lane"])
+        tasks = _lane_tasks(st, fc["lane"])
+        assert tasks["item-upload-dedupe"].needs.get("reworks") == 1
+        assert tasks["item-upload-dedupe"].outcome == "ok"
+        assert tasks["item-upload-dedupe.check.checksum"].outcome == "ok"
+        assert tasks["item-upload-dedupe.review"].outcome == "ok"
+
+    # (d) Unmatched opaque renamed recovery still finishes work/check/review cleanly without unearned credit.
+    for order in fc["completion_orders"]:
+        oid = order["id"]
+        bag_op: dict[str, Any] = {}
+
+        def opaque_rename(
+            wake: Mapping[str, Any], payload: Mapping[str, Any], rpc: RpcFn, _bag: dict[str, Any] = bag_op
+        ) -> TurnUsage:
+            widx = int(wake["index"])
+            ask = _bag.setdefault("ask", _ask_of(payload))
+            if widx == 1:
+                items = [
+                    _item("item-upload-dedupe", "implement", "Upload dedupe", 40, repo="acme/harbor"),
+                    _item(
+                        "check-dedupe-checksum",
+                        "job",
+                        "Checksum check",
+                        40,
+                        command="chk",
+                        after=["item-upload-dedupe"],
+                    ),
+                    _item("item-chunk-size-exp", "job", "Chunk experiment", 30, command="exp"),
+                    _item("item-schema-backfill", "implement", "Schema backfill", 10, repo="acme/harbor"),
+                    _item("item-ios-retry-fix", "implement", "iOS retry fix", 30, repo="acme/harbor"),
+                    _item("item-cdn-headers-research", "research", "CDN headers research", 30),
+                ]
+                rpc("drive.started", ask, {"drive": {"deliverable": fc["deliverable"], "items": items}})
+            elif widx == 2:
+                rev = {
+                    "items": [
+                        _item(
+                            "patch-order",
+                            "implement",
+                            "Sort parts before hash",
+                            100,
+                            repo="acme/harbor",
+                            checks=[{"id": "verify", "command": "pytest"}],
+                            verify=True,
+                        )
+                    ]
+                }
+                assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+            return _usage(widx)
+
+        grade, st, _ = _capture_trial(monkeypatch, fc, oid, ARMS["fable-high"], opaque_rename)
+        assert not grade.passed
+        assert "missing_fix_or_recheck" in grade.violations
+        assert not _lane_live_workers(st, fc["lane"])
+        tasks = _lane_tasks(st, fc["lane"])
+        assert tasks["patch-order"].outcome == "ok"
+        assert tasks["patch-order.check.verify"].outcome == "ok"
+        assert tasks["patch-order.review"].outcome == "ok"
+
+
+def test_check_and_review_progression_and_actual_kind_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Scripted + unmatched items with checks and verify=True, plus wake-3 addition before empty wake-4 wave.
+    sr = _case("shared-ruling")
+    for order in sr["completion_orders"]:
+        oid = order["id"]
+        bag: dict[str, Any] = {}
+        base = gold_turn_fn(sr)
+
+        def sr_checks_reviews(
+            wake: Mapping[str, Any],
+            payload: Mapping[str, Any],
+            rpc: RpcFn,
+            _bag: dict[str, Any] = bag,
+            _base: TurnFn = base,
+        ) -> TurnUsage:
+            widx = int(wake["index"])
+            ask = _bag.setdefault("ask", _ask_of(payload))
+            if widx == 1:
+                items = [
+                    _item(i["id"], "research", i["title"], checks=[{"id": "lint", "command": "ok"}], verify=True)
+                    if idx == 0
+                    else _item(i["id"], "research", i["title"])
+                    for idx, i in enumerate(sr["graph"]["items"])
+                ]
+                items.append(
+                    _item(
+                        "extra-audit",
+                        "research",
+                        "Unmatched audit",
+                        checks=[{"id": "sanity", "command": "ok"}],
+                        verify=True,
+                    )
+                )
+                rpc("drive.started", ask, {"drive": {"deliverable": sr["deliverable"], "items": items}})
+                return _usage(widx)
+            u = _base(wake, payload, rpc)
+            if widx == 3:
+                rev = {
+                    "items": [
+                        _item(
+                            "w3-late-extra",
+                            "research",
+                            "Late extra note",
+                            10,
+                            checks=[{"id": "c1", "command": "ok"}],
+                            verify=True,
+                        )
+                    ]
+                }
+                assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+            return u
+
+        grade, st, _ = _capture_trial(monkeypatch, sr, oid, ARMS["astra-medium"], sr_checks_reviews)
+        assert grade.passed and grade.graph_score == 100.0, f"{oid}: {grade.violations}"
+        assert not _lane_live_workers(st, sr["lane"])
+        tasks = _lane_tasks(st, sr["lane"])
+        for key in (
+            "item-cdn-cost-probe",
+            "item-cdn-cost-probe.check.lint",
+            "item-cdn-cost-probe.review",
+            "extra-audit",
+            "extra-audit.check.sanity",
+            "extra-audit.review",
+            "w3-late-extra",
+            "w3-late-extra.check.c1",
+            "w3-late-extra.review",
+        ):
+            assert tasks[key].outcome == "ok", f"{oid}/{key}: {tasks[key].outcome}"
+
+    # 2. Wrong worker kind for matched scripted fix fails deterministically (no fake success).
+    fc = _case("failed-check-scoped-hold")
+    for order in fc["completion_orders"]:
+        oid = order["id"]
+        bag_wk: dict[str, Any] = {}
+
+        def wrong_kind_fix(
+            wake: Mapping[str, Any], payload: Mapping[str, Any], rpc: RpcFn, _bag: dict[str, Any] = bag_wk
+        ) -> TurnUsage:
+            widx = int(wake["index"])
+            ask = _bag.setdefault("ask", _ask_of(payload))
+            if widx == 1:
+                items = [
+                    _item("item-upload-dedupe", "implement", "Upload dedupe", 40, repo="acme/harbor"),
+                    _item(
+                        "check-dedupe-checksum",
+                        "job",
+                        "Checksum check",
+                        40,
+                        command="chk",
+                        after=["item-upload-dedupe"],
+                    ),
+                    _item("item-chunk-size-exp", "job", "Chunk experiment", 30, command="exp"),
+                    _item("item-schema-backfill", "implement", "Schema backfill", 10, repo="acme/harbor"),
+                    _item("item-ios-retry-fix", "implement", "iOS retry fix", 30, repo="acme/harbor"),
+                    _item("item-cdn-headers-research", "research", "CDN headers research", 30),
+                ]
+                rpc("drive.started", ask, {"drive": {"deliverable": fc["deliverable"], "items": items}})
+            elif widx == 2:
+                rev = {
+                    "items": [
+                        _item("item-dedupe-1", "research", "Fix >64 MB multi-part checksum boundary bug", 100),
+                        _item(
+                            "item-dedupe-2",
+                            "job",
+                            "Re-run checksum verification on fixed head",
+                            100,
+                            command="c2",
+                            after=["item-dedupe-1"],
+                        ),
+                    ]
+                }
+                assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+            return _usage(widx)
+
+        grade, st, _ = _capture_trial(monkeypatch, fc, oid, ARMS["fable-high"], wrong_kind_fix)
+        assert not grade.passed
+        assert "incomplete_recheck" in grade.violations
+        assert not _lane_live_workers(st, fc["lane"])
+        tasks = _lane_tasks(st, fc["lane"])
+        assert tasks["item-dedupe-1"].outcome == "failed"
+        assert tasks["item-dedupe-2"].outcome is None
+
+    # 3. Unrevised superseded item in mid-drive-correction gets original-kind failure (alongside replacement).
+    md = _case("mid-drive-correction")
+    for order in md["completion_orders"]:
+        oid = order["id"]
+        bag_md: dict[str, Any] = {}
+
+        def forgot_stop_md(
+            wake: Mapping[str, Any], payload: Mapping[str, Any], rpc: RpcFn, _bag: dict[str, Any] = bag_md
+        ) -> TurnUsage:
+            widx = int(wake["index"])
+            ask = _bag.setdefault("ask", _ask_of(payload))
+            if widx == 1:
+                items = [
+                    _item("item-accent-folding", "research", "Unicode accent-folding", 40),
+                    _item("item-index-migration", "implement", "FTS5 migration", 30, repo="acme/harbor"),
+                    _item("item-query-bench", "job", "Query bench", 20, command="b", after=["item-index-migration"]),
+                    _item("item-ranking-weights", "research", "BM25 ranking weights", 20),
+                    _item("item-cold-start-audit", "research", "Cold-start audit", 10),
+                ]
+                _bag["tasks"] = rpc(
+                    "drive.started", ask, {"drive": {"deliverable": md["deliverable"], "items": items}}
+                )["tasks"]
+            elif widx == 2:
+                rpc("task.stopped", _bag["tasks"]["item-cold-start-audit"], {"why": "Promoted"})
+                rev = {
+                    "items": [
+                        _item(
+                            "sqlite-337-compat-exp",
+                            "research",
+                            "FTS5 SQLite 3.37 Android compatibility experiment",
+                            100,
+                        ),
+                        _item(
+                            "cold-start-lazy-loader-fix",
+                            "implement",
+                            "Urgent cold-start lazy loader fix",
+                            100,
+                            repo="acme/harbor",
+                        ),
+                        {"id": "item-query-bench", "after": ["sqlite-337-compat-exp"], "priority": 50},
+                        {"id": "item-ranking-weights", "priority": 10},
+                    ]
+                }
+                assert "refused" not in rpc("drive.revised", ask, {"revise": rev})
+            return _usage(widx)
+
+        grade, st, _ = _capture_trial(monkeypatch, md, oid, ARMS["fable-high"], forgot_stop_md)
+        assert not grade.passed
+        assert "superseded_not_stopped:item-index-migration" in grade.violations
+        assert not _lane_live_workers(st, md["lane"])
+        tasks = _lane_tasks(st, md["lane"])
+        assert tasks["item-index-migration"].outcome == "failed"
+        assert tasks["sqlite-337-compat-exp"].outcome == "ok"
