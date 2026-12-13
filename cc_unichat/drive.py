@@ -117,7 +117,11 @@ def substantive(v: Any) -> bool:
     return bool((s := text(v)) and sum(any(c.isalnum() for c in w) for w in s.split()) >= 2)
 
 
-def evaluate_verdict(review_task: Task, body: str | None) -> tuple[bool, str, list[dict[str, Any]]]:
+def verdict_marked(body: str | None) -> bool:
+    return bool(body and ("```json:ccu-verdict" in body or ((s := body.strip()).startswith("{") and '"verdict"' in s)))
+
+
+def evaluate_verdict(review_task: Task | None, body: str | None) -> tuple[bool, str, list[dict[str, Any]]]:
     """Validate reviewer pass/fail verdict with reasons; never treat plain, malformed, or thin output as passing."""
 
     def bad(status: str, detail: str) -> tuple[bool, str, list[dict[str, Any]]]:
@@ -129,20 +133,22 @@ def evaluate_verdict(review_task: Task, body: str | None) -> tuple[bool, str, li
             return bad("missing_evidence", "ambiguous review output: multiple verdict blocks")
         p = parse_json(blocks[0].strip() if blocks else body.strip())
         v = p if "verdict" in p else None
-    crit = ", ".join(c["id"] for c in review_task.needs.get("criteria") or ()) or "review"
+    crit = ", ".join(c["id"] for c in (review_task.needs.get("criteria") or () if review_task else ())) or "review"
     if not isinstance(v, Mapping):
         excerpt = " ".join((body or "").split())[:200]
         base = f"missing verdict for {crit}"
         return bad("missing_evidence", f"{base}: {excerpt}" if excerpt else f"{base} (empty review output)")
     if type(v.get("verdict")) is not str or v["verdict"] not in ("pass", "fail"):
         return bad("missing_evidence", f"invalid verdict {v.get('verdict')!r}")
-    raw = v.get("reasons")
+    raw = v.get("failed") if v["verdict"] == "fail" and "failed" in v else v.get("reasons")
     reasons = [s for r in raw if (s := text(r))] if isinstance(raw, list) else []
     if v["verdict"] == "fail":
         if not reasons:
-            return bad("failed", "review failed without reasons")
+            return bad("missing_evidence", "review failed without reasons")
         fails = [{"id": "review", "kind": "review", "status": "failed", "detail": r} for r in reasons]
         return False, "; ".join(reasons)[:500], fails
+    if "failed" in v and v["failed"] != []:
+        return bad("missing_evidence", f"pass verdict with failed reasons: {v['failed']!r}")
     if not isinstance(raw, list) or not raw or len(reasons) != len(raw) or not all(substantive(r) for r in reasons):
         detail = f"thin or missing reasons for {crit}: {raw!r}" if raw is not None else f"missing reasons for {crit}"
         return bad("missing_evidence", detail)
@@ -381,7 +387,8 @@ def sync_nodes(
         crit = [dict(c) for c in rev["criteria"]]
         lines = [f"- {c['id']}: {c['text']}" for c in crit]
         head = f"Review {item} against criteria:\n" + "\n".join(lines) if lines else f"Review {item} result and checks."
-        fmt = 'End with one ```json:ccu-verdict block: {"verdict": "pass"|"fail", "reasons": ["<concrete evidence>"]}.'
+        fmt = 'End with one ```json:ccu-verdict block: {"verdict": "pass"|"fail", "reasons": ["<passing evidence>"]}'
+        fmt += '; on fail also include "failed": ["<failed evidence>"].'
         rx = dict(node="review", criteria=crit, fp=rev["fp"]) | wlim | ({"ref": r} if (r := rev.get("ref")) else {})
         desired.append((f"{work.id}.review", rev["role"], f"{head}\n\n{fmt}", rev.get("repo"), rx))
 
