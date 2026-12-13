@@ -37,6 +37,7 @@ from cc_unichat.model import (
     State,
     Subject,
     Task,
+    Undo,
     Wait,
     until,
 )
@@ -367,7 +368,7 @@ async def test_a_change_pushes_exactly_once_and_an_idle_stream_sends_nothing(tmp
     assert first["view"]["queue"] == [] and first["history"] == []
     daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
     pushed = await frames(reader)
-    assert list(pushed["view"]["asks"]) == ["ask-1"] and pushed["moments"][0]["kind"] == "owner.said"
+    assert "view" not in pushed and pushed["refresh"] is True and pushed["moments"][0]["kind"] == "owner.said"
     daemon.submit("reacted", "C1/1.0", {"emoji": "eyes"})
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(frames(reader), 0.3)
@@ -570,8 +571,9 @@ async def test_a_slow_client_holds_one_pending_projection_that_carries_every_mom
     for n in range(3):
         daemon.submit("owner.said", f"C1/{n}.0", {"text": f"ask {n}", "channel": "C1"})
     [pending] = channel.streams.values()
-    assert pending["seq"] == 3 and list(pending["view"]["asks"]) == ["ask-1", "ask-2", "ask-3"]
+    assert pending["seq"] == 3 and pending["refresh"] is True
     pushed = await frames(reader)
+    assert "view" not in pushed and pushed["refresh"] is True
     assert [m["text"] for m in pushed["moments"]] == ["ask 0", "ask 1", "ask 2"]
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(frames(reader), 0.3)
@@ -3359,7 +3361,9 @@ async def test_late_undo_before_timer_callback_fires_deadline_first_and_keeps_an
 
 
 @pytest.mark.anyio
-async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(tmp_path: Path) -> None:
+async def test_stream_signals_refresh_without_per_event_projection_or_fingerprinting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     now = 1_700_000_000.0
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
     daemon.submit("owner.said", "C1/1.0", {"text": "first ask", "channel": "C1"})
@@ -3374,49 +3378,69 @@ async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(tmp_path
     ask2 = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", ask2, {"question": "route", "lane": "lane-b", "channel": "C1"})
 
+    assert not hasattr(web, "fingerprints") and not hasattr(web, "diff_view")
     channel = web.Web(daemon)
     server, reader, writer = await opened(channel)
+    port = server.sockets[0].getsockname()[1]
+
+    async def get_json(path: str, token: str | None = None) -> tuple[bytes, dict]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        hdr = "" if token is None else f"X-Ccu-Token: {token}\r\n"
+        w.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
+        raw = await r.read()
+        w.close()
+        head, _, payload = raw.partition(b"\r\n\r\n")
+        return head.split(b"\r\n")[0], json.loads(payload)
+
     try:
         first = await frames(reader)
         assert set(first["view"]) == set(web.project(daemon.state, now))
 
+        real_project, real_page = web.project, daemon.log.page
+        calls = {"project": 0, "history": 0}
+
+        def counted_project(*a: Any, **kw: Any) -> dict[str, Any]:
+            calls["project"] += 1
+            return real_project(*a, **kw)
+
+        def counted_page(*a: Any, **kw: Any) -> list[Event]:
+            calls["history"] += 1
+            return real_page(*a, **kw)
+
+        monkeypatch.setattr(web, "project", counted_project)
+        monkeypatch.setattr(daemon.log, "page", counted_page)
+
+        st_403, body_403 = await get_json("/api/view", token=None)
+        assert st_403 == b"HTTP/1.1 403 Forbidden" and body_403["error"] == web.FORBIDDEN
+
         daemon.submit("run.alive", r1, {"progress": "Read: cc_unichat/web.py"})
         second = await frames(reader)
-        unchanged = {
-            "nav",
-            "keys",
-            "band",
-            "queue",
-            "projects",
-            "priorities",
-            "lanes",
-            "decisions",
-            "changes",
-            "repos",
-            "cost",
-            "listed",
-            "zone",
-            "citations",
-            "links",
-        }
-        assert set(second["view"]).isdisjoint(unchanged)
-        assert list(second["view"]["runs"]) == [r1] and r2 not in second["view"]["runs"]
-        assert list(second["view"]["tasks"]) == [t1] and t2 not in second["view"]["tasks"]
-        assert "cost" not in second["view"].get("pages", {})
+        assert "view" not in second and second["refresh"] is True
+        assert calls == {"project": 0, "history": 0}
+
+        st_r1, row_r1 = await get_json(f"/api/item/{r1}", token=channel.token)
+        assert st_r1 == b"HTTP/1.1 200 OK" and row_r1["progress"] == "Read: cc_unichat/web.py"
+        assert calls == {"project": 0, "history": 0}
 
         daemon.submit("run.alive", r1, {"progress": "Edit: cc_unichat/web.py"})
         daemon.submit("run.alive", r2, {"progress": "Bash: git status"})
         merged = await frames(reader)
-        assert set(merged["view"]["runs"]) == {r1, r2}
-        assert set(merged["view"]["tasks"]) == {t1, t2}
-        assert set(merged["view"]).isdisjoint(unchanged)
+        assert "view" not in merged and merged["refresh"] is True
+        assert calls == {"project": 0, "history": 0}
 
         daemon.submit("say", ask2, {"doc": {"blocks": [{"kind": "text", "text": "done"}]}, "done": True})
         post = f"post-{daemon.state.seq}"
         daemon.submit("judge.answered", post, {"question": "post"})
         daemon.submit("post.published", post, {"ref": "C1/2.0", "drawn": "d"})
         closed = await frames(reader)
-        assert closed["view"]["asks"][ask2] is None and ask1 not in closed["view"]["asks"]
+        assert "view" not in closed and closed["refresh"] is True
+        assert calls == {"project": 0, "history": 0}
+
+        st_full, full_view = await get_json("/api/view", token=channel.token)
+        assert st_full == b"HTTP/1.1 200 OK"
+        assert ask1 in full_view["asks"] and ask2 not in full_view["asks"]
+        assert full_view == real_project(daemon.state, now)
+        assert calls == {"project": 1, "history": 0}
 
         site = (web.SITE / "app.js").read_text()
         plain = "function plainLabel" + site.split("function plainLabel", 1)[1].split("\nconst money", 1)[0]
@@ -3428,36 +3452,24 @@ async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(tmp_path
                 "const lastTaskProgress = new Map();",
                 plain,
                 body,
-                "const norm = (x) => Array.isArray(x) ? x.map(norm) : x && typeof x === 'object'"
-                " ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, norm(x[k])])) : x;",
-                "const { messages, full, r1, r2 } = JSON.parse(await Bun.stdin.text());",
-                "let cur = null;",
-                "for (const m of messages) cur = applyView('history' in m ? null : cur, m.view);",
-                "lastRunProgress.clear(); lastTaskProgress.clear();",
-                "const fresh = applyView(null, full);",
-                "console.log(JSON.stringify({ equal: JSON.stringify(norm(cur)) === JSON.stringify(norm(fresh)),"
-                " asks: Object.keys(cur.asks),"
+                "const { full, r1, r2 } = JSON.parse(await Bun.stdin.text());",
+                "const cur = humanizeView(full);",
+                "console.log(JSON.stringify({ asks: Object.keys(cur.asks),"
                 " r1: cur.runs.find((r) => r.id === r1).progress,"
                 " r2: cur.runs.find((r) => r.id === r2).progress }));",
             ]
         )
-        payload = {
-            "messages": [first, second, merged, closed],
-            "full": web.project(daemon.state, now),
-            "r1": r1,
-            "r2": r2,
-        }
         proc = subprocess.run(
-            ["bun", "-e", script], input=json.dumps(payload, default=sorted), text=True, capture_output=True, check=True
+            ["bun", "-e", script],
+            input=json.dumps({"full": full_view, "r1": r1, "r2": r2}, default=sorted),
+            text=True,
+            capture_output=True,
+            check=True,
         )
         got = json.loads(proc.stdout)
         asks = got.pop("asks")
         assert ask1 in asks and ask2 not in asks
-        assert got == {
-            "equal": True,
-            "r1": "Editing web.py",
-            "r2": "Inspecting changes",
-        }
+        assert got == {"r1": "Editing web.py", "r2": "Inspecting changes"}
     finally:
         writer.close()
         server.close()
@@ -3500,14 +3512,12 @@ async def test_stream_gzip_decodes_frame_by_frame(tmp_path: Path) -> None:
         assert "history" in frame1 and "nav" in frame1["view"]
 
         daemon.submit("owner.said", "C1/1.0", {"text": "first", "channel": "C1"})
-        ask1 = f"ask-{daemon.state.seq}"
         wire2, frame2 = await next_frame()
-        assert wire2 and "nav" not in frame2["view"] and list(frame2["view"]["asks"]) == [ask1]
+        assert wire2 and "view" not in frame2 and frame2["refresh"] is True and frame2["moments"][0]["text"] == "first"
 
         daemon.submit("owner.said", "C1/2.0", {"text": "second", "channel": "C1"})
-        ask2 = f"ask-{daemon.state.seq}"
         wire3, frame3 = await next_frame()
-        assert wire3 and "nav" not in frame3["view"] and list(frame3["view"]["asks"]) == [ask2]
+        assert wire3 and "view" not in frame3 and frame3["refresh"] is True and frame3["moments"][0]["text"] == "second"
     finally:
         writer.close()
         server.close()
@@ -5143,3 +5153,389 @@ def test_site_decision_labels_reuse_server_fields_and_preserve_older_inputs() ->
     assert "Answered 3:45 PM: Keep" in got["hostedLegacyAt"]
     assert "Closed 3:45 PM: Done elsewhere" in got["hostedClosed"]
     assert "Closed: Withdrawn." in got["rowClosed"]
+
+
+@pytest.mark.anyio
+async def test_synthetic_burst_with_and_without_stream_runs_zero_per_event_projections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_700_000_000.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "C1/1.0", {"text": "burst ask", "channel": "C1"})
+    ask1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask1, {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", ask1, {"brief": "burst task"})
+    t1 = next(t.id for t in daemon.state.of(Task))
+    r1 = next(r.id for r in daemon.state.live(Run) if r.about == t1)
+    jr = Run(id="run-judge-1", wait=Wait(deadline=now + 60), role="judge", about=ask1, lane="lane-a", started=now)
+    daemon.state = daemon.state.put(jr)
+    channel = web.Web(daemon)
+
+    real_project, real_page = web.project, daemon.log.page
+    calls = {"project": 0, "history": 0}
+
+    def counted_project(*a: Any, **kw: Any) -> dict[str, Any]:
+        calls["project"] += 1
+        return real_project(*a, **kw)
+
+    def counted_page(*a: Any, **kw: Any) -> list[Event]:
+        calls["history"] += 1
+        return real_page(*a, **kw)
+
+    monkeypatch.setattr(web, "project", counted_project)
+    monkeypatch.setattr(daemon.log, "page", counted_page)
+    assert not hasattr(web, "fingerprints") and not hasattr(web, "diff_view")
+
+    for i in range(60):
+        daemon.submit("run.alive", r1, {"progress": f"Read: file_{i}.py"})
+        daemon.submit("reacted", "C1/1.0", {"emoji": "eyes"})
+    assert calls == {"project": 0, "history": 0}
+
+    server, reader, writer = await opened(channel)
+    try:
+        first = await frames(reader)
+        assert "history" in first and "view" in first and calls["project"] == 1
+        calls["project"] = calls["history"] = 0
+
+        for i in range(60):
+            daemon.submit("run.alive", r1, {"progress": f"Edit: file_{i}.py", "dollars": 0.01 * (i + 1)})
+        [pending] = channel.streams.values()
+        assert pending["refresh"] is True and "view" not in pending
+        pushed = await frames(reader)
+        assert "view" not in pushed and pushed["refresh"] is True
+        assert calls == {"project": 0, "history": 0}
+
+        daemon.submit("run.alive", r1, {})
+        daemon.submit("run.alive", jr.id, {"progress": "deciding"})
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(frames(reader), 0.2)
+        assert calls == {"project": 0, "history": 0}
+
+        daemon.submit("run.alive", jr.id, {"dollars": 0.02})
+        paid = await frames(reader)
+        assert "view" not in paid and paid["refresh"] is True
+        assert calls == {"project": 0, "history": 0}
+
+        for i in range(20):
+            daemon.submit("owner.said", f"C1/b{i}.0", {"text": f"burst {i}", "channel": "C1"})
+        burst = await frames(reader)
+        assert "view" not in burst and burst["refresh"] is True and len(burst["moments"]) == 20
+        assert calls == {"project": 0, "history": 0}
+    finally:
+        writer.close()
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+
+@pytest.mark.anyio
+async def test_view_route_enforces_access_redaction_readiness_indirect_updates_and_no_history_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1_700_000_000.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "C1/1.0", {"text": "parent ask", "channel": "C1"})
+    ask1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask1, {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", ask1, {"brief": "work task"})
+    t1 = next(t.id for t in daemon.state.of(Task))
+    r1 = next(r.id for r in daemon.state.live(Run) if r.about == t1)
+    daemon.submit("decide", ask1, {"doc": QUESTION})
+    dec1 = f"dec-{daemon.state.seq}"
+    host_page = pages.Page(
+        id="page-host-1",
+        wait=None,
+        about=ask1,
+        lane="lane-a",
+        title="Decision deck",
+        blocks=[{"kind": "cards", "items": [dec1]}],
+        at=now[0],
+    )
+    daemon.state = daemon.state.put(host_page)
+    daemon.submit(
+        "run.ended",
+        r1,
+        {"outcome": "failed", "result": "ghp_1234567890abcdef https://x.test/f?token=SECRET123456"},
+    )
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def get_json(path: str, token: str | None) -> tuple[bytes, dict]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        hdr = "" if token is None else f"X-Ccu-Token: {token}\r\n"
+        w.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
+        raw = await r.read()
+        w.close()
+        head, _, payload = raw.partition(b"\r\n\r\n")
+        return head.split(b"\r\n")[0], json.loads(payload)
+
+    try:
+        daemon.ready = False
+        st_503, body_503 = await get_json("/api/view", channel.token)
+        assert st_503 == b"HTTP/1.1 503 Service Unavailable" and body_503 == {"error": web.STARTING}
+        daemon.ready = True
+
+        assert (await get_json("/api/view", None))[0] == b"HTTP/1.1 403 Forbidden"
+        assert (await get_json("/api/view", "wrong-token"))[0] == b"HTTP/1.1 403 Forbidden"
+
+        def fail_page(*a: Any, **kw: Any) -> Any:
+            raise AssertionError("/api/view must never scan history")
+
+        monkeypatch.setattr(daemon.log, "page", fail_page)
+        st_ok, full = await get_json("/api/view", channel.token)
+        assert st_ok == b"HTTP/1.1 200 OK" and "page-host-1" in full["pages"] and "cost" in full["pages"]
+        r1_row = next(r for r in full["runs"] if r["id"] == r1)
+        assert "ghp_1234567890abcdef" not in r1_row["result"] and "SECRET123456" not in r1_row["result"]
+        assert "…" in r1_row["result"] and "?token=…" in r1_row["result"]
+
+        # Indirect updates: wait.until blocking, Undo expiry, and Post.returned rejection
+        daemon.state = daemon.state.put(replace(daemon.state[t1], wait=until(dec1)))
+        _, blocked = await get_json("/api/view", channel.token)
+        assert blocked["queue"][0]["blocks"] >= 1 and any(u["id"] == t1 for u in blocked["queue"][0]["unlocks"])
+
+        daemon.submit("decision.answered", dec1, {"answer": "Yes", "source": "web"})
+        undo_id = next(u.id for u in daemon.state.of(Undo) if u.decision == dec1)
+        _, with_undo = await get_json("/api/view", channel.token)
+        assert with_undo["decisions"][dec1]["undo_until"] is not None
+        now[0] += 700.0
+        daemon.submit("deadline.fired", undo_id, {})
+        _, after_undo = await get_json("/api/view", channel.token)
+        assert after_undo["decisions"][dec1]["undo_until"] is None
+
+        daemon.submit("decide", ask1, {"doc": QUESTION})
+        dec2 = f"dec-{daemon.state.seq}"
+        dec2_post = next(p for p in daemon.state.of(Post) if p.about == dec2)
+        daemon.state = daemon.state.put(
+            replace(dec2_post, wait=None, ref=None, returned=("bad",)),
+            pages.Page(id=f"page-{dec2}", wait=None, about=dec2, lane="lane-a", title="Bad", blocks=[], at=now[0]),
+        )
+        _, after_rej = await get_json("/api/view", channel.token)
+        assert dec2 not in after_rej["decisions"] and f"page-{dec2}" not in after_rej["pages"]
+        assert dec2 not in ids(after_rej["queue"])
+    finally:
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+
+@pytest.mark.anyio
+async def test_site_refresh_coalesces_bursts_and_preserves_reconnect_cards_removals_resize_and_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1_700_000_000.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "C1/1.0", {"text": "first ask", "channel": "C1"})
+    ask1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask1, {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", ask1, {"brief": "first task"})
+    t1 = next(t.id for t in daemon.state.of(Task))
+    r1 = next(r.id for r in daemon.state.live(Run) if r.about == t1)
+    daemon.submit("decide", ask1, {"doc": QUESTION})
+    dec1 = f"dec-{daemon.state.seq}"
+    host_page = pages.Page(
+        id="page-host-1",
+        wait=None,
+        about=ask1,
+        lane="lane-a",
+        title="Decision deck",
+        blocks=[{"kind": "cards", "items": [dec1]}],
+        at=now[0],
+    )
+    daemon.state = daemon.state.put(host_page)
+    daemon.submit("owner.said", "C1/2.0", {"text": "second ask", "channel": "C1"})
+    ask2 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask2, {"question": "route", "lane": "lane-b", "channel": "C1"})
+    daemon.submit("task", ask2, {"brief": "second task"})
+    t2 = next(t.id for t in daemon.state.of(Task) if t.ask == ask2)
+
+    channel = web.Web(daemon)
+    server, reader, writer = await opened(channel)
+    port = server.sockets[0].getsockname()[1]
+
+    try:
+        initial = await frames(reader)
+        calls = {"project": 0, "history": 0}
+        real_project, real_page = web.project, daemon.log.page
+
+        def counted_project(*a: Any, **kw: Any) -> dict[str, Any]:
+            calls["project"] += 1
+            return real_project(*a, **kw)
+
+        def counted_page(*a: Any, **kw: Any) -> list[Event]:
+            calls["history"] += 1
+            return real_page(*a, **kw)
+
+        monkeypatch.setattr(web, "project", counted_project)
+        monkeypatch.setattr(daemon.log, "page", counted_page)
+
+        daemon.submit("run.alive", r1, {"progress": "Edit: cc_unichat/web.py", "dollars": 0.25})
+        ev_prog1 = await frames(reader)
+        daemon.submit("task", ask1, {"brief": "added task"})
+        t_new = next(t.id for t in daemon.state.of(Task) if t.brief == "added task")
+        r_new = next(r.id for r in daemon.state.live(Run) if r.about == t_new)
+        ev_new_task = await frames(reader)
+
+        daemon.submit("decision.answered", dec1, {"answer": "Yes", "source": "web"})
+        ev_ans = await frames(reader)
+        undo_id = next(u.id for u in daemon.state.of(Undo) if u.decision == dec1)
+        now[0] += 350.0
+        daemon.submit("run.alive", r1, {"progress": "Edit: cc_unichat/web.py"})
+        await frames(reader)
+        now[0] += 350.0
+        daemon.submit("deadline.fired", undo_id, {})
+        ev_undo_exp = await frames(reader)
+
+        daemon.submit("task.stopped", t2, {"why": "done", "source": "web"})
+        daemon.submit("say", ask2, {"doc": {"blocks": [{"kind": "text", "text": "all set"}]}, "done": True})
+        p2 = f"post-{daemon.state.seq}"
+        daemon.submit("judge.answered", p2, {"question": "post"})
+        daemon.submit("post.published", p2, {"ref": "C1/2.0", "drawn": "d"})
+        ev_close_ask2 = await frames(reader)
+        assert calls == {"project": 0, "history": 0}
+
+        site = (web.SITE / "app.js").read_text()
+        assert "window.__ccuReady" in site and "if (syncing) return false;" in site
+        assert "resizeSeq" in site and "mapResizeObserver" in site and "data-preserve" in site
+        assert "window.scrollY" in site and "window.scrollTo" in site
+        sync_block = "let syncEpoch" + site.split("let syncEpoch", 1)[1].split("\nconst stream =", 1)[0]
+        refresh_block = "async function refreshView" + sync_block.split("async function refreshView", 1)[1]
+        assert "setInterval" not in sync_block and "setTimeout" not in refresh_block
+        plain = "function plainLabel" + site.split("function plainLabel", 1)[1].split("\nconst money", 1)[0]
+        humanizers = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
+
+        script = "\n".join(
+            [
+                "const esc = (v) => String(v ?? '');",
+                "const lastRunProgress = new Map();",
+                "const lastTaskProgress = new Map();",
+                "const fetchedItems = new Map();",
+                "const receipts = new Map();",
+                "let warmed = true;",
+                "let view = null;",
+                "const render = () => {};",
+                "const reviewOpenItem = () => {};",
+                "const cfg = JSON.parse(await Bun.stdin.text());",
+                "const $ = () => ({ content: cfg.token });",
+                "const urls = [];",
+                "const origFetch = globalThis.fetch;",
+                "globalThis.fetch = async (url, init) => {",
+                "  urls.push(url);",
+                "  return origFetch(`http://127.0.0.1:${cfg.port}${url}`, init);",
+                "};",
+                plain,
+                humanizers,
+                sync_block,
+                "const settle = async () => { while (syncing) await Bun.sleep(5); };",
+                "view = humanizeView(cfg.initial.view);",
+                # 1. Refresh updates progress, hosted card decision, receipts, new task/run, Undo expiry, and removals
+                "const beforeDec = JSON.stringify(view.decisions[cfg.dec1]);",
+                "receipts.set(cfg.dec1, { pending: false, error: null, before: beforeDec });",
+                "fetchedItems.set('old-1', { kind: 'ask' });",
+                "needRefresh = true; await refreshView(); await settle();",
+                "const firstUrls = urls.slice();",
+                "const r1Prog = view.runs.find((r) => r.id === cfg.r1)?.progress;",
+                "const receiptCleared = !receipts.has(cfg.dec1);",
+                "const decAns = view.decisions[cfg.dec1]?.answer;",
+                "const hasNewTask = cfg.tNew in view.tasks && view.asks[cfg.ask1]?.tasks?.includes(cfg.tNew);",
+                "const hasNewRun = view.runs.some((r) => r.id === cfg.rNew);",
+                "const ask2Removed = !(cfg.ask2 in view.asks);",
+                "const t2Removed = !(cfg.t2 in view.tasks);",
+                "const undoAfterExp = view.decisions[cfg.dec1]?.undo_until;",
+                "const clearedFetched = fetchedItems.size === 0;",
+                # 2. Coalesced burst while fetch is in flight: max 1 concurrent call + 1 follow-up
+                "urls.length = 0; let inFlight = 0, maxInFlight = 0;",
+                "let releaseFirst; const firstGate = new Promise((r) => { releaseFirst = r; });",
+                "let gated = true;",
+                "const baseFetch = globalThis.fetch;",
+                "globalThis.fetch = async (url, init) => {",
+                "  inFlight++; if (inFlight > maxInFlight) maxInFlight = inFlight;",
+                "  try {",
+                "    if (gated) { gated = false; await firstGate; }",
+                "    return await baseFetch(url, init);",
+                "  } finally { inFlight--; }",
+                "};",
+                "needRefresh = true; const p1 = refreshView();",
+                "for (let i = 0; i < 10; i++) { needRefresh = true; refreshView(); }",
+                "const duringInFlight = inFlight;",
+                "releaseFirst(); await p1; await settle();",
+                "const burstCount = urls.length;",
+                # 3. Reconnect bumps syncEpoch, discards stale response, and runs post-reconnect refresh
+                "urls.length = 0; let releaseStale; const staleGate = new Promise((r) => { releaseStale = r; });",
+                "let firstCall = true;",
+                "globalThis.fetch = async (url, init) => {",
+                "  urls.push(url);",
+                "  if (firstCall) {",
+                "    firstCall = false;",
+                "    await staleGate;",
+                "    return new Response(JSON.stringify({ ...view, asks: {} }), { status: 200 });",
+                "  }",
+                "  return origFetch(`http://127.0.0.1:${cfg.port}${url}`, init);",
+                "};",
+                "needRefresh = true; const staleReq = refreshView();",
+                "syncEpoch++; needRefresh = false; fetchedItems.clear();",
+                "needRefresh = true; refreshView();",
+                "releaseStale(); await staleReq; await settle();",
+                "const staleDiscarded = cfg.ask1 in view.asks;",
+                "const postReconnectRan = urls.length === 2;",
+                # 4. Failed fetch retains needRefresh without tight-looping and recovers on next signal
+                "urls.length = 0; let failOnce = true;",
+                "globalThis.fetch = async (url, init) => {",
+                "  urls.push(url);",
+                "  if (failOnce) { failOnce = false; return new Response('{}', { status: 503 }); }",
+                "  return origFetch(`http://127.0.0.1:${cfg.port}${url}`, init);",
+                "};",
+                "needRefresh = true; await refreshView(); await settle();",
+                "const keptDirtyAfterErr = needRefresh && urls.length === 1;",
+                "await refreshView(); await settle();",
+                "const recoveredAfterErr = !needRefresh && urls.length === 2;",
+                "console.log(JSON.stringify({",
+                "  firstUrls, r1Prog, receiptCleared, decAns, hasNewTask, hasNewRun, ask2Removed, t2Removed,",
+                "  undoAfterExp, clearedFetched, maxInFlight, duringInFlight, burstCount,",
+                "  staleDiscarded, postReconnectRan, keptDirtyAfterErr, recoveredAfterErr,",
+                "}));",
+            ]
+        )
+        payload = {
+            "port": port,
+            "token": channel.token,
+            "initial": initial,
+            "ask1": ask1,
+            "ask2": ask2,
+            "t2": t2,
+            "r1": r1,
+            "dec1": dec1,
+            "tNew": t_new,
+            "rNew": r_new,
+            "events": [ev_prog1, ev_new_task, ev_ans, ev_undo_exp, ev_close_ask2],
+        }
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            ["bun", "-e", script],
+            input=json.dumps(payload, default=sorted),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        got = json.loads(proc.stdout)
+        assert got["firstUrls"] == ["/api/view"]
+        assert got["r1Prog"] == "Editing web.py"
+        assert got["receiptCleared"] and got["decAns"] == "Yes"
+        assert got["hasNewTask"] and got["hasNewRun"]
+        assert got["ask2Removed"] and got["t2Removed"]
+        assert got["undoAfterExp"] is None and got["clearedFetched"]
+        assert got["maxInFlight"] == 1 and got["duringInFlight"] == 1 and got["burstCount"] == 2
+        assert got["staleDiscarded"] and got["postReconnectRan"]
+        assert got["keptDirtyAfterErr"] and got["recoveredAfterErr"]
+        assert calls["history"] == 0 and calls["project"] == 5
+    finally:
+        writer.close()
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()

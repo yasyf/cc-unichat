@@ -310,83 +310,40 @@ function humanizePageRows(page) {
   }
 }
 
-const VIEW_MAPS = new Set(['pages', 'tasks', 'asks', 'decisions', 'changes', 'citations', 'links']);
-
-function humanizeRun(r) {
-  humanizeRow(r);
-  if (!r.live) return;
-  if (r.progress) lastRunProgress.set(r.id, r.progress);
-  else if (lastRunProgress.has(r.id)) r.progress = lastRunProgress.get(r.id);
-}
-
-function humanizeTask(t) {
-  humanizeRow(t);
-  if (!t.open) return;
-  if (t.progress) lastTaskProgress.set(t.id, t.progress);
-  else {
-    const fromRun = (t.runs ?? []).map((rid) => lastRunProgress.get(rid)).find(Boolean);
-    if (fromRun) { t.progress = fromRun; lastTaskProgress.set(t.id, fromRun); }
-    else if (lastTaskProgress.has(t.id)) t.progress = lastTaskProgress.get(t.id);
+function humanizeView(next) {
+  if (!next) return next;
+  const liveRuns = new Set();
+  for (const r of next.runs ?? []) {
+    humanizeRow(r);
+    if (r.live) {
+      liveRuns.add(r.id);
+      if (r.progress) lastRunProgress.set(r.id, r.progress);
+      else if (lastRunProgress.has(r.id)) r.progress = lastRunProgress.get(r.id);
+    }
   }
-}
-
-function applyView(current, patch) {
-  if (!patch) return current;
-  const next = current ? { ...current } : {};
-  if ('runs' in patch) {
-    if (Array.isArray(patch.runs)) {
-      for (const r of patch.runs) humanizeRun(r);
-      next.runs = patch.runs;
-    } else {
-      const seen = new Set();
-      const merged = [];
-      for (const r of current.runs) {
-        if (Object.hasOwn(patch.runs, r.id)) {
-          seen.add(r.id);
-          const u = patch.runs[r.id];
-          if (u !== null) { humanizeRun(u); merged.push(u); }
-        } else {
-          merged.push(r);
-        }
+  for (const id of [...lastRunProgress.keys()]) if (!liveRuns.has(id)) lastRunProgress.delete(id);
+  const openTasks = new Set();
+  for (const t of Object.values(next.tasks ?? {})) {
+    humanizeRow(t);
+    if (t.open) {
+      openTasks.add(t.id);
+      if (t.progress) lastTaskProgress.set(t.id, t.progress);
+      else {
+        const fromRun = (t.runs ?? []).map((rid) => lastRunProgress.get(rid)).find(Boolean);
+        if (fromRun) { t.progress = fromRun; lastTaskProgress.set(t.id, fromRun); }
+        else if (lastTaskProgress.has(t.id)) t.progress = lastTaskProgress.get(t.id);
       }
-      for (const [id, u] of Object.entries(patch.runs)) {
-        if (!seen.has(id) && u !== null) { humanizeRun(u); merged.push(u); }
-      }
-      next.runs = merged;
-    }
-    const liveRuns = new Set(next.runs.filter((r) => r.live).map((r) => r.id));
-    for (const id of [...lastRunProgress.keys()]) if (!liveRuns.has(id)) lastRunProgress.delete(id);
-  }
-  for (const key of VIEW_MAPS) {
-    if (!(key in patch)) continue;
-    const merged = current ? { ...current[key] } : {};
-    for (const [id, val] of Object.entries(patch[key])) {
-      if (val === null) { delete merged[id]; continue; }
-      if (key === 'tasks') humanizeTask(val);
-      else if (key === 'asks') humanizeRow(val);
-      else if (key === 'pages') humanizePageRows(val);
-      merged[id] = val;
-    }
-    next[key] = merged;
-    if (key === 'tasks') {
-      const openTasks = new Set(Object.values(next.tasks).filter((t) => t.open).map((t) => t.id));
-      for (const id of [...lastTaskProgress.keys()]) if (!openTasks.has(id)) lastTaskProgress.delete(id);
     }
   }
-  for (const [key, val] of Object.entries(patch)) {
-    if (key === 'runs' || VIEW_MAPS.has(key)) continue;
-    if (key === 'lanes') {
-      for (const l of val) {
-        if (l.name) l.name = plainLabel(l.name);
-        if (l.title) l.title = plainLabel(l.title);
-      }
-    } else if (key === 'priorities') {
-      for (const p of val) if (p.name) p.name = plainLabel(p.name);
-    } else if (key === 'listed') {
-      for (const p of val) if (p.title) p.title = plainLabel(p.title);
-    }
-    next[key] = val;
+  for (const id of [...lastTaskProgress.keys()]) if (!openTasks.has(id)) lastTaskProgress.delete(id);
+  for (const a of Object.values(next.asks ?? {})) humanizeRow(a);
+  for (const l of next.lanes ?? []) {
+    if (l.name) l.name = plainLabel(l.name);
+    if (l.title) l.title = plainLabel(l.title);
   }
+  for (const p of next.priorities ?? []) if (p.name) p.name = plainLabel(p.name);
+  for (const p of next.listed ?? []) if (p.title) p.title = plainLabel(p.title);
+  for (const p of Object.values(next.pages ?? {})) humanizePageRows(p);
   return next;
 }
 
@@ -3300,21 +3257,11 @@ async function earlier() {
   renderPage();
 }
 
-const stream = new EventSource('/stream');
-stream.addEventListener('open', () => { setConnection('<span class="connection-dot connected"></span>Connected'); });
-stream.addEventListener('error', () => { setConnection('<span class="connection-dot reconnecting"></span>Reconnecting'); });
-stream.addEventListener('message', (event) => {
-  const message = JSON.parse(event.data);
-  view = applyView('history' in message ? null : view, message.view);
-  if ('history' in message && !message.since) {
-    [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
-    historyRange = message.range ?? null;
-  }
-  moments = mergeMoments(moments, humanizeMoments([...(message.since ? message.history : []), ...(message.moments ?? [])]));
-  if (historyRange && !historyRange.complete && moments.length) {
-    const latest = Math.max(...moments.map((m) => m.at));
-    if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
-  }
+let syncEpoch = 0;
+let syncing = false;
+let needRefresh = false;
+
+function redrawView() {
   headingNameSet = null;
   for (const [id, receipt] of receipts) {
     if (!receipt.pending && !receipt.error && id in view.decisions && receipt.before !== JSON.stringify(view.decisions[id])) receipts.delete(id);
@@ -3324,8 +3271,58 @@ stream.addEventListener('message', (event) => {
     warmed = true;
     if ('requestIdleCallback' in window) requestIdleCallback(warm); else setTimeout(warm, 0);
   }
-  notify(message.news ?? []);
   reviewOpenItem();
+}
+
+async function refreshView() {
+  if (syncing || !needRefresh || !view) return;
+  syncing = true;
+  needRefresh = false;
+  const epoch = syncEpoch;
+  let ok = false;
+  try {
+    const res = await fetch('/api/view', { headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const fresh = await res.json();
+    if (epoch !== syncEpoch) return;
+    fetchedItems.clear();
+    view = humanizeView(fresh);
+    ok = true;
+    redrawView();
+  } catch {
+    if (epoch === syncEpoch) needRefresh = true;
+  } finally {
+    syncing = false;
+    if (needRefresh && (ok || epoch !== syncEpoch)) refreshView();
+  }
+}
+
+const stream = new EventSource('/stream');
+stream.addEventListener('open', () => { setConnection('<span class="connection-dot connected"></span>Connected'); });
+stream.addEventListener('error', () => { setConnection('<span class="connection-dot reconnecting"></span>Reconnecting'); });
+stream.addEventListener('message', (event) => {
+  const message = JSON.parse(event.data);
+  if ('history' in message) {
+    syncEpoch++;
+    needRefresh = false;
+    fetchedItems.clear();
+    view = humanizeView(message.view);
+    if (!message.since) {
+      [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
+      historyRange = message.range ?? null;
+    }
+  }
+  moments = mergeMoments(moments, humanizeMoments([...(message.since ? message.history : []), ...(message.moments ?? [])]));
+  if (historyRange && !historyRange.complete && moments.length) {
+    const latest = Math.max(...moments.map((m) => m.at));
+    if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
+  }
+  if ('history' in message || message.moments?.length) redrawView();
+  if (message.refresh) {
+    needRefresh = true;
+    refreshView();
+  }
+  notify(message.news ?? []);
 });
 if (!location.hash || location.hash === '#main') history.replaceState(null, '', '#/queue');
 let resizeSeq = 0;
@@ -3337,6 +3334,7 @@ window.__ccuReady = async (keep = false) => {
     return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
   };
   const settled = () => {
+    if (syncing) return false;
     const s = document.getElementById('screen');
     if (!s || s.querySelector('.loading-state') || document.fonts.status !== 'loaded') return false;
     return [...document.querySelectorAll('cc-page')].every((p) => {
