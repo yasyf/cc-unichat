@@ -137,6 +137,7 @@ An item is started once a run for it has been dispatched. First-generation items
 - A started item takes new `criteria`, `checks`, `verify` and `priority`, directly or through its kind. Its checks and review reopen and run against the new definition, finished items included.
 - A started item refuses a change to its `brief`, `worker`, `after` or any other field, and cannot be dropped. Add a new item for the changed work.
 - A change that would reopen an item is refused while an item after it is running.
+- A new item placed after an item that already failed is refused, since it would never run. Add the fix with no edge to the failed item, and point the unstarted items that waited on the failed one at the fix by replacing their `after`.
 
 ```text
 Error: drive preflight failed:
