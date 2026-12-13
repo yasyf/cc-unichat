@@ -14,6 +14,7 @@ Each fault below is a gap in the definition. Change the definition with `ccu dri
 | A pick that rests on the only option measured | Nothing requires a number that separates the options | Add that criterion to the kind and an experiment item for the missing measurement |
 | The human gets related questions one at a time | No item tests the sibling picks against each other | Add a fit check after the cluster and put the card drafts after it |
 | A stopped drive still costs money | The item that started the resource names no teardown | Give it a `teardown`. A started item's `teardown` cannot change, so decide this before the start |
+| An item and its replacements keep failing, each round for a new reason | Two of the kind's criteria cannot both be met by one result | Amend the kind: loosen or drop the one that matters less. A replacement item inherits the conflict |
 | A revision is refused with `(started)` | The change edits a started item's brief, worker or edges | Add a new item for the changed work; a started item takes only criteria, checks, verification and priority |
 
 <examples>
