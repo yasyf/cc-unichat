@@ -11,14 +11,13 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, drive, hosts, pages, picture, prcard, reduce, spend
+from . import changes, clock, context, curate, doc, drive, hosts, pages, picture, prcard, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
 from .run import PROGRESS, ask_facts
 
-Watcher = Callable[[State, State, Event], None]
 SLEPT, PUT_WAIT = 60.0, 25.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
@@ -58,6 +57,8 @@ def prepare(
             return f"{subject} is outside this run's lane"
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
+    if kind == "curated":
+        return data if (why := curate.refused(subjects, subject, data, strict=True)) is None else why
     if kind == "lane.asked":
         parent, target = data.get("parent"), subjects.get(subject)
         if parent is None and data.get("run"):
@@ -151,7 +152,6 @@ def mail(ev: Event) -> dict[str, str]:
 
 
 BLOCK = re.compile(r"^(?:[#>|]|```|<|[-*+] |\d+\. |---+)")
-PR_FIELDS = ("url", "title", "state")
 
 
 def lead_block(para: str) -> str:
@@ -172,11 +172,6 @@ def short_comment(text: str) -> str:
     return head
 
 
-def short_change(change: Change) -> dict[str, Any]:
-    prs, notes = [{k: pr[k] for k in PR_FIELDS} for pr in change.prs], [short_comment(c) for c in change.comments]
-    return asdict(change) | {"prs": prs, "comments": notes, "heard": len(change.heard)}
-
-
 class Daemon:
     def __init__(
         self,
@@ -193,7 +188,7 @@ class Daemon:
         self.timer: asyncio.TimerHandle | None = None
         self.running: set[asyncio.Task[None]] = set()
         self.follows: dict[str, asyncio.Task[None]] = {}
-        self.watchers: list[Watcher] = []
+        self.watchers: list[Callable[[State, State, Event], None]] = []
         self.drift = now() - time.monotonic()
 
     async def replay(self) -> State:
@@ -358,7 +353,9 @@ class Daemon:
                     blk = hosts.blocked_by(self.state, found) if found.open else {}
                     return asdict(found) | {"runs": runs, "generation": gen} | ({"blocked_by": blk} if blk else {})
                 if isinstance(found, Change) and not data.get("json"):
-                    return short_change(found)
+                    prs = [{k: pr[k] for k in ("url", "title", "state")} for pr in found.prs]
+                    notes = [short_comment(c) for c in found.comments]
+                    return asdict(found) | {"prs": prs, "comments": notes, "heard": len(found.heard)}
                 return asdict(found) | ask_facts(self.state, found)
             bare = spend.hosts if data.get("json") else lambda s, t: {"text": spend.live(s, t)}
             return {"unknown": subject} if subject else bare(self.state, self.now())
