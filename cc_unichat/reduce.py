@@ -543,10 +543,21 @@ def close_children(state: State, event: Event, task: Task, outcome: str, why: st
     return state, effects
 
 
+def pending_obsolete(work: Task, node: Task, *, final: bool) -> bool:
+    if (sp := work.needs.get("pending")) is None:
+        return False
+    want = {f"{work.id}.check.{c['id']}": c["fp"] for c in sp.get("checks", ())} | (
+        {f"{work.id}.review": rev["fp"]} if (rev := sp.get("review")) else {}
+    )
+    return node.id not in want or (final and node.needs.get("fp") != want[node.id])
+
+
 def rework_or_fail(state: State, event: Event, node: Task, reason: str, failures: list[dict[str, Any]]) -> Result:
     if not isinstance(work := state.subjects.get(node.needs.get("work") or ""), Task):
         return complete_task(state, event, node, "rejected", why=reason)
     reworks, cap = int(work.needs.get("reworks", 0)), int(work.needs.get("max_rework", 2))
+    if pending_obsolete(work, node, final=reworks >= cap):
+        return flush_pending(state, event, work)
     hist = [*(work.needs.get("history") or ()), {"round": reworks, "node": node.id, "failures": failures}]
     if reworks < cap:
         wn = {"reworks": reworks + 1, "failures": failures, "history": hist}
