@@ -181,6 +181,15 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
                     "run": last.id if last else None,
                     "result": last.result if last else src.why,
                 }
+                extra |= ({"repo": src.repo} if src.repo else {}) | ({"ref": r} if (r := src.needs.get("ref")) else {})
+                if chks := [
+                    {"id": c.needs.get("check_id", c.id), "outcome": c.outcome, "result": gate_result(state, c)}
+                    | ({"repo": c.repo} if c.repo else {})
+                    | ({"ref": r} if (r := c.needs.get("ref")) else {})
+                    for cid in src.needs.get("children") or ()
+                    if isinstance(c := state.subjects.get(cid), Task) and not c.open and c.needs.get("node") == "check"
+                ]:
+                    extra["checks"] = chks
                 if src.id != dep.id:
                     extra |= {"gate": dep.id, "gate_outcome": dep.outcome, "gate_result": gate_result(state, dep)}
                 rows.append(row | extra)
