@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -13,7 +14,7 @@ from cc_unichat import cli, drive, hosts, pages, run, spend
 from cc_unichat.daemon import Daemon, refusal
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import Ask, Decision, Effect, Event, Run, State, Task, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Run, State, Task, until
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_reduce import ASKED, Story
 
@@ -524,7 +525,14 @@ async def test_unchecked_criterion_defaults_to_isolated_reviewer_and_prevents_se
     assert env.get("CLAUDECODE") is None
     assert env.get("SYNTH_KEEP") == "ok"
 
-    story("run.ended", rev_run, outcome="ok", result="Looks good to me!")
+    eff_thin = story("run.ended", rev_run, outcome="ok", result="Looks good to me!")
+    assert story.state[w_id].open and story.state[w_id].needs["reworks"] == 1
+    assert story.state[rev_id].open and story.state[rev_id].wait == until(w_id) and story.state[down_id].open
+    assert [e.data["about"] for e in eff_thin if e.kind == "run.start"] == [w_id]
+    assert "Looks good to me!" in story.state[w_id].needs["failures"][0]["detail"]
+    for _ in range(2):
+        story("run.ended", live_run(story.state, w_id), outcome="ok", result=forged)
+        story("run.ended", live_run(story.state, rev_id), outcome="ok", result="Looks good to me!")
     assert story.state[rev_id].outcome == "rejected" and story.state[down_id].open
     assert hosts.blocked_by(story.state, story.state[down_id]) == {rev_id: "rejected"}
 
@@ -1263,7 +1271,8 @@ def test_revise_edge_cases_teardown_cycles_limits_role_verify_block_successors_a
 
     story("run.ended", live_run(story.state, adv), outcome="ok", result="built")
     eff_adv = story("run.ended", live_run(story.state, adv_c), outcome="failed", result="minor warning")
-    assert story.state[adv_c].outcome == "ok" and story.state[adv_c].needs["advised"]
+    assert story.state[adv_c].outcome == "advised" and story.state[adv_c].needs["advised"]
+    assert story.state[adv_c].why == "minor warning"
     assert any(e.kind == "run.start" and e.data["about"] == adv_r for e in eff_adv)
     verdict = {"passed": True, "summary": "advisory warning acceptable"}
     eff_aa = story("run.ended", live_run(story.state, adv_r), outcome="ok", verdict=verdict)
@@ -2981,3 +2990,665 @@ def test_legacy_raw_drive_events_and_non_drive_rules_replay_and_rebuild_cleanly(
     assert [r.id for r in rebuilt.of(Run) if r.about == w_id] == [w_run]
     assert rebuilt[down_id].after == (c_id, extra_id) and rebuilt[down_id].priority == 3
     log.db.close()
+
+
+def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    Log(tmp_path / "log.db").db.close()
+    defn = {
+        "deliverable": "Multi-check item returned to worker on crashed or thin review",
+        "items": [
+            {
+                "id": "impl",
+                "worker": "builder",
+                "brief": "Build feature",
+                "criteria": [
+                    {"text": "Lint clean", "check": "lint"},
+                    {"text": "Tests green", "check": "unit"},
+                    {"text": "Measured p99 reported"},
+                ],
+                "checks": [
+                    {"id": "lint", "command": "ruff check cc_unichat"},
+                    {"id": "unit", "command": "pytest -q tests/unit"},
+                ],
+                "max_rework": 2,
+                "resources": ["sandbox-vm"],
+                "teardown": "td",
+            },
+            {"id": "ship", "worker": "rote", "brief": "Ship verified build", "after": ["impl"]},
+            {"id": "td", "worker": "operator", "brief": "Destroy sandbox", "after": ["ship"]},
+        ],
+    }
+    story = setup_lane_story()
+    story("drive.started", "lane-a", drive=defn)
+    s = story.state.seq
+    w, c1, c2, rev, ship, td = (
+        f"task-{s}.impl",
+        f"task-{s}.impl.check.lint",
+        f"task-{s}.impl.check.unit",
+        f"task-{s}.impl.review",
+        f"task-{s}.ship",
+        f"task-{s}.td",
+    )
+    assert story.state[rev].role == "review"
+    assert "verifier" not in hosts.PROFILES["role"] and "review" in hosts.PROFILES["role"]
+
+    # Round 0: work + both checks pass, then review crashes -> reopens work AND both checks + review, starts ONLY work.
+    story("run.ended", live_run(story.state, w), outcome="ok", result="artifact v0")
+    story("run.ended", live_run(story.state, c1), outcome="ok", result="lint v0 ok")
+    story("run.ended", live_run(story.state, c2), outcome="ok", result="unit v0 ok")
+    eff_crash = story("run.ended", live_run(story.state, rev), outcome="failed", result="provider 503")
+    assert [e.data["about"] for e in eff_crash if e.kind == "run.start"] == [w]
+    assert story.state[w].open and story.state[w].needs["reworks"] == 1
+    assert story.state[c1].open and story.state[c1].wait == until(w)
+    assert story.state[c2].open and story.state[c2].wait == until(c1)
+    assert story.state[rev].open and story.state[rev].wait == until(c2)
+    assert not any(r.about in (ship, td) for r in story.state.of(Run))
+
+    w_r1 = live_run(story.state, w)
+    p_r1 = json.loads(run.prompt(story.state, {"run": w_r1, "about": w, "role": "builder"}).decode())["projection"]
+    assert p_r1["rework"]["round"] == 1 and p_r1["rework"]["max_rework"] == 2
+    assert p_r1["rework"]["failures"] == [
+        {"id": "review", "kind": "review", "status": "error", "detail": "review failed: provider 503"}
+    ]
+    assert len(p_r1["rework"]["history"]) == 1 and p_r1["rework"]["history"][0]["round"] == 0
+
+    # Round 1: new work checked in order (lint -> unit), then thin plain-text review returns to worker again.
+    eff_w1 = story("run.ended", w_r1, outcome="ok", result="artifact v1")
+    assert [e.data["about"] for e in eff_w1 if e.kind == "run.start"] == [c1]
+    eff_c1 = story("run.ended", live_run(story.state, c1), outcome="ok", result="lint v1 ok")
+    assert [e.data["about"] for e in eff_c1 if e.kind == "run.start"] == [c2]
+    eff_c2 = story("run.ended", live_run(story.state, c2), outcome="ok", result="unit v1 ok")
+    assert [e.data["about"] for e in eff_c2 if e.kind == "run.start"] == [rev]
+    v_in1 = json.loads(
+        run.prompt(story.state, {"run": live_run(story.state, rev), "about": rev, "role": "review"}).decode()
+    )
+    assert v_in1["artifact"] == "artifact v1"
+    assert v_in1["checks"] == [
+        {"id": "lint", "outcome": "ok", "result": "lint v1 ok"},
+        {"id": "unit", "outcome": "ok", "result": "unit v1 ok"},
+    ]
+
+    eff_thin = story("run.ended", live_run(story.state, rev), outcome="ok", result="Looks good to me!")
+    assert [e.data["about"] for e in eff_thin if e.kind == "run.start"] == [w]
+    assert story.state[w].open and story.state[w].needs["reworks"] == 2
+    assert story.state[c1].open and story.state[c2].open and story.state[rev].open
+    w_r2 = live_run(story.state, w)
+    p_r2 = json.loads(run.prompt(story.state, {"run": w_r2, "about": w, "role": "builder"}).decode())["projection"]
+    assert p_r2["rework"]["failures"][0]["status"] == "missing_evidence"
+    assert "c3" in p_r2["rework"]["failures"][0]["detail"]
+    assert "Looks good to me!" in p_r2["rework"]["failures"][0]["detail"]
+    assert len(p_r2["rework"]["history"]) == 2
+
+    # Round 2: work + fresh checks + valid review verdict approves item and launches ship with v2 artifact.
+    story("run.ended", w_r2, outcome="ok", result="artifact v2 p99=9ms")
+    story("run.ended", live_run(story.state, c1), outcome="ok", result="lint v2 ok")
+    story("run.ended", live_run(story.state, c2), outcome="ok", result="unit v2 ok")
+    v_in2 = json.loads(
+        run.prompt(story.state, {"run": live_run(story.state, rev), "about": rev, "role": "review"}).decode()
+    )
+    assert v_in2["artifact"] == "artifact v2 p99=9ms"
+    assert [c["result"] for c in v_in2["checks"]] == ["lint v2 ok", "unit v2 ok"]
+    eff_pass = story(
+        "run.ended", live_run(story.state, rev), outcome="ok", result=_verdict(True, "c3", "measured p99=9ms verified")
+    )
+    assert story.state[rev].outcome == "ok" and story.state[rev].needs["verdict"] == "review passed"
+    assert [e.data["about"] for e in eff_pass if e.kind == "run.start"] == [ship]
+    ev_ship = hosts.dep_evidence(story.state, story.state[ship])
+    assert ev_ship[0]["result"] == "artifact v2 p99=9ms" and ev_ship[0]["gate_outcome"] == "ok"
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+    # 2nd check failing also reopens 1st check so new work is checked from c1, not c2 concurrently with work.
+    s_chk = setup_lane_story()
+    s_chk("drive.started", "lane-a", drive=defn)
+    sc = s_chk.state.seq
+    cw, cc1, cc2, crev = (
+        f"task-{sc}.impl",
+        f"task-{sc}.impl.check.lint",
+        f"task-{sc}.impl.check.unit",
+        f"task-{sc}.impl.review",
+    )
+    s_chk("run.ended", live_run(s_chk.state, cw), outcome="ok", result="v0")
+    s_chk("run.ended", live_run(s_chk.state, cc1), outcome="ok", result="lint ok")
+    eff_c2f = s_chk("run.ended", live_run(s_chk.state, cc2), outcome="failed", result="unit failed")
+    assert [e.data["about"] for e in eff_c2f if e.kind == "run.start"] == [cw]
+    assert s_chk.state[cc1].open and s_chk.state[cc1].wait == until(cw)
+    assert s_chk.state[cc2].open and s_chk.state[cc2].wait == until(cc1)
+    assert s_chk.state[crev].open and s_chk.state[crev].wait == until(cc2)
+    assert dangling(s_chk.state) == [] and stalled(s_chk.state) == []
+
+    # Lost/unstarted review retries once without burning rework, then 2nd loss returns to worker; stopped never reworks.
+    s_lost = setup_lane_story()
+    s_lost(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Lost and stopped review handling",
+            "items": [
+                {"id": "a", "worker": "builder", "brief": "A", "criteria": [{"text": "Solid"}], "max_rework": 1},
+                {"id": "b", "worker": "builder", "brief": "B", "criteria": [{"text": "Solid"}], "max_rework": 1},
+            ],
+        },
+    )
+    sl = s_lost.state.seq
+    aw, ar, bw, br = f"task-{sl}.a", f"task-{sl}.a.review", f"task-{sl}.b", f"task-{sl}.b.review"
+    s_lost("run.ended", live_run(s_lost.state, aw), outcome="ok", result="a0")
+    eff_l1 = s_lost("run.ended", live_run(s_lost.state, ar), outcome="lost", result="lost: no heartbeat")
+    assert [e.data["about"] for e in eff_l1 if e.kind == "run.start"] == [ar]
+    assert not s_lost.state[aw].open and s_lost.state[aw].needs["reworks"] == 0
+    eff_l2 = s_lost("run.ended", live_run(s_lost.state, ar), outcome="lost", result="lost: no heartbeat")
+    assert [e.data["about"] for e in eff_l2 if e.kind == "run.start" and e.data["lane"] == "lane-a"] == [aw]
+    assert s_lost.state[aw].open and s_lost.state[aw].needs["reworks"] == 1
+    assert s_lost.state[aw].needs["failures"][0]["detail"] == "review lost: no heartbeat"
+    # Round 1 fence resets lost/unstarted retry budget so 1st round-1 loss or unstarted retries review once.
+    s_lost("run.ended", live_run(s_lost.state, aw), outcome="ok", result="a1")
+    eff_r1_l1 = s_lost("run.ended", live_run(s_lost.state, ar), outcome="lost", result="lost: transient")
+    assert [e.data["about"] for e in eff_r1_l1 if e.kind == "run.start" and e.data["lane"] == "lane-a"] == [ar]
+    eff_r1_u1 = s_lost("run.ended", live_run(s_lost.state, ar), outcome="unstarted", result="unstarted: spawn error")
+    assert [e.data["about"] for e in eff_r1_u1 if e.kind == "run.start" and e.data["lane"] == "lane-a"] == [ar]
+    eff_r1_u2 = s_lost("run.ended", live_run(s_lost.state, ar), outcome="unstarted", result="unstarted: spawn error")
+    assert s_lost.state[ar].outcome == "rejected" and "review unstarted: spawn error" in (s_lost.state[ar].why or "")
+    assert not any(e.data["about"] == aw for e in eff_r1_u2 if e.kind == "run.start")
+    # Explicitly stopped review never reworks worker.
+    s_lost("run.ended", live_run(s_lost.state, bw), outcome="ok", result="b0")
+    br_run = live_run(s_lost.state, br)
+    s_lost("task.stopped", br, why="operator paused review")
+    s_lost("run.ended", br_run, outcome="stopped", result="stopped: operator paused review")
+    assert not s_lost.state[bw].open and s_lost.state[bw].needs["reworks"] == 0
+    assert s_lost.state[br].outcome == "stopped"
+    assert dangling(s_lost.state) == [] and stalled(s_lost.state) == []
+
+    # Role mismatch on review returns actionable failure to worker without approving.
+    s_role = setup_lane_story()
+    s_role(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Role mismatch review",
+            "items": [{"id": "m", "worker": "builder", "brief": "M", "criteria": [{"text": "Good"}], "max_rework": 1}],
+        },
+    )
+    sm = s_role.state.seq
+    mw, mr = f"task-{sm}.m", f"task-{sm}.m.review"
+    s_role("run.ended", live_run(s_role.state, mw), outcome="ok", result="m0")
+    mr_run = live_run(s_role.state, mr)
+    s_role.state = s_role.state.put(replace(s_role.state[mr_run], role="builder"))
+    eff_mm = s_role("run.ended", mr_run, outcome="ok", result=_verdict(True))
+    assert [e.data["about"] for e in eff_mm if e.kind == "run.start"] == [mw]
+    assert s_role.state[mw].open and s_role.state[mw].needs["reworks"] == 1
+    assert "ran as builder, expected review" in s_role.state[mw].needs["failures"][0]["detail"]
+
+
+@pytest.mark.parametrize(
+    ("crit", "data", "body", "expected_substr"),
+    [
+        ([{"id": "c1", "text": "x"}], {}, "Looks good to me!", "Looks good to me!"),
+        ([{"id": "c1", "text": "x"}], {}, "", "empty review output"),
+        ([{"id": "c1", "text": "x"}], {}, None, "empty review output"),
+        ([{"id": "c1", "text": "x"}], {}, "```json:ccu-verdict\n{broken\n```", "missing verdict for c1"),
+        (
+            [{"id": "c1", "text": "x"}],
+            {},
+            f"{_verdict(True, 'c1', 'first block fake')}\n{_verdict(False, 'c1', 'second block real')}",
+            "multiple verdict blocks",
+        ),
+        (
+            [{"id": "c1", "text": "x"}],
+            {},
+            json.dumps({"criteria": {"c1": {"passed": True, "evidence": "measured 11ms p99"}}}),
+            "missing boolean passed",
+        ),
+        (
+            [{"id": "c1", "text": "x"}],
+            {},
+            json.dumps({"passed": "true", "criteria": {"c1": {"passed": True, "evidence": "measured 11ms p99"}}}),
+            "missing boolean passed",
+        ),
+        (
+            [{"id": "c1", "text": "x"}],
+            {},
+            json.dumps({"passed": 1, "criteria": {"c1": {"passed": True, "evidence": "measured 11ms p99"}}}),
+            "missing boolean passed",
+        ),
+        (
+            [{"id": "c1", "text": "x"}],
+            {},
+            json.dumps({"passed": True, "criteria": "not-an-object"}),
+            "verdict criteria must be an object",
+        ),
+        (
+            [{"id": "c1", "text": "x"}, {"id": "c2", "text": "y"}],
+            {},
+            json.dumps({"passed": True, "criteria": {"c1": {"passed": True, "evidence": "measured 11ms p99"}}}),
+            "missing verdict for c2",
+        ),
+        (
+            [{"id": "c1", "text": "x"}],
+            {},
+            json.dumps({"passed": True, "criteria": {"c1": {"passed": True, "evidence": "ok"}}}),
+            "thin evidence for c1: ok",
+        ),
+        (
+            [{"id": "c1", "text": "x"}],
+            {},
+            json.dumps({"passed": True, "criteria": {"c1": {"passed": True, "evidence": "- -"}}}),
+            "thin evidence for c1: - -",
+        ),
+        (
+            [{"id": "c1", "text": "x"}],
+            {},
+            json.dumps({"passed": True, "criteria": {"c1": {"passed": True, "evidence": ["two", "words"]}}}),
+            "missing evidence for c1",
+        ),
+        (
+            [{"id": "c1", "text": "x"}],
+            {},
+            json.dumps(
+                {
+                    "passed": True,
+                    "criteria": {
+                        "c1": {"passed": True, "evidence": "measured 11ms p99"},
+                        "extra": {"passed": False, "evidence": "race bug found"},
+                    },
+                }
+            ),
+            "race bug found",
+        ),
+        (
+            [{"id": "c1", "text": "x"}],
+            {},
+            json.dumps(
+                {
+                    "passed": False,
+                    "summary": "unsafe rollback",
+                    "criteria": {"c1": {"passed": True, "evidence": "measured 11ms p99"}},
+                }
+            ),
+            "unsafe rollback",
+        ),
+        ([], {}, json.dumps({"passed": True}), "missing evidence for review"),
+        ([], {}, json.dumps({"passed": True, "summary": "lgtm"}), "thin evidence for review: lgtm"),
+        ([], {}, json.dumps({"passed": True, "summary": "--- ---"}), "thin evidence for review: --- ---"),
+        (
+            [],
+            {},
+            json.dumps(
+                {
+                    "passed": True,
+                    "summary": "looks fine overall",
+                    "criteria": {"c1": {"passed": False, "evidence": "race bug"}},
+                }
+            ),
+            "race bug",
+        ),
+        (
+            [],
+            {},
+            json.dumps({"passed": True, "criteria": {"c1": {"passed": True, "evidence": "ok"}}}),
+            "thin evidence for c1: ok",
+        ),
+        ([{"id": "c1", "text": "x"}], {"verdict": "not-a-dict"}, _verdict(True), "missing verdict for c1"),
+        (
+            [{"id": "c1", "text": "x"}],
+            {},
+            json.dumps({"passed": False, "criteria": {"c1": {"passed": False, "evidence": ""}}}),
+            "review rejected without evidence",
+        ),
+    ],
+)
+def test_thin_malformed_and_contradictory_review_verdicts_never_pass(
+    crit: list[dict[str, str]], data: dict[str, Any], body: str | None, expected_substr: str
+) -> None:
+    review_task = Task(
+        id="task-1.x.review",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="Review x",
+        role="review",
+        needs={"node": "review", "criteria": crit},
+    )
+    ok, summary, fails = drive.evaluate_verdict(review_task, data, body)
+    assert ok is False and fails and expected_substr in summary
+
+    # Verify verify-only structured criteria verdict with substantive evidence still passes.
+    empty_crit = replace(review_task, needs={"node": "review", "criteria": []})
+    ok_c, sum_c, fails_c = drive.evaluate_verdict(
+        empty_crit,
+        {},
+        json.dumps({"passed": True, "criteria": {"review": {"passed": True, "evidence": "verified checks and diff"}}}),
+    )
+    assert ok_c is True and sum_c == "review passed" and fails_c == []
+
+
+def test_review_rework_exhaustion_and_explicit_advisory_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    Log(tmp_path / "log.db").db.close()
+
+    # 1. Blocking exhaustion (block_successors=True): rejects after max_rework, triggers teardown, blocks successor.
+    s_blk = setup_lane_story()
+    s_blk(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Blocking review exhaustion",
+            "items": [
+                {
+                    "id": "exp",
+                    "worker": "builder",
+                    "brief": "Run experiment",
+                    "criteria": [{"text": "Measured p99"}],
+                    "max_rework": 1,
+                    "resources": ["vm"],
+                    "teardown": "td",
+                },
+                {"id": "after_exp", "worker": "research", "brief": "Use result", "after": ["exp"]},
+                {"id": "td", "worker": "operator", "brief": "Clean vm", "after": ["after_exp"]},
+            ],
+        },
+    )
+    sb = s_blk.state.seq
+    ew, er, ea, etd = f"task-{sb}.exp", f"task-{sb}.exp.review", f"task-{sb}.after_exp", f"task-{sb}.td"
+    s_blk("run.ended", live_run(s_blk.state, ew), outcome="ok", result="v0")
+    s_blk("run.ended", live_run(s_blk.state, er), outcome="failed", result="crash 0")
+    assert s_blk.state[ew].open and not any(r.about in (ea, etd) for r in s_blk.state.of(Run))
+    s_blk("run.ended", live_run(s_blk.state, ew), outcome="ok", result="v1")
+    er_r1 = live_run(s_blk.state, er)
+    eff_ex = s_blk("run.ended", er_r1, outcome="ok", result="Looks good!")
+    assert s_blk.state[er].outcome == "rejected" and "verdict" not in s_blk.state[er].needs
+    assert "Looks good!" in (s_blk.state[er].why or "")
+    assert len(s_blk.state[ew].needs["history"]) == 2
+    assert any(e.kind == "run.start" and e.data["about"] == etd for e in eff_ex)
+    assert not any(e.kind == "run.start" and e.data["about"] == ea for e in eff_ex)
+    assert hosts.blocked_by(s_blk.state, s_blk.state[ea]) == {er: "rejected"}
+    assert s_blk.state["lane-a"].run is not None
+    ret_rej = run.returned(s_blk.state, Event(s_blk.state.seq, 1.0, "run.ended", er_r1, {"outcome": "ok"}))
+    assert ret_rej["outcome"] == "rejected" and "work" not in ret_rej and "Looks good!" in ret_rej["why"]
+    assert dangling(s_blk.state) == [] and stalled(s_blk.state) == []
+
+    # 2. Explicit advisory (block_successors=False): reworks up to max_rework first, then completes as "advised"
+    # (never "ok", never grants approval), unblocking downstream with gate_outcome="advised" and actionable reason.
+    s_adv = setup_lane_story()
+    s_adv(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Advisory rework then nonblocking advised outcome",
+            "items": [
+                {
+                    "id": "adv",
+                    "worker": "builder",
+                    "brief": "Advisory item",
+                    "criteria": [{"text": "Lint", "check": "c1"}, {"text": "Concise"}],
+                    "checks": [{"id": "c1", "command": "ruff check"}],
+                    "max_rework": 1,
+                    "block_successors": False,
+                },
+                {"id": "down", "worker": "find", "brief": "Downstream of advisory", "after": ["adv"]},
+                {
+                    "id": "leaf",
+                    "worker": "builder",
+                    "brief": "Advisory leaf with max_rework 0",
+                    "criteria": [{"text": "Solid"}],
+                    "max_rework": 0,
+                    "block_successors": False,
+                },
+            ],
+        },
+    )
+    sa = s_adv.state.seq
+    aw, ac, ar, adown = (
+        f"task-{sa}.adv",
+        f"task-{sa}.adv.check.c1",
+        f"task-{sa}.adv.review",
+        f"task-{sa}.down",
+    )
+    lw, lr = f"task-{sa}.leaf", f"task-{sa}.leaf.review"
+
+    # Round 0: adv review crashes -> still reworks first because max_rework=1!
+    s_adv("run.ended", live_run(s_adv.state, aw), outcome="ok", result="adv v0")
+    s_adv("run.ended", live_run(s_adv.state, ac), outcome="ok", result="lint v0 ok")
+    eff_ar0 = s_adv("run.ended", live_run(s_adv.state, ar), outcome="failed", result="timeout 0")
+    assert [e.data["about"] for e in eff_ar0 if e.kind == "run.start"] == [aw]
+    assert s_adv.state[aw].open and s_adv.state[aw].needs["reworks"] == 1
+    assert not any(r.about == adown for r in s_adv.state.of(Run))
+
+    # Round 1: adv check fails (exhausted!) -> advised (not ok), review starts and sees check outcome="advised".
+    s_adv("run.ended", live_run(s_adv.state, aw), outcome="ok", result="adv v1")
+    eff_ac1 = s_adv("run.ended", live_run(s_adv.state, ac), outcome="failed", result="E501 line length")
+    assert s_adv.state[ac].outcome == "advised" and s_adv.state[ac].why == "E501 line length"
+    assert [e.data["about"] for e in eff_ac1 if e.kind == "run.start"] == [ar]
+    v_adv = json.loads(
+        run.prompt(s_adv.state, {"run": live_run(s_adv.state, ar), "about": ar, "role": "review"}).decode()
+    )
+    assert v_adv["checks"] == [{"id": "c1", "outcome": "advised", "result": "E501 line length"}]
+
+    # Round 1: adv review returns thin output (exhausted!) -> advised (NEVER ok!), down starts with advised evidence.
+    ar_r1 = live_run(s_adv.state, ar)
+    eff_ar1 = s_adv("run.ended", ar_r1, outcome="ok", result="Looks good to me!")
+    assert s_adv.state[ar].outcome == "advised" and "verdict" not in s_adv.state[ar].needs
+    assert s_adv.state[ar].needs["advised"][0]["status"] == "missing_evidence"
+    assert "Looks good to me!" in (s_adv.state[ar].why or "")
+    assert [e.data["about"] for e in eff_ar1 if e.kind == "run.start"] == [adown]
+    assert len(s_adv.state[aw].needs["history"]) == 3
+    ev_down = hosts.dep_evidence(s_adv.state, s_adv.state[adown])
+    assert ev_down[0]["result"] == "adv v1"
+    assert ev_down[0]["gate"] == ar and ev_down[0]["gate_outcome"] == "advised"
+    assert "missing verdict for c2" in ev_down[0]["gate_result"]
+
+    # Advisory leaf (no downstream, max_rework=0) wakes coordinator with outcome="advised" and NO verified work doc.
+    s_adv("run.ended", live_run(s_adv.state, lw), outcome="ok", result="leaf v0")
+    lr_run = live_run(s_adv.state, lr)
+    s_adv("run.ended", lr_run, outcome="failed", result="reviewer crashed")
+    assert s_adv.state[lr].outcome == "advised" and "verdict" not in s_adv.state[lr].needs
+    assert s_adv.state["lane-a"].run is not None
+    ret_adv = run.returned(s_adv.state, Event(s_adv.state.seq, 1.0, "run.ended", lr_run, {"outcome": "failed"}))
+    assert ret_adv["outcome"] == "advised" and "work" not in ret_adv and "reviewer crashed" in ret_adv["why"]
+    assert dangling(s_adv.state) == [] and stalled(s_adv.state) == []
+
+
+@pytest.mark.anyio
+async def test_review_rework_replay_rebuild_no_stale_approval_or_duplicate_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    db = tmp_path / "review_replay.db"
+    daemon = Daemon(Log(db), execs, now=lambda: 100.0)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        pre_rows = daemon.log.db.execute("select id, kind, data from subjects").fetchall()
+        pre_meta = daemon.log.db.execute("select key, value from state").fetchall()
+
+        st = daemon.answer(
+            {
+                "kind": "drive.started",
+                "subject": "lane-a",
+                "data": {
+                    "drive": {
+                        "deliverable": "Replay-safe review rework",
+                        "items": [
+                            {
+                                "id": "work",
+                                "worker": "builder",
+                                "brief": "Implement and measure",
+                                "criteria": [
+                                    {"text": "Lint", "check": "lint"},
+                                    {"text": "Evidence present"},
+                                ],
+                                "checks": [{"id": "lint", "command": "ruff check"}],
+                                "max_rework": 2,
+                            },
+                            {"id": "down", "worker": "rote", "brief": "Use verified work", "after": ["work"]},
+                            {
+                                "id": "revisable",
+                                "worker": "builder",
+                                "brief": "Approved then revised",
+                                "criteria": [{"text": "V1 check"}],
+                                "max_rework": 0,
+                                "block_successors": False,
+                            },
+                        ],
+                    }
+                },
+            }
+        )
+        ask_id = st["ask"]
+        w, c1, rev, down = (
+            st["tasks"]["work"],
+            f"{st['tasks']['work']}.check.lint",
+            f"{st['tasks']['work']}.review",
+            st["tasks"]["down"],
+        )
+        rv_w, rv_r = st["tasks"]["revisable"], f"{st['tasks']['revisable']}.review"
+
+        def assert_replay_clean() -> None:
+            cur_rows = daemon.log.db.execute("select id, kind, data from subjects").fetchall()
+            cur_meta = daemon.log.db.execute("select key, value from state").fetchall()
+            with daemon.log.db:
+                daemon.log.db.execute("delete from subjects")
+                daemon.log.db.executemany("insert into subjects values(?,?,?)", pre_rows)
+                daemon.log.db.execute("delete from state")
+                daemon.log.db.executemany("insert into state values(?,?)", pre_meta)
+            try:
+                assert Log(db).replay() == daemon.state
+                assert Log(db).replay(rebuild=True) == daemon.state
+                assert daemon.state.defects == {}
+            finally:
+                with daemon.log.db:
+                    daemon.log.db.execute("delete from subjects")
+                    daemon.log.db.executemany("insert into subjects values(?,?,?)", cur_rows)
+                    daemon.log.db.execute("delete from state")
+                    daemon.log.db.executemany("insert into state values(?,?)", cur_meta)
+
+        # Round 0: work -> lint -> review crashes; duplicate run.ended is a no-op; replay & daemon.started do not dupe.
+        daemon.submit("run.ended", live_run(daemon.state, w), {"outcome": "ok", "result": "v0"})
+        daemon.submit("run.ended", live_run(daemon.state, c1), {"outcome": "ok", "result": "lint 0"})
+        rev_r0 = live_run(daemon.state, rev)
+        daemon.submit("run.ended", rev_r0, {"outcome": "failed", "result": "crash 0"})
+        w_r1 = live_run(daemon.state, w)
+        daemon.submit("run.ended", rev_r0, {"outcome": "ok", "result": _verdict(True, "c2", "late duplicate approval")})
+        assert [r.id for r in daemon.state.of(Run) if r.about == w] == [
+            next(r.id for r in daemon.state.of(Run) if r.about == w and r.id != w_r1),
+            w_r1,
+        ]
+        assert daemon.state[w].open and daemon.state[w].needs["reworks"] == 1
+        assert daemon.state[rev].open and "verdict" not in daemon.state[rev].needs
+        assert not any(r.about == down for r in daemon.state.of(Run))
+        assert_replay_clean()
+
+        # Simulate daemon restart mid-rework: zero duplicate runs launched.
+        daemon.started()
+        assert [r.id for r in daemon.state.live(Run) if r.about == w] == [w_r1]
+        assert not any(r.about in (c1, rev, down) for r in daemon.state.live(Run))
+
+        # Round 1: work -> lint -> thin review -> returns to worker; replay clean.
+        daemon.submit("run.ended", w_r1, {"outcome": "ok", "result": "v1"})
+        daemon.submit("run.ended", live_run(daemon.state, c1), {"outcome": "ok", "result": "lint 1"})
+        daemon.submit("run.ended", live_run(daemon.state, rev), {"outcome": "ok", "result": '{"passed": true}'})
+        w_r2 = live_run(daemon.state, w)
+        assert daemon.state[w].needs["reworks"] == 2 and daemon.state[c1].open and daemon.state[rev].open
+        assert_replay_clean()
+
+        # Round 2: work -> lint -> passing review launches down ONCE with v2; exact 3 work/lint/review runs total.
+        daemon.submit("run.ended", w_r2, {"outcome": "ok", "result": "v2 final"})
+        daemon.submit("run.ended", live_run(daemon.state, c1), {"outcome": "ok", "result": "lint 2"})
+        daemon.submit(
+            "run.ended", live_run(daemon.state, rev), {"outcome": "ok", "result": _verdict(True, "c2", "v2 verified")}
+        )
+        assert len([r for r in daemon.state.of(Run) if r.about == w]) == 3
+        assert len([r for r in daemon.state.of(Run) if r.about == c1]) == 3
+        assert len([r for r in daemon.state.of(Run) if r.about == rev]) == 3
+        assert len([r for r in daemon.state.of(Run) if r.about == down]) == 1
+        assert hosts.dep_evidence(daemon.state, daemon.state[down])[0]["result"] == "v2 final"
+
+        # Stale verdict cleared on revise reopen; late fenced approval ignored; advisory crash leaves no verdict.
+        daemon.submit("run.ended", live_run(daemon.state, rv_w), {"outcome": "ok", "result": "rev v0"})
+        daemon.submit(
+            "run.ended", live_run(daemon.state, rv_r), {"outcome": "ok", "result": _verdict(True, "c1", "v1 approved")}
+        )
+        assert daemon.state[rv_r].outcome == "ok" and daemon.state[rv_r].needs["verdict"] == "review passed"
+        rev_reply = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {"revise": {"items": [{"id": "revisable", "criteria": [{"text": "V2 stricter check"}]}]}},
+            }
+        )
+        assert "seq" in rev_reply
+        assert daemon.state[rv_r].open and "verdict" not in daemon.state[rv_r].needs
+        rv_r_live = live_run(daemon.state, rv_r)
+        # Fence via another criteria edit while rv_r_live is running -> late passing run.ended must be refused/ignored!
+        rev_reply2 = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {"revise": {"items": [{"id": "revisable", "criteria": [{"text": "V3 check"}]}]}},
+            }
+        )
+        assert "refused" in rev_reply2 and "(running)" in rev_reply2["refused"]
+        # Now crash rv_r_live (max_rework=0, block_successors=False) -> advised, no stale verdict!
+        daemon.submit("run.ended", rv_r_live, {"outcome": "failed", "result": "v2 review crash"})
+        assert daemon.state[rv_r].outcome == "advised" and "verdict" not in daemon.state[rv_r].needs
+        assert "v2 review crash" in (daemon.state[rv_r].why or "")
+        # Unrelated sibling revise does not reopen an advised review or duplicate its runs.
+        rv_runs_before = len([r for r in daemon.state.of(Run) if r.about == rv_r])
+        sib_rev = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {"revise": {"items": [{"id": "down", "priority": 5}]}},
+            }
+        )
+        assert "seq" in sib_rev and not daemon.state[rv_r].open and daemon.state[rv_r].outcome == "advised"
+        assert len([r for r in daemon.state.of(Run) if r.about == rv_r]) == rv_runs_before
+
+        # Undo fencing also drops late passing review approval without approving or launching successor.
+        daemon.submit("decide", ask_id, {"doc": ASKED})
+        dec_id = f"dec-{daemon.state.seq}"
+        rv_u = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {
+                    "revise": {
+                        "items": [
+                            {
+                                "id": "u1",
+                                "worker": "builder",
+                                "brief": "After decision",
+                                "after": [dec_id],
+                                "criteria": [{"text": "Verified"}],
+                            },
+                            {"id": "u2", "worker": "rote", "brief": "After u1", "after": ["u1"]},
+                        ]
+                    }
+                },
+            }
+        )
+        u1, u1_r, u2 = rv_u["tasks"]["u1"], f"{rv_u['tasks']['u1']}.review", rv_u["tasks"]["u2"]
+        daemon.submit("decision.answered", dec_id, {"answer": "Merge"})
+        daemon.submit("run.ended", live_run(daemon.state, u1), {"outcome": "ok", "result": "u1 old"})
+        u1_r_old = live_run(daemon.state, u1_r)
+        daemon.submit("decision.undone", dec_id, {})
+        assert hosts.run_fenced(daemon.state, daemon.state[u1_r_old])
+        daemon.submit("run.ended", u1_r_old, {"outcome": "ok", "result": _verdict(True, "c1", "stale approval")})
+        assert daemon.state[u1_r].open and "verdict" not in daemon.state[u1_r].needs
+        assert not any(r.about == u2 for r in daemon.state.of(Run))
+        assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+        assert_replay_clean()
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
