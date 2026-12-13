@@ -540,6 +540,8 @@ def close_children(state: State, event: Event, task: Task, outcome: str, why: st
     work = task if node == "work" else state.subjects.get(task.needs.get("work") or "")
     if not isinstance(work, Task):
         return state, []
+    if "pending" in work.needs:
+        state = state.put(replace(work, needs={k: v for k, v in work.needs.items() if k != "pending"}))
     effects: list[Effect] = []
     for child in [n for n in child_nodes(state, work, None if node == "work" else task.id) if n.open]:
         state, more = fence_task(state, event, child, close=outcome, why=why)
@@ -614,9 +616,27 @@ def sync_waits(state: State) -> tuple[State, list[Task]]:
     return (state.put(*updates) if updates else state), blocked
 
 
+def flush_pending(state: State, event: Event, work: Task, outcome: str = "ok", wake: bool | None = None) -> Result:
+    from . import drive
+
+    state, fe, _, gate = drive.sync_nodes(state, event, work, fencing=True)
+    if "pending" in state[work.id].needs:
+        return state, fe
+    g = state[gate]
+    state, more = (
+        settle(sync_waits(state)[0], work.lane, event)
+        if g.open
+        else complete_task(state, event, g, g.outcome or outcome, why=g.why, wake=wake)
+    )
+    return state, [*fe, *more]
+
+
 def schedule(state: State, event: Event) -> Result:
-    state, _ = sync_waits(state)
     effects: list[Effect] = []
+    for w in [t for t in state.of(Task) if "pending" in t.needs and not lane_stopped(state, t.lane)]:
+        state, more = flush_pending(state, event, w)
+        effects += more
+    state, _ = sync_waits(state)
     for task in queued(state):
         hosts, cap = running(state, task)
         if capped(task.role) and len(hosts) >= cap:
@@ -634,8 +654,11 @@ def schedule(state: State, event: Event) -> Result:
 def complete_task(
     state: State, event: Event, task: Task, outcome: str, *, why: str | None = None, wake: bool | None = None
 ) -> Result:
-    closed = replace(task, wait=None, outcome=outcome, **({"why": why} if why is not None else {}))
-    state, _ = sync_waits(state.put(closed))
+    state = state.put(replace(task, wait=None, outcome=outcome, **({"why": why} if why is not None else {})))
+    work = state.subjects.get(task.needs.get("work") or "")
+    if outcome in ("ok", "advised") and isinstance(work, Task) and "pending" in work.needs:
+        return flush_pending(state, event, work, outcome, wake)
+    state, _ = sync_waits(state)
     has_down = outcome in ("ok", "advised") and any(task.id in deps(t) for t in state.live(Task))
     yield_for = state.subjects.get(task.needs.get("for") or "")
     if (caller := state.subjects.get(task.needs.get("follow") or "")) and caller.open:
