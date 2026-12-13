@@ -602,3 +602,367 @@ def test_run_usage_records_missing_actuals_once_and_does_not_backfill_history(tm
     rebuilt = log.replay(rebuild=True)
     log.db.close()
     assert rebuilt["run-2"].dollars == 0.0 and rebuilt["run-2"].tokens == {}
+
+
+def test_scoped_runs_on_same_session_add_distinct_spend_and_preserve_scoped_flag() -> None:
+    from cc_unichat.spend import late_usage
+
+    story = Story()
+    lane(story, 1)
+    story("run.ended", "run-2", outcome="ok", dollars=5.0, tokens={"gemini/input": 500}, session="bc-1", scoped=True)
+    story("task", "ask-1", brief="second")
+    r2 = next(r.id for r in story.state.live(Run) if r.role == "builder")
+    story("run.ended", r2, outcome="ok", dollars=3.0, tokens={"gemini/input": 300}, session="bc-1", scoped=True)
+    assert story.state["run-2"].dollars == pytest.approx(5.0)
+    assert story.state[r2].dollars == pytest.approx(3.0)
+    assert story.state[r2].tokens == {"gemini/input": 300}
+    assert summary(story.state, 0.0)["dollars"] == pytest.approx(8.0)
+
+    story("task", "ask-1", brief="third late")
+    r3 = next(r.id for r in story.state.live(Run) if r.role == "builder")
+    story("run.ended", r3, outcome="stopped")
+    finished = story.state[r3].finished
+    payload = late_usage(
+        story.state[r3],
+        {"dollars": 3.0, "tokens": {"gemini/input": 300}, "session": "bc-1", "model": "gemini", "scoped": True},
+    )
+    assert payload["scoped"] is True
+    assert story("run.usage", r3, **payload) == []
+    assert story.state[r3].dollars == pytest.approx(3.0)
+    assert story.state[r3].tokens == {"gemini/input": 300}
+    assert not story.state[r3].open and story.state[r3].finished == finished
+    assert summary(story.state, 0.0)["dollars"] == pytest.approx(11.0)
+    assert story("run.usage", r3, dollars=9.0, tokens={"gemini/input": 900}, session="bc-1", scoped=True) == []
+    assert story.state[r3].dollars == pytest.approx(3.0)
+
+
+def test_late_no_session_report_already_covered_by_same_agent_cumulative_leaves_five_not_eight() -> None:
+    story = Story()
+    lane(story, 1)
+    story("run.ended", "run-2", outcome="ok")
+    story("task", "ask-1", brief="first", role="implement", repo="o/r")
+    r1 = next(r.id for r in story.state.live(Run) if r.role == "implement")
+    story("run.started", r1, host="cursor:bc-1", stream="/s/1.jsonl", model="gemini")
+    story("run.ended", r1, outcome="stopped")
+    finished = story.state[r1].finished
+
+    story("task", "ask-1", brief="second", role="implement", repo="o/r")
+    r2 = next(r.id for r in story.state.live(Run) if r.role == "implement")
+    story("run.started", r2, host="cursor:bc-1", stream="/s/2.jsonl", model="gemini")
+    story("run.ended", r2, outcome="ok", dollars=5.0, tokens={"gemini/input": 500}, session="bc-1")
+    assert summary(story.state, 0.0)["dollars"] == pytest.approx(5.0)
+
+    # Late no-session $3 for earlier r1 is already covered by r2's same-agent cumulative $5.
+    assert story("run.usage", r1, dollars=3.0, tokens={"gemini/input": 300}) == []
+    assert not story.state[r1].open and story.state[r1].finished == finished
+    assert story.state[r1].dollars == pytest.approx(0.0) and story.state[r1].tokens == {}
+    assert story.state[r2].dollars == pytest.approx(5.0)
+    assert summary(story.state, 0.0)["dollars"] == pytest.approx(5.0)
+
+    # Repeat $9 must not overwrite once settled.
+    assert story("run.usage", r1, dollars=9.0, tokens={"gemini/input": 900}) == []
+    assert summary(story.state, 0.0)["dollars"] == pytest.approx(5.0)
+
+    # Contrast: if later r2 was scoped $5 (not agent-cumulative), earlier r1's $3 still adds to $8.
+    s2 = Story()
+    lane(s2, 1)
+    s2("run.ended", "run-2", outcome="ok")
+    s2("task", "ask-1", brief="first", role="implement", repo="o/r")
+    a1 = next(r.id for r in s2.state.live(Run) if r.role == "implement")
+    s2("run.started", a1, host="cursor:bc-2", stream="/s/1.jsonl", model="gemini")
+    s2("run.ended", a1, outcome="stopped")
+    s2("task", "ask-1", brief="second", role="implement", repo="o/r")
+    a2 = next(r.id for r in s2.state.live(Run) if r.role == "implement")
+    s2("run.started", a2, host="cursor:bc-2", stream="/s/2.jsonl", model="gemini")
+    s2("run.ended", a2, outcome="ok", dollars=5.0, tokens={"gemini/input": 500}, session="bc-2", scoped=True)
+    s2("run.usage", a1, dollars=3.0, tokens={"gemini/input": 300})
+    assert s2.state[a1].dollars == pytest.approx(3.0) and s2.state[a2].dollars == pytest.approx(5.0)
+    assert summary(s2.state, 0.0)["dollars"] == pytest.approx(8.0)
+
+
+def test_never_subtracts_later_runs_from_earlier_reports_goes_negative_or_overwrites_on_repeat() -> None:
+    # Earlier run reports cumulative $5 after middle/later scoped $4 and earlier cumulative $2 -> $2 + $3 + $4 = $9.
+    story = Story()
+    lane(story, 1)
+    story("run.ended", "run-2", outcome="ok", dollars=2.0, tokens={"opus/input": 200}, session="s-1")
+    story("task", "ask-1", brief="mid")
+    mid = next(r.id for r in story.state.live(Run) if r.role == "builder")
+    story("run.ended", mid, outcome="lost")
+    story("task", "ask-1", brief="later")
+    later = next(r.id for r in story.state.live(Run) if r.role == "builder")
+    story("run.ended", later, outcome="ok", dollars=4.0, tokens={"opus/input": 400}, session="s-1", scoped=True)
+
+    story("run.usage", mid, dollars=5.0, tokens={"opus/input": 500}, session="s-1")
+    assert story.state[mid].dollars == pytest.approx(3.0) and story.state[mid].tokens == {"opus/input": 300}
+    assert summary(story.state, 0.0)["dollars"] == pytest.approx(9.0)
+    story("run.usage", mid, dollars=9.0, tokens={"opus/input": 900}, session="s-1")
+    assert story.state[mid].dollars == pytest.approx(3.0)
+
+    # Earlier $3 after later cumulative $5 with session: never goes negative (-$2) and repeat $9 never overwrites.
+    s2 = Story()
+    lane(s2, 1)
+    s2("run.ended", "run-2", outcome="lost")
+    s2("task", "ask-1", brief="later")
+    r_later = next(r.id for r in s2.state.live(Run) if r.role == "builder")
+    s2("run.ended", r_later, outcome="ok", dollars=5.0, tokens={"opus/input": 500}, session="s-2")
+    s2("run.usage", "run-2", dollars=3.0, tokens={"opus/input": 300}, session="s-2")
+    assert s2.state["run-2"].dollars == pytest.approx(0.0) and s2.state["run-2"].tokens == {}
+    assert summary(s2.state, 0.0)["dollars"] == pytest.approx(5.0)
+    s2("run.usage", "run-2", dollars=9.0, tokens={"opus/input": 900}, session="s-2")
+    assert s2.state["run-2"].dollars == pytest.approx(0.0)
+    assert summary(s2.state, 0.0)["dollars"] == pytest.approx(5.0)
+
+    # Decreased cumulative on later run ($5 then $3) clamps at $0 and repeat $9 never overwrites.
+    s3 = Story()
+    lane(s3, 1)
+    s3("run.ended", "run-2", outcome="ok", dollars=5.0, tokens={"opus/input": 500}, session="s-3")
+    s3("task", "ask-1", brief="second")
+    r_dec = next(r.id for r in s3.state.live(Run) if r.role == "builder")
+    s3("run.ended", r_dec, outcome="lost")
+    s3("run.usage", r_dec, dollars=3.0, tokens={"opus/input": 300}, session="s-3")
+    assert s3.state[r_dec].dollars == pytest.approx(0.0) and s3.state[r_dec].tokens == {"opus/input": 0}
+    s3("run.usage", r_dec, dollars=9.0, tokens={"opus/input": 900}, session="s-3")
+    assert s3.state[r_dec].dollars == pytest.approx(0.0)
+    assert summary(s3.state, 0.0)["dollars"] == pytest.approx(5.0)
+
+
+def test_lost_run_with_heartbeat_replaces_to_late_total_and_blocks_repeat() -> None:
+    story = Story()
+    lane(story, 1)
+    story("run.started", "run-2", host="local", stream="/s/2.jsonl", pid=7)
+    story("run.alive", "run-2", offset=10, progress="working", dollars=1.0, tokens={"opus/input": 100})
+    story.at = story.state["run-2"].wait.deadline
+    story("deadline.fired", "run-2", deadline=story.at)
+    story("run.alive", "run-2", progress="still working")
+    while story.state["run-2"].open:
+        story.at = story.state["run-2"].wait.deadline
+        story("deadline.fired", "run-2", deadline=story.at)
+    assert not story.state["run-2"].open and story.state["run-2"].outcome == "lost"
+    assert story.state["run-2"].dollars == pytest.approx(1.0)
+    finished = story.state["run-2"].finished
+
+    assert story("run.usage", "run-2", dollars=3.0, tokens={"opus/input": 300}, model="opus") == []
+    got = story.state["run-2"]
+    assert not got.open and got.outcome == "lost" and got.finished == finished
+    assert got.dollars == pytest.approx(3.0) and got.tokens == {"opus/input": 300}
+    assert summary(story.state, story.at)["dollars"] == pytest.approx(3.0)
+
+    # Repeat $9 must not overwrite settled total.
+    assert story("run.usage", "run-2", dollars=9.0, tokens={"opus/input": 900}) == []
+    assert story.state["run-2"].dollars == pytest.approx(3.0)
+
+    # Heartbeat ($1) on Cursor agent later covered by cumulative $5 ($4 delta) stays at total $5 when late $3 arrives.
+    s2 = Story()
+    lane(s2, 1)
+    s2("run.ended", "run-2", outcome="ok")
+    s2("task", "ask-1", brief="first", role="implement", repo="o/r")
+    r1 = next(r.id for r in s2.state.live(Run) if r.role == "implement")
+    s2("run.started", r1, host="cursor:bc-hb", stream="/s/1.jsonl")
+    s2("run.alive", r1, offset=1, dollars=1.0, tokens={"gemini/input": 100})
+    s2("run.ended", r1, outcome="lost")
+    s2("task", "ask-1", brief="second", role="implement", repo="o/r")
+    r2 = next(r.id for r in s2.state.live(Run) if r.role == "implement")
+    s2("run.started", r2, host="cursor:bc-hb", stream="/s/2.jsonl")
+    s2("run.ended", r2, outcome="ok", dollars=5.0, tokens={"gemini/input": 500}, session="bc-hb")
+    assert s2.state[r1].dollars == pytest.approx(1.0) and s2.state[r2].dollars == pytest.approx(4.0)
+    s2("run.usage", r1, dollars=3.0, tokens={"gemini/input": 300})
+    assert s2.state[r1].dollars == pytest.approx(1.0) and s2.state[r2].dollars == pytest.approx(4.0)
+    assert summary(s2.state, 0.0)["dollars"] == pytest.approx(5.0)
+    s2("run.usage", r1, dollars=9.0, tokens={"gemini/input": 900})
+    assert summary(s2.state, 0.0)["dollars"] == pytest.approx(5.0)
+
+
+def test_dollars_only_cumulative_subtracts_earlier_runs_without_negative_tokens() -> None:
+    story = Story()
+    lane(story, 1)
+    story("run.ended", "run-2", outcome="ok", dollars=5.0, session="s-usd")
+    story("task", "ask-1", brief="second")
+    r2 = next(r.id for r in story.state.live(Run) if r.role == "builder")
+    story("run.ended", r2, outcome="ok", dollars=8.0, session="s-usd")
+    assert story.state["run-2"].dollars == pytest.approx(5.0)
+    assert story.state[r2].dollars == pytest.approx(3.0) and story.state[r2].tokens == {}
+    assert summary(story.state, 0.0)["dollars"] == pytest.approx(8.0)
+
+    # Late dollars-only usage with explicit empty tokens={} also subtracts earlier tokens-bearing run safely.
+    s2 = Story()
+    lane(s2, 1)
+    s2("run.ended", "run-2", outcome="ok", dollars=5.0, tokens={"opus/input": 500}, session="s-mix")
+    s2("task", "ask-1", brief="late")
+    rl = next(r.id for r in s2.state.live(Run) if r.role == "builder")
+    s2("run.ended", rl, outcome="lost")
+    s2("run.usage", rl, dollars=8.0, tokens={}, session="s-mix")
+    assert s2.state[rl].dollars == pytest.approx(3.0) and s2.state[rl].tokens == {}
+    assert summary(s2.state, 0.0)["dollars"] == pytest.approx(8.0)
+
+
+def test_late_usage_is_upgrade_and_replay_safe_with_pre_upgrade_saved_state(tmp_path: Path) -> None:
+    import json
+
+    from cc_unichat.log import Log, schema
+
+    db = tmp_path / "upgrade.db"
+    log = Log(db)
+    st = State()
+    st, _ = log.append(st, 0.0, "owner.said", "C1/1.0", {"text": "work", "channel": "C1"})
+    st, _ = log.append(st, 1.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-1", "channel": "C1"})
+    st, _ = log.append(st, 2.0, "run.ended", "run-2", {"outcome": "ok"})
+    st, _ = log.append(st, 3.0, "task", "ask-1", {"brief": "first", "role": "implement", "repo": "o/r"})
+    r1 = next(r.id for r in st.live(Run) if r.role == "implement")
+    st, _ = log.append(st, 4.0, "run.started", r1, {"host": "cursor:bc-up", "stream": "/s/1.jsonl"})
+    st, _ = log.append(st, 5.0, "run.ended", r1, {"outcome": "stopped"})
+    st, _ = log.append(st, 6.0, "task", "ask-1", {"brief": "second", "role": "implement", "repo": "o/r"})
+    r2 = next(r.id for r in st.live(Run) if r.role == "implement")
+    st, _ = log.append(st, 7.0, "run.started", r2, {"host": "cursor:bc-up", "stream": "/s/2.jsonl"})
+    st, _ = log.append(st, 8.0, "run.ended", r2, {"outcome": "ok", "dollars": 5.0, "session": "bc-up"})
+    st, _ = log.append(st, 9.0, "task", "ask-1", {"brief": "hb", "role": "operator"})
+    r3 = next(r.id for r in st.live(Run) if r.role == "operator")
+    st, _ = log.append(st, 10.0, "run.started", r3, {"host": "local", "stream": "/s/3.jsonl", "pid": 9})
+    st, _ = log.append(st, 11.0, "run.alive", r3, {"offset": 1, "dollars": 1.0, "tokens": {"opus/input": 100}})
+
+    # Simulate a pre-upgrade saved state: strip Run.usage from saved schema and saved Run rows.
+    old_schema = schema()
+    old_schema["Run"].pop("usage", None)
+    log.db.execute("update state set value = ? where key = 'schema'", (json.dumps(old_schema, sort_keys=True),))
+    for rid, raw in log.db.execute("select id, data from subjects where kind = 'Run'").fetchall():
+        d = json.loads(raw)
+        d.pop("usage", None)
+        log.db.execute("update subjects set data = ? where id = ?", (json.dumps(d), rid))
+    log.db.close()
+
+    upgraded = Log(db)
+    try:
+        st = upgraded.replay(rebuild=False)
+        assert st[r1].usage is None and st[r2].usage is None and st[r3].usage is None
+        # Pre-upgrade closed paid r2 ($5) cannot be overwritten on repeat and still covers r1's late no-session $3.
+        st, _ = upgraded.append(st, 12.0, "run.usage", r2, {"dollars": 9.0, "session": "bc-up"})
+        assert st[r2].dollars == pytest.approx(5.0)
+        st, _ = upgraded.append(st, 13.0, "run.usage", r1, {"dollars": 3.0})
+        assert st[r1].dollars == pytest.approx(0.0) and st[r2].dollars == pytest.approx(5.0)
+        st, _ = upgraded.append(st, 14.0, "run.usage", r1, {"dollars": 9.0})
+        assert st[r1].dollars == pytest.approx(0.0) and st[r2].dollars == pytest.approx(5.0)
+        # Pre-upgrade open heartbeat r3 ($1) closes lost, then accepts late total $3 once, then blocks repeat $9.
+        st, _ = upgraded.append(st, 15.0, "run.ended", r3, {"outcome": "lost"})
+        assert st[r3].dollars == pytest.approx(1.0) and st[r3].usage == "partial"
+        st, _ = upgraded.append(st, 16.0, "run.usage", r3, {"dollars": 3.0, "tokens": {"opus/input": 300}})
+        assert st[r3].dollars == pytest.approx(3.0)
+        st, _ = upgraded.append(st, 17.0, "run.usage", r3, {"dollars": 9.0, "tokens": {"opus/input": 900}})
+        assert st[r3].dollars == pytest.approx(3.0)
+        rebuilt = upgraded.replay(rebuild=True)
+        assert rebuilt[r1].dollars == pytest.approx(0.0)
+        assert rebuilt[r2].dollars == pytest.approx(5.0)
+        assert rebuilt[r3].dollars == pytest.approx(3.0)
+    finally:
+        upgraded.db.close()
+
+
+def test_late_usage_randomized_fuzz_invariants_and_replay_parity(tmp_path: Path) -> None:
+    import random
+
+    from cc_unichat.log import Log
+
+    for seed in range(50):
+        rng = random.Random(seed)
+        log = Log(tmp_path / f"fuzz-{seed}.db")
+        st = State()
+        at = 0.0
+        st, _ = log.append(st, at, "owner.said", "C1/1.0", {"text": "fuzz", "channel": "C1"})
+        at += 1.0
+        st, _ = log.append(st, at, "judge.answered", "ask-1", {"question": "route", "lane": "lane-1", "channel": "C1"})
+        at += 1.0
+        st, _ = log.append(st, at, "run.ended", "run-2", {"outcome": "ok"})
+
+        runs: list[tuple[str, str, bool, float, float]] = []
+        session_totals: dict[str, float] = defaultdict(float)
+        all_scoped_only: dict[str, bool] = {}
+        all_cum_only: dict[str, bool] = {}
+        scoped_expected: dict[str, float] = defaultdict(float)
+        cum_max: dict[str, float] = defaultdict(float)
+
+        for i in range(6):
+            sid = rng.choice(["bc-a", "bc-b"])
+            at += 1.0
+            st, _ = log.append(st, at, "task", "ask-1", {"brief": f"w{i}", "role": "implement", "repo": "o/r"})
+            rid = max((r.id for r in st.live(Run) if r.role == "implement"), key=lambda x: int(x.split("-")[1]))
+            at += 1.0
+            st, _ = log.append(st, at, "run.started", rid, {"host": f"cursor:{sid}", "stream": f"/s/{i}.jsonl"})
+            is_scoped = rng.choice([True, False])
+            all_scoped_only[sid] = all_scoped_only.get(sid, True) and is_scoped
+            all_cum_only[sid] = all_cum_only.get(sid, True) and not is_scoped
+            own = round(rng.uniform(1.0, 5.0), 2)
+            session_totals[sid] = round(session_totals[sid] + own, 2)
+            cum_total = session_totals[sid]
+            if rng.random() < 0.4:
+                hb = round(rng.uniform(0.2, own), 2)
+                at += 1.0
+                st, _ = log.append(
+                    st, at, "run.alive", rid, {"offset": 1, "dollars": hb, "tokens": {"m/in": int(round(hb * 100))}}
+                )
+            runs.append((rid, sid, is_scoped, own, cum_total))
+            if rng.random() < 0.5:
+                at += 1.0
+                st, _ = log.append(st, at, "run.ended", rid, {"outcome": "lost"})
+            else:
+                usd = own if is_scoped else cum_total
+                data: dict[str, object] = {"outcome": "ok", "dollars": usd, "session": sid}
+                if rng.random() < 0.7:
+                    data["tokens"] = {"m/in": int(round(usd * 100))}
+                if is_scoped:
+                    data["scoped"] = True
+                    scoped_expected[sid] += own
+                else:
+                    cum_max[sid] = max(cum_max[sid], usd)
+                at += 1.0
+                st, _ = log.append(st, at, "run.ended", rid, data)
+
+        # Deliver late usage in shuffled order, then repeats at $99.
+        order = list(runs)
+        rng.shuffle(order)
+        for rid, sid, is_scoped, own, cum_total in order:
+            if not st[rid].open and st[rid].usage not in ("scoped", "cumulative"):
+                usd = own if is_scoped else cum_total
+                data = {"dollars": usd}
+                if rng.random() < 0.6:
+                    data["session"] = sid
+                if rng.random() < 0.7:
+                    data["tokens"] = {"m/in": int(round(usd * 100))}
+                if is_scoped:
+                    data["scoped"] = True
+                    scoped_expected[sid] += own
+                else:
+                    cum_max[sid] = max(cum_max[sid], usd)
+                finished_before, outcome_before = st[rid].finished, st[rid].outcome
+                at += 1.0
+                st, _ = log.append(st, at, "run.usage", rid, data)
+                assert not st[rid].open
+                assert st[rid].finished == finished_before and st[rid].outcome == outcome_before
+
+        snap_after_first = {rid: (st[rid].dollars, dict(st[rid].tokens)) for rid, *_ in runs}
+        for rid, sid, is_scoped, _, _ in runs:
+            at += 1.0
+            st, _ = log.append(
+                st,
+                at,
+                "run.usage",
+                rid,
+                {"dollars": 99.0, "tokens": {"m/in": 9900}, "session": sid, "scoped": is_scoped},
+            )
+            assert st[rid].dollars == pytest.approx(snap_after_first[rid][0])
+            assert dict(st[rid].tokens) == snap_after_first[rid][1]
+
+        for rid, *_ in runs:
+            assert st[rid].dollars >= 0.0
+            assert all(v >= 0 for v in st[rid].tokens.values())
+
+        for sid in ("bc-a", "bc-b"):
+            total = sum(st[rid].dollars for rid, s, *_ in runs if s == sid)
+            if all_scoped_only.get(sid):
+                assert total == pytest.approx(scoped_expected[sid])
+            elif all_cum_only.get(sid) and cum_max.get(sid, 0.0) > 0:
+                assert total == pytest.approx(cum_max[sid])
+
+        rebuilt = log.replay(rebuild=True)
+        for rid, *_ in runs:
+            assert rebuilt[rid].dollars == pytest.approx(st[rid].dollars)
+            assert dict(rebuilt[rid].tokens) == dict(st[rid].tokens)
+            assert rebuilt[rid].usage == st[rid].usage
+        log.db.close()

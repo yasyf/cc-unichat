@@ -1952,3 +1952,257 @@ async def test_late_cursor_stop_with_empty_runs_charges_zero_and_still_releases_
     if daemon.timer:
         daemon.timer.cancel()
     daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_late_cursor_scoped_second_run_and_covered_no_session_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # End-to-end M1 + M6: Run 1 scoped $5 on bc-shared, Run 2 late stop matches exact cr-2 ($3) -> $8 not -$2.
+    allow_second = asyncio.Event()
+    second_started = asyncio.Event()
+    archived: list[str] = []
+    now = [1000.0]
+    usage_by_run: dict[str | None, dict[str, Any]] = {
+        "cr-1": {
+            "runs": [{"id": "cr-1", "usage": {"inputTokens": 500}, "cost": {"chargedCents": 500.0}}],
+            "totalUsage": {"inputTokens": 500},
+            "cost": {"chargedCents": 500.0},
+        },
+        "cr-2": {
+            "runs": [
+                {"id": "cr-1", "usage": {"inputTokens": 500}, "cost": {"chargedCents": 500.0}},
+                {"id": "cr-2", "usage": {"inputTokens": 300}, "cost": {"chargedCents": 300.0}},
+            ],
+            "totalUsage": {"inputTokens": 800},
+            "cost": {"chargedCents": 800.0},
+        },
+    }
+
+    class SharedAgentTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, req: httpx.Request) -> httpx.Response:
+            match (req.method, req.url.path):
+                case ("POST", "/v1/agents"):
+                    return httpx.Response(201, json={"agent": {"id": "bc-shared"}, "run": {"id": "cr-1"}})
+                case ("GET", "/v1/agents/bc-shared/stream"):
+                    return httpx.Response(
+                        200,
+                        headers={"content-type": "text/event-stream"},
+                        content=b'event: result\ndata: {"text":"first done"}\n\n',
+                    )
+                case ("POST", "/v1/agents/bc-shared/runs"):
+                    second_started.set()
+                    await allow_second.wait()
+                    return httpx.Response(201, json={"run": {"id": "cr-2"}})
+                case ("POST", "/v1/agents/bc-shared/runs/cr-2/cancel"):
+                    return httpx.Response(200, json={"status": "CANCELLED"})
+                case ("GET", "/v1/agents/bc-shared/usage"):
+                    return httpx.Response(200, json=usage_by_run[req.url.params.get("runId")])
+                case ("POST", "/v1/agents/bc-shared/archive"):
+                    archived.append(req.url.path)
+                    return httpx.Response(200, json={"status": "ARCHIVED"})
+            raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(changes, "REPOS", {"o/r": changes.Repo("o/r", config={"cursor_env": "env-1"})})
+    monkeypatch.setattr(run, "cursor_client", lambda: CursorCloud("test-key", transport=SharedAgentTransport()))
+
+    async def no_secrets(*, fresh: bool = False) -> list[str]:
+        return []
+
+    monkeypatch.setattr(run, "remember_secrets", no_secrets)
+    (home := tmp_path / "home").mkdir()
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": start_or_stub,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    db = home / "log.db"
+    daemon = Daemon(Log(db), executors, now=lambda: now[0])
+    daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+    await settle(daemon)
+    daemon.submit("task", "ask-1", {"brief": "first", "role": "implement", "repo": "o/r"})
+    await settle(daemon)
+    r1 = next(r.id for r in daemon.state.of(Run) if r.role == "implement")
+    assert daemon.state[r1].dollars == pytest.approx(5.0) and daemon.state[r1].usage == "scoped"
+
+    now[0] = 1010.0
+    daemon.submit(
+        "task", "ask-1", {"brief": "second", "role": "implement", "repo": "o/r", "needs": {"agent_id": "bc-shared"}}
+    )
+    await second_started.wait()
+    r2 = next(r.id for r in daemon.state.of(Run) if r.role == "implement" and r.id != r1)
+    now[0] = 1020.0
+    daemon.submit("task.stopped", daemon.state[r2].about, {"why": "superseded"})
+    for _ in range(10):
+        await asyncio.sleep(0)
+    finished_r2 = daemon.state[r2].finished
+    now[0] = 1030.0
+    allow_second.set()
+    await settle(daemon)
+
+    assert (
+        not daemon.state[r2].open and daemon.state[r2].outcome == "stopped" and daemon.state[r2].finished == finished_r2
+    )
+    assert daemon.state[r1].dollars == pytest.approx(5.0)
+    assert daemon.state[r2].dollars == pytest.approx(3.0)
+    assert spend.summary(daemon.state, now[0])["dollars"] == pytest.approx(8.0)
+    usage_evs = [e for e in daemon.log.events() if e.subject == r2 and e.kind == "run.usage"]
+    assert len(usage_evs) == 1 and usage_evs[0].data["scoped"] is True
+
+    # Repeat $9 callback must not overwrite r2.
+    usage_by_run["cr-2"] = {"runs": [{"id": "cr-2", "usage": {"inputTokens": 900}, "cost": {"chargedCents": 900.0}}]}
+    await daemon.execute("dup.r2", Effect("run.stop", {"run": r2}))
+    assert daemon.state[r2].dollars == pytest.approx(3.0)
+    assert spend.summary(daemon.state, now[0])["dollars"] == pytest.approx(8.0)
+
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()
+
+    for rebuild in (False, True):
+        replayed = Log(db)
+        try:
+            st = replayed.replay(rebuild=rebuild)
+            assert st[r1].dollars == pytest.approx(5.0) and st[r2].dollars == pytest.approx(3.0)
+            assert spend.summary(st, now[0])["dollars"] == pytest.approx(8.0)
+        finally:
+            replayed.db.close()
+
+
+@pytest.mark.anyio
+async def test_late_cursor_no_session_covered_by_same_agent_cumulative_leaves_five(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1000.0]
+    first_stream_open = asyncio.Event()
+    late_replies = iter(
+        [
+            {"outcome": "stopped", "result": "stopped: late", "dollars": 3.0, "tokens": {"gemini-4-neon/input": 300}},
+            {"outcome": "stopped", "result": "stopped: repeat", "dollars": 9.0, "tokens": {"gemini-4-neon/input": 900}},
+        ]
+    )
+
+    class CumulativeTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, req: httpx.Request) -> httpx.Response:
+            match (req.method, req.url.path):
+                case ("POST", "/v1/agents"):
+                    return httpx.Response(201, json={"agent": {"id": "bc-cover"}, "run": {"id": "cr-1"}})
+                case ("POST", "/v1/agents/bc-cover/runs"):
+                    return httpx.Response(201, json={"run": {"id": "cr-2"}})
+                case ("GET", "/v1/agents/bc-cover/stream"):
+                    return httpx.Response(
+                        200,
+                        headers={"content-type": "text/event-stream"},
+                        content=b'event: result\ndata: {"text":"second done"}\n\n',
+                    )
+                case ("GET", "/v1/agents/bc-cover/usage"):
+                    return httpx.Response(
+                        200,
+                        json={"totalUsage": {"inputTokens": 500}, "cost": {"chargedCents": 500.0}},
+                    )
+                case ("POST", "/v1/agents/bc-cover/archive"):
+                    return httpx.Response(200, json={"status": "ARCHIVED"})
+            raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    async def stop_run(id: str, effect: Effect, state: State) -> Outcome:
+        return "run.ended", effect.data["run"], next(late_replies)
+
+    async def follow_run(id: str, effect: Effect, state: State) -> Outcome:
+        if not first_stream_open.is_set():
+            first_stream_open.set()
+            return None
+        return await EXECUTORS["run.follow"](id, effect, state)
+
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(changes, "REPOS", {"o/r": changes.Repo("o/r", config={"cursor_env": "env-1"})})
+    monkeypatch.setattr(run, "cursor_client", lambda: CursorCloud("test-key", transport=CumulativeTransport()))
+
+    async def no_secrets(*, fresh: bool = False) -> list[str]:
+        return []
+
+    monkeypatch.setattr(run, "remember_secrets", no_secrets)
+    (home := tmp_path / "home").mkdir()
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.check", "host.release")},
+        "run.start": start_or_stub,
+        "run.follow": follow_run,
+        "run.stop": stop_run,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    db = home / "log.db"
+    daemon = Daemon(Log(db), executors, now=lambda: now[0])
+    daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+    await settle(daemon)
+    daemon.submit("task", "ask-1", {"brief": "first", "role": "implement", "repo": "o/r"})
+    await settle(daemon)
+    r1 = next(r.id for r in daemon.state.of(Run) if r.role == "implement")
+    assert daemon.state[r1].host == "cursor:bc-cover" and daemon.state[r1].open
+    now[0] = 1010.0
+    daemon.submit("run.ended", r1, {"outcome": "stopped", "result": "stopped: superseded"})
+    finished_r1 = daemon.state[r1].finished
+
+    now[0] = 1020.0
+    daemon.submit(
+        "task", "ask-1", {"brief": "second", "role": "implement", "repo": "o/r", "needs": {"agent_id": "bc-cover"}}
+    )
+    await settle(daemon)
+    r2 = next(r.id for r in daemon.state.of(Run) if r.role == "implement" and r.id != r1)
+    assert daemon.state[r2].dollars == pytest.approx(5.0) and daemon.state[r2].usage == "cumulative"
+
+    # Late no-session $3 for earlier r1 must leave total $5 (not $8), and repeat $9 must stay $5.
+    await daemon.execute("late.cov.1", Effect("run.stop", {"run": r1}))
+    assert not daemon.state[r1].open and daemon.state[r1].finished == finished_r1
+    assert daemon.state[r1].dollars == pytest.approx(0.0) and daemon.state[r2].dollars == pytest.approx(5.0)
+    assert spend.summary(daemon.state, now[0])["dollars"] == pytest.approx(5.0)
+
+    await daemon.execute("late.cov.2", Effect("run.stop", {"run": r1}))
+    assert daemon.state[r1].dollars == pytest.approx(0.0) and daemon.state[r2].dollars == pytest.approx(5.0)
+    assert spend.summary(daemon.state, now[0])["dollars"] == pytest.approx(5.0)
+
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()
+
+    for rebuild in (False, True):
+        replayed = Log(db)
+        try:
+            st = replayed.replay(rebuild=rebuild)
+            assert st[r1].dollars == pytest.approx(0.0) and st[r2].dollars == pytest.approx(5.0)
+            assert spend.summary(st, now[0])["dollars"] == pytest.approx(5.0)
+        finally:
+            replayed.db.close()
