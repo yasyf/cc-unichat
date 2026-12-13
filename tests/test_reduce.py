@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from cc_unichat import pages
+from cc_unichat import reduce as reduce_mod
 from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import Daemon, refusal
 from cc_unichat.hosts import CAPS, META
@@ -21,6 +22,7 @@ from cc_unichat.reduce import (
     RELEASE_LEASE,
     RUN_LEASE,
     deliver,
+    fence_task,
     place,
     reduce,
     workspace_held,
@@ -2308,3 +2310,285 @@ def test_last_retry_release_preserves_foreign_live_owner_protection() -> None:
     f_end = story("deadline.fired", r_f2, deadline=story.at)
     assert releases(f_end) == [Effect("host.release", {"release": f"release-{r_f1}", "stream": "/s/f1.jsonl"})]
     assert not workspace_held(story.state, "w-2")
+
+
+def test_stop_lane_and_fenced_closure_release_retained_workspaces(tmp_path: Path) -> None:
+    def rels(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    def want(rid: str, stream: str) -> Effect:
+        return Effect("host.release", {"release": f"release-{rid}", "stream": stream})
+
+    def lost_task(
+        *, cap: int | None = None, held: bool = False, ws: str = "w-1", stream: str = "/s/1.jsonl"
+    ) -> tuple[Story, str, str]:
+        s = Story()
+        cfg = (
+            DEFAULT
+            | ({"ceilings": {"0": 100.0, "1": 100.0, "2": 1.0}} if held else {})
+            | ({"caps": cap} if cap else {})
+        )
+        s("budget.configured", BUDGET, **cfg)
+        s("lane.configured", "lane-a", channel="C1")
+        s("lane.asked", "lane-a", text="work")
+        s("run.ended", s.state["lane-a"].run, outcome="ok")
+        s("task", "ask-3", brief="remote", role="builder")
+        tid, rid = f"task-{s.state.seq}", f"run-{s.state.seq}"
+        if cap:
+            s("task", "ask-3", brief="urgent", role="builder", priority=10)
+        s("run.started", rid, host="m-1", workspace=ws, stream=stream, pid=7)
+        s.at += 10.0
+        assert rels(s("run.ended", rid, outcome="lost", **({"dollars": 2.0} if held else {}))) == []
+        return s, tid, rid
+
+    def lost_review(*, held: bool = True) -> tuple[Story, str, str, str]:
+        s = Story()
+        s("budget.configured", BUDGET, **(DEFAULT | ({"ceilings": {"0": 100.0, "1": 100.0, "2": 1.0}} if held else {})))
+        s("lane.configured", "lane-a", channel="C1")
+        items = [
+            {"id": "w", "worker": "operator", "brief": "Build", "verify": "builder", "criteria": [{"text": "check it"}]}
+        ]
+        s("drive.started", "lane-a", drive={"deliverable": "D", "items": items})
+        [tw] = [t.id for t in s.state.live(Task) if t.needs.get("node") == "work"]
+        [tr] = [t.id for t in s.state.live(Task) if t.needs.get("node") == "review"]
+        [rw] = [r.id for r in s.state.live(Run) if r.about == tw]
+        s("run.ended", rw, outcome="ok")
+        [r1] = [r.id for r in s.state.live(Run) if r.about == tr]
+        s("run.started", r1, host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+        s.at += 10.0
+        assert rels(s("run.ended", r1, outcome="lost", **({"dollars": 2.0} if held else {}))) == []
+        return s, tw, tr, r1
+
+    drop_rev = {"items": [{"id": "w", "verify": None, "criteria": None}]}
+
+    s1, t1, r1 = lost_task(held=True)
+    [r2] = [r.id for r in s1.state.live(Run) if r.about == t1]
+    assert s1.state[r2].held is not None and s1.state[r1].released is False
+    assert rels(s1("lane.stopped", "lane-a", why="halt")) == [want(r1, "/s/1.jsonl")]
+    assert s1.state[t1].outcome == "stopped" and s1.state[r2].outcome == "stopped" and s1.state[f"release-{r1}"].open
+    assert rels(s1("lane.stopped", "lane-a", why="halt again")) == []
+    s1.at = s1.state[f"release-{r1}"].wait.deadline
+    assert rels(s1("deadline.fired", f"release-{r1}", deadline=s1.at)) == [want(r1, "/s/1.jsonl")]
+    s1("host.released", f"release-{r1}", host="m-1", workspace="w-1")
+    assert f"release-{r1}" not in s1.state.subjects and s1.state[r1].released is True
+
+    for via in ("stop", "fence"):
+        s2, tc, rc1 = lost_task(cap=1, ws="w-2", stream="/s/2.jsonl")
+        assert [r.id for r in s2.state.live(Run) if r.about == tc] == []
+        if via == "stop":
+            effs, st_out, exp = s2("lane.stopped", "lane-a", why="halt"), s2.state, "stopped"
+        else:
+            st_out, effs = fence_task(
+                s2.state,
+                Event(s2.state.seq + 1, s2.at + 1.0, "drive.revised", "lane-a", {}),
+                s2.state[tc],
+                close="superseded",
+            )
+            exp = "superseded"
+        assert rels(effs) == [want(rc1, "/s/2.jsonl")] and st_out[tc].outcome == exp and st_out[f"release-{rc1}"].open
+
+    for via in ("stop", "fence"):
+        s3, ta, ra1 = lost_task(ws="w-3", stream="/s/3.jsonl")
+        [ra2] = [r.id for r in s3.state.live(Run) if r.about == ta]
+        assert s3.state[ra2].held is None and s3.state[ra2].stream is None
+        if via == "stop":
+            close_effs = s3("lane.stopped", "lane-a", why="halt")
+        else:
+            s3.state, close_effs = fence_task(
+                s3.state,
+                Event(s3.state.seq + 1, s3.at + 1.0, "drive.revised", "lane-a", {}),
+                s3.state[ta],
+                close="stopped",
+            )
+            s3.state = replace(s3.state, seq=s3.state.seq + 1)
+            assert Effect("run.stop", {"run": ra2}) in close_effs
+        assert rels(close_effs) == [] and workspace_held(s3.state, "w-3")
+        s3.at = s3.state[ra2].wait.deadline
+        assert rels(s3("deadline.fired", ra2, deadline=s3.at)) == [want(ra1, "/s/3.jsonl")]
+        assert not workspace_held(s3.state, "w-3")
+        s3("host.released", f"release-{ra1}", host="m-1", workspace="w-3")
+        assert s3.state[ra1].released is True
+
+    s4, _, r_fa = lost_task(held=True, ws="w-4", stream="/s/fa.jsonl")
+    s4("lane.configured", "lane-b", channel="C2")
+    s4("lane.asked", "lane-b", text="owner b")
+    s4("run.ended", s4.state["lane-b"].run, outcome="ok")
+    ask_b = next(a.id for a in s4.state.live(Ask) if a.lane == "lane-b")
+    s4("task", ask_b, brief="foreign", role="builder")
+    r_fb = f"run-{s4.state.seq}"
+    s4("run.started", r_fb, host="m-4", workspace="w-4", stream="/s/fb.jsonl", pid=10)
+    s4.at += 5.0
+    s4("run.ended", r_fb, outcome="lost")
+    assert workspace_held(s4.state, "w-4") and rels(s4("lane.stopped", "lane-a", why="halt a")) == []
+    assert s4.state[r_fa].released is False and f"release-{r_fa}" not in s4.state.subjects
+    assert rels(s4("lane.stopped", "lane-b", why="halt b")) == [want(r_fb, "/s/fb.jsonl")]
+
+    sr, _, tr, rr1 = lost_review(held=True)
+    [rr2] = [r.id for r in sr.state.live(Run) if r.about == tr]
+    assert rels(sr("drive.revised", "lane-a", revise=drop_rev)) == [want(rr1, "/s/1.jsonl")]
+    assert sr.state[tr].outcome == "superseded" and rr2 not in sr.state.subjects and sr.state[f"release-{rr1}"].open
+    sr("host.released", f"release-{rr1}", host="m-1", workspace="w-1")
+    assert f"release-{rr1}" not in sr.state.subjects and sr.state[rr1].released is True
+
+    sd, td, rd1 = lost_task(ws="w-3b", stream="/s/3b1.jsonl")
+    [rd2] = [r.id for r in sd.state.live(Run) if r.about == td]
+    sd.state, _ = fence_task(
+        sd.state, Event(sd.state.seq + 1, sd.at + 1.0, "drive.revised", "lane-a", {}), sd.state[td], close="stopped"
+    )
+    sd.state = replace(sd.state, seq=sd.state.seq + 1)
+    assert rels(sd("run.started", rd2, host="m-3", workspace="w-3b", stream="/s/3b2.jsonl", pid=10)) == []
+    assert rels(sd("run.ended", rd2, outcome="stopped", result="stopped: dropped")) == [want(rd2, "/s/3b2.jsonl")]
+    assert f"release-{rd1}" not in sd.state.subjects
+    sd("host.released", f"release-{rd2}", host="m-3", workspace="w-3b")
+    assert sd.state[rd2].released is True and sd.state[rd1].released is True
+
+    sfo, _, trf, rsf = lost_review(held=True)
+    sfo("lane.asked", "lane-a", text="foreign")
+    sfo("run.ended", sfo.state["lane-a"].run, outcome="ok")
+    ask_f = next(a.id for a in sfo.state.live(Ask) if a.words == "foreign")
+    sfo("task", ask_f, brief="foreign live", role="builder")
+    rf = f"run-{sfo.state.seq}"
+    sfo("run.started", rf, host="m-1", workspace="w-1", stream="/s/f.jsonl", pid=10)
+    assert rels(sfo("drive.revised", "lane-a", revise=drop_rev)) == []
+    assert sfo.state[trf].outcome == "superseded" and sfo.state[rsf].released is False
+    assert rels(sfo("run.ended", rf, outcome="ok")) == [want(rf, "/s/f.jsonl")]
+
+    so = routed()
+    so("task", "ask-1", brief="reopened", role="builder")
+    to, ro1 = f"task-{so.state.seq}", f"run-{so.state.seq}"
+    so("run.started", ro1, host="m-5", workspace="w-old", stream="/s/old.jsonl", pid=12)
+    so.state, _ = fence_task(
+        so.state, Event(so.state.seq + 1, so.at + 1.0, "drive.revised", "lane-a", {}), so.state[to]
+    )
+    so.state = replace(so.state, seq=so.state.seq + 1)
+    post_lost = Run(
+        id=f"run-{so.state.seq + 1}",
+        wait=None,
+        role="builder",
+        about=to,
+        lane="lane-a",
+        host="m-6",
+        workspace="w-new",
+        outcome="lost",
+        stream="/s/new.jsonl",
+        finished=so.at + 2.0,
+        released=False,
+    )
+    so.state = so.state.put(post_lost)
+    assert rels(so("run.ended", ro1, outcome="stopped", result="stopped: fenced")) == [want(ro1, "/s/old.jsonl")]
+    assert f"release-{post_lost.id}" not in so.state.subjects and so.state[post_lost.id].released is False
+
+    for mode in ("revise_drop", "stop_lane", "stop_lane_active"):
+        sp, _, trp, rp1 = lost_review(held=True)
+        rev_v2 = {"items": [{"id": "w", "criteria": [{"text": "check it v2"}]}]}
+        assert rels(sp("drive.revised", "lane-a", revise=rev_v2)) == []
+        assert sp.state[rp1].released is False and sp.state[trp].needs["fence_seq"] > int(rp1.split("-")[1])
+        if mode == "revise_drop":
+            got = rels(sp("drive.revised", "lane-a", revise=drop_rev))
+            assert sp.state[trp].outcome == "superseded"
+        else:
+            if mode == "stop_lane_active":
+                sp("budget.configured", BUDGET, **DEFAULT)
+                [held_r] = [r.id for r in sp.state.live(Run) if r.about == trp]
+                sp("run.ended", held_r, outcome="unstarted", result="unstarted: raise")
+            got = rels(sp("lane.stopped", "lane-a", why="halt"))
+            for lr in list(sp.state.live(Run)):
+                got += rels(sp("run.ended", lr.id, outcome="stopped", result="stopped: halt"))
+            assert sp.state[trp].outcome == "stopped"
+        assert got == [want(rp1, "/s/1.jsonl")] and sp.state[f"release-{rp1}"].open
+        sp("host.released", f"release-{rp1}", host="m-1", workspace="w-1")
+        assert f"release-{rp1}" not in sp.state.subjects and sp.state[rp1].released is True
+
+    for db_name, replay_mode in (("stop.db", "stop"), ("fence.db", "fence")):
+        db = tmp_path / db_name
+        log, st = Log(db), State()
+        try:
+            if replay_mode == "stop":
+                for at, kind, sub, data in (
+                    (1.0, "budget.configured", BUDGET, DEFAULT | {"ceilings": {"0": 100.0, "1": 100.0, "2": 1.0}}),
+                    (2.0, "lane.configured", "lane-a", {"channel": "C1"}),
+                    (3.0, "lane.asked", "lane-a", {"text": "work"}),
+                    (4.0, "run.ended", "run-3", {"outcome": "ok"}),
+                    (5.0, "task", "ask-3", {"brief": "held", "role": "builder"}),
+                    (
+                        6.0,
+                        "run.started",
+                        "run-5",
+                        {"host": "m-1", "workspace": "w-1", "stream": "/s/1.jsonl", "pid": 7},
+                    ),
+                    (7.0, "run.ended", "run-5", {"outcome": "lost", "dollars": 2.0}),
+                    (8.0, "lane.stopped", "lane-a", {"why": "halt"}),
+                ):
+                    st, effs = log.append(st, at, kind, sub, data)
+                rid = "run-5"
+            else:
+                items = [
+                    {
+                        "id": "w",
+                        "worker": "operator",
+                        "brief": "Build",
+                        "verify": "builder",
+                        "criteria": [{"text": "c"}],
+                    }
+                ]
+                st, _ = log.append(st, 1.0, "budget.configured", BUDGET, DEFAULT)
+                st, _ = log.append(st, 2.0, "lane.configured", "lane-a", {"channel": "C1"})
+                st, _ = log.append(st, 3.0, "drive.started", "lane-a", {"drive": {"deliverable": "R", "items": items}})
+                [tw] = [t.id for t in st.live(Task) if t.needs.get("node") == "work"]
+                [tr] = [t.id for t in st.live(Task) if t.needs.get("node") == "review"]
+                [rw] = [r.id for r in st.live(Run) if r.about == tw]
+                st, _ = log.append(st, 4.0, "run.ended", rw, {"outcome": "ok"})
+                [rid] = [r.id for r in st.live(Run) if r.about == tr]
+                st, _ = log.append(
+                    st, 5.0, "run.started", rid, {"host": "m-1", "workspace": "w-1", "stream": "/s/1.jsonl", "pid": 7}
+                )
+                st, _ = log.append(st, 10.0, "run.ended", rid, {"outcome": "lost"})
+                [rr2] = [r.id for r in st.live(Run) if r.about == tr]
+                st, eff_rev = log.append(st, 11.0, "drive.revised", "lane-a", {"revise": drop_rev})
+                assert [e for _, e in eff_rev if e.kind == "host.release"] == [] and "pending" in st[tw].needs
+                st, effs = log.append(st, 12.0, "run.ended", rr2, {"outcome": "unstarted", "result": "unstarted: busy"})
+                assert st[tr].outcome == "superseded"
+            assert [e for _, e in effs if e.kind == "host.release"] == [want(rid, "/s/1.jsonl")]
+            assert st[f"release-{rid}"].open
+            st, _ = log.append(st, 20.0, "host.released", f"release-{rid}", {"host": "m-1", "workspace": "w-1"})
+            assert f"release-{rid}" not in st.subjects and st[rid].released is True
+            assert Log(db).replay() == st and Log(db).replay(rebuild=True) == st
+        finally:
+            log.db.close()
+
+
+def test_release_runs_and_workspace_held_do_not_scan_on_unrelated_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = [0, 0]
+    orig_rel, orig_held = reduce_mod.release_runs, reduce_mod.workspace_held
+
+    def spy_rel(*a: Any, **kw: Any) -> Any:
+        calls[0] += 1
+        return orig_rel(*a, **kw)
+
+    def spy_held(*a: Any, **kw: Any) -> bool:
+        calls[1] += 1
+        return orig_held(*a, **kw)
+
+    monkeypatch.setattr(reduce_mod, "release_runs", spy_rel)
+    monkeypatch.setattr(reduce_mod, "workspace_held", spy_held)
+
+    story = routed()
+    story("task", "ask-1", brief="local work", role="research")
+    t_loc, r_loc = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r_loc, host="local", stream="/s/loc.jsonl", pid=5)
+    story.at += 5.0
+    story("run.alive", r_loc, progress="reading")
+    story("run.usage", r_loc, tokens={"opus/in": 10}, dollars=0.01)
+    story("say", "ask-1", doc=SAID)
+    story("post.published", f"post-{story.state.seq}", ref="C1/9.0")
+    assert calls == [0, 0]
+
+    s_fenced, _ = fence_task(
+        story.state,
+        Event(story.state.seq + 1, story.at + 1.0, "drive.revised", "lane-a", {}),
+        story.state[t_loc],
+        close="stopped",
+    )
+    assert calls[1] == 0 and s_fenced[t_loc].outcome == "stopped"
+    story("lane.stopped", "lane-a", why="done")
+    assert calls[1] == 0

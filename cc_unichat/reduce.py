@@ -82,18 +82,24 @@ def workspace_held(state: State, ws: str | None) -> bool:
         if r.workspace == ws and r.open:
             return True
         if r.workspace == ws and r.outcome == "lost" and r.released is not True and host(r) == "remote":
-            if isinstance(t := state.subjects.get(r.about), Task) and t.open and not lane_stopped(state, t.lane):
+            if isinstance(t := state.subjects.get(r.about), Task):
+                live = (t.open and not lane_stopped(state, t.lane) and not run_fenced(state, r)) or any(
+                    o.about == t.id and o.role != "judge" and o.held is None and o.workspace is None
+                    for o in state.live(Run)
+                )
                 later = (o for o in state.of(Run) if o.about == t.id and o.workspace and o.outcome != "lost")
-                if not run_fenced(state, r) and not any(seq(o.id) > seq(r.id) for o in later):
+                if live and not any(seq(o.id) > seq(r.id) for o in later):
                     return True
     return False
 
 
-def release_runs(state: State, event: Event, run: Run, fence: int, drain: bool) -> Result:
-    targets = [run] if run.stream is not None and holds(run) else []
-    if drain and seq(run.id) >= fence and host(run) == "remote":
-        live = any(r.about == run.about and r.role != "judge" and seq(r.id) >= fence for r in state.live(Run))
-        prev = () if live else (r for r in state.of(Run) if r.about == run.about and r.outcome == "lost" and r.stream)
+def release_runs(state: State, event: Event, target: Run | Task, fence: int, drain: bool) -> Result:
+    run, about = (target, target.about) if isinstance(target, Run) else (None, target.id)
+    targets = [run] if run and run.stream is not None and holds(run) else []
+    remote = host(run or Run(id="", wait=None, role=target.role, about=about)) == "remote"
+    if drain and remote and (run is None or seq(run.id) >= fence):
+        live = any(r.about == about and r.role != "judge" and seq(r.id) >= fence for r in state.live(Run))
+        prev = () if live else (r for r in state.of(Run) if r.about == about and r.outcome == "lost" and r.stream)
         prev = (r for r in prev if not r.open and r.workspace and r.released is not True and seq(r.id) >= fence)
         targets += sorted(prev, key=lambda r: (r.finished or 0.0, seq(r.id), r.id), reverse=True)
     rels = (state.subjects.get(x.id.removeprefix("release-")) for x in (state.live(model.Release) if targets else ()))
@@ -551,7 +557,11 @@ def fence_task(
     )
     nt = replace(task, needs={**task.needs, **dict(needs), "fence_seq": event.seq}, **kw)
     state = state.drop(*held).put(nt, *stopped) if held else state.put(nt, *stopped)
-    return state, [Effect("run.stop", {"run": r.id}) for r in active]
+    effects = [Effect("run.stop", {"run": r.id}) for r in active]
+    if close is not None and task.open and not active:
+        state, rel = release_runs(state, event, nt, 0, True)
+        effects += rel
+    return state, effects
 
 
 def fence_dependents(state: State, event: Event, roots: Collection[str], *, reopen: bool = True) -> Result:
@@ -765,7 +775,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             return settle(retried(state, event, run), run.lane, event)
         case _:
             task, effects, kept, retry = state[run.about], [], False, False
-            fence, yielded = task.needs.get("fence_seq", 0), task.needs.get("yielded_run") == run.id
+            fence, yielded = task.needs.get("fence_seq", 0), task.open and task.needs.get("yielded_run") == run.id
             if task.open and seq(run.id) >= fence:
                 if yielded:
                     clean = {k: v for k, v in task.needs.items() if k != "yielded_run"}
@@ -791,7 +801,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 effects += told
             if (keep_ws := kept and not ls) or (run.stream is None and holds(run) and (run.workspace or run.host)):
                 state = state.put(replace(state[run.id], released=False))
-            state, released = (state, []) if keep_ws else release_runs(state, event, run, fence, not (retry or yielded))
+            f = 0 if not state[run.about].open else fence
+            state, released = (state, []) if keep_ws else release_runs(state, event, run, f, not (retry or yielded))
             return state, [*effects, *more, *released]
 
 
@@ -1416,13 +1427,15 @@ def stop_lane(state: State, event: Event) -> Result:
     updates: list[Subject] = [lane]
     if eff_owner not in state.subjects:
         updates.append(Lane(id=eff_owner, wait=OWNER, channel=model.dashboard(eff_owner)))
-    effects, undo_decs, lease = [], [], Wait(deadline=event.at + CHECK_LEASE)
+    effects, undo_decs, closed, lease = [], [], {}, Wait(deadline=event.at + CHECK_LEASE)
     for s in state.subjects.values():
         if not s.open:
             continue
         match s:
             case Task(lane=ln) if ln == lane_id:
-                updates.append(replace(s, wait=None, outcome="stopped", why=why))
+                updates.append(nt := replace(s, wait=None, outcome="stopped", why=why))
+                if s.wait.deadline is None:
+                    closed[s.id] = nt
             case Ask(lane=ln) if ln == lane_id:
                 updates.append(replace(s, wait=None, front=None, stopped=why))
             case model.Undo(decision=did) if isinstance(d := state.subjects.get(did), Decision) and d.lane == lane_id:
@@ -1430,9 +1443,12 @@ def stop_lane(state: State, event: Event) -> Result:
                 undo_decs.append(did)
             case Run() if lane_of_run(state, s) == lane_id:
                 if s.role == "judge" or (s.held is not None and s.stream is None):
-                    updates.append(
-                        replace(s, wait=None, held=None, outcome="stopped", result=f"stopped: {why}", finished=event.at)
+                    nr = replace(
+                        s, wait=None, held=None, outcome="stopped", result=f"stopped: {why}", finished=event.at
                     )
+                    updates.append(nr)
+                    if s.role != "judge":
+                        closed.setdefault(s.about, nr)
                     if s.id == lane.run:
                         lane = updates[0] = replace(lane, run=None)
                 else:
@@ -1445,6 +1461,9 @@ def stop_lane(state: State, event: Event) -> Result:
             case _ if getattr(s, "lane", None) == lane_id and type(s).__name__ in ("Curation", "Idle"):
                 updates.append(replace(s, wait=None))
     state = state.put(*updates)
+    for sub in (closed[tid] for tid in sorted(closed)):
+        state, rel = release_runs(state, event, sub, 0, True)
+        effects += rel
     for did in undo_decs:
         cards = [p for p in decision_cards(state.subjects, state[did]) if p.ref and not p.draft]
         state, more = sync_posts(state, event, cards)

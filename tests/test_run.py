@@ -6884,3 +6884,112 @@ async def test_review_verdict_fallback_across_offset_and_restart(tmp_path: Path)
     assert (
         fdata["dollars"] == 0.33 and cdata["dollars"] == 0.33 and fdata["context"] == 2265 and cdata["context"] == 2265
     )
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_stop_lane_and_fenced_close_release_retained_workspace_once_across_offline_restart(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clock, db = [1000.0], run.HOME / "stop-fenced-release.db"
+    (tmp_path / "s1").mkdir()
+    (tmp_path / "s2").mkdir()
+    s1 = spool(tmp_path / "s1", {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-1-0"}, b"")
+    s2 = spool(tmp_path / "s2", {"type": "ccu.start", "host": "m-2", "workspace": "w-2", "step": "ccu-2-0"}, b"")
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    execs = {
+        **EXECUTORS,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "rewrite": rewrite,
+        "title": title,
+        "run.start": noop,
+        "run.follow": noop,
+        "run.check": noop,
+        "run.stop": noop,
+    }
+
+    def boot() -> Daemon:
+        d = Daemon(Log(db), execs, now=lambda: clock[0])
+        d.started()
+        d.resume()
+        return d
+
+    (fakes / "cc-remote").write_text("")
+    srv = Daemon(Log(db), execs, now=lambda: clock[0])
+    srv.submit("budget.configured", BUDGET, DEFAULT | {"ceilings": {"0": 100.0, "1": 100.0, "2": 1.0}})
+    srv.submit("lane.configured", "lane-stop", {"channel": "C1"})
+    srv.submit("lane.asked", "lane-stop", {"text": "stop held"})
+    srv.submit("run.ended", srv.state["lane-stop"].run, {"outcome": "ok"})
+    ask_s = next(a.id for a in srv.state.live(Ask) if a.lane == "lane-stop")
+    t1 = f"task-{srv.submit('task', ask_s, {'brief': 'held retry', 'role': 'builder'}).seq}"
+    [r1] = [r.id for r in srv.state.live(Run) if r.about == t1]
+    srv.submit("run.started", r1, {"host": "m-1", "workspace": "w-1", "stream": str(s1), "pid": 7})
+    clock[0] += 10.0
+    srv.submit("run.ended", r1, {"outcome": "lost", "result": "lost: dropped", "dollars": 2.0})
+    await settle(srv)
+    [r2] = [r.id for r in srv.state.live(Run) if r.about == t1]
+    assert srv.state[r2].held is not None and srv.state[r1].released is False
+
+    srv.log.append(srv.state, clock[0] + 1.0, "lane.stopped", "lane-stop", {"why": "halt"})
+    assert any(e.kind == "host.release" and e.data["release"] == f"release-{r1}" for _, e in srv.log.pending())
+    assert (fakes / "cc-remote").read_text().splitlines() == []
+    srv.log.db.close()
+
+    monkeypatch.setenv("FAKE_DESTROY", "1")
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    srv = boot()
+    await settle(srv)
+    assert srv.state[f"release-{r1}"].open
+    assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-1 --config c.yaml") == 1
+    srv.log.db.close()
+
+    monkeypatch.delenv("FAKE_DESTROY")
+    (fakes / "cc-remote").write_text("")
+    srv = boot()
+    clock[0] = srv.state[f"release-{r1}"].wait.deadline
+    srv.drain()
+    await settle(srv)
+    assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
+    assert f"release-{r1}" not in srv.state.subjects and srv.state[r1].released is True
+
+    (fakes / "cc-remote").write_text("")
+    srv.submit("budget.configured", BUDGET, DEFAULT)
+    srv.submit("lane.configured", "lane-fence", {"channel": "C2"})
+    items = [{"id": "w", "worker": "operator", "brief": "Build", "verify": "builder", "criteria": [{"text": "check"}]}]
+    srv.submit("drive.started", "lane-fence", {"drive": {"deliverable": "Supersede active", "items": items}})
+    [tw2] = [t.id for t in srv.state.live(Task) if t.needs.get("node") == "work"]
+    [tr2] = [t.id for t in srv.state.live(Task) if t.needs.get("node") == "review"]
+    [rw2] = [r.id for r in srv.state.live(Run) if r.about == tw2]
+    srv.submit("run.ended", rw2, {"outcome": "ok"})
+    [ra] = [r.id for r in srv.state.live(Run) if r.about == tr2]
+    srv.submit("run.started", ra, {"host": "m-2", "workspace": "w-2", "stream": str(s2), "pid": 8})
+    clock[0] += 10.0
+    srv.submit("run.ended", ra, {"outcome": "lost", "result": "lost: dropped"})
+    await settle(srv)
+    [rb] = [r.id for r in srv.state.live(Run) if r.about == tr2]
+    assert srv.state[rb].held is None and srv.state[rb].stream is None
+    srv.submit("drive.revised", "lane-fence", {"revise": {"items": [{"id": "w", "verify": None, "criteria": None}]}})
+    await settle(srv)
+    assert "pending" in srv.state[tw2].needs and srv.state[rb].open
+    stale = Effect("host.release", {"release": "release-run-stale", "stream": str(s2)})
+    assert await run.release("2.0", stale, srv.state) == (
+        "host.released",
+        "release-run-stale",
+        {"host": "m-2", "workspace": "w-2", "shared": True},
+    )
+    assert (fakes / "cc-remote").read_text().splitlines() == []
+    srv.log.db.close()
+
+    srv = boot()
+    clock[0] += 5.0
+    srv.submit("run.ended", rb, {"outcome": "unstarted", "result": "unstarted: busy"})
+    await settle(srv)
+    assert srv.state[tr2].outcome == "superseded"
+    assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-2 --config c.yaml"]
+    assert f"release-{ra}" not in srv.state.subjects and srv.state[ra].released is True
+    assert Log(db).replay() == srv.state and Log(db).replay(rebuild=True) == srv.state
+    srv.log.db.close()
