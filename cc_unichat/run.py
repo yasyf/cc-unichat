@@ -1104,8 +1104,7 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
             return closed(path, run.id, kw.get("found"), why=f"lost: cursor agent {aid} is gone (404)")
         status, res = info.get("status", status or ""), info.get("result") if res is None else res
         if status not in TERMINAL:
-            out = {"progress": kw.get("progress") or status}
-            return "run.alive", run.id, out | ({"offset": path.stat().st_size} if kw.get("offset") else {})
+            return "run.alive", run.id, {"progress": kw.get("progress") or status}
     if done := ended_from(run, inspect_stream(path), path):
         return done
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
@@ -1324,9 +1323,7 @@ class CursorHost(Host):
                                     done = set()
                                 if not done:
                                     step = {"progress": prog} if prog and prog != reported else {}
-                                    if emit is None:
-                                        return "run.alive", run.id, {"offset": stream.stat().st_size} | step
-                                    if not emit(run.id, step):
+                                    if emit is not None and not emit(run.id, step):
                                         return None
                                     reported, unreported = prog or reported, False
                                     continue
@@ -1363,9 +1360,7 @@ class CursorHost(Host):
                 since, waited, delay = loop.time(), 0.0, 1.0
             reset = False
             try:
-                res = await cursor_settle(
-                    client, stream, head, run, **(term or {"progress": prog, "offset": emit is None})
-                )
+                res = await cursor_settle(client, stream, head, run, **(term or {"progress": prog}))
             except httpx.HTTPError as e:
                 st = e.response if isinstance(e, httpx.HTTPStatusError) else None
                 c = st.status_code if st is not None else 500
@@ -1379,11 +1374,9 @@ class CursorHost(Host):
                 if res[0] == "run.ended":
                     return res
                 left = ALIVE - max(loop.time() - since, waited)
-                if emit is None and cooldown <= 0 and (saw or left <= 0):
-                    return res
-                if emit is not None and (saw or left <= 0 or cooldown > 0):
+                if saw or left <= 0 or cooldown > 0:
                     p = res[2].get("progress")
-                    if not emit(run.id, {"progress": p} if p and p != reported else {}):
+                    if emit is not None and not emit(run.id, {"progress": p} if p and p != reported else {}):
                         return None
                     reported = p or reported
                 if saw:

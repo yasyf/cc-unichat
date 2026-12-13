@@ -192,6 +192,7 @@ class Daemon:
         self.state = State() if defer else replay(log)
         self.timer: asyncio.TimerHandle | None = None
         self.running: set[asyncio.Task[None]] = set()
+        self.follows: dict[str, asyncio.Task[None]] = {}
         self.watchers: list[Watcher] = []
         self.drift = now() - time.monotonic()
 
@@ -228,8 +229,11 @@ class Daemon:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
         self.drop({id for id, effect in self.log.pending("rewrite") if pages.stale(self.state, effect)})
         if kind in ("run.ended", "deadline.fired") and isinstance(r := self.state.subjects.get(subject), Run):
-            if not r.open:
-                self.drop({id for id, e in self.log.pending("run.follow") if e.data["run"] == subject})
+            if not r.open and (ids := {id for id, e in self.log.pending("run.follow") if e.data["run"] == subject}):
+                self.log.drop(*ids)
+                for id in ids:
+                    if (task := self.follows.pop(id, None)) and task is not asyncio.current_task():
+                        task.cancel()
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()
@@ -260,8 +264,13 @@ class Daemon:
         return self.live_run(run_id)
 
     async def execute(self, id: str, effect: Effect) -> None:
+        if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
+            self.log.drop(id)
+            return
         tok = PROGRESS.set(self.progress) if effect.kind == "run.follow" else None
         try:
+            if effect.kind == "run.follow" and (me := asyncio.current_task()) is not None:
+                self.follows[id] = me
             outcome = None if effect.kind == "canvas" else await self.executors[effect.kind](id, effect, self.state)
         except asyncio.CancelledError:
             if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
@@ -271,6 +280,7 @@ class Daemon:
             extra = {"refused": dict(effect.data)} if isinstance(error, Refused) else {}
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         finally:
+            self.follows.pop(id, None)
             if tok is not None:
                 PROGRESS.reset(tok)
         if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
