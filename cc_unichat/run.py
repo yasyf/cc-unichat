@@ -29,6 +29,7 @@ import httpx
 
 from . import codex, config, context, effects, hosts, reduce, spend
 from .changes import CHANGE_ID, NO_CLONE, PRE_PUSH, REPOS, Approval, Change, identities, push_guard, repo, spawned
+from .drive import VERDICT_RE
 from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .log import Log
@@ -53,7 +54,9 @@ ROW_FIELDS = tuple("id kind role status outcome title words supersedes head read
 PLUGIN = Path(__file__).with_name("plugin")
 MAC_GIT, GUARD_TIMEOUT = "/usr/bin/git", 10.0
 GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
-Spool = tuple[dict[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None]
+Spool = tuple[
+    dict[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None, str | None
+]
 
 
 def warm_run(state: State, about: str, now: float, *, cursor: bool = False, since: float = 0.0) -> Run | None:
@@ -1022,12 +1025,43 @@ def ending(
     return out | {"session": sid, "result": text, "offset": offset}
 
 
-def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | None:
-    _, _, result, exited, _, paid, size, _ = info
+def is_review(run: Run, state: State | None = None) -> bool:
+    t = state.subjects.get(run.about) if state else None
+    return run.role == "review" or (isinstance(t, Task) and t.needs.get("node") == "review")
+
+
+def assistant_marker(event: Mapping[str, Any]) -> str | None:
+    if event.get("type") != "assistant" or any(event.get(k) for k in ("parent_tool_use_id", "isSidechain", "isMeta")):
+        return None
+    content = m.get("content") if isinstance(m := event.get("message"), Mapping) else None
+    if isinstance(content, str):
+        body = content
+    elif isinstance(content, list):
+        body = "\n".join(
+            b["text"]
+            for b in content
+            if isinstance(b, Mapping) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        )
+    else:
+        return None
+    return body if VERDICT_RE.search(body) else None
+
+
+def review_result(result: Mapping[str, Any] | None, marked: str | None) -> Mapping[str, Any] | None:
+    if not (result and marked) or result.get("subtype") != "success" or result.get("is_error") or "exit" in result:
+        return result
+    if isinstance(raw := result.get("result"), str) and VERDICT_RE.search(raw):
+        return result
+    return dict(result) | {"result": marked}
+
+
+def ended_from(run: Run, info: Spool, stream: Path | None = None, state: State | None = None) -> Outcome | None:
+    _, _, result, exited, _, paid, size, _, marked = info
     if exited is None:
         return None
-    out = ending(result, exited["code"], size, exited.get("why"), stream)
-    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
+    picked = review_result(result, marked) if is_review(run, state) and exited.get("code") == 0 else result
+    out = ending(picked, exited["code"], size, exited.get("why"), stream)
+    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if picked and paid else {})
 
 
 async def cursor_paid(client: CursorCloud, head: Mapping[str, Any], rid: str | None) -> dict[str, Any]:
@@ -1050,7 +1084,7 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
         if status not in TERMINAL:
             out = {"progress": kw.get("progress") or status}
             return "run.alive", run.id, out | ({"offset": path.stat().st_size} if kw.get("offset") else {})
-    if done := ended_from(run, inspect_stream(path), path):
+    if done := ended_from(run, inspect_stream(path), path, kw.get("state")):
         return done
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
     why = None if code is not None else (res or f"lost: cursor run {rid or aid} ended with status {status}")
@@ -1143,7 +1177,9 @@ class Host:
         if await ours(pid, stream):
             out: dict[str, Any] = {"pid": pid} if pid != run.pid else {}
             return "run.alive", run.id, out | ({"progress": info[4]} if info[4] else {})
-        return ended_from(run, inspect_stream(stream), stream) or await self.missing(run, stream, info, id, pid, state)
+        return ended_from(run, inspect_stream(stream), stream, state) or await self.missing(
+            run, stream, info, id, pid, state
+        )
 
     async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
         why = f"lost: local process {pid} is gone" if pid else "lost: local process missing"
@@ -1151,7 +1187,7 @@ class Host:
 
     async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome:
         with open(stream, "rb") as spool, watched(spool) as wake:
-            return await appended(spool, run, offset, wake)
+            return await appended(spool, run, offset, wake, state)
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         if await ours(run.pid, stream):
@@ -1206,7 +1242,7 @@ class BoxHost(Host):
     async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
         if task := ATTACHING.get(run.id):
             return await asyncio.shield(task)
-        head, skip, result, _, progress, _, size, _ = info
+        head, skip, result, _, progress, _, size, _, _ = info
         step = {"progress": progress} if progress else {}
 
         async def reattach() -> Outcome:
@@ -1215,7 +1251,7 @@ class BoxHost(Host):
                 return "run.alive", run.id, {"pid": ap} | step
             box_host, workspace = head["host"], head.get("workspace")
             if not (workspace and any(w.get("name") == workspace for w in await box_workspaces())):
-                return ended_from(run, inspect_stream(stream), stream) or closed(
+                return ended_from(run, inspect_stream(stream), stream, state) or closed(
                     stream, run.id, result, why=f"lost: box {box_host} ({workspace or '?'}) is gone"
                 )
             gate.unlink(missing_ok=True)
@@ -1240,7 +1276,7 @@ class BoxHost(Host):
 
 class CursorHost(Host):
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
-        return await cursor_settle(cursor_client(), stream, info[0], run, progress=info[4], found=info[2])
+        return await cursor_settle(cursor_client(), stream, info[0], run, progress=info[4], found=info[2], state=state)
 
     async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome:
         head, prog, last_id = info[0], info[4], info[7]
@@ -1278,7 +1314,9 @@ class CursorHost(Host):
             except httpx.HTTPError:
                 pass
             try:
-                res = await cursor_settle(client, stream, head, run, **(term or {"progress": prog, "offset": True}))
+                res = await cursor_settle(
+                    client, stream, head, run, **(term or {"progress": prog, "offset": True}), state=state
+                )
             except httpx.HTTPError as e:
                 c = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else 500
                 if (left := ALIVE - max(loop.time() - since, waited)) <= 0 or (c < 500 and c not in (408, 429)):
@@ -1289,7 +1327,7 @@ class CursorHost(Host):
                     return res
             await effects.wait(step := min(delay, left))
             waited, delay = waited + step, min(delay * 2, ALIVE)
-            if done := ended_from(run, inspect_stream(stream), stream):
+            if done := ended_from(run, inspect_stream(stream), stream, state):
                 return done
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
@@ -1320,7 +1358,7 @@ def host_driver(head: Mapping[str, Any]) -> Host:
 @executor("run.follow")
 async def follow(id: str, effect: Effect, state: State) -> Outcome:
     run, info = state[(d := effect.data)["run"]], inspect_stream(path := Path(d["stream"]))
-    return ended_from(run, info, path) or await host_driver(info[0]).follow(run, path, info, d["offset"], state)
+    return ended_from(run, info, path, state) or await host_driver(info[0]).follow(run, path, info, d["offset"], state)
 
 
 @contextmanager
@@ -1346,12 +1384,15 @@ def paid_map(events: Sequence[Mapping[str, Any]]) -> dict[Any, tuple[float, dict
     return {m.get("id"): cost(m) for m in msgs}
 
 
-async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Awaitable[None]]) -> Outcome:
-    loop, progress, held = asyncio.get_running_loop(), None, b""
+async def appended(
+    spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Awaitable[None]], state: State | None = None
+) -> Outcome:
+    loop, progress, held, rev = asyncio.get_running_loop(), None, b"", is_review(run, state)
     since, start, tr = loop.time(), offset, codex.Translator()
     spool.seek(0)
     prior = [tr.translate(parse_json(line)) for line in spool.read(offset).splitlines()]
     result, paid = next((e for e in reversed(prior) if e.get("type") == "result"), None), paid_map(prior)
+    marked = next((m for e in reversed(prior) if (m := assistant_marker(e))), None) if rev else None
     while True:
         *lines, held = (held + spool.read()).split(b"\n")
         for line in lines:
@@ -1359,12 +1400,15 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
             event = tr.translate(parse_json(line))
             if event.get("type") == "assistant" and event["message"].get("usage"):
                 paid[event["message"].get("id")] = cost(event["message"])
+            if rev and (m := assistant_marker(event)):
+                marked = m
             match event.get("type"):
                 case "result":
                     result = event
                 case "ccu.exit":
-                    out = ending(result, event["code"], offset, event.get("why"), Path(spool.name))
-                    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
+                    picked = review_result(result, marked) if rev and event.get("code") == 0 else result
+                    out = ending(picked, event["code"], offset, event.get("why"), Path(spool.name))
+                    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if picked and paid else {})
                 case _:
                     progress = summary(event) or progress
         window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
@@ -1402,9 +1446,9 @@ def living(pid: int | None) -> bool:
             return False
 
 
-def inspect_stream(stream: Path) -> Spool:
+def inspect_stream(stream: Path, *, review: bool = False) -> Spool:
     if not stream.is_file():
-        return {}, 0, None, None, None, {}, 0, None
+        return {}, 0, None, None, None, {}, 0, None, None
     raw = stream.read_bytes()
     first, sep, _ = raw.partition(b"\n")
     head, skip = (parse_json(first), len(first) + 1) if sep else ({}, len(raw))
@@ -1412,10 +1456,12 @@ def inspect_stream(stream: Path) -> Spool:
     events = [tr.translate(parse_json(line)) for line in raw.splitlines()]
     rev = list(reversed(events))
     result = next((e for e in rev if e.get("type") == "result"), None)
+    marked = next((m for e in rev if (m := assistant_marker(e))), None)
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
     progress = next((s for s in map(summary, rev) if s), None)
     last_id = next((e["event_id"] for e in rev if e.get("event_id")), None)
-    return head, skip, result, exited, progress, paid_map(events), len(raw), last_id
+    picked = review_result(result, marked) if review and (exited is None or exited.get("code") == 0) else result
+    return head, skip, picked, exited, progress, paid_map(events), len(raw), last_id, marked
 
 
 @executor("run.stop")
@@ -1451,4 +1497,4 @@ async def check(id: str, effect: Effect, state: State) -> Outcome:
     if not run.stream:
         return "run.ended", run.id, {"outcome": "lost", "result": "lost: run has no stream"}
     info = inspect_stream(stream := Path(run.stream))
-    return ended_from(run, info, stream) or await host_driver(info[0]).probe(run, stream, info, id, state)
+    return ended_from(run, info, stream, state) or await host_driver(info[0]).probe(run, stream, info, id, state)
