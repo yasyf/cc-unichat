@@ -155,13 +155,53 @@ def is_card(post: Post, dec: Decision) -> bool:
 
 def decision_cards(subjects: Mapping[str, Subject], dec: Decision) -> list[Post]:
     ps = (p for p in subjects.values() if isinstance(p, Post) and p.about == dec.id and not (p.gone or p.folded))
-    return [p for p in ps if is_card(p, dec)]
+    return [p for p in ps if not p.draft and is_card(p, dec)]
+
+
+def decision_channel(subjects: Mapping[str, Subject], dec: Decision) -> str:
+    ch = lane.channel if isinstance(lane := subjects.get(dec.lane), Lane) else ""
+    return ch if ch and not ch.startswith(WEB) else WEB
+
+
+def post_channel(post: Post) -> str:
+    for raw in (post.ref or "", post.to or ""):
+        if raw.startswith(WEB):
+            return WEB
+        if m := PERMALINK.search(raw):
+            return m[1]
+    return (post.to or WEB) if post.channel.startswith(WEB) else post.channel
+
+
+def same_surface(post: Post, target: Post | str) -> bool:
+    ch = target if isinstance(target, str) else post_channel(target)
+    return (post_channel(post) == WEB) == ch.startswith(WEB)
+
+
+def card_doc(post: Post, doc: Mapping[str, Any], old: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+    bs = post.doc["blocks"]
+    cut = next((i + 1 for i in range(len(bs) - 1, -1, -1) if bs[i].get("kind") != "status"), 0)
+    skip = [b for src in (doc, old) if src for b in src["blocks"] if b.get("kind") == "status"]
+    tail = [b for i, b in enumerate(bs[cut:]) if b not in skip and b not in bs[cut : cut + i]]
+    return {**doc, "blocks": [*doc["blocks"], *tail]} if tail else doc
+
+
+def root_card(subjects: Mapping[str, Subject], dec: Decision, ch: str, *, live: bool = False) -> Post | None:
+    roots = [p for p in decision_cards(subjects, dec) if is_root(p) and post_channel(p) == ch]
+    roots = [p for p in roots if p.ref or p.open] if live else roots
+    return max(roots, key=lambda p: (bool(p.ref), bool(p.open), post_key(p)), default=None)
 
 
 def active_card(subjects: Mapping[str, Subject], dec: Decision) -> Post | None:
     ps = [p for p in subjects.values() if isinstance(p, Post) and p.about == dec.id and p.ref and not p.gone]
     live = [p for p in ps if not p.folded and is_card(p, dec)] or [p for p in ps if not p.folded]
-    return max([p for p in live if is_root(p)] or live, key=post_key) if live else None
+    ch = decision_channel(subjects, dec)
+    return max(live, key=lambda p: (post_channel(p) == ch, same_surface(p, ch), is_root(p), post_key(p)), default=None)
+
+
+def surface_card(subjects: Mapping[str, Subject], dec: Decision, post: Post) -> Post | None:
+    live = [p for p in decision_cards(subjects, dec) if p.id != post.id and p.ref and same_surface(p, post)]
+    ch = decision_channel(subjects, dec)
+    return max(live, key=lambda p: (post_channel(p) == ch, is_root(p), post_key(p)), default=None)
 
 
 def is_root(p: Post) -> bool:
@@ -169,6 +209,8 @@ def is_root(p: Post) -> bool:
 
 
 def thread_key(p: Post) -> str:
+    if (m := PERMALINK.search(p.ref or "")) and m[3]:
+        return f"{m[1]}/{m[3]}{m[4]}"
     return permalink(p.to if (p.to or "").startswith("https://") else p.ref, True) or ""
 
 
@@ -176,7 +218,7 @@ def fold_blocked(s: Mapping[str, Subject], p: Post, fold: Collection[str] = (), 
     if isinstance(d := s.get(p.about), Decision) and d.open and is_card(p, d):
         return f"{p.id} is the card for {d.id}, which keeps its card form"
     live = [q for q in s.values() if isinstance(q, Post) and q.ref and not (q.gone or q.folded)]
-    live = [q for q in live if q.channel == p.channel and q.id not in fold and q.id != p.id]
+    live = [q for q in live if post_channel(q) == post_channel(p) and q.id not in fold and q.id != p.id]
     roots = {q.about for q in live if is_root(q) and isinstance(d := s.get(q.about), Decision) and is_card(q, d)}
     c = s[cover] if cover and s.get(cover) in live and valid_cover(State(subjects=s), p, cover) else None
     kept = roots | ({t for t in (*Doc.of(c.doc).refs, paged(s.get(c.about)) or "") if t != c.about} if c else set())
@@ -231,27 +273,57 @@ def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None
         if doc is not None:
             if isinstance(sub, Decision) and not is_card(drawn, sub):
                 continue
-            tail = [b for b in drawn.doc["blocks"] if b.get("kind") == "status"]
-            drawn = replace(drawn, doc={**doc, "blocks": [*doc["blocks"], *tail]})
+            drawn = replace(drawn, doc=card_doc(drawn, doc))
         state, more = publish(state, event, drawn)
         effects += more
     return state, effects
 
 
-def replace_card(state: State, event: Event, dec: Decision, doc: Mapping[str, Any]) -> Result:
+def replace_card(
+    state: State,
+    event: Event,
+    dec: Decision,
+    doc: Mapping[str, Any],
+    *,
+    post_id: str | None = None,
+    status: bool = True,
+) -> Result:
+    prev = dec.doc
     state = state.put(dec := replace(dec, doc=doc))
-    cards = [p for p in decision_cards(state.subjects, dec) if not p.draft]
-    roots = [p for p in cards if is_root(p)]
-    keep = max(roots, key=lambda p: (bool(p.ref or p.open), post_key(p))) if roots else None
-    src = keep or (max(cards, key=post_key) if cards else None)
-    tail = [b for b in src.doc["blocks"] if b.get("kind") == "status"] if src else []
-    body, raw = ({**doc, "blocks": [*doc["blocks"], *tail]} if tail else doc), f"post-{event.seq}"
+    ch, all_cards = decision_channel(state.subjects, dec), decision_cards(state.subjects, dec)
+    cards, keep = [p for p in all_cards if same_surface(p, ch)], root_card(state.subjects, dec, ch)
+    if keep is None and not any(p.ref and post_channel(p) == ch for p in cards):
+        folded_roots = [
+            p
+            for p in state.of(Post)
+            if p.about == dec.id
+            and p.folded
+            and p.ref
+            and not (p.gone or p.draft)
+            and is_card(p, dec)
+            and is_root(p)
+            and post_channel(p) == ch
+        ]
+        keep = max(folded_roots, key=post_key, default=None)
+    src = keep or max(cards, key=post_key, default=None)
+    body = card_doc(src, doc, prev) if status and src else doc
+    raw = post_id or f"post-{event.seq}"
     nid = keep.id if keep else raw if raw not in state.subjects else f"{raw}.{dec.id}"
     fold = [p for p in cards if p.id != nid and (bool(keep and keep.ref) or not p.ref)]
-    kept = replace(keep, doc=body, tries=keep.tries if keep.ref else 1, returned=()) if keep else None
+    retained = [
+        replace(p, doc=card_doc(p, doc, prev) if status else doc)
+        for p in all_cards
+        if p.ref and not same_surface(p, ch)
+    ]
+    kept = (
+        replace(keep, doc=body, folded=False, cover=None, tries=min(keep.tries, 1) if keep.ref else 1, returned=())
+        if keep
+        else None
+    )
     state, folded = fold_posts(state, event, fold, nid)
     state, posted = publish(state, event, kept or addressed(state, event, nid, dec.id, body, apart=True))
-    return state, [*folded, *posted]
+    state, updated = sync_posts(state, event, retained)
+    return state, [*folded, *posted, *updated]
 
 
 def undo_until(state: State, id: str) -> float | None:
@@ -281,35 +353,53 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
     decision = isinstance(s := state[id], Decision)
     updated = replace(s, wait=None, closed=why, closed_at=event.at) if decision else replace(s, wait=None)
     state = put_decision(state, event, updated) if decision else state.put(updated)
+    if not decision:
+        return state, []
     fenced: list[Effect] = []
-    if decision and not lane_stopped(state, s.lane):
+    if not lane_stopped(state, s.lane):
         state, fenced = fence_dependents(state, event, (id,), reopen=True)
-    posts = [p for p in state.of(Post) if p.about == id and not p.gone]
-    state, more = sync_posts(state, event, posts) if decision else fold_posts(state, event, posts)
+    posts = [p for p in state.of(Post) if p.about == id and not p.gone and is_card(p, s)]
+    state, _ = sync_posts(state, event, [p for p in posts if not p.ref])
+    to_sync: list[Post] = []
+    for p in sorted((p for p in posts if p.ref), key=post_key, reverse=True):
+        if p.folded:
+            live = valid_cover(state, p, follow_cover(state, p.id, p.cover))
+            if not live and (k := surface_card(state.subjects, updated, p)):
+                live = valid_cover(state, p, k.id)
+            state = state.put(p := replace(p, folded=bool(live), cover=live))
+        to_sync.append(replace(p, tries=min(p.tries, 1), returned=()))
+    state, more = sync_posts(state, event, to_sync)
     return state, [*fenced, *more]
 
 
 def post_place(post: Post) -> str:
-    if (m := PERMALINK.search(post.ref or "")) and m[3] and f"{m[3]}{m[4]}" != m[2]:
-        return f"{m[1]}/{m[3]}{m[4]}"
+    if m := PERMALINK.search(post.ref or ""):
+        if m[3] and f"{m[3]}{m[4]}" != m[2]:
+            return f"{m[1]}/{m[3]}{m[4]}"
+        if not (post.to or "").startswith("https://"):
+            return f"root:{m[1]}"
     if post.to and not re.fullmatch(r"[UW][A-Z0-9]+", post.to):
         return permalink(post.to, True) or post.to
-    return f"root:{m[1]}" if m else f"root:{post.channel}"
+    return f"root:{post.channel}"
 
 
 def valid_cover(state: State, post: Post, cover: str | None, *, pending: bool = False) -> str | None:
     c, get = state.subjects.get(cover or ""), state.subjects.get
-    if not isinstance(c, Post) or c.id in (post.id, f"{post.id}.thread") or post_key(c) <= post_key(post):
+    if not isinstance(c, Post) or c.id in (post.id, f"{post.id}.thread"):
         return None
-    if c.gone or c.folded or c.draft or c.returned:
+    if c.gone or c.folded or c.draft or c.returned or not same_surface(c, post):
         return None
     dp, dc = isinstance(sp := get(post.about), Decision), isinstance(sc := get(c.about), Decision)
     if dp != dc:
         return None
+    newer = post_key(c) > post_key(post)
     if dp and ((cp := is_card(post, sp)) or is_card(c, sc)):
         ok = cp and is_card(c, sc) and c.about == post.about and (c.ref or (pending and is_root(c) and c.open))
-        return c.id if ok and (is_root(c) or post_place(c) == post_place(post)) else None
-    return c.id if c.ref and post_place(c) == post_place(post) else None
+        pc, cc, ch = post_channel(post), post_channel(c), decision_channel(state.subjects, sp)
+        obs = same_surface(post, ch) and pc != ch and is_root(c) and cc == ch
+        same = newer and cc == pc and (is_root(c) or post_place(c) == post_place(post))
+        return c.id if ok and (obs or same) else None
+    return c.id if newer and c.ref and post_place(c) == post_place(post) and (not dp or c.about == post.about) else None
 
 
 def follow_cover(state: State, id: str, cur: str | None, links: Mapping[str, str] | None = None) -> str | None:
@@ -1279,20 +1369,32 @@ def published(state: State, event: Event) -> Result:
     if not was.ref:
         covered = [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]
         state, effects = sync_posts(state, event, covered)
-    if is_dec and is_card(post, about) and is_root(post) and not (post.folded or post.gone):
-        live = [p for p in decision_cards(state.subjects, about) if p.id != post.id]
-        if newer := [p for p in live if is_root(p) and p.ref and post_key(p) > post_key(post)]:
-            state, more = fold_posts(state, event, [post], max(newer, key=post_key).id)
+    card = is_dec and is_card(post, about) and not (post.draft or post.gone)
+    if not was.ref and post.folded and post.cover:
+        cov = valid_cover(state, post, follow_cover(state, post.id, post.cover))
+        state = state.put(post := replace(post, folded=bool(cov), cover=cov))
+    if card and not post.folded:
+        pc, ch, k = post_channel(post), decision_channel(state.subjects, about), post_key(post)
+        live = [p for p in decision_cards(state.subjects, about) if p.id != post.id and same_surface(p, pc)]
+        if covers := [p for p in live if p.ref and valid_cover(state, post, p.id)]:
+            keeper = max(covers, key=lambda p: (is_root(p), post_key(p)))
+            state, more = fold_posts(state, event, [post], keeper.id)
             return state, [*effects, *more]
-        if dupes := [p for p in live if not is_root(p) or post_key(p) < post_key(post)]:
-            state, more = fold_posts(state, event, dupes, post.id)
-            effects += more
-    if post.gone or stale or (not was.ref and (post.folded or withdrawn or (is_dec and about.answer is not None))):
+        if is_root(post):
+            dupes = [p for p in live if post_channel(p) == pc and (not is_root(p) or post_key(p) < k)]
+            dupes += [p for p in live if pc == ch and post_channel(p) != ch]
+            if dupes:
+                state, more = fold_posts(state, event, dupes, post.id)
+                effects += more
+    if post.gone or stale or (not was.ref and (post.folded or (card and (withdrawn or about.answer is not None)))):
         updated = replace(post, gone=False, folded=post.folded if withdrawn else True) if post.gone else post
         state, more = publish(state, event, updated)
         return state, [*effects, *more]
     if post.folded:
         return state, effects
+    if card and about.open and post.doc != (fresh := card_doc(post, about.doc)):
+        state, more = publish(state, event, replace(post, doc=fresh))
+        effects += more
     if (old := state.subjects.get(post.supersedes or "")) and not (old.gone or old.folded):
         state, more = tidy(state, event, (old.id,), {old.id: post.id})
         effects += more

@@ -200,10 +200,11 @@ async def hear(id: str, effect: Effect, state: State) -> Outcome:
 def marked(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     was, decs = before.subjects, list(after.of(Decision))
     moved = {d.id for d in decs if d is not (b := was.get(d.id)) and b and b.open != d.open}
+    reopened = {d.id for d in decs if d.open and (b := was.get(d.id)) and not b.open}
     closed = {d.id for d in decs if d.closed is not None and (b := was.get(d.id)) and b.closed != d.closed}
     live = (p for p in after.of(Post) if p.ref and not (p.gone or p.folded))
     new = (p for p in live if not isinstance(b := was.get(p.id), Post) or not b.ref or b.folded)
-    if not (moved | (hits := closed | {x for p in new for x in (p.id, p.about)})):
+    if not (moved | (hits := closed | reopened | {x for p in new for x in (p.id, p.about)})):
         return after, effects
     already = {e.data["post"] for e in effects if e.kind == "publish"}
     stale = {d.id for d in decs if d.closed is not None and d.id not in hits and hits & set(trail(d.id, after))}
@@ -225,16 +226,22 @@ def tapped(before: State, after: State, event: Event, effects: list[Effect]) -> 
 
 
 def uncovered(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    was, fail, hid = before.subjects, event.kind in ("effect.failed", "deadline.fired"), set()
+    was, hid = before.subjects, set()
     for p in after.of(Post):
         if isinstance(b := was.get(p.id), Post):
-            if p.folded > b.folded or p.gone > b.gone or (fail and not p.ref and b.open > p.open):
+            if p.folded > b.folded or p.gone > b.gone or (not p.ref and b.open > p.open):
                 hid.add(p.id)
     already = {e.data["post"] for e in effects if e.kind == "publish"}
-    for post in [p for p in after.of(Post) if p.folded and p.cover in hid and not p.gone] if hid else ():
+    covered = sorted((p for p in after.of(Post) if p.folded and p.cover in hid and not p.gone), key=reduce.post_key)
+    for post in reversed(covered) if hid else ():
         nxt = reduce.follow_cover(after, post.id, after[post.cover].cover if after[post.cover].folded else None)
         live = reduce.valid_cover(after, post, nxt, pending=True)
-        after = after.put(post := replace(post, folded=bool(live), cover=live))
+        d = after.subjects.get(post.about)
+        card = isinstance(d, Decision) and reduce.is_card(post, d)
+        if not live and card and (k := reduce.surface_card(after.subjects, d, post)):
+            live = reduce.valid_cover(after, post, k.id)
+        doc = reduce.card_doc(post, d.doc) if not live and post.ref and card and d.open else post.doc
+        after = after.put(post := replace(post, doc=doc, folded=bool(live), cover=live))
         if post.ref and post.id not in already and (not post.folded or after[post.cover].ref):
             after, more = publish(after, event, post)
             effects = [*effects, *more]

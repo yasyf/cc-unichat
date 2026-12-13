@@ -468,9 +468,9 @@ def test_a_change_not_ready_has_its_card_withdrawn_says_why_and_never_enqueues()
     assert not story.state[PR].ready and not story.state[APPROVAL].open
     effects = story("change.reported", PR, head=H1, ready=True)
     assert story.state[APPROVAL].open
-    new_card = f"post-{APPROVAL}.{story.state.seq}"
-    assert effects == [Effect("publish", {"post": CARD}), Effect("publish", {"post": new_card})]
-    assert story.state[CARD].folded is True and story.state[CARD].cover == new_card and not story.state[CARD].gone
+    assert effects == [Effect("publish", {"post": CARD})]
+    assert not story.state[CARD].folded and story.state[CARD].cover is None and not story.state[CARD].gone
+    assert [p.id for p in story.state.of(Post) if p.about == APPROVAL] == [CARD]
 
 
 def test_holding_a_queued_change_withdraws_it() -> None:
