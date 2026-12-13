@@ -27,15 +27,20 @@ def note(state: State, ask: Ask | None) -> str:
         return ""
     get, on = state.subjects.get, [state.subjects.get(i) for i in ask.wait.until]
     own = [r for r in on if isinstance(r, Run) and r.open and ask.id in (r.asks if r.role == "owner" else (r.about,))]
-    tasks = [t for t in state.of(Task) if t.ask == ask.id and t.open]
+    tasks = [t for t in state.live(Task) if t.ask == ask.id]
     work = [r for t in tasks for i in t.wait.until if isinstance(r := get(i), Run) and r.open]
     seen = [(r.wait.deadline or r.started or 0.0, seq(r.id), r.progress) for r in (*own, *work) if r.progress]
     return max(seen)[2] if seen else (ask.doing or "Reading your message") if own else ""
 
 
 def marked(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
+    if before.subjects is after.subjects:
+        return after, effects
     shown: list[Effect] = []
-    for ask in after.of(Ask):
+    seen = (*before.live(Ask), *after.live(Ask), after.subjects.get(f"ask-{event.seq}"))
+    cands = {a.id: cur for a in seen if isinstance(a, Ask) and isinstance(cur := after.subjects.get(a.id), Ask)}
+    reopened = any(a.id in before.subjects and not before[a.id].open for a in cands.values() if a.open)
+    for ask in after.of(Ask) if reopened else cands.values():
         was = before.subjects.get(ask.id)
         if ask.deleted or (was is not None and not (ask.open or was.open)):
             continue

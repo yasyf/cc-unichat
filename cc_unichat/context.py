@@ -546,7 +546,7 @@ def deviations(before: State, after: State, event: Event, effects: list[Effect])
     for d in after.live(Decision):
         for id in cited(d.doc):
             citing.setdefault(id, []).append(d.id)
-    for rec in after.of(Record):
+    for rec in after.tracked(Record):
         ok = rec.open or (rec.status == "open" and (rec.id in citing or qualifies(after, rec.cites)))
         if rec.kind != "deviation" or not ok:
             continue
