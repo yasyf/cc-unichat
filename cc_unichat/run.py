@@ -1391,10 +1391,11 @@ class BoxHost(Host):
                 if extra := tail[max(0, now[6] - before[6]) :]:
                     with stream.open("ab") as out:
                         out.write(extra if extra.endswith(b"\n") else extra + b"\n")
-            if done := settled_exit(run, inspect_stream(stream), stream, st):
+            if done := settled_exit(run, now := inspect_stream(stream), stream, st):
                 return done
+            nl = "" if not now[6] or stream.read_bytes().endswith(b"\n") else "\n"
             with stream.open("a") as out:
-                out.write(f"{EXIT}{code}}}\n")
+                out.write(f"{nl}{EXIT}{code}}}\n")
             done = settled_exit(run, inspect_stream(stream), stream, st)
             if not st and done and done[2]["outcome"] == "lost" and not done[2].get("result"):
                 return done[0], done[1], done[2] | {"result": NO_HEARTBEAT}
