@@ -804,3 +804,92 @@ def test_historical_judge_post_replay_delivers_advice_without_republishing(tmp_p
     assert outbox == [] and state.seq in state["run-2"].inbox and state.defects == {}
     rebuilt = log.replay(rebuild=True)
     assert not rebuilt["post-3"].draft and rebuilt.seq in rebuilt["run-2"].inbox and rebuilt.defects == {}
+
+
+def test_new_posts_and_decisions_never_set_draft_and_saved_legacy_draft_replays_cleanly(tmp_path: Path) -> None:
+    from cc_unichat.log import UPSERT_SUB, row
+    from cc_unichat.model import Wait
+    from cc_unichat.reduce import JUDGE_LEASE
+
+    # 1. New say posts (plain, thread, done, change) and decide cards never create draft=True posts.
+    log = Log(tmp_path / "draft-replay.db")
+    state = State()
+    for at, kind, subject, data in (
+        (
+            0.0,
+            "owner.said",
+            "https://acme.slack.com/archives/C1/p1700000000000100",
+            {"text": "ship it", "channel": "C1"},
+        ),
+        (1.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (2.0, "decide", "ask-1", {"doc": ASKED}),
+        (3.0, "say", "ask-1", {"doc": {**said("Update."), "thread": said("Thread detail.")}}),
+        (4.0, "say", "ask-1", {"doc": {"blocks": [{"kind": "change", "change": "o/r#1"}]}}),
+        (5.0, "say", "ask-1", {"doc": said("All done."), "done": True}),
+    ):
+        state, _ = log.append(state, at, kind, subject, data)
+    assert all(not p.draft for p in state.of(Post))
+
+    # Historical judge:post on a decision card delivers advice without republishing and rebuilds with zero defects.
+    state, outbox = log.append(state, 6.0, "judge.answered", "post-3", {"question": "post", "note": "Check cost."})
+    assert outbox == [] and state.seq in state["run-2"].inbox and state.defects == {}
+    rebuilt = log.replay(rebuild=True)
+    assert (
+        all(not p.draft for p in rebuilt.of(Post)) and rebuilt.seq in rebuilt["run-2"].inbox and rebuilt.defects == {}
+    )
+
+    # 2. A persisted historical Post(draft=True) row in SQLite loads intact and clears draft on deadline.fired.
+    legacy_post = Post(
+        id="post-99",
+        wait=Wait(deadline=JUDGE_LEASE),
+        about="ask-1",
+        channel="C1",
+        doc=said("Historical draft."),
+        at=0.0,
+        draft=True,
+    )
+    log.db.execute(UPSERT_SUB, row(legacy_post))
+    loaded = log.replay()
+    assert loaded["post-99"].draft is True and loaded["post-99"].open
+
+    loaded, post_outbox = log.append(
+        loaded, 7.0, "judge.answered", "post-99", {"question": "post", "note": "Old note."}
+    )
+    assert post_outbox == [] and loaded["post-99"].draft is True and loaded.defects == {}
+
+    loaded, due_outbox = log.append(loaded, JUDGE_LEASE, "deadline.fired", "post-99", {"deadline": JUDGE_LEASE})
+    assert [eff for _, eff in due_outbox] == [Effect("publish", {"post": "post-99"})]
+    assert loaded["post-99"].draft is False and loaded["post-99"].tries == 2 and loaded.defects == {}
+
+
+def test_say_preserves_own_reply_visible_same_place_replacement_and_durable_keep() -> None:
+    thread = "https://acme.slack.com/archives/C1/p1700000000000100"
+    story = Story()
+    story("owner.said", thread, text="ship it", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+
+    # Root update + visible same-place root replacement stays unfolded until replacement confirms delivery.
+    root_eff = story("say", "ask-1", doc=said("Status v1."), apart=True)
+    r1 = root_eff[0].data["post"]
+    r1_ref = "https://acme.slack.com/archives/C1/p1700000000000200"
+    story("post.published", r1, ref=r1_ref)
+    assert story.state[r1].to is None
+
+    rep_eff = story("say", "ask-1", doc=said("Status v2."), withdraws=r1)
+    r2 = rep_eff[0].data["post"]
+    assert story.state[r2].to is None and story.state[r2].supersedes == r1
+    assert not story.state[r1].folded
+
+    r2_ref = "https://acme.slack.com/archives/C1/p1700000000000300"
+    pub_r2 = story("post.published", r2, ref=r2_ref)
+    assert Effect("publish", {"post": r1}) in pub_r2
+    assert story.state[r1].folded is True and story.state[r1].cover == r2
+
+    # Own-reply in thread stays in the target thread and durable keep protects a post from auto-folding.
+    reply_eff = story("say", "ask-1", doc=said("Thread note."), to=r2)
+    rep = reply_eff[0].data["post"]
+    assert story.state[rep].to == r2_ref
+    rep_ref = "https://acme.slack.com/archives/C1/p1700000000000301?thread_ts=1700000000.000300&cid=C1"
+    story("post.published", rep, ref=rep_ref)
+    assert story("curated", "lane-a", keep=[r2]) == []
+    assert story.state[r2].kept is True and not story.state[r2].folded
