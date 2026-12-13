@@ -656,7 +656,7 @@ async def checkout(id: str, clone: Path | None, name: str, ref: str | None = Non
     tree = HOME / "checkouts" / id / name.rpartition("/")[2]
     if clone is None:
         if tree.exists():
-            shutil.rmtree(tree)
+            await asyncio.to_thread(shutil.rmtree, tree)
         empty = str(tree.parent / ".empty")
         env = {k: v for k in PUBLIC_ENV if (v := os.environ.get(k)) is not None}
         env |= {"HOME": empty, "XDG_CONFIG_HOME": empty, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
@@ -682,7 +682,7 @@ async def checkouts(id: str, repo_name: str | None = None, ref: str | None = Non
 
 async def cleanup_checkouts(id: str, gate: Path) -> None:
     if not gate.exists() and (made := HOME / "checkouts" / id).exists():
-        shutil.rmtree(made)
+        await asyncio.to_thread(shutil.rmtree, made)
         for target in (r for r in REPOS.values() if r.clone):
             await output("git", "-C", str(target.clone), "worktree", "prune")
 
