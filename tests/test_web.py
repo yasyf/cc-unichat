@@ -3665,6 +3665,426 @@ async def test_api_steps_and_item_redact_tokens_and_query_secrets(tmp_path: Path
             task.cancel()
 
 
+@pytest.mark.parametrize(
+    ("raw", "secret", "expected"),
+    [
+        pytest.param("Authorization: basic dXNlcjpwYXNz", "dXNlcjpwYXNz", "Authorization: …", id="basic-lower"),
+        pytest.param(
+            "Authorization  :\t  Bearer  \t eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2ln",
+            "eyJhbGciOi",
+            "Authorization  :\t  …",
+            id="bearer-mixed-spacing",
+        ),
+        pytest.param("Basic  \t dXNlcjpwYXNz==", "dXNlcjpwYXNz", "Basic  \t …", id="standalone-basic-mixed"),
+        pytest.param(
+            "Bearer \t synth_bearer_placeholder_01",
+            "synth_bearer_placeholder_01",
+            "Bearer \t …",
+            id="standalone-bearer-mixed",
+        ),
+        pytest.param(
+            "http.https://github.com/.extraheader=AUTHORIZATION: basic dXNlcjpwYXNz",
+            "dXNlcjpwYXNz",
+            "http.https://github.com/.extraheader=…",
+            id="git-extraheader-eq",
+        ),
+        pytest.param(
+            '[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic dXNlcjpwYXNz',
+            "dXNlcjpwYXNz",
+            '[http "https://github.com/"]\n\textraheader = …',
+            id="git-config-ini",
+        ),
+        pytest.param(
+            "http.https://github.com/.extraheader AUTHORIZATION: basic dXNlcjpwYXNz",
+            "dXNlcjpwYXNz",
+            "http.https://github.com/.extraheader AUTHORIZATION: …",
+            id="git-get-regexp",
+        ),
+        pytest.param(
+            'git -c http.extraheader="AUTHORIZATION: basic dXNlcjpwYXNz" fetch origin',
+            "dXNlcjpwYXNz",
+            'git -c http.extraheader="…" fetch origin',
+            id="git-dash-c-quoted",
+        ),
+        pytest.param(
+            r"git -c http.extraHeader=AUTHORIZATION:\ basic\ dXNlcjpwYXNz fetch",
+            "dXNlcjpwYXNz",
+            "git -c http.extraHeader=… fetch",
+            id="git-dash-c-escaped-space",
+        ),
+        pytest.param(
+            "http.extraheader = X-Custom-Auth: synth_custom_hdr_01",
+            "synth_custom_hdr_01",
+            "http.extraheader = …",
+            id="git-extraheader-custom-hdr",
+        ),
+        pytest.param(
+            "\x1b[1;31mAuthorization\x1b[0m: \x1b[33mBasic\x1b[0m \x1b[32mdXNlcjpwYXNz\x1b[0m",
+            "dXNlcjpwYXNz",
+            "Authorization: …",
+            id="ansi-colored-header",
+        ),
+        pytest.param(
+            "Auth\x1b[1;31moriz\x1b[0mation: Basic \x1b[32mdXNl\x1b[0mcjpwYXNz",
+            "dXNl",
+            "Authorization: …",
+            id="ansi-split-keyword-and-value",
+        ),
+        pytest.param(
+            "\x1b[32mHTTP_AUTHORIZATION\x1b[0m=\x1b[33msynth_ansi_env_01\x1b[0m",
+            "synth_ansi_env_01",
+            "HTTP_AUTHORIZATION=…",
+            id="ansi-http-authorization",
+        ),
+        pytest.param(
+            "HTTP_AUTHORIZATION=synth_env_raw_01 pytest -q",
+            "synth_env_raw_01",
+            "HTTP_AUTHORIZATION=… pytest -q",
+            id="http-authorization-env",
+        ),
+        pytest.param(
+            "HTTP_PROXY_AUTHORIZATION=Basic dXNlcjpwYXNz",
+            "dXNlcjpwYXNz",
+            "HTTP_PROXY_AUTHORIZATION=…",
+            id="http-proxy-authorization",
+        ),
+        pytest.param(
+            "x-authorization: synth_xauth_raw_01",
+            "synth_xauth_raw_01",
+            "x-authorization: …",
+            id="x-authorization-header",
+        ),
+        pytest.param(
+            "Proxy-Authorization: Bearer \t synth_proxy_tok_01",
+            "synth_proxy_tok_01",
+            "Proxy-Authorization: …",
+            id="proxy-authorization-header",
+        ),
+        pytest.param(
+            "| Authorization | Basic   \t dXNlcjpwYXNz | prod |",
+            "dXNlcjpwYXNz",
+            "| Authorization | … | prod |",
+            id="markdown-pipe-table",
+        ),
+        pytest.param(
+            "│ HTTP_AUTHORIZATION │ synth_box_tok_01 │ env │",
+            "synth_box_tok_01",
+            "│ HTTP_AUTHORIZATION │ … │ env │",
+            id="unicode-box-table",
+        ),
+        pytest.param(
+            "║ x-authorization ║ Bearer synth_dbl_box_01 ║",
+            "synth_dbl_box_01",
+            "║ x-authorization ║ … ║",
+            id="unicode-double-box-table",
+        ),
+        pytest.param(
+            f"Authorization{' ' * 48}Basic dXNlcjpwYXNz       ok",
+            "dXNlcjpwYXNz",
+            f"Authorization{' ' * 48}…       ok",
+            id="wide-aligned-table",
+        ),
+        pytest.param(
+            "HTTP_AUTHORIZATION\tsynth_tsv_tok_01",
+            "synth_tsv_tok_01",
+            "HTTP_AUTHORIZATION\t…",
+            id="tsv-table",
+        ),
+        pytest.param(
+            'headers["Authorization"] = "Basic dXNlcjpwYXNz"',
+            "dXNlcjpwYXNz",
+            'headers["Authorization"] = "…"',
+            id="indexed-assignment-double",
+        ),
+        pytest.param(
+            "headers['x-authorization'] = 'synth_idx_single_01'",
+            "synth_idx_single_01",
+            "headers['x-authorization'] = '…'",
+            id="indexed-assignment-single",
+        ),
+        pytest.param(
+            'os.environ["HTTP_AUTHORIZATION"] = "synth_idx_env_01"',
+            "synth_idx_env_01",
+            'os.environ["HTTP_AUTHORIZATION"] = "…"',
+            id="indexed-assignment-environ",
+        ),
+        pytest.param(
+            "headers[HTTP_AUTHORIZATION]=synth_idx_bash_01",
+            "synth_idx_bash_01",
+            "headers[HTTP_AUTHORIZATION]=…",
+            id="indexed-assignment-bash",
+        ),
+        pytest.param(
+            'headers[ "Authorization" ] := `Bearer synth_idx_bt_01`',
+            "synth_idx_bt_01",
+            'headers[ "Authorization" ] := `…`',
+            id="indexed-assignment-go-backtick",
+        ),
+        pytest.param(
+            'headers["x-authorization"] = "synth_truncated_without_closing_quote',
+            "synth_truncated_without_closing_quote",
+            'headers["x-authorization"] = "…',
+            id="indexed-assignment-truncated",
+        ),
+        pytest.param(
+            '("Authorization", "Basic dXNlcjpwYXNz")',
+            "dXNlcjpwYXNz",
+            '("Authorization", "…")',
+            id="structured-pair-tuple",
+        ),
+        pytest.param(
+            '["x-authorization", "synth_pair_list_01"]',
+            "synth_pair_list_01",
+            '["x-authorization", "…"]',
+            id="structured-pair-list",
+        ),
+        pytest.param(
+            "(b'authorization', b'Basic dXNlcjpwYXNz')",
+            "dXNlcjpwYXNz",
+            "(b'authorization', b'…')",
+            id="structured-pair-asgi-bytes",
+        ),
+        pytest.param(
+            'req.Header.Set("HTTP_AUTHORIZATION", "synth_setter_01")',
+            "synth_setter_01",
+            'req.Header.Set("HTTP_AUTHORIZATION", "…")',
+            id="structured-pair-setter",
+        ),
+        pytest.param(
+            '{"value": "synth_har_trunc_01", "name": "x-authorization"}, "tail": "cut',
+            "synth_har_trunc_01",
+            '{"value": "…", "name": "x-authorization"}, "tail": "cut',
+            id="reversed-har-truncated-text",
+        ),
+        pytest.param(
+            '{"Authorization": ["synth_mv_1", "synth_mv_2"], "tail": "cut',
+            "synth_mv_2",
+            '{"Authorization": ["…"], "tail": "cut',
+            id="multi-value-truncated-text",
+        ),
+        pytest.param(
+            "|Authorization|Basic dXNlcjpwYXNz|",
+            "dXNlcjpwYXNz",
+            "|Authorization|…|",
+            id="compact-pipe-table",
+        ),
+        pytest.param(
+            'curl -H "Authorization: Basic dXNlcjpwYXNz" -H "X-Authorization: synth_hdr2_01" "https://example.com/?token=SYNTHQ"',
+            "synth_hdr2_01",
+            'curl -H "Authorization: …" -H "X-Authorization: …" "https://example.com/?token=…"',
+            id="multi-secret-single-line",
+        ),
+        pytest.param(
+            '{"Authorization": "Digest username=\\"alice\\", response=\\"synth_digest_01\\""}',
+            "synth_digest_01",
+            '{"Authorization": "…"}',
+            id="json-digest-escaped-quotes",
+        ),
+    ],
+)
+def test_scrub_masks_authorization_variants_using_synthetic_placeholders(raw: str, secret: str, expected: str) -> None:
+    masked = web.scrub(raw)
+    assert secret not in masked
+    assert masked == expected
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "Authorization is required before deploying.",
+        "Check authorization headers in web.py",
+        "No authorization header present",
+        "The authorization token was rotated",
+        "authorization failed with 401",
+        "Basic authentication uses a base64 token",
+        "Bearer tokens expire after 1 hour",
+        "basic usage of the CLI",
+        "The bearer of bad news",
+        "Basic Auth is disabled",
+        "basic HTTP/1.1 support",
+        "basic config-file format",
+        "HTTP_AUTHORIZATION is not set",
+        "x-authorization header was missing",
+        "git config http.extraheader is unset",
+        "reauthorization: enabled",
+        "Authorization header: missing",
+        "task-123456789012345 ask-123456789012345 sk-123456789",
+        '["Authentication", "Authorization", "Auditing"]',
+        '{"headers": ["Authorization", "Content-Type", "Accept"]}',
+        "| Authorization | --- |",
+        "| Authorization |   |",
+        "\x1b[32mAll 42 tests passed\x1b[0m",
+        "\x1b[32mBasic authentication works\x1b[0m",
+    ],
+)
+def test_scrub_preserves_harmless_prose_and_colored_non_secrets(prose: str) -> None:
+    assert web.scrub(prose) == prose
+
+
+@pytest.mark.anyio
+async def test_api_steps_and_item_scrub_all_fields_structured_pairs_and_valid_json(tmp_path: Path) -> None:
+    structured_json = json.dumps(
+        {
+            "headers": {
+                "Authorization": "Basic dXNlcjpwYXNz",
+                "x-authorization": "synth_json_xauth_01",
+                "HTTP_AUTHORIZATION": "synth_json_env_01",
+                "Proxy-Authorization": ["synth_mv_a", "synth_mv_b"],
+                "Accept": "application/json",
+            },
+            "pairs": [["Authorization", "synth_pair_json_01"], ["Host", "example.com"]],
+            "har": [
+                {"name": "Authorization", "value": "synth_har_fwd_01"},
+                {"value": "synth_har_rev_01", "name": "x-authorization"},
+            ],
+            "nested": json.dumps({"http.https://github.com/.extraheader": "AUTHORIZATION: basic dXNlcjpwYXNz"}),
+            "prose": "Basic authentication uses a base64 token; Authorization is required.",
+            "query": "https://example.com/file?token=SYNTHQUERY01&ref=main",
+            "tok": "ghp_1234567890abcdef",
+        }
+    )
+    colored_json = (
+        '{\x1b[1;34m"value"\x1b[0m: \x1b[0;32m"synth_jq_rev_01"\x1b[0m, '
+        '\x1b[1;34m"name"\x1b[0m: \x1b[0;32m"Authorization"\x1b[0m}'
+    )
+    long_cmd = 'git -c http.https://github.com/.extraheader="AUTHORIZATION: basic dXNlcjpwYXNz" fetch origin'
+    stream = tmp_path / "run-2.jsonl"
+    stream.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "ccu.start", "host": "local"}),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "c1",
+                        "name": "shell",
+                        "args": {
+                            "command": long_cmd,
+                            "description": "Run with x-authorization: synth_desc_01",
+                        },
+                        "result": {"success": {"stdout": structured_json}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "c2",
+                        "name": "shell",
+                        "args": {"command": 'headers["HTTP_AUTHORIZATION"] = "synth_arg_idx_01"'},
+                        "result": {"success": {"stdout": colored_json}},
+                    }
+                ),
+            ]
+        )
+        + "\n"
+    )
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "check auth"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", "ask-1", {"brief": "Run auth check with x-authorization: synth_brief_01", "role": "job"})
+    job_run = f"run-{daemon.state.seq}"
+    daemon.submit("run.started", job_run, {"host": "local", "stream": str(stream), "pid": 1})
+    daemon.submit(
+        "run.ended",
+        job_run,
+        {"outcome": "failed", "result": "step failed\nAuthorization: basic dXNlcjpwYXNz\nend"},
+    )
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def get(path: str) -> tuple[bytes, bytes]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Ccu-Token: {channel.token}\r\n\r\n".encode())
+        raw = await reader.read()
+        writer.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        return head.split(b"\r\n")[0], body
+
+    try:
+        status, body = await get(f"/api/run/{job_run}/steps?after=0")
+        assert status == b"HTTP/1.1 200 OK"
+        raw_text = body.decode()
+        for leaked in (
+            "dXNlcjpwYXNz",
+            "synth_json_xauth_01",
+            "synth_json_env_01",
+            "synth_mv_a",
+            "synth_mv_b",
+            "synth_pair_json_01",
+            "synth_har_fwd_01",
+            "synth_har_rev_01",
+            "synth_desc_01",
+            "synth_arg_idx_01",
+            "synth_jq_rev_01",
+            "SYNTHQUERY01",
+            "ghp_1234567890abcdef",
+        ):
+            assert leaked not in raw_text
+
+        payload = json.loads(body)
+        step0, step1 = payload["steps"][0], payload["steps"][1]
+        assert step0["title"] == "Run with x-authorization: …"
+        assert step0["description"] == "Run with x-authorization: …"
+        assert 'extraheader="…"' in step0["input"]
+        inner = json.loads(step0["output"])
+        assert inner["headers"] == {
+            "Authorization": "…",
+            "x-authorization": "…",
+            "HTTP_AUTHORIZATION": "…",
+            "Proxy-Authorization": ["…", "…"],
+            "Accept": "application/json",
+        }
+        assert inner["pairs"] == [["Authorization", "…"], ["Host", "example.com"]]
+        assert inner["har"] == [
+            {"name": "Authorization", "value": "…"},
+            {"value": "…", "name": "x-authorization"},
+        ]
+        assert json.loads(inner["nested"]) == {"http.https://github.com/.extraheader": "…"}
+        assert inner["prose"] == "Basic authentication uses a base64 token; Authorization is required."
+        assert inner["query"] == "https://example.com/file?token=…&ref=main"
+        assert inner["tok"] == "…"
+
+        assert step1["input"] == 'headers["HTTP_AUTHORIZATION"] = "…"'
+        assert json.loads(step1["output"]) == {"value": "…", "name": "Authorization"}
+
+        item_status, item_body = await get(f"/api/item/{job_run}")
+        assert item_status == b"HTTP/1.1 200 OK"
+        item_data = json.loads(item_body)
+        assert item_data["result"] == "step failed\nAuthorization: …\nend"
+        assert "synth_brief_01" not in item_data["task_brief"]
+        assert item_data["task_brief"] == "Run auth check with x-authorization: …"
+
+        by_sub = {m["subject"]: m for m in channel.page()["history"]}
+        assert by_sub[job_run]["reason"] == "failed: step failed\nAuthorization: …\nend"
+    finally:
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+
+def test_scrub_stays_fast_without_repeated_scanning_on_large_inputs() -> None:
+    harmless = "normal dashboard log line\n" * 16_000
+    large_json = json.dumps({"lines": ["harmless line " * 10] * 3000, "Authorization": "Basic dXNlcjpwYXNz"})
+    repeated_words = "Authorization " * 20_000 + "Authorization: basic dXNlcjpwYXNz"
+    wide_spaces = "Authorization" + " " * 100_000 + "ok"
+
+    t0 = time.monotonic()
+    assert web.scrub(harmless) == harmless
+    scrubbed_json = web.scrub(large_json)
+    scrubbed_words = web.scrub(repeated_words)
+    assert web.scrub(wide_spaces) == wide_spaces
+    elapsed = time.monotonic() - t0
+
+    assert "dXNlcjpwYXNz" not in scrubbed_json
+    assert json.loads(scrubbed_json)["Authorization"] == "…"
+    assert "dXNlcjpwYXNz" not in scrubbed_words
+    assert scrubbed_words.endswith("Authorization: …")
+    assert elapsed < 2.0
+
+
 def test_site_failure_reasons_name_the_failing_line_and_drop_bare_status() -> None:
     site = (web.SITE / "app.js").read_text()
 
@@ -4855,7 +5275,7 @@ def test_site_post_titles_and_progress_word_clip() -> None:
             "      ],",
             "    },",
             "    'ask-same': {",
-            '      id: \'ask-same\', title: "A heartbeat tracks the run; it doesn\'t renew a host lease",',
+            "      id: 'ask-same', title: \"A heartbeat tracks the run; it doesn't renew a host lease\",",
             "      status: 'done', open: true, tasks: [], changes: [], decisions: [], on: [],",
             "      posts: [",
             "        { id: 'post-same', at: 1030, doc: {",
@@ -4964,14 +5384,12 @@ def test_site_post_titles_and_progress_word_clip() -> None:
         {"kind": "text", "text": "\nOutro"},
     ]
     assert '<p class="post-title">Started tracing heartbeat and host lease code</p>' in got["askHtml"]
-    assert (
-        got["askHtml"].index('<p class="post-title">Started tracing heartbeat and host lease code</p>')
-        < got["askHtml"].index('data-doc="post-post-old"')
-    )
+    assert got["askHtml"].index('<p class="post-title">Started tracing heartbeat and host lease code</p>') < got[
+        "askHtml"
+    ].index('data-doc="post-post-old"')
     assert '<p class="post-title">Restart claims a fresh host instead</p>' in got["askHtml"]
-    assert (
-        got["askHtml"].index('<p class="post-title">Restart claims a fresh host instead</p>')
-        < got["askHtml"].index('data-doc="thread-post-thread"')
+    assert got["askHtml"].index('<p class="post-title">Restart claims a fresh host instead</p>') < got["askHtml"].index(
+        'data-doc="thread-post-thread"'
     )
     assert "post-title" not in got["sameHtml"] and headline not in got["sameHtml"]
     assert 'data-doc="post-post-same"' in got["sameHtml"]

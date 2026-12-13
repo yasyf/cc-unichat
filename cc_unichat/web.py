@@ -45,6 +45,89 @@ SECRET = re.compile(
     r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=)[^&\s\"'\\]+)"
     r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
 )
+ANSI = re.compile(r"(?:\\u001b|\\x1b|\\033|\x1b)(?:\[[0-9;?]{0,32}[ -/]{0,4}[@-~]|\([A-Za-z0-9])")
+SECRET_HINTS = "token= sig= signature= x-amz- ghp_ gho_ ghs_ ghu_ ghr_ github_pat_ sk- xoxb- xoxp- xapp-".split()
+AUTH_HINTS = ("authorization", "extraheader", "basic", "bearer")
+PAIR_NAMES, PAIR_VALUES = ("name", "key", "header", "field"), ("value", "values")
+
+
+def auth_patterns() -> tuple[str, str, str]:
+    extra = r"(?:http\.(?:[^\s=\"']{1,200}\.)?)?extraheader"
+    name = rf"(?:(?:http[_-])?(?:(?:proxy|x)[_-])?authorization|{extra})"
+    b, ws, bar, oq = r"(?:(?<![\w-])|(?<=\\[nrt]))", r"(?:[ \t]|\\[ t])", "|│┃║", r'(?:\\?["\'])?'
+    w0, w1, end = f"{ws}{{0,128}}", f"{ws}{{1,128}}", rf"(?:[{bar}\r\n]|$)"
+    qs = (("", r'\\"', '^"'), ("[bru]?", '"', "^"), ("[bru]?", "'", "^"), ("", "`", "^"))
+    q = "|".join(rf"{p}{c}(?:\\[{e}\r\n]|[^{c[-1]}\\\r\n]){{1,4096}}(?:{c}|$)" for p, c, e in qs)
+    ql = rf"{q}|\[[^\]\r\n]{{1,4096}}(?:\]|$)"
+    sch = r"basic|bearer|token|oauth|apikey|bot|session|negotiate|ntlm|hoba|mutual|hmac|ssws|splunk"
+    unq = (
+        rf"(?!(?:null|true|false)\b)(?:[a-z][a-z0-9_-]{{0,63}}{w0}:{w0})?(?:(?:digest|aws4-hmac-sha256){w1}"
+        rf"[^\r\n\"'{bar}}}\]]{{1,4096}}|(?:(?:{sch}){w1})?[^\x00-\x1f\s\"'`\\{bar},;(){{}}\[\]<>]{{1,4096}})"
+    )
+    delim = rf"{oq}(?:{w0}(?:\]{w0})?(?:==|!=|:=|=>|->|[:=]){w0}|[ ]{{0,128}}\t[ \t]{{0,128}}|[ ]{{2,128}})"
+    pkey, mix = rf'(?:\\?"|[bru]?["\']){name}\\?["\']', r"(?-i:[A-Za-z]*[a-z][A-Z][A-Za-z]*[a-z][A-Z])"
+    bc, rc = "a-z0-9+/=-", "a-z0-9._~+/=-"
+    auth = (
+        rf"({b}{name})(?:({oq}{w0}[{bar}][ \t]{{0,128}})((?![-: \t]*{end})[^\r\n{bar}]{{1,4096}}?)(?=[ \t]*{end})"
+        rf"|({delim})({ql}|{unq}))"
+        rf"|({b}{extra}[ \t]{{1,32}})({q})"
+        rf"|([(\[]{w0}{pkey}{w0},{w0})({ql})(?={w0}[)\]])"
+        rf"|({b}basic{w1})((?=[{bc}]{{8}})(?:[a-z0-9-]*[0-9+/=]|{mix})[{bc}]{{1,4096}})"
+        rf"|({b}bearer{w1})((?=[{rc}]{{8}})"
+        rf"(?:[a-z0-9-]*[0-9+/=_]|[a-z0-9_-]+\.[{rc}]|{mix}|(?:[a-z0-9]+-){{2}}[a-z0-9]+)[{rc}]{{1,4096}})"
+    )
+    np, vp = rf"{oq}(?:{'|'.join(PAIR_NAMES)}){oq}{w0}[:=]{w0}{pkey}", rf"{oq}values?{oq}{w0}[:=]{w0}"
+    gap = rf"{w0},(?:[^}}{{]{{0,160}},)?[ \t\r\n]{{0,32}}"
+    return name, auth, rf"({np}{gap}{vp})({ql})|({vp})({ql})(?={gap}{np})"
+
+
+AUTH_KEY, AUTH, AUTH_KV = (re.compile(p, re.I) for p in auth_patterns())
+
+
+def mask_match(m: re.Match[str]) -> str:
+    *head, val = (v for v in m.groups() if v is not None)
+    q = o[0] if (o := re.match(r'^(\[|\\"|`|[bru]?["\'])', val, re.I)) else ""
+    c = q if q == '\\"' else q[-1:]
+    op, cl, end = ('["', '"]', "]") if q == "[" else (q, c, c)
+    return f"{''.join(head)}{op}…{cl if q and val.endswith(end) and len(val) > len(q) else ''}"
+
+
+def auth_key(key: Any) -> bool:
+    return isinstance(key, str) and bool(AUTH_KEY.fullmatch((ANSI.sub("", key) if "\x1b" in key else key).strip()))
+
+
+def scrub(value: Any, depth: int = 0, mask: bool = False) -> Any:
+    if isinstance(value, str):
+        if mask:
+            return "…" if value.strip() else value
+        plain = ANSI.sub("", value) if any(x in value for x in ("\x1b", "\\u001b", "\\x1b", "\\033")) else value
+        low = plain.lower()
+        has_s, has_a = any(h in low for h in SECRET_HINTS), any(h in low for h in AUTH_HINTS)
+        if not (has_s or has_a):
+            return value
+        if depth < 3 and plain.lstrip()[:1] in "{[":
+            try:
+                parsed = json.loads(plain)
+            except json.JSONDecodeError:
+                pass
+            else:
+                return json.dumps(out, ensure_ascii=False) if (out := scrub(parsed, depth + 1)) != parsed else value
+        out = SECRET.sub(r"\1…", plain) if has_s else plain
+        if has_a:
+            out = AUTH_KV.sub(mask_match, out) if "value" in low and any(k in low for k in PAIR_NAMES) else out
+            out = AUTH.sub(mask_match, out)
+        return out if out != plain else value
+    if isinstance(value, Mapping):
+        pair = not mask and any(auth_key(v) for k, v in value.items() if isinstance(k, str) and k.lower() in PAIR_NAMES)
+        return {
+            k: scrub(v, depth, mask or auth_key(k) or (pair and isinstance(k, str) and k.lower() in PAIR_VALUES))
+            for k, v in value.items()
+        }
+    if isinstance(value, list | tuple):
+        if not mask and len(value) == 2 and auth_key(value[0]):
+            return [value[0], scrub(value[1], depth, True)]
+        return [scrub(v, depth, mask) for v in value]
+    return {scrub(v, depth, mask) for v in value} if isinstance(value, set | frozenset) else value
 
 
 class WebError(ValueError): ...
@@ -497,8 +580,8 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             done = run_title(state, run_sub) or task or for_title or "Turn completed"
             paid = run_sub.dollars if run_sub else data.get("dollars", 0.0)
             body = res.strip() if st != "done" and isinstance(res, str) else ""
-            tail = SECRET.sub(r"\1…", body.removeprefix(f"{outcome}: ")[-2000:]) if "\n" in body else ""
-            reason = None if st == "done" else f"{outcome}: {tail}" if tail else pages.failure(outcome, res)
+            tail = scrub(body.removeprefix(f"{outcome}: ")[-2000:]) if "\n" in body else ""
+            reason = None if st == "done" else f"{outcome}: {tail}" if tail else scrub(pages.failure(outcome, res))
             lbl = f"{role} {'finished' if st == 'done' else st}"
             said = {"label": lbl, "status": st, "dollars": paid, "text": done} | ({"reason": reason} if reason else {})
         case _:
@@ -682,7 +765,7 @@ class Web:
                     out = steps(p, after) if p and p.is_file() else None
                 elif signed:
                     out = item_row(s, unquote(path[10:]), self.daemon.now(), self.daemon.log)
-                body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
+                body = json.dumps(scrub(out), default=sorted).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
                 body = json.loads(await reader.readexactly(int(headers.get("content-length", "0"))))
