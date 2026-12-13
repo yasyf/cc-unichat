@@ -392,6 +392,8 @@ class Daemon:
             subject = found
         if isinstance(ev_data := prepare(self.state, ev_kind, subject, data, local=local), str):
             return {"refused": ev_data}
+        if ev_kind in ("drive.started", "drive.revised"):
+            subject = ev_data["plan"]["lane_id"]
         trial = Event(self.state.seq + 1, self.now(), ev_kind, subject, json.loads(json.dumps(ev_data)))
         try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
             reduce.applied(self.state, trial)

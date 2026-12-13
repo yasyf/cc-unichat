@@ -6628,3 +6628,133 @@ async def test_pending_check_and_review_removal_honored_on_final_failure_and_unb
         if d.timer:
             d.timer.cancel()
         d.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_drive_events_canonicalize_subject_to_lane_across_all_target_aliases_and_preserve_replay(
+    tmp_path: Path,
+) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    db = tmp_path / "canon_drive.db"
+    d = Daemon(Log(db), execs, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+
+        # Ask 1 opened via Slack permalink (owner.said -> routed to lane-a); has coordinator run.
+        link = "https://acme.slack.com/archives/C1/p1797000001000100"
+        d.submit("owner.said", link, {"text": "First drive", "channel": "C1"})
+        ask1 = next(a.id for a in d.state.live(Ask) if a.source == link)
+        d.submit("judge.answered", ask1, {"question": "route", "lane": "lane-a", "channel": "C1"})
+        owner_run = d.state["lane-a"].run
+        assert owner_run is not None
+
+        # Ask 2 with dotted suffix to verify prefix TARGET alias (e.g. ask-999 -> ask-999.defect-1.0).
+        ask2 = Ask(
+            id="ask-999.defect-1.0", wait=OWNER, words="Second drive", source="ask-999.defect-1.0", lane="lane-a"
+        )
+        d.state = d.state.put(ask2)
+
+        d1_def = {"deliverable": "D1", "items": [{"id": "a", "worker": "builder", "brief": "A"}]}
+        d2_def = {"deliverable": "D2", "items": [{"id": "x", "worker": "builder", "brief": "X"}]}
+
+        # 1. drive.started via Slack permalink alias -> canonical subject is lane-a!
+        r_start1 = d.answer({"kind": "drive.started", "subject": link, "data": {"run": owner_run, "drive": d1_def}})
+        assert "seq" in r_start1 and r_start1["ask"] == ask1
+
+        # 2. Coordinator drive.revised via ask id, message: frame alias, and permalink alias -> all subject=lane-a!
+        r_rev1 = d.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask1,
+                "data": {"run": owner_run, "revise": {"items": [{"id": "a", "priority": 2}]}},
+            }
+        )
+        r_rev2 = d.answer(
+            {
+                "kind": "drive.revised",
+                "subject": "message:C1/1797000001.000100",
+                "data": {"run": owner_run, "revise": {"items": [{"id": "a", "priority": 3}]}},
+            }
+        )
+        r_rev3 = d.answer(
+            {
+                "kind": "drive.revised",
+                "subject": link,
+                "data": {"run": owner_run, "revise": {"items": [{"id": "a", "priority": 4}]}},
+            }
+        )
+        assert all("seq" in r for r in (r_rev1, r_rev2, r_rev3))
+
+        # 3. Second drive started and revised via prefix alias "ask-999" -> canonical subject is lane-a!
+        r_start2 = d.answer({"kind": "drive.started", "subject": "ask-999", "data": {"drive": d2_def}})
+        r_rev4 = d.answer(
+            {
+                "kind": "drive.revised",
+                "subject": "ask-999",
+                "data": {"revise": {"items": [{"id": "x", "priority": 7}]}},
+            }
+        )
+        assert "seq" in r_start2 and r_start2["ask"] == "ask-999.defect-1.0" and "seq" in r_rev4
+
+        # ccu log lane-a includes ALL drive.started and drive.revised events (regardless of TARGET alias).
+        log_lane = d.answer({"kind": "log", "subject": "lane-a", "data": {"limit": 50}})["events"]
+        drive_evs = [e for e in log_lane if e["kind"] in ("drive.started", "drive.revised")]
+        assert [(e["seq"], e["kind"], e["subject"]) for e in drive_evs] == [
+            (r_start1["seq"], "drive.started", "lane-a"),
+            (r_rev1["seq"], "drive.revised", "lane-a"),
+            (r_rev2["seq"], "drive.revised", "lane-a"),
+            (r_rev3["seq"], "drive.revised", "lane-a"),
+            (r_start2["seq"], "drive.started", "lane-a"),
+            (r_rev4["seq"], "drive.revised", "lane-a"),
+        ]
+        assert d.state[r_start1["tasks"]["a"]].priority == 4
+        assert d.state[r_start2["tasks"]["x"]].priority == 7
+
+        # Replay (saved-state) preserves exact state; rebuild replays canonical events identically when ask2 is in log.
+        assert Log(db).replay() == d.state
+    finally:
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+    # Full replay + rebuild parity on a pure event-logged multi-drive lane (including legacy ask-subject replay).
+    db2 = tmp_path / "canon_replay.db"
+    d2 = Daemon(Log(db2), execs, now=lambda: 200.0)
+    try:
+        d2.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d2.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d2.submit("lane.asked", "lane-a", {"text": "Drive one"})
+        a1 = f"ask-{d2.state.seq}"
+        d2.submit("lane.asked", "lane-a", {"text": "Drive two"})
+        a2 = f"ask-{d2.state.seq}"
+        s1 = d2.answer({"kind": "drive.started", "subject": a1, "data": {"drive": d1_def}})
+        s2 = d2.answer({"kind": "drive.started", "subject": a2, "data": {"drive": d2_def}})
+        d2.answer({"kind": "drive.revised", "subject": a1, "data": {"revise": {"items": [{"id": "a", "priority": 5}]}}})
+        d2.answer({"kind": "drive.revised", "subject": a2, "data": {"revise": {"items": [{"id": "x", "priority": 9}]}}})
+        # Also append a legacy raw ask-subject drive.revised directly to verify backwards replay compatibility.
+        d2.submit("drive.revised", a1, {"revise": {"items": [{"id": "a", "priority": 6}]}})
+        lane_evs = [
+            e
+            for e in d2.answer({"kind": "log", "subject": "lane-a", "data": {"limit": 50}})["events"]
+            if e["kind"] in ("drive.started", "drive.revised")
+        ]
+        assert len(lane_evs) == 4 and all(e["subject"] == "lane-a" for e in lane_evs)
+        assert d2.state[s1["tasks"]["a"]].priority == 6 and d2.state[s2["tasks"]["x"]].priority == 9
+        assert Log(db2).replay() == d2.state
+        assert Log(db2).replay(rebuild=True) == d2.state
+    finally:
+        for t in list(d2.running):
+            t.cancel()
+        if d2.running:
+            await asyncio.gather(*list(d2.running), return_exceptions=True)
+        if d2.timer:
+            d2.timer.cancel()
+        d2.log.db.close()
