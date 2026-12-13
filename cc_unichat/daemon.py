@@ -11,7 +11,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, doc, drive, hosts, pages, picture, prcard, reduce, spend
+from . import changes, clock, context, curate, doc, drive, hosts, pages, picture, prcard, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -58,6 +58,8 @@ def prepare(
             return f"{subject} is outside this run's lane"
     if kind in ("curated", "lane.configured") and data.get("run") and lane != subject:
         return f"{subject} is outside this run's lane"
+    if kind == "curated":
+        return data if (why := curate.refused(subjects, subject, data, strict=True)) is None else why
     if kind == "lane.asked":
         parent, target = data.get("parent"), subjects.get(subject)
         if parent is None and data.get("run"):
