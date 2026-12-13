@@ -371,7 +371,7 @@ def child_of(s: Subject) -> str | None:
 
 
 def waiting(state: State, ask: Ask) -> set[str]:
-    return {s.id for s in state.subjects.values() if s.open and child_of(s) == ask.id}
+    return {s.id for s in state.live(Subject) if child_of(s) == ask.id}
 
 
 def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:

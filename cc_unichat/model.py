@@ -229,26 +229,105 @@ class Effect:
     data: Mapping[str, Any]
 
 
+DONE_REC = frozenset({"done", "ruled", "superseded", "closed"})
+
+
+def _aux_subject(subs: Mapping[str, Subject], s: Subject) -> bool:
+    if isinstance(s, Lane) or type(s).__name__ == "Idle":
+        return True
+    if isinstance(s, Record):
+        return s.status not in DONE_REC
+    return isinstance(s, Post) and (
+        bool(s.returned and not s.ref) or (isinstance(d := subs.get(s.about), Decision) and d.open)
+    )
+
+
 @dataclass(frozen=True)
 class State:
     subjects: Mapping[str, Subject] = MappingProxyType({})
     seq: int = 0
     defects: Mapping[str, int] = MappingProxyType({})
+    _live: Mapping[str, Subject] | None = field(default=None, repr=False, compare=False)
+    _aux: Mapping[str, Subject] | None = field(default=None, repr=False, compare=False)
+
+    def _index(self) -> tuple[Mapping[str, Subject], Mapping[str, Subject]]:
+        if self._live is not None and self._aux is not None:
+            return self._live, self._aux
+        live, aux, subs = {}, {}, self.subjects
+        for k, s in subs.items():
+            if s.open:
+                live[k] = s
+            if _aux_subject(subs, s):
+                aux[k] = s
+        lp, ap = MappingProxyType(live), MappingProxyType(aux)
+        object.__setattr__(self, "_live", lp)
+        object.__setattr__(self, "_aux", ap)
+        return lp, ap
 
     def __getitem__(self, id: str) -> Any:
         return self.subjects[id]
 
     def put(self, *subjects: Subject) -> State:
-        return replace(self, subjects=MappingProxyType({**self.subjects, **{s.id: s for s in subjects}}))
+        if not subjects:
+            return self
+        old_live, old_aux = self._index()
+        subs = MappingProxyType({**self.subjects, **{s.id: s for s in subjects}})
+        live = dict(old_live)
+        for s in subjects:
+            if s.open:
+                live[s.id] = s
+            else:
+                live.pop(s.id, None)
+        flipped = [
+            s for s in subjects if isinstance(s, Decision) and (o := self.subjects.get(s.id)) and o.open != s.open
+        ]
+        if flipped or any(_aux_subject(subs, s) or s.id in old_aux for s in subjects):
+            aux = dict(old_aux)
+            for s in subjects:
+                if _aux_subject(subs, s):
+                    aux[s.id] = s
+                else:
+                    aux.pop(s.id, None)
+            if closed := {s.id for s in flipped if not s.open}:
+                for k in [
+                    k for k, v in aux.items() if isinstance(v, Post) and v.about in closed and not _aux_subject(subs, v)
+                ]:
+                    aux.pop(k, None)
+            if reopened := {s.id for s in flipped if s.open}:
+                aux |= {k: v for k, v in subs.items() if isinstance(v, Post) and v.about in reopened}
+            new_aux: Mapping[str, Subject] = MappingProxyType(aux)
+        else:
+            new_aux = old_aux
+        return replace(self, subjects=subs, _live=MappingProxyType(live), _aux=new_aux)
 
     def drop(self, *ids: str) -> State:
-        return replace(self, subjects=MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids}))
+        if not (drop_set := {i for i in ids if i in self.subjects}):
+            return self
+        old_live, old_aux = self._index()
+        subs = MappingProxyType({k: v for k, v in self.subjects.items() if k not in drop_set})
+        live = MappingProxyType({k: v for k, v in old_live.items() if k not in drop_set})
+        decs = {i for i in drop_set if isinstance(self.subjects.get(i), Decision)}
+        aux = (
+            MappingProxyType(
+                {
+                    k: v
+                    for k, v in old_aux.items()
+                    if k not in drop_set and not (isinstance(v, Post) and v.about in decs and not _aux_subject(subs, v))
+                }
+            )
+            if decs or any(i in old_aux for i in drop_set)
+            else old_aux
+        )
+        return replace(self, subjects=subs, _live=live, _aux=aux)
 
     def of[S: Subject](self, cls: type[S]) -> Iterator[S]:
         return (s for s in self.subjects.values() if isinstance(s, cls))
 
     def live[S: Subject](self, cls: type[S]) -> Iterator[S]:
-        return (s for s in self.of(cls) if s.open)
+        return (s for s in self._index()[0].values() if isinstance(s, cls))
+
+    def tracked[S: Subject](self, cls: type[S]) -> Iterator[S]:
+        return (s for s in self._index()[1].values() if isinstance(s, cls))
 
     def defect(self, signature: str) -> State:
         return replace(self, defects=MappingProxyType({**self.defects, signature: self.defects.get(signature, 0) + 1}))
