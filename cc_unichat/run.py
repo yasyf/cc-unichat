@@ -403,9 +403,8 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
     if event.kind == "deadline.fired" and isinstance(task := state.subjects.get(event.subject), Task):
         return {"task": task.id, "brief": task.brief}
     if event.kind == "deadline.fired" and event.subject.startswith("idle-"):
-        if isinstance(ask := state.subjects.get(event.subject.removeprefix("idle-")), Ask):
-            _, failed, _ = ask_activity(state, ask)
-            why = failed or ["no active, queued, or waited work"]
+        if isinstance(ask := state.subjects.get(event.subject.removeprefix("idle-")), Ask) and ask.open:
+            why = ask_activity(state, ask)[1] or ["no active, queued, or waited work"]
             return {"stranded": {"ask": ask.id, "deliverable": context.deliverable_of(ask), "reasons": why}}
     if event.kind in ("run.ended", "deadline.fired") and isinstance(r := state.subjects.get(event.subject), Run):
         if r.open or not isinstance(task := state.subjects.get(r.about), Task):
