@@ -1176,8 +1176,25 @@ async def cursor_paid(client: CursorCloud, head: Mapping[str, Any], rid: str | N
     return {"total_cost_usd": usd, "modelUsage": {model: mu | {"costUSD": usd}}, "session_id": aid, "scoped": scoped}
 
 
-async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any], run: Run, **kw: Any) -> Outcome:
+async def cursor_head(repo_name: str, git: Any) -> str | None:
+    branches = git.get("branches") if isinstance(git, Mapping) else None
+    if not isinstance(branches, list) or len(branches) != 1 or not isinstance(entry := branches[0], Mapping):
+        return None
+    if (rurl := entry.get("repoUrl")) and hosts.repo_key(str(rurl)) != hosts.repo_key(f"github.com/{repo_name}"):
+        return None
+    if not (branch := str(entry.get("branch") or "").strip().removeprefix("refs/heads/")):
+        return None
+    ref, clone = f"refs/heads/{branch}", repo(repo_name).clone
+    at, url = (("-C", str(clone)), "origin") if clone else ((), f"{PUBLIC_GIT}/{repo_name}.git")
+    code, said = await spawned("git", *at, "ls-remote", "--heads", "--", url, ref, stdin="")
+    return None if code else next((p[0] for ln in said.splitlines() if (p := ln.split("\t", 1))[1:] == [ref]), None)
+
+
+async def cursor_settle(
+    client: CursorCloud, path: Path, head: Mapping[str, Any], run: Run, state: State | None = None, **kw: Any
+) -> Outcome:
     aid, rid, status, res = head["agent_id"], head.get("run_id"), kw.get("status"), kw.get("result")
+    info: Mapping[str, Any] = {}
     if status is None or (res is None and status == "FINISHED"):
         try:
             info = await client.status(aid, rid)
@@ -1192,11 +1209,15 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
         return done
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
     why = None if code is not None else (res or f"lost: cursor run {rid or aid} ended with status {status}")
+    task = state.subjects.get(run.about) if state is not None else None
+    repo_name = task.repo if isinstance(task, Task) and task.needs.get("node") == "work" else None
+    sha = await cursor_head(repo_name, kw.get("git") or info.get("git")) if repo_name and code == 0 else None
     rec = {"type": "result", "subtype": "success" if code == 0 else "error", "is_error": code != 0}
     rec |= {"result": res or why} | await cursor_paid(client, head, rid)
+    hline = f"{json.dumps({'type': 'ccu.head', 'head': sha})}\n" if sha else ""
     exit_line = json.dumps({"type": "ccu.exit", "code": code, "why": why}) if why else EXIT + f"{json.dumps(code)}}}"
-    write_private(path, json.dumps(rec) + "\n" + exit_line + "\n", "a")
-    return "run.ended", run.id, ending(rec, code, path.stat().st_size, why)
+    write_private(path, json.dumps(rec) + "\n" + hline + exit_line + "\n", "a")
+    return "run.ended", run.id, ending(rec, code, path.stat().st_size, why) | ({"head": sha} if sha else {})
 
 
 STEP_PROBE_TIMEOUT = 30.0
@@ -1377,7 +1398,7 @@ class BoxHost(Host):
 
 class CursorHost(Host):
     async def probe(self, run: Run, stream: Path, info: Spool, id: str, state: State) -> Outcome:
-        return await cursor_settle(cursor_client(), stream, info[0], run, progress=info[4], found=info[2])
+        return await cursor_settle(cursor_client(), stream, info[0], run, state, progress=info[4], found=info[2])
 
     async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome | None:
         head, prog, last_id = info[0], info[4], info[7]
@@ -1428,6 +1449,7 @@ class CursorHost(Host):
                                     st = "ERROR" if kind == "error" else data.get("status", "FINISHED")
                                     err_txt = data.get("message") or data.get("code")
                                     term = {"status": st, "result": err_txt if kind == "error" else data.get("text")}
+                                    term |= {"git": data["git"]} if kind == "result" and "git" in data else {}
                                     break
                         finally:
                             if pending is not None:
@@ -1441,7 +1463,7 @@ class CursorHost(Host):
                 since, waited, delay = loop.time(), 0.0, 1.0
             reset = False
             try:
-                res = await cursor_settle(client, stream, head, run, **(term or {"progress": prog}))
+                res = await cursor_settle(client, stream, head, run, state, **(term or {"progress": prog}))
             except httpx.HTTPError as e:
                 st = e.response if isinstance(e, httpx.HTTPStatusError) else None
                 c = st.status_code if st is not None else 500
