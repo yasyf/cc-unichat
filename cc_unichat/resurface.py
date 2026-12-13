@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from .hosts import PROFILES
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Post, State, Wait
-from .reduce import AFTER, WAKE, Result, is_card, is_root, lane_stopped, owning, post_key, publish
+from .reduce import AFTER, PERMALINK, WAKE, Result, is_card, is_root, lane_stopped, owning, post_key, publish
 from .spend import clock
 from .web import blocking, holders, rank
 
@@ -30,24 +30,24 @@ def resurface(state: State, event: Event, decision: Decision) -> Result:
     if lane_stopped(state, decision.lane):
         return state, []
     state = state.put(due(state, event, decision))
-    posts = [p for p in state.of(Post) if p.about == decision.id and not p.draft and is_card(p, decision)]
-    shown = [p for p in posts if p.ref and not p.where.startswith(WEB)]
-    if not (live := [p for p in shown if not p.gone]):
+    posts = [p for p in state.of(Post) if p.about == decision.id and not (p.draft or p.where.startswith(WEB))]
+    slack = [p for p in posts if is_card(p, decision)]
+    if not (live := [p for p in slack if p.ref and not p.gone]):
         return state, []
-    asked = clock(state, min(p.at for p in shown), "%a %-I:%M %p")
+    asked = clock(state, min(p.at for p in slack if p.ref), "%a %-I:%M %p")
     held = "; ".join(f"“{ask.words}”" for ask in waiting(state, decision))
     line = f"Still waiting on you, first asked {asked}" + (f". It holds up {held}." if held else ".")
     doc = {**decision.doc, "blocks": [*decision.doc["blocks"], {"kind": "status", "state": "waiting", "text": line}]}
     last = max([p for p in live if is_root(p)] or live, key=lambda p: (not p.folded, p.at, post_key(p)))
-    if is_root(last):
-        return publish(state, event, replace(last, doc=doc, folded=False, cover=None, tries=1, returned=()))
-    if pend := [p for p in posts if is_root(p) and p.channel == last.channel and not (p.ref or p.gone or p.folded)]:
-        p = max(pend, key=lambda p: (p.open, post_key(p)))
-        return publish(state, event, replace(p, doc=doc, tries=1, returned=()))
-    nid = f"post-{event.seq}.{decision.id}"
-    return publish(
-        state, event, Post(id=nid, wait=OWNER, about=decision.id, channel=last.channel, doc=doc, at=event.at)
-    )
+    ch = m[1] if last.channel.startswith(WEB) and (m := PERMALINK.search(f"{last.ref} {last.to}")) else last.channel
+    pend = [p for p in slack if is_root(p) and not (p.ref or p.gone or p.folded) and p.to is None and p.channel == ch]
+    keep = last if is_root(last) and not last.folded else max((p for p in pend if p.open), key=post_key, default=None)
+    if keep := keep or (last if is_root(last) else max(pend, key=post_key, default=None)):
+        return publish(state, event, replace(keep, doc=doc, folded=False, cover=None, tries=1, returned=()))
+    if ch.startswith(WEB):
+        return state, []
+    post = Post(id=f"post-{event.seq}.{decision.id}", wait=OWNER, about=decision.id, channel=ch, doc=doc, at=event.at)
+    return publish(state, event, post)
 
 
 AFTER.append(armed)
