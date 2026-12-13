@@ -659,6 +659,14 @@ async def fetched(clone: Path) -> str:
     return (await context.git(clone, "rev-parse", "origin/HEAD^{commit}")).strip()
 
 
+def evict_prepared(base: Path, ready: Path) -> None:
+    with suppress(OSError):
+        olds = (p for p in base.iterdir() if p != ready and p.name[0] != ".")
+        for old in sorted(olds, key=lambda p: p.stat().st_mtime_ns)[:-1]:
+            os.rename(old, gone := base / f".tmp-{uuid.uuid4().hex}")
+            shutil.rmtree(gone, ignore_errors=True)
+
+
 async def apfs_checkout(clone: Path, name: str, sha: str, tree: Path) -> bool:
     (base := HOME / "checkouts" / ".prepared" / name).mkdir(parents=True, exist_ok=True)
     if not (ready := base / sha).is_dir():
@@ -673,6 +681,8 @@ async def apfs_checkout(clone: Path, name: str, sha: str, tree: Path) -> bool:
             except OSError:
                 if not ready.is_dir():
                     raise
+            else:
+                await asyncio.to_thread(evict_prepared, base, ready)
         finally:
             await asyncio.to_thread(shutil.rmtree, scratch, ignore_errors=True)
     tree.parent.mkdir(parents=True, exist_ok=True)
