@@ -45,6 +45,116 @@ SECRET = re.compile(
     r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=)[^&\s\"'\\]+)"
     r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
 )
+ANSI = re.compile(r"(?:\\u001b|\\x1b|\\033|\x1b)(?:\[[0-9;?]{0,32}[ -/]{0,4}[@-~]|\([A-Za-z0-9])")
+AUTH_NAME = r"(?:(?:http[_-])?(?:(?:proxy|x)[_-])?authorization|(?:http\.(?:[^\s=\"']{1,200}\.)?)?extraheader)"
+AUTH_KEY = re.compile(rf"^{AUTH_NAME}$", re.I)
+SECRET_HINTS = tuple("token= sig= signature= x-amz- ghp_ gho_ ghs_ ghu_ ghr_ github_pat_ sk- xoxb- xoxp- xapp-".split())
+AUTH_HINTS = ("authorization", "extraheader", "basic", "bearer")
+PAIR_NAMES, PAIR_VALUES = frozenset(("name", "key", "header", "field")), frozenset(("value", "values"))
+
+
+def auth_patterns() -> tuple[re.Pattern[str], re.Pattern[str]]:
+    b, w0, w1 = r"(?:(?<![A-Za-z0-9_-])|(?<=\\[nrt]))", r"(?:[ \t]|\\[ t]){0,128}", r"(?:[ \t]|\\[ t]){1,128}"
+    tok = r"[^\x00-\x1f\s\"'`\\|│┃║,;(){}\[\]<>]{1,4096}"
+    sch = r"(?:basic|bearer|token|oauth|apikey|bot|session|negotiate|ntlm|hoba|mutual|hmac|ssws|splunk)"
+    q = (
+        r'(?:[bBrRuU]?"(?:\\[^\r\n]|[^"\\\r\n]){1,4096}(?:"|$)'
+        r'|\\"(?:\\[^"\r\n]|[^"\\\r\n]){1,4096}(?:\\"|$)'
+        r"|[bBrRuU]?'(?:\\[^\r\n]|[^'\\\r\n]){1,4096}(?:'|$)"
+        r"|`(?:\\[^\r\n]|[^`\\\r\n]){1,4096}(?:`|$))"
+    )
+    lst = r"\[[^\]\r\n]{1,4096}(?:\]|$)"
+    unq = (
+        rf"(?!(?:null|true|false)\b)(?:[A-Za-z][A-Za-z0-9_-]{{0,63}}{w0}:{w0})?"
+        rf"(?:(?:digest|aws4-hmac-sha256){w1}[^\r\n\"'|│┃║}}\]]{{1,4096}}|(?:{sch}{w1})?{tok})"
+    )
+    delim = rf"(?:\\?[\"'])?(?:{w0}(?:\]{w0})?(?:==|!=|:=|=>|->|[:=]){w0}|[ ]{{0,128}}\t[ \t]{{0,128}}|[ ]{{2,128}})"
+    pkey = rf'(?:[bBrRuU]?"{AUTH_NAME}"|\\"{AUTH_NAME}\\"|[bBrRuU]?\'{AUTH_NAME}\')'
+    nk, vk = r'(?:\\?["\'])?(?:name|key|header|field)(?:\\?["\'])?', r'(?:\\?["\'])?values?(?:\\?["\'])?'
+    gap, mix = rf"{w0},(?:[^}}{{]{{0,160}},)?[ \t\r\n]{{0,32}}", r"(?-i:[A-Za-z]*[a-z][A-Z][A-Za-z]*[a-z][A-Z])"
+    end = r"(?:[|│┃║\r\n]|$)"
+    auth = re.compile(
+        rf"(?i:({b}{AUTH_NAME})(?:((?:\\?[\"'])?{w0}[|│┃║][ \t]{{0,128}})"
+        rf"((?![-: \t]*{end})[^\r\n|│┃║]{{1,4096}}?)(?=[ \t]*{end})|({delim})({q}|{lst}|{unq})))"
+        rf"|(?i:({b}(?:http\.(?:[^\s=\"']{{1,200}}\.)?)?extraheader[ \t]{{1,32}})({q}))"
+        rf"|(?i:([(\[]{w0}{pkey}{w0},{w0})({q}|{lst})(?={w0}[)\]]))"
+        rf"|(?i:({b}basic{w1})(?:(?=[A-Za-z0-9+/=-]{{8,4096}}(?:$|[^A-Za-z0-9+/=-]))"
+        rf"(?:[A-Za-z0-9-]*[0-9+/=]|{mix}))[A-Za-z0-9+/=-]{{1,4096}})"
+        rf"|(?i:({b}bearer{w1})(?:(?=[A-Za-z0-9._~+/=-]{{8,4096}}(?:$|[^A-Za-z0-9._~+/=-]))"
+        rf"(?:[A-Za-z0-9-]*[0-9+/=_]|[A-Za-z0-9_-]+\.[A-Za-z0-9._~+/=-]|{mix}|[A-Za-z0-9]+-[A-Za-z0-9]+-[A-Za-z0-9-]+))"
+        rf"[A-Za-z0-9._~+/=-]{{1,4096}})"
+    )
+    kv = re.compile(
+        rf"(?i:({nk}{w0}[:=]{w0}{pkey}{gap}{vk}{w0}[:=]{w0})({q}|{lst}))"
+        rf"|(?i:({vk}{w0}[:=]{w0})({q}|{lst})(?={gap}{nk}{w0}[:=]{w0}{pkey}))"
+    )
+    return auth, kv
+
+
+AUTH, AUTH_KV = auth_patterns()
+
+
+def mask_match(m: re.Match[str]) -> str:
+    vals = [v for v in m.groups() if v is not None]
+    if len(vals) == 1:
+        return f"{vals[0]}…"
+    pre, val = "".join(vals[:-1]), vals[-1]
+    if val.startswith("["):
+        return f'{pre}["…"]' if val.endswith("]") else f'{pre}["…'
+    if val.startswith('\\"'):
+        return f'{pre}\\"…\\"' if val.endswith('\\"') else f'{pre}\\"…'
+    q = val[:2] if len(val) >= 2 and val[0] in "bBrRuU" and val[1] in "\"'" else val[:1] if val[:1] in "\"'`" else ""
+    return f"{pre}{q}…{q[-1] if val.endswith(q[-1]) and len(val) > len(q) else ''}" if q else f"{pre}…"
+
+
+def auth_key(key: Any) -> bool:
+    return isinstance(key, str) and bool(AUTH_KEY.fullmatch((ANSI.sub("", key) if "\x1b" in key else key).strip()))
+
+
+def mask_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return "…" if value.strip() else value
+    if isinstance(value, Mapping):
+        return {k: mask_value(v) for k, v in value.items()}
+    return [mask_value(v) for v in value] if isinstance(value, list | tuple) else value
+
+
+def scrub(value: Any, depth: int = 0) -> Any:
+    if isinstance(value, str):
+        plain = ANSI.sub("", value) if any(x in value for x in ("\x1b", "\\u001b", "\\x1b", "\\033")) else value
+        low = plain.lower()
+        has_secret, has_auth = any(h in low for h in SECRET_HINTS), any(h in low for h in AUTH_HINTS)
+        if not (has_secret or has_auth):
+            return value
+        if depth < 3 and plain.lstrip()[:1] in "{[":
+            try:
+                parsed = json.loads(plain)
+            except json.JSONDecodeError:
+                pass
+            else:
+                cleaned = scrub(parsed, depth + 1)
+                return json.dumps(cleaned, ensure_ascii=False) if cleaned != parsed else value
+        out = SECRET.sub(r"\1…", plain) if has_secret else plain
+        if has_auth:
+            if "value" in low and any(k in low for k in PAIR_NAMES):
+                out = AUTH_KV.sub(mask_match, out)
+            out = AUTH.sub(mask_match, out)
+        return out if out != plain else value
+    if isinstance(value, Mapping):
+        pair = any(isinstance(k, str) and k.lower() in PAIR_NAMES and auth_key(v) for k, v in value.items())
+        return {
+            k: mask_value(v)
+            if auth_key(k) or (pair and isinstance(k, str) and k.lower() in PAIR_VALUES)
+            else scrub(v, depth)
+            for k, v in value.items()
+        }
+    if isinstance(value, list | tuple):
+        return (
+            [value[0], mask_value(value[1])]
+            if len(value) == 2 and auth_key(value[0])
+            else [scrub(v, depth) for v in value]
+        )
+    return {scrub(v, depth) for v in value} if isinstance(value, set | frozenset) else value
 
 
 class WebError(ValueError): ...
@@ -497,8 +607,8 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             done = run_title(state, run_sub) or task or for_title or "Turn completed"
             paid = run_sub.dollars if run_sub else data.get("dollars", 0.0)
             body = res.strip() if st != "done" and isinstance(res, str) else ""
-            tail = SECRET.sub(r"\1…", body.removeprefix(f"{outcome}: ")[-2000:]) if "\n" in body else ""
-            reason = None if st == "done" else f"{outcome}: {tail}" if tail else pages.failure(outcome, res)
+            tail = scrub(body.removeprefix(f"{outcome}: ")[-2000:]) if "\n" in body else ""
+            reason = None if st == "done" else f"{outcome}: {tail}" if tail else scrub(pages.failure(outcome, res))
             lbl = f"{role} {'finished' if st == 'done' else st}"
             said = {"label": lbl, "status": st, "dollars": paid, "text": done} | ({"reason": reason} if reason else {})
         case _:
@@ -682,7 +792,7 @@ class Web:
                     out = steps(p, after) if p and p.is_file() else None
                 elif signed:
                     out = item_row(s, unquote(path[10:]), self.daemon.now(), self.daemon.log)
-                body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
+                body = json.dumps(scrub(out), default=sorted).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
                 body = json.loads(await reader.readexactly(int(headers.get("content-length", "0"))))
