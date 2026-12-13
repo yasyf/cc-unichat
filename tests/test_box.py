@@ -47,8 +47,10 @@ async def test_a_box_gets_only_the_keys_its_config_names(
 
     monkeypatch.setattr(run, "remote", lambda *verb: list(verb))
     monkeypatch.setattr(run, "output", output)
+    monkeypatch.setattr(run, "KEYS", {})
     await run.keyed("bx_1", keys)
     assert calls == pushed
+    assert ("bx_1" in run.KEYS) == bool(pushed), "a pushed box renews its keys only once they near expiry"
 
 
 def test_an_old_logs_box_that_broke_before_its_command_exited_still_replays_as_a_defect() -> None:

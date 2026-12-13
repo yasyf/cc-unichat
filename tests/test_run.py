@@ -4553,6 +4553,10 @@ async def test_a_remote_host_gets_its_keys_again_before_its_github_app_token_exp
     run.pushed("m-2", b'{"machine": "m-2"}')
     assert run.renew("m-2") is None and len(calls) == 5 and run.KEYS["m-2"] == math.inf
 
+    run.pushed("m-3", json.dumps({"machine": "m-3", "expires": hour, "missing": {"github_app": "exit 1"}}).encode())
+    retry = run.KEYS["m-3"] - time.time() - run.RENEW
+    assert run.MISSING_RETRY - 5 < retry <= run.MISSING_RETRY, "a key that failed to push is pushed again in 5 min"
+
 
 async def test_a_hung_key_push_never_blocks_follow_or_probe_and_runs_one_push_per_host(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
