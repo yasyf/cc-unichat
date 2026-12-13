@@ -48,6 +48,7 @@ RENEW, RENEW_TIMEOUT, MISSING_RETRY, MISSING_TRIES = PROFILES["hosts"]["renew_be
 REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
+CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=None)
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset({"tokens", "dollars", "session", "offset"})
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
@@ -795,6 +796,12 @@ async def start_job(
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"]} | extra
 
 
+def guard_stopped(state: State, run: Run) -> None:
+    now = get() if (get := CURRENT.get()) is not None else state
+    if why := reduce.stopped_msg(now.subjects, reduce.lane_of_run(now, run)):
+        raise RuntimeError(why)
+
+
 @executor("run.start")
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
@@ -824,6 +831,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 text, env = prompt(state, data).decode(), None
                 if aid:
                     note = "\n\n".join(filter(None, (worker_rules(data["role"]), text)))
+                    guard_stopped(state, cur)
                     res = await client.followup(aid, note, steer=bool(data.get("steer") or task.needs.get("steer")))
                     rid, url = (res.get("run") or {}).get("id") or res.get("runId"), None
                 else:
@@ -844,6 +852,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     if res is None:
                         cached, run_name = not named and slug in hosts.CURSOR_ENVS, f"{data['run']} {task.brief}"
                         env = {"type": "cloud", "name": named} if named else await client.environment(task.repo)
+                        guard_stopped(state, cur)
                         try:
                             res = await client.create(full, model=model, env=env, name=run_name, agent_id=want)
                         except httpx.HTTPStatusError as err:
@@ -853,6 +862,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                             if hosts.CURSOR_ENVS.get(slug) == env:
                                 hosts.CURSOR_ENVS.pop(slug, None)
                             env = await client.environment(task.repo)
+                            guard_stopped(state, cur)
                             res = await client.create(full, model=model, env=env, name=run_name, agent_id=want)
                     aid, rid, url = res["agent"]["id"], res["run"]["id"], res["agent"].get("url")
                 head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:{aid}", "agent_id": aid}
@@ -921,6 +931,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
         ref_out = f"refs/heads/ccu/{id}" if not repo_name or repo(repo_name).clone else ""
         rec = ref_out if node == "work" and trees else None
+        if not gate.exists():
+            guard_stopped(state, cur)
         pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees, rec)
     except Exception as error:
         ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}

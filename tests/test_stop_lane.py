@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -15,7 +16,7 @@ from cc_unichat.changes import REPOS, Approval, Change, Repo
 from cc_unichat.curate import Curation
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
-from cc_unichat.hosts import CURSOR, META
+from cc_unichat.hosts import CURSOR, META, PROFILES
 from cc_unichat.log import Log
 from cc_unichat.model import (
     OWNER,
@@ -766,3 +767,105 @@ async def test_child_parent_question_never_waits_on_stopped_parent_already_or_la
         assert Log(tmp_path / "replay_parent.db").replay(rebuild=True) == rs
     finally:
         rlog.db.close()
+
+
+@pytest.mark.parametrize(
+    ("item", "launch_at", "claim_at", "setup_at"),
+    [
+        pytest.param("fix-note.review", -174.0, -1.8, 5.4, id="fix-note.review"),
+        pytest.param("index.review", -0.23, 11.3, 18.5, id="index.review"),
+    ],
+)
+async def test_drive_proof_4_review_launch_guard_on_lane_stop(
+    item: str,
+    launch_at: float,
+    claim_at: float,
+    setup_at: float,
+    fakes: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(PROFILES["role"], "review", {**PROFILES["role"]["review"], "host": "remote"})
+    t0 = 1000.0
+    clock = [t0 + launch_at]
+    claim_entered, release_claim = asyncio.Event(), asyncio.Event()
+    setup_entered, release_setup = asyncio.Event(), asyncio.Event()
+    real_claim, real_output, real_detach = run.claim_box, run.output, run.detach
+    detached: list[list[str]] = []
+
+    async def gated_claim(step: str, **extra: Any) -> dict[str, Any]:
+        claim_entered.set()
+        await release_claim.wait()
+        return await real_claim(step, **extra)
+
+    async def gated_output(*argv: str) -> bytes:
+        if "sh" in argv and "-c" in argv:
+            setup_entered.set()
+            await release_setup.wait()
+        return await real_output(*argv)
+
+    def spy_detach(*args: Any, **kwargs: Any) -> int:
+        detached.append(list(args[0]))
+        return real_detach(*args, **kwargs)
+
+    async def start_only_review(id: str, effect: Effect, state: State) -> Outcome | None:
+        return await run.start(id, effect, state) if effect.data["role"] == "review" else None
+
+    monkeypatch.setattr(run, "claim_box", gated_claim)
+    monkeypatch.setattr(run, "output", gated_output)
+    monkeypatch.setattr(run, "detach", spy_detach)
+
+    executors = _noop_executors(**{"run.start": start_only_review, "run.stop": run.stop, "host.release": run.release})
+    d = Daemon(Log(run.HOME / "log.db"), executors, now=lambda: clock[0])
+
+    def advance(dt: float) -> None:
+        clock[0] = t0 + dt
+        d.drift = clock[0] - time.monotonic()
+
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 10})
+        d.submit("lane.configured", "lane-proof", {"channel": "C1"})
+        d.submit("lane.asked", "lane-proof", {"text": "drive-proof-4"})
+        ask_id = next(a.id for a in d.state.live(Ask) if a.lane == "lane-proof")
+        d.submit("run.ended", d.state["lane-proof"].run, {"outcome": "ok"})
+        d.submit(
+            "task",
+            ask_id,
+            {"brief": f"review {item}", "role": "review", "needs": {"node": "review", "item": item}},
+        )
+        rid = next(r.id for r in d.state.live(Run) if r.role == "review")
+        start_id = next(i for i, e in d.log.pending() if e.kind == "run.start" and e.data["run"] == rid)
+
+        await claim_entered.wait()
+        if claim_at < 0:
+            advance(claim_at)
+            release_claim.set()
+            await setup_entered.wait()
+            advance(0.0)
+            d.submit("lane.stopped", "lane-proof", {"why": "operator halted drive-proof-4"})
+        else:
+            advance(0.0)
+            d.submit("lane.stopped", "lane-proof", {"why": "operator halted drive-proof-4"})
+            advance(claim_at)
+            release_claim.set()
+            await setup_entered.wait()
+
+        advance(setup_at)
+        release_setup.set()
+        while active := [t for t in d.running if not t.done()]:
+            await asyncio.gather(*active)
+
+        calls = (fakes / "cc-remote").read_text().splitlines()
+        assert any(c.startswith("pool claim ") for c in calls) and any("uv tool install" in c for c in calls)
+        assert detached == [], f"{item} started actual process after lane Stop: {detached}"
+        assert not (fakes / "claude").exists()
+        assert not any(c.startswith("step --id ") for c in calls)
+        assert not (run.HOME / "runs" / f"{start_id}.pid").exists()
+        assert not any(e.kind == "run.started" and e.subject == rid for e in d.log.events())
+        [ended] = [e for e in d.log.events() if e.kind == "run.ended" and e.subject == rid]
+        assert ended.data["outcome"] == "unstarted" and d.state[rid].outcome == "unstarted"
+        assert "lane-proof is stopped" in (ended.data.get("result") or "")
+        assert calls.count("destroy w-1 --config c.yaml") == 1
+        assert f"release-{rid}" not in d.state.subjects
+        assert not any(e.kind == "host.release" for _, e in d.log.pending())
+    finally:
+        await _close(d)
