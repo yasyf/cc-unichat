@@ -652,14 +652,49 @@ def build_wake_payload(case: Case) -> dict[str, Any]:
     return payload
 
 
+SUPPORTED_PRODUCTION_CLIS = frozenset({"claude", "codex"})
+
+
+class UnsupportedArmError(ValueError):
+    """Raised when an eval arm has no production prompt composition in cc_unichat."""
+
+
+def production_arm_error(config: ModelConfig) -> str | None:
+    """Return an explicit reason if ``config`` is not a supported production arm, else ``None``."""
+    if config.cli not in SUPPORTED_PRODUCTION_CLIS:
+        supported = ", ".join(sorted(SUPPORTED_PRODUCTION_CLIS))
+        return (
+            f"config {config.name!r} (cli={config.cli!r}, model={config.model!r}) has no production "
+            f"prompt composition in cc_unichat/run.py (supported production arms: {supported})"
+        )
+    is_codex_model = codex.is_codex(config.model)
+    if config.cli == "codex" and not is_codex_model:
+        return (
+            f"config {config.name!r} sets cli='codex' with non-Codex model {config.model!r}; "
+            "production cc_unichat/run.py routes only gpt-* models to Codex"
+        )
+    if config.cli == "claude" and (is_codex_model or config.model.startswith("gemini")):
+        return (
+            f"config {config.name!r} sets cli='claude' with non-Claude model {config.model!r}; "
+            "production cc_unichat/run.py does not route this model to Claude"
+        )
+    return None
+
+
 def effective_config(config: ModelConfig, role_prompt: RolePrompt) -> ModelConfig:
     if not config.from_profile:
         return config
     profile = role_prompt.profile
     model = str(profile["model"])
+    if codex.is_codex(model):
+        cli = "codex"
+    elif model.startswith("gemini"):
+        cli = "gemini"
+    else:
+        cli = "claude"
     return ModelConfig(
         name=config.name,
-        cli="codex" if codex.is_codex(model) else config.cli,
+        cli=cli,
         model=model,
         effort=str(profile["effort"]),
         advisor=profile.get("advisor"),
@@ -670,10 +705,39 @@ def effective_config(config: ModelConfig, role_prompt: RolePrompt) -> ModelConfi
     )
 
 
-def build_system_prompt(case: Case, config: ModelConfig, role_prompt: RolePrompt) -> str:
-    if case.role == "owner" and not config.plugin and role_prompt.skills_text:
-        return f"{role_prompt.system_prompt}\n\n{role_prompt.skills_text}"
+def production_system_prompt(config: ModelConfig, role_prompt: RolePrompt) -> str:
+    """Return the exact production system prompt for a supported arm.
+
+    Reuses prompts composed by ``cc_unichat.run.command`` when cached on
+    ``role_prompt``, and otherwise matches ``cc_unichat/run.py`` composition
+    (appending plugin skills once for Codex when ``config.plugin`` is true, and
+    never appending them for Claude or non-plugin Codex).
+
+    Raises ``UnsupportedArmError`` for arms with no production prompt in
+    ``cc_unichat/run.py`` (such as Gemini / Carbon).
+    """
+    if reason := production_arm_error(config):
+        raise UnsupportedArmError(reason)
+    key = f"{config.cli}:{int(config.plugin)}"
+    if key in role_prompt.arm_prompts:
+        return role_prompt.arm_prompts[key]
+    if config.cli == "codex" and config.plugin and role_prompt.skills_text:
+        suffix = f"\n\n{role_prompt.skills_text}"
+        if role_prompt.system_prompt.endswith(suffix):
+            return role_prompt.system_prompt
+        return f"{role_prompt.system_prompt}{suffix}"
     return role_prompt.system_prompt
+
+
+def build_system_prompt(case: Case, config: ModelConfig, role_prompt: RolePrompt) -> str:
+    if config.cli == "gemini":
+        if case.role == "owner" and not config.plugin and role_prompt.skills_text:
+            suffix = f"\n\n{role_prompt.skills_text}"
+            if role_prompt.system_prompt.endswith(suffix):
+                return role_prompt.system_prompt
+            return f"{role_prompt.system_prompt}{suffix}"
+        return role_prompt.system_prompt
+    return production_system_prompt(config, role_prompt)
 
 
 def write_gemini_policy(path: Path, role: str) -> None:
@@ -841,6 +905,8 @@ def prepare_invocation(
                 binary=codex_bin,
                 flags=flags,
             )
+            if config.plugin and role_prompt.skills_text:
+                notes.append("appended plugin skills to developer_instructions matching cc_unichat/run.py")
             if config.instructions:
                 notes.append(f"codex base instructions replaced by {config.instructions}")
             if config.codex_config:
@@ -884,6 +950,8 @@ def prepare_invocation(
             ]
             notes.extend(
                 [
+                    f"no production prompt in cc_unichat/run.py for cli={config.cli!r} ({config.model}); "
+                    "using eval-only GEMINI_SYSTEM_MD",
                     "system prompt passed via GEMINI_SYSTEM_MD (replaces Gemini CLI default core system prompt)",
                     f"thinking configured via modelConfigs.customOverrides thinkingLevel={config.effort.upper()}",
                     "owner: any shell command and file writes, with network tools and absolute paths denied by Policy"
