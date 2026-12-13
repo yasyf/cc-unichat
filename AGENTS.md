@@ -86,6 +86,7 @@ cc-unichat/
 │   ├── profiles.toml # Session profile per role (implement picks host cursor), token prices, light flags and rank caps
 │   ├── intake.py    # cc-slack's subscription: owner messages, edits, deletes, reactions and taps become events
 │   ├── sim/         # ccu sim: plays scenario timelines and grades speed, cost and stalls
+│   ├── mcp.py       # ccu mcp: the same verbs as MCP tools on stdio; show and log answer within a character budget
 │   └── cli.py       # ccu: the agents' tools, thin clients of the socket
 ├── scenarios/       # Event timelines ccu sim replays; live/ runs only under ccu sim --live
 ├── tests/           # Unit tests, graded by CI
