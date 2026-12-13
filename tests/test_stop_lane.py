@@ -653,3 +653,116 @@ def test_property_lane_stopped_never_stalls_or_dangles(seed: int) -> None:
                 assert not reduce.lane_stopped(state, ln.cleanup_owner), (seed, step, ln)
             if ln.wait and ln.wait.owner:
                 assert any(d.lane == ln.id for d in state.live(Decision)), (seed, step, ln)
+        assert not any(
+            t.role == "parent" and any(reduce.lane_stopped(state, up) for up in t.wait.until) for t in state.live(Task)
+        ), (seed, step)
+
+
+async def test_child_parent_question_never_waits_on_stopped_parent_already_or_later(tmp_path: Path) -> None:
+    # 1. Parent is LIVE with a stopping Run, open card (withdrawing Post), and queued Change -> stopped LATER.
+    db = tmp_path / "parent_stop.db"
+    d = Daemon(Log(db), _noop_executors(), now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT)
+        d.submit("lane.configured", "lane-up", {"channel": "C1"})
+        d.submit("lane.asked", "lane-up", {"text": "Root drive"})
+        ask_up = next(a.id for a in d.state.live(Ask) if a.lane == "lane-up")
+        run_up = d.state["lane-up"].run
+        assert run_up is not None
+        d.submit("run.started", run_up, {"host": "local", "stream": "/s/up.jsonl", "pid": 55})
+        d.submit("decide", ask_up, {"doc": ASKED})
+        dec_up = next(x.id for x in d.state.live(Decision) if x.lane == "lane-up")
+        d.submit(
+            "post.published",
+            next(p.id for p in d.state.of(Post) if p.about == dec_up),
+            {"ref": "https://acme.slack.com/archives/C1/p55"},
+        )
+        d.state = d.state.put(
+            Change(
+                id="o/r#55",
+                wait=Wait(deadline=9999.0),
+                repo="o/r",
+                number=55,
+                ask=ask_up,
+                lane="lane-up",
+                head="a" * 40,
+                active=100.0,
+                queued=True,
+            )
+        )
+        d.submit("lane.asked", "lane-child", {"text": "Child lane", "parent": ask_up})
+        ask_child = next(a.id for a in d.state.live(Ask) if a.lane == "lane-child")
+        run_child = d.state["lane-child"].run
+        assert run_child is not None
+        d.submit("task", ask_child, {"run": run_child, "brief": "Can we drop legacy?", "role": "parent"})
+        q_later = f"task-{d.state.seq}"
+        assert d.state[q_later].open and d.state[q_later].wait == Wait(until=frozenset({"lane-up"}))
+        d.submit("run.ended", run_child, {"outcome": "ok"})
+        assert d.state["lane-child"].run is None and d.state[ask_child].wait == Wait(until=frozenset({q_later}))
+
+        # Stop parent LATER while parent still has a stopping Run, withdrawing Post, and queued Change!
+        d.submit("lane.stopped", "lane-up", {"why": "parent cancelled"})
+        assert not d.state[q_later].open
+        assert d.state[q_later].outcome == "stopped"
+        assert d.state[q_later].why == "parent lane stopped: parent cancelled"
+        assert d.state["lane-child"].run is not None
+        assert d.state[ask_child].wait == Wait(until=frozenset({d.state["lane-child"].run}))
+        assert dangling(d.state) == [] and stalled(d.state) == []
+
+        # 2. Child asks ANOTHER role=parent question while parent is ALREADY stopped (and still has open subjects!).
+        run_child2 = d.state["lane-child"].run
+        assert run_child2 is not None
+        d.submit("task", ask_child, {"run": run_child2, "brief": "Follow-up to stopped parent?", "role": "parent"})
+        q_already = f"task-{d.state.seq}"
+        assert not d.state[q_already].open
+        assert d.state[q_already].outcome == "stopped"
+        assert d.state[q_already].why == "parent lane stopped: parent cancelled"
+        assert d.state.seq in d.state["lane-child"].pending
+        assert dangling(d.state) == [] and stalled(d.state) == []
+
+        # Ending child's current turn delivers the stopped-parent outcome via the queued wake.
+        d.submit("run.ended", run_child2, {"outcome": "ok"})
+        assert d.state["lane-child"].run is not None and d.state["lane-child"].run != run_child2
+        run_child3 = d.state["lane-child"].run
+
+        # 3. fyi=True (and done=True) to stopped parent still forwards cleanly without waiting or stalling.
+        d.submit(
+            "task",
+            ask_child,
+            {
+                "run": run_child3,
+                "brief": "Child done",
+                "role": "parent",
+                "needs": {"fyi": True, "done": True},
+            },
+        )
+        q_fyi = f"task-{d.state.seq}"
+        assert not d.state[q_fyi].open and d.state[q_fyi].outcome == "forwarded"
+        assert not d.state[ask_child].open
+        assert d.state.defects == {}
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        await _close(d)
+
+    # Verify replay & rebuild on real SQLite Log match identically.
+    rlog, rs = Log(tmp_path / "replay_parent.db"), State()
+    try:
+        for at, kind, sub, data in (
+            (1.0, "budget.configured", BUDGET, DEFAULT),
+            (2.0, "lane.configured", "lane-up", {"channel": "C1"}),
+            (3.0, "lane.asked", "lane-up", {"text": "Root"}),
+            (4.0, "lane.asked", "lane-child", {"text": "Child", "parent": "ask-3"}),
+            (5.0, "run.started", "run-3", {"host": "local", "stream": "/s/up.jsonl", "pid": 77}),
+            (6.0, "task", "ask-4", {"run": "run-4", "brief": "Need decision", "role": "parent"}),
+            (7.0, "run.ended", "run-4", {"outcome": "ok"}),
+            (8.0, "lane.stopped", "lane-up", {"why": "halt"}),
+            (9.0, "task", "ask-4", {"brief": "Second question to stopped parent", "role": "parent"}),
+        ):
+            rs, _ = rlog.append(rs, at, kind, sub, data)
+        assert not rs["task-6"].open and rs["task-6"].why == "parent lane stopped: halt"
+        assert not rs["task-9"].open and rs["task-9"].why == "parent lane stopped: halt"
+        assert dangling(rs) == [] and stalled(rs) == [] and rs.defects == {}
+        assert Log(tmp_path / "replay_parent.db").replay() == rs
+        assert Log(tmp_path / "replay_parent.db").replay(rebuild=True) == rs
+    finally:
+        rlog.db.close()
