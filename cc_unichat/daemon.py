@@ -17,7 +17,7 @@ from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Release, Run, State, Task
-from .run import ask_facts, header
+from .run import ask_facts, header, stop_confirmed
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT = 60.0
@@ -289,8 +289,9 @@ class Daemon:
                 kind, subject, data = "run.usage", run.id, paid
             elif not claimed:
                 return self.log.drop(id)
-        elif kind == "run.ended":
-            data = {**data, **reduce.stopped_outcome(self.state, self.state[subject])}
+        elif kind == "run.ended" and (st := reduce.stopped_outcome(self.state, self.state[subject])):
+            if stop_confirmed(data):
+                data = {**data, **st}
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 
     def arm(self) -> None:
