@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$ref": "#/$defs/start",
+  "$defs": {
+    "nonempty": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "criterion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "properties": {
+        "text": {"$ref": "#/$defs/nonempty"},
+        "check": {"$ref": "#/$defs/nonempty"}
+      }
+    },
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "command"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name"},
+        "command": {"$ref": "#/$defs/nonempty"},
+        "host": {"enum": ["box", "local"]}
+      }
+    },
+    "needs": {
+      "type": ["object", "null"],
+      "propertyNames": {
+        "not": {
+          "enum": [
+            "after", "always_after", "pool_limit", "command", "host", "ref", "yield", "for", "yielded_run",
+            "follow", "fyi", "done", "cleanup_for", "unresolved", "external_cloud", "drive", "item", "node",
+            "order", "round", "reworks", "max_rework", "block_successors", "gate", "children", "checks",
+            "review", "criteria", "check_id", "work", "fp", "isolated", "fence_seq", "failures", "history",
+            "advised", "verdict", "stale_upstreams", "kind", "kind_revision", "spec", "overrides", "resources",
+            "teardown", "produces", "card", "doc", "research", "verify", "limits", "agent_id", "steer", "dropped"
+          ]
+        }
+      },
+      "properties": {
+        "eta": {"type": "number"}
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "workers": {"type": "integer", "minimum": 1},
+        "jobs": {"type": "integer", "minimum": 1}
+      }
+    },
+    "limits_patch": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "workers": {"type": ["integer", "null"], "minimum": 1},
+        "jobs": {"type": ["integer", "null"], "minimum": 1}
+      }
+    },
+    "kind_fields": {
+      "properties": {
+        "worker": {"type": ["string", "null"], "pattern": "\\S"},
+        "repo": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"},
+        "effort": {"enum": ["high", "xhigh", null]},
+        "command": {"type": ["string", "null"], "pattern": "\\S"},
+        "host": {"enum": ["box", "local", null]},
+        "ref": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$"},
+        "criteria": {"type": ["array", "null"], "items": {"$ref": "#/$defs/criterion"}},
+        "checks": {"type": ["array", "null"], "items": {"$ref": "#/$defs/check"}},
+        "verify": {"anyOf": [{"const": true}, {"$ref": "#/$defs/nonempty"}, {"type": "null"}]},
+        "max_rework": {"type": ["integer", "null"], "minimum": 0, "maximum": 5},
+        "block_successors": {"type": ["boolean", "null"]},
+        "resources": {"type": ["array", "null"], "items": {"$ref": "#/$defs/nonempty"}},
+        "teardown": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
+      }
+    },
+    "kind": {
+      "type": "object",
+      "$ref": "#/$defs/kind_fields",
+      "minProperties": 1,
+      "unevaluatedProperties": false
+    },
+    "kind_patch": {
+      "type": ["object", "null"],
+      "$ref": "#/$defs/kind_fields",
+      "minProperties": 1,
+      "unevaluatedProperties": false
+    },
+    "item_base": {
+      "type": "object",
+      "$ref": "#/$defs/kind_fields",
+      "required": ["id"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name"},
+        "brief": {"$ref": "#/$defs/nonempty"},
+        "kind": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+        "after": {"type": ["array", "null"], "items": {"$ref": "#/$defs/nonempty"}},
+        "priority": {"type": "integer"},
+        "advances": {"type": ["string", "null"]},
+        "pick": {"type": ["string", "null"]},
+        "group": {"type": ["string", "null"]},
+        "needs": {"$ref": "#/$defs/needs"}
+      },
+      "unevaluatedProperties": false
+    },
+    "item": {
+      "$ref": "#/$defs/item_base",
+      "required": ["brief"]
+    },
+    "start": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["deliverable", "items"],
+      "properties": {
+        "deliverable": {"$ref": "#/$defs/nonempty"},
+        "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/item"}},
+        "kinds": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/name"},
+          "additionalProperties": {"$ref": "#/$defs/kind"}
+        },
+        "limits": {"$ref": "#/$defs/limits"}
+      }
+    },
+    "revise": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "deliverable": {"$ref": "#/$defs/nonempty"},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/item_base"}},
+        "kinds": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/name"},
+          "additionalProperties": {"$ref": "#/$defs/kind_patch"}
+        },
+        "drop": {"type": "array", "items": {"$ref": "#/$defs/nonempty"}},
+        "limits": {"$ref": "#/$defs/limits_patch"}
+      }
+    }
+  }
+}
