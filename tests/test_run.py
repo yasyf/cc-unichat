@@ -39,6 +39,7 @@ from cc_unichat.model import (
     Lane,
     Post,
     Record,
+    Release,
     Ruling,
     Run,
     State,
@@ -965,11 +966,12 @@ async def test_a_builder_with_unknown_step_state_follows_its_own_step_and_keeps_
     assert len(steps) == 2 and all(c.startswith(f"step --id ccu-{seq}-0 ") for c in steps)
     assert len((fakes / "claude").read_text().splitlines()) == 1
     assert (fakes / "box" / "saved.txt").read_text().strip() == "wip-commit"
-    assert calls.count("destroy w-1 --config c.yaml") == (1 if follows else 0)
+    assert calls.count("destroy w-1 --config c.yaml") == 1
+    assert not list(server.state.of(Release))
 
 
 @pytest.mark.usefixtures("quiet_meta")
-async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_workspace_on_retry_loss(
+async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_releases_workspace_on_retry_loss(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (fakes.parent / "bin" / "claude").write_text(CUT_OFF)
@@ -1025,7 +1027,7 @@ async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_work
     assert len((fakes / "claude").read_text().splitlines()) == 2
     assert calls2.count("destroy w-1 --config c.yaml") == 1
 
-    # 3. Following fails a second time -> workspace is NOT destroyed while step may still be running.
+    # 3. Following fails a second time -> task closes and retained workspace is released once.
     (fakes / "cc-remote").write_text("")
     (fakes / "claude").write_text("")
     monkeypatch.setenv("FAKE_FOLLOW_FAIL", "1")
@@ -1047,10 +1049,11 @@ async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_work
     calls3 = (fakes / "cc-remote").read_text().splitlines()
     assert server.state[f"task-{seq3}"].outcome == "lost"
     assert len((fakes / "claude").read_text().splitlines()) == 1
-    assert not any(c.startswith("destroy ") for c in calls3)
+    assert calls3.count("destroy w-1 --config c.yaml") == 1
+    assert not list(server.state.of(Release))
     monkeypatch.delenv("FAKE_FOLLOW_FAIL")
 
-    # 4. Resume setup fails (keys push fails on retry) -> kept workspace is NOT destroyed.
+    # 4. Resume setup fails (keys push fails before run.started) -> task closes and retained workspace is released once.
     (fakes / "cc-remote").write_text("")
     (fakes / "claude").write_text("")
     wrap_cc_remote(
@@ -1074,7 +1077,8 @@ async def test_a_lost_builder_follows_exit_zero_resumes_dead_pgrp_and_keeps_work
     calls4 = (fakes / "cc-remote").read_text().splitlines()
     assert server.state[f"task-{seq4}"].outcome == "lost"
     assert len((fakes / "claude").read_text().splitlines()) == 1
-    assert not any(c.startswith("destroy ") for c in calls4)
+    assert calls4.count("destroy w-1 --config c.yaml") == 1
+    assert not list(server.state.of(Release))
 
     # 5. Box confirmed gone from status -> retry claims a fresh box and runs fresh (no --resume).
     (fakes / "cc-remote").write_text("")
@@ -6396,3 +6400,135 @@ async def test_stream_append_restart_reattach_and_closed_preserve_existing_files
         replay_stream.with_suffix(".pid"),
     ):
         assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600, sidecar.name
+
+
+@pytest.mark.usefixtures("quiet_meta")
+async def test_last_retry_workspace_release_handles_unstarted_foreign_owner_and_offline_restart(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clock = [1000.0]
+    db = run.HOME / "restart-release.db"
+    (fakes / "cc-remote").write_text("")
+    (tmp_path / "s1").mkdir()
+    (tmp_path / "s2").mkdir()
+    s1 = spool(tmp_path / "s1", {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-1-0"}, b"")
+    s2 = spool(tmp_path / "s2", {"type": "ccu.start", "host": "m-2", "workspace": "w-2", "step": "ccu-2-0"}, b"")
+
+    async def noop(id: str, effect: Effect, state: State) -> None:
+        return None
+
+    execs = {
+        **EXECUTORS,
+        "judge": judge,
+        "react": react,
+        "publish": publish,
+        "rewrite": rewrite,
+        "title": title,
+        "run.start": noop,
+        "run.follow": noop,
+        "run.check": noop,
+        "run.stop": noop,
+    }
+
+    # 1. First loss retains w-1 -> offline restart -> retry ends unstarted twice -> durable release fails once ->
+    #    second offline restart -> RELEASE_LEASE fires -> destroy w-1 succeeds once.
+    srv = Daemon(Log(db), execs, now=lambda: clock[0])
+    srv.submit("budget.configured", BUDGET, DEFAULT)
+    srv.submit("owner.said", "C1/1.0", {"text": "build", "channel": "C1"})
+    await settle(srv)
+    t1 = f"task-{srv.submit('task', 'ask-2', {'brief': 'retry across restart', 'role': 'builder'}).seq}"
+    [r1] = [r.id for r in srv.state.live(Run) if r.about == t1]
+    srv.submit("run.started", r1, {"host": "m-1", "workspace": "w-1", "stream": str(s1), "pid": 7})
+    clock[0] += 10.0
+    srv.submit("run.ended", r1, {"outcome": "lost", "result": "lost: dropped"})
+    await settle(srv)
+    assert srv.state[r1].released is False and (fakes / "cc-remote").read_text().splitlines() == []
+    srv.log.db.close()
+
+    # Restart #1: load saved state (no rebuild), first unstarted retries without destroy, second triggers release.
+    monkeypatch.setenv("FAKE_DESTROY", "1")
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    srv = Daemon(Log(db), execs, now=lambda: clock[0])
+    srv.started()
+    srv.resume()
+    [r2] = [r.id for r in srv.state.live(Run) if r.about == t1]
+    clock[0] += 5.0
+    srv.submit("run.ended", r2, {"outcome": "unstarted", "result": "unstarted: first"})
+    await settle(srv)
+    assert srv.state[t1].open and (fakes / "cc-remote").read_text().splitlines() == []
+    [r3] = [r.id for r in srv.state.live(Run) if r.about == t1]
+    clock[0] += 5.0
+    srv.submit("run.ended", r3, {"outcome": "unstarted", "result": "unstarted: second"})
+    await settle(srv)
+    assert srv.state[t1].outcome == "unstarted"
+    assert srv.state[f"release-{r1}"].open
+    assert (fakes / "cc-remote").read_text().splitlines().count("destroy w-1 --config c.yaml") == 1
+    srv.log.db.close()
+
+    # Restart #2: transient destroy failure cleared; open Release survives restart and finishes on RELEASE_LEASE.
+    monkeypatch.delenv("FAKE_DESTROY")
+    (fakes / "cc-remote").write_text("")
+    srv = Daemon(Log(db), execs, now=lambda: clock[0])
+    srv.started()
+    srv.resume()
+    assert srv.state[f"release-{r1}"].open
+    clock[0] = srv.state[f"release-{r1}"].wait.deadline
+    srv.drain()
+    await settle(srv)
+    assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
+    assert f"release-{r1}" not in srv.state.subjects and srv.state[r1].released is True
+
+    # 2. Pending host.release committed in SQLite outbox before crash drains after restart and destroys w-2 once.
+    (fakes / "cc-remote").write_text("")
+    t2 = f"task-{srv.submit('task', 'ask-2', {'brief': 'outbox restart', 'role': 'builder'}).seq}"
+    [ra] = [r.id for r in srv.state.live(Run) if r.about == t2]
+    srv.submit("run.started", ra, {"host": "m-2", "workspace": "w-2", "stream": str(s2), "pid": 8})
+    clock[0] += 10.0
+    srv.submit("run.ended", ra, {"outcome": "lost", "result": "lost: dropped"})
+    await settle(srv)
+    [rb] = [r.id for r in srv.state.live(Run) if r.about == t2]
+    clock[0] = srv.state[rb].wait.deadline
+    srv.log.append(srv.state, clock[0], "deadline.fired", rb, {"deadline": clock[0]})
+    assert any(e.kind == "host.release" and e.data["release"] == f"release-{ra}" for _, e in srv.log.pending())
+    assert (fakes / "cc-remote").read_text().splitlines() == []
+    srv.log.db.close()
+
+    srv = Daemon(Log(db), execs, now=lambda: clock[0])
+    srv.started()
+    srv.resume()
+    await settle(srv)
+    assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-2 --config c.yaml"]
+    assert f"release-{ra}" not in srv.state.subjects and srv.state[ra].released is True
+    srv.log.db.close()
+
+    # 3. BoxHost.release preserves active-owner protection for both a foreign live Run and a foreign retrying Task.
+    (fakes / "cc-remote").write_text("")
+    rel_eff = Effect("host.release", {"release": "release-run-stale", "stream": str(s1)})
+    foreign_live = Run(id="run-fl", wait=Wait(deadline=2000.0), role="builder", about="task-fl", workspace="w-1")
+    got_live = await run.release("1.0", rel_eff, State().put(foreign_live))
+    assert got_live == ("host.released", "release-run-stale", {"host": "m-1", "workspace": "w-1", "shared": True})
+    assert (fakes / "cc-remote").read_text().splitlines() == []
+
+    foreign_lane = Lane(id="lane-f", wait=OWNER, channel="C1")
+    foreign_task = Task(id="task-fr", wait=OWNER, ask="ask-f", lane="lane-f", brief="retrying", role="builder")
+    foreign_lost = Run(
+        id="run-fr1",
+        wait=None,
+        role="builder",
+        about="task-fr",
+        lane="lane-f",
+        host="m-1",
+        workspace="w-1",
+        outcome="lost",
+        stream=str(s1),
+        finished=1000.0,
+        released=False,
+    )
+    got_retry = await run.release("1.1", rel_eff, State().put(foreign_lane, foreign_task, foreign_lost))
+    assert got_retry == ("host.released", "release-run-stale", {"host": "m-1", "workspace": "w-1", "shared": True})
+    assert (fakes / "cc-remote").read_text().splitlines() == []
+
+    closed_task = replace(foreign_task, wait=None, outcome="lost")
+    got_free = await run.release("1.2", rel_eff, State().put(foreign_lane, closed_task, foreign_lost))
+    assert got_free == ("host.released", "release-run-stale", {"host": "m-1", "workspace": "w-1"})
+    assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
