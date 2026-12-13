@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -264,7 +265,10 @@ def run_arm_turn(
     work_dir.mkdir(parents=True, exist_ok=True)
     stream_path.parent.mkdir(parents=True, exist_ok=True)
     t0, body = time.monotonic(), spec.stdin_prefix + prompt_bytes
-    proc = subprocess.run(spec.argv, input=body, capture_output=True, env=spec.env, cwd=work_dir, timeout=timeout)
+    with tempfile.TemporaryFile("w+b") as feed:
+        feed.write(body)
+        feed.seek(0)
+        proc = subprocess.run(spec.argv, stdin=feed, capture_output=True, env=spec.env, cwd=work_dir, timeout=timeout)
     wall = round(time.monotonic() - t0, 3)
     head = json.dumps({"type": "ccu.start", "host": "local", "model": spec.arm.model}).encode() + b"\n"
     stream_path.write_bytes(head + proc.stdout + f"\n{run.EXIT}{proc.returncode}}}\n".encode())

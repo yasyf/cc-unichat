@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import json
+import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from cc_unichat import changes
+from cc_unichat import changes, run
 from evals.drives.grade import compare_arms, load_cases
-from evals.drives.launch import ARMS, TurnUsage, prepare_launch, run_arm_turn
-from evals.drives.pilot import RpcFn, gold_turn_fn, offline_proof, run_trial
+from evals.drives.launch import ARMS, TurnUsage, parse_stream_usage, prepare_launch, run_arm_turn
+from evals.drives.pilot import RpcFn, _card, gold_turn_fn, offline_proof, run_trial
 from evals.run import GEMINI_EXCLUDED_TOOLS
 
 
@@ -20,21 +21,6 @@ def _case(case_id: str) -> dict[str, Any]:
 
 def _usage(wake_idx: int, dollars: float = 0.25, wall: float = 2.0) -> TurnUsage:
     return TurnUsage("ok", f"wake {wake_idx}", {"eval/input": 500, "eval/output": 100}, dollars, "eval", None, wall)
-
-
-def _card(title: str, rec: str = "Adopt recommended", alt: str = "Keep alternative") -> dict[str, Any]:
-    return {
-        "title": title,
-        "blocks": [
-            {"kind": "story", "happened": "Evidence landed.", "matters": "Decision is ready."},
-            {
-                "kind": "options",
-                "options": [{"label": rec, "cost": "baseline"}, {"label": alt, "cost": "higher cost"}],
-                "recommended": rec,
-                "reason": "Supported by evidence.",
-            },
-        ],
-    }
 
 
 def _ask_of(payload: Mapping[str, Any]) -> str:
@@ -566,6 +552,52 @@ def test_daemon_launch_parity_and_isolated_env_across_all_arms(tmp_path: Path, m
     g_cfg = json.loads((tmp_path / "m-carbon-high" / "gemini_home" / ".gemini" / "settings.json").read_text("utf-8"))
     assert g_cfg["tools"]["exclude"] == list(GEMINI_EXCLUDED_TOOLS)
     assert (tmp_path / "m-carbon-high" / "policy.toml").is_file()
+
+    # Offline prelude + usage-parser check (local stub binary only; zero real model calls).
+    cap_dir = tmp_path / "stub_capture"
+    cap_dir.mkdir()
+    fake_claude = tmp_path / "m-fable-high" / "bin" / "claude"
+    fake_claude.write_text(
+        "#!/bin/sh\n"
+        f'cap="{cap_dir}"\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '  if [ "$1" = "--append-system-prompt-file" ]; then cp "$2" "$cap/sys.txt"; shift 2; else shift; fi\n'
+        "done\n"
+        'cat > "$cap/in.txt"\n'
+        'printf \'%s\\n\' "$CAPT_HOOK_PACKS" > "$cap/packs.txt"\n'
+        'echo \'{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.12,'
+        '"modelUsage":{"fable":{"inputTokens":1000,"outputTokens":200,"cacheReadInputTokens":0,'
+        '"cacheCreationInputTokens":0,"costUSD":0.12}}}\'\n',
+        encoding="utf-8",
+    )
+    fake_claude.chmod(fake_claude.stat().st_mode | stat.S_IXUSR)
+    wake_body = b'{"now":"Thu","events":[],"projection":{"open":[]}}'
+    f_usage = run_arm_turn(
+        fsp, wake_body, work_dir=tmp_path / "work", stream_path=tmp_path / "fable.jsonl", allow_paid=True
+    )
+    assert (cap_dir / "sys.txt").read_bytes() == fsp.stdin_prefix
+    assert (cap_dir / "in.txt").read_bytes() == wake_body
+    assert (cap_dir / "packs.txt").read_text(encoding="utf-8") == "\n"
+    assert f_usage.outcome == "ok" and f_usage.dollars == pytest.approx(0.12)
+
+    codex_fixture = Path(__file__).parent / "fixtures" / "codex-0.160.1.jsonl"
+    c_stream = tmp_path / "codex.jsonl"
+    c_head = json.dumps({"type": "ccu.start", "host": "local", "model": "gpt-6.3-astra"}).encode() + b"\n"
+    c_stream.write_bytes(c_head + codex_fixture.read_bytes() + f"\n{run.EXIT}0}}\n".encode())
+    c_usage = parse_stream_usage(ARMS["astra-high"], c_stream, 0, 1.5)
+    assert c_usage.outcome == "ok" and c_usage.model == "gpt-6.3-astra" and c_usage.dollars and c_usage.dollars > 0
+
+    g_stream = tmp_path / "gemini.jsonl"
+    g_stream.write_text(
+        json.dumps({"type": "message", "role": "assistant", "content": "done", "session_id": "s1"})
+        + "\n"
+        + json.dumps({"type": "result", "stats": {"input_tokens": 10000, "cached": 2000, "output_tokens": 500}})
+        + "\n",
+        encoding="utf-8",
+    )
+    g_usage = parse_stream_usage(ARMS["carbon-high"], g_stream, 0, 1.0)
+    assert g_usage.outcome == "ok" and g_usage.result == "done"
+    assert g_usage.dollars == pytest.approx((8000 * 4.0 + 2000 * 0.2 + 500 * 20.0) / 1_000_000)
 
 
 def test_pr208_revise_refuses_new_item_after_failed_or_stopped_item_and_recovers() -> None:
