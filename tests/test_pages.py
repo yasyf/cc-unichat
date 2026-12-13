@@ -2704,7 +2704,7 @@ async def test_stopped_lane_stays_asleep_across_metadata_trim_stale_and_matching
     }
     daemon = Daemon(Log(db_path), table, lambda: now)
 
-    # 1. Edit queues R1, then metadata-changing trim skips rewrite, advances stamp, and rejects stale R1.
+    # 1. Edit queues R1, then metadata-changing trim skips rewrite, advances stamp, and cancels stale R1.
     daemon.submit("page", "ask-2", {"page": "page-lane-stopped", **doc_abc})
     edit1_seq = daemon.state.seq
     await started[0].wait()
@@ -2717,7 +2717,7 @@ async def test_stopped_lane_stays_asleep_across_metadata_trim_stale_and_matching
     assert daemon.state["page-lane-stopped"].edit == trim_seq
     before_stale_pub = seen_effects.count("publish")
     gates[0].set()
-    await next(t for t in daemon.running if t.get_name().startswith(f"{edit1_seq}."))
+    assert not any(t.get_name().startswith(f"{edit1_seq}.") and not t.done() for t in daemon.running)
     assert daemon.state["page-lane-stopped"].doc == doc_trim
     assert seen_effects.count("publish") == before_stale_pub
     daemon.submit("judge.answered", "page-lane-stopped", {"question": "advice", "note": None})
@@ -2727,7 +2727,7 @@ async def test_stopped_lane_stays_asleep_across_metadata_trim_stale_and_matching
     assert (ln.open, ln.wait, ln.run, ln.pending, ln.held) == (False, None, None, (), (note_seq,))
     assert "run.start" not in seen_effects
 
-    # 2. Non-trim edits on the stopped lane: stale R2 rejected, matching R3 redraws without waking the lane.
+    # 2. Non-trim edits on the stopped lane: R3's edit cancels stale R2, matching R3 redraws without waking the lane.
     daemon.submit("page", "ask-2", {"page": "page-lane-stopped", **doc_xc})
     await started[1].wait()
     daemon.submit("page", "ask-2", {"page": "page-lane-stopped", **doc_ac})
