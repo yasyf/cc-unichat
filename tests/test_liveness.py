@@ -207,7 +207,7 @@ async def test_cursor_retry_after_lost_uses_fresh_agent_stop_cancels_latest_and_
                 return httpx.Response(201, json={"agent": {"id": aid}, "run": {"id": f"cr-{len(posted_ids)}"}})
             case ("POST", path) if path.endswith("/cancel"):
                 cancelled.append(path)
-                return httpx.Response(200, json={})
+                return httpx.Response(200, json={"status": "CANCELLED"})
             case ("POST", path) if path.endswith("/archive"):
                 archived.append(path)
                 return httpx.Response(200, json={})

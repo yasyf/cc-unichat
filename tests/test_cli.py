@@ -465,7 +465,7 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
         return b""
 
     def fake_detach(
-        argv: list[str], stream: Path, body: bytes, gate: Path, env: Any, trees: Any, record: Any = None
+        argv: list[str], stream: Path, body: bytes, gate: Path, env: Any, trees: Any, record: Any = None, **_: Any
     ) -> int:
         seen.append(argv)
         launched.set()
