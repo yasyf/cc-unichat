@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 from . import changes, intake, pages, picture, prcard, reduce
 from .doc import MARKDOWN_LINK, REF, Block, Change, Doc, DocError, Options, Status, Story, Table, Text, Visual
 from .effects import HOME, Outcome, Refused, executor
-from .model import Decision, Effect, Event, Post, State
+from .model import WEB, Decision, Effect, Event, Post, State
 from .reduce import AFTER, Result, active_card, lane_of, owning, publish, undo_until
 
 ACTION, CARD_ACTION, SECTION_CHARS, GONE, TICK = "ccu", "cc-slack-card:", 3000, "message_not_found", "white_check_mark"
@@ -234,7 +234,12 @@ def uncovered(before: State, after: State, event: Event, effects: list[Effect]) 
     for post in [p for p in after.of(Post) if p.folded and p.cover in hid and not p.gone] if hid else ():
         nxt = reduce.follow_cover(after, post.id, after[post.cover].cover if after[post.cover].folded else None)
         live = reduce.valid_cover(after, post, nxt, pending=True)
-        after = after.put(post := replace(post, folded=bool(live), cover=live))
+        d = after.subjects.get(post.about)
+        card = isinstance(d, Decision) and reduce.is_card(post, d)
+        if not live and card and (k := active_card(after.subjects, d, surface=reduce.post_channel(post), skip=post.id)):
+            live = k.id
+        doc = reduce.card_doc(post, d.doc) if not live and post.ref and card and d.open else post.doc
+        after = after.put(post := replace(post, doc=doc, folded=bool(live), cover=live))
         if post.ref and post.id not in already and (not post.folded or after[post.cover].ref):
             after, more = publish(after, event, post)
             effects = [*effects, *more]
@@ -280,8 +285,8 @@ def trail(target: str, state: State, seen: frozenset[str] = frozenset()) -> list
 def resolved(target: str, state: State) -> str:
     match state.subjects.get(target):
         case Decision() as dec:
-            return card.ref if (card := active_card(state.subjects, dec)) else ""
-        case Post(ref=str(ref), gone=False):
+            return card.ref if (card := active_card(state.subjects, dec, surface="slack")) else ""
+        case Post(ref=str(ref), gone=False) if not ref.startswith(WEB):
             return ref
         case pages.Page(id=id):
             return pages.url(id)
