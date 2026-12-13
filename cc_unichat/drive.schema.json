@@ -82,13 +82,6 @@
       }
     },
     "kind": {
-      "type": "object",
-      "$ref": "#/$defs/kind_fields",
-      "minProperties": 1,
-      "unevaluatedProperties": false
-    },
-    "kind_patch": {
-      "type": ["object", "null"],
       "$ref": "#/$defs/kind_fields",
       "minProperties": 1,
       "unevaluatedProperties": false
@@ -124,7 +117,7 @@
         "kinds": {
           "type": "object",
           "propertyNames": {"$ref": "#/$defs/name"},
-          "additionalProperties": {"$ref": "#/$defs/kind"}
+          "additionalProperties": {"type": "object", "$ref": "#/$defs/kind"}
         },
         "limits": {"$ref": "#/$defs/limits"}
       }
@@ -140,7 +133,7 @@
           "type": "object",
           "minProperties": 1,
           "propertyNames": {"$ref": "#/$defs/name"},
-          "additionalProperties": {"$ref": "#/$defs/kind_patch"}
+          "additionalProperties": {"type": ["object", "null"], "$ref": "#/$defs/kind"}
         },
         "drop": {"type": "array", "items": {"$ref": "#/$defs/nonempty"}},
         "limits": {"$ref": "#/$defs/limits_patch"}

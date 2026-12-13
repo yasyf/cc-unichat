@@ -48,6 +48,7 @@ CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset({"tokens", 
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
 LANE_QUIET = frozenset({"pending", "held", "run", "wait", "asks"})
+TASK_QUIET = frozenset({"criteria", "spec", "pending"})
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
 ROW_FIELDS = tuple("id kind role status outcome title words supersedes head ready queued checks".split())
 PLUGIN = Path(__file__).with_name("plugin")
@@ -114,8 +115,11 @@ def open_row(state: State, s: Subject, show_run: bool, summaries: Mapping[str, A
 
 
 def subject_row(s: Subject) -> dict[str, Any]:
-    skip = ("brief", "ledger", "briefed") if isinstance(s, Lane) else ()
-    return {k: v for k, v in asdict(s).items() if k not in skip}
+    skip = ("brief", "ledger", "briefed") if isinstance(s, Lane) else ("kinds",) if isinstance(s, Ask) else ()
+    row = {k: v for k, v in asdict(s).items() if k not in skip}
+    if isinstance(s, Task) and s.needs.get("node"):
+        row["needs"] = {k: v for k, v in row["needs"].items() if k not in TASK_QUIET}
+    return row
 
 
 def lineage_set(edges: Sequence[tuple[str, str]], *seeds: str) -> set[str]:

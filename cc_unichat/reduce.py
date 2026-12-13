@@ -520,12 +520,9 @@ def fence_dependents(state: State, event: Event, roots: Collection[str], *, reop
             by_dep[d].append(t.id)
     effects: list[Effect] = []
     for tid in sorted(reachable(roots, by_dep.__getitem__) - set(roots), key=lambda i: (seq(i), i)):
-        if reopen or (cur := state[tid]).open:
+        if reopen or state[tid].open:
             state, more = fence_task(state, event, state[tid])
             effects += more
-        else:
-            stale = dict(cur.needs.get("stale_upstreams") or {}) | dict.fromkeys(roots, event.seq)
-            state = state.put(replace(cur, needs={**cur.needs, "stale_upstreams": stale}))
     return sync_waits(state)[0], effects
 
 
