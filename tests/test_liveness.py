@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import time
+from contextlib import suppress
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -443,21 +445,7 @@ async def test_cursor_and_box_runs_survive_daemon_restart_and_queue_finished_whi
     c_daemon.log.db.close()
 
 
-async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_finished_run(
-    tmp_path: Path,
-) -> None:
-    """Proof test: real daemon subprocess started via cli.serve,
-    killed with SIGKILL and restarted; live detached run survives and re-attaches via ours(),
-    and a detached run that finished while the daemon was down has its result queued immediately on restart."""
-    state_root = tmp_path / "state"
-    home = state_root / "cc-unichat"
-    bin_dir = tmp_path / "bin"
-    (home / "ui").mkdir(parents=True)
-    (home / "ui/node_modules").symlink_to(picture.MODULES)
-    bin_dir.mkdir(parents=True)
-    (home / "config.toml").write_text('owner = "U1"\n')
-    gate_live, gate_down = tmp_path / "gate_live", tmp_path / "gate_down"
-
+def _write_fake_claude(bin_dir: Path, gate_live: Path, gate_down: Path) -> Path:
     fake_claude = bin_dir / "claude"
     fake_claude.write_text(
         textwrap.dedent(
@@ -482,6 +470,8 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
             }}
             print(json.dumps(msg), flush=True)
             while gate and not os.path.exists(gate):
+                if not os.path.isdir(os.path.dirname(gate)):
+                    sys.exit(0)
                 time.sleep(0.05)
             res = {{
                 "type": "result",
@@ -497,6 +487,35 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
         )
     )
     fake_claude.chmod(0o755)
+    return fake_claude
+
+
+async def _ps_lines_for(needle: str, timeout: float = 2.0) -> list[str]:
+    deadline = time.monotonic() + timeout
+    while True:
+        res = subprocess.run(["ps", "-ww", "-eo", "pid=,command="], capture_output=True, text=True, check=True)
+        lines = [line.strip() for line in res.stdout.splitlines() if needle in line]
+        if not lines or time.monotonic() >= deadline:
+            return lines
+        await asyncio.sleep(0.05)
+
+
+async def _run_real_daemon_kill_and_restart(
+    tmp_path: Path,
+    *,
+    fail_at: str | None = None,
+    tracked_pids: list[int] | None = None,
+) -> None:
+    state_root = tmp_path / "state"
+    home = state_root / "cc-unichat"
+    bin_dir = tmp_path / "bin"
+    (home / "ui").mkdir(parents=True)
+    (home / "ui/node_modules").symlink_to(picture.MODULES)
+    bin_dir.mkdir(parents=True)
+    (home / "config.toml").write_text('owner = "U1"\n')
+    gate_live, gate_down = tmp_path / "gate_live", tmp_path / "gate_down"
+
+    _write_fake_claude(bin_dir, gate_live, gate_down)
 
     fake_codex = bin_dir / "codex"
     fake_codex.write_text(
@@ -628,6 +647,7 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
 
     proc1 = spawn_daemon()
     proc2: subprocess.Popen[bytes] | None = None
+    pids = tracked_pids if tracked_pids is not None else []
     try:
         budget_shown = await wait_ready(proc1)
         assert budget_shown.get("long_run_hours") == DEFAULT["long_run_hours"]
@@ -652,12 +672,15 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
                 and r_down.get("stream")
                 and Path(r_live["stream"]).with_suffix(".pid").exists()
                 and Path(r_live["stream"]).with_suffix(".pid").read_text().strip()
+                and Path(r_down["stream"]).with_suffix(".pid").exists()
+                and Path(r_down["stream"]).with_suffix(".pid").read_text().strip()
             ):
                 break
             await asyncio.sleep(0.05)
         assert r_live.get("pid") and r_down.get("pid")
         pid_live, pid_down = int(r_live["pid"]), int(r_down["pid"])
         stream_down = Path(r_down["stream"])
+        pids.extend((pid_live, pid_down))
 
         # Hard-kill daemon 1 (SIGKILL) while both detached runs are running.
         proc1.kill()
@@ -666,6 +689,8 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
 
         # Detached live run survives the daemon's death.
         os.kill(pid_live, 0)
+        if fail_at == "before_down_release":
+            raise AssertionError("before_down_release")
 
         # Let SPIKE_DOWN finish cleanly while zero daemon process exists.
         gate_down.touch()
@@ -706,6 +731,8 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
         assert reattached_mid
         assert r_live_mid["outcome"] is None and r_live_mid["wait"] is not None
         os.kill(pid_live, 0)
+        if fail_at == "before_live_release":
+            raise AssertionError("before_live_release")
 
         # Release SPIKE_LIVE and verify daemon 2 re-attached and settles it cleanly.
         gate_live.touch()
@@ -734,9 +761,77 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
             check_log.db.close()
     finally:
         for p in (proc1, proc2):
-            if p is not None and p.poll() is None:
-                p.kill()
-                p.wait(timeout=5)
+            if p is not None:
+                if p.poll() is None:
+                    p.kill()
+                    with suppress(subprocess.TimeoutExpired):
+                        p.wait(timeout=5)
+                for pipe in (p.stdout, p.stderr):
+                    if pipe is not None:
+                        with suppress(OSError):
+                            pipe.close()
+        gate_down.touch()
+        gate_live.touch()
+        deadline = time.monotonic() + 2.0
+        while any(run.living(pid) for pid in pids) and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+
+async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_finished_run(
+    tmp_path: Path,
+) -> None:
+    """Proof test: real daemon subprocess started via cli.serve,
+    killed with SIGKILL and restarted; live detached run survives and re-attaches via ours(),
+    and a detached run that finished while the daemon was down has its result queued immediately on restart."""
+    pids: list[int] = []
+    await _run_real_daemon_kill_and_restart(tmp_path, tracked_pids=pids)
+    assert len(pids) == 2
+    assert not any(run.living(pid) for pid in pids)
+    assert await _ps_lines_for(str(tmp_path)) == []
+
+
+@pytest.mark.parametrize("fail_at", ["before_down_release", "before_live_release"])
+async def test_proof_real_daemon_kill_and_restart_cleans_detached_runs_on_failure(tmp_path: Path, fail_at: str) -> None:
+    pids: list[int] = []
+    with pytest.raises(AssertionError, match=fail_at):
+        await _run_real_daemon_kill_and_restart(tmp_path, fail_at=fail_at, tracked_pids=pids)
+    assert len(pids) == 2
+    assert not any(run.living(pid) for pid in pids)
+    assert await _ps_lines_for(str(tmp_path)) == []
+
+
+@pytest.mark.parametrize("brief", ["SPIKE_LIVE", "SPIKE_DOWN"])
+def test_fake_claude_stops_polling_when_tmp_dir_disappears(tmp_path: Path, brief: str) -> None:
+    work = tmp_path / "fixture"
+    bin_dir = work / "bin"
+    bin_dir.mkdir(parents=True)
+    fake_claude = _write_fake_claude(bin_dir, work / "gate_live", work / "gate_down")
+    proc = subprocess.Popen(
+        [str(fake_claude)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(json.dumps({"projection": {"subject": {"brief": brief}}}))
+        proc.stdin.close()
+        first = json.loads(proc.stdout.readline())
+        assert first["type"] == "assistant"
+        assert proc.poll() is None
+        shutil.rmtree(work)
+        proc.wait(timeout=3)
+        rest = proc.stdout.read()
+        assert '"result"' not in rest
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                with suppress(OSError):
+                    pipe.close()
 
 
 async def test_local_run_finished_while_daemon_down_with_no_outbox_follow_settles_on_restart(
