@@ -17,7 +17,7 @@ import time
 import tomllib
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict
@@ -365,9 +365,12 @@ async def verify_push_guard(env: Mapping[str, str], home: Path) -> None:
                 raise RuntimeError(f"push guard failed for {git_bin} (hook.ccu-history.command mismatch); {GUARD_HINT}")
 
 
-async def inherited_env(extra: Mapping[str, str] | None = None, *, verify: bool = False) -> dict[str, str]:
+async def inherited_env(
+    extra: Mapping[str, str] | None = None, *, allow: Collection[str] = (), verify: bool = False
+) -> dict[str, str]:
     await remember_secrets()
-    blocked, prefixes = config.kept(), ("CLAUDE_CODE_SESSION", "CLAUDECODE")
+    blocked = config.kept() | ({"OPENAI_API_KEY", "EXA_API_KEY"} - set(allow))
+    prefixes = ("CLAUDE_CODE_SESSION", "CLAUDECODE")
     env = {k: v for k, v in os.environ.items() if k not in blocked and not k.startswith(prefixes)} | dict(extra or ())
     env |= {"GIT_CONFIG_PARAMETERS": push_guard(HOME, env.get("GIT_CONFIG_PARAMETERS", ""))}
     if verify:
@@ -388,7 +391,9 @@ async def environment(run: str, role: str, *, verify: bool = False) -> dict[str,
         "HOOKS_CCN_LEDGER_NOTE": "off",
         "CAPT_HOOK_PACKS": packs,
     }
-    return await inherited_env(session["env"] | profile.get("env", {}) | hooks | extra, verify=verify)
+    allow = set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
+    allow |= {"OPENAI_API_KEY"} if codex.is_codex(profile["model"]) else set()
+    return await inherited_env(session["env"] | profile.get("env", {}) | hooks | extra, allow=allow, verify=verify)
 
 
 def returned(state: State, event: Event, log: Log | None = None) -> dict[str, Any]:
