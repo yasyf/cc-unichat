@@ -10,7 +10,20 @@ from zoneinfo import ZoneInfo
 
 from . import reduce
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import META, PROFILES, capped, generations, holds, local, queued, runnable, running, seq, task_order
+from .hosts import (
+    META,
+    PROFILES,
+    capped,
+    generations,
+    holds,
+    local,
+    queued,
+    runnable,
+    running,
+    seq,
+    stop_teardown,
+    task_order,
+)
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, HANDLERS, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
@@ -199,7 +212,7 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
         return state, effects
     stopping, released, gens = set(), [], generations(state)
     for run in sorted(held, key=lambda r: run_order(state, gens, r)):
-        if reduce.lane_stopped(state, lid := reduce.lane_of_run(state, run)):
+        if reduce.lane_stopped(state, lid := reduce.lane_of_run(state, run)) and not stop_teardown(state, run):
             done = replace(run, wait=None, held=None, outcome="stopped", result=f"stopped: {state[lid].stopped}")
             state, stopping = state.put(replace(done, finished=event.at)), stopping | {run.id}
             continue
@@ -270,7 +283,7 @@ def unlaunched(state: State, event: Event) -> Result:
         not r.open
         or r.held is not None
         or not state[r.about].open
-        or reduce.lane_stopped(state, reduce.lane_of_run(state, r))
+        or (reduce.lane_stopped(state, reduce.lane_of_run(state, r)) and not stop_teardown(state, r))
     ):
         return state, []
     return state.put(replace(r, held=dict(event.data), started=None)), []

@@ -766,3 +766,242 @@ async def test_child_parent_question_never_waits_on_stopped_parent_already_or_la
         assert Log(tmp_path / "replay_parent.db").replay(rebuild=True) == rs
     finally:
         rlog.db.close()
+
+
+async def test_drive_stop_runs_teardown_once_after_started_target_quiesces_across_restart_and_never_for_unstarted(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "td_stop.db"
+    clock = [100.0]
+    d1 = Daemon(Log(db), _noop_executors(), now=lambda: clock[0])
+    try:
+        d1.submit("budget.configured", BUDGET, DEFAULT | {"caps": 10, "job_caps": 10})
+        d1.submit("lane.configured", "lane-drive", {"channel": "C1"})
+        d1.submit("lane.configured", "lane-ops", {"channel": "C2"})
+
+        defn = {
+            "deliverable": "Safe drive stop teardown",
+            "items": [
+                {"id": "exp_done", "worker": "builder", "brief": "Already done exp", "teardown": "td_done"},
+                {"id": "td_done", "worker": "operator", "brief": "Already done td", "after": ["exp_done"]},
+                {"id": "exp_started", "worker": "builder", "brief": "Running exp", "teardown": "td_started"},
+                {
+                    "id": "td_started",
+                    "worker": "operator",
+                    "brief": "Teardown for started exp",
+                    "after": ["exp_started"],
+                    "checks": [{"id": "c1", "command": "true"}],
+                },
+                {"id": "ordinary", "worker": "builder", "brief": "Ordinary work"},
+                {
+                    "id": "exp_unstarted",
+                    "worker": "builder",
+                    "brief": "Blocked unstarted exp",
+                    "after": ["ordinary"],
+                    "teardown": "td_unstarted",
+                },
+                {"id": "td_unstarted", "worker": "operator", "brief": "Unstarted td", "after": ["exp_unstarted"]},
+            ],
+        }
+        st = d1.answer({"kind": "drive.started", "subject": "lane-drive", "data": {"drive": defn}})
+        assert "tasks" in st
+        tasks = st["tasks"]
+
+        # Finish exp_done -> td_done completely, and finish pre-stop coordinator wake.
+        for item in ("exp_done", "td_done"):
+            rid = next(r.id for r in d1.state.live(Run) if r.about == tasks[item])
+            d1.submit("run.started", rid, {"host": "m-1", "workspace": "w-done", "stream": "/s/d.jsonl", "pid": 11})
+            d1.submit("run.ended", rid, {"outcome": "ok", "result": "ok"})
+        while d1.state["lane-drive"].run:
+            d1.submit("run.ended", d1.state["lane-drive"].run, {"outcome": "ok"})
+        td_done_runs_before = [r.id for r in d1.state.of(Run) if r.about == tasks["td_done"]]
+        assert len(td_done_runs_before) == 1
+
+        # Start exp_started and ordinary; exp_unstarted stays blocked/unstarted.
+        exp_run = next(r.id for r in d1.state.live(Run) if r.about == tasks["exp_started"])
+        ord_run = next(r.id for r in d1.state.live(Run) if r.about == tasks["ordinary"])
+        d1.submit("run.started", exp_run, {"host": "m-2", "workspace": "w-exp", "stream": "/s/exp.jsonl", "pid": 22})
+        d1.submit("run.started", ord_run, {"host": "m-3", "workspace": "w-ord", "stream": "/s/ord.jsonl", "pid": 33})
+        assert not [r for r in d1.state.of(Run) if r.about == tasks["exp_unstarted"]]
+        owner_runs_before_stop = {r.id for r in d1.state.of(Run) if r.role == "owner" and r.lane == "lane-drive"}
+
+        # Stop the drive lane while exp_started is still running.
+        d1.log.db.execute("delete from outbox")
+        rep = d1.answer(
+            {"kind": "lane.stopped", "subject": "lane-drive", "data": {"why": "halt drive", "owner": "lane-ops"}}
+        )
+        ctask_id = rep["cleanup"]
+        assert ctask_id == "task-cleanup-lane-drive.lane-ops"
+        assert d1.state["lane-drive"].cleanup_owner == "lane-ops"
+        assert d1.state[ctask_id].open and d1.state[ctask_id].needs["teardown"] == [tasks["td_started"]]
+
+        # Ordinary work + unstarted target + unstarted teardown are permanently stopped; td_unstarted NEVER runs.
+        for item in ("ordinary", "exp_unstarted", "td_unstarted", "exp_started"):
+            assert not d1.state[tasks[item]].open and d1.state[tasks[item]].outcome == "stopped"
+        assert not [r for r in d1.state.of(Run) if r.about == tasks["td_unstarted"]]
+        assert [r.id for r in d1.state.of(Run) if r.about == tasks["td_done"]] == td_done_runs_before
+
+        # td_started stays open waiting on exp_run to quiesce (does NOT start yet!).
+        td_id = tasks["td_started"]
+        td_chk = f"{td_id}.check.c1"
+        assert d1.state[td_id].open and d1.state[td_id].needs["stop_teardown"] is True
+        assert d1.state[td_chk].open and d1.state[td_chk].needs["stop_teardown"] is True
+        assert d1.state[td_id].wait == Wait(until=frozenset({exp_run}))
+        assert not [r for r in d1.state.of(Run) if r.about == td_id]
+        assert dangling(d1.state) == [] and stalled(d1.state) == []
+
+        # Clear cleanup owner's wake turn before restart.
+        while d1.state["lane-ops"].run:
+            d1.submit("run.ended", d1.state["lane-ops"].run, {"outcome": "ok"})
+        d1.log.db.execute("delete from outbox")
+    finally:
+        await _close(d1)
+
+    # Restart #1 while exp_run is STILL stopping -> re-stops exp_run, td_started STILL waits!
+    clock[0] = 150.0
+    d2 = Daemon(Log(db), _noop_executors(), now=lambda: clock[0])
+    try:
+        d2.started()
+        pend = d2.log.pending()
+        assert any(e.kind == "run.stop" and e.data["run"] == exp_run for _, e in pend)
+        assert not [r for r in d2.state.of(Run) if r.about == td_id]
+
+        # Target quiesces (exp_run ends) -> td_started immediately starts ONCE!
+        d2.log.db.execute("delete from outbox")
+        d2.submit("run.ended", exp_run, {"outcome": "stopped", "result": "stopped: halt drive"})
+        td_runs = [r.id for r in d2.state.live(Run) if r.about == td_id]
+        assert len(td_runs) == 1
+        td_run = td_runs[0]
+        d2.submit("run.started", td_run, {"host": "local", "stream": "/s/td.jsonl", "pid": 44})
+        assert d2.state[td_run].open and d2.state["lane-drive"].run is None
+
+        # Repeated drive stop while td_run is active does NOT stop or duplicate td_run.
+        clock[0] = 160.0
+        d2.log.db.execute("delete from outbox")
+        rep2 = d2.answer(
+            {"kind": "lane.stopped", "subject": "lane-drive", "data": {"why": "halt drive", "owner": "lane-ops"}}
+        )
+        assert rep2["cleanup"] == ctask_id and d2.state[td_run].open
+        assert not any(e.kind == "run.stop" and e.data["run"] == td_run for _, e in d2.log.pending())
+        assert [r.id for r in d2.state.of(Run) if r.about == td_id] == [td_run]
+        d2.log.db.execute("delete from outbox")
+    finally:
+        await _close(d2)
+
+    # Restart #2 while td_run is running -> follows/checks td_run (NEVER stops or restarts it!).
+    clock[0] = 200.0
+    d3 = Daemon(Log(db), _noop_executors(), now=lambda: clock[0])
+    try:
+        d3.started()
+        pend3 = d3.log.pending()
+        assert any(e.kind == "run.check" and e.data["run"] == td_run for _, e in pend3)
+        assert any(e.kind == "run.follow" and e.data["run"] == td_run for _, e in pend3)
+        assert not any(e.kind == "run.stop" and e.data["run"] == td_run for _, e in pend3)
+
+        # Complete td_started -> check c1 runs once -> completes -> wakes lane-ops, retains cleanup ownership!
+        d3.submit("run.ended", td_run, {"outcome": "ok", "result": "all VMs terminated"})
+        assert not d3.state[td_id].open and d3.state[td_id].outcome == "ok"
+        chk_runs = [r.id for r in d3.state.live(Run) if r.about == td_chk]
+        assert len(chk_runs) == 1
+        d3.submit(
+            "run.started", chk_runs[0], {"host": "m-4", "workspace": "w-chk", "stream": "/s/chk.jsonl", "pid": 55}
+        )
+        d3.submit("run.ended", chk_runs[0], {"outcome": "ok", "result": "verified"})
+        assert not d3.state[td_chk].open and d3.state[td_chk].outcome == "ok"
+        assert d3.state["lane-ops"].run is not None
+        assert d3.state["lane-drive"].run is None
+        assert d3.state[ctask_id].open and d3.state["lane-drive"].cleanup_owner == "lane-ops"
+
+        # Third drive stop NEVER re-runs td_started or td_done, and ordinary work stays permanently refused.
+        d3.answer({"kind": "lane.stopped", "subject": "lane-drive", "data": {"why": "halt again", "owner": "lane-ops"}})
+        assert [r.id for r in d3.state.of(Run) if r.about == td_id] == [td_run]
+        assert [r.id for r in d3.state.of(Run) if r.about == td_chk] == chk_runs
+        assert [r.id for r in d3.state.of(Run) if r.about == tasks["td_done"]] == td_done_runs_before
+        assert not [r for r in d3.state.of(Run) if r.about == tasks["td_unstarted"]]
+        assert "stopped" in d3.answer({"kind": "task", "subject": st["ask"], "data": {"brief": "more"}})["refused"]
+        assert (
+            "stopped"
+            in d3.answer({"kind": "drive.started", "subject": "lane-drive", "data": {"drive": defn}})["refused"]
+        )
+        assert (
+            "stopped"
+            in d3.answer({"kind": "drive.revised", "subject": "lane-drive", "data": {"revise": {"deliverable": "x"}}})[
+                "refused"
+            ]
+        )
+        assert {
+            r.id for r in d3.state.of(Run) if r.role == "owner" and r.lane == "lane-drive"
+        } == owner_runs_before_stop
+        assert dangling(d3.state) == [] and stalled(d3.state) == []
+        assert Log(db).replay() == d3.state
+        assert Log(db).replay(rebuild=True) == d3.state
+    finally:
+        await _close(d3)
+
+
+async def test_drive_stop_never_runs_teardown_for_held_or_unstarted_targets(tmp_path: Path) -> None:
+    db = tmp_path / "td_unstarted.db"
+    d = Daemon(Log(db), _noop_executors(), now=lambda: 100.0)
+    try:
+        # 1. Target held on spend ceiling (real held Run with started=None) -> teardown NEVER runs on stop.
+        d.submit(
+            "budget.configured",
+            BUDGET,
+            DEFAULT | {"caps": 10, "job_caps": 10, "ceilings": {"0": 100.0, "1": 100.0, "2": 0.0}},
+        )
+        d.submit("lane.configured", "lane-held", {"channel": "C1"})
+        d.submit("lane.configured", "lane-ops", {"channel": "C2"})
+        held_defn = {
+            "deliverable": "Held target",
+            "items": [
+                {"id": "exp_held", "worker": "builder", "brief": "Held on ceiling", "teardown": "td_held"},
+                {"id": "td_held", "worker": "operator", "brief": "TD held", "after": ["exp_held"]},
+            ],
+        }
+        st_h = d.answer({"kind": "drive.started", "subject": "lane-held", "data": {"drive": held_defn}})
+        th = st_h["tasks"]
+        held_run = next(r for r in d.state.live(Run) if r.about == th["exp_held"])
+        assert held_run.held is not None and held_run.started is None and held_run.stream is None
+
+        rep_h = d.answer(
+            {"kind": "lane.stopped", "subject": "lane-held", "data": {"why": "abort held", "owner": "lane-ops"}}
+        )
+        assert not d.state[th["td_held"]].open and d.state[th["td_held"]].outcome == "stopped"
+        assert not [r for r in d.state.of(Run) if r.about == th["td_held"]]
+        assert "teardown" not in d.state[rep_h["cleanup"]].needs
+
+        # 2. Target that only failed unstarted (stream=None) -> teardown NEVER runs on stop.
+        d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-unstarted", {"channel": "C3"})
+        un_defn = {
+            "deliverable": "Unstarted target",
+            "items": [
+                {"id": "gate", "worker": "builder", "brief": "Holds td until stop"},
+                {"id": "exp_fail", "worker": "builder", "brief": "Fails unstarted", "teardown": "td_fail"},
+                {"id": "td_fail", "worker": "operator", "brief": "TD fail", "after": ["exp_fail", "gate"]},
+            ],
+        }
+        st_u = d.answer({"kind": "drive.started", "subject": "lane-unstarted", "data": {"drive": un_defn}})
+        tu = st_u["tasks"]
+        for _ in range(2):
+            r = next(r.id for r in d.state.live(Run) if r.about == tu["exp_fail"])
+            d.submit("run.ended", r, {"outcome": "unstarted", "result": "no box"})
+        assert not d.state[tu["exp_fail"]].open and d.state[tu["exp_fail"]].outcome == "unstarted"
+        assert d.state[tu["td_fail"]].open and not [r for r in d.state.of(Run) if r.about == tu["td_fail"]]
+
+        rep_u = d.answer(
+            {
+                "kind": "lane.stopped",
+                "subject": "lane-unstarted",
+                "data": {"why": "abort unstarted", "owner": "lane-ops"},
+            }
+        )
+        assert not d.state[tu["td_fail"]].open and d.state[tu["td_fail"]].outcome == "stopped"
+        assert not [r for r in d.state.of(Run) if r.about == tu["td_fail"]]
+        assert "teardown" not in d.state[rep_u["cleanup"]].needs
+        assert d.state[rep_u["cleanup"]].open and d.state["lane-unstarted"].cleanup_owner == "lane-ops"
+        assert dangling(d.state) == [] and stalled(d.state) == []
+        assert Log(db).replay() == d.state
+        assert Log(db).replay(rebuild=True) == d.state
+    finally:
+        await _close(d)

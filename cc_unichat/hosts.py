@@ -129,9 +129,21 @@ def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
     return w, f
 
 
+def stop_teardown(state: State, sub: Task | Run) -> bool:
+    t = sub if isinstance(sub, Task) else state.subjects.get(sub.about)
+    return isinstance(t, Task) and bool(t.needs.get("stop_teardown"))
+
+
+def quiescing(state: State, task: Task) -> list[str]:
+    if not (targets := set(task.needs.get("quiesce") or ())):
+        return []
+    return sorted(r.id for r in state.live(Run) if r.role != "judge" and r.about in targets)
+
+
 def blocked_by(state: State, task: Task) -> dict[str, str]:
     w, f = blockers(state, task)
-    if not (w or f):
+    q = quiescing(state, task)
+    if not (w or f or q):
         return {}
     live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}
     out: dict[str, str] = {}
@@ -143,6 +155,8 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
                 out[d] = "open"
             else:
                 out[d] = "running" if d in live else "blocked" if any(blockers(state, s)) else "queued"
+    for rid in q:
+        out[rid] = "stopping"
     return out
 
 
@@ -155,7 +169,13 @@ def failed_ancestor(state: State, task: Task) -> bool:
 
 
 def runnable(state: State, task: Task) -> bool:
-    return task.open and task.wait.deadline is None and task.role != "parent" and not any(blockers(state, task))
+    return (
+        task.open
+        and task.wait.deadline is None
+        and task.role != "parent"
+        and not any(blockers(state, task))
+        and not quiescing(state, task)
+    )
 
 
 def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]:
@@ -165,7 +185,11 @@ def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]
 def queued(state: State) -> list[Task]:
     busy = {r.about for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)}
     stopped, gens = {ln.id for ln in state.of(Lane) if ln.stopped is not None}, generations(state)
-    waiting = [t for t in state.live(Task) if t.id not in busy and t.lane not in stopped and runnable(state, t)]
+    waiting = [
+        t
+        for t in state.live(Task)
+        if t.id not in busy and (t.lane not in stopped or stop_teardown(state, t)) and runnable(state, t)
+    ]
     return sorted(waiting, key=lambda t: (t.rank, t.lane == META, *task_order(gens, t), t.id))
 
 
