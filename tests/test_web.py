@@ -3880,6 +3880,30 @@ async def test_api_steps_and_item_redact_tokens_and_query_secrets(tmp_path: Path
             '{"Authorization": "…"}',
             id="json-digest-escaped-quotes",
         ),
+        pytest.param(
+            "caféAuthorization=synth_uni_hdr_01",
+            "synth_uni_hdr_01",
+            "caféAuthorization=…",
+            id="unicode-prefix-header",
+        ),
+        pytest.param(
+            "\u017fBearer synth_fold_tok_01",
+            "synth_fold_tok_01",
+            "\u017fBearer …",
+            id="casefold-prefix-bearer",
+        ),
+        pytest.param(
+            "Bearer alpha-beta--gamma",
+            "alpha-beta--gamma",
+            "Bearer …",
+            id="standalone-bearer-double-hyphen",
+        ),
+        pytest.param(
+            "Bearer synth-part---",
+            "synth-part---",
+            "Bearer …",
+            id="standalone-bearer-trailing-hyphens",
+        ),
     ],
 )
 def test_scrub_masks_authorization_variants_using_synthetic_placeholders(raw: str, secret: str, expected: str) -> None:
@@ -3898,6 +3922,8 @@ def test_scrub_masks_authorization_variants_using_synthetic_placeholders(raw: st
         "authorization failed with 401",
         "Basic authentication uses a base64 token",
         "Bearer tokens expire after 1 hour",
+        "Bearer config-file",
+        "xBearer synth_ascii_prefix_01",
         "basic usage of the CLI",
         "The bearer of bad news",
         "Basic Auth is disabled",

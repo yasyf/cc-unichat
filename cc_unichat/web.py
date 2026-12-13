@@ -54,7 +54,7 @@ PAIR_NAMES, PAIR_VALUES = ("name", "key", "header", "field"), ("value", "values"
 def auth_patterns() -> tuple[str, str, str]:
     extra = r"(?:http\.(?:[^\s=\"']{1,200}\.)?)?extraheader"
     name = rf"(?:(?:http[_-])?(?:(?:proxy|x)[_-])?authorization|{extra})"
-    b, ws, bar, oq = r"(?:(?<![\w-])|(?<=\\[nrt]))", r"(?:[ \t]|\\[ t])", "|│┃║", r'(?:\\?["\'])?'
+    b, ws, bar, oq = r"(?a:(?<![\w-])|(?<=\\[nrt]))", r"(?:[ \t]|\\[ t])", "|│┃║", r'(?:\\?["\'])?'
     w0, w1, end = f"{ws}{{0,128}}", f"{ws}{{1,128}}", rf"(?:[{bar}\r\n]|$)"
     qs = (("", r'\\"', '^"'), ("[bru]?", '"', "^"), ("[bru]?", "'", "^"), ("", "`", "^"))
     q = "|".join(rf"{p}{c}(?:\\[{e}\r\n]|[^{c[-1]}\\\r\n]){{1,4096}}(?:{c}|$)" for p, c, e in qs)
@@ -74,7 +74,7 @@ def auth_patterns() -> tuple[str, str, str]:
         rf"|([(\[]{w0}{pkey}{w0},{w0})({ql})(?={w0}[)\]])"
         rf"|({b}basic{w1})((?=[{bc}]{{8}})(?:[a-z0-9-]*[0-9+/=]|{mix})[{bc}]{{1,4096}})"
         rf"|({b}bearer{w1})((?=[{rc}]{{8}})"
-        rf"(?:[a-z0-9-]*[0-9+/=_]|[a-z0-9_-]+\.[{rc}]|{mix}|(?:[a-z0-9]+-){{2}}[a-z0-9]+)[{rc}]{{1,4096}})"
+        rf"(?:[a-z0-9-]*[0-9+/=_]|[a-z0-9_-]+\.[{rc}]|{mix}|(?:[a-z0-9]+-){{2}}[a-z0-9-]+)[{rc}]{{1,4096}})"
     )
     np, vp = rf"{oq}(?:{'|'.join(PAIR_NAMES)}){oq}{w0}[:=]{w0}{pkey}", rf"{oq}values?{oq}{w0}[:=]{w0}"
     gap = rf"{w0},(?:[^}}{{]{{0,160}},)?[ \t\r\n]{{0,32}}"
