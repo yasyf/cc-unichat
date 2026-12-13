@@ -412,24 +412,25 @@ def child_of(s: Subject) -> str | None:
 
 
 def waiting(state: State, ask: Ask) -> set[str]:
-    return {s.id for s in state.subjects.values() if s.open and child_of(s) == ask.id}
+    return {s.id for s in state.live(Subject) if child_of(s) == ask.id}
 
 
-def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
-    raw, heard, asks, kids, seen = defaultdict(list), set(), [], {}, set()
-    for s in state.subjects.values():
-        if s.open and isinstance(s, Run):
+def live_by(state: State, *, heard: bool = True) -> tuple[dict[str, list[Subject]], set[str]]:
+    raw, saw, asks, kids, seen = defaultdict(list), set(), [], {}, set()
+    for s in state.live(Subject):
+        if isinstance(s, Run):
             for aid in s.asks if s.role == "owner" else (s.about,) if s.role == "side" else ():
                 raw[aid].append(s)
-        elif s.open and (p := child_of(s)) is not None:
+        elif (p := child_of(s)) is not None:
             raw[p].append(s)
-        if s.open and isinstance(s, Ask):
+        if isinstance(s, Ask):
             asks.append(s.id)
             raw[s.id] += [t for i in s.wait.until if (t := state.subjects.get(i)) and t.open and not isinstance(t, Run)]
-        if isinstance(s, Post) and not s.returned:
+    for s in state.of(Post) if heard else ():
+        if not s.returned:
             cur = getattr(state.subjects.get(s.about), "ask", None) or s.about
-            while cur and cur not in heard:
-                heard.add(cur)
+            while cur and cur not in saw:
+                saw.add(cur)
                 cur = a.parent if isinstance(a := state.subjects.get(cur), Ask) else None
     for stack in ([(r, False)] for r in asks):
         while stack:
@@ -439,7 +440,7 @@ def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
             elif aid not in seen:
                 seen.add(aid)
                 stack += [(aid, True), *((s.id, False) for s in raw[aid] if isinstance(s, Ask) and s.id not in seen)]
-    return kids, heard
+    return kids, saw
 
 
 def task_stopped(state: State, run: Run) -> bool:
@@ -650,15 +651,18 @@ def finish_task_run(state: State, event: Event, task: Task, run: Run, outcome: s
 
 
 def sync_waits(state: State) -> tuple[State, list[Task]]:
+    runs = [r for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)]
+    active, has_run = {r.about for r in runs if r.held is None}, {r.about for r in runs}
     updates, blocked = [], []
     for t in (t for t in state.live(Task) if deps(t) and t.wait.deadline is None and t.role != "parent"):
-        live = [r for r in state.live(Run) if r.about == t.id and r.role != "judge" and not run_fenced(state, r)]
         waiting, failed = blockers(state, t)
         if waiting or failed:
-            if not any(r.held is None for r in live) and t.wait != (want := OWNER if failed else until(*waiting)):
+            if t.id not in active and t.wait != (want := OWNER if failed else until(*waiting)):
                 updates.append(nt := replace(t, wait=want))
                 blocked.extend([nt] if failed else ())
-        elif not live and any(not isinstance(s := state.subjects.get(i), Run) or not s.open for i in t.wait.until):
+        elif t.id not in has_run and any(
+            not isinstance(s := state.subjects.get(i), Run) or not s.open for i in t.wait.until
+        ):
             updates.append(replace(t, wait=OWNER))
     return (state.put(*updates) if updates else state), blocked
 
@@ -680,7 +684,7 @@ def flush_pending(state: State, event: Event, work: Task, outcome: str = "ok", w
 
 def schedule(state: State, event: Event) -> Result:
     effects: list[Effect] = []
-    for w in [t for t in state.of(Task) if "pending" in t.needs and not lane_stopped(state, t.lane)]:
+    for w in [t for t in state.tracked(Task) if "pending" in t.needs and not lane_stopped(state, t.lane)]:
         state, more = flush_pending(state, event, w)
         effects += more
     state, _ = sync_waits(state)
@@ -774,9 +778,9 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                         state = deliver(state, task.lane, event, task.ask)
                         state, effects = settle(state, task.lane, event)
                 else:
+                    lost = outcome == "lost"
                     same = (r for r in state.of(Run) if r.about == task.id and seq(r.id) >= fence)
-                    tried = sum(r.outcome == outcome for r in same)
-                    lost, retry = outcome == "lost", tried == 1 and outcome in ("unstarted", "lost")
+                    retry = outcome in ("unstarted", "lost") and sum(r.outcome == outcome for r in same) == 1
                     kept = retry and lost and host(run) == "remote" and run.stream is not None
                     state = state.defect(f"host.lost:{host(run)}") if lost else state
                     if retry:
@@ -1547,7 +1551,7 @@ def effect_failed(state: State, event: Event) -> Result:
 def lane_work(state: State) -> tuple[list[Lane], set[str], dict[str, set[str]], set[str], list[Any]]:
     lanes, decs, work, direct, devs = [], set(), {}, set(), []
     parents = {a.parent for a in state.live(Ask) if a.parent}
-    for s in state.subjects.values():
+    for s in state.tracked(Subject):
         if s.wait is None:
             lanes += [s] if type(s) is Lane else []
         elif type(s) is Lane:

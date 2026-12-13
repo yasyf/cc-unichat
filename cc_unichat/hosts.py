@@ -25,6 +25,7 @@ ENV_INFLIGHT: dict[str, asyncio.Task[dict[str, str]]] = {}
 VALID_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
 SSE = tuple[str | None, str, dict[str, Any]]
+Blockers = tuple[list[str], list[str]]
 
 
 def reachable(starts: Iterable[str], adj: Callable[[str], Iterable[str]]) -> set[str]:
@@ -73,7 +74,7 @@ def deps(task: Task) -> tuple[str, ...]:
     return tuple(dict.fromkeys(d for d in task.after if isinstance(d, str) and d))
 
 
-def generations(state: State) -> dict[str, int]:
+def generations(state: State, tasks: Iterable[Task] | None = None) -> dict[str, int]:
     memo: dict[str, int] = {}
 
     def depth(tid: str, stack: frozenset[str] = frozenset()) -> int:
@@ -85,7 +86,7 @@ def generations(state: State) -> dict[str, int]:
         g = max((depth(d, nxt) + 1 for d in deps(t) if isinstance(state.subjects.get(d), Task)), default=0)
         return memo.setdefault(tid, g)
 
-    return {t.id: depth(t.id) for t in state.of(Task)}
+    return {t.id: depth(t.id) for t in (state.of(Task) if tasks is None else tasks)}
 
 
 def run_fenced(state: State, run: Run) -> bool:
@@ -118,7 +119,7 @@ def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
             return "missing"
 
 
-def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
+def blockers(state: State, task: Task) -> Blockers:
     w, f, always = [], [], set(task.needs.get("always_after") or ())
     for d in deps(task):
         if (st := dep_state(state, d, always=d in always)) != "ready":
@@ -126,8 +127,8 @@ def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
     return w, f
 
 
-def blocked_by(state: State, task: Task) -> dict[str, str]:
-    w, f = blockers(state, task)
+def blocked_by(state: State, task: Task, blk: Mapping[str, Blockers] | None = None) -> dict[str, str]:
+    w, f = blk[task.id] if blk and task.id in blk else blockers(state, task)
     if not (w or f):
         return {}
     live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}
@@ -139,7 +140,8 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
             if isinstance(s := state.subjects[d], Decision):
                 out[d] = "open"
             else:
-                out[d] = "running" if d in live else "blocked" if any(blockers(state, s)) else "queued"
+                sub = () if d in live else (blk[d] if blk and d in blk else blockers(state, s))
+                out[d] = "running" if d in live else "blocked" if any(sub) else "queued"
     return out
 
 
@@ -161,8 +163,9 @@ def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]
 
 def queued(state: State) -> list[Task]:
     busy = {r.about for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)}
-    stopped, gens = {ln.id for ln in state.of(Lane) if ln.stopped is not None}, generations(state)
+    stopped = {ln.id for ln in state.tracked(Lane) if ln.stopped is not None}
     waiting = [t for t in state.live(Task) if t.id not in busy and t.lane not in stopped and runnable(state, t)]
+    gens = generations(state, waiting)
     return sorted(waiting, key=lambda t: (t.rank, t.lane == META, *task_order(gens, t), t.id))
 
 
@@ -229,8 +232,8 @@ def running(state: State, task: Task, *, exclude: str | None = None) -> tuple[li
     if task.role == JOB:
         held, cap = [r.id for r in live if r.role == JOB], pool_cap(state, task, "jobs")
     else:
-        pool = {t.id for t in state.of(Task) if t.lane == task.lane and t.role != JOB}
-        held = [r.id for r in live if r.about in pool and capped(r.role)]
+        tasks = [(r.id, t) for r in live if capped(r.role) and isinstance(t := state.subjects.get(r.about), Task)]
+        held = [rid for rid, t in tasks if t.lane == task.lane and t.role != JOB]
         cap = pool_cap(state, task, "agents")
     if lim := task.needs.get("pool_limit"):
         dlim = min(cap, int(lim))
