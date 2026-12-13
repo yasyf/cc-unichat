@@ -2435,3 +2435,605 @@ async def test_daemon_run_check_restores_missing_cursor_follower_without_duplica
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_cursor_empty_reconnect_backs_off_across_rounds_and_resets_only_on_genuine_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1000.0]
+    stream_opens: list[tuple[float, str | None]] = []
+    status_gets: list[float] = []
+    waits: list[float] = []
+
+    async def fake_wait(delay: float) -> None:
+        waits.append(delay)
+        now[0] += delay
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        match (req.method, req.url.path):
+            case ("GET", "/v1/agents/bc-bo/stream"):
+                stream_opens.append((now[0], req.headers.get("Last-Event-ID")))
+                n = len(stream_opens)
+                if n <= 5:
+                    return httpx.Response(200, stream=SSEStream([]))
+                if n == 6:
+                    chunks = [sse("assistant", {"text": "Seed"}, eid="e0"), sse("done", {})]
+                    return httpx.Response(200, stream=SSEStream(chunks))
+                if n == 7:
+                    return httpx.Response(410)
+                if n == 8:
+                    return httpx.Response(
+                        200, stream=SSEStream([sse("tool_call", {"name": "Read", "args": {"path": "a.py"}}, eid="e1")])
+                    )
+                return httpx.Response(200, stream=SSEStream([]))
+            case ("GET", "/v1/agents/bc-bo/runs/cr-bo"):
+                status_gets.append(now[0])
+                return httpx.Response(200, json={"id": "cr-bo", "status": "RUNNING"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, handler)
+    monkeypatch.setattr(run, "monotonic", lambda: now[0])
+    monkeypatch.setattr(effects, "wait", fake_wait)
+
+    stream = tmp_path / "home" / "run-bo.jsonl"
+    head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:bc-bo", "agent_id": "bc-bo", "run_id": "cr-bo"}
+    seed = {"type": "cursor.assistant", "event_id": "e0", "text": "Seed"}
+    stream.write_text(json.dumps(head) + "\n" + json.dumps(seed) + "\n")
+    live = Run(id="run-1", wait=Wait(deadline=2000.0), role="implement", about="task-1", stream=str(stream))
+    state = task_state().put(live)
+
+    offset = stream.stat().st_size
+    for idx in range(5):
+        kind, subject, data = await run.follow(
+            f"r.{idx}", Effect("run.follow", {"run": "run-1", "stream": str(stream), "offset": offset}), state
+        )
+        assert kind == "run.alive" and subject == "run-1"
+        offset = data["offset"]
+
+    # Round 1: 5 opens at 1000,1001,1003,1007,1015 (waits 1,2,4,8,15) -> t=1030
+    # Round 2: open #6 at 1031 (dup e0 + bare done -> NOT genuine data) -> backoff 32s (wait 29 -> t=1060)
+    # Round 3: open #7 at 1063 (410 -> NOT genuine data) -> backoff 64s (wait 27 -> t=1090)
+    # Round 4: status-only (0 opens, 1 status GET, wait 30 -> t=1120)
+    # Round 5: open #8 at 1127 (genuine e1 -> resets backoff to 1.0, returns immediately)
+    assert [t for t, _ in stream_opens] == [1000.0, 1001.0, 1003.0, 1007.0, 1015.0, 1031.0, 1063.0, 1127.0]
+    assert [lid for _, lid in stream_opens] == ["e0"] * 8
+    assert waits == [1.0, 2.0, 4.0, 8.0, 15.0, 1.0, 29.0, 3.0, 27.0, 30.0, 7.0]
+    assert len(status_gets) == 12
+    assert data["progress"] == "Read a.py"
+
+    # Round 6: after genuine data, backoff has reset to 1.0s and Last-Event-ID advanced to "e1".
+    waits.clear()
+    before_opens = len(stream_opens)
+    kind, _, _ = await run.follow(
+        "r.5", Effect("run.follow", {"run": "run-1", "stream": str(stream), "offset": offset}), state
+    )
+    assert kind == "run.alive"
+    assert waits == [1.0, 2.0, 4.0, 8.0, 15.0]
+    assert [lid for _, lid in stream_opens[before_opens:]] == ["e1"] * 5
+
+    entries = [json.loads(line) for line in stream.read_text().splitlines()]
+    assert sum(1 for e in entries if e.get("event_id") == "e0") == 1
+    assert sum(1 for e in entries if e.get("event_id") == "e1") == 1
+    assert not any(e.get("type") == "cursor.done" for e in entries)
+
+
+@pytest.mark.anyio
+async def test_cursor_429_retry_after_978s_waits_across_rounds_and_recovers_without_duplicate_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Verify Retry-After parser on integer seconds, HTTP-date, non-finite, and missing values.
+    assert run.retry_after(httpx.Response(429, headers={"Retry-After": "978"})) == 978.0
+    assert run.retry_after(
+        httpx.Response(429, headers={"Retry-After": "Sun, 13 Dec 2026 16:30:00 GMT"}),
+        now=1797178800.0,
+    ) == pytest.approx(600.0)
+    assert run.retry_after(httpx.Response(429, headers={"Retry-After": "nan"})) is None
+    assert run.retry_after(httpx.Response(429, headers={"Retry-After": "inf"})) is None
+    assert run.retry_after(httpx.Response(429, headers={"Retry-After": "-5"})) == 0.0
+    assert run.retry_after(httpx.Response(429)) is None
+
+    now = [1000.0]
+    stream_opens: list[tuple[float, str | None]] = []
+    status_gets: list[float] = []
+
+    async def fake_wait(delay: float) -> None:
+        now[0] += delay
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        match (req.method, req.url.path):
+            case ("GET", "/v1/agents/bc-429/stream"):
+                stream_opens.append((now[0], req.headers.get("Last-Event-ID")))
+                n = len(stream_opens)
+                if n == 1:
+                    return httpx.Response(200, stream=SSEStream([sse("assistant", {"text": "Before 429"}, eid="e1")]))
+                if n == 2:
+                    return httpx.Response(429, headers={"Retry-After": "978"}, json={"error": "rate_limited"})
+                chunks = [
+                    sse("assistant", {"text": "Before 429"}, eid="e1"),
+                    sse("assistant", {"text": "After cooldown"}, eid="e2"),
+                    sse("status", {"agentId": "bc-429", "status": "FINISHED"}, eid="e3"),
+                ]
+                return httpx.Response(200, stream=SSEStream(chunks))
+            case ("GET", "/v1/agents/bc-429/runs/cr-429"):
+                status_gets.append(now[0])
+                if len(stream_opens) >= 3:
+                    return httpx.Response(
+                        200, json={"id": "cr-429", "status": "FINISHED", "result": "Recovered after 429"}
+                    )
+                return httpx.Response(200, json={"id": "cr-429", "status": "RUNNING"})
+            case ("GET", "/v1/agents/bc-429/usage"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "runs": [
+                            {
+                                "id": "cr-429",
+                                "usage": {"inputTokens": 4000, "outputTokens": 1000},
+                                "cost": {"chargedCents": 123.0},
+                            }
+                        ]
+                    },
+                )
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, handler)
+    monkeypatch.setattr(run, "monotonic", lambda: now[0])
+    monkeypatch.setattr(effects, "wait", fake_wait)
+
+    stream = tmp_path / "home" / "run-429.jsonl"
+    head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:bc-429", "agent_id": "bc-429", "run_id": "cr-429"}
+    stream.write_text(json.dumps(head) + "\n")
+    live = Run(id="run-1", wait=Wait(deadline=5000.0), role="implement", about="task-1", stream=str(stream))
+    state = task_state().put(live)
+
+    offset, rounds = 0, 0
+    while True:
+        rounds += 1
+        kind, subject, data = await run.follow(
+            f"r.{rounds}", Effect("run.follow", {"run": "run-1", "stream": str(stream), "offset": offset}), state
+        )
+        assert subject == "run-1"
+        if kind == "run.ended":
+            break
+        offset = data["offset"]
+        assert rounds < 50
+
+    assert kind == "run.ended" and data["outcome"] == "ok" and data["result"] == "Recovered after 429"
+    assert data["dollars"] == pytest.approx(1.23) and data["scoped"] is True
+    assert stream_opens == [(1000.0, None), (1000.0, "e1"), (1978.0, "e1")]
+    assert stream_opens[2][0] - stream_opens[1][0] >= 978.0
+    # 1 initial status + 33 cooldown status checks + 1 final settle status = 35 status GETs across 978s.
+    assert len(status_gets) == 35
+    assert ("run-1", str(stream)) not in run.CURSOR_RETRY
+    entries = [json.loads(line) for line in stream.read_text().splitlines()]
+    assert sum(1 for e in entries if e.get("event_id") == "e1") == 1
+    assert sum(1 for e in entries if e.get("event_id") == "e2") == 1
+    assert sum(1 for e in entries if e.get("event_id") == "e3") == 1
+
+
+@pytest.mark.anyio
+async def test_cursor_429_cooldown_preserves_status_only_finish_timely_stop_accounting_and_legacy_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Part A: legacy ccu.start header (no run_id) finishes via status-only polling during 978s cooldown.
+    now = [2000.0]
+    leg_opens, leg_status = 0, 0
+
+    async def fake_wait_a(delay: float) -> None:
+        now[0] += delay
+
+    def legacy_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal leg_opens, leg_status
+        match (req.method, req.url.path):
+            case ("GET", "/v1/agents/bc-leg/stream"):
+                leg_opens += 1
+                return httpx.Response(429, headers={"Retry-After": "978"})
+            case ("GET", "/v1/agents/bc-leg"):
+                return httpx.Response(200, json={"id": "bc-leg", "latestRunId": "cr-leg"})
+            case ("GET", "/v1/agents/bc-leg/runs/cr-leg"):
+                leg_status += 1
+                if leg_status >= 4:
+                    return httpx.Response(200, json={"id": "cr-leg", "status": "FINISHED", "result": "Legacy done"})
+                return httpx.Response(200, json={"id": "cr-leg", "status": "RUNNING"})
+            case ("GET", "/v1/agents/bc-leg/usage"):
+                return httpx.Response(
+                    200,
+                    json={"totalUsage": {"inputTokens": 2500, "outputTokens": 500}, "cost": {"chargedCents": 245.0}},
+                )
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    (dir_a := tmp_path / "a").mkdir()
+    configure(dir_a, monkeypatch, legacy_handler)
+    monkeypatch.setattr(run, "monotonic", lambda: now[0])
+    monkeypatch.setattr(effects, "wait", fake_wait_a)
+    legacy_stream = dir_a / "home" / "run-leg.jsonl"
+    legacy_head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:bc-leg", "agent_id": "bc-leg"}
+    legacy_stream.write_text(json.dumps(legacy_head) + "\n")
+    live = Run(id="run-1", wait=Wait(deadline=4000.0), role="implement", about="task-1", stream=str(legacy_stream))
+    state = task_state().put(live)
+
+    offset = 0
+    for r in range(6):
+        kind, _, data = await run.follow(
+            f"leg.{r}", Effect("run.follow", {"run": "run-1", "stream": str(legacy_stream), "offset": offset}), state
+        )
+        if kind == "run.ended":
+            break
+        offset = data["offset"]
+    assert kind == "run.ended" and data["outcome"] == "ok" and data["result"] == "Legacy done"
+    assert data["dollars"] == pytest.approx(2.45)
+    assert leg_opens == 1 and leg_status == 4 and now[0] < 2978.0
+    assert ("run-1", str(legacy_stream)) not in run.CURSOR_RETRY
+
+    # Part B: timely Stop via Daemon during active 978s cooldown cancels run, records accounting, and wakes follower.
+    now[0] = 3000.0
+    in_cooldown = asyncio.Event()
+    never_finish_sleep = asyncio.Event()
+    stop_opens, cancelled, archived = 0, [], []
+
+    async def blocking_wait(delay: float) -> None:
+        in_cooldown.set()
+        await never_finish_sleep.wait()
+
+    def stop_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal stop_opens
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents"):
+                return httpx.Response(201, json={"agent": {"id": "bc-cdstop"}, "run": {"id": "cr-cdstop"}})
+            case ("GET", "/v1/agents/bc-cdstop/stream"):
+                stop_opens += 1
+                return httpx.Response(429, headers={"Retry-After": "978"})
+            case ("GET", "/v1/agents/bc-cdstop/runs/cr-cdstop"):
+                return httpx.Response(200, json={"id": "cr-cdstop", "status": "RUNNING"})
+            case ("POST", "/v1/agents/bc-cdstop/runs/cr-cdstop/cancel"):
+                cancelled.append(req.url.path)
+                return httpx.Response(200, json={"status": "CANCELLED"})
+            case ("GET", "/v1/agents/bc-cdstop/usage"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "runs": [
+                            {
+                                "id": "cr-cdstop",
+                                "usage": {"inputTokens": 1500, "outputTokens": 500},
+                                "cost": {"chargedCents": 88.0},
+                            }
+                        ]
+                    },
+                )
+            case ("POST", "/v1/agents/bc-cdstop/archive"):
+                archived.append(req.url.path)
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    (dir_b := tmp_path / "b").mkdir()
+    configure(dir_b, monkeypatch, stop_handler)
+    monkeypatch.setattr(run, "monotonic", lambda: now[0])
+    monkeypatch.setattr(effects, "wait", blocking_wait)
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": start_or_stub,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(dir_b / "home" / "log.db"), executors, now=lambda: now[0])
+    try:
+        daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+        await settle(daemon)
+        daemon.submit("task", "ask-1", {"brief": "fix it", "role": "implement", "repo": "o/r"})
+        await asyncio.wait_for(in_cooldown.wait(), 2.0)
+
+        run_id = next(r.id for r in daemon.state.of(Run) if r.role == "implement")
+        task_id = daemon.state[run_id].about
+        daemon.submit("task.stopped", task_id, {"why": "cancelled during cooldown"})
+        await asyncio.wait_for(settle(daemon), 2.0)
+
+        got = daemon.state[run_id]
+        assert not got.open and got.outcome == "stopped" and got.result == "stopped: cancelled during cooldown"
+        assert got.dollars == pytest.approx(0.88) and got.tokens["gemini-4-neon/input"] == 1500
+        assert cancelled == ["/v1/agents/bc-cdstop/runs/cr-cdstop/cancel"]
+        assert stop_opens == 1 and daemon.log.pending() == []
+        assert (run_id, got.stream) not in run.CURSOR_RETRY
+        assert (run_id, got.stream) not in run.CURSOR_FOLLOWING
+    finally:
+        never_finish_sleep.set()
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_cursor_one_follower_per_run_drops_duplicate_and_prevents_second_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stream_entered = asyncio.Event()
+    release_stream = asyncio.Event()
+    stream_opens, status_gets = 0, 0
+
+    class HeldStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            stream_entered.set()
+            yield sse("assistant", {"text": "Working"}, eid="e1")
+            await release_stream.wait()
+            yield sse("status", {"agentId": "bc-one", "status": "FINISHED"}, eid="e2")
+
+        async def aclose(self) -> None:
+            pass
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal stream_opens, status_gets
+        match (req.method, req.url.path):
+            case ("GET", "/v1/agents/bc-one/stream"):
+                stream_opens += 1
+                return httpx.Response(200, stream=HeldStream())
+            case ("GET", "/v1/agents/bc-one/runs/cr-one"):
+                status_gets += 1
+                return httpx.Response(200, json={"id": "cr-one", "status": "FINISHED", "result": "One follower ok"})
+            case ("GET", "/v1/agents/bc-one/usage"):
+                return httpx.Response(200, json={"totalUsage": {"inputTokens": 100}, "cost": {"chargedCents": 5.0}})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, handler)
+    stream = tmp_path / "home" / "run-one.jsonl"
+    head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:bc-one", "agent_id": "bc-one", "run_id": "cr-one"}
+    stream.write_text(json.dumps(head) + "\n")
+    live = Run(id="run-1", wait=Wait(deadline=100.0), role="implement", about="task-1", stream=str(stream))
+    state = task_state().put(live)
+    eff = Effect("run.follow", {"run": "run-1", "stream": str(stream), "offset": 0})
+
+    t1 = asyncio.create_task(run.follow("f.1", eff, state))
+    await asyncio.wait_for(stream_entered.wait(), 2.0)
+
+    # A concurrent follower for the same run immediately returns None without opening a second stream.
+    assert await run.follow("f.2", eff, state) is None
+    assert stream_opens == 1 and status_gets == 0
+
+    release_stream.set()
+    kind, _, data = await asyncio.wait_for(t1, 2.0)
+    assert kind == "run.ended" and data["outcome"] == "ok" and data["result"] == "One follower ok"
+    assert stream_opens == 1 and status_gets == 1
+    entries = [json.loads(line) for line in stream.read_text().splitlines()]
+    assert sum(1 for e in entries if e.get("event_id") == "e1") == 1
+
+    # Daemon-level: a duplicate run.follow executed while another is pending drops cleanly and never doubles outbox.
+    d_entered, d_release = asyncio.Event(), asyncio.Event()
+    d_opens = 0
+
+    class DaemonHeldStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            d_entered.set()
+            yield sse("assistant", {"text": "Single"}, eid="d1")
+            await d_release.wait()
+            yield sse("status", {"agentId": "bc-d1", "status": "FINISHED"}, eid="d2")
+
+        async def aclose(self) -> None:
+            pass
+
+    def d_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal d_opens
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents"):
+                return httpx.Response(201, json={"agent": {"id": "bc-d1"}, "run": {"id": "cr-d1"}})
+            case ("GET", "/v1/agents/bc-d1/stream"):
+                d_opens += 1
+                return httpx.Response(200, stream=DaemonHeldStream())
+            case ("GET", "/v1/agents/bc-d1/runs/cr-d1"):
+                return httpx.Response(200, json={"id": "cr-d1", "status": "FINISHED", "result": "Single ok"})
+            case ("GET", "/v1/agents/bc-d1/usage"):
+                return httpx.Response(200, json={"totalUsage": {"inputTokens": 50}, "cost": {"chargedCents": 1.0}})
+            case ("POST", "/v1/agents/bc-d1/archive"):
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    (d_dir := tmp_path / "daemon_one").mkdir()
+    configure(d_dir, monkeypatch, d_handler)
+    execs = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": start_or_stub,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(d_dir / "home" / "log.db"), execs)
+    try:
+        daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+        await settle(daemon)
+        daemon.submit("task", "ask-1", {"brief": "fix it", "role": "implement", "repo": "o/r"})
+        await asyncio.wait_for(d_entered.wait(), 2.0)
+
+        run_id = next(r.id for r in daemon.state.of(Run) if r.role == "implement")
+        dup_eff = Effect("run.follow", {"run": run_id, "stream": daemon.state[run_id].stream, "offset": 0})
+        await daemon.execute("dup.follow", dup_eff)
+        assert d_opens == 1 and len(daemon.log.pending("run.follow")) == 1
+
+        d_release.set()
+        await settle(daemon)
+        assert daemon.state[run_id].outcome == "ok" and d_opens == 1
+        assert daemon.log.pending("run.follow") == []
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_cursor_stream_open_rate_measurement_empty_429_and_productive_step_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Persistent empty reconnects: 6 concurrent runs over 13 minutes (780 s).
+    now = [1000.0]
+    empty_opens, empty_status = 0, 0
+
+    async def advance(delay: float) -> None:
+        now[0] += delay
+
+    def empty_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal empty_opens, empty_status
+        if req.url.path.endswith("/stream"):
+            empty_opens += 1
+            return httpx.Response(200, stream=SSEStream([]))
+        empty_status += 1
+        return httpx.Response(200, json={"id": "cr", "status": "RUNNING"})
+
+    (d_empty := tmp_path / "empty").mkdir()
+    configure(d_empty, monkeypatch, empty_handler)
+    monkeypatch.setattr(run, "monotonic", lambda: now[0])
+    monkeypatch.setattr(effects, "wait", advance)
+    for i in range(6):
+        now[0] = 1000.0
+        sp = d_empty / "home" / f"run-{i}.jsonl"
+        sp.write_text(
+            json.dumps(
+                {
+                    "type": "ccu.start",
+                    "driver": CURSOR,
+                    "host": f"{CURSOR}:bc-{i}",
+                    "agent_id": f"bc-{i}",
+                    "run_id": f"cr-{i}",
+                }
+            )
+            + "\n"
+        )
+        st = task_state().put(
+            Run(id=f"run-{i}", wait=Wait(deadline=5000.0), role="implement", about="task-1", stream=str(sp))
+        )
+        off = 0
+        while now[0] < 1780.0:
+            _, _, d = await run.follow(
+                f"e.{i}", Effect("run.follow", {"run": f"run-{i}", "stream": str(sp), "offset": off}), st
+            )
+            off = d["offset"]
+    empty_opens_per_min = empty_opens / 13.0
+    empty_status_per_min = empty_status / 13.0
+    assert empty_opens_per_min < 5.0 and empty_status_per_min > empty_opens_per_min
+
+    # 2. HTTP 429 Retry-After: 978 s across 6 concurrent runs over 978 s (16.3 min).
+    cd_open_times: list[float] = []
+    cd_status = 0
+
+    def cd_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal cd_status
+        if req.url.path.endswith("/stream"):
+            cd_open_times.append(now[0])
+            return httpx.Response(429, headers={"Retry-After": "978"})
+        cd_status += 1
+        return httpx.Response(200, json={"id": "cr", "status": "RUNNING"})
+
+    (d_cd := tmp_path / "cd").mkdir()
+    configure(d_cd, monkeypatch, cd_handler)
+    monkeypatch.setattr(run, "monotonic", lambda: now[0])
+    monkeypatch.setattr(effects, "wait", advance)
+    for i in range(6):
+        now[0] = 2000.0
+        sp = d_cd / "home" / f"run-{i}.jsonl"
+        sp.write_text(
+            json.dumps(
+                {
+                    "type": "ccu.start",
+                    "driver": CURSOR,
+                    "host": f"{CURSOR}:bc-{i}",
+                    "agent_id": f"bc-{i}",
+                    "run_id": f"cr-{i}",
+                }
+            )
+            + "\n"
+        )
+        st = task_state().put(
+            Run(id=f"run-{i}", wait=Wait(deadline=5000.0), role="implement", about="task-1", stream=str(sp))
+        )
+        off = 0
+        while now[0] < 2978.0:
+            _, _, d = await run.follow(
+                f"c.{i}", Effect("run.follow", {"run": f"run-{i}", "stream": str(sp), "offset": off}), st
+            )
+            off = d["offset"]
+    cd_opens_per_min = len(cd_open_times) / (978.0 / 60.0)
+    cd_status_per_min = cd_status / (978.0 / 60.0)
+    assert len(cd_open_times) == 12 and all(t in (2000.0, 2978.0) for t in cd_open_times)
+    assert cd_opens_per_min < 1.0 and cd_status_per_min >= 11.0
+
+    # 3. Productive 2s STEP windows: 6 runs each emitting a new step every 10 s over 2 minutes (120 s).
+    prod_opens, prod_status = 0, 0
+    step_seq = [0]
+
+    class ProductiveStepStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            step_seq[0] += 1
+            yield sse("tool_call", {"name": "Read", "args": {"path": f"f{step_seq[0]}.py"}}, eid=f"p{step_seq[0]}")
+            now[0] += 2.0
+            yield sse("status", {"status": "RUNNING"})
+
+        async def aclose(self) -> None:
+            pass
+
+    def prod_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal prod_opens, prod_status
+        if req.url.path.endswith("/stream"):
+            prod_opens += 1
+            return httpx.Response(200, stream=ProductiveStepStream())
+        prod_status += 1
+        return httpx.Response(200, json={"id": "cr", "status": "RUNNING"})
+
+    (d_prod := tmp_path / "prod").mkdir()
+    configure(d_prod, monkeypatch, prod_handler)
+    monkeypatch.setattr(run, "monotonic", lambda: now[0])
+    monkeypatch.setattr(effects, "wait", advance)
+    for i in range(6):
+        now[0] = 4000.0
+        sp = d_prod / "home" / f"run-{i}.jsonl"
+        sp.write_text(
+            json.dumps(
+                {
+                    "type": "ccu.start",
+                    "driver": CURSOR,
+                    "host": f"{CURSOR}:bc-{i}",
+                    "agent_id": f"bc-{i}",
+                    "run_id": f"cr-{i}",
+                }
+            )
+            + "\n"
+        )
+        live = Run(id=f"run-{i}", wait=Wait(deadline=5000.0), role="implement", about="task-1", stream=str(sp))
+        off = 0
+        while now[0] < 4120.0:
+            k, _, d = await run.follow(
+                f"p.{i}",
+                Effect("run.follow", {"run": f"run-{i}", "stream": str(sp), "offset": off}),
+                task_state().put(live),
+            )
+            assert k == "run.alive"
+            live = replace(live, progress=d["progress"])
+            off = d["offset"]
+            now[0] += 8.0
+    assert prod_opens == 72 and prod_status == 0
+    assert prod_opens / 2.0 == 36.0
