@@ -22,8 +22,8 @@ TASK_ROLES = frozenset(r for r in PROFILES["role"] if r not in ("owner", "side")
 FORBIDDEN_REV = frozenset({"owner", "side", "parent", JOB})
 KIND_KEYS = frozenset(SCHEMA["$defs"]["kind_fields"]["properties"])
 SPEC_KEYS = KIND_KEYS | frozenset(("kind", "after", "needs"))
-STARTED_KIND_KEYS = frozenset(("criteria", "checks", "verify"))
-STARTED_EDIT_KEYS = STARTED_KIND_KEYS | frozenset(("id", "priority"))
+TASK_IMMUTABLE = ("brief", "role", "repo", "effort", "group", "advances", "pick")
+NEEDS_IMMUTABLE = ("max_rework", "block_successors", "teardown", "command", "host", "ref")
 DEFAULT_REWORK, DEAD = 2, frozenset(("stopped", "failed", "rejected"))
 RUNTIME_NEEDS = ("reworks", "failures", "history", "fence_seq", "yielded_run", "children", "pending")
 MUTABLE_NEEDS = ("criteria", "pool_limit", "limits", "spec")
@@ -147,13 +147,12 @@ def evaluate_verdict(
     return True, "; ".join(reasons)[:500], []
 
 
-def parse_items(raw_items: Sequence[Mapping[str, Any]], chk: Chk) -> list[tuple[str, Mapping[str, Any]]]:
-    entries, seen = [], set()
+def parse_items(raw_items: Sequence[Mapping[str, Any]], chk: Chk) -> dict[str, Mapping[str, Any]]:
+    out: dict[str, Mapping[str, Any]] = {}
     for e in raw_items:
-        if chk((iid := e["id"]) not in seen, iid, f"duplicate item id {iid!r}"):
-            seen.add(iid)
-            entries.append((iid, e))
-    return entries
+        if chk((iid := e["id"]) not in out, iid, f"duplicate item id {iid!r}"):
+            out[iid] = e
+    return out
 
 
 def validate_fields(
@@ -230,49 +229,45 @@ def compile_drive(
     subjects: Mapping[str, Subject] | None = None,
     lane: str | None = None,
     base_seq: int = 0,
-    ctx: Mapping[str, Any] | None = None,
+    kinds: Mapping[str, Mapping[str, Any]] | None = None,
+    existing: Mapping[str, Task] | None = None,
 ) -> dict[str, Any]:
     """Validate and compile one drive definition into ordinary tasks/jobs or raise DriveError."""
     validate_schema(raw, "start", "drive")
-    ctx, (issues, chk) = ctx or {}, checker()
+    issues, chk = checker()
     deliverable = raw["deliverable"].strip()
     limits = {k: int(v) for k, v in raw.get("limits", {}).items()}
+    kmap = kinds if kinds is not None else merge_kinds({}, raw.get("kinds") or {}, chk, local=local)[0]
+    entries, own_prefix = parse_items(raw["items"], chk), f"task-{base_seq}." if base_seq else ""
+    subs, ex_map = subjects or {}, existing or {}
+    gates = {i: work_gate(w) for i, w in ex_map.items() if w.outcome in DEAD}
+    dead_ids = set(gates)
 
-    kmap = (
-        dict(ctx["kinds"])
-        if "kinds" in ctx
-        else merge_kinds({}, raw["kinds"], chk, local=local)[0]
-        if "kinds" in raw
-        else {}
-    )
+    def is_dropped(ref: str) -> bool:
+        t = subs.get(ref if ref.startswith(own_prefix) else f"{own_prefix}{ref}") if own_prefix else None
+        return isinstance(t, Task) and (
+            bool(t.needs.get("dropped"))
+            or (existing is not None and (i := t.needs.get("item")) is not None and i not in existing)
+        )
 
-    dead, dropped = ctx.get("dead", {}), ctx.get("dropped", frozenset())
-    live, started = ctx.get("live") or {}, ctx.get("started") or frozenset()
-    entries = parse_items(raw["items"], chk)
-    seen_ids, own_prefix = {i for i, _ in entries}, f"task-{base_seq}." if base_seq else ""
-    prereqs, ext_deps = ({i: [] for i, _ in entries} for _ in range(2))
-    for iid, e in entries:
+    specs, extra, raw_deps, base_state = [], {}, {}, State(subjects=subs)
+    for idx, (iid, e) in enumerate(entries.items()):
+        deps_i = raw_deps[iid] = []
         for d in dict.fromkeys(x.strip() for x in e.get("after") or ()):
-            if d in seen_ids:
-                prereqs[iid].append(d)
-            elif d in dropped:
-                chk(False, iid, f"dependency {d!r} was dropped", "unknown_endpoint")
-            elif d in dead:
-                if (dg := work_gate(dead[d])) not in ext_deps[iid]:
-                    ext_deps[iid].append(dg)
-            elif own_prefix and d.startswith(own_prefix):
-                chk(False, iid, f"use item id, not {d!r}", "unknown_endpoint")
-            elif subjects is not None and d in subjects:
-                why = reduce.valid_deps(subjects, lane, [d])
-                if chk(why is None, iid, why or "", "unknown_endpoint") and d not in ext_deps[iid]:
-                    ext_deps[iid].append(d)
-            else:
-                chk(False, iid, f"unknown dependency {d!r}", "unknown_endpoint")
-
-    td_links, specs, gates, chains = [], [], {}, {}
-    base_state = State(subjects=subjects) if subjects is not None else None
-
-    for idx, (iid, e) in enumerate(entries):
+            if d in entries or d in dead_ids:
+                deps_i.append(d)
+                continue
+            why = (
+                f"dependency {d!r} was dropped"
+                if is_dropped(d)
+                else f"use item id, not {d!r}"
+                if own_prefix and d.startswith(own_prefix)
+                else reduce.valid_deps(subs, lane, [d])
+                if d in subs
+                else f"unknown dependency {d!r}"
+            )
+            if chk(why is None, iid, why or "", "unknown_endpoint"):
+                deps_i.append(d)
         brief, kname = e["brief"].strip(), e.get("kind")
         kspec = kmap.get(kname) if kname is not None else None
         chk(kname is None or kspec is not None, iid, f"unknown kind {kname!r}")
@@ -282,33 +277,34 @@ def compile_drive(
             chk(False, iid, "bad eta")
         kf = validate_fields(eff, iid, chk, local=local)
         role, cjobs, rev = kf["role"], kf["checks"], kf["review"]
-        wid, lw = f"task-{base_seq}.{iid}", live.get(iid)
-        cids = [f"{wid}.check.{c['id']}" for c in cjobs]
-        for nid, nk in ((wid, "work"), *((c, "check") for c in cids), *((f"{wid}.review", "review"),) * bool(rev)):
-            if subjects is not None and (ex := subjects.get(nid)) is not None:
-                ok = lw is not None and (
+        wid, lw = f"task-{base_seq}.{iid}", ex_map.get(iid)
+        want_kids = (*(f"{wid}.check.{c['id']}" for c in cjobs), *((f"{wid}.review",) * bool(rev)))
+        for nid in (wid, *want_kids):
+            if (ex := subs.get(nid)) is not None:
+                nk = "review" if nid == f"{wid}.review" else "check"
+                ok = (
                     ex is lw
-                    if nk == "work"
-                    else isinstance(ex, Task) and ex.needs.get("work") == wid and ex.needs.get("node") == nk
+                    if nid == wid
+                    else lw is not None
+                    and isinstance(ex, Task)
+                    and ex.needs.get("work") == wid
+                    and ex.needs.get("node") == nk
                 )
                 chk(ok, iid, f"generated task id {nid!r} collides with existing subject", "collision")
         spec = {k: walk(e[k]) for k in e if k in SPEC_KEYS and (kname is not None or e[k] is not None)}
+        cmd = eff.get("command") if role == JOB else None
+        opt = {
+            "criteria": kf["crit"] or None,
+            "pool_limit": limits.get("jobs" if role == JOB else "workers"),
+            "limits": dict(limits) or None,
+            "teardown": eff.get("teardown"),
+            "spec": spec or None,
+            **({"command": cmd.strip(), "host": eff.get("host") or BOX, "ref": eff.get("ref") or None} if cmd else {}),
+        }
         meta = dict(item=iid, node="work", order=idx, reworks=0, max_rework=kf["mr"], block_successors=kf["bs"])
-        opt = dict(
-            criteria=kf["crit"] or None,
-            pool_limit=limits.get("jobs" if role == JOB else "workers"),
-            limits=dict(limits) or None,
-            teardown=eff.get("teardown"),
-            spec=spec or None,
-        )
-        needs = user_needs | meta | {k: v for k, v in opt.items() if v is not None}
-        if role == JOB and (cmd := eff.get("command")):
-            needs |= {"command": cmd.strip(), "host": eff.get("host") or BOX} | (
-                {"ref": r} if (r := eff.get("ref")) else {}
-            )
         tf = dict(
             brief=brief,
-            needs=needs,
+            needs=user_needs | meta | {k: v for k, v in opt.items() if v is not None},
             role=role or "",
             priority=int(e.get("priority", 0)),
             repo=eff.get("repo"),
@@ -318,59 +314,48 @@ def compile_drive(
             pick=e.get("pick") or "",
         )
         sp = dict(id=iid, work_id=wid, task=tf, checks=cjobs, review=rev)
-        if base_state is not None and lw is not None:
+        if lw is not None and wid in subs:
             ns, _, _, gates[iid] = sync_nodes(base_state, NO_EVENT, lw, sp, limits)
-            chains[iid] = work_kids(ns[wid])
+            kids = work_kids(ns[wid])
         else:
-            chains[iid] = (*cids, *((f"{wid}.review",) * bool(rev)))
-            gates[iid] = chains[iid][-1] if chains[iid] else wid
-        if (td := eff.get("teardown")) is not None:
-            same_td = lw is not None and lw.needs.get("teardown") == td
-            if not (same_td and td in dead):
-                td_links.append((iid, gates[iid], td, not same_td))
+            kids, gates[iid] = want_kids, want_kids[-1] if want_kids else wid
+        prev = wid
+        for cid in kids:
+            extra[cid], prev = (prev,), cid
         specs.append(sp)
 
-    for d_iid, dw in dead.items():
-        if isinstance(td := dw.needs.get("teardown"), str) and td not in dead:
-            td_links.append((d_iid, work_gate(dw), td, False))
-
-    by_id, extra = {sp["id"]: sp for sp in specs}, {}
     for sp in specs:
-        iid, prev = sp["id"], sp["work_id"]
-        extra[prev] = tuple(dict.fromkeys([*(gates[d] for d in prereqs[iid]), *ext_deps[iid]]))
-        for cid in chains[iid]:
-            extra[cid], prev = (prev,), cid
+        extra[sp["work_id"]] = tuple(dict.fromkeys(gates.get(d, d) for d in raw_deps[sp["id"]]))
 
-    always_map: dict[str, list[str]] = {i: [] for i, _ in entries}
-    valid_tds: list[tuple[str, str]] = []
-    for owner_iid, owner_gate, td, is_new in td_links:
-        if td in dropped:
-            chk(False, owner_iid, f"teardown {td!r} was dropped", "missing_teardown")
-        elif not chk(td in seen_ids, owner_iid, f"teardown {td!r} undefined", "missing_teardown"):
+    td_owners: dict[str, list[str]] = {}
+    td_of = {i: ex_map[i].needs.get("teardown") for i in dead_ids} | {
+        sp["id"]: sp["task"]["needs"].get("teardown") for sp in specs
+    }
+    for owner_iid, td in td_of.items():
+        if not isinstance(td, str) or (
+            td in dead_ids and (ex := ex_map.get(owner_iid)) is not None and ex.needs.get("teardown") == td
+        ):
             continue
-        elif is_new and not chk(td not in started, owner_iid, f"teardown {td!r} already started", "started"):
-            continue
+        if td not in entries:
+            why = f"teardown {td!r} was dropped" if is_dropped(td) else f"teardown {td!r} undefined"
+            chk(False, owner_iid, why, "missing_teardown")
         else:
-            td_wid = by_id[td]["work_id"]
-            extra[td_wid] = tuple(dict.fromkeys([*extra[td_wid], owner_gate]))
-            always_map[td] = list(dict.fromkeys([*always_map[td], owner_gate]))
-            valid_tds.append((owner_gate, td))
-
-    for owner_gate, td in valid_tds:
-        td_wid = by_id[td]["work_id"]
-        ds = [d for d in extra[td_wid] if d == owner_gate or reduce.has_cycle(subjects or {}, owner_gate, (d,), extra)]
-        always_map[td] = list(dict.fromkeys([*always_map[td], *ds]))
+            td_wid, og = f"task-{base_seq}.{td}", gates[owner_iid]
+            extra[td_wid] = tuple(dict.fromkeys([*extra[td_wid], og]))
+            td_owners.setdefault(td, []).append(og)
 
     for sp in specs:
         sp["deps"] = extra[sp["work_id"]]
-        if always := always_map[sp["id"]]:
-            sp["task"]["needs"]["always_after"] = always
-        if reduce.has_cycle(subjects or {}, sp["work_id"], sp["deps"], extra):
+        if owners := td_owners.get(sp["id"]):
+            sp["task"]["needs"]["always_after"] = [
+                d for d in sp["deps"] if any(reduce.has_cycle(subs, og, (d,), extra) for og in owners)
+            ]
+        if reduce.has_cycle(subs, sp["work_id"], sp["deps"], extra):
             chk(False, sp["id"], f"cycle {sp['id']!r}", "cycle")
     if issues:
         raise DriveError(issues)
     gen0 = [sp["id"] for sp in specs if not sp["deps"]]
-    return dict(deliverable=deliverable, kinds=kmap, items=specs, first_generation=gen0, limits=limits)
+    return dict(deliverable=deliverable, kinds=kmap, items=specs, first_generation=gen0, limits=limits, gates=gates)
 
 
 def active_runs(state: State) -> set[str]:
@@ -535,23 +520,16 @@ def check_summary(state: State, doc: Mapping[str, Any]) -> dict[str, Any]:
 def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, local: bool = True) -> dict[str, Any]:
     lane, ask = target_lane(subjects, subject)
     validate_schema(raw, "revise", "revise")
-    if ask is not None:
-        if not ask_works(subjects, ask.id):
-            fail(ask.id, "schema", f"{ask.id} has no drive; use ccu drive start")
-        target = ask
-    else:
+    if ask is None:
         active = drive_asks(subjects, lane.id)
-        if len(active) != 1 or not isinstance(target := subjects.get(active[0]), Ask):
+        if len(active) != 1 or not isinstance(ask := subjects.get(active[0]), Ask):
             why = f"has multiple active drives ({', '.join(active)}); target ask" if active else "has no active drive"
             fail(lane.id, "schema", f"{lane.id} {why}")
+    if not (works := ask_works(subjects, ask.id)):
+        fail(ask.id, "schema", f"{ask.id} has no drive; use ccu drive start")
 
     issues, chk = checker()
-    old_kinds = {k: dict(v) for k, v in target.kinds.items()}
-    new_kinds, deleted_kinds = (
-        merge_kinds(old_kinds, raw["kinds"], chk, local=local) if "kinds" in raw else (dict(old_kinds), set())
-    )
-    if issues:
-        raise DriveError(issues)
+    new_kinds, deleted_kinds = merge_kinds(ask.kinds, raw.get("kinds") or {}, chk, local=local)
 
     base_state = State(subjects=subjects)
     runs = [r for r in base_state.of(Run) if r.role != "judge"]
@@ -563,85 +541,83 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
         for d in hosts.deps(t):
             by_dep.setdefault(d, []).append(t.id)
 
-    works = ask_works(subjects, target.id)
-    base_seq = seq(works[0].id)
-    dropped_w = {w.needs["item"]: w for w in works if w.needs.get("dropped")}
-    dead = {w.needs["item"]: w for w in works if not w.needs.get("dropped") and w.outcome in DEAD}
-    live = {w.needs["item"]: w for w in works if not w.needs.get("dropped") and w.outcome not in DEAD}
+    base_seq, by_item = seq(works[0].id), {w.needs["item"]: w for w in works}
+    live = {i: w for i, w in by_item.items() if not w.needs.get("dropped") and w.outcome not in DEAD}
     started = {i for i, w in live.items() if not w.open or bool({w.id, *work_kids(w)} & started_about)}
 
     drop_ids: list[str] = []
-    if "drop" in raw:
-        for iid in dict.fromkeys(x.strip() for x in raw["drop"]):
-            if iid in dropped_w or iid in dead or iid in started:
-                why = "dropped" if iid in dropped_w else "closed" if iid in dead else "started"
-                chk(False, iid, f"cannot drop {why} item {iid!r}", "started")
-            elif chk(iid in live, iid, f"unknown item {iid!r}", "unknown_endpoint"):
-                drop_ids.append(iid)
-    drop_set, patches, added = set(drop_ids), {}, []
     own_tids = {nid for w in works for nid in (w.id, *work_kids(w))}
-    for iid in drop_ids:
-        for nid in (live[iid].id, *work_kids(live[iid])):
-            if ext := sorted(tid for tid in by_dep.get(nid, ()) if tid not in own_tids and subjects[tid].open):
-                chk(False, iid, f"cannot drop item {iid!r}: referenced by {', '.join(ext)}", "unknown_endpoint")
-    if "items" in raw:
-        for iid, p in parse_items(raw["items"], chk):
-            if not chk(iid not in drop_set, iid, f"item {iid!r} cannot be both dropped and edited"):
-                continue
-            if iid in dropped_w:
-                chk(False, iid, f"cannot edit dropped item {iid!r}", "started")
-            elif iid in dead:
-                chk(False, iid, f"cannot edit closed item {iid!r} ({dead[iid].outcome})", "started")
-            elif iid in live:
-                if iid in started and (bad := sorted(set(p) - STARTED_EDIT_KEYS)):
-                    chk(False, iid, f"started item {iid!r} cannot edit {', '.join(bad)}", "started")
-                patches[iid] = p
-            else:
-                added.append(p)
+    for iid in dict.fromkeys(x.strip() for x in raw.get("drop") or ()):
+        if (w := by_item.get(iid)) is None:
+            chk(False, iid, f"unknown item {iid!r}", "unknown_endpoint")
+        elif w.needs.get("dropped") or w.outcome in DEAD or iid in started:
+            why = "dropped" if w.needs.get("dropped") else "closed" if w.outcome in DEAD else "started"
+            chk(False, iid, f"cannot drop {why} item {iid!r}", "started")
+        else:
+            drop_ids.append(iid)
+            for nid in (w.id, *work_kids(w)):
+                if ext := sorted(tid for tid in by_dep.get(nid, ()) if tid not in own_tids and subjects[tid].open):
+                    chk(False, iid, f"cannot drop item {iid!r}: referenced by {', '.join(ext)}", "unknown_endpoint")
+    drop_set, patches, added = set(drop_ids), {}, []
+    for iid, p in parse_items(raw.get("items") or (), chk).items():
+        if not chk(iid not in drop_set, iid, f"item {iid!r} cannot be both dropped and edited"):
+            continue
+        if (w := by_item.get(iid)) is None:
+            added.append(p)
+        elif w.needs.get("dropped"):
+            chk(False, iid, f"cannot edit dropped item {iid!r}", "started")
+        elif w.outcome in DEAD:
+            chk(False, iid, f"cannot edit closed item {iid!r} ({w.outcome})", "started")
+        else:
+            patches[iid] = p
 
+    existing = {i: w for i, w in by_item.items() if not w.needs.get("dropped") and i not in drop_set}
     merged_items: list[dict[str, Any]] = []
     for iid, w in live.items():
         if iid in drop_set:
             continue
-        old_item = {"id": iid, "brief": w.brief, "priority": w.priority} | dict(w.needs.get("spec") or {})
-        old_item |= {k: v for k, v in (("group", w.group), ("advances", w.advances), ("pick", w.pick)) if v}
-        new_item = dict(old_item)
-        for k, v in (patches.get(iid) or {}).items():
-            if k == "kind" and v is None:
-                new_item.pop("kind", None)
-            elif k != "id":
-                new_item[k] = [] if k == "after" and v is None else v
-        if (kn := new_item.get("kind")) in deleted_kinds:
+        item = (
+            {"id": iid, "brief": w.brief, "priority": w.priority}
+            | {k: v for k, v in (("group", w.group), ("advances", w.advances), ("pick", w.pick)) if v}
+            | dict(w.needs.get("spec") or {})
+            | dict(patches.get(iid) or ())
+        )
+        if (kn := item.get("kind")) in deleted_kinds:
             chk(False, iid, f"cannot remove kind {kn!r} used by item {iid!r}")
-        elif iid in started and "kinds" in raw and isinstance(kn, str):
-            ks0, ks1 = old_kinds.get(kn, {}), new_kinds.get(kn, {})
-            bad = sorted(
-                k for k in (KIND_KEYS - STARTED_KIND_KEYS) - old_item.keys() if walk(ks0.get(k)) != walk(ks1.get(k))
-            )
-            if bad:
-                chk(False, iid, f"started item {iid!r} cannot edit {', '.join(bad)} via kind {kn!r}", "started")
-        merged_items.append(new_item)
-    merged_items.extend(dict(p) for p in added)
+        merged_items.append(item)
+    merged_items.extend(added)
     if issues:
         raise DriveError(issues)
 
-    cur_lim = next((dict(w.needs["limits"]) for w in works if w.needs.get("limits")), {})
+    cur_lim = next((dict(w.needs["limits"]) for w in live.values() if w.needs.get("limits")), {})
     rl = raw["limits"] if "limits" in raw else cur_lim
     new_lim = {} if rl is None else {k: int(v) for k, v in (cur_lim | rl).items() if v is not None}
-    deliv = raw["deliverable"] if "deliverable" in raw else (target.deliverable or target.words)
+    deliv = raw["deliverable"] if "deliverable" in raw else (ask.deliverable or ask.words)
     cand: dict[str, Any] = dict(deliverable=deliv, items=merged_items) | ({"limits": new_lim} if new_lim else {})
-    all_dropped = [*dropped_w.items(), *((i, live[i]) for i in drop_ids)]
-    dropped_refs = frozenset(ref for i, w in all_dropped for ref in (i, w.id, *work_kids(w)))
-    kept_live = {i: w for i, w in live.items() if i not in drop_set}
-    ctx = dict(kinds=new_kinds, dead=dead, dropped=dropped_refs, live=kept_live, started=started)
-    compiled = compile_drive(cand, local=local, subjects=subjects, lane=lane.id, base_seq=base_seq, ctx=ctx)
+    compiled = compile_drive(
+        cand, local=local, subjects=subjects, lane=lane.id, base_seq=base_seq, kinds=new_kinds, existing=existing
+    )
 
+    gmap = {work_gate(w): compiled["gates"][i] for i, w in existing.items()}
     changed: list[dict[str, Any]] = []
     for sp in compiled["items"]:
-        if (iid := sp["id"]) not in kept_live:
+        iid, work = sp["id"], existing.get(sp["id"])
+        tf, nn = sp["task"], sp["task"]["needs"]
+        if (td := nn.get("teardown")) in started and (work is None or work.needs.get("teardown") != td):
+            chk(False, iid, f"teardown {td!r} already started", "started")
+        if work is None:
             changed.append(pack_item(sp))
             continue
-        work = kept_live[iid]
+        if iid in started:
+            bad = ["worker" if k == "role" else k for k in TASK_IMMUTABLE if getattr(work, k) != tf[k]]
+            bad += [k for k in NEEDS_IMMUTABLE if work.needs.get(k) != nn.get(k)]
+            if {gmap.get(d, d) for d in work.after} != set(sp["deps"]) or {
+                gmap.get(d, d) for d in work.needs.get("always_after") or ()
+            } != set(nn.get("always_after") or ()):
+                bad.append("after")
+            if ((work.needs.get("spec") or {}).get("needs") or {}) != ((nn.get("spec") or {}).get("needs") or {}):
+                bad.append("needs")
+            chk(not bad, iid, f"started item {iid!r} cannot edit {', '.join(sorted(bad))}", "started")
         old_kids, old_g = work_kids(work), work_gate(work)
         updated = next_work(work, sp, iid in started)
         ns, _, dirty, new_g = sync_nodes(base_state.put(updated), NO_EVENT, updated, sp, compiled["limits"])
@@ -654,26 +630,25 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
                     else tid
                     for tid in hit
                 ]
-                msg = f"cannot edit item {iid!r}: affects running successor(s) {', '.join(names)}"
-                chk(False, iid, msg, "running")
+                chk(False, iid, f"cannot edit item {iid!r}: affects running successor(s) {', '.join(names)}", "running")
         if (iid not in started and work.id in held_about) or ns.subjects != base_state.subjects:
             changed.append(pack_item(sp))
     if issues:
         raise DriveError(issues)
 
     kd = {
-        k: c for k in (raw.get("kinds") or ()) if k in new_kinds and (c := walk(new_kinds[k])) != walk(old_kinds.get(k))
+        k: c for k in (raw.get("kinds") or ()) if k in new_kinds and (c := walk(new_kinds[k])) != walk(ask.kinds.get(k))
     }
     opt = {
-        "deliverable": compiled["deliverable"] if compiled["deliverable"] != target.deliverable else "",
-        "drop": [live[iid].id for iid in drop_ids],
+        "deliverable": compiled["deliverable"] if compiled["deliverable"] != ask.deliverable else "",
+        "drop": [by_item[iid].id for iid in drop_ids],
         "started": sorted(sp["id"] for sp in changed if sp["id"] in started),
         "items": changed,
         "limits": compiled["limits"] if changed else {},
         "kinds": kd,
         "deleted": sorted(deleted_kinds),
     }
-    return {"lane_id": lane.id, "ask_id": target.id} | {k: v for k, v in opt.items() if v}
+    return {"lane_id": lane.id, "ask_id": ask.id} | {k: v for k, v in opt.items() if v}
 
 
 def apply_plans(state: State, event: Event, doc: Mapping[str, Any], *, fencing: bool) -> reduce.Result:

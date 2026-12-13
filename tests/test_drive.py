@@ -865,7 +865,7 @@ def test_partial_revise_started_unstarted_split_kind_amendments_and_remove_crite
     bad_direct = refuse_revise(
         state,
         "lane-a",
-        {"items": [{"id": "r_run", "brief": "New", "worker": "builder", "after": []}]},
+        {"items": [{"id": "r_run", "brief": "New", "worker": "builder", "after": ["sib"]}]},
     )
     assert bad_direct and "after, brief, worker" in bad_direct
     bad_drop = refuse_revise(state, "lane-a", {"drop": ["r_run"]})
@@ -5337,7 +5337,8 @@ async def test_drive_local_kinds_simultaneous_same_name_revision_overrides_promp
         bad_w = daemon.answer(
             {"kind": "drive.revised", "subject": ask1, "data": {"revise": {"kinds": {"research": {"worker": "find"}}}}}
         )
-        assert "refused" in bad_w and "cannot edit worker via kind 'research'" in bad_w["refused"]
+        assert "refused" in bad_w and "(started)" in bad_w["refused"]
+        assert "started item 'r1' cannot edit worker" in bad_w["refused"]
 
         # Atomic invalid-last refusal with valid kind edit + valid item edit + invalid last item: zero state change!
         seq0, ev0, st0 = daemon.state.seq, len(daemon.log.events()), daemon.state
@@ -5833,3 +5834,293 @@ async def test_obsolete_needs_removed_needs_after_inert_and_legacy_stored_plan_r
             mp.setattr(drive, attr, forbidden)
         assert Log(db).replay() == state
         assert Log(db).replay(rebuild=True) == state
+
+
+def test_compiled_output_started_comparison_noop_gate_rewire_and_exotic_teardown() -> None:
+    # 1. Compiled-output comparison checks every immutable field (direct and via kind) while allowing
+    #    no-op restatements, default-equivalent kind edits, kind detachment, and upstream gate rewiring.
+    s1 = setup_lane_story(caps=10, job_caps=10)
+    defn = {
+        "deliverable": "Started compiled-output comparison",
+        "kinds": {"k": {"worker": "builder"}},
+        "items": [
+            {
+                "id": "w",
+                "kind": "k",
+                "brief": "Main worker",
+                "repo": "acme/app",
+                "effort": "high",
+                "group": "g1",
+                "advances": "milestone",
+                "pick": "opt1",
+                "needs": {"eta": 100},
+                "teardown": "td",
+            },
+            {
+                "id": "j",
+                "worker": "job",
+                "brief": "Job item",
+                "command": "echo hi",
+                "host": "box",
+                "repo": "acme/app",
+                "ref": "main",
+            },
+            {"id": "up", "worker": "builder", "brief": "Upstream item"},
+            {"id": "done_dep", "worker": "builder", "brief": "Completed downstream", "after": ["up"]},
+            {"id": "td", "worker": "operator", "brief": "Cleanup", "after": ["w", "j"]},
+        ],
+    }
+    s1("drive.started", "lane-a", drive=defn)
+    seq1 = s1.state.seq
+    w_id, j_id, up_id, dep_id = (f"task-{seq1}.{k}" for k in ("w", "j", "up", "done_dep"))
+    w_run, j_run = live_run(s1.state, w_id), live_run(s1.state, j_id)
+
+    for patch, field in (
+        ({"id": "w", "brief": "Changed"}, "brief"),
+        ({"id": "w", "worker": "find"}, "worker"),
+        ({"id": "w", "repo": "acme/other"}, "repo"),
+        ({"id": "w", "effort": "xhigh"}, "effort"),
+        ({"id": "w", "group": "g2"}, "group"),
+        ({"id": "w", "advances": "other"}, "advances"),
+        ({"id": "w", "pick": "opt2"}, "pick"),
+        ({"id": "w", "max_rework": 0}, "max_rework"),
+        ({"id": "w", "block_successors": False}, "block_successors"),
+        ({"id": "w", "teardown": None}, "teardown"),
+        ({"id": "w", "after": ["up"]}, "after"),
+        ({"id": "w", "needs": {"eta": 200}}, "needs"),
+        ({"id": "w", "needs": None}, "needs"),
+        ({"id": "j", "command": "echo bye"}, "command"),
+        ({"id": "j", "host": "local"}, "host"),
+        ({"id": "j", "ref": "dev"}, "ref"),
+    ):
+        err = refuse_revise(s1.state, "lane-a", {"items": [patch]})
+        assert err and "(started)" in err and field in err, (patch, err)
+
+    # Kind edit matching compiled defaults (max_rework=2, block_successors=True) + no-op restatement succeed!
+    eff_ok = s1(
+        "drive.revised",
+        "lane-a",
+        revise={
+            "kinds": {"k": {"max_rework": 2, "block_successors": True}},
+            "items": [{"id": "w", "brief": "Main worker", "after": [], "priority": 3}],
+        },
+    )
+    assert not any(e.kind == "run.stop" for e in eff_ok)
+    assert s1.state[w_run].open and s1.state[j_run].open and s1.state[w_id].priority == 3
+
+    # Detaching started item from kind while keeping identical compiled fields + deleting kind in one revise succeeds.
+    s1(
+        "drive.revised",
+        "lane-a",
+        revise={"kinds": {"k": None}, "items": [{"id": "w", "kind": None, "worker": "builder"}]},
+    )
+    assert "k" not in s1.state[s1.state[w_id].ask].kinds and s1.state[w_run].open
+
+    # Complete up -> done_dep completes ok (started, not running); adding check to up rewires done_dep without refusal!
+    s1("run.ended", live_run(s1.state, up_id), outcome="ok", result="up ok")
+    s1("run.ended", live_run(s1.state, dep_id), outcome="ok", result="dep ok")
+    assert not s1.state[dep_id].open
+    s1("drive.revised", "lane-a", revise={"items": [{"id": "up", "checks": [{"id": "c1", "command": "echo c1"}]}]})
+    assert s1.state[dep_id].after == (f"{up_id}.check.c1",)
+
+    # 2. Exotic started teardown guard: outer fails -> td starts via always_after while mid stays unstarted;
+    #    revising mid to drop outer and target already-started td MUST be refused with (started)!
+    s2 = setup_lane_story(caps=10, job_caps=10)
+    s2(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Exotic started teardown guard",
+            "items": [
+                {"id": "outer", "worker": "builder", "brief": "Outer", "teardown": "td"},
+                {"id": "mid", "worker": "builder", "brief": "Mid", "after": ["outer"]},
+                {"id": "td", "worker": "operator", "brief": "TD", "after": ["mid"]},
+            ],
+        },
+    )
+    seq2 = s2.state.seq
+    outer2, td2 = f"task-{seq2}.outer", f"task-{seq2}.td"
+    s2("run.ended", live_run(s2.state, outer2), outcome="failed", result="outer crashed")
+    assert live_run(s2.state, td2)
+    err_mid = refuse_revise(s2.state, "lane-a", {"items": [{"id": "mid", "after": [], "teardown": "td"}]})
+    assert err_mid and "(started)" in err_mid and "already started" in err_mid
+
+
+def test_dead_items_nested_failed_cleanup_no_stale_limits_resurrection_and_non_lossless_guards() -> None:
+    # 1. Deep nested failed owners (outer failed, inner stopped, td_inner failed) + ordinary dependent + gate_sib:
+    #    sibling revise preserves always_after on td_outer without marking gate_sib or letting ord_dep run on failure.
+    s1 = setup_lane_story(caps=10, job_caps=10)
+    s1(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Deep nested failed cleanup",
+            "limits": {"workers": 6},
+            "items": [
+                {"id": "outer", "worker": "builder", "brief": "Create VPC", "teardown": "td_outer"},
+                {"id": "inner", "worker": "builder", "brief": "Create VM", "after": ["outer"], "teardown": "td_inner"},
+                {"id": "ord_dep", "worker": "research", "brief": "Ordinary after outer", "after": ["outer"]},
+                {
+                    "id": "td_inner",
+                    "worker": "operator",
+                    "brief": "Destroy VM",
+                    "checks": [{"id": "gone", "command": "echo gone"}],
+                },
+                {"id": "gate_sib", "worker": "builder", "brief": "Holds td_outer"},
+                {"id": "td_outer", "worker": "operator", "brief": "Destroy VPC", "after": ["td_inner", "gate_sib"]},
+                {"id": "sib", "worker": "builder", "brief": "Sibling"},
+            ],
+        },
+    )
+    seq1 = s1.state.seq
+    outer, inner, ord_dep = (f"task-{seq1}.{k}" for k in ("outer", "inner", "ord_dep"))
+    td_in, td_in_c, gate_sib, td_out = (
+        f"task-{seq1}.{k}" for k in ("td_inner", "td_inner.check.gone", "gate_sib", "td_outer")
+    )
+    s1("run.ended", live_run(s1.state, outer), outcome="failed", result="vpc failed")
+    s1("task.stopped", inner, why="never needed")
+    s1("run.ended", live_run(s1.state, td_in), outcome="failed", result="vm cleanup failed")
+    assert (
+        s1.state[outer].outcome == "failed"
+        and s1.state[inner].outcome == "stopped"
+        and s1.state[td_in].outcome == "failed"
+    )
+    assert not any(r.about in (ord_dep, td_out) for r in s1.state.of(Run))
+
+    # Clear limits while dead outer (order 0) still stores old limits, then revise sib without limits:
+    # dead item's stale limits MUST NOT resurrect!
+    s1("drive.revised", "lane-a", revise={"limits": None})
+    s1("drive.revised", "lane-a", revise={"items": [{"id": "sib", "priority": 7}]})
+    assert "limits" not in s1.state[td_out].needs and "pool_limit" not in s1.state[td_out].needs
+    assert set(s1.state[td_out].needs["always_after"]) == {outer, td_in_c}
+    assert gate_sib not in s1.state[td_out].needs["always_after"]
+    assert "always_after" not in s1.state[ord_dep].needs
+
+    # Completing gate_sib launches td_outer while ordinary ord_dep stays blocked on failed outer.
+    eff = s1("run.ended", live_run(s1.state, gate_sib), outcome="ok", result="go")
+    assert any(e.kind == "run.start" and e.data["about"] == td_out for e in eff)
+    assert not any(r.about == ord_dep for r in s1.state.of(Run))
+    assert dangling(s1.state) == [] and stalled(s1.state) == []
+
+    # 2. Non-lossless guards for dead items:
+    #    - kind used only by dead item can be deleted or edited incompatibly
+    #    - dead local job does not block remote (local=False) revise
+    #    - stopped dead item depending on dropped unstarted item / withdrawn external decision does not brick revise
+    s2 = setup_lane_story(caps=10, job_caps=10)
+    s2("lane.asked", "lane-a", text="Dead guards")
+    ask2 = f"ask-{s2.state.seq}"
+    s2("run.ended", s2.state["lane-a"].run, outcome="ok")
+    s2("decide", ask2, doc=ASKED)
+    dec2 = f"dec-{s2.state.seq}"
+    s2("decision.answered", dec2, answer="Merge")
+    s2(
+        "drive.started",
+        ask2,
+        drive={
+            "deliverable": "Dead item non-lossless guards",
+            "kinds": {"deadk": {"worker": "builder"}},
+            "items": [
+                {"id": "d_kind", "kind": "deadk", "brief": "Dead kind user", "effort": "high", "after": [dec2]},
+                {"id": "d_loc", "worker": "job", "brief": "Dead local job", "command": "echo loc", "host": "local"},
+                {"id": "hold", "worker": "builder", "brief": "Blocker"},
+                {"id": "drop_me", "worker": "builder", "brief": "To drop", "after": ["hold"]},
+                {"id": "d_stop", "worker": "builder", "brief": "Stopped dep", "after": ["drop_me"]},
+                {"id": "live_a", "kind": "deadk", "brief": "Live A", "after": ["hold"]},
+            ],
+        },
+    )
+    seq2 = s2.state.seq
+    s2("run.ended", live_run(s2.state, f"task-{seq2}.d_kind"), outcome="failed", result="boom")
+    s2("run.ended", live_run(s2.state, f"task-{seq2}.d_loc"), outcome="failed", result="loc boom")
+    s2("task.stopped", f"task-{seq2}.d_stop", why="skip")
+    s2("decision.closed", dec2, why="withdrawn")
+
+    # Drop drop_me (only referenced by stopped d_stop), edit deadk incompatibly to job, then detach & delete deadk.
+    s2(
+        "drive.revised",
+        ask2,
+        revise={"drop": ["drop_me"], "kinds": {"deadk": {"worker": "job", "command": "echo job"}}},
+    )
+    assert s2.state[f"task-{seq2}.live_a"].role == hosts.JOB
+    s2(
+        "drive.revised",
+        ask2,
+        revise={"kinds": {"deadk": None}, "items": [{"id": "live_a", "kind": None, "worker": "builder"}]},
+    )
+    assert "deadk" not in s2.state[ask2].kinds
+    # Remote revise (local=False) succeeds despite dead local job d_loc!
+    rem_plan = drive.plan_revise(
+        s2.state.subjects,
+        ask2,
+        {"items": [{"id": "rem_box", "worker": "job", "brief": "Remote box", "command": "echo ok"}]},
+        local=False,
+    )
+    assert [sp["id"] for sp in rem_plan["items"]] == ["rem_box"]
+
+    # 3. Dropping the ONLY existing item while adding a new item referencing it is refused in same revise;
+    #    superseded check of live item still reports 'use item id' (not 'was dropped').
+    s3 = setup_lane_story(caps=10, job_caps=10)
+    s3(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Single item drop ref",
+            "items": [
+                {
+                    "id": "only",
+                    "worker": "builder",
+                    "brief": "Only item",
+                    "checks": [{"id": "c1", "command": "echo 1"}],
+                }
+            ],
+        },
+    )
+    seq3 = s3.state.seq
+    only_c1 = f"task-{seq3}.only.check.c1"
+    # Replace check c1 -> [] so only_c1 is superseded while only stays live, then verify non-dropped own-task message.
+    s3("drive.revised", "lane-a", revise={"items": [{"id": "only", "checks": []}]})
+    err_own = refuse_revise(
+        s3.state, "lane-a", {"items": [{"id": "n1", "worker": "builder", "brief": "N1", "after": [only_c1]}]}
+    )
+    assert err_own and "use item id" in err_own
+    # Fresh drive with one unstarted item (held by decision) dropped while new item references it in same revise.
+    s4 = setup_lane_story(caps=10, job_caps=10)
+    s4("lane.asked", "lane-a", text="Solo drop")
+    ask4 = f"ask-{s4.state.seq}"
+    s4("run.ended", s4.state["lane-a"].run, outcome="ok")
+    s4("decide", ask4, doc=ASKED)
+    dec4 = f"dec-{s4.state.seq}"
+    s4(
+        "drive.started",
+        ask4,
+        drive={
+            "deliverable": "Solo unstarted drop",
+            "items": [
+                {
+                    "id": "solo",
+                    "worker": "builder",
+                    "brief": "Solo",
+                    "after": [dec4],
+                    "checks": [{"id": "c1", "command": "echo 1"}],
+                }
+            ],
+        },
+    )
+    seq4 = s4.state.seq
+    for ref in ("solo", f"task-{seq4}.solo", f"task-{seq4}.solo.check.c1"):
+        err_solo = refuse_revise(
+            s4.state,
+            ask4,
+            {"drop": ["solo"], "items": [{"id": "rep", "worker": "builder", "brief": "Rep", "after": [ref]}]},
+        )
+        assert err_solo and "was dropped" in err_solo and "(unknown_endpoint)" in err_solo, (ref, err_solo)
+    err_solo_td = refuse_revise(
+        s4.state,
+        ask4,
+        {"drop": ["solo"], "items": [{"id": "rep", "worker": "builder", "brief": "Rep", "teardown": "solo"}]},
+    )
+    assert err_solo_td and "was dropped" in err_solo_td and "(missing_teardown)" in err_solo_td
+    assert dangling(s1.state) == [] and stalled(s1.state) == []
+    assert dangling(s2.state) == [] and stalled(s2.state) == []
+    assert dangling(s3.state) == [] and stalled(s3.state) == []
+    assert dangling(s4.state) == [] and stalled(s4.state) == []
