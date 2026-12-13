@@ -5,7 +5,7 @@ description: Designs and starts a ccu drive, a task graph of agent workers in wh
 
 # Starting a drive
 
-A drive is a definition that ccu runs, and three parties act on it. Code starts every item the graph makes ready, up to the worker limit. It runs each finished item's checks, starts its verifier, and returns a failure to the worker that produced it. The coordinator, the lane's LLM, owns the definition once the drive starts: it adds and drops items, reprioritizes, raises a kind's criteria when a result shows a gap, and decides what reaches the human. You, the session starting the drive, design the definition, write the coordinator's brief and start it. Afterwards you pass the human's words on and leave the work alone.
+A drive is a definition that ccu runs, and three parties act on it. Code starts every item the graph makes ready, up to the worker limit. It runs each finished item's checks, starts its verifier, and returns a failure to the worker that produced it. The coordinator, the lane's LLM, owns the definition once the drive starts: it adds and drops items, reprioritizes, amends a kind's criteria when results show a gap or show two of them cannot both be met, and decides what reaches the human. You, the session starting the drive, design the definition, write the coordinator's brief and start it. Afterwards you pass the human's words on and leave the work alone.
 
 Structure a drive needs therefore goes in the definition, where code enforces it on every item. The brief carries the goal and leaves the route to the coordinator's judgment.
 
@@ -43,6 +43,8 @@ One JSON file. [item.md](item.md) has every field.
 **A kind states the work and what a finished item rests on.** Name what one worker produces. Say what the work consists of, such as which sources are read in full and what is measured. Give criteria a reader can test against the result. A worker meets a kind that says "research X and recommend" with the easiest defensible answer.
 
 **Sort every criterion into a check or the verifier.** A check is a shell command graded by its exit status; it reads the worker's result as a file and, for code, runs at the commit the worker's checkout ended on. The verifier is a second worker that sees the result and the unchecked criteria and none of the first worker's reasoning. Use a check wherever a command can decide, because a command costs no agent and its verdict is not an opinion. Any criterion left over is one you test by hand.
+
+**One result has to be able to meet all of a kind's criteria.** Before you start, take the kind's largest unit, write its result or have a reader write it, and hold that result to every criterion, the verifier's included. A length cap beside "omits nothing", or one-line quotes beside "no quote narrower than its claim", fails each attempt for a new reason, and every round costs a worker and a reviewer. Loosen or drop the criterion that matters less. A check script that passes on fixtures does not show this.
 
 **An edge means "cannot be correct without."** Reading order and importance are `priority`. An edge is wrong when the first generation is narrower than the worker limit while items wait.
 
