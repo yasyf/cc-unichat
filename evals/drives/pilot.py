@@ -48,6 +48,63 @@ RpcFn = Callable[[str, str, Mapping[str, Any]], dict[str, Any]]
 TurnFn = Callable[[Mapping[str, Any], dict[str, Any], RpcFn], TurnUsage]
 
 
+def _check_usage(run_id: str, u: TurnUsage, *, require_tokens: bool = True) -> float:
+    if u.dollars is None or isinstance(u.dollars, bool) or not math.isfinite(u.dollars) or u.dollars < 0:
+        raise UnknownUsageError(f"{run_id}: unknown dollar usage ({u.dollars!r}); stopping pilot")
+    if require_tokens and (
+        not u.tokens
+        or any(isinstance(v, bool) or v < 0 for v in u.tokens.values())
+        or sum(u.tokens.values()) <= 0
+        or u.dollars == 0.0
+    ):
+        raise UnknownUsageError(f"{run_id}: missing or unpriced token usage; stopping pilot")
+    return float(u.dollars)
+
+
+def load_saved_trials(path: Path) -> list[dict[str, Any]]:
+    """Load saved trial records from an append-only JSONL file (empty if missing)."""
+    if not path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for lineno, raw in enumerate(f, 1):
+            if not (line := raw.strip()):
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError(f"{path}:{lineno}: expected JSON object")
+            rows.append(row)
+    return rows
+
+
+def saved_spend(path: Path) -> float:
+    """Sum actual cost_dollars across saved trials; fail closed on unknown or invalid spend."""
+    total = 0.0
+    for idx, row in enumerate(load_saved_trials(path), 1):
+        if row.get("unknown_usage"):
+            raise UnknownUsageError(f"{path} record {idx}: saved trial has unknown_usage; stopping pilot")
+        c = row.get("cost_dollars")
+        if c is None or isinstance(c, bool) or not isinstance(c, int | float) or not math.isfinite(c) or c < 0:
+            raise UnknownUsageError(f"{path} record {idx}: unknown cost_dollars ({c!r}); stopping pilot")
+        total += float(c)
+    return round(total, 6)
+
+
+def append_trial(path: Path, grade: TrialGrade) -> None:
+    """Append one completed trial as a single JSONL line without overwriting earlier trials."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    need_nl = False
+    if path.exists() and path.stat().st_size > 0:
+        with path.open("rb") as rf:
+            rf.seek(-1, os.SEEK_END)
+            need_nl = rf.read(1) != b"\n"
+    line = ("\n" if need_nl else "") + json.dumps(asdict(grade)) + "\n"
+    with path.open("a", encoding="utf-8") as f:
+        f.write(line)
+        f.flush()
+        os.fsync(f.fileno())
+
+
 class PilotBudget:
     """Tracks pilot-wide spend via real cc_unichat Run records read through spend.summary."""
 
@@ -70,12 +127,9 @@ class PilotBudget:
             raise BudgetCeilingError(f"pilot spend ${self.spent:.2f} reached ${self.ceiling:.2f} ceiling")
 
     def record_usage(self, run_id: str, role: str, about: str, u: TurnUsage, *, require_tokens: bool = True) -> None:
-        if u.dollars is None or not math.isfinite(u.dollars) or u.dollars < 0:
-            raise UnknownUsageError(f"{run_id}: unknown dollar usage ({u.dollars!r}); stopping pilot")
-        if require_tokens and (not u.tokens or (sum(u.tokens.values()) > 0 and u.dollars == 0.0)):
-            raise UnknownUsageError(f"{run_id}: missing or unpriced token usage; stopping pilot")
+        usd = _check_usage(run_id, u, require_tokens=require_tokens)
         self.state = self.state.put(Run(id=run_id, wait=reduce.OWNER, role=role, about=about, lane="lane-pilot"))
-        end = {"outcome": u.outcome, "result": u.result, "tokens": dict(u.tokens), "dollars": float(u.dollars)}
+        end = {"outcome": u.outcome, "result": u.result, "tokens": dict(u.tokens), "dollars": usd}
         self._append("run.ended", run_id, end | {"model": u.model, "session": None})
 
     def close(self) -> None:
@@ -301,8 +355,8 @@ async def _run_trial_async(
                             if budget is not None:
                                 rkey = f"{case['id']}-{order_id}-{arm.name}-r{repeat}-{owner_rid}"
                                 budget.record_usage(rkey, "owner", lane_id, u, require_tokens=require_tokens)
-                            elif u.dollars is None or not math.isfinite(u.dollars) or u.dollars < 0:
-                                raise UnknownUsageError(f"{owner_rid}: unknown usage")
+                            else:
+                                _check_usage(owner_rid, u, require_tokens=require_tokens)
                         except UnknownUsageError:
                             unknown = True
                             daemon.submit(
@@ -375,6 +429,44 @@ def run_trial(
             require_tokens=require_tokens,
         )
     )
+
+
+def run_pilot(
+    cases: Sequence[Mapping[str, Any]],
+    arms: Sequence[Arm],
+    out_path: Path,
+    *,
+    repeat: int = 1,
+    ceiling: float = DEFAULT_CEILING,
+    allow_paid: bool = False,
+    turn_fn_for: Callable[[Mapping[str, Any], str, Arm, int], TurnFn] | None = None,
+    require_tokens: bool = True,
+) -> list[TrialGrade]:
+    """Run pilot trials, checking saved spend before each and appending each completed trial immediately."""
+    grades: list[TrialGrade] = []
+    for r in range(1, max(1, repeat) + 1):
+        for c in cases:
+            for o in c["completion_orders"]:
+                order_id = str(o["id"])
+                for arm in arms:
+                    spent = saved_spend(out_path)
+                    if not (spent < ceiling):
+                        raise BudgetCeilingError(f"saved pilot spend ${spent:.2f} reached ${ceiling:.2f} ceiling")
+                    tf = turn_fn_for(c, order_id, arm, r) if turn_fn_for is not None else None
+                    grade = run_trial(
+                        c,
+                        order_id,
+                        arm,
+                        repeat=r,
+                        turn_fn=tf,
+                        allow_paid=allow_paid,
+                        require_tokens=require_tokens,
+                    )
+                    append_trial(out_path, grade)
+                    grades.append(grade)
+                    if grade.unknown_usage:
+                        raise UnknownUsageError(f"{c['id']}/{order_id}/{arm.name}/r{r}: unknown usage; stopping pilot")
+    return grades
 
 
 def _item(iid: str, worker: str, brief: str, priority: int = 10, **kw: Any) -> dict[str, Any]:
@@ -946,9 +1038,68 @@ def offline_proof() -> dict[str, Any]:
                         "violations": list(g_empty.violations),
                     },
                 },
+                "loop_safeguards": _proof_loop_safeguards(tmp_dir, fc),
             }
         finally:
             budget.close()
+
+
+def _proof_loop_safeguards(tmp_dir: Path, case: Mapping[str, Any]) -> dict[str, Any]:
+    arm = ARMS["astra-medium"]
+    shared = tmp_dir / "shared-trials.jsonl"
+    run_pilot([case], [arm], shared, turn_fn_for=lambda c, _o, _a, _r: gold_turn_fn(c, cost_per_wake=150.0))
+    after_smoke = load_saved_trials(shared)
+    full_started, full_cap_stop = 0, False
+
+    def _full_tf(c: Mapping[str, Any], _o: str, _a: Arm, _r: int) -> TurnFn:
+        nonlocal full_started
+        full_started += 1
+        return gold_turn_fn(c, cost_per_wake=15.0)
+
+    try:
+        run_pilot([case], [arm], shared, ceiling=DEFAULT_CEILING, turn_fn_for=_full_tf)
+    except BudgetCeilingError:
+        full_cap_stop = True
+    after_full = load_saved_trials(shared)
+
+    unk_path, unk_started, unk_stop = tmp_dir / "unk-trials.jsonl", 0, False
+
+    def _unk_tf(_c: Mapping[str, Any], _o: str, _a: Arm, _r: int) -> TurnFn:
+        nonlocal unk_started
+        unk_started += 1
+        return lambda w, _p, _rpc: TurnUsage("ok", f"w{w['index']}", {}, None, "eval", None, 0.5)
+
+    try:
+        run_pilot([case], [arm], unk_path, turn_fn_for=_unk_tf)
+    except UnknownUsageError:
+        unk_stop = True
+
+    int_path, int_started = tmp_dir / "int-trials.jsonl", 0
+
+    def _int_tf(c: Mapping[str, Any], _o: str, _a: Arm, _r: int) -> TurnFn:
+        nonlocal int_started
+        int_started += 1
+        if int_started == 2:
+            raise KeyboardInterrupt("synthetic interruption")
+        return gold_turn_fn(c, cost_per_wake=0.25)
+
+    interrupted = False
+    try:
+        run_pilot([case], [arm], int_path, turn_fn_for=_int_tf)
+    except KeyboardInterrupt:
+        interrupted = True
+    return {
+        "smoke_saved": len(after_smoke),
+        "full_started_before_cap": full_started,
+        "full_cap_stopped": full_cap_stop,
+        "shared_saved_total": len(after_full),
+        "shared_preserves_smoke": after_full[: len(after_smoke)] == after_smoke,
+        "shared_saved_spend": saved_spend(shared),
+        "unknown_usage_stopped_run": unk_stop and unk_started == 1,
+        "unknown_usage_persisted": len(load_saved_trials(unk_path)) == 1
+        and bool(load_saved_trials(unk_path)[0]["unknown_usage"]),
+        "interrupted_persisted_completed": interrupted and len(load_saved_trials(int_path)) == 1,
+    }
 
 
 def _parity_ok(parity: Mapping[str, Mapping[str, Any]]) -> bool:
@@ -974,7 +1125,7 @@ def _parity_ok(parity: Mapping[str, Mapping[str, Any]]) -> bool:
 
 def _offline_proof_ok(rep: Mapping[str, Any]) -> bool:
     cli, gvd = rep["cli_socket_proof"], rep["graph_vs_wrong_dep"]
-    pw, tie, p208 = rep["planted_clear_winner"], rep["identical_tie"], rep["pr208_refusal"]
+    pw, tie, p208, ls = rep["planted_clear_winner"], rep["identical_tie"], rep["pr208_refusal"], rep["loop_safeguards"]
     fc_orders, md_orders = p208["by_order"], p208["mid_drive_by_order"]
     fc_ok = set(fc_orders) == {"order-a", "order-b"} and all(
         v["refused_after_failed"]
@@ -1028,6 +1179,15 @@ def _offline_proof_ok(rep: Mapping[str, Any]) -> bool:
         and cmp_208["winner"] == "astra-medium"
         and cmp_208["decided_by"] == "graph"
         and cmp_208["judge_calls"] == 0
+        and ls["smoke_saved"] == 2
+        and ls["full_started_before_cap"] == 1
+        and ls["full_cap_stopped"]
+        and ls["shared_saved_total"] == 3
+        and ls["shared_preserves_smoke"]
+        and ls["shared_saved_spend"] == 1260.0
+        and ls["unknown_usage_stopped_run"]
+        and ls["unknown_usage_persisted"]
+        and ls["interrupted_persisted_completed"]
     )
 
 
@@ -1039,7 +1199,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--repeat", type=int, default=1)
     p.add_argument("--ceiling", type=float, default=DEFAULT_CEILING)
     p.add_argument("--live-paid", action="store_true", help="Explicitly authorize paid model launches.")
-    p.add_argument("--out", type=Path, help="Optional path to write JSON summary.")
+    p.add_argument("--out", type=Path, help="Append-only JSONL path for trials (or JSON path for --offline-proof).")
     args = p.parse_args(argv)
     if args.offline_proof:
         rep = offline_proof()
@@ -1050,35 +1210,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if _offline_proof_ok(rep) else 1
     if not args.live_paid:
         raise SystemExit("refusing to launch paid models without --live-paid (use --offline-proof)")
+    if args.out is None:
+        raise SystemExit("--live-paid requires --out <trials.jsonl> so completed trials are persisted")
     cases = load_cases([c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None)
     arms = [ARMS[a.strip()] for a in args.arms.split(",") if a.strip()]
-    with tempfile.TemporaryDirectory(prefix="ccu-drive-pilot-") as tmp:
-        budget = PilotBudget(Path(tmp) / "pilot-spend.db", ceiling=args.ceiling)
-        try:
-            grades = [
-                run_trial(c, o["id"], arm, repeat=r, budget=budget, allow_paid=True)
-                for r in range(1, max(1, args.repeat) + 1)
-                for c in cases
-                for o in c["completion_orders"]
-                for arm in arms
-            ]
-            cmp_r = compare_arms(grades)
-            out = {
-                "winner": cmp_r.winner,
-                "decided_by": cmp_r.decided_by,
-                "needs_blind_judge": cmp_r.needs_blind_judge,
-                "reason": cmp_r.reason,
-                "total_spent": budget.spent,
-                "arms": {k: asdict(v) for k, v in cmp_r.arms.items()},
-                "trials": [asdict(g) for g in grades],
-            }
-            txt = json.dumps(out, indent=2)
-            if args.out:
-                args.out.write_text(txt + "\n", encoding="utf-8")
-            print(txt)
-            return 0
-        finally:
-            budget.close()
+    grades = run_pilot(cases, arms, args.out, repeat=args.repeat, ceiling=args.ceiling, allow_paid=True)
+    cmp_r = compare_arms(grades)
+    out = {
+        "winner": cmp_r.winner,
+        "decided_by": cmp_r.decided_by,
+        "needs_blind_judge": cmp_r.needs_blind_judge,
+        "reason": cmp_r.reason,
+        "total_spent": saved_spend(args.out),
+        "saved_trials_path": str(args.out),
+        "saved_trials_count": len(load_saved_trials(args.out)),
+        "arms": {k: asdict(v) for k, v in cmp_r.arms.items()},
+        "trials": [asdict(g) for g in grades],
+    }
+    print(json.dumps(out, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
