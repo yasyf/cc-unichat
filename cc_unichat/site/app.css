@@ -713,3 +713,8 @@ noscript { display: block; padding: 30px; text-align: center; }
   .ask-card-meta, .work-row-head > .work-status, .run-row-head > .work-status { padding-left: 14px; }
   .queue-clear { flex-wrap: wrap; }
 }
+@media print {
+  .skip-link, .sidebar, .attention-band, .workspace-footer, .cite-pop, dialog { display: none !important; }
+  .app-shell { display: block; min-height: 0; }
+  .workspace { min-height: 0; padding: 0; }
+}

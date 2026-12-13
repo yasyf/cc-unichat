@@ -782,7 +782,7 @@ async function ccVisualRenderer(fig, kind, source) {
     const frame = document.createElement('div');
     frame.className = 'cc-visual-frame';
     body.appendChild(frame);
-    const next = { sig, body, done: false, pending: null };
+    const next = { sig, body, done: false, state: 'loading', pending: null };
     next.pending = draw(frame, kind, source).then(() => {
       sizeDiagramSvg(frame, kind);
       const bar = document.createElement('div');
@@ -797,6 +797,7 @@ async function ccVisualRenderer(fig, kind, source) {
       });
       bar.appendChild(openLink);
       body.appendChild(bar);
+      next.state = 'ready';
       next.done = true;
       syncShadowPageStyles(root);
     }, (error) => {
@@ -805,17 +806,22 @@ async function ccVisualRenderer(fig, kind, source) {
       notice.className = 'cc-visual-failed';
       notice.textContent = 'Picture could not be drawn.';
       body.replaceChildren(notice);
+      next.state = 'failed';
       next.done = true;
       syncShadowPageStyles(root);
     });
     entry = next;
     ccVisualCache.set(fig, entry);
   }
-  if (!entry.done) await entry.pending;
+  if (!entry.done) {
+    fig.dataset.ccVisualState = 'loading';
+    await entry.pending;
+  }
   if (ccVisualCache.get(fig) !== entry) return;
   const cap = fig.querySelector('figcaption');
   for (const child of [...fig.childNodes]) if (child !== cap && child !== entry.body) child.remove();
   if (entry.body.parentNode !== fig) fig.insertBefore(entry.body, cap);
+  fig.dataset.ccVisualState = entry.state;
 }
 
 const STEP_TOOLS = {
@@ -3322,21 +3328,74 @@ stream.addEventListener('message', (event) => {
   reviewOpenItem();
 });
 if (!location.hash || location.hash === '#main') history.replaceState(null, '', '#/queue');
-window.__ccuReady = async () => {
+let resizeSeq = 0;
+let readyDeadline = 0;
+window.addEventListener('resize', () => { resizeSeq += 1; });
+window.__ccuReady = async (keep = false) => {
+  const shown = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+  };
   const settled = () => {
     const s = document.getElementById('screen');
-    if (!s || s.querySelector('.loading-state')) return false;
+    if (!s || s.querySelector('.loading-state') || document.fonts.status !== 'loaded') return false;
     return [...document.querySelectorAll('cc-page')].every((p) => {
       const cs = p.dataset.ccState;
       if (cs === 'drawing') return false;
-      if (cs !== 'ready' || !p.shadowRoot) return true;
-      return [...p.shadowRoot.querySelectorAll('iframe[data-cc-frame]')].every((f) => ['ready', 'failed'].includes(f.dataset.kitState) || !f.srcdoc)
-        && [...p.shadowRoot.querySelectorAll('[data-cc-arch-key]')].every((a) => !a.getBoundingClientRect().width || a.dataset.archState !== 'loading');
+      if (cs !== 'ready' || !p.shadowRoot || !shown(p)) return true;
+      return [...p.shadowRoot.querySelectorAll('iframe[data-cc-frame]')].every((f) => !shown(f) || !f.srcdoc || ['ready', 'failed'].includes(f.dataset.kitState))
+        && [...p.shadowRoot.querySelectorAll('[data-cc-arch-key]')].every((a) => !shown(a) || a.dataset.archState !== 'loading')
+        && [...p.shadowRoot.querySelectorAll('[data-cc-visual-key]')].every((v) => !shown(v) || v.dataset.ccVisualState !== 'loading');
     });
   };
-  await new Promise((r) => { const step = () => (settled() ? r() : requestAnimationFrame(step)); step(); });
-  await document.fonts.ready;
-  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const measure = () => {
+    const e = document.documentElement;
+    let key = `${resizeSeq}|${window.innerWidth}x${window.innerHeight}|${e.scrollWidth}x${e.scrollHeight}`;
+    for (const p of document.querySelectorAll('cc-page')) {
+      if (!p.shadowRoot || !shown(p)) continue;
+      for (const el of p.shadowRoot.querySelectorAll('.smap-canvas, iframe[data-cc-frame]')) {
+        const r = el.getBoundingClientRect();
+        key += `|${Math.round(r.width)}x${Math.round(r.height)}`;
+      }
+    }
+    return key;
+  };
+  const hasArch = () => [...document.querySelectorAll('cc-page')].some((p) => p.shadowRoot && shown(p) && [...p.shadowRoot.querySelectorAll('[data-cc-arch-key]')].some(shown));
+  const raf = () => new Promise((r) => requestAnimationFrame(r));
+  const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
+  const end = keep && readyDeadline ? readyDeadline : (readyDeadline = performance.now() + 8000);
+  let prev = '', stable = 0, frames = 0, barrierFor = '';
+  for (;;) {
+    await raf();
+    frames += 1;
+    const now = performance.now();
+    if (now >= end) {
+      if (frames >= 2) break;
+      continue;
+    }
+    if (!settled()) {
+      prev = '';
+      stable = 0;
+      barrierFor = '';
+      continue;
+    }
+    const cur = measure();
+    if (cur !== prev) {
+      prev = cur;
+      stable = 0;
+      barrierFor = '';
+      continue;
+    }
+    stable += 1;
+    if (stable < 2) continue;
+    if (hasArch() && barrierFor !== cur) {
+      barrierFor = cur;
+      const pause = Math.min(120, Math.max(0, end - now));
+      if (pause > 0) await waitMs(pause);
+      continue;
+    }
+    break;
+  }
   const e = document.documentElement;
   e.dataset.drawn = `${e.scrollWidth}x${e.scrollHeight}`;
 };
