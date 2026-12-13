@@ -9,6 +9,7 @@ import re
 import select
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -6211,3 +6212,187 @@ async def test_appended_emits_alive_on_step_change_with_step_floor_and_keeps_ali
         kind2, _, data2 = await asyncio.wait_for(task2, 0.5)
     assert kind2 == "run.alive" and data2["progress"] == "Grep ALIVE"
     assert loop.time() - t_change < 0.25
+
+
+@contextmanager
+def permissive_umask() -> Iterator[None]:
+    old = os.umask(0o000)
+    try:
+        yield
+    finally:
+        os.umask(old)
+
+
+def forbid_chmod_under(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
+    real_chmod = os.chmod
+    resolved = root.resolve()
+
+    def guarded(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        target = Path(os.fsdecode(path)).resolve() if not isinstance(path, int) else None
+        if target is None or target == resolved or resolved in target.parents:
+            raise AssertionError(f"chmod must not be called on {path!r}")
+        real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", guarded)
+
+
+async def test_detach_creates_stream_and_sidecars_atomically_with_mode_0600_under_permissive_umask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    stream, gate, child_umask = runs / "1.0.jsonl", runs / "1.0.pid", tmp_path / "child_umask"
+    forbid_chmod_under(monkeypatch, runs)
+
+    with permissive_umask():
+        pid = run.detach(
+            ["sh", "-c", 'umask > "$1"; echo out-line; echo err-line >&2', "_", str(child_umask)],
+            stream,
+            b"synthetic-prompt\n",
+            gate,
+        )
+        assert os.umask(0o000) == 0o000
+        await until_true(lambda: gate.exists() and "ccu.exit" in stream.read_text())
+
+    assert int(gate.read_text().strip()) == pid
+    assert child_umask.read_text().strip() == "0000"
+    for sidecar in (stream, stream.with_suffix(".in"), stream.with_suffix(".log"), gate):
+        assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600, sidecar.name
+    assert stream.with_suffix(".in").read_bytes() == b"synthetic-prompt\n"
+    assert "out-line\n" in stream.read_text()
+    assert stream.with_suffix(".log").read_text().strip() == "err-line"
+
+
+async def test_run_start_creates_streams_and_sidecars_with_mode_0600_across_local_job_and_box_paths(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = run.HOME / "runs"
+    forbid_chmod_under(monkeypatch, runs)
+
+    story = routed()
+    story("budget.configured", BUDGET, **(DEFAULT | {"caps": 5, "job_caps": 5}))
+    story("task", "ask-1", role="job", brief="local job", needs={"command": "echo hi-local", "host": "local"})
+    story("task", "ask-1", role="job", brief="box job", needs={"command": "echo hi-box", "host": "box"})
+    story("task", "ask-1", brief="remote builder")
+    local_owner = Effect("run.start", {"run": "run-2", "role": "owner", "about": "lane-a", "lane": "lane-a"})
+    job_runs = [r for r in story.state.of(Run) if r.role == "job"]
+    local_run = next(r for r in job_runs if story.state[r.about].needs.get("host") == "local")
+    box_run = next(r for r in job_runs if story.state[r.about].needs.get("host") == "box")
+    builder_run = next(r for r in story.state.of(Run) if r.role == "builder")
+    local_job = Effect("run.start", {"run": local_run.id, "role": "job", "about": local_run.about, "lane": "lane-a"})
+    box_job = Effect("run.start", {"run": box_run.id, "role": "job", "about": box_run.about, "lane": "lane-a"})
+    remote_builder = Effect(
+        "run.start", {"run": builder_run.id, "role": "builder", "about": builder_run.about, "lane": "lane-a"}
+    )
+
+    with permissive_umask():
+        kind1, _, data1 = await run.start("2.0", local_owner, story.state)
+        kind2, _, data2 = await run.start("4.0", local_job, story.state)
+        kind3, _, data3 = await run.start("6.0", box_job, story.state)
+        kind4, _, data4 = await run.start("8.0", remote_builder, story.state)
+        assert os.umask(0o000) == 0o000
+        streams = [Path(d["stream"]) for d in (data1, data2, data3, data4)]
+        await until_true(lambda: all(s.with_suffix(".pid").exists() and "ccu.exit" in s.read_text() for s in streams))
+
+    assert (kind1, kind2, kind3, kind4) == ("run.started", "run.started", "run.started", "run.started")
+    assert stat.S_IMODE(runs.stat().st_mode) == 0o700
+    for s in streams:
+        for path in (s, s.with_suffix(".in"), s.with_suffix(".log"), s.with_suffix(".pid")):
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600, path.name
+
+    # Replaying start after restart when gate exists preserves files, content, and modes.
+    before = streams[0].read_bytes()
+    with permissive_umask():
+        again = await run.start("2.0", local_owner, story.state)
+    assert again == (
+        "run.started",
+        "run-2",
+        {"stream": str(streams[0]), "pid": data1["pid"], "host": "local", "read": 0},
+    )
+    assert streams[0].read_bytes() == before
+    assert stat.S_IMODE(streams[0].stat().st_mode) == 0o600
+
+
+async def test_stream_append_restart_reattach_and_closed_preserve_existing_files_and_modes(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = run.HOME / "runs"
+    runs.mkdir()
+    stream, gate = runs / "10.0.jsonl", runs / "10.0.pid"
+    err = stream.with_suffix(".log")
+    stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+    err.write_text("prior-err\n")
+    stream.chmod(0o644)
+    err.chmod(0o644)
+    inode = stream.stat().st_ino
+
+    box_stream = runs / "12.0.jsonl"
+    box_head = {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-12-0"}
+    box_stream.write_text(json.dumps(box_head) + "\n")
+    box_stream.chmod(0o644)
+    box_inode = box_stream.stat().st_ino
+
+    replay_stream = runs / "13.0.jsonl"
+    replay_head = {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": "ccu-13-0"}
+    replay_stream.write_text(json.dumps(replay_head) + "\n")
+    replay_stream.chmod(0o644)
+    replay_inode = replay_stream.stat().st_ino
+
+    forbid_chmod_under(monkeypatch, runs)
+
+    with permissive_umask():
+        run.detach(["sh", "-c", "echo appended-line; echo next-err >&2"], stream, b"in-body", gate)
+        await until_true(lambda: gate.exists() and "ccu.exit" in stream.read_text())
+
+    assert stream.stat().st_ino == inode
+    assert stat.S_IMODE(stream.stat().st_mode) == 0o644
+    assert stat.S_IMODE(err.stat().st_mode) == 0o644
+    assert stat.S_IMODE(stream.with_suffix(".in").stat().st_mode) == 0o600
+    assert stat.S_IMODE(gate.stat().st_mode) == 0o600
+    lines = stream.read_text().splitlines()
+    assert json.loads(lines[0]) == {"type": "ccu.start", "host": "local"}
+    assert "appended-line" in lines
+    assert err.read_text() == "prior-err\nnext-err\n"
+
+    # closed() appends to existing 0644 stream without chmod, and creates missing stream at 0600.
+    with permissive_umask():
+        run.closed(stream, "run-10", None, why="stopped")
+        fresh_closed = runs / "11.0.jsonl"
+        run.closed(fresh_closed, "run-11", None, why="stopped")
+    assert stat.S_IMODE(stream.stat().st_mode) == 0o644
+    assert stream.read_text().count("ccu.exit") == 2
+    assert stat.S_IMODE(fresh_closed.stat().st_mode) == 0o600
+
+    # BoxHost.missing reattach appends to existing 0644 stream and creates .attach.pid at 0600.
+    monkeypatch.setenv("FAKE_RECORDED", '[{"name": "w-1"}]')
+    monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
+    r_box = Run(id="run-12", wait=Wait(deadline=1.0), role="builder", about="task-12", stream=str(box_stream))
+    info = run.inspect_stream(box_stream)
+    attach_gate = runs / "12.0.attach.pid"
+    with permissive_umask():
+        kind, _, data = await run.BOX_HOST.missing(r_box, box_stream, info, "12.1", None, State().put(r_box))
+        await until_true(lambda: attach_gate.exists() and "ccu.exit" in box_stream.read_text())
+    assert kind == "run.alive" and data["pid"] > 0
+    assert box_stream.stat().st_ino == box_inode
+    assert stat.S_IMODE(box_stream.stat().st_mode) == 0o644
+    assert stat.S_IMODE(attach_gate.stat().st_mode) == 0o600
+    assert stat.S_IMODE(box_stream.with_suffix(".in").stat().st_mode) == 0o600
+    assert stat.S_IMODE(box_stream.with_suffix(".log").stat().st_mode) == 0o600
+    assert json.loads(box_stream.read_text().splitlines()[0]) == box_head
+
+    # Replayed remote start with existing 0644 header and no gate keeps inode/mode and creates sidecars at 0600.
+    story = routed()
+    story("task", "ask-1", brief="build it")
+    effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
+    with permissive_umask():
+        rk, _, rdata = await run.start("13.0", effect, story.state)
+        await until_true(lambda: replay_stream.with_suffix(".pid").exists() and "ccu.exit" in replay_stream.read_text())
+    assert rk == "run.started" and rdata["host"] == "m-1"
+    assert replay_stream.stat().st_ino == replay_inode
+    assert stat.S_IMODE(replay_stream.stat().st_mode) == 0o644
+    for sidecar in (
+        replay_stream.with_suffix(".in"),
+        replay_stream.with_suffix(".log"),
+        replay_stream.with_suffix(".pid"),
+    ):
+        assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600, sidecar.name

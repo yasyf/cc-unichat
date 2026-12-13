@@ -21,6 +21,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, suppress
 from dataclasses import asdict
 from datetime import datetime
+from functools import partial
 from itertools import groupby
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -53,6 +54,7 @@ ROW_FIELDS = tuple("id kind role status outcome title words supersedes head read
 PLUGIN = Path(__file__).with_name("plugin")
 MAC_GIT, GUARD_TIMEOUT = "/usr/bin/git", 10.0
 GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
+PRIVATE = partial(os.open, mode=0o600)
 Spool = tuple[dict[str, Any], int, Any, Any, str | None, dict[Any, tuple[float, dict[str, int]]], int, str | None]
 
 
@@ -666,6 +668,11 @@ async def claim_box(step: str, **extra: Any) -> dict[str, Any]:
     return {"type": "ccu.start", **extra, "host": c["machine"], "workspace": c["workspace"], "step": step}
 
 
+def write_private(path: Path, data: str | bytes, mode: str = "w") -> None:
+    with open(path, mode, opener=PRIVATE) as out:
+        out.write(data)
+
+
 def detach(
     argv: list[str],
     stream: Path,
@@ -677,7 +684,7 @@ def detach(
 ) -> int:
     if gate.exists():
         return int(gate.read_text())
-    claim = 'set -C; { echo $$ > "$0"; } 2> /dev/null || exit 0; set +C'
+    claim = '(umask 077; set -C; echo $$ > "$0") 2> /dev/null || exit 0'
     tidy = "cd /; " * bool(trees) + "".join(
         f"git -C {shlex.quote(str(t))} worktree remove --force {shlex.quote(str(t))}; " for t in trees
     )
@@ -696,9 +703,9 @@ def detach(
         f"{claim}; ccu_h=''; {pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; tidy; exit 143' TERM; "
         f"\"$@\"; rc=$?; trap '' TERM; {post}tidy >&2; printf '{EXIT}%s%s}}\\n' \"$rc\" \"$ccu_h\""
     )
-    fed = stream.with_suffix(".in")
-    fed.write_bytes(stdin)
-    with fed.open("rb") as feed, stream.open("ab") as out, stream.with_suffix(".log").open("ab") as log:
+    fed, err = stream.with_suffix(".in"), stream.with_suffix(".log")
+    write_private(fed, stdin, "wb")
+    with fed.open("rb") as feed, open(stream, "ab", opener=PRIVATE) as out, open(err, "ab", opener=PRIVATE) as log:
         argv, cwd = ["sh", "-c", script, str(gate), *argv], trees[0] if trees else stream.parent
         return subprocess.Popen(argv, stdin=feed, stdout=out, stderr=log, env=env, cwd=cwd, start_new_session=True).pid
 
@@ -732,13 +739,13 @@ async def start_job(
                     raise RuntimeError(NO_CLONE.format(task.repo))
                 trees = [await checkout(id, clone, task.repo, ref)]
             if not gate.exists():
-                stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+                write_private(stream, json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
             pid = detach([sys.executable, "-c", JOB_PY, cmd, *(["check"] * check)], stream, stdin, gate, env, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
         prep = box_script(None, ref=ref, repo=task.repo) if check else ""
         head = head or await claim_box(step, driver=BOX)
         if not gate.exists():
-            stream.write_text(json.dumps(head) + "\n")
+            write_private(stream, json.dumps(head) + "\n")
             await keyed(head["host"], scope(head))
         step_cmd = remote("step", "--id", head["step"], *(["--stdin"] * check), head["host"])
         args = [cmd, "check", *([prep] if prep else [])] if check else [box_script(cmd, ref=ref, repo=task.repo)]
@@ -762,7 +769,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         return "run.ended", data["run"], extra
     if not gate.exists() and not head.get("agent_id") and spend.stopped(state, cur, time.time()):
         return "run.held", data["run"], dict(data)
-    stream.parent.mkdir(parents=True, exist_ok=True)
+    stream.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if data["role"] == JOB:
         return await start_job(id, data, state, stream, gate, head)
     profile, read = PROFILES["role"][data["role"]], len(state[data["run"]].inbox)
@@ -815,7 +822,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     aid, rid, url = res["agent"]["id"], res["run"]["id"], res["agent"].get("url")
                 head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:{aid}", "agent_id": aid}
                 head |= {"run_id": rid, "url": url, "model": profile["model"]} | ({"env": env} if env else {})
-                stream.write_text(json.dumps(head) + "\n")
+                write_private(stream, json.dumps(head) + "\n")
             started = {"stream": str(stream), "pid": None, "host": head["host"], "model": head["model"], "read": read}
             return "run.started", data["run"], started
         sprite, step = profile["host"] == "remote", "ccu-" + id.replace(".", "-")
@@ -856,7 +863,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         elif not had_head:
             head = await claim_box(step)
         if not gate.exists():
-            stream.write_text(json.dumps(head) + "\n")
+            write_private(stream, json.dumps(head) + "\n")
         if sprite:
             await keyed(head["host"])
             if not gate.exists() and not head.get("kept"):
@@ -1110,8 +1117,7 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
     rec = {"type": "result", "subtype": "success" if code == 0 else "error", "is_error": code != 0}
     rec |= {"result": res or why} | await cursor_paid(client, head, rid)
     exit_line = json.dumps({"type": "ccu.exit", "code": code, "why": why}) if why else EXIT + f"{json.dumps(code)}}}"
-    with path.open("a") as out:
-        out.write(json.dumps(rec) + "\n" + exit_line + "\n")
+    write_private(path, json.dumps(rec) + "\n" + exit_line + "\n", "a")
     return "run.ended", run.id, ending(rec, code, path.stat().st_size, why)
 
 
@@ -1318,8 +1324,7 @@ class CursorHost(Host):
                             if eid and eid == last_id:
                                 continue
                             entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
-                            with stream.open("a") as out:
-                                out.write(json.dumps(entry) + "\n")
+                            write_private(stream, json.dumps(entry) + "\n", "a")
                             saw, prog, last_id = True, summary(entry) or prog, eid or last_id
                             if kind == "done":
                                 break
@@ -1493,8 +1498,7 @@ async def ours(pid: int | None, stream: Path) -> bool:
 
 def closed(stream: Path, run: str, result: dict[str, Any] | None, *, why: str | None = None) -> Outcome:
     line = json.dumps({"type": "ccu.exit", "code": None, "why": why}) if why else EXIT + "null}"
-    with stream.open("a") as out:
-        out.write(line + "\n")
+    write_private(stream, line + "\n", "a")
     return "run.ended", run, ending(result, None, stream.stat().st_size, why)
 
 
