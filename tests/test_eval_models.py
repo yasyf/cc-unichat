@@ -127,7 +127,7 @@ def test_eval_models_and_pricing_cover_astra_63_both_tiers_and_retain_62() -> No
     assert (configs["fable-xhigh"].model, configs["fable-xhigh"].effort) == ("fable", "xhigh")
     assert (configs["carbon-xhigh"].model, configs["carbon-xhigh"].effort) == ("gemini-4-carbon", "high")
 
-    owner_prompt = ev.RolePrompt("", "", "", dict(PROFILES["role"]["owner"]), {}, {})
+    owner_prompt = ev.RolePrompt("", "", dict(PROFILES["role"]["owner"]), {}, {})
     shipped = ev.effective_config(configs["shipped"], owner_prompt)
     assert (shipped.cli, shipped.model, shipped.effort) == ("codex", "gpt-6.3-astra", "medium")
 

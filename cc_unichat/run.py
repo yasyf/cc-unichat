@@ -297,9 +297,6 @@ def command(
     lead = f"{lead}\n\n<usage>\n{usage() if role == 'owner' else usage(*verbs)}\n</usage>"
     rules = "\n\n".join([lead, *filter(None, (*(r.rules() for r in REPOS.values()), project_rules))])
     if codex.is_codex(picked := profile["model"]):
-        if profile.get("plugin"):
-            skills = "\n\n".join(p.read_text().strip() for p in sorted((PLUGIN / "skills").glob("*/SKILL.md")))
-            rules = f"{rules}\n\n{skills}" if skills else rules
         inst = codex.instructions_file(p) if (p := profile.get("instructions")) else None
         mcp = [f"mcp_servers.{n}={codex.mcp_server(s)}" for n, s in profile.get("mcp", {}).items()]
         cfg = [*profile.get("codex_config", ()), *mcp]
@@ -312,7 +309,7 @@ def command(
     argv += ["--strict-mcp-config"] if profile.get("strict_mcp", True) else []
     if (role != "owner" or root) and (advisor := (model if model and role == "owner" else profile.get("advisor"))):
         argv += ["--advisor", advisor]
-    argv += ["--plugin-dir", str(PLUGIN)] if profile.get("plugin") else []
+    argv += ["--plugin-dir", str(PLUGIN)] if profile.get("plugin") and role != "owner" else []
     argv += ["--settings", json.dumps(session["settings"] | extra), *profile.get("args", ())]
     argv += ["--mcp-config", json.dumps({"mcpServers": profile.get("mcp", {})}), *(("--resume", resume) * bool(resume))]
     return [*session["prelude"], str(len(lead := rules.encode())), *argv], lead

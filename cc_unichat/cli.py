@@ -21,7 +21,7 @@ from typing import IO, Any
 import click
 import httpx
 
-from . import cci, changes, config, context, hosts, intake, pages, spend, web, webhook
+from . import cci, changes, config, context, drive, hosts, intake, pages, spend, web, webhook
 from .daemon import Daemon
 from .doc import Doc, check_options
 from .effects import EXECUTORS, HOME
@@ -103,7 +103,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 def usage(*verbs: str) -> str:
     named = verbs or (
         *"say curate decide task job schedule stop stop-lane lane ask deliverable ask-parent forward-to-parent".split(),
-        *"reply show log ruling page check spend problem tell".split(),
+        *"reply change show log ruling page check spend problem tell".split(),
         *"context put|drive check|drive start|drive revise|drive stop".split("|"),
     )
     lines = []
@@ -470,7 +470,7 @@ def forward_to_parent(id: str, comment: str, done: bool) -> None:
 @click.option("--past-queue", help="Ask to merge past the merge queue at its head: why it cannot wait.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def change(pr: str, **kw: Any) -> None:
-    """Report a PR as owner/repo#number: the one a builder opened, or what changed about it."""
+    """Report a PR as owner/repo#number: open, hold (--hold WHY) or mark an exact head ready (--head SHA --ready)."""
     why, ready, stored = kw.pop("why"), kw.pop("ready"), kw.pop("stored")
     if not changes.CHANGE_ID.fullmatch(pr := changes.change_id(pr)):
         raise click.BadParameter(changes.PR_HINT, param_hint="PR")
@@ -529,11 +529,11 @@ def ruling(scope: str, words: str, **kw: Any) -> None:
 @click.argument("doc", type=lambda v: check_doc("page", v))
 @click.option("--page", help="A page that exists to revise in place, or page-<lane> for a lane's page.")
 def page(about: str, doc: Any, page: str | None) -> None:
-    """Draw a page from cc-ui blocks: DOC is {"title", "summary", "glance", "blocks"} with compare, before_after,
-    diagram, chart, risk, custom, and live blocks (tasks, cards, progress/steps, scope).
+    """Draw page DOC {"title", "summary", "glance": {"tone": plain|good|warn|bad, "status", "next"}, "blocks"}; a tasks
+    or cards block takes "items" or "scope" ask:<ask id>|lane:<lane>|priority:<name>|all.
 
-    Blocks fold with "fold": true; live blocks bind by "scope", "items", or "steps"; {"kind": "cost"} tracks spend;
-    custom takes sandboxed html, css and code. Validate offline with `ccu check page DOC`; publishing is not a preview.
+    Blocks are compare, before_after, diagram, chart, risk, custom (sandboxed html, css and code), {"kind": "cost"} and
+    live ones (tasks, cards, progress, steps); "fold": true folds one. `ccu check page DOC` validates, unpublished.
     """
     send("page", about, **doc, **({"page": page} if page else {}))
 
@@ -573,13 +573,15 @@ def drive_command(name: str, help_text: str) -> click.Command:
         else:
             send(kind, target, **data)
 
-    return click.Command(name, callback=callback, params=params, help=help_text)
+    names = ("kind or item", "kind_fields"), ("item", "item_base"), ("criterion", "criterion"), ("check", "check")
+    fields = "; ".join(f"{n}: {', '.join(drive.SCHEMA['$defs'][d]['properties'])}" for n, d in names)
+    return click.Command(name, callback=callback, params=params, help=f"{help_text}\n\nFields of a {fields}.")
 
 
 for spec in (
     ("check", "Dry-run drive start for DEFINITION (JSON file or `-`) against TARGET with no side effects."),
-    ("start", "Compile DEFINITION (JSON file or `-`) on the daemon and atomically dispatch its tasks on TARGET."),
-    ("revise", "Apply partial drive revision SPEC (JSON file or `-`) to TARGET without disturbing active work."),
+    ("start", "Compile DEFINITION {deliverable, kinds, items, limits} (JSON file or `-`) and dispatch it on TARGET."),
+    ("revise", "Patch TARGET's drive with SPEC {items, kinds, drop, limits, deliverable} (JSON file or `-`) at once."),
 ):
     drive_group.add_command(drive_command(*spec))
 drive_group.add_command(stop_lane, name="stop")

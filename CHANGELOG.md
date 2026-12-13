@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every run enables the captain-hook plugin, and a run on this Mac loads only the `cc-notes` hook pack plus, in a role that loads the `ccu` plugin, ccu's own pack (`CAPT_HOOK_PACKS`, from `[session]` `packs`), so a coordinator's `ccu steer`, `ask`, `decide` or `task` shows the owner's closest recorded answers first, without the target repo's guards or capt-hook's builtin nudges.
 - Local runs set `HOOKS_CCN_REPOS` to every configured `[repos]` clone, `os.pathsep`-separated, and `HOOKS_CCN_LEDGER_NOTE=off`, so cc-notes' relay hook finds the owner's answers from a run outside any repo, and a run spends no call on cc-notes' SessionStart ledger note.
 
+### Changed
+- The coordinator's prompt (`roles/owner.md`) is rewritten for the drive runtime: it designs the graph (kinds, criteria, checks, verifiers, one worker per item, card drafts as items), reshapes it with `ccu drive revise`, and reports what it observed. A coordinator is given no plugin skill on either CLI, and the `ccu:coordinate` and `ccu:research-drive` skills are gone, their still-true parts folded into the prompt. `ccu change` is in its command list, `ccu page` states the document shape its validator demands, and the `ccu drive` commands list every definition field.
+
 ### Fixed
 - An open PR with no event for an hour is re-read hourly for as long as it stays open, and wakes its lane once only when it was reported ready; a PR held with `--hold` while another task rebuilds it no longer wakes the lane, tallies `change.idle` after a second quiet hour, or waits on the owner with nothing shown to the owner.
 - A `--hold` binds while the run that set it is live; once that run has ended, its lane's coordinator or the operator lifts it with `--head SHA --ready` at the current tracked head, and stale, missing-head, or unauthorized `--ready` reports are refused instead of mutating or clearing the hold.
