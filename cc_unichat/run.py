@@ -1203,7 +1203,7 @@ async def kept(state: State, about: str) -> dict[str, Any] | None:
     or, once that step ended unfinished, its session to resume on the same box."""
     ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
     last = max(ended, key=lambda r: r.finished, default=None)
-    if not (last and last.outcome == "lost" and last.host and last.stream):
+    if not (last and last.outcome == "lost" and last.host and last.stream and last.released is not True):
         return None
     with suppress(Exception):
         if not any(w.get("name") == last.workspace for w in await box_workspaces()):
@@ -1309,7 +1309,7 @@ class BoxHost(Host):
 
     async def release(self, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any]:
         workspace = head.get("workspace")
-        shared = bool(workspace and any(r.workspace == workspace for r in state.live(Run)))
+        shared = reduce.workspace_held(state, workspace)
         if workspace and not shared:
             try:
                 await output(*remote("destroy", workspace))
