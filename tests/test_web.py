@@ -3665,6 +3665,439 @@ async def test_api_steps_and_item_redact_tokens_and_query_secrets(tmp_path: Path
             task.cancel()
 
 
+def test_redact_masks_authorization_headers_and_preserves_safe_text() -> None:
+    cases: list[tuple[str, list[str], list[str], bool]] = [
+        ("Authorization: Basic dXNlcjpwYXNz", ["dXNlcjpwYXNz", "Basic"], ["Authorization: …"], False),
+        ("Authorization: basic dXNlcjpwYXNz", ["dXNlcjpwYXNz", "basic"], ["Authorization: …"], False),
+        ("authorization: BASIC dXNlcjpwYXNz==", ["dXNlcjpwYXNz", "BASIC"], ["authorization: …"], False),
+        ("AuThOrIzAtIoN:   BeArEr   SYNTH.JWT.SIG", ["SYNTH.JWT.SIG", "BeArEr"], ["AuThOrIzAtIoN:   …"], False),
+        ("Authorization:\tBasic\tdXNlcjpwYXNz", ["dXNlcjpwYXNz"], ["Authorization:\t…"], False),
+        ("Authorization:Basic dXNlcjpwYXNz", ["dXNlcjpwYXNz"], ["Authorization:…"], False),
+        ("Authorization : Bearer SYNTH_BEARER_01", ["SYNTH_BEARER_01"], ["Authorization : …"], False),
+        ("Authorization: Basic YTpi", ["YTpi"], ["Authorization: …"], False),
+        ("Proxy-Authorization: Basic dXNlcjpwYXNz", ["dXNlcjpwYXNz"], ["Proxy-Authorization: …"], False),
+        (
+            'Authorization: Digest username="synth", response="SYNTH_DIGEST"\nHost: example.com',
+            ["SYNTH_DIGEST"],
+            ["Authorization: …\nHost: example.com"],
+            False,
+        ),
+        (
+            "Authorization: AWS4-HMAC-SHA256 Credential=SYNTH_KEY/2026, Signature=SYNTH_SIG\nHost: s3",
+            ["SYNTH_KEY", "SYNTH_SIG"],
+            ["Authorization: …\nHost: s3"],
+            False,
+        ),
+        (
+            "Authorization: SYNTH_RAW_SECRET\nAccept: */*",
+            ["SYNTH_RAW_SECRET"],
+            ["Authorization: …\nAccept: */*"],
+            False,
+        ),
+        (
+            "Authorization: Basic SYNTH_ONE, Bearer SYNTH_TWO\nAccept: */*",
+            ["SYNTH_ONE", "SYNTH_TWO"],
+            ["Accept: */*"],
+            False,
+        ),
+        ("Authorization:\n  Basic dXNlcjpwYXNz\nHost: example.com", ["dXNlcjpwYXNz"], ["Host: example.com"], False),
+        (
+            "Authorization: Basic SYNTH_L1\r\n  SYNTH_L2\r\nHost: example.com",
+            ["SYNTH_L1", "SYNTH_L2"],
+            ["Host: example.com"],
+            False,
+        ),
+        ("Authorization:\nHost: example.com", [], ["Authorization:\nHost: example.com"], False),
+        (
+            "  Authorization: Basic SYNTH_IND\n  Accept: application/json",
+            ["SYNTH_IND"],
+            ["  Authorization: …\n  Accept: application/json"],
+            False,
+        ),
+        (
+            "headers:\n  Authorization:\n    - Basic SYNTH_Y1\n    - Bearer SYNTH_Y2\n  Accept: */*",
+            ["SYNTH_Y1", "SYNTH_Y2"],
+            ["  Accept: */*"],
+            False,
+        ),
+        (
+            'Authorization: [\n  "Basic SYNTH_ML1",\n  "Bearer SYNTH_ML2"\n]\nAccept: */*',
+            ["SYNTH_ML1", "SYNTH_ML2"],
+            ["Accept: */*"],
+            False,
+        ),
+        (
+            '"Authorization": Basic dXNlcjpwYXNz\n"Accept": */*',
+            ["dXNlcjpwYXNz"],
+            ['"Authorization": …\n"Accept": */*'],
+            False,
+        ),
+        (
+            "http.https://example.com/.extraheader=AUTHORIZATION: basic dXNlcjpwYXNz\nuser.name=Synth",
+            ["dXNlcjpwYXNz"],
+            ["user.name=Synth"],
+            False,
+        ),
+        (
+            'curl -H "Authorization: Bearer SYNTH_CURL_1" https://api.example.com/v1',
+            ["SYNTH_CURL_1"],
+            ['curl -H "Authorization: …" https://api.example.com/v1'],
+            False,
+        ),
+        (
+            "curl -H 'Authorization: Basic dXNlcjpwYXNz==' -H 'Accept: */*' https://api.example.com",
+            ["dXNlcjpwYXNz"],
+            ["curl -H 'Authorization: …' -H 'Accept: */*' https://api.example.com"],
+            False,
+        ),
+        (
+            r'curl -H "Authorization: Digest username=\"u\", response=\"SYNTH_D2\"" https://example.com',
+            ["SYNTH_D2"],
+            ['curl -H "Authorization: …" https://example.com'],
+            False,
+        ),
+        (
+            'git -c http.extraheader="AUTHORIZATION: basic dXNlcjpwYXNz" fetch origin',
+            ["dXNlcjpwYXNz"],
+            ['git -c http.extraheader="AUTHORIZATION: …" fetch origin'],
+            False,
+        ),
+        (
+            'echo "users\' list" && curl -H "Authorization: Basic SYNTH_P1" https://example.com',
+            ["SYNTH_P1"],
+            ["https://example.com"],
+            False,
+        ),
+        (
+            'curl -H "Authorization: Bearer SYNTH_A" -H "X-Trace: ok" -H "Proxy-Authorization: Basic SYNTH_B" https://ex',
+            ["SYNTH_A", "SYNTH_B"],
+            ["X-Trace: ok", "https://ex"],
+            False,
+        ),
+        (
+            '{"Authorization": "Basic dXNlcjpwYXNz", "Accept": "*/*"}',
+            ["dXNlcjpwYXNz"],
+            ['{"Authorization": "…", "Accept": "*/*"}'],
+            True,
+        ),
+        (
+            "{'authorization': 'Bearer SYNTH_PY1', 'accept': '*/*'}",
+            ["SYNTH_PY1"],
+            ["{'authorization': '…', 'accept': '*/*'}"],
+            False,
+        ),
+        (
+            "{b'Authorization': b'Basic SYNTH_B1', b'Accept': b'*/*'}",
+            ["SYNTH_B1"],
+            ["{b'Authorization': b'…', b'Accept': b'*/*'}"],
+            False,
+        ),
+        (
+            '{"Authorization": ["Basic SYNTH_M1", "Bearer SYNTH_M2"], "Accept": ["*/*"]}',
+            ["SYNTH_M1", "SYNTH_M2"],
+            ['{"Authorization": ["…", "…"], "Accept": ["*/*"]}'],
+            True,
+        ),
+        (
+            '{"name": "Authorization", "value": "Basic SYNTH_HF"}',
+            ["SYNTH_HF"],
+            ['{"name": "Authorization", "value": "…"}'],
+            True,
+        ),
+        (
+            '{"value": "Basic SYNTH_HR", "name": "Authorization"}',
+            ["SYNTH_HR"],
+            ['{"value": "…", "name": "Authorization"}'],
+            True,
+        ),
+        (
+            '{"value": "Bearer SYNTH_HE", "meta": {"value": "keep_nested"}, "name": "Proxy-Authorization"}',
+            ["SYNTH_HE"],
+            ['"value": "…"', '"value": "keep_nested"'],
+            True,
+        ),
+        (
+            '{"value": ["Basic SYNTH_HM1", "Bearer SYNTH_HM2"], "name": "Authorization"}',
+            ["SYNTH_HM1", "SYNTH_HM2"],
+            ['{"value": ["…", "…"], "name": "Authorization"}'],
+            True,
+        ),
+        (
+            '[{"name": "Accept", "value": "application/json"}, '
+            '{"value": "Basic SYNTH_HL", "name": "Authorization"}, {"value": "keep", "name": "X-Other"}]',
+            ["SYNTH_HL"],
+            ['"value": "application/json"', '"value": "…"', '"value": "keep"'],
+            True,
+        ),
+        (
+            '{"value": "Basic SYNTH}BRACE", "name": "Authorization"}',
+            ["SYNTH}BRACE"],
+            ['{"value": "…", "name": "Authorization"}'],
+            True,
+        ),
+        (
+            '[["Accept", "*/*"], ["Authorization", "Basic SYNTH_PR"], ["X", "ok"]]',
+            ["SYNTH_PR"],
+            ['[["Accept", "*/*"], ["Authorization", "…"], ["X", "ok"]]'],
+            True,
+        ),
+        (
+            "[(b'host', b'example.com'), (b'proxy-authorization', b'Bearer SYNTH_BP')]",
+            ["SYNTH_BP"],
+            ["[(b'host', b'example.com'), (b'proxy-authorization', b'…')]"],
+            False,
+        ),
+        (
+            json.dumps({"msg": json.dumps({"value": "Basic SYNTH_EH", "name": "Authorization"})}),
+            ["SYNTH_EH"],
+            ["Authorization"],
+            True,
+        ),
+        (
+            json.dumps({"cmd": "sh -c 'curl -H \"Authorization: Basic SYNTH_EC\" https://example.com'"}),
+            ["SYNTH_EC"],
+            ["https://example.com"],
+            True,
+        ),
+        (
+            json.dumps({"raw": "Host: example.com\n  Authorization: Basic SYNTH_EM\n  Accept: */*"}),
+            ["SYNTH_EM"],
+            ["Host: example.com", "Accept: */*"],
+            True,
+        ),
+        ('{"Authorization": "Basic SYNTH_TRUNC', ["SYNTH_TRUNC"], ['{"Authorization": "…'], False),
+        ('{"Authorization": ["Basic SYNTH_T1", "Bearer SYNTH_T2', ["SYNTH_T1", "SYNTH_T2"], ['["…", "…'], False),
+        (
+            '{"msg": "{\\"Authorization\\": \\"Basic SYNTH_TE"}',
+            ["SYNTH_TE"],
+            ['{"msg": "{\\"Authorization\\": \\"…"}'],
+            True,
+        ),
+        (
+            '{"cmd": "curl -H \'Authorization: Basic SYNTH_TS"}',
+            ["SYNTH_TS"],
+            ['{"cmd": "curl -H \'Authorization: …"}'],
+            True,
+        ),
+        (
+            "map[Accept:[*/*] Authorization:[Basic SYNTH_GO] User-Agent:[Go]]",
+            ["SYNTH_GO"],
+            ["map[Accept:[*/*] Authorization:[…] User-Agent:[Go]]"],
+            False,
+        ),
+        (
+            "{Authorization: 'Basic SYNTH_JS', Accept: '*/*'}",
+            ["SYNTH_JS"],
+            ["{Authorization: '…', Accept: '*/*'}"],
+            False,
+        ),
+        (
+            "https://example.com/cb?authorization=Bearer%20SYNTH_Q1&next=ok",
+            ["SYNTH_Q1"],
+            ["https://example.com/cb?authorization=…&next=ok"],
+            False,
+        ),
+        (
+            'authorization=Bearer%20SYNTH_EQ1&scope=read authorization="Basic SYNTH_EQ2" ok=1',
+            ["SYNTH_EQ1", "SYNTH_EQ2"],
+            ["authorization=…&scope=read", 'authorization="…" ok=1'],
+            False,
+        ),
+        (
+            "Basic auth is disabled; Bearer tokens expire; Authorization failed; "
+            "Reauthorization: ok; X-Authorization-Mode: strict; authorization=true",
+            [],
+            [
+                "Basic auth is disabled; Bearer tokens expire; Authorization failed; "
+                "Reauthorization: ok; X-Authorization-Mode: strict; authorization=true"
+            ],
+            False,
+        ),
+        (
+            '{"authorization_endpoint": "https://example.com/auth", "Authorization": null, '
+            '"safe": "task-123456789012345 sk-123456789"}',
+            [],
+            [
+                '{"authorization_endpoint": "https://example.com/auth", "Authorization": null, '
+                '"safe": "task-123456789012345 sk-123456789"}'
+            ],
+            True,
+        ),
+    ]
+    for raw, forbidden, expected, valid_json in cases:
+        out = web.redact(raw)
+        for secret in forbidden:
+            assert secret not in out, f"{secret!r} leaked in {out!r} from {raw!r}"
+        for keep in expected:
+            assert keep in out, f"{keep!r} missing in {out!r} from {raw!r}"
+        if valid_json:
+            json.loads(out)
+
+
+@pytest.mark.anyio
+async def test_steps_item_history_and_run_row_redact_authorization_headers_offline(tmp_path: Path) -> None:
+    stream = tmp_path / "run-2.jsonl"
+    long_bearer = "SYNTH_LONG_BEARER_" + "X" * 140
+    mcp_payload = json.dumps(
+        {
+            "headers": {
+                "Authorization": ["Basic dXNlcjpwYXNz", "Bearer SYNTH_ARR_TOK"],
+                "Accept": ["application/json"],
+            },
+            "har": [
+                {"name": "Accept", "value": "application/json"},
+                {"value": "Basic SYNTH_REV_HAR", "name": "Authorization"},
+                {"value": "Bearer SYNTH_PROXY_HAR", "name": "Proxy-Authorization"},
+            ],
+            "note": "Basic auth docs remain visible; Authorization required",
+            "download_url": "https://raw.githubusercontent.com/o/r/main/f.md?token=SYNTH_QTOK&ref=main",
+            "tok": "ghp_1234567890abcdef",
+        }
+    )
+    stream.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "ccu.start", "host": "local"}),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "t1",
+                                    "name": "Bash",
+                                    "input": {
+                                        "command": f'curl -H "Authorization: Bearer {long_bearer}" https://api.example.com/v1',
+                                        "description": "Fetch with Authorization: basic dXNlcjpwYXNz",
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "t1",
+                                    "content": (
+                                        "http.https://example.com/.extraheader=AUTHORIZATION: basic dXNlcjpwYXNz\n"
+                                        "AuThOrIzAtIoN:   BeArEr   SYNTH_MIXED_TOK\n"
+                                        "Host: api.example.com"
+                                    ),
+                                }
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "cursor.tool_call",
+                        "callId": "m1",
+                        "name": "mcp",
+                        "args": {
+                            "serverIdentifier": "demo",
+                            "toolName": "inspect",
+                            "args": {"path": "headers.json"},
+                        },
+                        "result": {"success": {"text": mcp_payload}},
+                    }
+                ),
+            ]
+        )
+        + "\n"
+    )
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "check headers"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", "ask-1", {"brief": "inspect headers", "role": "builder"})
+    run_id = f"run-{daemon.state.seq}"
+    daemon.submit("run.started", run_id, {"host": "local", "stream": str(stream), "pid": 1})
+    daemon.submit(
+        "run.alive", run_id, {"progress": 'Bash curl -H "Authorization: Basic dXNlcjpwYXNz" https://example.com'}
+    )
+
+    class BufWriter:
+        def __init__(self) -> None:
+            self.buf = bytearray()
+
+        def write(self, data: bytes) -> None:
+            self.buf.extend(data)
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    async def handle_get(path: str, token: str | None = None) -> tuple[bytes, bytes]:
+        reader, writer = asyncio.StreamReader(), BufWriter()
+        hdr = "" if token is None else f"X-Ccu-Token: {token}\r\n"
+        reader.feed_data(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:41330\r\n{hdr}\r\n".encode())
+        reader.feed_eof()
+        await channel.handle(reader, writer, True)  # type: ignore[arg-type]
+        head, _, body = bytes(writer.buf).partition(b"\r\n\r\n")
+        return head.split(b"\r\n")[0], body
+
+    channel = web.Web(daemon)
+    try:
+        live_run = next(r for r in web.project(daemon.state, 1.0)["runs"] if r["id"] == run_id)
+        assert "dXNlcjpwYXNz" not in (live_run["progress"] or "")
+        assert "https://example.com" in (live_run["progress"] or "")
+
+        daemon.submit("run.ended", run_id, {"outcome": "failed", "result": "Authorization: basic dXNlcjpwYXNz"})
+
+        assert (await handle_get(f"/api/run/{run_id}/steps", None))[0] == b"HTTP/1.1 403 Forbidden"
+        status, body = await handle_get(f"/api/run/{run_id}/steps?after=0", channel.token)
+        assert status == b"HTTP/1.1 200 OK"
+        raw_text = body.decode()
+        for leaked in (
+            "dXNlcjpwYXNz",
+            "SYNTH_LONG_BEARER_",
+            "SYNTH_MIXED_TOK",
+            "SYNTH_ARR_TOK",
+            "SYNTH_REV_HAR",
+            "SYNTH_PROXY_HAR",
+            "SYNTH_QTOK",
+            "ghp_1234567890abcdef",
+        ):
+            assert leaked not in raw_text
+
+        payload = json.loads(body)
+        bash_step, mcp_step = payload["steps"][0], payload["steps"][1]
+        assert "https://api.example.com/v1" in bash_step["input"]
+        assert "Host: api.example.com" in bash_step["output"]
+        inner = json.loads(mcp_step["output"])
+        assert inner["headers"] == {"Authorization": ["…", "…"], "Accept": ["application/json"]}
+        assert inner["har"] == [
+            {"name": "Accept", "value": "application/json"},
+            {"value": "…", "name": "Authorization"},
+            {"value": "…", "name": "Proxy-Authorization"},
+        ]
+        assert inner["note"] == "Basic auth docs remain visible; Authorization required"
+        assert inner["download_url"] == "https://raw.githubusercontent.com/o/r/main/f.md?token=…&ref=main"
+        assert inner["tok"] == "…"
+
+        item_status, item_body = await handle_get(f"/api/item/{run_id}", channel.token)
+        assert item_status == b"HTTP/1.1 200 OK"
+        assert "dXNlcjpwYXNz" not in item_body.decode()
+
+        hist_status, hist_body = await handle_get("/history")
+        assert hist_status == b"HTTP/1.1 200 OK"
+        assert "dXNlcjpwYXNz" not in hist_body.decode()
+        ended = next(m for m in json.loads(hist_body)["history"] if m["subject"] == run_id)
+        assert ended["reason"] == "failed: Authorization: …"
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+
 def test_site_failure_reasons_name_the_failing_line_and_drop_bare_status() -> None:
     site = (web.SITE / "app.js").read_text()
 
@@ -4855,7 +5288,7 @@ def test_site_post_titles_and_progress_word_clip() -> None:
             "      ],",
             "    },",
             "    'ask-same': {",
-            '      id: \'ask-same\', title: "A heartbeat tracks the run; it doesn\'t renew a host lease",',
+            "      id: 'ask-same', title: \"A heartbeat tracks the run; it doesn't renew a host lease\",",
             "      status: 'done', open: true, tasks: [], changes: [], decisions: [], on: [],",
             "      posts: [",
             "        { id: 'post-same', at: 1030, doc: {",
@@ -4964,14 +5397,12 @@ def test_site_post_titles_and_progress_word_clip() -> None:
         {"kind": "text", "text": "\nOutro"},
     ]
     assert '<p class="post-title">Started tracing heartbeat and host lease code</p>' in got["askHtml"]
-    assert (
-        got["askHtml"].index('<p class="post-title">Started tracing heartbeat and host lease code</p>')
-        < got["askHtml"].index('data-doc="post-post-old"')
-    )
+    assert got["askHtml"].index('<p class="post-title">Started tracing heartbeat and host lease code</p>') < got[
+        "askHtml"
+    ].index('data-doc="post-post-old"')
     assert '<p class="post-title">Restart claims a fresh host instead</p>' in got["askHtml"]
-    assert (
-        got["askHtml"].index('<p class="post-title">Restart claims a fresh host instead</p>')
-        < got["askHtml"].index('data-doc="thread-post-thread"')
+    assert got["askHtml"].index('<p class="post-title">Restart claims a fresh host instead</p>') < got["askHtml"].index(
+        'data-doc="thread-post-thread"'
     )
     assert "post-title" not in got["sameHtml"] and headline not in got["sameHtml"]
     assert 'data-doc="post-post-same"' in got["sameHtml"]

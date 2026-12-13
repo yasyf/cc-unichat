@@ -42,9 +42,237 @@ STALE = "Not recorded: this card changed since it was drawn. Read it again, then
 FORBIDDEN = "Not recorded: the daemon did not recognize this tab. Reload the page, then answer."
 CUSTOM = "Not recorded: custom frames may not send write actions."
 SECRET = re.compile(
-    r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=)[^&\s\"'\\]+)"
+    r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential|(?:proxy[-_])?authorization)=)"
+    r"[^&\s\"'\\]+)"
     r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
 )
+AUTH_NAMES = frozenset(("authorization", "proxy-authorization", "proxy_authorization"))
+AUTH_KV = re.compile(r'(?i)(?P<q>\\"|["\'])\s*(?:proxy[-_])?authorization\s*(?P=q)\s*:\s*')
+AUTH_HAR = re.compile(
+    r'(?i)[bB]?(?P<q>\\"|["\'])(?:name|key|header)(?P=q)\s*:\s*'
+    r'[bB]?(?P<q2>\\"|["\'])\s*(?:proxy[-_])?authorization\s*:?\s*(?P=q2)'
+)
+AUTH_VAL = re.compile(r'(?i)[bB]?(?P<q>\\"|["\'])value(?P=q)\s*:\s*')
+AUTH_PAIR = re.compile(r'(?i)[\[(]\s*[bB]?(?P<q>\\"|["\'])\s*(?:proxy[-_])?authorization\s*(?P=q)\s*,\s*')
+AUTH_HDR = re.compile(r"(?i)(?:(?<![\w-])|(?<=\\[nrt]))((?:proxy[-_])?authorization[ \t]*:[ \t]*)")
+AUTH_EQ = re.compile(
+    r"(?i)(?:(?<![\w-])|(?<=\\[nrt]))((?:proxy[-_])?authorization[ \t]*=[ \t]*)"
+    r"""(?:(?P<q>["'])[ \t]*(?:basic|bearer)[ \t]+[^"'\\\r\n]*(?P=q)"""
+    r"""|(?:basic|bearer)(?:[ \t]+|%20|\+)[^\s"'\\&,;)]+)"""
+)
+FOLD = re.compile(r"(?:\r?\n|\\r\\n|\\n|\\r)([ \t]+)(?=\S)")
+BARE_SKIP = re.compile(r"(?i)(?:null|none|true|false)(?=$|[\s,}\]])")
+
+
+def _bs(s: str, pos: int, floor: int = 0) -> int:
+    k = pos - 1
+    while k >= floor and s[k] == "\\":
+        k -= 1
+    return pos - 1 - k
+
+
+def _scan_q(s: str, i: int, q: str) -> tuple[int, bool]:
+    j, n, esc = i + len(q), len(s), len(q) - 1
+    while j < n:
+        if s[j] == q[-1]:
+            bs = _bs(s, j, i + len(q))
+            if (bs % 2 == 0) if esc == 0 else (bs % 4 == 1):
+                return j + 1, True
+            if esc == 1 and bs % 2 == 0:
+                return j, False
+        j += 1
+    return n, False
+
+
+def _val_q(s: str, i: int, q: str) -> tuple[int, str] | None:
+    if len(q) == 2:
+        return (i, '\\"') if s.startswith('\\"', i) else None
+    if i + 1 < len(s) and s[i] in "bB" and s[i + 1] in ('"', "'"):
+        return i + 1, s[i + 1]
+    return (i, s[i]) if i < len(s) and s[i] in ('"', "'") else None
+
+
+def _mask_q(s: str, i: int, qi: int, vq: str) -> tuple[int, str]:
+    end, closed = _scan_q(s, qi, vq)
+    inner = s[qi + len(vq) : end - (len(vq) if closed else 0)]
+    return (end, s[i:qi] + (f"{vq}…{vq}" if closed else f"{vq}…")) if inner.strip() else (end, s[i:end])
+
+
+def _redact_val(s: str, i: int, q: str, bare: bool = False) -> tuple[int, str] | None:
+    n = len(s)
+    if v := _val_q(s, i, q):
+        return _mask_q(s, i, *v)
+    if i < n and s[i] in ("[", "("):
+        oc, cc, j, depth, parts = s[i], ("]" if s[i] == "[" else ")"), i + 1, 1, [s[i]]
+        while j < n and depth > 0:
+            if len(q) == 2 and s[j] == '"' and _bs(s, j, i) % 2 == 0:
+                break
+            if v := _val_q(s, j, q):
+                j, rep = _mask_q(s, j, *v)
+                parts.append(rep)
+                continue
+            depth += (s[j] == oc) - (s[j] == cc)
+            parts.append(s[j])
+            j += 1
+        return j, "".join(parts)
+    if bare and i < n and s[i] not in "{},]\r\n" and not BARE_SKIP.match(s, i):
+        j = next((k for k in range(i, n) if s[k] in ",}\r\n"), n)
+        return (j, "…") if s[i:j].strip() else None
+    return None
+
+
+def _patch(s: str, spans: list[tuple[int, int, str]]) -> str:
+    out, cur = [], 0
+    for a, b, rep in sorted(spans):
+        if a >= cur:
+            out.extend((s[cur:a], rep))
+            cur = b
+    return "".join((*out, s[cur:])) if spans else s
+
+
+def _redact_har(s: str) -> str:
+    spans, n = [], len(s)
+    for m in AUTH_HAR.finditer(s):
+        q = m.group("q")
+        if len(q) != len(m.group("q2")):
+            continue
+
+        def is_q(p: int, c: str, ql: int = len(q)) -> bool:
+            return s[p] == c and (_bs(s, p) % 2 == 0 if ql == 1 else _bs(s, p) % 4 == 1)
+
+        i, depth = m.start() - 1, 0
+        while i >= 0:
+            ch = s[i]
+            if (ch in ('"', "'") if len(q) == 1 else ch == '"') and is_q(i, ch):
+                i = next((k for k in range(i - len(q), -1, -1) if is_q(k, ch)), -1) - len(q)
+                continue
+            if ch == "{" and depth == 0:
+                break
+            depth += (ch == "}") - (ch == "{")
+            i -= 1
+        if i < 0:
+            continue
+        j, depth = i + 1, 1
+        while j < n and depth > 0:
+            if len(q) == 2 and s[j] == '"' and _bs(s, j, i) % 2 == 0:
+                break
+            if depth == 1 and (vm := AUTH_VAL.match(s, j)) and len(vm.group("q")) == len(q):
+                if res := _redact_val(s, vm.end(), q):
+                    spans.append((vm.end(), *res))
+                    j = res[0]
+                    continue
+            if v := _val_q(s, j, q):
+                j, _ = _scan_q(s, *v)
+                continue
+            depth += (s[j] == "{") - (s[j] == "}")
+            j += 1
+    return _patch(s, spans)
+
+
+def _quote_stack(prefix: str) -> list[str]:
+    stack, i, n = [], 0, len(prefix)
+    while i < n:
+        ch = prefix[i]
+        if ch == "\\":
+            if i + 1 < n and prefix[i + 1] == '"' and '"' in stack:
+                stack.pop() if stack[-1] == '\\"' else stack.append('\\"')
+            i += 2
+            continue
+        if ch == '"':
+            if '"' in stack:
+                del stack[stack.index('"') :]
+            elif not stack or stack[-1] != "'":
+                stack.append('"')
+        elif ch == "'":
+            if stack and stack[-1] == "'":
+                stack.pop()
+            elif (not stack or stack[-1] == '"') and not (
+                0 < i < n - 1 and prefix[i - 1].isalnum() and prefix[i + 1].isalnum()
+            ):
+                stack.append("'")
+        i += 1
+    return stack
+
+
+def _redact_headers(s: str) -> str:
+    spans, n = [], len(s)
+    for m in AUTH_HDR.finditer(s):
+        ls = max(s.rfind("\n", 0, m.start()), s.rfind("\r", 0, m.start())) + 1
+        vis = max((ls, *(p + 2 for sep in ("\\n", "\\r") if (p := s.rfind(sep, ls, m.start())) >= 0)))
+        indent = len(s[vis : m.start()]) - len(s[vis : m.start()].lstrip(" \t"))
+        stack = _quote_stack(s[ls : m.start()])
+        delim, stops, j = (stack[-1] if stack else None), {d[-1] for d in stack}, m.end()
+        if delim is None and j < n and s[j] == "[":
+            k = next((p for p in range(j + 1, n) if s[p] in "]\r\n"), n)
+            if k < n and s[k] == "]" and s[j + 1 : k].strip():
+                spans.append((j + 1, k, "…"))
+                continue
+        if delim is None and j < n and s[j] in ('"', "'"):
+            end, rep = _mask_q(s, j, j, s[j])
+            after = s[end:].lstrip(" \t")
+            if not after or after[0] in ",}])\r\n":
+                spans.append((j, end, rep))
+                continue
+        while j < n:
+            if s[j] in "\r\n" or (s[j : j + 2] in ("\\r", "\\n") and _bs(s, j, ls) % 2 == 0):
+                if (fm := FOLD.match(s, j)) and len(fm.group(1)) > indent:
+                    j = fm.end()
+                    continue
+                break
+            if s[j] == "\\":
+                if delim == '\\"' and j + 1 < n and s[j + 1] == '"' and _bs(s, j + 1, ls) % 4 == 1:
+                    break
+                j += 2
+                continue
+            if s[j] in stops:
+                break
+            j += 1
+        if s[m.end() : j].strip():
+            spans.append((m.end(), j, "…"))
+    return _patch(s, spans)
+
+
+def redact(text: str) -> str:
+    """Mask query secrets, API tokens, and authorization header values in displayed text."""
+    text = SECRET.sub(r"\1…", text)
+    if "authorization" not in text.lower():
+        return text
+    kvs = [(m.end(), *r) for m in AUTH_KV.finditer(text) if (r := _redact_val(text, m.end(), m.group("q"), True))]
+    text = _redact_har(_patch(text, kvs))
+    pairs = [
+        (m.end(), *r)
+        for m in AUTH_PAIR.finditer(text)
+        if (r := _redact_val(text, m.end(), m.group("q"))) is not None
+        and (
+            not (tail := text[r[0] :].lstrip(" \t\r\n"))
+            or tail[0] in "])"
+            or (len(m.group("q")) == 2 and tail[0] == '"')
+        )
+    ]
+    text = _redact_headers(_patch(text, pairs))
+    return AUTH_EQ.sub(lambda m: f"{m.group(1)}{m.group('q') or ''}…{m.group('q') or ''}", text)
+
+
+def scrub(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, Mapping):
+        har = any(
+            isinstance(k, str)
+            and k.lower() in ("name", "key", "header")
+            and isinstance(v, str)
+            and v.strip().lower() in AUTH_NAMES
+            for k, v in value.items()
+        )
+        return {
+            k: (["…" if x else x for x in v] if isinstance(v, list | tuple) else ("…" if v else v))
+            if isinstance(k, str) and ((har and k.lower() == "value") or k.lower() in AUTH_NAMES)
+            else scrub(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, set | frozenset):
+        return [scrub(x) for x in sorted(value)]
+    return [scrub(x) for x in value] if isinstance(value, list | tuple) else value
 
 
 class WebError(ValueError): ...
@@ -98,11 +326,14 @@ def run_row(state: State, r: Run, names: Mapping[str, str], made: Mapping[str, l
     if isinstance(a, Task):
         extra = {"task_title": pages.heading(a.title, a.brief), "task_brief": a.brief}
     row = {f: getattr(r, f) for f in "id role about host attach outcome dollars result started finished".split()}
+    row["result"] = redact(row["result"]) if isinstance(row["result"], str) else row["result"]
+    prog = redact(r.progress) if r.open and isinstance(r.progress, str) else None
     row |= {"produced": made.get(r.id, []), "model": spend.model_of(r), "lane": r.lane or spend.lane_of(state, r.id)}
-    row |= {"label": pages.role_name(r.role), "progress": r.progress if r.open else None, "has_steps": bool(r.stream)}
+    row |= {"label": pages.role_name(r.role), "progress": prog, "has_steps": bool(r.stream)}
     own = run_title(state, r)
     row |= {"summary": own or extra.get("task_title") or ftitle, "tokens": dict(r.tokens), "live": st == "working"}
-    return row | extra | {"held": h, "status": st, "reason": why_r, "ask": aid, "for_title": ftitle}
+    reason = redact(why_r) if isinstance(why_r, str) else why_r
+    return row | extra | {"held": h, "status": st, "reason": reason, "ask": aid, "for_title": ftitle}
 
 
 def change_row(state: State, c: Change, names: Mapping[str, str]) -> dict[str, Any]:
@@ -497,8 +728,8 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             done = run_title(state, run_sub) or task or for_title or "Turn completed"
             paid = run_sub.dollars if run_sub else data.get("dollars", 0.0)
             body = res.strip() if st != "done" and isinstance(res, str) else ""
-            tail = SECRET.sub(r"\1…", body.removeprefix(f"{outcome}: ")[-2000:]) if "\n" in body else ""
-            reason = None if st == "done" else f"{outcome}: {tail}" if tail else pages.failure(outcome, res)
+            tail = body.removeprefix(f"{outcome}: ")[-2000:] if "\n" in body else ""
+            reason = None if st == "done" else redact(f"{outcome}: {tail}" if tail else pages.failure(outcome, res))
             lbl = f"{role} {'finished' if st == 'done' else st}"
             said = {"label": lbl, "status": st, "dollars": paid, "text": done} | ({"reason": reason} if reason else {})
         case _:
@@ -682,7 +913,7 @@ class Web:
                     out = steps(p, after) if p and p.is_file() else None
                 elif signed:
                     out = item_row(s, unquote(path[10:]), self.daemon.now(), self.daemon.log)
-                body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
+                body = json.dumps(scrub(out), default=sorted).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
                 body = json.loads(await reader.readexactly(int(headers.get("content-length", "0"))))
