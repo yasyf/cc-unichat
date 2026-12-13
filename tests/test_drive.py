@@ -10,12 +10,20 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import cli, drive, hosts, pages, run, spend
-from cc_unichat.daemon import Daemon
+from cc_unichat.daemon import Daemon, refusal
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import Ask, Decision, Effect, Run, State, Task, until
+from cc_unichat.model import Ask, Decision, Effect, Event, Run, State, Task, until
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_reduce import ASKED, Story
+
+
+def refuse_start(state: State, subject: str, raw: dict[str, Any]) -> str | None:
+    return refusal(state, {"kind": "drive.started", "subject": subject, "data": {"drive": raw}}, local=True)
+
+
+def refuse_revise(state: State, subject: str, raw: dict[str, Any]) -> str | None:
+    return refusal(state, {"kind": "drive.revised", "subject": subject, "data": {"revise": raw}}, local=True)
 
 
 def valid_drive() -> dict[str, Any]:
@@ -797,19 +805,19 @@ def test_partial_revise_started_unstarted_split_kind_amendments_and_remove_crite
     r_run_live = live_run(state, r_run)
     sib_live = live_run(state, sib)
 
-    bad_direct = drive.revise_rule(
-        state.subjects,
+    bad_direct = refuse_revise(
+        state,
         "lane-a",
-        {"revise": {"items": [{"id": "r_run", "brief": "New", "worker": "builder", "after": []}]}},
+        {"items": [{"id": "r_run", "brief": "New", "worker": "builder", "after": []}]},
     )
     assert bad_direct and "after, brief, worker" in bad_direct
-    bad_drop = drive.revise_rule(state.subjects, "lane-a", {"revise": {"drop": ["r_run"]}})
+    bad_drop = refuse_revise(state, "lane-a", {"drop": ["r_run"]})
     assert bad_drop and "cannot drop started item 'r_run'" in bad_drop
-    bad_kind = drive.revise_rule(
-        state.subjects, "lane-a", {"revise": {"kinds": {"research": {"worker": "builder", "repo": "yasyf/cc-unichat"}}}}
+    bad_kind = refuse_revise(
+        state, "lane-a", {"kinds": {"research": {"worker": "builder", "repo": "yasyf/cc-unichat"}}}
     )
     assert bad_kind and "repo, worker" in bad_kind and "r_run" in bad_kind
-    bad_split = drive.revise_rule(state.subjects, "lane-a", {"revise": {"drop": ["big"]}})
+    bad_split = refuse_revise(state, "lane-a", {"drop": ["big"]})
     assert bad_split and "unknown_endpoint" in bad_split
 
     _, eff_mid = step(
@@ -879,16 +887,10 @@ def test_partial_revise_started_unstarted_split_kind_amendments_and_remove_crite
     assert state[f"{r_run}.check.c1"].open and state[f"{r_run}.check.c1"].outcome is None
     assert state[f"{r_run}.check.c2"].outcome == "superseded"
 
-    bad_v_kind = drive.revise_rule(
-        state.subjects,
+    bad_v_kind = refuse_revise(
+        state,
         "lane-a",
-        {
-            "revise": {
-                "kinds": {
-                    "research": {"criteria": None, "checks": [{"id": "c3", "command": "echo v3"}], "verify": False}
-                }
-            }
-        },
+        {"kinds": {"research": {"criteria": None, "checks": [{"id": "c3", "command": "echo v3"}], "verify": False}}},
     )
     assert bad_v_kind and "verify must be true or reviewer role string" in bad_v_kind
 
@@ -1091,7 +1093,7 @@ def test_property_compiled_drive_lifecycle_never_stalls_or_dangles(seed: int) ->
                 moves.append(("task.stopped", t.id, {"why": "stop"}))
         if step_i == 10:
             rev = {"kinds": {"work": {"criteria": [{"text": "Revised criterion"}]}}}
-            if drive.revise_rule(story.state.subjects, "lane-a", {"revise": rev}) is None:
+            if refuse_revise(story.state, "lane-a", rev) is None:
                 moves.append(("drive.revised", "lane-a", {"revise": rev}))
         if not moves:
             break
@@ -1208,7 +1210,9 @@ def test_revise_edge_cases_teardown_cycles_limits_role_verify_block_successors_a
         "deliverable": "Single repo item",
         "items": [{"id": "i1", "worker": "implement", "repo": "acme/app", "brief": "Code"}],
     }
-    chk1 = drive.check_summary(story.state, ask1, {"drive": one})
+    chk1 = drive.check_summary(
+        story.state, drive.plan_start(story.state.subjects, ask1, one, base_seq=story.state.seq + 1)
+    )
     assert chk1["text"] == "ok: 1 item, first-generation width 1, worker limit 3"
 
     defn = {
@@ -1244,13 +1248,9 @@ def test_revise_edge_cases_teardown_cycles_limits_role_verify_block_successors_a
     plain = f"task-{s}.plain"
     assert story.state[adv_r].role == "research" and story.state[adv_r].needs["isolated"] is True
 
-    assert "missing_teardown" in (drive.revise_rule(story.state.subjects, ask1, {"revise": {"drop": ["td"]}}) or "")
-    assert "missing_teardown" in (
-        drive.revise_rule(story.state.subjects, ask1, {"revise": {"items": [{"id": "td", "after": []}]}}) or ""
-    )
-    assert "cannot remove kind 'used'" in (
-        drive.revise_rule(story.state.subjects, ask1, {"revise": {"kinds": {"used": None}}}) or ""
-    )
+    assert "missing_teardown" in (refuse_revise(story.state, ask1, {"drop": ["td"]}) or "")
+    assert "missing_teardown" in (refuse_revise(story.state, ask1, {"items": [{"id": "td", "after": []}]}) or "")
+    assert "cannot remove kind 'used'" in (refuse_revise(story.state, ask1, {"kinds": {"used": None}}) or "")
     story("drive.revised", ask1, revise={"kinds": {"unused": None}})
     assert "unused" not in story.state["lane-a"].kinds
 
@@ -1259,10 +1259,7 @@ def test_revise_edge_cases_teardown_cycles_limits_role_verify_block_successors_a
 
     story("task", ask1, brief="External watcher", after=[f"task-{s}.td"])
     ext_t = f"task-{story.state.seq}"
-    assert "cycle" in (
-        drive.revise_rule(story.state.subjects, ask1, {"revise": {"items": [{"id": "td", "after": ["exp", ext_t]}]}})
-        or ""
-    )
+    assert "cycle" in (refuse_revise(story.state, ask1, {"items": [{"id": "td", "after": ["exp", ext_t]}]}) or "")
 
     story("run.ended", live_run(story.state, adv), outcome="ok", result="built")
     eff_adv = story("run.ended", live_run(story.state, adv_c), outcome="failed", result="minor warning")
@@ -1279,7 +1276,7 @@ def test_revise_edge_cases_teardown_cycles_limits_role_verify_block_successors_a
         "kinds": {"used": {"worker": "research"}},
         "items": [{"id": "x", "kind": "used", "brief": "X"}],
     }
-    assert "conflict" in (drive.drive_rule(story.state.subjects, ask2, {"drive": conflict}) or "")
+    assert "conflict" in (refuse_start(story.state, ask2, conflict) or "")
 
     tpath = tmp_path / "bad.toml"
     tpath.write_text('deliverable = "x"\n')
@@ -1619,7 +1616,7 @@ def test_review_118032_reject_generated_id_collisions_on_start_check_and_revise(
         with pytest.raises(drive.DriveError) as exc:
             drive.compile_drive(defn)
         assert any(c == "collision" for _, c, _ in exc.value.issues), (name, exc.value.issues)
-        err = drive.drive_rule(story.state.subjects, "lane-a", {"drive": defn})
+        err = refuse_start(story.state, "lane-a", defn)
         assert err and "(collision)" in err, (name, err)
 
     # Revise collisions: live, superseded, same-revise drop, and previously dropped/failed items!
@@ -1633,43 +1630,39 @@ def test_review_118032_reject_generated_id_collisions_on_start_check_and_revise(
     }
     story("drive.started", "lane-a", drive=defn)
     # 1. Cannot add item colliding with existing check of a (even while removing c1 from a in same revise!).
-    r1 = drive.revise_rule(
-        story.state.subjects,
+    r1 = refuse_revise(
+        story.state,
         "lane-a",
-        {"revise": {"items": [{"id": "a", "checks": []}, {"id": "a.check.c1", "worker": "builder", "brief": "Bad"}]}},
+        {"items": [{"id": "a", "checks": []}, {"id": "a.check.c1", "worker": "builder", "brief": "Bad"}]},
     )
     assert r1 and "(collision)" in r1
     # 2. Cannot add verify=True to a while dropping a.review in same revise (existing subject task-S.a.review!).
-    r2 = drive.revise_rule(
-        story.state.subjects,
+    r2 = refuse_revise(
+        story.state,
         "lane-a",
-        {"revise": {"drop": ["a.review"], "items": [{"id": "a", "verify": True}]}},
+        {"drop": ["a.review"], "items": [{"id": "a", "verify": True}]},
     )
     assert r2 and "(collision)" in r2
     # 3. Drop a.review and a.check.c2 cleanly first, then try colliding in a LATER revise -> STILL refused!
     story("drive.revised", "lane-a", revise={"drop": ["a.review", "a.check.c2"]})
-    r3 = drive.revise_rule(story.state.subjects, "lane-a", {"revise": {"items": [{"id": "a", "verify": True}]}})
+    r3 = refuse_revise(story.state, "lane-a", {"items": [{"id": "a", "verify": True}]})
     assert r3 and "(collision)" in r3
-    r4 = drive.revise_rule(
-        story.state.subjects,
+    r4 = refuse_revise(
+        story.state,
         "lane-a",
-        {"revise": {"items": [{"id": "a", "checks": [{"id": "c2", "command": "echo collide"}]}]}},
+        {"items": [{"id": "a", "checks": [{"id": "c2", "command": "echo collide"}]}]},
     )
     assert r4 and "(collision)" in r4
     # 4. Supersede a's own c1, then try adding item a.check.c1 -> REFUSED; re-adding c1 to a itself -> ALLOWED!
     story("drive.revised", "lane-a", revise={"items": [{"id": "a", "checks": []}]})
-    r5 = drive.revise_rule(
-        story.state.subjects,
+    r5 = refuse_revise(
+        story.state,
         "lane-a",
-        {"revise": {"items": [{"id": "a.check.c1", "worker": "builder", "brief": "Steal superseded check id"}]}},
+        {"items": [{"id": "a.check.c1", "worker": "builder", "brief": "Steal superseded check id"}]},
     )
     assert r5 and "(collision)" in r5
     assert (
-        drive.revise_rule(
-            story.state.subjects,
-            "lane-a",
-            {"revise": {"items": [{"id": "a", "checks": [{"id": "c1", "command": "echo c1"}]}]}},
-        )
+        refuse_revise(story.state, "lane-a", {"items": [{"id": "a", "checks": [{"id": "c1", "command": "echo c1"}]}]})
         is None
     )
 
@@ -1736,7 +1729,7 @@ def test_review_118032_atomically_refuse_edits_affecting_running_checks_and_succ
         target = ask2 if "kinds" in bad_rev else "lane-a"
         if target == "lane-a":
             target = story.state[a].ask
-        err = drive.revise_rule(story.state.subjects, target, {"revise": bad_rev})
+        err = refuse_revise(story.state, target, bad_rev)
         assert err and "c1" in err and a_c1 in err, (bad_rev, err)
     assert story.state[c1_run].open and not hosts.run_fenced(story.state, story.state[c1_run])
 
@@ -1762,11 +1755,7 @@ def test_review_118032_atomically_refuse_edits_affecting_running_checks_and_succ
     # 2. Running review on 'with_rev': refuse changing criteria or prepending check by review id!
     story("run.ended", live_run(story.state, wrev), outcome="ok", result="draft")
     rev_run = live_run(story.state, wrev_r)
-    err_rev = drive.revise_rule(
-        story.state.subjects,
-        ask1,
-        {"revise": {"items": [{"id": "with_rev", "criteria": [{"text": "Stricter"}]}]}},
-    )
+    err_rev = refuse_revise(story.state, ask1, {"items": [{"id": "with_rev", "criteria": [{"text": "Stricter"}]}]})
     assert err_rev and wrev_r in err_rev and story.state[rev_run].open
 
     # 3. Complete a's checks so down1 is RUNNING; complete over so down_over is RUNNING.
@@ -1778,19 +1767,13 @@ def test_review_118032_atomically_refuse_edits_affecting_running_checks_and_succ
     down_over_run = live_run(story.state, down_over)
 
     # Editing 'a' directly while down1 is running -> REFUSED by name (down1)!
-    err_succ_direct = drive.revise_rule(
-        story.state.subjects,
-        ask1,
-        {"revise": {"items": [{"id": "a", "verify": True}]}},
-    )
+    err_succ_direct = refuse_revise(story.state, ask1, {"items": [{"id": "a", "verify": True}]})
     assert err_succ_direct and "down1" in err_succ_direct and down1 in err_succ_direct
 
     # Editing shared kind via Drive 2 (ask2) while Drive 1's down1 is running -> REFUSED atomically by name!
     # First clear 'a' back? No, 'a' still inherits 'criteria' from kind 'shared' (only overrode 'checks')!
-    err_succ_shared = drive.revise_rule(
-        story.state.subjects,
-        ask2,
-        {"revise": {"kinds": {"shared": {"criteria": [{"text": "New unchecked criterion"}]}}}},
+    err_succ_shared = refuse_revise(
+        story.state, ask2, {"kinds": {"shared": {"criteria": [{"text": "New unchecked criterion"}]}}}
     )
     assert err_succ_shared and "down1" in err_succ_shared and down1 in err_succ_shared
     assert story.state[down1_run].open and not hosts.run_fenced(story.state, story.state[down1_run])
@@ -1799,11 +1782,7 @@ def test_review_118032_atomically_refuse_edits_affecting_running_checks_and_succ
     story("task", ask1, brief="External watcher on over", after=[over_c])
     ext_t = f"task-{story.state.seq}"
     ext_run = live_run(story.state, ext_t)
-    err_ext = drive.revise_rule(
-        story.state.subjects,
-        ask1,
-        {"revise": {"items": [{"id": "over", "verify": True}]}},
-    )
+    err_ext = refuse_revise(story.state, ask1, {"items": [{"id": "over", "verify": True}]})
     assert err_ext and "down_over" in err_ext and ext_t in err_ext
     assert story.state[down_over_run].open and story.state[ext_run].open
 
@@ -1919,22 +1898,20 @@ def test_review_118032_reject_referencing_dropped_item_same_later_revise_and_ord
 
     # External open task referencing 'keep' blocks dropping 'keep'.
     story("task", ask1, brief="External watcher", after=[f"task-{s}.keep"])
-    err_ext_drop = drive.revise_rule(story.state.subjects, ask1, {"revise": {"drop": ["keep"]}})
+    err_ext_drop = refuse_revise(story.state, ask1, {"drop": ["keep"]})
     assert err_ext_drop and "referenced by" in err_ext_drop
 
     # Same-revise reference to dropped item (short id or task id) is refused.
     for ref in ("big", big_id, big_c1):
-        err_same = drive.revise_rule(
-            story.state.subjects,
+        err_same = refuse_revise(
+            story.state,
             ask1,
             {
-                "revise": {
-                    "drop": ["big"],
-                    "items": [
-                        {"id": "down", "after": []},
-                        {"id": "sneak", "worker": "builder", "brief": "Sneak", "after": [ref]},
-                    ],
-                }
+                "drop": ["big"],
+                "items": [
+                    {"id": "down", "after": []},
+                    {"id": "sneak", "worker": "builder", "brief": "Sneak", "after": [ref]},
+                ],
             },
         )
         assert err_same and "dropped" in err_same and "(unknown_endpoint)" in err_same, (ref, err_same)
@@ -1945,19 +1922,17 @@ def test_review_118032_reject_referencing_dropped_item_same_later_revise_and_ord
 
     # Revise 2 MUST still refuse referencing 'big' by short id, task id, or child id!
     for ref in ("big", big_id, big_c1):
-        err_later = drive.revise_rule(
-            story.state.subjects,
+        err_later = refuse_revise(
+            story.state,
             ask1,
-            {"revise": {"items": [{"id": "later", "worker": "builder", "brief": "Later", "after": [ref]}]}},
+            {"items": [{"id": "later", "worker": "builder", "brief": "Later", "after": [ref]}]},
         )
         assert err_later and "dropped" in err_later and "(unknown_endpoint)" in err_later, (ref, err_later)
 
     # Revise 2 also refuses re-editing or re-dropping 'big'.
-    err_edit = drive.revise_rule(
-        story.state.subjects, ask1, {"revise": {"items": [{"id": "big", "worker": "builder", "brief": "Revive"}]}}
-    )
+    err_edit = refuse_revise(story.state, ask1, {"items": [{"id": "big", "worker": "builder", "brief": "Revive"}]})
     assert err_edit and "dropped" in err_edit
-    err_redrop = drive.revise_rule(story.state.subjects, ask1, {"revise": {"drop": ["big"]}})
+    err_redrop = refuse_revise(story.state, ask1, {"drop": ["big"]})
     assert err_redrop and "dropped" in err_redrop
 
     # Ordinary task and second drive ALSO refuse referencing dropped task IDs!
@@ -1965,10 +1940,10 @@ def test_review_118032_reject_referencing_dropped_item_same_later_revise_and_ord
     assert "dropped" in (drive.reduce.RULES["task"](story.state.subjects, ask1, {"after": [big_c1]}) or "")
     story("lane.asked", "lane-a", text="Second drive")
     ask2 = f"ask-{story.state.seq}"
-    err_d2 = drive.drive_rule(
-        story.state.subjects,
+    err_d2 = refuse_start(
+        story.state,
         ask2,
-        {"drive": {"deliverable": "D2", "items": [{"id": "x", "worker": "builder", "brief": "X", "after": [big_id]}]}},
+        {"deliverable": "D2", "items": [{"id": "x", "worker": "builder", "brief": "X", "after": [big_id]}]},
     )
     assert err_d2 and "dropped" in err_d2
 
@@ -2026,7 +2001,7 @@ def test_review_118032_preserve_teardown_of_failed_resource_owner_direct_and_tra
         {"items": [{"id": "td_dir", "after": ["gate_sib"]}]},
         {"drop": ["mid"], "items": [{"id": "td_tr", "after": ["gate_sib"]}]},
     ):
-        err = drive.revise_rule(state.subjects, "lane-a", {"revise": bad})
+        err = refuse_revise(state, "lane-a", bad)
         assert err and "(missing_teardown)" in err, (bad, err)
 
     # Benign sibling revision MUST preserve always_after on BOTH direct and transitive teardowns!
@@ -2212,7 +2187,7 @@ def test_coordinator_posted_card_scheduling_race_with_predeclared_dependents() -
     assert [e.data["about"] for e in eff1 if e.kind == "run.start"] == [impl1]
     s1("decide", ask1, doc=doc, opens=True)
     dec1 = f"dec-{s1.state.seq}"
-    err1 = drive.revise_rule(s1.state.subjects, ask1, {"revise": {"items": [{"id": "impl", "after": ["draft", dec1]}]}})
+    err1 = refuse_revise(s1.state, ask1, {"items": [{"id": "impl", "after": ["draft", dec1]}]})
     assert err1 and "(started)" in err1 and "cannot edit after" in err1
 
     # 2. Pre-declared dependent with limits.workers=1: draft frees its own slot and gen-1 impl beats gen-0 sib.
@@ -2614,3 +2589,395 @@ def test_coordinator_guidance_directs_same_turn_drive_revise_for_posted_cards() 
     assert speak.system("owner").count(expected) == 1
     assert prompt.count(expected) == 1
     assert "card" not in drive.ITEM_KEYS and "card" not in drive.KIND_KEYS
+
+
+@pytest.mark.anyio
+async def test_running_drive_and_revised_dependencies_survive_replay_and_rebuild_with_compiler_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    db = tmp_path / "stored_plan_replay.db"
+    daemon = Daemon(Log(db), execs, now=lambda: 100.0)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        pre_rows = daemon.log.db.execute("select id, kind, data from subjects").fetchall()
+        pre_meta = daemon.log.db.execute("select key, value from state").fetchall()
+
+        defn = {
+            "deliverable": "Initial drive before compiler changes",
+            "limits": {"workers": 3, "jobs": 2},
+            "kinds": {
+                "research": {
+                    "worker": "research",
+                    "criteria": [{"text": "Cite benchmark numbers"}],
+                    "max_rework": 5,
+                },
+                "unused": {"worker": "find"},
+            },
+            "items": [
+                {
+                    "id": "r1",
+                    "kind": "research",
+                    "brief": "Run initial research",
+                    "resources": ["sandbox-vm"],
+                    "teardown": "td",
+                },
+                {"id": "sib", "worker": "builder", "brief": "Independent sibling", "max_rework": 5},
+                {"id": "dropme", "worker": "builder", "brief": "Will be dropped", "after": ["r1"]},
+                {"id": "td", "worker": "operator", "brief": "Tear down sandbox", "after": ["r1"]},
+            ],
+        }
+        st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn, "ledger": "d-start"}})
+        assert "seq" in st and set(st["tasks"]) == {"r1", "sib", "dropme", "td"}
+        s0 = st["seq"]
+        r1_id, sib_id, drop_id, td_id = (st["tasks"][k] for k in ("r1", "sib", "dropme", "td"))
+        r1_run, sib_run = live_run(daemon.state, r1_id), live_run(daemon.state, sib_id)
+        assert daemon.state[r1_run].open and daemon.state[sib_run].open
+
+        # Revise priority on already-running sib, then add item + revise td's dependencies while r1 & sib run.
+        rev1 = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": "lane-a",
+                "data": {"revise": {"items": [{"id": "sib", "priority": 7}]}, "ledger": "d-rev1"},
+            }
+        )
+        assert "seq" in rev1
+        rev2 = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": "lane-a",
+                "data": {
+                    "revise": {
+                        "deliverable": "Updated deliverable",
+                        "drop": ["dropme"],
+                        "kinds": {
+                            "research": {"criteria": [{"text": "Cite p95 and p99"}]},
+                            "unused": None,
+                        },
+                        "limits": {"workers": 4},
+                        "items": [
+                            {"id": "added", "worker": "find", "brief": "Added step", "after": ["r1"]},
+                            {"id": "td", "brief": "Tear down sandbox cleanly", "after": ["r1", "added"]},
+                        ],
+                    }
+                },
+            }
+        )
+        assert "seq" in rev2 and rev2["kinds"] == {"research": 2} and "added" in rev2["tasks"]
+        added_id = rev2["tasks"]["added"]
+        expected = daemon.state
+        assert expected["lane-a"].ledger == ("d-start", "d-rev1")
+        assert [r.id for r in expected.of(Run) if r.about == r1_id] == [r1_run]
+        assert [r.id for r in expected.of(Run) if r.about == sib_id] == [sib_run]
+        assert expected[r1_run].open and not hosts.run_fenced(expected, expected[r1_run])
+        assert expected[sib_run].open and not hosts.run_fenced(expected, expected[sib_run])
+        assert expected[sib_id].priority == 7 and expected[sib_id].needs["max_rework"] == 5
+        assert expected[r1_id].needs["max_rework"] == 5 and expected[drop_id].needs["dropped"] is True
+        assert expected[added_id].after == (f"{r1_id}.review",)
+        assert expected[td_id].brief == "Tear down sandbox cleanly"
+        assert expected[td_id].after == (f"{r1_id}.review", added_id)
+        assert set(expected[td_id].needs["always_after"]) == {f"{r1_id}.review", added_id}
+        assert "unused" not in expected["lane-a"].kinds and expected["lane-a"].kinds["research"]["revision"] == 2
+        assert not any(r.about in (added_id, td_id) for r in expected.of(Run))
+
+        # Accepted drive events persist compact resolved plans only (no raw drive/revise or untouched items).
+        drive_evs = [ev for ev in daemon.log.events() if ev.kind.startswith("drive.")]
+        assert len(drive_evs) == 3
+        for ev in drive_evs:
+            assert "plan" in ev.data and "drive" not in ev.data and "revise" not in ev.data
+        rev1_plan = drive_evs[1].data["plan"]
+        assert "kinds" not in rev1_plan and "deleted" not in rev1_plan
+        assert [sp["id"] for sp in rev1_plan["plans"][0]["items"]] == ["sib"]
+
+        # Roll saved state back to pre-drive snapshot so Log(db).replay() exercises tail-fold too.
+        with daemon.log.db:
+            daemon.log.db.execute("delete from subjects")
+            daemon.log.db.executemany("insert into subjects values(?,?,?)", pre_rows)
+            daemon.log.db.execute("delete from state")
+            daemon.log.db.executemany("insert into state values(?,?)", pre_meta)
+
+        def forbidden(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("stored accepted drive event must not recompile or revalidate")
+
+        # Tighten validation rules AND disable every compiler/validator entry point.
+        with monkeypatch.context() as mp:
+            mp.setattr(drive, "MAX_REWORK", 1)
+            mp.setattr(drive, "ITEM_KEYS", frozenset(("id", "brief", "worker")))
+            mp.setattr(drive, "KIND_KEYS", frozenset(("worker",)))
+            mp.setattr(drive, "TOP_KEYS", frozenset(("deliverable", "items")))
+            mp.setattr(drive, "REVISE_KEYS", frozenset(("items",)))
+            mp.setattr(drive, "LIMIT_KEYS", frozenset())
+            mp.setattr(hosts, "valid_work", forbidden)
+            mp.setattr(drive, "compile_drive", forbidden)
+            mp.setattr(drive, "validate_fields", forbidden)
+            mp.setattr(drive, "merge_kinds", forbidden)
+            mp.setattr(drive, "plan_start", forbidden)
+            mp.setattr(drive, "plan_revise", forbidden)
+
+            tail_replayed = Log(db).replay()
+            assert tail_replayed == expected and tail_replayed.defects == {}
+            rebuilt = Log(db).replay(rebuild=True)
+            assert rebuilt == expected and rebuilt.defects == {}
+            assert [r.id for r in rebuilt.of(Run) if r.about == r1_id] == [r1_run]
+            assert [r.id for r in rebuilt.of(Run) if r.about == sib_id] == [sib_run]
+            assert rebuilt[td_id].after == (f"{r1_id}.review", added_id)
+            assert rebuilt[f"task-{s0}.r1"].needs["max_rework"] == 5
+            assert rebuilt["lane-a"].kinds["research"]["fields"]["max_rework"] == 5
+
+        # Keep tightened rules without tripwires: NEW invalid live calls are refused cleanly.
+        with monkeypatch.context() as mp:
+            mp.setattr(drive, "MAX_REWORK", 1)
+            mp.setattr(drive, "ITEM_KEYS", drive.ITEM_KEYS - {"resources", "teardown"})
+            mp.setattr(hosts, "valid_work", lambda *a, **k: ["tightened rule rejects work"])
+            seq_before, ev_before = daemon.state.seq, len(daemon.log.events())
+            d_chk = daemon.answer({"kind": "drive.check", "subject": "lane-a", "data": {"drive": defn}})
+            d_st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+            d_rv = daemon.answer(
+                {
+                    "kind": "drive.revised",
+                    "subject": "lane-a",
+                    "data": {"revise": {"items": [{"id": "new_bad", "worker": "builder", "brief": "x"}]}},
+                }
+            )
+            assert "refused" in d_chk and "refused" in d_st and "refused" in d_rv
+            assert daemon.state.seq == seq_before and len(daemon.log.events()) == ev_before
+            assert daemon.state.defects == {}
+
+        # Normal scheduling continues after revision: completing r1 -> review launches added once, then td once.
+        daemon.submit("run.ended", r1_run, {"outcome": "ok", "result": "p95=12ms p99=18ms"})
+        daemon.submit(
+            "run.ended", live_run(daemon.state, f"{r1_id}.review"), {"outcome": "ok", "result": _verdict(True)}
+        )
+        added_run = live_run(daemon.state, added_id)
+        assert [r.id for r in daemon.state.of(Run) if r.about == added_id] == [added_run]
+        assert not any(r.about == td_id for r in daemon.state.of(Run))
+        daemon.submit("run.ended", added_run, {"outcome": "ok", "result": "added done"})
+        td_run = live_run(daemon.state, td_id)
+        assert [r.id for r in daemon.state.of(Run) if r.about == td_id] == [td_run]
+        assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+        with monkeypatch.context() as mp:
+            mp.setattr(drive, "compile_drive", forbidden)
+            mp.setattr(drive, "plan_start", forbidden)
+            mp.setattr(drive, "plan_revise", forbidden)
+            assert Log(db).replay(rebuild=True) == daemon.state
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_daemon_compiles_drive_once_with_real_ids_check_trial_applies_and_blocks_plan_smuggling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import inspect
+
+    from cc_unichat import daemon as daemon_mod
+    from cc_unichat import reduce as reduce_mod
+
+    assert not hasattr(drive, "check_rule")
+    assert not hasattr(drive, "drive_rule")
+    assert not hasattr(drive, "revise_rule")
+    assert "drive.started" not in reduce_mod.RULES
+    assert "drive.revised" not in reduce_mod.RULES
+    assert inspect.signature(drive.plan_start).parameters["base_seq"].default is inspect.Parameter.empty
+
+    launched: list[str] = []
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        if effect.kind == "run.start":
+            launched.append(effect.data["run"])
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    clock = [100.0]
+    daemon = Daemon(Log(tmp_path / "once.db"), execs, now=lambda: clock[0])
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        # Pre-existing task-0.a must NEVER cause false task-0 collisions at seq > 0.
+        daemon.state = daemon.state.put(Task(id="task-0.a", wait=None, ask="ask-0", lane="lane-a", brief="old"))
+
+        start_calls: list[int] = []
+        revise_calls: list[int] = []
+        applied_kinds: list[str] = []
+        real_start, real_revise, real_applied = drive.plan_start, drive.plan_revise, reduce_mod.applied
+
+        def spy_start(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            start_calls.append(kwargs["base_seq"])
+            return real_start(*args, **kwargs)
+
+        def spy_revise(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            revise_calls.append(1)
+            return real_revise(*args, **kwargs)
+
+        def spy_applied(state: State, event: Event) -> Any:
+            applied_kinds.append(event.kind)
+            return real_applied(state, event)
+
+        monkeypatch.setattr(drive, "plan_start", spy_start)
+        monkeypatch.setattr(drive, "plan_revise", spy_revise)
+        monkeypatch.setattr(reduce_mod, "applied", spy_applied)
+
+        defn = {"deliverable": "Single-pass plan", "items": [{"id": "a", "worker": "builder", "brief": "Build A"}]}
+        seq0, ev0 = daemon.state.seq, len(daemon.log.events())
+
+        # 1. drive.check calls plan_start ONCE with real seq+1, trial-applies without side effects.
+        chk = daemon.answer({"kind": "drive.check", "subject": "lane-a", "data": {"drive": defn}})
+        assert chk["ok"] is True and start_calls == [seq0 + 1] and applied_kinds == ["drive.started"]
+        assert daemon.state.seq == seq0 and len(daemon.log.events()) == ev0 and launched == []
+        assert daemon.log.pending() == []
+
+        # 2. If apply_plans fails during drive.check, check refuses cleanly with zero events, defects, or effects.
+        with monkeypatch.context() as mp:
+            mp.setattr(drive, "apply_plans", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+            bad_chk = daemon.answer({"kind": "drive.check", "subject": "lane-a", "data": {"drive": defn}})
+            assert "cannot be applied: RuntimeError: boom" in bad_chk["refused"]
+            assert daemon.state.seq == seq0 and len(daemon.log.events()) == ev0 and daemon.state.defects == {}
+
+        # 3. Collision against actual next-seq task id refuses directly without tool.refused defect.
+        saved_state = daemon.state
+        daemon.state = daemon.state.put(
+            Task(id=f"task-{seq0 + 1}.a", wait=None, ask="ask-0", lane="lane-a", brief="next-seq clash")
+        )
+        clash = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        assert "(collision)" in clash["refused"] and daemon.state.seq == seq0 and daemon.state.defects == {}
+        daemon.state = saved_state
+
+        # 4. Client smuggling "plan" into daemon.answer cannot bypass validation or replace daemon's compiled plan.
+        forged = {
+            "lane_id": "lane-a",
+            "plans": [
+                {
+                    "ask_id": f"ask-{seq0 + 1}",
+                    "deliverable": "FORGED",
+                    "items": [
+                        {
+                            "id": "evil",
+                            "work_id": f"task-{seq0 + 1}.evil",
+                            "task": {"brief": "evil", "needs": {"item": "evil", "node": "work"}, "role": "builder"},
+                        }
+                    ],
+                }
+            ],
+        }
+        smuggle_only = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"plan": forged}})
+        assert "refused" in smuggle_only and daemon.state.seq == seq0
+        smuggle_rev = daemon.answer({"kind": "drive.revised", "subject": "lane-a", "data": {"plan": forged}})
+        assert "refused" in smuggle_rev and daemon.state.seq == seq0
+
+        # 5. drive.started after sleep drift aligns host.woke + real base_seq, plans ONCE, ignores forged plan.
+        start_calls.clear()
+        applied_kinds.clear()
+        clock[0] += daemon_mod.SLEPT * 2
+        st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn, "plan": forged}})
+        assert "seq" in st and st["ask"] == f"ask-{st['seq']}" and st["tasks"] == {"a": f"task-{st['seq']}.a"}
+        assert start_calls == [st["seq"]] and f"task-{st['seq']}.evil" not in daemon.state.subjects
+        assert daemon.state[st["ask"]].deliverable == "Single-pass plan"
+
+        # 6. drive.revised calls plan_revise ONCE.
+        revise_calls.clear()
+        rv = daemon.answer(
+            {"kind": "drive.revised", "subject": "lane-a", "data": {"revise": {"items": [{"id": "a", "priority": 4}]}}}
+        )
+        assert "seq" in rv and revise_calls == [1] and daemon.state[st["tasks"]["a"]].priority == 4
+
+        rebuilt = Log(tmp_path / "once.db").replay(rebuild=True)
+        assert rebuilt.defects == {} and rebuilt[st["tasks"]["a"]].priority == 4
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+def test_legacy_raw_drive_events_and_non_drive_rules_replay_and_rebuild_cleanly(tmp_path: Path) -> None:
+    from cc_unichat import reduce as reduce_mod
+
+    for kind in ("decide", "task", "task.updated", "tell", "lane.asked", "lane.stopped", "decision.undone", "page"):
+        assert kind in reduce_mod.RULES
+
+    db = tmp_path / "legacy_and_rules.db"
+    log, state = Log(db), State()
+    for at, kind, sub, data in (
+        (1.0, "budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10}),
+        (2.0, "lane.configured", "lane-a", {"channel": "C1"}),
+        (3.0, "lane.asked", "lane-a", {"text": "ordinary ask"}),
+    ):
+        state, _ = log.append(state, at, kind, sub, data)
+    ask_id = "ask-3"
+    state, _ = log.append(state, 4.0, "run.ended", state["lane-a"].run, {"outcome": "ok"})
+    state, _ = log.append(state, 5.0, "decide", ask_id, {"doc": ASKED})
+    dec_id = "dec-5"
+    state, _ = log.append(state, 5.5, "post.published", "post-5", {"ref": "C1/5.0"})
+    state, _ = log.append(state, 6.0, "decision.answered", dec_id, {"answer": "a"})
+    state, _ = log.append(state, 6.5, "post.published", "post-5", {"ref": "C1/5.0"})
+    state, _ = log.append(state, 7.0, "run.ended", state["lane-a"].run, {"outcome": "ok"})
+    state, _ = log.append(state, 1000.0, "deadline.fired", f"undo-{dec_id}", {"deadline": 6.0 + reduce_mod.UNDO_WINDOW})
+    state, _ = log.append(state, 1000.5, "post.published", "post-5", {"ref": "C1/5.0"})
+
+    # Non-drive decision.undone past window still raises PermissionError in applied() and is ignored in reduce/rebuild.
+    late_undo = Event(state.seq + 1, 1001.0, "decision.undone", dec_id, {})
+    with pytest.raises(PermissionError, match=reduce_mod.UNDO_PASSED):
+        reduce_mod.applied(state, late_undo)
+    state, _ = log.append(state, 1001.0, "decision.undone", dec_id, {})
+    assert state[dec_id].answer == "a" and state.defects == {}
+
+    # Direct raw invalid drive.started raises DriveError.
+    with pytest.raises(drive.DriveError):
+        reduce_mod.applied(state, Event(state.seq + 1, 1002.0, "drive.started", "lane-a", {"drive": {"bad": 1}}))
+
+    # Legacy raw drive.started + legacy raw drive.revised (no "plan" key) replay cleanly alongside later stored plans.
+    legacy_defn = {
+        "deliverable": "Legacy raw drive",
+        "items": [
+            {
+                "id": "w",
+                "worker": "builder",
+                "brief": "Work",
+                "checks": [{"id": "c1", "command": "pytest"}],
+            },
+            {"id": "down", "worker": "builder", "brief": "Downstream", "after": ["w"]},
+        ],
+    }
+    state, _ = log.append(state, 1002.0, "drive.started", ask_id, {"drive": legacy_defn})
+    w_id, c_id, down_id = f"task-{state.seq}.w", f"task-{state.seq}.w.check.c1", f"task-{state.seq}.down"
+    w_run = live_run(state, w_id)
+    state, _ = log.append(
+        state,
+        1003.0,
+        "drive.revised",
+        ask_id,
+        {"revise": {"items": [{"id": "extra", "worker": "find", "brief": "Extra", "after": ["w"]}]}},
+    )
+    extra_id = f"task-{w_id.split('.')[0].split('-')[1]}.extra"
+    # Subsequent stored-plan revision on top of legacy history.
+    stored_rev = drive.plan_revise(
+        state.subjects, ask_id, {"items": [{"id": "down", "after": ["w", "extra"], "priority": 3}]}
+    )
+    state, _ = log.append(state, 1004.0, "drive.revised", ask_id, {"plan": stored_rev})
+
+    # Ordinary task rules still reject gated drive nodes and editing drive node deps.
+    with pytest.raises(PermissionError, match="gated by"):
+        reduce_mod.applied(state, Event(state.seq + 1, 1005.0, "task", ask_id, {"brief": "x", "after": [w_id]}))
+    with pytest.raises(PermissionError, match="cannot edit dependencies of drive node"):
+        reduce_mod.applied(state, Event(state.seq + 1, 1005.0, "task.updated", w_id, {"after": []}))
+    state, _ = log.append(state, 1005.0, "task", ask_id, {"brief": "ordinary after gate", "after": [c_id]})
+
+    rebuilt = Log(db).replay(rebuild=True)
+    assert rebuilt == state and rebuilt.defects == {}
+    assert [r.id for r in rebuilt.of(Run) if r.about == w_id] == [w_run]
+    assert rebuilt[down_id].after == (c_id, extra_id) and rebuilt[down_id].priority == 3
+    log.db.close()
