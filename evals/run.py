@@ -91,7 +91,20 @@ CODEX_TOOL_ITEM_TYPES = frozenset({"command_execution", "file_change", "mcp_tool
 
 OWNER_CLAUDE_ALLOWED = "Bash,Read,Write,Edit,Glob,Grep"
 SIDE_CLAUDE_ALLOWED = "Bash(ccu say *),Bash(ccu show *),Bash(ccu ruling *),Bash(ccu tell *)"
-GEMINI_OWNER_DENIED_PREFIXES = ("/", "~", "gh", "git", "curl", "wget", "ssh", "scp", "nc", "open", "osascript", "security")
+GEMINI_OWNER_DENIED_PREFIXES = (
+    "/",
+    "~",
+    "gh",
+    "git",
+    "curl",
+    "wget",
+    "ssh",
+    "scp",
+    "nc",
+    "open",
+    "osascript",
+    "security",
+)
 SIDE_GEMINI_PREFIXES = ("ccu say", "ccu show", "ccu ruling", "ccu tell")
 GEMINI_EXCLUDED_TOOLS = (
     "google_web_search",
@@ -249,7 +262,6 @@ class Case:
 @dataclass(frozen=True)
 class RolePrompt:
     system_prompt: str
-    skills_text: str
     plugin_dir: str
     profile: dict[str, Any]
     session_env: dict[str, str]
@@ -364,9 +376,7 @@ def resolve_host_bin(name: str, *, required: bool = True) -> str:
     non_shim = [
         entry
         for entry in entries
-        if entry
-        and Path(entry).resolve() != stub_resolved
-        and not entry.rstrip("/").endswith("mise/shims")
+        if entry and Path(entry).resolve() != stub_resolved and not entry.rstrip("/").endswith("mise/shims")
     ]
     found = shutil.which(name, path=os.pathsep.join(non_shim))
     if found is None and required:
@@ -397,22 +407,13 @@ import cc_unichat
 from cc_unichat import changes, run
 
 changes.REPOS.clear()
-argv = run.command(role, None, True, project_rules=project_rules)
+argv, lead = run.command(role, None, True, project_rules=project_rules)
 pkg_dir = Path(cc_unichat.__file__).resolve().parent
 plugin_dir = pkg_dir / "plugin"
-skills = sorted((plugin_dir / "skills").glob("*/SKILL.md"))
-skills_text = "\\n\\n".join(p.read_text(encoding="utf-8").strip() for p in skills)
-if "--append-system-prompt" in argv:
-    system_prompt = argv[argv.index("--append-system-prompt") + 1]
-else:
-    raw_rules = next(a.split("=", 1)[1] for a in argv if a.startswith("developer_instructions="))
-    system_prompt = json.loads(raw_rules)
-    suffix = f"\\n\\n{skills_text}"
-    if skills_text and system_prompt.endswith(suffix):
-        system_prompt = system_prompt.removesuffix(suffix)
+raw_rules = next((a.split("=", 1)[1] for a in argv if a.startswith("developer_instructions=")), None)
+system_prompt = json.loads(raw_rules) if raw_rules else lead.decode()
 print(json.dumps({
     "system_prompt": system_prompt,
-    "skills_text": skills_text,
     "plugin_dir": str(plugin_dir),
     "profile": dict(run.PROFILES["role"][role]),
     "session_env": dict(run.PROFILES["session"]["env"]),
@@ -435,7 +436,6 @@ print(json.dumps({
     data = json.loads(proc.stdout)
     return RolePrompt(
         system_prompt=data["system_prompt"],
-        skills_text=data["skills_text"],
         plugin_dir=data["plugin_dir"],
         profile=data["profile"],
         session_env=data["session_env"],
@@ -521,8 +521,7 @@ def generate_padding(case: Case) -> list[dict[str, Any]]:
             dec_id = next_id("dec")
             happened = f"{detail} Benchmarks across 2,000 sample assets showed zero regressions on memory or bandwidth."
             matters = (
-                "A default preset lands today with no UI changes; "
-                "a per-album toggle adds settings migration work."
+                "A default preset lands today with no UI changes; a per-album toggle adds settings migration work."
             )
             preset_cost = "Zero UI surface; can add a toggle later."
             toggle_cost = "Extra client settings schema and QA pass."
@@ -595,12 +594,6 @@ def effective_config(config: ModelConfig, role_prompt: RolePrompt) -> ModelConfi
     )
 
 
-def build_system_prompt(case: Case, config: ModelConfig, role_prompt: RolePrompt) -> str:
-    if case.role == "owner" and not config.plugin and role_prompt.skills_text:
-        return f"{role_prompt.system_prompt}\n\n{role_prompt.skills_text}"
-    return role_prompt.system_prompt
-
-
 def write_gemini_policy(path: Path, role: str) -> None:
     def rule(tool: str | tuple[str, ...], decision: str, priority: int, **extra: Any) -> str:
         lines = ["[[rule]]", f"toolName = {json.dumps(tool if isinstance(tool, str) else list(tool))}"]
@@ -609,15 +602,22 @@ def write_gemini_policy(path: Path, role: str) -> None:
 
     if role == "owner":
         rules = [
-            rule("run_shell_command", "deny", 700, commandPrefix=list(GEMINI_OWNER_DENIED_PREFIXES),
-                 denyMessage="Network tools and absolute paths are outside this eval."),
+            rule(
+                "run_shell_command",
+                "deny",
+                700,
+                commandPrefix=list(GEMINI_OWNER_DENIED_PREFIXES),
+                denyMessage="Network tools and absolute paths are outside this eval.",
+            ),
             rule("run_shell_command", "allow", 600, allowRedirection=True),
             rule((*GEMINI_READ_ONLY_TOOLS, "write_file", "replace"), "allow", 600),
         ]
     else:
         rules = [
             rule("run_shell_command", "allow", 600, commandPrefix=list(SIDE_GEMINI_PREFIXES), allowRedirection=True),
-            rule("run_shell_command", "deny", 500, denyMessage="The side role runs only ccu say, show, ruling and tell."),
+            rule(
+                "run_shell_command", "deny", 500, denyMessage="The side role runs only ccu say, show, ruling and tell."
+            ),
         ]
     path.write_text("\n\n".join(rules) + "\n", encoding="utf-8")
 
@@ -692,7 +692,7 @@ def prepare_invocation(
     meta_dir: Path,
     real_rg: str,
 ) -> tuple[list[str], dict[str, str], list[str]]:
-    system_prompt = build_system_prompt(case, config, role_prompt)
+    system_prompt = role_prompt.system_prompt
     env = build_base_env(meta_dir, case.id, config.name, real_rg)
     env["EVAL_PACKAGE"] = str(Path(role_prompt.plugin_dir).parents[1])
     notes: list[str] = []
@@ -736,9 +736,8 @@ def prepare_invocation(
                 notes.append("owner: any shell command and file writes inside Claude Code's sandbox (no network)")
             if config.advisor:
                 argv += ["--advisor", config.advisor]
-            if config.plugin:
+            if config.plugin and case.role != "owner":
                 argv += ["--plugin-dir", role_prompt.plugin_dir]
-                notes.append("loaded plugin skills via --plugin-dir rather than appending SKILL.md to system prompt")
             argv += ["--append-system-prompt", system_prompt]
             return argv, env, notes
 
@@ -1641,13 +1640,9 @@ def validate_verdict(verdict: dict[str, Any], case_snapshot: dict[str, Any]) -> 
         raise ValueError(f"invalid reason: {reason!r}")
     return {
         "good": [
-            {"item": expected, "verdict": entry["verdict"]}
-            for expected, entry in zip(case_snapshot["good"], good)
+            {"item": expected, "verdict": entry["verdict"]} for expected, entry in zip(case_snapshot["good"], good)
         ],
-        "bad": [
-            {"item": expected, "verdict": entry["verdict"]}
-            for expected, entry in zip(case_snapshot["bad"], bad)
-        ],
+        "bad": [{"item": expected, "verdict": entry["verdict"]} for expected, entry in zip(case_snapshot["bad"], bad)],
         "score": score,
         "reason": reason.strip(),
     }
@@ -1889,11 +1884,7 @@ def compute_agreement(
                 for cfg in configs_order:
                     case_scores: list[float] = []
                     for cid in cases_order:
-                        vals = [
-                            float(v["score"])
-                            for v in j_runs.values()
-                            if v["case"] == cid and v["config"] == cfg
-                        ]
+                        vals = [float(v["score"]) for v in j_runs.values() if v["case"] == cid and v["config"] == cfg]
                         if vals:
                             case_scores.append(statistics.median(vals))
                     totals[cfg] = sum(case_scores)
@@ -1966,9 +1957,7 @@ def compute_rollups(
             for cid in cases_order
             if cfg in cells[cid] and cells[cid][cfg]["score"] is not None
         ]
-        bad_hit_cases = sum(
-            1 for cid in cases_order if cfg in cells[cid] and cells[cid][cfg]["any_bad_hit"]
-        )
+        bad_hit_cases = sum(1 for cid in cases_order if cfg in cells[cid] and cells[cid][cfg]["any_bad_hit"])
         failed_checks_total = sum(len(r.get("failed_checks", ())) for r in cfg_runs)
         walls = [float(r["wall_seconds"]) for r in cfg_runs]
         replies = [float(r["seconds_to_first_reply"]) for r in cfg_runs if r.get("seconds_to_first_reply") is not None]
@@ -2152,14 +2141,13 @@ def render_markdown(summary: dict[str, Any], baseline_label: str | None) -> str:
         ]
         lines.append("| " + " | ".join(ag_cols) + " |")
         lines.append("| " + " | ".join("---" for _ in ag_cols) + " |")
+
         def pct(v: float | None) -> str:
             return f"{v * 100:.1f}%" if v is not None else "—"
 
         for pair in agreement:
             rank_cmp = (
-                "yes"
-                if pair["same_rank"]
-                else f"no ({' > '.join(pair['rank_a'])} vs {' > '.join(pair['rank_b'])})"
+                "yes" if pair["same_rank"] else f"no ({' > '.join(pair['rank_a'])} vs {' > '.join(pair['rank_b'])})"
             )
             lines.append(
                 "| "
@@ -2189,7 +2177,7 @@ def render_markdown(summary: dict[str, Any], baseline_label: str | None) -> str:
             if cfg_notes:
                 lines.append(f"- `{cfg}`: " + "; ".join(cfg_notes))
             else:
-                lines.append(f"- `{cfg}`: standard claude CLI isolation and appended system prompt + skills.")
+                lines.append(f"- `{cfg}`: standard claude CLI isolation and appended system prompt.")
     return "\n".join(lines) + "\n"
 
 
@@ -2281,8 +2269,7 @@ def run_judging(
     results: dict[str, Any] = {}
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         futures = {
-            pool.submit(judge_one_run, raw_dir, judge_config, prices, session_env): raw_dir
-            for raw_dir in raw_dirs
+            pool.submit(judge_one_run, raw_dir, judge_config, prices, session_env): raw_dir for raw_dir in raw_dirs
         }
         for future in as_completed(futures):
             verdict = future.result()

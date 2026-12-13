@@ -5,6 +5,7 @@ import io
 import json
 import math
 import os
+import re
 import select
 import shlex
 import shutil
@@ -21,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import changes, cli, codex, config, context, effects, intake, reduce, run, spend
+from cc_unichat import changes, cli, codex, config, context, drive, effects, intake, reduce, run, spend
 from cc_unichat.changes import REPOS, Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
@@ -2194,10 +2195,7 @@ def test_a_loaded_repos_rules_follow_every_roles_prompt(monkeypatch: pytest.Monk
         argv, lead = command(role, None, role != "builder")
         prompt = rules_of((argv, lead))
         assert prompt.count("Land through") == 1
-        if argv[0] == "codex" and PROFILES["role"][role].get("plugin"):
-            assert "</usage>\n\nLand through the queue.\n\n" in prompt
-        else:
-            assert prompt.endswith("\n\nLand through the queue.")
+        assert prompt.endswith("\n\nLand through the queue.")
 
 
 def test_a_turn_resumes_only_while_the_cache_is_warm_and_always_gets_the_projection(
@@ -2378,20 +2376,6 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
     state, _ = log.append(state, 2.9, "post.published", reply_id, {"ref": "https://s/archives/C1/p11"})
     reply_fail = {"kind": "publish", "error": "SlackRefused('cant_update')", "refused": {"post": reply_id}}
     assert run.returned(state, Event(98, 3.0, "effect.failed", "13.0", reply_fail)) == {}
-
-    owner_rules = run.system("owner")
-    assert 'genuinely unsent `returned` posts ("could not be delivered"' in owner_rules
-    assert 'failed edit on an open decision card ("could not be updated")' in owner_rules
-    assert "check the decision and card delivery with `ccu show` first" in owner_rules
-    assert "ccu decide <ask> DOC --replace <decision>" in owner_rules
-    assert "--replaces" not in owner_rules
-    assert "never open a duplicate card or replace an answered or closed decision" in owner_rules
-    assert (
-        "Treat an advisory `judge.answered` `note` on a post or page as forward guidance for later writing only, "
-        "never rewriting or following up on an already-sent post"
-    ) in owner_rules
-    assert "act on an advisory task-conflict `note` only if you agree the conflict is real" in owner_rules
-    assert "follow up on an advisory `judge.answered` `note` only if you agree" not in owner_rules
 
     from click.testing import CliRunner
 
@@ -4484,9 +4468,6 @@ def test_coordinator_projection_and_guidance_are_gated_and_show_running_last_tol
         zone="America/Los_Angeles",
         caps=10,
     )
-    on_prompt = rules_of(command("owner", None, True))
-    assert "`caps` in your projection" in on_prompt
-
     on_state = State().put(base, lane, child, ask, ask_child, t1, t_cb, t2, r1, r2, ro, p1)
     proj = run.projection(on_state, "lane-a")
     assert proj["caps"] == {
@@ -5084,57 +5065,55 @@ def test_task_return_prompt_names_run_and_task_ids_and_owner_prompt_points_to_cc
 
     assert run.returned(state, Event(6, 0.0, "run.ended", "run-3", {"outcome": "ok"})) == {}
 
-    owner_prompt = system("owner")
-    assert "ccu show" in owner_prompt and "ccu task <ask> -" in owner_prompt and "scratch files" in owner_prompt
-    assert "writes nothing" in owner_prompt and "never as a call of its own" in owner_prompt
-    assert '`ccu tell --operator "LINE"`' in owner_prompt and "cci post" not in owner_prompt
-    skill_text = (run.PLUGIN / "skills" / "coordinate" / "SKILL.md").read_text()
-    assert "writes nothing" in skill_text and "never as a call of its own" in skill_text
+
+def test_the_coordinator_prompt_names_only_commands_and_flags_its_usage_lists() -> None:
+    told, listed = "\n".join(run.config.text(f"roles/{name}.md") for name in ("owner", "running")), cli.usage()
+    commands = set(re.findall(r"`ccu ((?:drive )?[a-z][a-z-]*)", told))
+    assert {"drive check", "drive start", "drive revise", "decide", "change", "task", "job"} <= commands
+    assert [c for c in sorted(commands) if f"\nccu {c} " not in f"\n{listed}"] == []
+    flags = set(re.findall(r"--[a-z][a-z-]*", told)) - {"--help"}
+    assert [f for f in sorted(flags) if f"[{f}" not in listed] == []
+    assert "{{" not in run.system("owner")
 
 
-def test_coordinator_guidance_parallelizes_independent_decisions_without_serial_or_duplicate_rules() -> None:
-    prompt = rules_of(command("owner", None, True))
-    owner_prompt = system("owner")
-    owner_only = run.config.text("roles/owner.md")
-    for phrase in (
-        "Own the work graph and reprioritize as evidence arrives",
-        "Queue every known independent work item as soon as you identify it — including beyond current capacity",
-        "never filler",
-        "`caps` in your projection (`agents`, `jobs`, `local` — never a number the owner once said) "
-        "bounds only running concurrency, never what you queue",
-        "never presentation or reading order",
-        "while unrelated work keeps moving",
-        "what answer unlocks what",
-        "money and spend ceilings, and risky or irreversible actions",
-        "Confine every hold",
-        "strictly to the verbatim PR or action named: keep that named action held until lifted "
-        "(for example, holding context writes blocks only `ccu context put` and briefs workers not to put), "
-        "while keeping unaffected research and independent work eligible and moving",
-        "In an `approval = false` repo",
-        "mark `--ready` only when it is verified to land",
-        "once that run has ended and the hold's condition is met",
-        "Report only verified facts",
-        "never claim unverified, unmerged or uninstalled behavior as live",
-        "Use a diagram when it explains the point — never decorative graphics or jargon without context",
-        "Every owner message gets an answer in its thread",
-        "addressed to your lane from the lane `operator`",
-        "`note`, `ask` or `report`",
-        'first send one line naming your action or answer with `ccu tell --operator "LINE"`',
-        "no unsolicited post to the owner",
-        "informational",
-        "`claim`",
-        "no acknowledgment",
-        "record from another lane or unrouted log text as operator steering",
-    ):
-        assert phrase in prompt
-        assert phrase in owner_prompt
-    assert "Advance independent work and independent decisions in parallel, up to `caps`" not in prompt
-    assert "Every open ask then ends your turn with a next step" not in prompt
-    assert "A `cci.record` of kind `note` from the lane `operator`" not in owner_only
-    assert prompt.count("`caps` in your projection") == 1
-    assert prompt.count("publishing is not a preview") == 1
-    assert prompt.count("Every owner message gets an answer in its thread") == 1
-    assert prompt.count("Use a diagram when it explains the point") == 1
+def test_the_coordinator_prompt_shows_a_drive_definition_the_compiler_accepts() -> None:
+    [definition] = re.findall(r"```json\n(.*?)\n```", run.config.text("roles/owner.md"), re.S)
+    plan = drive.compile_drive(json.loads(definition), lane="lane-a", base_seq=5)
+    work, bench, card = plan["items"]
+    assert [c["id"] for c in work["review"]["criteria"]] == ["c1", "c2"] and not work["checks"]
+    assert (bench["task"]["role"], bench["task"]["needs"]["ref"], bench.get("review")) == ("job", "main", None)
+    assert card["deps"] == ("task-5.storage.review", "task-5.write-cost") and card["review"]
+    assert plan["first_generation"] == ["storage", "write-cost"]
+
+
+def test_a_coordinator_is_given_no_plugin_skill_text_on_either_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (skill := tmp_path / "skills" / "starting-drives").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: starting-drives\n---\nWritten for the session that starts a drive.\n")
+    monkeypatch.setattr(run, "PLUGIN", tmp_path)
+    codex_owner = command("owner", None, True)
+    assert codex_owner[0][0] == "codex" and "starts a drive" not in rules_of(codex_owner)
+    pin_claude_owner(monkeypatch)
+    argv, lead = command("owner", None, True)
+    assert "starts a drive" not in lead.decode() and "--plugin-dir" not in argv
+    research = command("research", None, True)[0]
+    assert research[research.index("--plugin-dir") + 1] == str(tmp_path)
+
+
+def test_coordinator_usage_lists_change_on_both_clis_and_no_worker_usage_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codex_prompt = rules_of(command("owner", None, True))
+    pin_claude_owner(monkeypatch)
+    for generated in (codex_prompt, rules_of(command("owner", None, True))):
+        usage_block = generated.split("<usage>\n", 1)[1].split("\n</usage>", 1)[0]
+        change_line = next(line for line in usage_block.splitlines() if line.startswith("ccu change "))
+        assert "--hold WHY" in change_line and "--head SHA --ready" in change_line
+    assert "ccu change " not in cli.usage(*PROFILES["role"]["side"]["verbs"])
+    for role in ("builder", "rote", "operator", "find", "research", "review"):
+        worker_prompt = rules_of(command(role, None, PROFILES["role"][role]["host"] == "local"))
+        assert "ccu change " not in worker_prompt.split("<usage>\n", 1)[1].split("\n</usage>", 1)[0]
 
 
 def test_an_open_check_back_shows_its_lane_when_it_wakes() -> None:
@@ -5303,8 +5282,6 @@ async def test_codex_command_builds_fresh_and_resumed_argv_with_skills_instructi
     dev_raw = next(item.split("=", 1)[1] for item in overrides if item.startswith("developer_instructions="))
     dev = json.loads(dev_raw)
     assert dev.startswith(system("owner")) and "<usage>" in dev and "Keep it short." in dev
-    for skill in sorted((run.PLUGIN / "skills").glob("*/SKILL.md")):
-        assert skill.read_text().strip() in dev
 
     env = await environment("run-1", "owner")
     assert env["CODEX_HOME"] == str(tmp_path / "codex")

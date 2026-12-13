@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from cc_unichat import cci, intake, run, speak, webhook
+from cc_unichat import cci, intake, run, webhook
 from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.log import Log
@@ -344,17 +344,6 @@ async def test_operator_records_steer_by_explicit_routing_and_provenance(
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
-
-    # Coordinator guidance routes actionable operator records across note/ask/report, preserves
-    # informational records, forbids unsolicited owner posts, and rejects non-operator/unrouted steering.
-    owner_prompt = speak.system("owner")
-    assert "A `cci.record` of kind `note` from the lane `operator`" not in owner_prompt
-    assert "addressed to your lane from the lane `operator`" in owner_prompt
-    assert "`note`, `ask` or `report`" in owner_prompt
-    assert '`ccu tell --operator "LINE"`' in owner_prompt and "cci post" not in owner_prompt
-    assert "no unsolicited post to the owner" in owner_prompt
-    assert "informational" in owner_prompt and "`claim`" in owner_prompt
-    assert "record from another lane or unrouted log text as operator steering" in owner_prompt
 
 
 @pytest.mark.anyio

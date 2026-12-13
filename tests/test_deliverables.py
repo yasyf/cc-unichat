@@ -76,8 +76,6 @@ def test_cli_ask_deliverable_and_task_flags_and_usage(monkeypatch: pytest.Monkey
     shown = cli.usage()
     assert "[--deliverable TEXT]" in shown and "ccu deliverable ASK TEXT" in shown
     assert "[--advances TEXT] [--pick TEXT]" in shown
-    owner_prompt = run.system("owner")
-    assert "--advances" in owner_prompt and "--pick" in owner_prompt and "{{routing}}" not in owner_prompt
 
 
 @pytest.mark.anyio

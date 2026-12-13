@@ -12,14 +12,13 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import cci, changes, config, picture, run, speak
+from cc_unichat import cci, changes, picture, run
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
 from cc_unichat.model import Ask, Effect, Post, Record, State
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
-from tests.test_run import command, rules_of
 
 ROOT = Path(__file__).resolve().parent.parent
 HOLD_TEXT = (
@@ -318,21 +317,6 @@ async def test_live_coordinator_inbox_preserves_verbatim_operator_hold_scope(
         assert not list(daemon.state.of(Post))
     finally:
         await close_daemon(daemon)
-
-
-def test_owner_guidance_carries_minimal_reusable_hold_scope_rule() -> None:
-    prompt = rules_of(command("owner", None, True))
-    owner_only = config.text("roles/owner.md")
-    expected = (
-        "Confine every hold — a PR `--hold`, operator hold or owner pause — strictly to the verbatim PR or action "
-        "named: keep that named action held until lifted (for example, holding context writes blocks only "
-        "`ccu context put` and briefs workers not to put), while keeping unaffected research and independent work "
-        "eligible and moving."
-    )
-    assert expected in owner_only
-    assert expected in speak.system("owner")
-    assert expected in prompt
-    assert prompt.count("Confine every hold") == 1
 
 
 def test_scoped_operator_hold_eval_fixture_and_checks() -> None:

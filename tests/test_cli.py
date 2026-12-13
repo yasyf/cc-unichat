@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -14,7 +15,7 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import changes, cli, config, effects, intake, pages, run, spend, web
+from cc_unichat import changes, cli, config, drive, effects, intake, pages, run, spend, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
 from cc_unichat.daemon import NAMELESS, STARTING, Daemon
@@ -52,6 +53,37 @@ def test_owner_usage_say_line_names_block_kinds_and_when_to_use_a_visual() -> No
         "before and after",
     ):
         assert token in say_line
+
+
+def test_owner_usage_includes_exact_head_change_ready_and_hold() -> None:
+    change_line = next(line for line in cli.usage().splitlines() if line.startswith("ccu change "))
+    assert not change_line.endswith("...")
+    for token in ("ccu change PR", "[--head TEXT]", "[--hold TEXT]", "[--ready]", "--hold WHY", "--head SHA --ready"):
+        assert token in change_line
+    assert "ccu change " not in cli.usage(*run.PROFILES["role"]["side"]["verbs"])
+    assert "ccu change " not in cli.usage("problem", "tell")
+
+
+def test_every_drive_command_help_names_each_field_the_schema_accepts() -> None:
+    defs = drive.SCHEMA["$defs"]
+    for name in ("check", "start", "revise"):
+        text = CliRunner().invoke(cli.main, ["drive", name, "--help"]).output
+        for part in ("kind_fields", "item_base", "criterion", "check"):
+            assert all(re.search(rf"\b{field}\b", text) for field in defs[part]["properties"]), (name, part)
+
+
+def test_owner_usage_page_line_states_the_glance_and_scope_shapes_the_validator_demands() -> None:
+    page_line = next(line for line in cli.usage().splitlines() if line.startswith("ccu page "))
+    assert not page_line.endswith("...")
+    for token in ('"glance": {"tone": plain|good|warn|bad, "status", "next"}', '"items" or "scope" ask:<ask id>|lane:'):
+        assert token in page_line
+    glance = {"tone": "plain", "status": "Checking", "next": "Rank"}
+    page = {"title": "Map", "glance": glance, "blocks": [{"kind": "tasks", "scope": "ask:ask-8800"}]}
+    pages.check(page)
+    bare_scope = page | {"blocks": [{"kind": "tasks", "scope": "ask-8800"}]}
+    for bad in (page | {"glance": glance | {"tone": "info"}}, bare_scope):
+        with pytest.raises(ValueError):
+            pages.check(bad)
 
 
 def test_cli_decide_replace_sends_replaces_in_event_data(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1482,8 +1514,6 @@ def test_cli_check_validates_page_say_and_decide_offline_without_side_effects(
     assert "page|say|decide DOC" in check_help and "throwaway" in check_help
     assert "ccu check page|say|decide DOC" in cli.usage()
     assert "ccu check page DOC" in runner.invoke(main, ["page", "--help"]).output
-    owner_prompt = run.system("owner")
-    assert "ccu check page|say|decide DOC" in owner_prompt and "publishing is not a preview" in owner_prompt
 
     def arch_page(note_len: int = 56, hold_len: int = 60) -> dict[str, Any]:
         return {
