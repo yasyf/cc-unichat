@@ -387,6 +387,22 @@ function applyView(current, patch) {
     }
     next[key] = val;
   }
+  if (next.links) {
+    let links = next.links;
+    for (const [id, c] of Object.entries(patch.changes ?? {})) {
+      if (id in links) {
+        if (links === next.links) links = { ...links };
+        links[id] = c?.approval ? `#/queue/${c.approval}` : `#/item/${id}`;
+      }
+    }
+    for (const l of patch.lanes ?? []) {
+      if (l.id in links) {
+        if (links === next.links) links = { ...links };
+        links[l.id] = `#/${l.rank < 2 ? 'priority' : 'lane'}/${l.id}`;
+      }
+    }
+    next.links = links;
+  }
   return next;
 }
 
@@ -3071,6 +3087,7 @@ window.addEventListener('hashchange', () => {
   render();
   window.scrollTo(0, scrolls.get(lastHash) ?? 0);
   reviewOpenItem();
+  flushSync();
 });
 
 document.addEventListener('pointerover', (event) => {
@@ -3294,36 +3311,302 @@ async function earlier() {
   renderPage();
 }
 
+const staleIds = new Set();
+const staleSlices = new Set();
+let syncing = false;
+let syncEpoch = 0;
+
+const isPageId = (id) => id === 'cost' || id.startsWith('page-');
+const isDecId = (id) => id.startsWith('dec-') || /^[\w.-]+\/[\w.-]+#\d+(?:\.\d+)?@/.test(id);
+const isChangeId = (id) => /^[\w.-]+\/[\w.-]+#\d+(?:\.\d+)?$/.test(id);
+const isAskId = (id) => id.startsWith('ask-');
+const isTaskId = (id) => id.startsWith('task-');
+const isRunId = (id) => id.startsWith('run-');
+const isCiteId = (id) => id.startsWith('ruling-') || (id.includes('/') && !isDecId(id) && !isChangeId(id));
+const isLaneId = (id) => !(isPageId(id) || isDecId(id) || isChangeId(id) || isAskId(id) || isTaskId(id) || isRunId(id) || isCiteId(id));
+
+function clearSettledReceipts() {
+  if (!view) return;
+  for (const [id, receipt] of receipts) {
+    if (!receipt.pending && !receipt.error && id in view.decisions && receipt.before !== JSON.stringify(view.decisions[id])) receipts.delete(id);
+  }
+}
+
+function markChanged(ids) {
+  if (!view || !ids?.length) return;
+  const batch = new Set(ids);
+  for (const id of batch) {
+    if (fetchedItems.has(id)) fetchedItems.delete(id);
+    if (!isLaneId(id)) staleIds.add(id);
+    if (id === 'cost') staleSlices.add('cost');
+    else if (isLaneId(id)) { staleSlices.add('lanes'); staleSlices.add('queue'); }
+    else if (isDecId(id)) { staleSlices.add('queue'); staleSlices.add('listed'); }
+    else if (isChangeId(id)) staleSlices.add('queue');
+    else if (isAskId(id)) {
+      if (!(id in view.asks)) { staleSlices.add('lanes'); staleSlices.add('queue'); }
+    } else if (isTaskId(id)) {
+      if (view.queue.some((q) => q.unlocks?.some((u) => u.id === id))) staleSlices.add('queue');
+    } else if (isPageId(id)) {
+      const lid = id.startsWith('page-') ? id.slice(5) : '';
+      const isLanePg = Boolean(lid && view.lanes?.some((l) => l.id === lid));
+      if (!(id in (view.pages ?? {}))) {
+        staleSlices.add('listed');
+        if (isLanePg) staleSlices.add('lanes');
+      } else if (!isLanePg || batch.has(lid)) {
+        staleSlices.add('listed');
+      }
+    }
+  }
+}
+
+function blockRefs(b) {
+  const out = [...(b.items ?? []), ...(b.questions ?? []), ...(b.prs ?? []), ...(b.steps ?? []).flatMap((s) => s.items ?? [])];
+  if (b.change) out.push(b.change);
+  if (b.card) out.push(b.card);
+  if (b.run) out.push(b.run);
+  if (b.kind === 'cost') out.push('cost');
+  return out;
+}
+
+function pageTouches(pg, pageId, stale) {
+  if (stale.has(pageId)) return true;
+  if (!pg) return false;
+  if (pg.about && stale.has(pg.about)) return true;
+  if (pg.ask?.id && stale.has(pg.ask.id)) return true;
+  const decId = pageDecisionId(pg);
+  if (decId && stale.has(decId)) return true;
+  for (const b of pg.blocks ?? []) {
+    if (blockRefs(b).some((x) => stale.has(x))) return true;
+    if (b.scope === 'all' && [...stale].some((x) => !isCiteId(x) && !isPageId(x))) return true;
+    if (b.scope?.startsWith('lane:') && stale.has(b.scope.slice(5))) return true;
+    if (b.scope?.startsWith('ask:') && stale.has(b.scope.slice(4))) return true;
+  }
+  for (const slice of Object.values(pg.rows ?? {})) {
+    for (const list of [slice?.tasks, slice?.runs, slice?.items, slice?.decisions]) {
+      if ((list ?? []).some((x) => x?.id && stale.has(x.id))) return true;
+    }
+  }
+  return false;
+}
+
+function collectPageIds(pg, pageId, stale, out) {
+  if (pageTouches(pg, pageId, stale)) out.add(pageId);
+  const decId = pg ? pageDecisionId(pg) : (pageId.startsWith('page-dec-') ? pageId.slice(5) : null);
+  if (decId && stale.has(decId)) { out.add(decId); out.add(pageId); }
+  if (pg?.ask?.id && stale.has(pg.ask.id)) out.add(pg.ask.id);
+  for (const b of pg?.blocks ?? []) {
+    for (const x of blockRefs(b)) if (stale.has(x)) out.add(x);
+  }
+  for (const slice of Object.values(pg?.rows ?? {})) {
+    for (const list of [slice?.decisions, slice?.items]) {
+      for (const x of list ?? []) if (x?.id && stale.has(x.id)) out.add(x.id);
+    }
+  }
+  if (decId) {
+    for (const id of stale) if (isAskId(id) && (!(id in view.asks) || view.asks[id]?.about === decId)) out.add(id);
+  }
+  for (const id of stale) if (isCiteId(id) && id in (view.citations ?? {})) out.add(id);
+}
+
+function planSync() {
+  if (!view) return { ids: [], slices: [] };
+  const slices = new Set();
+  const ids = new Set();
+  for (const s of ['queue', 'lanes', 'listed']) if (staleSlices.has(s)) slices.add(s);
+  const showsCost = route.page === 'agents' || route.page === 'now' || (route.page === 'page' && route.id === 'cost');
+  if (showsCost && staleSlices.has('cost')) slices.add('cost');
+  for (const id of staleIds) {
+    if (receipts.has(id) || lastAnswer?.id === id || citeState.id === id || view.band?.incidents?.includes(id)) ids.add(id);
+  }
+  if (route.page === 'queue') {
+    const show = route.params.get('show') ?? 'all';
+    const proj = route.params.get('project');
+    const projName = proj != null ? (projectFor(proj)?.name ?? proj) : null;
+    const prio = route.params.get('priority');
+    const qFocused = focused();
+    const askFits = (a) => a && (projName == null || a.project === projName) && (!prio || a.priorities?.includes(prio) || a.lane === prio);
+    for (const id of staleIds) {
+      if (isDecId(id) || isChangeId(id)) ids.add(id);
+      else if (isCiteId(id) && id in (view.citations ?? {})) ids.add(id);
+      else if (isAskId(id)) {
+        const a = view.asks[id];
+        if (!a || a.about || view.queue.some((q) => q.ask === id) || (show !== 'decisions' && askFits(a))) ids.add(id);
+      } else if (isTaskId(id) && show !== 'decisions') {
+        const t = view.tasks[id];
+        const a = t && view.asks[t.ask];
+        if (!t || askFits(a)) ids.add(id);
+      } else if (isRunId(id)) {
+        const r = view.runs.find((x) => x.id === id);
+        if (view.queue.some((q) => q.runs?.includes(id)) || (qFocused?.ask && (r?.about === qFocused.ask || r?.ask === qFocused.ask))) ids.add(id);
+      }
+    }
+    if (qFocused) {
+      const decPageId = `page-${qFocused.id}`;
+      if (decPageId in (view.pages ?? {}) && pageTouches(view.pages[decPageId], decPageId, staleIds)) ids.add(decPageId);
+    }
+  } else if (route.page === 'now') {
+    for (const id of staleIds) if (isAskId(id) || isTaskId(id) || isRunId(id) || isChangeId(id) || isDecId(id)) ids.add(id);
+  } else if (['project', 'lane', 'priority'].includes(route.page)) {
+    const scopeLanes = new Set(
+      route.page === 'lane' ? [route.id] : route.page === 'project' ? (projectFor(route.id)?.lanes.map((l) => l.id) ?? []) : [route.id]
+    );
+    const inLane = (lid) => (route.page === 'priority' ? lid === route.id : scopeLanes.has(lid));
+    const laneTouched = slices.has('lanes') || [...scopeLanes].some((l) => staleIds.has(`page-${l}`));
+    for (const id of staleIds) {
+      if (isAskId(id)) {
+        const a = view.asks[id];
+        if (!a || inLane(a.lane) || (route.page === 'priority' && a.priorities?.includes(route.id))) ids.add(id);
+      } else if (isTaskId(id)) {
+        const t = view.tasks[id];
+        if (t ? (inLane(t.lane) || (route.page === 'priority' && view.asks[t.ask]?.priorities?.includes(route.id))) : laneTouched) ids.add(id);
+      } else if (isRunId(id)) {
+        const r = view.runs.find((x) => x.id === id);
+        if (r ? (inLane(r.lane) || (route.page === 'priority' && view.asks[r.ask]?.priorities?.includes(route.id))) : laneTouched) ids.add(id);
+      } else if (isChangeId(id)) {
+        const c = view.changes[id];
+        if (c ? (inLane(c.lane) || (route.page === 'priority' && view.asks[c.ask]?.priorities?.includes(route.id))) : laneTouched) ids.add(id);
+      } else if (isDecId(id)) {
+        const d = view.decisions[id];
+        if (d ? (inLane(d.lane) || (route.page === 'priority' && view.asks[d.ask]?.priorities?.includes(route.id))) : laneTouched) ids.add(id);
+      }
+    }
+    if (route.page === 'lane') {
+      const lp = `page-${route.id}`;
+      if (pageTouches(view.pages?.[lp], lp, staleIds)) ids.add(lp);
+    }
+  } else if (route.page === 'agents') {
+    for (const id of staleIds) {
+      if (isRunId(id) || isTaskId(id) || isAskId(id) || (shouldShowMap('agents') && (isChangeId(id) || isDecId(id)))) ids.add(id);
+    }
+    for (const r of view.runs) if (r.about && staleIds.has(r.about)) ids.add(r.id);
+  } else if (route.page === 'page') {
+    collectPageIds(pageOf(route.id), route.id, staleIds, ids);
+  } else if (route.page === 'item') {
+    const iid = route.id;
+    const cur = subject(iid);
+    const data = cur?.data;
+    if (staleIds.has(iid)) ids.add(iid);
+    if (cur?.kind === 'Page') {
+      collectPageIds(data, data.id || iid, staleIds, ids);
+    } else if (cur?.kind === 'Ask') {
+      const rel = new Set([...(data.tasks ?? []), ...(data.changes ?? []), ...(data.decisions ?? []), ...(data.on ?? []), ...(data.pages ?? []).map((p) => p.id)]);
+      for (const tid of data.tasks ?? []) for (const rid of taskOf(tid)?.runs ?? []) rel.add(rid);
+      for (const id of rel) if (staleIds.has(id)) ids.add(id);
+      for (const id of staleIds) {
+        if (isRunId(id) && (runOf(id)?.ask === iid || runOf(id)?.about === iid)) ids.add(id);
+        else if (isCiteId(id) && id in (view.citations ?? {})) ids.add(id);
+      }
+    } else if (cur?.kind === 'Task') {
+      if (data.ask && staleIds.has(data.ask)) ids.add(data.ask);
+      for (const rid of data.runs ?? []) if (staleIds.has(rid)) ids.add(rid);
+      for (const id of staleIds) if (isRunId(id) && runOf(id)?.about === iid) ids.add(id);
+    } else if (cur?.kind === 'Run') {
+      if (data.about && staleIds.has(data.about)) { ids.add(data.about); ids.add(iid); }
+      if (data.ask && staleIds.has(data.ask)) { ids.add(data.ask); ids.add(iid); }
+    } else if (cur?.kind === 'Pull request') {
+      if (data.approval && staleIds.has(data.approval)) ids.add(data.approval);
+      if (data.ask && staleIds.has(data.ask)) ids.add(data.ask);
+      const qTargets = [iid, data.approval].filter(Boolean);
+      const revAsks = new Set(entries(view.asks).filter(([, a]) => qTargets.includes(a.about)).map(([k]) => k));
+      for (const id of staleIds) {
+        if (isAskId(id) && (!(id in view.asks) || qTargets.includes(view.asks[id]?.about))) ids.add(id);
+        else if (isRunId(id) && (runOf(id)?.about === iid || revAsks.has(runOf(id)?.about) || revAsks.has(runOf(id)?.ask))) ids.add(id);
+      }
+    } else if (cur?.kind === 'Decision') {
+      const decId = data.id || iid;
+      const decPg = `page-${decId}`;
+      if (pageTouches(pageOf(decPg), decPg, staleIds)) ids.add(decPg);
+      if (data.change && staleIds.has(data.change)) ids.add(data.change);
+      if (data.ask && staleIds.has(data.ask)) ids.add(data.ask);
+      for (const id of staleIds) {
+        if (isAskId(id) && (!(id in view.asks) || view.asks[id]?.about === decId)) ids.add(id);
+        else if (isCiteId(id) && id in (view.citations ?? {})) ids.add(id);
+      }
+    }
+  }
+  return { ids: [...ids], slices: [...slices] };
+}
+
+async function flushSync() {
+  if (syncing || !view) return;
+  const plan = planSync();
+  if (!plan.ids.length && !plan.slices.length) return;
+  syncing = true;
+  const epoch = syncEpoch;
+  for (const id of plan.ids) staleIds.delete(id);
+  for (const s of plan.slices) staleSlices.delete(s);
+  let ok = false;
+  try {
+    const res = await fetch('/api/sync', {
+      method: 'POST',
+      headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content },
+      body: JSON.stringify(plan),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (epoch !== syncEpoch) return;
+    ok = true;
+    view = applyView(view, data.view);
+    headingNameSet = null;
+    clearSettledReceipts();
+    render();
+    reviewOpenItem();
+  } catch {
+    if (epoch === syncEpoch) {
+      for (const id of plan.ids) staleIds.add(id);
+      for (const s of plan.slices) staleSlices.add(s);
+    }
+  } finally {
+    syncing = false;
+    if (ok && epoch === syncEpoch) flushSync();
+  }
+}
+
 const stream = new EventSource('/stream');
 stream.addEventListener('open', () => { setConnection('<span class="connection-dot connected"></span>Connected'); });
 stream.addEventListener('error', () => { setConnection('<span class="connection-dot reconnecting"></span>Reconnecting'); });
 stream.addEventListener('message', (event) => {
   const message = JSON.parse(event.data);
-  view = applyView('history' in message ? null : view, message.view);
-  if ('history' in message && !message.since) {
-    [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
-    historyRange = message.range ?? null;
+  const hadMoments = moments.length;
+  if ('history' in message) {
+    syncEpoch++;
+    staleIds.clear();
+    staleSlices.clear();
+    fetchedItems.clear();
+    view = applyView(null, message.view);
+    if (!message.since) {
+      [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
+      historyRange = message.range ?? null;
+    }
+  } else if ('view' in message) {
+    view = applyView(view, message.view);
   }
-  moments = mergeMoments(moments, humanizeMoments([...(message.since ? message.history : []), ...(message.moments ?? [])]));
-  if (historyRange && !historyRange.complete && moments.length) {
-    const latest = Math.max(...moments.map((m) => m.at));
-    if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
+  const incomingMoments = humanizeMoments([...(message.since ? message.history : []), ...(message.moments ?? [])]);
+  if (incomingMoments.length) {
+    moments = mergeMoments(moments, incomingMoments);
+    if (historyRange && !historyRange.complete && moments.length) {
+      const latest = Math.max(...moments.map((m) => m.at));
+      if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
+    }
   }
-  headingNameSet = null;
-  for (const [id, receipt] of receipts) {
-    if (!receipt.pending && !receipt.error && id in view.decisions && receipt.before !== JSON.stringify(view.decisions[id])) receipts.delete(id);
+  if ('changed' in message) markChanged(message.changed);
+  if ('history' in message || 'view' in message || moments.length !== hadMoments) {
+    headingNameSet = null;
+    clearSettledReceipts();
+    render();
+    if (!warmed) {
+      warmed = true;
+      if ('requestIdleCallback' in window) requestIdleCallback(warm); else setTimeout(warm, 0);
+    }
+    reviewOpenItem();
   }
-  render();
-  if (!warmed) {
-    warmed = true;
-    if ('requestIdleCallback' in window) requestIdleCallback(warm); else setTimeout(warm, 0);
-  }
+  if ('changed' in message) flushSync();
   notify(message.news ?? []);
-  reviewOpenItem();
 });
 if (!location.hash || location.hash === '#main') history.replaceState(null, '', '#/queue');
 window.__ccuReady = async () => {
   const settled = () => {
+    if (syncing) return false;
     const s = document.getElementById('screen');
     if (!s || s.querySelector('.loading-state')) return false;
     return [...document.querySelectorAll('cc-page')].every((p) => {

@@ -37,6 +37,7 @@ from cc_unichat.model import (
     State,
     Subject,
     Task,
+    Undo,
     Wait,
     until,
 )
@@ -5175,3 +5176,479 @@ def test_site_decision_labels_reuse_server_fields_and_preserve_older_inputs() ->
     assert "Answered 3:45 PM: Keep" in got["hostedLegacyAt"]
     assert "Closed 3:45 PM: Done elsewhere" in got["hostedClosed"]
     assert "Closed: Withdrawn." in got["rowClosed"]
+
+
+@pytest.mark.anyio
+async def test_synthetic_burst_with_and_without_stream_runs_zero_per_event_projections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_700_000_000.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "C1/1.0", {"text": "burst ask", "channel": "C1"})
+    ask1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask1, {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", ask1, {"brief": "burst task"})
+    t1 = next(t.id for t in daemon.state.of(Task))
+    r1 = next(r.id for r in daemon.state.live(Run) if r.about == t1)
+    channel = web.Web(daemon)
+
+    real_project, real_page = web.project, daemon.log.page
+    calls = {"project": 0, "history": 0}
+
+    def counted_project(*a: Any, **kw: Any) -> dict[str, Any]:
+        calls["project"] += 1
+        return real_project(*a, **kw)
+
+    def counted_page(*a: Any, **kw: Any) -> list[Event]:
+        calls["history"] += 1
+        return real_page(*a, **kw)
+
+    monkeypatch.setattr(web, "project", counted_project)
+    monkeypatch.setattr(daemon.log, "page", counted_page)
+
+    assert not hasattr(web, "fingerprints") and not hasattr(web, "diff_view")
+
+    # Burst WITHOUT an open stream: zero projections, zero history scans.
+    for i in range(60):
+        daemon.submit("run.alive", r1, {"progress": f"Read: file_{i}.py"})
+        daemon.submit("reacted", "C1/1.0", {"emoji": "eyes"})
+    assert calls == {"project": 0, "history": 0}
+
+    # Open one stream (initial snapshot runs project() once + page() once), then burst WITH stream open.
+    server, reader, writer = await opened(channel)
+    try:
+        first = await frames(reader)
+        assert "history" in first and "view" in first
+        assert calls["project"] == 1
+        calls["project"] = calls["history"] = 0
+
+        for i in range(60):
+            daemon.submit("run.alive", r1, {"progress": f"Edit: file_{i}.py"})
+        [pending] = channel.streams.values()
+        assert pending["changed"] == {r1, t1, ask1, "page-lane-a"}
+        pushed = await frames(reader)
+        assert "view" not in pushed and set(pushed["changed"]) == {r1, t1, ask1, "page-lane-a"}
+        assert calls == {"project": 0, "history": 0}
+
+        # Empty heartbeat (no visible Run field change) pushes nothing over the stream.
+        daemon.submit("run.alive", r1, {})
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(frames(reader), 0.2)
+        assert calls == {"project": 0, "history": 0}
+    finally:
+        writer.close()
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+
+@pytest.mark.anyio
+async def test_affected_captures_indirect_subject_effects_and_sync_enforces_access_and_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_700_000_000.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "C1/1.0", {"text": "parent ask", "channel": "C1"})
+    ask1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask1, {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", ask1, {"brief": "work task"})
+    t1 = next(t.id for t in daemon.state.of(Task))
+    r1 = next(r.id for r in daemon.state.live(Run) if r.about == t1)
+    daemon.submit("decide", ask1, {"doc": QUESTION})
+    dec1 = f"dec-{daemon.state.seq}"
+
+    # 1. Run progress vs dollars
+    b = daemon.state
+    a_prog = b.put(replace(b[r1], progress="Edit: x.py"))
+    assert web.affected(b, a_prog, web.diff_subjects(b, a_prog)) == {r1, t1, ask1, "page-lane-a"}
+    a_paid = b.put(replace(b[r1], dollars=0.25))
+    assert web.affected(b, a_paid, web.diff_subjects(b, a_paid)) == {r1, t1, ask1, "lane-a", "page-lane-a", "cost"}
+
+    # 2. Child ask rolls up to parent ask
+    child = Ask(id="ask-child", wait=OWNER, words="sub", source="C1/c", lane="lane-a", parent=ask1)
+    a_child = b.put(child)
+    assert {child.id, ask1, "lane-a", "page-lane-a"} <= web.affected(b, a_child, web.diff_subjects(b, a_child))
+
+    # 3. Undo expiry (Undo dropped without touching Decision) notifies Decision & its page
+    with_undo = b.put(Undo(id="undo-1", wait=Wait(deadline=now + 60.0), decision=dec1))
+    no_undo = with_undo.drop("undo-1")
+    assert {dec1, f"page-{dec1}", ask1, "lane-a"} <= web.affected(
+        with_undo, no_undo, web.diff_subjects(with_undo, no_undo)
+    )
+
+    # 4. Rejected decision via Post.returned notifies Decision & page, and sync_view removes both
+    dec_post = next(p for p in b.of(Post) if p.about == dec1)
+    rej = b.put(replace(dec_post, wait=None, ref=None, returned=("bad",)))
+    assert {dec1, f"page-{dec1}"} <= web.affected(b, rej, web.diff_subjects(b, rej))
+    rej_sync = web.sync_view(rej, now, [dec1, f"page-{dec1}"], ["queue", "listed"])
+    assert rej_sync["decisions"][dec1] is None and rej_sync["pages"][f"page-{dec1}"] is None
+    assert dec1 not in ids(rej_sync["queue"])
+
+    # 5. Change with Approval + .run + merge -> notifies change, approval, run, ask, lane, cost
+    ch = Change(
+        id=PR, wait=OWNER, repo="o/r", number=7, lane="lane-a", head=H1, ask=ask1, run=r1, approval=APPROVAL, active=now
+    )
+    app = Approval(id=APPROVAL, wait=OWNER, ask=ask1, lane="lane-a", doc=QUESTION, change=PR)
+    with_ch = b.put(ch, app)
+    merged_ch = with_ch.put(replace(ch, wait=None, status="merged"))
+    ch_ids = web.affected(with_ch, merged_ch, web.diff_subjects(with_ch, merged_ch))
+    assert {PR, APPROVAL, r1, ask1, "lane-a", "cost"} <= ch_ids
+
+    # 6. Record + paired Ruling + .run + .lane
+    rec = Record(
+        id="proj/D1", wait=None, kind="design", path="d1.md", title="D1", status="active", lane="lane-a", run=r1
+    )
+    rl = Ruling(id="ruling-proj/D1", wait=None, words="always", scope="s", at=now)
+    with_rl = b.put(rl)
+    with_rec = with_rl.put(rec)
+    assert {"proj/D1", "ruling-proj/D1", r1, "lane-a", "page-lane-a"} <= web.affected(
+        with_rl, with_rec, web.diff_subjects(with_rl, with_rec)
+    )
+
+    # 7. Budget configured -> cost; wait.until change -> blocked Decision
+    a_bud = b.put(
+        spend.Budget(id=spend.BUDGET, wait=None, ceilings={"0": 1.0, "1": 1.0, "2": 1.0}, meta=0.15, zone="UTC")
+    )
+    assert "cost" in web.affected(b, a_bud, web.diff_subjects(b, a_bud))
+    a_wait = b.put(replace(b[t1], wait=until(dec1)))
+    assert dec1 in web.affected(b, a_wait, web.diff_subjects(b, a_wait))
+
+    # 8. POST /api/sync access control (503 starting, 403 unsigned/wrong token, 200 signed + SECRET redaction)
+    daemon.submit(
+        "run.ended",
+        r1,
+        {"outcome": "failed", "result": "ghp_1234567890abcdef https://x.test/f?token=SECRET123456"},
+    )
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def post_sync(token: str | None) -> tuple[bytes, dict]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        body = json.dumps({"ids": [r1], "slices": []}).encode()
+        hdr = "" if token is None else f"X-Ccu-Token: {token}\r\n"
+        w.write(
+            f"POST /api/sync HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        raw = await r.read()
+        w.close()
+        head, _, payload = raw.partition(b"\r\n\r\n")
+        return head.split(b"\r\n")[0], json.loads(payload)
+
+    try:
+        daemon.ready = False
+        st_503, body_503 = await post_sync(channel.token)
+        assert st_503 == b"HTTP/1.1 503 Service Unavailable" and body_503 == {"error": web.STARTING}
+        daemon.ready = True
+
+        st_none, _ = await post_sync(None)
+        st_bad, _ = await post_sync("wrong-token")
+        assert st_none == b"HTTP/1.1 403 Forbidden" and st_bad == b"HTTP/1.1 403 Forbidden"
+
+        def fail_call(*a: Any, **kw: Any) -> Any:
+            raise AssertionError("sync must not call project() or scan history")
+
+        monkeypatch.setattr(web, "project", fail_call)
+        monkeypatch.setattr(daemon.log, "page", fail_call)
+        st_ok, body_ok = await post_sync(channel.token)
+        assert st_ok == b"HTTP/1.1 200 OK"
+        res_text = body_ok["view"]["runs"][r1]["result"]
+        assert "ghp_1234567890abcdef" not in res_text and "SECRET123456" not in res_text
+        assert "…" in res_text and "?token=…" in res_text
+    finally:
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+
+@pytest.mark.anyio
+async def test_site_stream_sync_refetches_only_displayed_content_and_preserves_updates_removals_cards_and_resync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1_700_000_000.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "C1/1.0", {"text": "first ask", "channel": "C1"})
+    ask1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask1, {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("task", ask1, {"brief": "first task"})
+    t1 = next(t.id for t in daemon.state.of(Task))
+    r1 = next(r.id for r in daemon.state.live(Run) if r.about == t1)
+    daemon.submit("decide", ask1, {"doc": QUESTION})
+    dec1 = f"dec-{daemon.state.seq}"
+    host_page = pages.Page(
+        id="page-host-1",
+        wait=None,
+        about=ask1,
+        lane="lane-a",
+        title="Decision deck",
+        blocks=[{"kind": "cards", "items": [dec1]}],
+        at=now[0],
+    )
+    daemon.state = daemon.state.put(host_page)
+    daemon.submit("owner.said", "C1/2.0", {"text": "second ask", "channel": "C1"})
+    ask2 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask2, {"question": "route", "lane": "lane-b", "channel": "C1"})
+    daemon.submit("task", ask2, {"brief": "second task"})
+    t2 = next(t.id for t in daemon.state.of(Task) if t.ask == ask2)
+    r2 = next(r.id for r in daemon.state.live(Run) if r.about == t2)
+
+    channel = web.Web(daemon)
+    server, reader, writer = await opened(channel)
+    port = server.sockets[0].getsockname()[1]
+
+    try:
+        initial = await frames(reader)
+
+        calls = {"project": 0, "history": 0}
+        real_project, real_page = web.project, daemon.log.page
+
+        def counted_project(*a: Any, **kw: Any) -> dict[str, Any]:
+            calls["project"] += 1
+            return real_project(*a, **kw)
+
+        def counted_page(*a: Any, **kw: Any) -> list[Event]:
+            calls["history"] += 1
+            return real_page(*a, **kw)
+
+        monkeypatch.setattr(web, "project", counted_project)
+        monkeypatch.setattr(daemon.log, "page", counted_page)
+
+        # Event 1a: run.alive progress on lane-b/ask2 (unrelated to dec1/ask1/lane-a)
+        daemon.submit("run.alive", r2, {"progress": "Read: README.md"})
+        ev_prog2 = await frames(reader)
+
+        # Event 1b: run.alive progress on lane-a/ask1
+        daemon.submit("run.alive", r1, {"progress": "Edit: cc_unichat/web.py"})
+        ev_prog = await frames(reader)
+
+        # Event 2: new task on ask1 (related list addition)
+        daemon.submit("task", ask1, {"brief": "added task"})
+        t_new = next(t.id for t in daemon.state.of(Task) if t.brief == "added task")
+        r_new = next(r.id for r in daemon.state.live(Run) if r.about == t_new)
+        ev_new_task = await frames(reader)
+
+        # Event 3: answer dec1 (embedded card update + undo window + receipt clear)
+        daemon.submit("decision.answered", dec1, {"answer": "Yes", "source": "web"})
+        ev_ans = await frames(reader)
+
+        # Event 4: expire Undo (indirect decision update) while r1 stays alive on its lease
+        undo_id = next(u.id for u in daemon.state.of(Undo) if u.decision == dec1)
+        now[0] += 350.0
+        daemon.submit("run.alive", r1, {"progress": "Edit: cc_unichat/web.py"})
+        await frames(reader)
+        now[0] += 350.0
+        daemon.submit("deadline.fired", undo_id, {})
+        ev_undo_exp = await frames(reader)
+
+        # Event 5: close ask2 (removal of ask2 + its closed task)
+        daemon.submit("task.stopped", t2, {"why": "done", "source": "web"})
+        daemon.submit("say", ask2, {"doc": {"blocks": [{"kind": "text", "text": "all set"}]}, "done": True})
+        p2 = f"post-{daemon.state.seq}"
+        daemon.submit("judge.answered", p2, {"question": "post"})
+        daemon.submit("post.published", p2, {"ref": "C1/2.0", "drawn": "d"})
+        ev_close_ask2 = await frames(reader)
+
+        assert calls == {"project": 0, "history": 0}
+
+        # Verify actual app.js client logic against our live /api/sync endpoint!
+        site = (web.SITE / "app.js").read_text()
+        assert "window.__ccuReady" in site and "window.scrollY" in site and "window.scrollTo" in site
+        sync_block = "const staleIds" + site.split("const staleIds", 1)[1].split("\nconst stream =", 1)[0]
+        assert "setInterval" not in sync_block and "setTimeout" not in sync_block
+        plain = "function plainLabel" + site.split("function plainLabel", 1)[1].split("\nconst money", 1)[0]
+        humanizers = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
+        page_dec_fn = (
+            "function pageDecisionId" + site.split("function pageDecisionId", 1)[1].split("\nfunction renderPage", 1)[0]
+        )
+        subject_fn = "function subject(" + site.split("function subject(", 1)[1].split("\nfunction guessKind", 1)[0]
+
+        script = "\n".join(
+            [
+                "const esc = (v) => String(v ?? '');",
+                "const entries = (v) => Object.entries(v ?? {});",
+                "const lastRunProgress = new Map();",
+                "const lastTaskProgress = new Map();",
+                "const fetchedItems = new Map();",
+                "const receipts = new Map();",
+                "const citeState = { id: null };",
+                "let lastAnswer = null;",
+                "let view = null;",
+                "let route = { page: 'history', id: '', params: new URLSearchParams() };",
+                "const fetchedOf = (id, kind) => { const g = fetchedItems.get(id); return g && g.kind === kind ? g : null; };",
+                "const askOf = (id) => view.asks[id] ?? fetchedOf(id, 'ask');",
+                "const taskOf = (id) => view.tasks[id] ?? fetchedOf(id, 'task');",
+                "const changeOf = (id) => view.changes[id] ?? fetchedOf(id, 'change');",
+                "const decisionOf = (id) => view.decisions[id] ?? fetchedOf(id, 'decision');",
+                "const runOf = (id) => view.runs.find((r) => r.id === id) ?? fetchedOf(id, 'run');",
+                "const pageOf = (id) => view.pages?.[id] ?? fetchedOf(id, 'page');",
+                "const pageLabel = (p) => p?.title ?? '';",
+                "const projectFor = (v) => view.projects.find((p) => p.key === v || p.name === v);",
+                "const focused = () => view.queue[0] ?? null;",
+                "const shouldShowMap = () => false;",
+                "let renders = 0;",
+                "const render = () => { renders++; };",
+                "const reviewOpenItem = () => {};",
+                "const cfg = JSON.parse(await Bun.stdin.text());",
+                "const $ = () => ({ content: cfg.token });",
+                "const sent = [];",
+                "const origFetch = globalThis.fetch;",
+                "globalThis.fetch = async (url, init) => {",
+                "  const body = JSON.parse(init.body);",
+                "  sent.push(body);",
+                "  return origFetch(`http://127.0.0.1:${cfg.port}${url}`, init);",
+                "};",
+                plain,
+                humanizers,
+                page_dec_fn,
+                subject_fn,
+                sync_block,
+                "const settle = async () => { while (syncing) await Bun.sleep(5); };",
+                "view = applyView(null, cfg.initial.view);",
+                # 1. Unrelated routes trigger ZERO fetches on run.alive progress (both ask2 -> queue/page-dec1/ask1/lane-a and ask1 -> history/ask2/lane-b)
+                "const zeroPlans = [];",
+                "for (const [rt, ev] of [",
+                "  [{ page: 'history', id: '', params: new URLSearchParams() }, cfg.evProg],",
+                "  [{ page: 'item', id: cfg.ask2, params: new URLSearchParams() }, cfg.evProg],",
+                "  [{ page: 'lane', id: 'lane-b', params: new URLSearchParams() }, cfg.evProg],",
+                "  [{ page: 'queue', id: '', params: new URLSearchParams('show=decisions') }, cfg.evProg2],",
+                "  [{ page: 'page', id: `page-${cfg.dec1}`, params: new URLSearchParams() }, cfg.evProg2],",
+                "  [{ page: 'item', id: cfg.ask1, params: new URLSearchParams() }, cfg.evProg2],",
+                "]) {",
+                "  staleIds.clear(); staleSlices.clear(); route = rt;",
+                "  markChanged(ev.changed);",
+                "  zeroPlans.push(planSync());",
+                "}",
+                # 2. Navigating from ask2 to ask1 flushes accumulated staleIds with ONLY displayed IDs & 0 slices
+                "staleIds.clear(); staleSlices.clear(); route = { page: 'item', id: cfg.ask2, params: new URLSearchParams() };",
+                "markChanged(cfg.evProg.changed);",
+                "await flushSync(); await settle();",
+                "const sentWhileOnAsk2 = sent.length;",
+                "route = { page: 'item', id: cfg.ask1, params: new URLSearchParams() };",
+                "await flushSync(); await settle();",
+                "const planAsk1 = sent.slice();",
+                "const r1ProgAfterNav = view.runs.find((r) => r.id === cfg.r1)?.progress;",
+                # 3. New task added on ask1 while viewing #/item/ask1 updates ask1 + fetches new task & run
+                "sent.length = 0;",
+                "markChanged(cfg.evNewTask.changed);",
+                "await flushSync(); await settle();",
+                "const hasNewTask = cfg.tNew in view.tasks && view.asks[cfg.ask1]?.tasks?.includes(cfg.tNew);",
+                "const hasNewRun = view.runs.some((r) => r.id === cfg.rNew);",
+                # 4. Hosted decision card on page-host-1: answering dec1 refreshes both page-host-1 and dec1 + clears receipt
+                "route = { page: 'page', id: 'page-host-1', params: new URLSearchParams() };",
+                "receipts.set(cfg.dec1, { pending: false, error: null, before: JSON.stringify(view.decisions[cfg.dec1]) });",
+                "lastAnswer = { id: cfg.dec1, label: 'Yes' };",
+                "sent.length = 0;",
+                "markChanged(cfg.evAns.changed);",
+                "await flushSync(); await settle();",
+                "const cardSyncIds = sent.flatMap((s) => s.ids);",
+                "const receiptCleared = !receipts.has(cfg.dec1);",
+                "const decAns = view.decisions[cfg.dec1]?.answer;",
+                # 5. Undo expiry while on #/history still refreshes lastAnswer decision via chrome rule
+                "route = { page: 'history', id: '', params: new URLSearchParams() };",
+                "sent.length = 0;",
+                "markChanged(cfg.evUndoExp.changed);",
+                "await flushSync(); await settle();",
+                "const undoAfterExp = view.decisions[cfg.dec1]?.undo_until;",
+                # 6. Closing ask2 while on #/now removes ask2 and its closed task t2
+                "route = { page: 'now', id: '', params: new URLSearchParams() };",
+                "sent.length = 0;",
+                "markChanged(cfg.evCloseAsk2.changed);",
+                "await flushSync(); await settle();",
+                "const ask2Removed = !(cfg.ask2 in view.asks);",
+                "const t2Removed = !(cfg.t2 in view.tasks);",
+                # 7. Coalesced burst while a /api/sync is in flight: zero overlapping calls, automatic follow-up
+                "route = { page: 'item', id: cfg.ask1, params: new URLSearchParams() };",
+                "sent.length = 0; let inFlight = 0, maxInFlight = 0;",
+                "let releaseFirst; const firstGate = new Promise((r) => { releaseFirst = r; });",
+                "let gated = true;",
+                "const baseFetch = globalThis.fetch;",
+                "globalThis.fetch = async (url, init) => {",
+                "  inFlight++; if (inFlight > maxInFlight) maxInFlight = inFlight;",
+                "  try {",
+                "    if (gated) { gated = false; await firstGate; }",
+                "    return await baseFetch(url, init);",
+                "  } finally { inFlight--; }",
+                "};",
+                "markChanged([cfg.r1]);",
+                "const p1 = flushSync();",
+                "markChanged([cfg.t1]);",
+                "flushSync();",
+                "const duringInFlight = inFlight;",
+                "releaseFirst();",
+                "await p1; await settle();",
+                "const afterBurstCalls = sent.length;",
+                "const followUpHadT1 = sent[1]?.ids?.includes(cfg.t1);",
+                # 8. Reconnect snapshot bumps syncEpoch, clears stale/fetched sets, and discards stale in-flight sync
+                "fetchedItems.set('old-1', { kind: 'ask' }); staleIds.add('x'); staleSlices.add('cost');",
+                "let releaseStale; const staleGate = new Promise((r) => { releaseStale = r; });",
+                "globalThis.fetch = async (url, init) => {",
+                "  await staleGate;",
+                "  return new Response(JSON.stringify({ seq: 1, view: { asks: { [cfg.ask1]: null } } }), { status: 200 });",
+                "};",
+                "markChanged([cfg.ask1]);",
+                "const staleReq = flushSync();",
+                "syncEpoch++; staleIds.clear(); staleSlices.clear(); fetchedItems.clear();",
+                "releaseStale();",
+                "await staleReq; await settle();",
+                "const staleDiscarded = cfg.ask1 in view.asks;",
+                "console.log(JSON.stringify({",
+                "  zeroPlans, sentWhileOnAsk2, planAsk1, r1ProgAfterNav, hasNewTask, hasNewRun,",
+                "  cardSyncIds, receiptCleared, decAns, undoAfterExp, ask2Removed, t2Removed,",
+                "  maxInFlight, duringInFlight, afterBurstCalls, followUpHadT1, staleDiscarded,",
+                "  clearedOnResync: staleIds.size === 0 && staleSlices.size === 0 && fetchedItems.size === 0,",
+                "}));",
+            ]
+        )
+        payload = {
+            "port": port,
+            "token": channel.token,
+            "initial": initial,
+            "ask1": ask1,
+            "ask2": ask2,
+            "t1": t1,
+            "t2": t2,
+            "r1": r1,
+            "dec1": dec1,
+            "tNew": t_new,
+            "rNew": r_new,
+            "evProg": ev_prog,
+            "evProg2": ev_prog2,
+            "evNewTask": ev_new_task,
+            "evAns": ev_ans,
+            "evUndoExp": ev_undo_exp,
+            "evCloseAsk2": ev_close_ask2,
+        }
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            ["bun", "-e", script],
+            input=json.dumps(payload, default=sorted),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        got = json.loads(proc.stdout)
+        assert all(p == {"ids": [], "slices": []} for p in got["zeroPlans"]), got["zeroPlans"]
+        assert got["sentWhileOnAsk2"] == 0 and len(got["planAsk1"]) == 1
+        assert set(got["planAsk1"][0]["ids"]) == {ask1, t1, r1} and got["planAsk1"][0]["slices"] == []
+        assert got["r1ProgAfterNav"] == "Editing web.py"
+        assert got["hasNewTask"] and got["hasNewRun"]
+        assert {"page-host-1", dec1} <= set(got["cardSyncIds"])
+        assert got["receiptCleared"] and got["decAns"] == "Yes"
+        assert got["undoAfterExp"] is None
+        assert got["ask2Removed"] and got["t2Removed"]
+        assert got["maxInFlight"] == 1 and got["duringInFlight"] == 1 and got["afterBurstCalls"] == 2
+        assert got["followUpHadT1"] and got["staleDiscarded"]
+        assert got["clearedOnResync"]
+        assert calls == {"project": 0, "history": 0}
+    finally:
+        writer.close()
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
