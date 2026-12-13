@@ -47,8 +47,7 @@ ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset({"tokens", "dollars", "session", "offset"})
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
-LANE_QUIET = frozenset({"pending", "held", "run", "wait", "asks"})
-TASK_QUIET = frozenset({"criteria", "spec", "pending"})
+LANE_QUIET, TASK_QUIET = frozenset("pending held run wait asks".split()), frozenset("criteria spec pending".split())
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
 ROW_FIELDS = tuple("id kind role status outcome title words supersedes head ready queued checks".split())
 PLUGIN = Path(__file__).with_name("plugin")
@@ -208,10 +207,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
             if c.needs.get("node") == "check" and "command" in c.needs
         ]:
             out["checks"] = chks
-    if isinstance(subject, Task) and (subject.needs.get("failures") or subject.needs.get("history")):
-        n = subject.needs
-        r = n.get("reworks", 0)
-        out["rework"] = {"round": r, "reworks": r, "max_rework": n.get("max_rework", 2)}
+    if isinstance(subject, Task) and ((n := subject.needs).get("failures") or n.get("history")):
+        out["rework"] = {"round": (r := n.get("reworks", 0)), "reworks": r, "max_rework": n.get("max_rework", 2)}
         out["rework"] |= {k: list(n.get(k) or ()) for k in ("failures", "history")}
     out |= {"rulings": [asdict(r) for r in applying]}
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
@@ -260,8 +257,7 @@ def projection_diff(before: Mapping[str, Any], after: Mapping[str, Any]) -> dict
             delta[key] = None if now is None else "changed"
             continue
         prev, kept = {item["id"]: item for item in was or []}, {item["id"] for item in now or []}
-        moved = [item for item in now or [] if prev.get(item["id"]) != item]
-        rows = [short_row(item) for item in moved]
+        rows = [short_row(item) for item in now or [] if prev.get(item["id"]) != item]
         delta[key] = rows + [{"id": id, "removed": True} for id in prev if id not in kept]
     return delta
 
@@ -422,12 +418,8 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
         work = w if isinstance(w := state.subjects.get(wid or ""), Task) else None
         kids = tuple(work.needs.get("children") or ()) if work else ()
         glast = hosts.latest_run(state, task.id) if kids and kids[-1] == task.id and task.outcome == "ok" else None
-        wrun = hosts.latest_run(state, work.id) if work and glast and glast.id == r.id else None
-        art = (
-            {"work": {"task": work.id, "run": wrun.id, "result": wrun.result}}
-            if wrun and wrun.result is not None
-            else {}
-        )
+        wr = hosts.latest_run(state, work.id) if work and glast and glast.id == r.id else None
+        art = {"work": {"task": work.id, "run": wr.id, "result": wr.result}} if wr and wr.result is not None else {}
         return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why | art
     return {}
 
@@ -827,16 +819,14 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
         pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees)
     except Exception as error:
-        prior_ws = {
-            r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace
-        }
-        if "workspace" in head and head["workspace"] not in prior_ws:
+        ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
+        if "workspace" in head and head["workspace"] not in ws:
             await output(*remote("destroy", head["workspace"]))
         if not gate.exists() and (made := HOME / "checkouts" / id).exists():
             shutil.rmtree(made)
             for target in (r for r in REPOS.values() if r.clone):
                 await output("git", "-C", str(target.clone), "worktree", "prune")
-        outcome = "lost" if found or head.get("workspace") in prior_ws else "unstarted"
+        outcome = "lost" if found or head.get("workspace") in ws else "unstarted"
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
     extra |= {"keys_missing": gone} if (gone := MISSING.get(head["host"])) else {}
@@ -1062,11 +1052,10 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
             return "run.alive", run.id, out | ({"offset": path.stat().st_size} if kw.get("offset") else {})
     if done := ended_from(run, inspect_stream(path), path):
         return done
-    paid = await cursor_paid(client, head, rid)
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
     why = None if code is not None else (res or f"lost: cursor run {rid or aid} ended with status {status}")
     rec = {"type": "result", "subtype": "success" if code == 0 else "error", "is_error": code != 0}
-    rec |= {"result": res or why, "session_id": aid} | paid
+    rec |= {"result": res or why, "session_id": aid} | await cursor_paid(client, head, rid)
     exit_line = json.dumps({"type": "ccu.exit", "code": code, "why": why}) if why else EXIT + f"{json.dumps(code)}}}"
     with path.open("a") as out:
         out.write(json.dumps(rec) + "\n" + exit_line + "\n")
@@ -1112,10 +1101,6 @@ STEP_PROBE = (
 
 async def box_workspaces() -> list[dict[str, Any]]:
     return json.loads(await output(*remote("status")))["workspaces"] or []
-
-
-def attach_argv(head: Mapping[str, Any], offset: int) -> list[str]:
-    return remote("step", "attach", head["host"], head["step"], "--offset", str(offset))
 
 
 async def step_state(box_host: str, step: str) -> tuple[str, str]:
@@ -1234,7 +1219,7 @@ class BoxHost(Host):
                     stream, run.id, result, why=f"lost: box {box_host} ({workspace or '?'}) is gone"
                 )
             gate.unlink(missing_ok=True)
-            argv = attach_argv(head, size - skip)
+            argv = remote("step", "attach", head["host"], head["step"], "--offset", str(size - skip))
             return "run.alive", run.id, {"pid": detach(argv, stream, b"", gate)} | step
 
         task = ATTACHING[run.id] = asyncio.create_task(reattach())
@@ -1258,35 +1243,54 @@ class CursorHost(Host):
         return await cursor_settle(cursor_client(), stream, info[0], run, progress=info[4], found=info[2])
 
     async def follow(self, run: Run, stream: Path, info: Spool, offset: int, state: State) -> Outcome:
-        head, progress, last_id = info[0], info[4], info[7]
-        aid, client, saw, since = head["agent_id"], cursor_client(), False, (loop := asyncio.get_running_loop()).time()
-        try:
-            async with aclosing(client.stream(aid, last_event_id=last_id)) as it:
-                while True:
-                    try:
-                        window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
-                        due = None if not saw else since + window - loop.time()
-                        if due is not None and due <= 0:
-                            raise TimeoutError
-                        eid, kind, data = await asyncio.wait_for(anext(it), due)
-                    except TimeoutError:
-                        step = {"progress": progress} if progress and progress != run.progress else {}
-                        return "run.alive", run.id, {"offset": stream.stat().st_size} | step
-                    except StopAsyncIteration:
-                        break
-                    entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
-                    with stream.open("a") as out:
-                        out.write(json.dumps(entry) + "\n")
-                    saw, progress = True, summary(entry) or progress
-                    if kind == "done":
-                        break
-                    if (kind == "status" and data.get("status") in TERMINAL) or kind in ("result", "error"):
-                        st = "ERROR" if kind == "error" else data.get("status", "FINISHED")
-                        txt = (data.get("message") or data.get("code")) if kind == "error" else data.get("text")
-                        return await cursor_settle(client, stream, head, run, status=st, result=txt)
-        except httpx.HTTPError:
-            pass
-        return await cursor_settle(client, stream, head, run, progress=progress, offset=saw)
+        head, prog, last_id = info[0], info[4], info[7]
+        aid, client, loop = head["agent_id"], cursor_client(), asyncio.get_running_loop()
+        since, waited, delay, term = loop.time(), 0.0, 1.0, {}
+        while True:
+            saw, opened = False, loop.time()
+            try:
+                if not term:
+                    async with aclosing(client.stream(aid, last_event_id=last_id)) as it:
+                        while True:
+                            try:
+                                window = min(STEP, ALIVE) if prog and prog != run.progress else ALIVE
+                                if (due := None if not saw else opened + window - loop.time()) is not None and due <= 0:
+                                    raise TimeoutError
+                                eid, kind, data = await asyncio.wait_for(anext(it), due)
+                            except TimeoutError:
+                                step = {"progress": prog} if prog and prog != run.progress else {}
+                                return "run.alive", run.id, {"offset": stream.stat().st_size} | step
+                            except StopAsyncIteration:
+                                break
+                            if eid and eid == last_id:
+                                continue
+                            entry = {"type": f"cursor.{kind}", **({"event_id": eid} if eid else {}), **data}
+                            with stream.open("a") as out:
+                                out.write(json.dumps(entry) + "\n")
+                            saw, prog, last_id = True, summary(entry) or prog, eid or last_id
+                            if kind == "done":
+                                break
+                            if (kind == "status" and data.get("status") in TERMINAL) or kind in ("result", "error"):
+                                st = "ERROR" if kind == "error" else data.get("status", "FINISHED")
+                                txt = (data.get("message") or data.get("code")) if kind == "error" else data.get("text")
+                                term = {"status": st, "result": txt}
+                                break
+            except httpx.HTTPError:
+                pass
+            try:
+                res = await cursor_settle(client, stream, head, run, **(term or {"progress": prog, "offset": True}))
+            except httpx.HTTPError as e:
+                c = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else 500
+                if (left := ALIVE - max(loop.time() - since, waited)) <= 0 or (c < 500 and c not in (408, 429)):
+                    raise
+            else:
+                left = ALIVE - max(loop.time() - since, waited)
+                if res[0] == "run.ended" or saw or left <= 0:
+                    return res
+            await effects.wait(step := min(delay, left))
+            waited, delay = waited + step, min(delay * 2, ALIVE)
+            if done := ended_from(run, inspect_stream(stream), stream):
+                return done
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         aid, client = head["agent_id"], cursor_client()
@@ -1315,10 +1319,8 @@ def host_driver(head: Mapping[str, Any]) -> Host:
 
 @executor("run.follow")
 async def follow(id: str, effect: Effect, state: State) -> Outcome:
-    run, info = state[effect.data["run"]], inspect_stream(path := Path(effect.data["stream"]))
-    return ended_from(run, info, path) or await host_driver(info[0]).follow(
-        run, path, info, effect.data["offset"], state
-    )
+    run, info = state[(d := effect.data)["run"]], inspect_stream(path := Path(d["stream"]))
+    return ended_from(run, info, path) or await host_driver(info[0]).follow(run, path, info, d["offset"], state)
 
 
 @contextmanager
@@ -1366,9 +1368,8 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
                 case _:
                     progress = summary(event) or progress
         window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
-        due = None if result or offset == start else since + window - loop.time()
         try:
-            if due is not None and due <= 0:
+            if (due := None if result or offset == start else since + window - loop.time()) is not None and due <= 0:
                 raise TimeoutError
             await asyncio.wait_for(wake(), due)
         except TimeoutError:
@@ -1412,10 +1413,9 @@ def inspect_stream(stream: Path) -> Spool:
     rev = list(reversed(events))
     result = next((e for e in rev if e.get("type") == "result"), None)
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
-    paid = paid_map(events)
     progress = next((s for s in map(summary, rev) if s), None)
     last_id = next((e["event_id"] for e in rev if e.get("event_id")), None)
-    return head, skip, result, exited, progress, paid, len(raw), last_id
+    return head, skip, result, exited, progress, paid_map(events), len(raw), last_id
 
 
 @executor("run.stop")
