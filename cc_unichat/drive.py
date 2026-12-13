@@ -667,6 +667,9 @@ def apply_plans(state: State, event: Event, doc: Mapping[str, Any], *, fencing: 
         if aid not in state.subjects:
             deliv = dp["deliverable"]
             ask = Ask(id=aid, wait=OWNER, words=deliv, source=aid, lane=lane.id, deliverable=deliv)
+            r = state.subjects.get(rid) if (rid := event.data.get("run")) and rid == lane.run else None
+            if isinstance(r, Run) and r.open and not r.asks and not any(a.lane == lane.id for a in state.live(Ask)):
+                state = state.put(replace(r, asks=frozenset({aid})))
         else:
             ask = replace(state[aid], deliverable=dp["deliverable"]) if "deliverable" in dp else state[aid]
         kd, dd = dp.get("kinds") or doc.get("kinds") or {}, dp.get("deleted") or doc.get("deleted") or ()
