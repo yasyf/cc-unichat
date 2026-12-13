@@ -6247,3 +6247,177 @@ async def test_dead_verdict_drive_needs_and_duplicate_preflight_removed(tmp_path
         if d.timer:
             d.timer.cancel()
         d.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_drive_revise_preserves_dynamic_yield_waits_and_compares_declared_deps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    db = tmp_path / "yield_revise.db"
+    d = Daemon(Log(db), execs, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        defn = {
+            "deliverable": "Yield-safe drive revisions",
+            "items": [
+                {"id": "a", "worker": "research", "brief": "Research A"},
+                {"id": "b", "worker": "research", "brief": "Research B", "after": ["a"]},
+                {"id": "c", "worker": "builder", "brief": "Independent C"},
+                {"id": "u", "worker": "builder", "brief": "Unstarted U", "after": ["c"]},
+            ],
+        }
+        st = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        assert "seq" in st
+        ask_id = st["ask"]
+        ta, tb, tc, tu = (st["tasks"][k] for k in ("a", "b", "c", "u"))
+        ra = live_run(d.state, ta)
+
+        # 1. Started worker `a` yields to a job while running -> adds job to ta.after and sets yielded_run.
+        d.submit(
+            "task",
+            ask_id,
+            {
+                "brief": "bench A",
+                "role": hosts.JOB,
+                "run": ra,
+                "needs": {"command": "bench", "host": hosts.BOX, "yield": True},
+            },
+        )
+        ja = f"task-{d.state.seq}"
+        rja = live_run(d.state, ja)
+        assert ja in d.state[ta].after and d.state[ta].needs["yielded_run"] == ra
+
+        # Unrelated revise (editing c and adding d_new) MUST succeed while yield job is in ta.after!
+        r1 = d.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {
+                    "revise": {
+                        "items": [
+                            {"id": "c", "priority": 5},
+                            {"id": "d_new", "worker": "rote", "brief": "Added D", "after": ["c"]},
+                        ]
+                    }
+                },
+            }
+        )
+        assert "seq" in r1, r1
+        assert d.state[tc].priority == 5 and ja in d.state[ta].after and d.state[ta].needs["yielded_run"] == ra
+
+        # Yielding run ends -> ta stays open waiting on ja; editing ta's mutable priority/criteria succeeds
+        # without dropping ja from ta.after or waking ta early!
+        d.submit("run.ended", ra, {"outcome": "ok", "result": "yielding to bench"})
+        assert d.state[ta].open and d.state[ta].wait == until(ja)
+        r2 = d.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {"revise": {"items": [{"id": "a", "priority": 9, "criteria": [{"text": "Cite bench"}]}]}},
+            }
+        )
+        assert "seq" in r2, r2
+        assert d.state[ta].priority == 9 and d.state[ta].after == (ja,) and d.state[ta].wait == until(ja)
+        assert not any(r.about == ta for r in d.state.live(Run))
+
+        # Started yielded item STILL refuses editing declared `after` (both other items and naming the yield job).
+        for bad_after in (["c"], [ja]):
+            bad = d.answer(
+                {
+                    "kind": "drive.revised",
+                    "subject": ask_id,
+                    "data": {"revise": {"items": [{"id": "a", "after": bad_after}]}},
+                }
+            )
+            assert "refused" in bad and "cannot edit after" in bad["refused"]
+
+        # 2. Unstarted item `u` with a dynamic `for` job preserves it across unrelated and self revisions!
+        d.submit(
+            "task",
+            ask_id,
+            {"brief": "prep U", "role": hosts.JOB, "needs": {"command": "prep", "host": hosts.BOX, "for": tu}},
+        )
+        ju = f"task-{d.state.seq}"
+        assert d.state[tu].after == (tc, ju)
+        r3 = d.answer({"kind": "drive.revised", "subject": ask_id, "data": {"revise": {"limits": {"jobs": 5}}}})
+        assert "seq" in r3, r3
+        assert d.state[tu].after == (tc, ju)
+        r4 = d.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {"revise": {"items": [{"id": "u", "brief": "Updated U", "after": ["d_new"]}]}},
+            }
+        )
+        assert "seq" in r4, r4
+        td_new = r1["tasks"]["d_new"]
+        assert d.state[tu].brief == "Updated U" and d.state[tu].after == (td_new, ju)
+
+        # 3. Dynamic yield cycle check: yield job depending on unstarted item `e` blocks revising `e` after `a`.
+        r5 = d.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {"revise": {"items": [{"id": "e", "worker": "rote", "brief": "After C", "after": ["c"]}]}},
+            }
+        )
+        assert "seq" in r5, r5
+        te = r5["tasks"]["e"]
+        d.submit(
+            "task",
+            ask_id,
+            {
+                "brief": "cycle probe",
+                "role": hosts.JOB,
+                "after": [te],
+                "needs": {"command": "probe", "host": hosts.BOX, "for": ta},
+            },
+        )
+        j_cyc = f"task-{d.state.seq}"
+        cyc = d.answer(
+            {"kind": "drive.revised", "subject": ask_id, "data": {"revise": {"items": [{"id": "e", "after": ["a"]}]}}}
+        )
+        assert "refused" in cyc and "(cycle)" in cyc["refused"]
+
+        # 4. Yield jobs complete -> `a` resumes with durable job evidence, and post-completion revise still works!
+        d.submit("run.ended", rja, {"outcome": "ok", "result": "p99=7ms"})
+        d.submit("run.ended", live_run(d.state, tc), {"outcome": "ok", "result": "c ok"})
+        d.submit("run.ended", live_run(d.state, te), {"outcome": "ok", "result": "e ok"})
+        d.submit("run.ended", live_run(d.state, j_cyc), {"outcome": "ok", "result": "probe ok"})
+        ra2 = live_run(d.state, ta)
+        assert ra2 != ra
+        ev_ids = [row["id"] for row in hosts.dep_evidence(d.state, d.state[ta])]
+        assert ja in ev_ids and j_cyc in ev_ids
+        d.submit("run.ended", ra2, {"outcome": "ok", "result": "A done"})
+        d.submit(
+            "run.ended", live_run(d.state, f"{ta}.review"), {"outcome": "ok", "result": _verdict(True, "c1", "cited")}
+        )
+        r6 = d.answer(
+            {"kind": "drive.revised", "subject": ask_id, "data": {"revise": {"items": [{"id": "b", "priority": 3}]}}}
+        )
+        assert "seq" in r6, r6
+        assert d.state[tb].priority == 3 and d.state.defects == {}
+        assert dangling(d.state) == [] and stalled(d.state) == []
+
+        # Replay and rebuild without compiler must match identically.
+        def forbidden(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("replay must not recompile stored drive plans")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(drive, "compile_drive", forbidden)
+            mp.setattr(drive, "plan_revise", forbidden)
+            assert Log(db).replay() == d.state
+            assert Log(db).replay(rebuild=True) == d.state
+    finally:
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
