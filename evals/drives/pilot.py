@@ -760,14 +760,33 @@ def run_pilot(
     turn_fn_for: Callable[[Mapping[str, Any], str, Arm, int], TurnFn] | None = None,
     require_tokens: bool = True,
     log_dir: Path | None = None,
+    orders: Sequence[str] | None = None,
+    prior_spend: float = 0.0,
 ) -> list[TrialGrade]:
     """Run pilot trials, checking saved spend before each and appending each completed trial immediately."""
+    if (
+        isinstance(prior_spend, bool)
+        or not isinstance(prior_spend, int | float)
+        or not math.isfinite(prior_spend)
+        or prior_spend < 0
+    ):
+        raise ValueError(f"invalid prior_spend: {prior_spend!r}")
+    prior = round(float(prior_spend), 6)
+    wanted_orders: tuple[str, ...] | None = None
+    if orders is not None:
+        wanted_orders = tuple(dict.fromkeys(str(o).strip() for o in orders if str(o).strip()))
+        if not wanted_orders:
+            raise ValueError("orders selector must contain at least one order id")
+        for c in cases:
+            avail = {str(o["id"]) for o in c["completion_orders"]}
+            if missing := [oid for oid in wanted_orders if oid not in avail]:
+                raise ValueError(f"{c['id']}: unknown order(s): {', '.join(missing)}")
     if turn_fn_for is None:
         if not allow_paid:
             raise RuntimeError("paid live model launches are disabled (pass allow_paid=True only when authorized)")
-        spent0 = saved_spend(out_path)
+        spent0 = round(prior + saved_spend(out_path), 6)
         if not (spent0 < ceiling):
-            raise BudgetCeilingError(f"saved pilot spend ${spent0:.2f} reached ${ceiling:.2f} ceiling")
+            raise BudgetCeilingError(f"saved pilot spend ${spent0:.6f} reached ${ceiling:.2f} ceiling")
         preflight_arms(arms, live_services=True)
     effective_log_dir = (
         log_dir if log_dir is not None else (out_path.parent / f"{out_path.stem}.trials" if allow_paid else None)
@@ -775,12 +794,17 @@ def run_pilot(
     grades: list[TrialGrade] = []
     for r in range(1, max(1, repeat) + 1):
         for c in cases:
-            for o in c["completion_orders"]:
+            order_rows = (
+                [o for o in c["completion_orders"] if str(o["id"]) in wanted_orders]
+                if wanted_orders is not None
+                else list(c["completion_orders"])
+            )
+            for o in order_rows:
                 order_id = str(o["id"])
                 for arm in arms:
-                    spent = saved_spend(out_path)
+                    spent = round(prior + saved_spend(out_path), 6)
                     if not (spent < ceiling):
-                        raise BudgetCeilingError(f"saved pilot spend ${spent:.2f} reached ${ceiling:.2f} ceiling")
+                        raise BudgetCeilingError(f"saved pilot spend ${spent:.6f} reached ${ceiling:.2f} ceiling")
                     tf = turn_fn_for(c, order_id, arm, r) if turn_fn_for is not None else None
                     grade = run_trial(
                         c,
@@ -1664,9 +1688,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Thin drive-coordination evaluation pilot.")
     p.add_argument("--offline-proof", action="store_true", help="Run isolated offline proof with zero paid calls.")
     p.add_argument("--cases", help="Comma-separated case ids.")
+    p.add_argument("--orders", help="Comma-separated completion order ids (defaults to all orders per case).")
     p.add_argument("--arms", default=",".join(ARMS), help="Comma-separated arm names.")
     p.add_argument("--repeat", type=int, default=1)
     p.add_argument("--ceiling", type=float, default=DEFAULT_CEILING)
+    p.add_argument(
+        "--prior-spend",
+        type=float,
+        default=0.0,
+        help="Already-spent dollars counted against --ceiling while keeping prior output files untouched.",
+    )
     p.add_argument("--live-paid", action="store_true", help="Explicitly authorize paid model launches.")
     p.add_argument("--out", type=Path, help="Append-only JSONL path for trials (or JSON path for --offline-proof).")
     p.add_argument(
@@ -1686,18 +1717,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("refusing to launch paid models without --live-paid (use --offline-proof)")
     if args.out is None:
         raise SystemExit("--live-paid requires --out <trials.jsonl> so completed trials are persisted")
+    if args.repeat < 1:
+        raise SystemExit("--repeat must be >= 1")
     cases = load_cases([c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None)
+    orders = [o.strip() for o in args.orders.split(",") if o.strip()] if args.orders is not None else None
     arms = [ARMS[a.strip()] for a in args.arms.split(",") if a.strip()]
     grades = run_pilot(
-        cases, arms, args.out, repeat=args.repeat, ceiling=args.ceiling, allow_paid=True, log_dir=args.log_dir
+        cases,
+        arms,
+        args.out,
+        repeat=args.repeat,
+        ceiling=args.ceiling,
+        allow_paid=True,
+        log_dir=args.log_dir,
+        orders=orders,
+        prior_spend=args.prior_spend,
     )
     cmp_r = compare_arms(grades)
+    prior_spent = round(float(args.prior_spend), 6)
     out = {
         "winner": cmp_r.winner,
         "decided_by": cmp_r.decided_by,
         "needs_blind_judge": cmp_r.needs_blind_judge,
         "reason": cmp_r.reason,
-        "total_spent": saved_spend(args.out),
+        "ceiling": float(args.ceiling),
+        "prior_spent": prior_spent,
+        "total_spent": round(prior_spent + saved_spend(args.out), 6),
         "saved_trials_path": str(args.out),
         "saved_trials_count": len(load_saved_trials(args.out)),
         "transcript_paths": [g.transcript_path for g in grades if g.transcript_path],
