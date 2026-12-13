@@ -500,7 +500,7 @@ JOB_PY = (
 
 def box_tree(repo: str | None) -> tuple[str, bool]:
     checkout, baked = PROFILES["hosts"].get("box_checkout", ""), PROFILES["hosts"].get("box_repo", "")
-    if repo is None or (baked and repo.lower() == baked.lower()):
+    if not repo or (baked and repo.lower() == baked.lower()):
         return checkout, True
     return f"~/box/{repo.rpartition('/')[2]}", False
 
@@ -679,8 +679,12 @@ def write_private(path: Path, data: str | bytes, mode: str = "w") -> None:
         out.write(data)
 
 
+def shell_path(path: str) -> str:
+    return f'"$HOME/"{shlex.quote(path[2:])}' if path.startswith("~/") else shlex.quote(path)
+
+
 def head_hooks(tree: str, ref: str, *, base: bool = True) -> tuple[str, str]:
-    t = f'"$HOME/"{shlex.quote(tree[2:])}' if tree.startswith("~/") else shlex.quote(tree)
+    t = shell_path(tree)
     pre, not_b = (f"ccu_b=$(git -C {t} rev-parse HEAD 2>/dev/null); ", '${ccu_b:+"$ccu_b"} ') if base else ("", "")
     post = (
         f'ccu_h=$(git -C {t} rev-parse HEAD 2>/dev/null); if [ -n "$ccu_h" ]; then '
@@ -875,15 +879,21 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             write_private(stream, json.dumps(head) + "\n")
         if sprite:
             await keyed(head["host"])
+            tree, baked = box_tree(repo_name)
+            at = shell_path(tree) if tree else ""
             if not gate.exists() and not head.get("kept"):
                 spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
                 await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
                 await output(*remote("step", head["host"]), "--", "sh", "-c", identities()[0])
+                if not baked:
+                    prep = f"[ -d {at}/.git ] || ({box_script(None, ref, repo_name)})"
+                    await output(*remote("step", head["host"]), "--", "sh", "-c", prep)
             extra = {"CCU_RUN": data["run"]} | ({"CCU_URL": effects.URL} if effects.URL else {}) | identities()[1]
             env = ["env", *(f"{k}={v}" for k, v in (PROFILES["session"]["env"] | extra).items())]
-            if node == "work" and (tree := box_tree(repo_name)[0]):
-                pre, post = head_hooks(tree, f"refs/heads/ccu/{id}", base=not head.get("kept"))
-                argv = ["sh", "-c", f'{pre}"$@"; rc=$?; {post}exit "$rc"', "_", *argv]
+            if at:
+                hooks = head_hooks(tree, f"refs/heads/ccu/{id}", base=not head.get("kept")) if node == "work" else None
+                cmd = f'{hooks[0]}"$@"; rc=$?; {hooks[1]}exit "$rc"' if hooks else 'exec "$@"'
+                argv = ["sh", "-c", f"cd {at} || exit $?; {cmd}", "_", *argv]
             argv = [*remote("step", "--id", head["step"], "--stdin", head["host"]), "--", *env, *argv]
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
