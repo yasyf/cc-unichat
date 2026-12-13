@@ -8,7 +8,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, replace
 from typing import Any
 
-from . import model, prcard
+from . import hosts, model, prcard
 from .doc import Change, Doc
 from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, reachable, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
@@ -684,18 +684,21 @@ def schedule(state: State, event: Event) -> Result:
         state, more = flush_pending(state, event, w)
         effects += more
     state, _ = sync_waits(state)
-    for task in queued(state):
-        hosts, cap = running(state, task)
-        if capped(task.role) and len(hosts) >= cap:
-            want = until(*hosts) if hosts else OWNER
-            if task.wait != want:
-                state = state.put(replace(task, wait=want))
+    updates, occ = [], hosts.occupancy(state) if (cand := queued(state)) else {}
+    for task in cand:
+        held, cap = running(state, task, occ=occ)
+        if capped(task.role) and len(held) >= cap:
+            if task.wait != (want := until(*held) if held else OWNER):
+                updates.append(replace(task, wait=want))
             continue
         own = task.id == f"task-{event.seq}"
         h = "local" if task.role == JOB and task.needs.get("host") == "local" else None
         run, effect = start(event, task.role, task.id, task.lane, None if own else f"run-{event.seq}-{task.id}", host=h)
-        state, effects = state.put(run, replace(task, wait=until(run.id))), [*effects, effect]
-    return state, effects
+        if capped(run.role):
+            occ.setdefault(None if run.role == JOB else task.lane, []).append((run.id, task))
+        updates += [run, replace(task, wait=until(run.id))]
+        effects.append(effect)
+    return (state.put(*updates) if updates else state), effects
 
 
 def complete_task(

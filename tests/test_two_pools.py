@@ -12,14 +12,14 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import changes, cli, pages, run, web
+from cc_unichat import changes, cli, hosts, pages, run, web
 from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.hosts import BOX, JOB, LOCAL, META, lane_caps, local
 from cc_unichat.log import Log
-from cc_unichat.model import Ask, Effect, Event, Run, State, Task, until
-from cc_unichat.reduce import reduce
+from cc_unichat.model import OWNER, Ask, Effect, Event, Run, State, Task, Wait, until
+from cc_unichat.reduce import reduce, schedule
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import SAID, Story
@@ -1238,3 +1238,120 @@ def test_held_judge_advice_run_does_not_block_capacity_wait_refill_or_refresh(ro
     assert len(retries) == 1 and retries[0].id != first_run
     assert retry.state[t_flaky].wait == until(retries[0].id)
     assert dangling(retry.state) == [] and stalled(retry.state) == []
+
+
+def test_schedule_computes_live_occupancy_once_across_capped_mixed_lanes_and_multiple_launches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    story = two_pool_story(
+        caps={"0": 3, "1": 3, "2": 3},
+        job_caps=4,
+        repo_caps={"org/tight": {"agents": 1, "jobs": 2}, "org/zero": {"agents": 0, "jobs": 0}},
+    )
+    for lid, ch, ctx in (
+        ("lane-b", "C2", None),
+        ("lane-tight", "C3", "org/tight:ctx"),
+        ("lane-zero", "C4", "org/zero:ctx"),
+        ("lane-stop", "C5", None),
+    ):
+        story("lane.configured", lid, channel=ch, **({"context": ctx} if ctx else {}))
+    asks = {"lane-a": "ask-2"}
+    for lid in ("lane-b", "lane-tight", "lane-zero", "lane-stop", META):
+        story("lane.asked", lid, text=f"work {lid}")
+        asks[lid] = f"ask-{story.state.seq}"
+    for r in [r.id for r in story.state.live(Run) if r.role == "owner"]:
+        story("run.ended", r, outcome="ok")
+    story("lane.stopped", "lane-stop", why="done")
+
+    def mk(tid: str, lane: str, **kw: Any) -> Task:
+        return Task(id=tid, wait=kw.pop("wait", OWNER), ask=asks[lane], lane=lane, brief=tid, **kw)
+
+    job = {"command": "true", "host": BOX}
+    base = story.state.put(
+        mk("task-50", "lane-a", wait=None, outcome="stopped"),
+        Run(id="run-50", wait=Wait(deadline=9999.0), role="builder", about="task-50", lane="lane-a"),
+        mk("task-60.w0", "lane-a", wait=until("run-60"), needs={"node": "work", "pool_limit": 2}),
+        Run(id="run-60", wait=Wait(deadline=9999.0), role="builder", about="task-60.w0", lane="lane-a"),
+        mk("task-61", "lane-b", wait=until("run-61")),
+        Run(id="run-61", wait=until(BUDGET), role="builder", about="task-61", lane="lane-b", held={"run": "run-61"}),
+        mk("task-70.c0", "lane-b", wait=until("run-70"), role=JOB, needs=job | {"node": "check", "pool_limit": 1}),
+        Run(id="run-70", wait=Wait(deadline=9999.0), role=JOB, about="task-70.c0", lane="lane-b"),
+        mk("task-80", "lane-a", wait=None, outcome="ok"),
+        mk("task-81", "lane-a", wait=None, outcome="failed"),
+        mk("task-60.w1", "lane-a", priority=5, needs={"node": "work", "pool_limit": 2}),
+        mk("task-60.w2", "lane-a", priority=4, needs={"node": "work", "pool_limit": 2}),
+        mk("task-101", "lane-a", priority=3),
+        mk("task-102", "lane-a", after=("task-81",)),
+        mk("task-105", "lane-a", after=("task-80",)),
+        mk("task-62.w1", "lane-b", priority=10, needs={"node": "work", "pool_limit": 1}),
+        mk("task-62.w2", "lane-b", priority=9, needs={"node": "work", "pool_limit": 1}),
+        mk("task-110", "lane-b", priority=8, needs={"pool_limit": 2}),
+        mk("task-111", "lane-b", priority=7),
+        mk("task-112", "lane-b", priority=6),
+        mk("task-120", "lane-tight", priority=5),
+        mk("task-121", "lane-tight", priority=4),
+        mk("task-125", "lane-zero"),
+        mk("task-128", "lane-stop"),
+        mk("task-130", META, priority=100),
+        mk("task-70.c1", "lane-b", role=JOB, priority=20, needs=job | {"node": "check", "pool_limit": 1}),
+        mk("task-140", "lane-tight", role=JOB, priority=15, needs=job),
+        mk("task-141", "lane-tight", role=JOB, priority=14, needs=job),
+        mk("task-142", "lane-a", role=JOB, priority=13, needs={"command": "true", "host": "local"}),
+        mk("task-143", "lane-b", role=JOB, priority=12, needs=job),
+        mk("task-144", "lane-b", role=JOB, priority=11, needs=job),
+        mk("task-200", "lane-b", priority=20),
+        *(mk(f"task-{300 + i}", "lane-a") for i in range(40)),
+    )
+
+    occ_calls = 0
+    real_occ = hosts.occupancy
+
+    def counted_occ(*args: Any, **kw: Any) -> Any:
+        nonlocal occ_calls
+        occ_calls += 1
+        return real_occ(*args, **kw)
+
+    monkeypatch.setattr(hosts, "occupancy", counted_occ)
+    ns, effs = schedule(base, Event(200, 200.0, "task.updated", "task-200", {}))
+
+    assert occ_calls == 1
+    assert [
+        (e.data["role"], e.data["about"], e.data["lane"], e.data["run"]) for e in effs if e.kind == "run.start"
+    ] == [
+        ("builder", "task-105", "lane-a", "run-200-task-105"),
+        ("builder", "task-200", "lane-b", "run-200"),
+        (JOB, "task-140", "lane-tight", "run-200-task-140"),
+        (JOB, "task-142", "lane-a", "run-200-task-142"),
+        (JOB, "task-143", "lane-b", "run-200-task-143"),
+        ("builder", "task-62.w1", "lane-b", "run-200-task-62.w1"),
+        ("builder", "task-111", "lane-b", "run-200-task-111"),
+        ("builder", "task-120", "lane-tight", "run-200-task-120"),
+        ("builder", "task-130", META, "run-200-task-130"),
+    ]
+    assert ns["task-60.w1"].wait == until("run-50", "run-60", "run-200-task-105")
+    assert ns["task-62.w2"].wait == until("run-200-task-62.w1")
+    assert ns["task-110"].wait == until("run-200", "run-200-task-62.w1")
+    assert ns["task-112"].wait == until("run-200", "run-200-task-62.w1", "run-200-task-111")
+    assert ns["task-121"].wait == until("run-200-task-120")
+    assert ns["task-125"].wait == OWNER
+    assert ns["task-102"].wait == OWNER
+    assert ns["task-70.c1"].wait == until("run-70")
+    assert ns["task-141"].wait == until("run-70", "run-200-task-140")
+    assert ns["task-144"].wait == until("run-70", "run-200-task-140", "run-200-task-142", "run-200-task-143")
+    assert lane_caps(ns, ns["lane-a"])["agents"] == {"in_use": 3, "cap": 3, "scope": "lane"}
+    assert lane_caps(ns, ns["lane-b"])["agents"] == {"in_use": 3, "cap": 3, "scope": "lane"}
+    assert lane_caps(ns, ns["lane-a"])["jobs"] == {"in_use": 4, "cap": 4, "scope": "shared"}
+    assert dangling(ns) == [] and stalled(ns) == []
+
+    # Direct hosts.running() never scans state.of(Task) to rebuild lane task membership.
+    of_calls: list[type[Any]] = []
+    orig_of = State.of
+
+    def tracked_of(self: State, cls: type[Any]) -> Any:
+        of_calls.append(cls)
+        return orig_of(self, cls)
+
+    monkeypatch.setattr(State, "of", tracked_of)
+    held, cap = hosts.running(ns, ns["task-101"])
+    assert (held, cap) == (["run-50", "run-60", "run-200-task-105"], 3)
+    assert Task not in of_calls
