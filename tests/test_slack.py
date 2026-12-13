@@ -1772,7 +1772,7 @@ async def test_replacing_already_threaded_open_card_relocates_to_root_without_du
     edits_before = len(fake.sent("edit"))
     reloc_effs = story("decide", ask, doc=updated, replaces=dec_id, apart=True)
     new_card_id = f"post-{story.state.seq}"
-    assert [e.data["post"] for e in reloc_effs if e.kind == "publish"] == [new_card_id]
+    assert [e.data["post"] for e in reloc_effs if e.kind == "publish"] == [new_card_id, old_card_id]
     assert not story.state[old_card_id].folded and len(fake.sent("edit")) == edits_before
     await drain_publishes(story, reloc_effs)
 
@@ -1860,7 +1860,7 @@ async def test_replacing_legacy_broadcast_card_without_apart_relocates_to_root_a
     sends_before, replies_before = len(fake.sent("send")), len(fake.sent("reply"))
     reloc_effs = story("decide", ask, doc=updated, replaces=dec_id)
     root_card_id = f"post-{story.state.seq}"
-    assert [e.data["post"] for e in reloc_effs if e.kind == "publish"] == [root_card_id]
+    assert [e.data["post"] for e in reloc_effs if e.kind == "publish"] == [root_card_id, old_card_id]
     assert not story.state[old_card_id].folded
     await drain_publishes(story, reloc_effs)
 
@@ -1901,7 +1901,7 @@ async def test_replacing_legacy_broadcast_card_without_apart_relocates_to_root_a
 
     reloc = retry_story("decide", r_ask, doc=updated, replaces=r_dec_id)
     r_new_id = f"post-{retry_story.state.seq}"
-    assert [e.data["post"] for e in reloc if e.kind == "publish"] == [r_new_id]
+    assert [e.data["post"] for e in reloc if e.kind == "publish"] == [r_new_id, r_old_id]
     assert not retry_story.state[r_old_id].folded
 
     # Permanent refusal keeps old card live with its actionable controls.
@@ -1912,7 +1912,7 @@ async def test_replacing_legacy_broadcast_card_without_apart_relocates_to_root_a
 
     # A fixed replace reuses r_new_id, survives transient retry, and retires r_old_id ONLY after delivery confirms.
     fixed = retry_story("decide", r_ask, doc={**QUESTION, "title": "Fixed?"}, replaces=r_dec_id)
-    assert [e.data["post"] for e in fixed if e.kind == "publish"] == [r_new_id]
+    assert [e.data["post"] for e in fixed if e.kind == "publish"] == [r_new_id, r_old_id]
     assert not retry_story.state[r_old_id].folded
     first_try = await slack.published("r1", fixed[0], retry_story.state)
     retried = retry_story("deadline.fired", r_new_id, deadline=retry_story.state[r_new_id].wait.deadline)
