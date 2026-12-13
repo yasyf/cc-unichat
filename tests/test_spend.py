@@ -1099,3 +1099,308 @@ def test_lost_run_late_cumulative_does_not_double_charge_open_resumer_heartbeat(
         assert summary(rebuilt, 10.0)["dollars"] == pytest.approx(1.4)
     finally:
         upgraded.db.close()
+
+
+@pytest.mark.anyio
+async def test_delayed_raise_receipt_updates_state_and_slack_in_place_without_duplicate_redraws(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from cc_unichat.model import Post
+    from cc_unichat.slack import Slack
+    from tests.test_slack import Fake, flag
+
+    story = Story()
+    story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(story, 1)
+    lane(story, 2)
+    run1, run2 = story.state["lane-1"].run, story.state["lane-2"].run
+    assert run1 is not None and run2 is not None
+
+    # Lane 1 spends $1, holding a fresh run and opening Raise while Slack send is in flight.
+    story("run.ended", run1, outcome="ok", dollars=1.0)
+    raised = next(story.state.live(Raise))
+    post = next(p for p in story.state.of(Post) if p.about == raised.id)
+    assert post.ref is None and post.open
+    assert "$1.00" in raised.doc["blocks"][0]["happened"]
+    assert raised.doc["blocks"][1]["options"][0]["detail"] == "Waiting runs start now."
+
+    # Initial Slack send runs against the $1 snapshot (receipt not yet delivered).
+    fake = Fake()
+    channel = Slack(fake, tmp_path / "pics")
+    first_receipt = await channel.publish(post, story.state)
+    assert len(fake.sent("send")) == 1 and fake.sent("edit") == []
+    assert "$1.00" in flag(fake.sent("send")[0], "--blocks")
+
+    # While first Slack send is in flight, lane 2 spends $2 (total $3 against $1 ceiling).
+    spend_effects = story("run.ended", run2, outcome="ok", dollars=2.0)
+    assert [e for e in spend_effects if e.kind == "publish" and e.data["post"] == post.id] == []
+    cur_raise, cur_post = story.state[raised.id], story.state[post.id]
+    assert "$3.00" in cur_raise.doc["blocks"][0]["happened"]
+    assert "$3.00" in cur_post.doc["blocks"][0]["happened"]
+    opt = cur_raise.doc["blocks"][1]["options"][0]
+    assert opt["label"] == "Raise $1 today"
+    assert opt["detail"] == "Raises to $2.00; runs still wait."
+    assert "Waiting runs start now." not in json.dumps(cur_raise.doc)
+
+    # First receipt arrives: triggers exactly one in-place edit (no duplicate send or redraw).
+    after_first = story(first_receipt[0], first_receipt[1], **first_receipt[2])
+    assert [e for e in after_first if e.kind == "publish"] == [Effect("publish", {"post": post.id})]
+    edit_receipt = await channel.publish(story.state[post.id], story.state)
+    assert len(fake.sent("send")) == 1 and len(fake.sent("edit")) == 1
+    edit_call = fake.sent("edit")[0]
+    assert flag(edit_call, "--url") == first_receipt[2]["ref"]
+    edit_blocks = flag(edit_call, "--blocks")
+    assert "$3.00" in edit_blocks
+    assert "Raises to $2.00; runs still wait." in edit_blocks
+    assert "Waiting runs start now." not in edit_blocks
+
+    # Second receipt settles cleanly with zero further redraws.
+    assert story(edit_receipt[0], edit_receipt[1], **edit_receipt[2]) == []
+    assert [e for e in story("task", "ask-2", brief="still held") if e.kind == "publish"] == []
+
+    # A late out-of-order receipt from the $1 snapshot after $3 already landed triggers one repair edit and settles.
+    late_repair = story(first_receipt[0], first_receipt[1], **first_receipt[2])
+    assert [e for e in late_repair if e.kind == "publish"] == [Effect("publish", {"post": post.id})]
+    repaired_receipt = await channel.publish(story.state[post.id], story.state)
+    assert len(fake.sent("edit")) == 2 and "$3.00" in flag(fake.sent("edit")[-1], "--blocks")
+    assert story(repaired_receipt[0], repaired_receipt[1], **repaired_receipt[2]) == []
+
+    # When the first send already ran after lane 2 spent $2, its receipt needs zero edits.
+    fresh_story = Story()
+    fresh_story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(fresh_story, 1)
+    lane(fresh_story, 2)
+    r1, r2 = fresh_story.state["lane-1"].run, fresh_story.state["lane-2"].run
+    assert r1 is not None and r2 is not None
+    fresh_story("run.ended", r1, outcome="ok", dollars=1.0)
+    fp = next(p for p in fresh_story.state.of(Post) if p.about == next(fresh_story.state.live(Raise)).id)
+    fresh_story("run.ended", r2, outcome="ok", dollars=2.0)
+    fake2 = Fake()
+    receipt_fresh = await Slack(fake2, tmp_path / "pics2").publish(fresh_story.state[fp.id], fresh_story.state)
+    assert len(fake2.sent("send")) == 1 and "$3.00" in flag(fake2.sent("send")[0], "--blocks")
+    assert fresh_story(receipt_fresh[0], receipt_fresh[1], **receipt_fresh[2]) == []
+    assert fake2.sent("edit") == []
+
+    # Synthetic receipt without a doc-digest prefix still triggers one in-place edit and settles.
+    syn = Story()
+    syn("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(syn, 1)
+    lane(syn, 2)
+    sr1, sr2 = syn.state["lane-1"].run, syn.state["lane-2"].run
+    assert sr1 is not None and sr2 is not None
+    syn("run.ended", sr1, outcome="ok", dollars=1.0)
+    sp = next(p for p in syn.state.of(Post) if p.about == next(syn.state.live(Raise)).id)
+    syn("run.ended", sr2, outcome="ok", dollars=2.0)
+    assert syn("post.published", sp.id, ref="https://acme.slack.com/archives/C1/p1", drawn="d1") == [
+        Effect("publish", {"post": sp.id})
+    ]
+    assert syn("post.published", sp.id, ref="https://acme.slack.com/archives/C1/p1", drawn="d2") == []
+
+
+def test_stop_first_lane_preserves_one_actionable_raise_for_held_lanes_and_cleanup() -> None:
+    from cc_unichat.sim.grade import dangling, stalled
+
+    # 1. Lane 1 opens Raise, lane 2 spends $2 and has a held run, lane 1 stops with cleanup on a live lane.
+    story = Story()
+    story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(story, 1)
+    lane(story, 2)
+    run1, run2 = story.state["lane-1"].run, story.state["lane-2"].run
+    assert run1 is not None and run2 is not None
+    story("run.ended", run1, outcome="ok", dollars=1.0)
+    old_raise = next(story.state.live(Raise))
+    assert old_raise.lane == "lane-1"
+    story("run.ended", run2, outcome="ok", dollars=2.0)
+    assert story.state["lane-2"].run is not None and story.state[story.state["lane-2"].run].held is not None
+
+    story("lane.stopped", "lane-1", why="cancelled")
+    assert not story.state[old_raise.id].open and story.state[old_raise.id].closed == "lane stopped: cancelled"
+    live_raises = list(story.state.live(Raise))
+    assert len(live_raises) == 1
+    new_raise = live_raises[0]
+    assert new_raise.id != old_raise.id and new_raise.lane != "lane-1"
+    assert not story.state[new_raise.lane].stopped
+    assert "$3.00" in new_raise.doc["blocks"][0]["happened"]
+    assert new_raise.doc["blocks"][1]["options"][0]["detail"] == "Raises to $2.00; runs still wait."
+    cleanup_task = next(t for t in story.state.live(Task) if t.needs.get("cleanup_for") == "lane-1")
+    assert not story.state[cleanup_task.lane].stopped
+    held_runs = [r for r in story.state.live(Run) if r.held is not None]
+    assert any(r.lane == "lane-2" for r in held_runs) and any(r.about == cleanup_task.id for r in held_runs)
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+    # Raising by $1 (to $2) leaves held runs waiting; raising by $5 starts lane 2 and cleanup runs.
+    assert [e for e in story("decision.answered", new_raise.id, answer="Raise $1 today") if e.kind == "run.start"] == []
+    assert all(story.state[r.id].held is not None for r in held_runs)
+    story("decision.undone", new_raise.id)
+    started = story("decision.answered", new_raise.id, answer="Raise $5 today")
+    started_ids = {e.data["run"] for e in started if e.kind == "run.start"}
+    assert {r.id for r in held_runs} <= started_ids
+
+    # 2. Only lane 1 existed, stopped with cleanup on a live rank-2 lane -> exactly one Raise on cleanup lane.
+    solo = Story()
+    solo("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(solo, 1)
+    solo("run.ended", solo.state["lane-1"].run, outcome="ok", dollars=1.0)
+    solo_old = next(solo.state.live(Raise))
+    solo("lane.stopped", "lane-1", why="cancelled")
+    assert not solo.state[solo_old.id].open
+    solo_raises = list(solo.state.live(Raise))
+    assert len(solo_raises) == 1 and solo_raises[0].lane == "lane-main"
+    assert dangling(solo.state) == [] and stalled(solo.state) == []
+
+    # 3. Cleanup on a rank-1 live lane starts immediately while lane 2's already-held rank-2 run still gets one Raise.
+    split = Story()
+    split("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(split, 1)
+    lane(split, 2)
+    split("owner.said", "C1/9.0", text="ops", channel="C1")
+    split("judge.answered", f"ask-{split.state.seq}", question="route", lane="lane-ops", channel="C1", rank=1)
+    split("run.ended", split.state["lane-1"].run, outcome="ok", dollars=1.0)
+    split("run.ended", split.state["lane-2"].run, outcome="ok", dollars=0.0)
+    assert split.state[split.state["lane-2"].run].held is not None
+    stop_effs = split("lane.stopped", "lane-1", why="cancelled", owner="lane-ops")
+    assert any(e.kind == "run.start" and e.data["lane"] == "lane-ops" for e in stop_effs)
+    split_raises = list(split.state.live(Raise))
+    assert len(split_raises) == 1 and split_raises[0].lane == "lane-2"
+    assert dangling(split.state) == [] and stalled(split.state) == []
+
+
+@pytest.mark.anyio
+async def test_withdrawn_raise_never_suppresses_later_gate_and_stale_receipts_cannot_revive_it(
+    tmp_path: Path,
+) -> None:
+    from cc_unichat.model import Post
+    from cc_unichat.slack import Slack
+    from tests.test_slack import Fake, flag
+
+    # 1. Lane 1 opens Raise (post still in flight), stops with rank-1 cleanup (no rank-2 runs left held).
+    story = Story()
+    story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(story, 1)
+    story("owner.said", "C1/9.0", text="ops", channel="C1")
+    story("judge.answered", f"ask-{story.state.seq}", question="route", lane="lane-ops", channel="C1", rank=1)
+    story("run.ended", story.state["lane-1"].run, outcome="ok", dollars=1.0)
+    old = next(story.state.live(Raise))
+    old_post = next(p for p in story.state.of(Post) if p.about == old.id)
+    fake = Fake()
+    channel = Slack(fake, tmp_path / "pics")
+    stale_receipt = await channel.publish(old_post, story.state)
+
+    story("lane.stopped", "lane-1", why="cancelled", owner="lane-ops")
+    assert not story.state[old.id].open and story.state[old.id].closed == "lane stopped: cancelled"
+    assert list(story.state.live(Raise)) == []
+
+    # Delayed receipt for the withdrawn old card cannot revive it; Slack message is edited withdrawn without buttons.
+    edit_effs = story(stale_receipt[0], stale_receipt[1], **stale_receipt[2])
+    assert not story.state[old.id].open and story.state[old.id].closed == "lane stopped: cancelled"
+    assert [e for e in edit_effs if e.kind == "publish"] == [Effect("publish", {"post": old_post.id})]
+    done_receipt = await channel.publish(story.state[old_post.id], story.state)
+    assert "Withdrawn:" in flag(fake.sent("edit")[-1], "--blocks")
+    assert '"type": "actions"' not in flag(fake.sent("edit")[-1], "--blocks")
+    assert story(done_receipt[0], done_receipt[1], **done_receipt[2]) == []
+    # Another stale duplicate receipt and late answer/undo still cannot revive it.
+    assert story("post.published", old_post.id, ref=stale_receipt[2]["ref"], drawn=stale_receipt[2]["drawn"]) == []
+    assert story("decision.answered", old.id, answer=old.label) == []
+    assert story("decision.undone", old.id) == []
+    assert not story.state[old.id].open and story.state[old.id].answer is None
+
+    # A later eligible rank-2 lane hitting the same ceiling on the same day gets a fresh actionable Raise.
+    lane(story, 3)
+    later = list(story.state.live(Raise))
+    assert len(later) == 1 and later[0].id != old.id and later[0].lane == "lane-3"
+
+    # 2. Explicitly withdrawn via say --withdraws also does not suppress a later gate.
+    s2 = capped()
+    r2 = next(s2.state.live(Raise))
+    s2("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "Drop old card."}]}, withdraws=r2.id)
+    assert not s2.state[r2.id].open and s2.state[r2.id].closed is not None
+    # Held run-4 immediately gets a replacement Raise because it is still held on BUDGET.
+    rep = list(s2.state.live(Raise))
+    assert len(rep) == 1 and rep[0].id != r2.id
+
+
+def test_explicit_owner_answers_undo_and_replay_are_preserved(tmp_path: Path) -> None:
+    from cc_unichat.log import Log
+    from cc_unichat.model import Post
+    from cc_unichat.sim.grade import dangling, stalled
+
+    # 1. Explicit owner answer (KEEP) survives stopping the card's lane and still suppresses new Raise cards today.
+    kept = capped()
+    r_keep = next(kept.state.live(Raise))
+    kept("decision.answered", r_keep.id, answer=KEEP)
+    kept("lane.stopped", "lane-1", why="cancelled")
+    assert kept.state[r_keep.id].answer == KEEP and kept.state[r_keep.id].closed is None
+    assert list(kept.state.live(Raise)) == []
+    lane(kept, 2)
+    assert list(kept.state.live(Raise)) == []
+
+    # 2. Explicit owner Raise answer (even when insufficient for $3 spent) is preserved without spawning a second card.
+    insuff = Story()
+    insuff("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(insuff, 1)
+    lane(insuff, 2)
+    insuff("run.ended", insuff.state["lane-1"].run, outcome="ok", dollars=1.0)
+    insuff("run.ended", insuff.state["lane-2"].run, outcome="ok", dollars=2.0)
+    r_insuff = next(insuff.state.live(Raise))
+    p_insuff = next(p for p in insuff.state.of(Post) if p.about == r_insuff.id)
+    insuff("post.published", p_insuff.id, ref="https://acme.slack.com/archives/C1/p1", drawn="d1")
+    insuff("post.published", p_insuff.id, ref="https://acme.slack.com/archives/C1/p1", drawn="d2")
+    insuff("decision.answered", r_insuff.id, answer="Raise $1 today")
+    assert insuff.state[r_insuff.id].answer == "Raise $1 today" and list(insuff.state.live(Raise)) == []
+    assert summary(insuff.state, insuff.at)["ceilings"]["other"] == pytest.approx([3.0, 2.0])
+
+    # 3. Undo after spend increased refreshes doc/post to $3 and emits exactly one publish effect.
+    undone = capped()
+    r_u = next(undone.state.live(Raise))
+    p_u = next(p for p in undone.state.of(Post) if p.about == r_u.id)
+    undone("post.published", p_u.id, ref="https://acme.slack.com/archives/C1/p1", drawn="d1")
+    undone("decision.answered", r_u.id, answer=r_u.label)
+    undone("run.ended", "run-4", outcome="ok", dollars=2.0)
+    undo_effs = undone("decision.undone", r_u.id)
+    assert [e for e in undo_effs if e.kind == "publish"] == [Effect("publish", {"post": p_u.id})]
+    assert "$3.00" in undone.state[r_u.id].doc["blocks"][0]["happened"]
+    assert undone.state[r_u.id].doc["blocks"][1]["options"][0]["detail"] == "Raises to $2.00; runs still wait."
+    assert "$3.00" in undone.state[p_u.id].doc["blocks"][0]["happened"]
+
+    # 4. Next day gets its own fresh Raise on ceiling hit after yesterday's KEEP.
+    ans_day = Story()
+    ans_day.at = datetime(2026, 11, 17, 23, 55, tzinfo=ZoneInfo(NY)).timestamp()
+    ans_day("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
+    lane(ans_day, 1)
+    ans_day("run.ended", ans_day.state["lane-1"].run, outcome="ok", dollars=1.0)
+    r_d1 = next(ans_day.state.live(Raise))
+    ans_day("decision.answered", r_d1.id, answer=KEEP)
+    mid = ans_day.state[BUDGET].wait.deadline
+    ans_day.at = mid
+    ans_day("deadline.fired", BUDGET, deadline=mid)
+    assert ans_day.state[r_d1.id].answer == KEEP and ans_day.state[r_d1.id].closed is None
+    ans_day("run.ended", ans_day.state["lane-1"].run, outcome="ok", dollars=1.0)
+    ans_day("task", "ask-2", brief="day 2 work")
+    assert len([r for r in ans_day.state.live(Raise) if r.day == "2026-11-18"]) == 1
+
+    # 5. Replay: saved-state incremental replay matches full rebuild from seq 0 with zero defects.
+    log = Log(tmp_path / "spend_cards.db")
+    st = State()
+    steps = [
+        (1.0, "budget.configured", BUDGET, {"ceilings": CAPPED, "meta": 0.15, "zone": NY}),
+        (2.0, "owner.said", "C1/1.0", {"text": "work 1", "channel": "C1"}),
+        (3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-1", "channel": "C1"}),
+        (4.0, "owner.said", "C1/2.0", {"text": "work 2", "channel": "C1"}),
+        (5.0, "judge.answered", "ask-4", {"question": "route", "lane": "lane-2", "channel": "C1"}),
+        (6.0, "run.ended", "run-3", {"outcome": "ok", "dollars": 1.0}),
+        (7.0, "run.ended", "run-5", {"outcome": "ok", "dollars": 2.0}),
+        (8.0, "lane.stopped", "lane-1", {"why": "cancelled"}),
+    ]
+    for at, kind, sub, data in steps:
+        st, _ = log.append(st, at, kind, sub, data)
+    old_p, ref6 = next(p.id for p in st.of(Post) if p.about == "dec-6.2"), "https://acme.slack.com/archives/C1/p6"
+    st, _ = log.append(st, 9.0, "post.published", old_p, {"ref": ref6, "drawn": "d1"})
+    st, _ = log.append(st, 10.0, "post.published", old_p, {"ref": ref6, "drawn": "d2"})
+    saved = log.replay()
+    rebuilt = log.replay(rebuild=True)
+    log.db.close()
+    assert saved == rebuilt == st
+    assert not st.defects and dangling(st) == [] and stalled(st) == []
+    assert len(list(st.live(Raise))) == 1 and not st["dec-6.2"].open
