@@ -68,6 +68,22 @@ async def _close(d: Daemon) -> None:
     d.log.db.close()
 
 
+def test_drive_stop_help_is_explicit_about_permanent_whole_lane_scope_and_obsolete_helpers_deleted() -> None:
+    runner = CliRunner()
+    for args in (["drive", "stop", "--help"], ["stop-lane", "--help"]):
+        res = runner.invoke(cli.main, args)
+        assert res.exit_code == 0, res.output
+        low = res.output.lower()
+        assert "permanently" in low and "whole lane" in low and "lane-main" in low
+    grp = runner.invoke(cli.main, ["drive", "--help"])
+    assert grp.exit_code == 0 and "permanently stop a whole lane" in grp.output.lower()
+    shown = cli.usage("drive stop").lower()
+    assert "permanently" in shown and "whole lane" in shown
+    for dead in ("lane_resources", "valid_cleanup_owner", "assign_cleanup"):
+        assert not hasattr(reduce, dead)
+    assert not hasattr(Daemon, "stop_report")
+
+
 async def test_stop_lane_cancels_work_withdraws_only_open_cards_preserves_rulings_and_forbids_undo(
     tmp_path: Path,
 ) -> None:
@@ -96,11 +112,13 @@ async def test_stop_lane_cancels_work_withdraws_only_open_cards_preserves_ruling
         cur = Curation(id="curate-lane-a", wait=Wait(deadline=2500.0), lane="lane-a")
         d.state = d.state.put(cur)
 
-        # Open card, answered card (with open Undo!), ruling, context record, non-queued PR, AND already-queued PR!
+        # Open card + dependent task, answered card (with open Undo!), ruling, record, non-queued PR, queued PR.
         d.submit("decide", "ask-2", {"doc": ASKED})
         open_dec = next(x.id for x in d.state.live(Decision) if x.lane == "lane-a")
         open_post = next(p.id for p in d.state.of(Post) if p.about == open_dec)
         d.submit("post.published", open_post, {"ref": "https://acme.slack.com/archives/C1/p20"})
+        d.submit("task", "ask-2", {"brief": "after decision", "role": "builder", "after": [open_dec]})
+        dec_dep_task = next(t.id for t in d.state.live(Task) if t.brief == "after decision")
 
         d.submit("decide", "ask-2", {"doc": ASKED})
         answered_dec = next(x.id for x in d.state.live(Decision) if x.lane == "lane-a" and x.id != open_dec)
@@ -139,24 +157,47 @@ async def test_stop_lane_cancels_work_withdraws_only_open_cards_preserves_ruling
 
         d.log.db.execute("delete from outbox")
         reply = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "operator halted drive"}})
-        assert "refused" not in reply
-        assert queued_task in reply["cancelled"]["tasks"]
-        assert checkback_task in reply["cancelled"]["checkbacks"]
-        assert "ask-2" in reply["cancelled"]["asks"]
-        assert reply["cancelled"]["curations"] == ["curate-lane-a"]
-        assert set(reply["stopping_runs"]) == {owner_run, research_run, builder_run}
-        assert set(reply["withdrawn_cards"]) == {open_dec, "o/r#1@abc1234"}
-        assert reply["reconciling_changes"] == ["o/r#2"]
+        assert set(reply) == {"seq", "cleanup"}
+        assert reply["seq"] == d.state.seq
+        assert reply["cleanup"] == f"task-cleanup-lane-a.{MAIN}"
+        assert d.state["lane-a"].cleanup_owner == MAIN
+        assert d.state[reply["cleanup"]].open and d.state[reply["cleanup"]].lane == MAIN
+        assert d.state[reply["cleanup"]].role == "operator"
+        assert d.state[reply["cleanup"]].needs["cleanup_for"] == "lane-a"
+        assert d.state[reply["cleanup"]].needs["external_cloud"] == "unknown"
 
-        # Answered decision, rulings, and records preserved; open Undo closed & undo refused (no reopened cards!).
+        # Queued, check-back, decision-dependent task, ask, and curation are closed; active runs receive run.stop.
+        for tid in (queued_task, checkback_task, dec_dep_task):
+            assert not d.state[tid].open and d.state[tid].outcome == "stopped"
+        assert not d.state["ask-2"].open and not d.state["curate-lane-a"].open
+        pending = d.log.pending()
+        assert {e.data["run"] for _, e in pending if e.kind == "run.stop"} == {owner_run, research_run, builder_run}
+        assert all(d.state[rid].open for rid in (owner_run, research_run, builder_run))
+
+        # Open cards withdrawn; answered decision, rulings, and records preserved; open Undo closed & undo refused.
         assert not d.state[open_dec].open and d.state[open_dec].closed == "lane stopped: operator halted drive"
+        assert not d.state["o/r#1@abc1234"].open and d.state["o/r#1@abc1234"].closed is not None
         assert d.state[answered_dec].answer == "Merge" and d.state[answered_dec].closed is None
         assert not d.state[f"undo-{answered_dec}"].open
+        assert "refused" in d.answer({"kind": "decision.undone", "subject": answered_dec, "data": {}})
         d.submit("decision.undone", answered_dec, {})
         assert not d.state[answered_dec].open and d.state[answered_dec].answer == "Merge"
         assert d.state[ruling_id].words == "Never drop cleanup ownership" and d.state["proj/RL001"] == rec
 
-        # Already-queued merge reconciles and records actual outcome without opening cards or waking stopped lane!
+        # New work in stopped lane is permanently blocked across task, decide, ask, and drive commands.
+        assert "stopped" in d.answer({"kind": "task", "subject": "ask-2", "data": {"brief": "more"}})["refused"]
+        assert "stopped" in d.answer({"kind": "decide", "subject": "lane-a", "data": {"doc": ASKED}})["refused"]
+        assert "stopped" in d.answer({"kind": "lane.asked", "subject": "lane-a", "data": {"text": "new"}})["refused"]
+        drive_def = {"deliverable": "x", "items": [{"id": "a", "worker": "builder", "brief": "do a"}]}
+        assert (
+            "stopped" in d.answer({"kind": "drive.check", "subject": "lane-a", "data": {"drive": drive_def}})["refused"]
+        )
+        assert (
+            "stopped"
+            in d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": drive_def}})["refused"]
+        )
+
+        # Already-queued merge reconciles and records actual outcome without opening cards or waking stopped lane.
         assert not d.state["o/r#1"].open and d.state["o/r#2"].open
         d.submit(
             "change.read",
@@ -176,7 +217,7 @@ async def test_stop_lane_cancels_work_withdraws_only_open_cards_preserves_ruling
         )
         assert not d.state["o/r#2"].open and d.state["o/r#2"].status == "merged" and d.state["o/r#2"].queued is None
 
-        # Delivery complete is NEVER claimed; external AWS stays unknown; harness != external teardown!
+        # Delivery complete is NEVER claimed on stopped ask.
         ask = d.state["ask-2"]
         assert not ask.open and ask.stopped == "operator halted drive"
         assert marks.mark(d.state, ask) is None
@@ -190,8 +231,6 @@ async def test_stop_lane_cancels_work_withdraws_only_open_cards_preserves_ruling
             }
         )
         assert "refused" in done_ref and "stopped" in done_ref["refused"]
-        assert reply["confirmed_absence"]["external_cloud_resources"] is False
-        assert reply["unknown_coverage"]["external_cloud_launches"] == "unknown"
         assert dangling(d.state) == [] and stalled(d.state) == []
     finally:
         await _close(d)
@@ -206,7 +245,7 @@ async def test_controlling_lane_protected_and_owner_messages_never_silently_drop
         d.submit("owner.said", "https://acme.slack.com/archives/C1/p1", {"text": "start", "channel": "C1"})
         d.submit("judge.answered", "ask-4", {"question": "route", "lane": "lane-drive", "channel": "C1"})
 
-        # Permanent disablement of controlling lanes MAIN and META is REFUSED!
+        # Permanent disablement of controlling lanes MAIN and META is REFUSED.
         assert (
             "controlling lane" in d.answer({"kind": "lane.stopped", "subject": MAIN, "data": {"why": "no"}})["refused"]
         )
@@ -214,8 +253,9 @@ async def test_controlling_lane_protected_and_owner_messages_never_silently_drop
             "controlling lane" in d.answer({"kind": "lane.stopped", "subject": META, "data": {"why": "no"}})["refused"]
         )
 
-        # Stop lane-drive, then owner replies in lane-drive's thread -> NEVER silently lost; routes to surviving MAIN!
-        d.answer({"kind": "lane.stopped", "subject": "lane-drive", "data": {"why": "halted", "owner": META}})
+        # Stop lane-drive, then owner replies in lane-drive's thread -> routes to surviving MAIN, never dropped.
+        rep = d.answer({"kind": "lane.stopped", "subject": "lane-drive", "data": {"why": "halted", "owner": META}})
+        assert set(rep) == {"seq", "cleanup"} and rep["cleanup"] == f"task-cleanup-lane-drive.{META}"
         d.log.db.execute("delete from outbox")
         d.submit(
             "owner.said",
@@ -232,7 +272,8 @@ async def test_controlling_lane_protected_and_owner_messages_never_silently_drop
 
 
 async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_stops(tmp_path: Path) -> None:
-    d = Daemon(Log(tmp_path / "clean.db"), _noop_executors(), now=lambda: 2000.0)
+    clock = [2000.0]
+    d = Daemon(Log(tmp_path / "clean.db"), _noop_executors(), now=lambda: clock[0])
     try:
         d.submit("budget.configured", BUDGET, DEFAULT)
         d.submit("lane.configured", "lane-a", {"channel": "C1"})
@@ -252,25 +293,33 @@ async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_s
         while d.state["lane-a"].run:
             d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
 
-        # Stop lane-a naming surviving lane-ops -> ONE durable ordinary cleanup Task in lane-ops!
+        # Stop lane-a naming surviving lane-ops -> ONE durable ordinary cleanup Task in lane-ops.
         rep = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}})
-        ctask_id = rep["cleanup"]["task"]
+        assert set(rep) == {"seq", "cleanup"}
+        ctask_id = rep["cleanup"]
         assert ctask_id == "task-cleanup-lane-a.lane-ops"
         assert d.state[ctask_id].open and d.state[ctask_id].lane == "lane-ops" and d.state[ctask_id].role == "operator"
         assert d.state[ctask_id].needs["cleanup_for"] == "lane-a"
         assert d.state[ctask_id].needs["external_cloud"] == "unknown"
-        assert rep["confirmed_absence"]["external_cloud_resources"] is False
+        first_at = d.state["lane-a"].stopped_at
+        first_runs = [r.id for r in d.state.live(Run) if r.about == ctask_id]
 
-        # Idempotent re-stop does NOT duplicate cleanup tasks.
-        rep_again = d.answer(
-            {"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}}
-        )
-        assert rep_again["cleanup"]["task"] == ctask_id
-        assert len([t for t in d.state.live(Task) if t.needs.get("cleanup_for") == "lane-a"]) == 1
+        # Idempotent re-stop (same owner OR omitted owner OR bogus owner) keeps single task/run & stopped_at.
+        clock[0] = 2020.0
+        for extra in ({"owner": "lane-ops"}, {}, {"owner": "lane-a"}, {"owner": "lane-missing"}):
+            rep_again = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", **extra}})
+            assert set(rep_again) == {"seq", "cleanup"} and rep_again["cleanup"] == ctask_id
+            assert d.state["lane-a"].cleanup_owner == "lane-ops"
+            assert d.state["lane-a"].stopped_at == first_at
+            assert len([t for t in d.state.live(Task) if t.needs.get("cleanup_for") == "lane-a"]) == 1
+            assert [r.id for r in d.state.live(Run) if r.about == ctask_id] == first_runs
 
-        # If surviving owner lane-ops ITSELF stops with replacement --owner lane-ops2: alerted AND reassigned!
+        # If surviving owner lane-ops ITSELF stops with replacement --owner lane-ops2: alerted AND reassigned.
         d.log.db.execute("delete from outbox")
-        d.answer({"kind": "lane.stopped", "subject": "lane-ops", "data": {"why": "retire ops", "owner": "lane-ops2"}})
+        rep_ops = d.answer(
+            {"kind": "lane.stopped", "subject": "lane-ops", "data": {"why": "retire ops", "owner": "lane-ops2"}}
+        )
+        assert set(rep_ops) == {"seq", "cleanup"} and rep_ops["cleanup"] == "task-cleanup-lane-ops.lane-ops2"
         assert not d.state[ctask_id].open
         assert d.state["lane-a"].cleanup_owner == "lane-ops2"
         new_ctask = "task-cleanup-lane-a.lane-ops2"
@@ -280,15 +329,144 @@ async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_s
             for _, e in d.log.pending()
         )
 
-        # If lane-ops2 stops WITHOUT replacement owner -> alerted & cleared for reassignment!
+        # If lane-ops2 stops WITHOUT replacement owner -> alerted & reassigned to MAIN (never dropped!).
         d.log.db.execute("delete from outbox")
-        d.answer({"kind": "lane.stopped", "subject": "lane-ops2", "data": {"why": "retire ops2"}})
-        assert d.state["lane-a"].cleanup_owner is None
+        rep_ops2 = d.answer({"kind": "lane.stopped", "subject": "lane-ops2", "data": {"why": "retire ops2"}})
+        assert set(rep_ops2) == {"seq", "cleanup"} and rep_ops2["cleanup"] == f"task-cleanup-lane-ops2.{MAIN}"
+        assert d.state["lane-a"].cleanup_owner == MAIN
+        assert d.state["lane-ops"].cleanup_owner == MAIN
+        assert d.state["lane-ops2"].cleanup_owner == MAIN
+        for stopped_lid in ("lane-a", "lane-ops", "lane-ops2"):
+            tid = f"task-cleanup-{stopped_lid}.{MAIN}"
+            assert d.state[tid].open and d.state[tid].lane == MAIN
         assert any(
-            e.kind == "operator.tell" and "lane-a" in e.data["text"] and "reassignment" in e.data["text"]
+            e.kind == "operator.tell" and "lane-a" in e.data["text"] and MAIN in e.data["text"]
             for _, e in d.log.pending()
         )
         assert dangling(d.state) == [] and stalled(d.state) == []
+        assert Log(tmp_path / "clean.db").replay() == d.state
+        assert Log(tmp_path / "clean.db").replay(rebuild=True) == d.state
+    finally:
+        await _close(d)
+
+
+async def test_cli_stop_owners_fallback_remaining_teardown_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    clock = [500.0]
+    db_path = tmp_path / "owners.db"
+    d = Daemon(Log(db_path), _noop_executors(), now=lambda: clock[0])
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 10, "job_caps": 10})
+        for lid, ch in (
+            ("lane-live", "C1"),
+            ("lane-stopped", "C2"),
+            ("lane-missing-own", "C3"),
+            ("lane-self-own", "C4"),
+            ("lane-dead-own", "C5"),
+            ("lane-drive", "C6"),
+        ):
+            d.submit("lane.configured", lid, {"channel": ch})
+
+        # Start a drive with one finished teardown (td_done) and one unfinished teardown (td_open).
+        defn = {
+            "deliverable": "Teardown handover",
+            "items": [
+                {
+                    "id": "exp_done",
+                    "worker": "builder",
+                    "brief": "Done exp",
+                    "resources": ["vm"],
+                    "teardown": "td_done",
+                },
+                {"id": "td_done", "worker": "builder", "brief": "Done td", "after": ["exp_done"]},
+                {
+                    "id": "exp_open",
+                    "worker": "builder",
+                    "brief": "Open exp",
+                    "resources": ["vm"],
+                    "teardown": "td_open",
+                },
+                {"id": "td_open", "worker": "builder", "brief": "Open td", "after": ["exp_open"]},
+            ],
+        }
+        st = d.answer({"kind": "drive.started", "subject": "lane-drive", "data": {"drive": defn}})
+        assert "tasks" in st
+        for item in ("exp_done", "td_done"):
+            tid = st["tasks"][item]
+            rid = next(r.id for r in d.state.live(Run) if r.about == tid)
+            d.submit("run.ended", rid, {"outcome": "ok", "result": "ok"})
+        open_exp_run = next(r.id for r in d.state.live(Run) if r.about == st["tasks"]["exp_open"])
+
+        async with await d.listen(tmp_path / "ccu.sock"):
+            runner = CliRunner()
+
+            async def run_cli(*args: str) -> dict[str, Any]:
+                res = await asyncio.to_thread(runner.invoke, cli.main, list(args), env={})
+                assert res.exit_code == 0, res.output
+                out = json.loads(res.output)
+                assert set(out) == {"seq", "cleanup"}
+                return out
+
+            # 1. Live owner via ccu drive stop.
+            r1 = await run_cli("drive", "stop", "lane-stopped", "halt 1", "--owner", "lane-live")
+            assert r1["cleanup"] == "task-cleanup-lane-stopped.lane-live"
+            assert d.state["lane-stopped"].cleanup_owner == "lane-live"
+
+            # 2. Missing owner (omitted and unknown lane) -> falls back to MAIN.
+            r2 = await run_cli("drive", "stop", "lane-missing-own", "halt 2", "--owner", "lane-ghost")
+            assert r2["cleanup"] == f"task-cleanup-lane-missing-own.{MAIN}"
+            assert d.state["lane-missing-own"].cleanup_owner == MAIN
+
+            # 3. Self owner -> NO self-handoff, falls back to MAIN.
+            r3 = await run_cli("drive", "stop", "lane-self-own", "halt 3", "--owner", "lane-self-own")
+            assert r3["cleanup"] == f"task-cleanup-lane-self-own.{MAIN}"
+            assert d.state["lane-self-own"].cleanup_owner == MAIN
+
+            # 4. Already-stopped owner -> NO handoff to stopped lane, falls back to MAIN.
+            r4 = await run_cli("drive", "stop", "lane-dead-own", "halt 4", "--owner", "lane-stopped")
+            assert r4["cleanup"] == f"task-cleanup-lane-dead-own.{MAIN}"
+            assert d.state["lane-dead-own"].cleanup_owner == MAIN
+
+            # 5. Drive with unfinished teardown -> cleanup task names ONLY remaining teardown, never finished one.
+            r5 = await run_cli("drive", "stop", "lane-drive", "halt drive", "--owner", "lane-live")
+            assert r5["cleanup"] == "task-cleanup-lane-drive.lane-live"
+            ctask = d.state[r5["cleanup"]]
+            assert ctask.needs["teardown"] == [st["tasks"]["td_open"]]
+            assert st["tasks"]["td_open"] in ctask.brief and st["tasks"]["td_done"] not in ctask.brief
+            # Cleanup owner wake prompt succeeds without obsolete stop_lane resource dump and includes cleanup task.
+            wake_ev = Event(r5["seq"], 500.0, "lane.stopped", "lane-drive", {"why": "halt drive", "owner": "lane-live"})
+            assert run.returned(d.state, wake_ev) == {}
+            assert "task-cleanup-lane-drive.lane-live" in {
+                t["id"] for t in run.projection(d.state, "lane-live")["tasks"]
+            }
+            # Repeated stop does not extend an active stopping run's CHECK_LEASE deadline.
+            dl0 = d.state[open_exp_run].wait.deadline
+            clock[0] = 525.0
+            r5b = await run_cli("drive", "stop", "lane-drive", "halt drive")
+            assert r5b["cleanup"] == r5["cleanup"] and d.state[open_exp_run].wait.deadline == dl0
+
+            # 6. Explicit live-to-live reassignment fences prior cleanup run; back-and-forth preserves fence_seq.
+            prior_run = next(r.id for r in d.state.live(Run) if r.about == r5["cleanup"])
+            r6 = await run_cli("drive", "stop", "lane-drive", "move to meta", "--owner", META)
+            assert r6["cleanup"] == f"task-cleanup-lane-drive.{META}"
+            assert not d.state[r5["cleanup"]].open and d.state[r6["cleanup"]].open
+            r7 = await run_cli("drive", "stop", "lane-drive", "move back", "--owner", "lane-live")
+            assert r7["cleanup"] == "task-cleanup-lane-drive.lane-live"
+            assert d.state[r7["cleanup"]].open and d.state[r7["cleanup"]].needs["fence_seq"] == r7["seq"]
+            assert d.state[prior_run].open
+
+            # 7. Stopping lane-live naming its own dependent stopped lane -> no dead self-transfer, all move to MAIN.
+            r8 = await run_cli("drive", "stop", "lane-live", "retire live", "--owner", "lane-drive")
+            assert r8["cleanup"] == f"task-cleanup-lane-live.{MAIN}"
+            for lid in ("lane-live", "lane-stopped", "lane-drive"):
+                assert d.state[lid].cleanup_owner == MAIN
+                assert d.state[f"task-cleanup-{lid}.{MAIN}"].open
+
+        assert dangling(d.state) == [] and stalled(d.state) == []
+        assert Log(db_path).replay() == d.state
+        assert Log(db_path).replay(rebuild=True) == d.state
     finally:
         await _close(d)
 
@@ -308,28 +486,35 @@ async def test_late_launch_after_check_lease_and_restart_and_cli_drive_stop(
         d1.submit("task", ask_a, {"brief": "local research", "role": "research"})
         rid = next(r.id for r in d1.state.live(Run) if r.role == "research")
 
-        # Stop lane-a via ccu drive stop CLI with --owner lane-meta; let CHECK_LEASE expire BEFORE run.started!
+        # Stop lane-a via ccu drive stop CLI with --owner lane-meta; let CHECK_LEASE expire BEFORE run.started.
         async with await d1.listen(tmp_path / "ccu.sock"):
             res = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["drive", "stop", "lane-a", "halt research", "--owner", META], env={}
             )
             assert res.exit_code == 0, res.output
+            out = json.loads(res.output)
+            assert set(out) == {"seq", "cleanup"} and out["cleanup"] == f"task-cleanup-lane-a.{META}"
         assert d1.state["lane-a"].stopped == "halt research" and d1.state["lane-a"].cleanup_owner == META
+        while d1.state[META].run:
+            d1.submit("run.ended", d1.state[META].run, {"outcome": "ok"})
         deadline = d1.state[rid].wait.deadline
         d1.submit("deadline.fired", rid, {"deadline": deadline})
         assert not d1.state[rid].open and d1.state[rid].outcome == "stopped"
         assert not any(k.startswith("host.lost") for k in d1.state.defects)
 
-        # In-flight launch arrives late after CHECK_LEASE -> reopens for stop & preserves ownership across restart!
+        # In-flight launch arrives late after CHECK_LEASE -> reopens for stop, wakes cleanup owner, survives restart.
         stream = tmp_path / "late.jsonl"
         stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        d1.log.db.execute("delete from outbox")
         d1.submit("run.started", rid, {"host": "local", "stream": str(stream), "pid": 99999})
         assert d1.state[rid].open and d1.state[rid].stream == str(stream)
+        assert d1.state[META].run is not None
+        assert any(e.kind == "run.stop" and e.data["run"] == rid for _, e in d1.log.pending())
         d1.log.db.execute("delete from outbox")
     finally:
         await _close(d1)
 
-    # Restart daemon -> still knows lane-a is stopped & re-emits run.stop (NEVER run.check/run.follow)!
+    # Restart daemon -> still knows lane-a is stopped & re-emits run.stop (NEVER run.check/run.follow).
     d2 = Daemon(Log(db_path), _noop_executors(), now=lambda: 200.0)
     try:
         assert d2.state["lane-a"].stopped == "halt research" and d2.state["lane-a"].cleanup_owner == META
@@ -337,9 +522,52 @@ async def test_late_launch_after_check_lease_and_restart_and_cli_drive_stop(
         pending = d2.log.pending()
         assert any(e.kind == "run.stop" and e.data["run"] == rid for _, e in pending)
         assert not any(e.kind in ("run.check", "run.follow") and e.data["run"] == rid for _, e in pending)
+        assert Log(db_path).replay() == d2.state
         assert Log(db_path).replay(rebuild=True) == d2.state
     finally:
         await _close(d2)
+
+
+def test_late_local_unconfirmed_stop_and_release_exhaustion_wake_cleanup_owner() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, **DEFAULT)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.configured", "lane-ops", channel="C2")
+    story("lane.asked", "lane-a", text="work")
+    ask_a = next(a.id for a in story.state.live(Ask) if a.lane == "lane-a")
+    story("run.ended", story.state["lane-a"].run, outcome="ok")
+    story("task", ask_a, brief="local run", role="research")
+    loc_rid = next(r.id for r in story.state.live(Run) if r.role == "research")
+    story("run.started", loc_rid, host="local", stream="/s/loc.jsonl", pid=4242)
+    story("task", ask_a, brief="box run", role="builder")
+    box_rid = next(r.id for r in story.state.live(Run) if r.role == "builder")
+    story("run.started", box_rid, host="bx_9", workspace="w-9", stream="/s/box.jsonl", pid=4343)
+
+    story("lane.stopped", "lane-a", why="halt", owner="lane-ops")
+    # Finish cleanup task & owner turn so lane-ops is idle; late failures MUST still wake lane-ops (no lost follow-up).
+    c_run = next(r.id for r in story.state.live(Run) if r.about == "task-cleanup-lane-a.lane-ops")
+    story("run.ended", c_run, outcome="ok", result="checked")
+    while story.state["lane-ops"].run:
+        story("run.ended", story.state["lane-ops"].run, outcome="ok")
+    assert story.state["lane-ops"].run is None
+
+    # 1. Local run never confirms stop across HEARTBEAT_LIMIT -> wakes lane-ops.
+    while story.state[loc_rid].open:
+        story("deadline.fired", loc_rid, deadline=story.state[loc_rid].wait.deadline)
+    assert story.state[loc_rid].outcome == "lost" and "stop did not finish" in (story.state[loc_rid].result or "")
+    assert story.state["lane-ops"].run is not None
+    while story.state["lane-ops"].run:
+        story("run.ended", story.state["lane-ops"].run, outcome="ok")
+
+    # 2. Remote run ends -> host.release exhausts RELEASE_TRIES -> tallies host.unreleased & wakes lane-ops.
+    story("run.ended", box_rid, outcome="stopped", result="stopped: halt")
+    rel_id = f"release-{box_rid}"
+    assert rel_id in story.state.subjects
+    for _ in range(reduce.RELEASE_TRIES):
+        story("deadline.fired", rel_id, deadline=story.state[rel_id].wait.deadline)
+    assert "host.unreleased" in story.state.defects
+    assert story.state["lane-ops"].run is not None
+    assert dangling(story.state) == [] and stalled(story.state) == []
 
 
 async def test_cursor_late_launch_release_never_conflates_harness_with_external_cloud(
@@ -371,7 +599,10 @@ async def test_cursor_late_launch_release_never_conflates_harness_with_external_
     story("run.ended", story.state["lane-a"].run, outcome="ok")
     story("task", ask_a, brief="cur impl", role="implement", repo="o/r")
     cur_rid = next(r.id for r in story.state.live(Run) if r.role == "implement")
+    # Non-lane owner ("operator") falls back to MAIN with a durable cleanup task.
     story("lane.stopped", "lane-a", why="stop cloud", owner="operator")
+    ctask_id = f"task-cleanup-lane-a.{MAIN}"
+    assert story.state["lane-a"].cleanup_owner == MAIN and story.state[ctask_id].open
 
     cs = tmp_path / "late-cur.jsonl"
     cs.write_text(
@@ -397,10 +628,9 @@ async def test_cursor_late_launch_release_never_conflates_harness_with_external_
     )
     assert archived == ["/v1/agents/bc-late/archive"]
     story(kr, sr, **dr)
-    info = reduce.lane_resources(story.state, "lane-a")
-    assert info["confirmed_absence"]["harness_resources_released"] is True
-    assert info["confirmed_absence"]["external_cloud_resources"] is False
-    assert info["unknown_coverage"]["external_cloud_launches"] == "unknown"
+    # Harness archive/release recorded, while durable cleanup task stays open and external cloud remains unverified.
+    assert story.state[cur_rid].released is True and f"release-{cur_rid}" not in story.state.subjects
+    assert story.state[ctask_id].open and story.state[ctask_id].needs["external_cloud"] == "unknown"
 
 
 @pytest.mark.parametrize("seed", range(40))
@@ -410,14 +640,18 @@ def test_property_lane_stopped_never_stalls_or_dangles(seed: int) -> None:
     state, _ = reduce.reduce(state, Event(1, 1.0, "budget.configured", BUDGET, cfg))
     for step in range(2, 65):
         pool = [*moves(state, rng, slack=False), *closed(state), *spending(state, rng)]
+        stopped_ids = [ln.id for ln in state.of(Lane) if ln.stopped is not None]
         for ln in list(state.of(Lane)):
             if ln.id not in (MAIN, META):
-                owner = rng.choice([None, "operator", META])
+                owner = rng.choice([None, "operator", META, MAIN, ln.id, "lane-missing", *stopped_ids])
                 pool.append(("lane.stopped", ln.id, {"why": f"halt {step}", **({"owner": owner} if owner else {})}))
         kind, subject, data = rng.choice(pool)
         state, _ = reduce.reduce(state, Event(step, float(step), kind, subject, data))
         assert dangling(state) == [], (seed, step, kind, subject)
         assert stalled(state) == [], (seed, step, kind, subject)
         for ln in state.of(Lane):
+            if ln.stopped is not None:
+                assert ln.cleanup_owner and ln.cleanup_owner != ln.id
+                assert not reduce.lane_stopped(state, ln.cleanup_owner), (seed, step, ln)
             if ln.wait and ln.wait.owner:
                 assert any(d.lane == ln.id for d in state.live(Decision)), (seed, step, ln)

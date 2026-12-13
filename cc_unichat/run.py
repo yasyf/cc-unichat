@@ -395,8 +395,6 @@ def returned(state: State, event: Event) -> dict[str, Any]:
     if event.kind == "run.alive" and isinstance(r := state.subjects.get(event.subject), Run) and r.warned:
         hours = round((event.at - r.started) / 3600, 1) if r.started is not None else 0.0
         return {"long_running": {"task": r.about, "hours": hours, "host": r.host}}
-    if event.kind == "lane.stopped" and isinstance(state.subjects.get(event.subject), Lane):
-        return {"stop_lane": reduce.lane_resources(state, event.subject)}
     if event.kind == "deadline.fired" and isinstance(task := state.subjects.get(event.subject), Task):
         return {"task": task.id, "brief": task.brief}
     if event.kind in ("run.ended", "deadline.fired") and isinstance(r := state.subjects.get(event.subject), Run):
