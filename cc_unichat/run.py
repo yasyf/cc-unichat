@@ -41,7 +41,7 @@ SENT: dict[str, tuple[str, dict[str, Any]]] = {}
 KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
-RENEW, RENEW_TIMEOUT = PROFILES["hosts"]["renew_before"], 120.0
+RENEW, RENEW_TIMEOUT, MISSING_RETRY = PROFILES["hosts"]["renew_before"], 120.0, 300.0
 REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset({"tokens", "dollars", "session", "offset"})
@@ -500,7 +500,11 @@ def box_script(command: str, ref: str | None = None, repo: str | None = None) ->
 
 async def keyed(machine: str, only: list[str] | None = None) -> None:
     if only != []:
-        await output(*remote("keys", "push", *(["--only", ",".join(only)] if only else []), machine))
+        said = await output(*remote("keys", "push", *(["--only", ",".join(only)] if only else []), machine))
+        try:
+            pushed(machine, said)
+        except Exception:
+            KEYS.pop(machine, None)
 
 
 Read = dict[str, tuple[int, list[str], int | None]]
@@ -806,11 +810,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
         if sprite:
-            said = await output(*remote("keys", "push", head["host"]))
-            try:
-                pushed(head["host"], said)
-            except Exception:
-                KEYS.pop(head["host"], None)
+            await keyed(head["host"])
             if not gate.exists() and not head.get("kept"):
                 spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
                 await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
@@ -1172,9 +1172,9 @@ class Host:
 
 
 def pushed(host: str, said: bytes) -> None:
-    at = (json.loads(said or b"{}") or {}).get("expires")
-    expiry = datetime.fromisoformat(at).timestamp() if at else math.inf
-    KEYS[host] = max(expiry, time.time() + RENEW + 60)
+    reply, soon = json.loads(said or b"{}") or {}, time.time() + RENEW
+    expiry = datetime.fromisoformat(at).timestamp() if (at := reply.get("expires")) else math.inf
+    KEYS[host] = max(min(expiry, soon + MISSING_RETRY if reply.get("missing") else math.inf), soon + 60)
 
 
 async def renewing(host: str) -> None:
