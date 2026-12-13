@@ -1020,9 +1020,9 @@ def ending(
     out = {"outcome": "lost" if code is None else "ok" if ok else "failed", "tokens": tokens, "dollars": dollars}
     out |= {"model": max(usage, key=lambda m: usage[m].get("costUSD", 0.0), default=None)}
     last = codex.token_usage(HOME / "codex", sid, kind="last") if (sid := result.get("session_id")) else {}
-    out |= {"context": last["input_tokens"]} if last else {}
+    out |= ({"context": last["input_tokens"]} if last else {}) | ({"scoped": True} if result.get("scoped") else {})
     text = result.get("result") or (why if code is None else None)
-    return out | {"session": result.get("session_id"), "result": text, "offset": offset}
+    return out | {"session": sid, "result": text, "offset": offset}
 
 
 def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | None:
@@ -1034,10 +1034,10 @@ def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | N
 
 
 async def cursor_paid(client: CursorCloud, head: Mapping[str, Any], rid: str | None) -> dict[str, Any]:
-    (u, usd), model = await client.usage(head["agent_id"], rid), head.get("model") or CURSOR
+    (u, usd, scoped), model = await client.usage_scoped(aid := head["agent_id"], rid), head.get("model") or CURSOR
     ci, co, cr, cw = (u.get(k, 0) for k in ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"))
     mu = {"inputTokens": ci, "outputTokens": co, "cacheReadInputTokens": cr, "cacheCreationInputTokens": cw}
-    return {"total_cost_usd": usd, "modelUsage": {model: mu | {"costUSD": usd}}}
+    return {"total_cost_usd": usd, "modelUsage": {model: mu | {"costUSD": usd}}, "session_id": aid, "scoped": scoped}
 
 
 async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any], run: Run, **kw: Any) -> Outcome:
@@ -1059,7 +1059,7 @@ async def cursor_settle(client: CursorCloud, path: Path, head: Mapping[str, Any]
     code = 0 if status == "FINISHED" else 1 if status == "ERROR" else None
     why = None if code is not None else (res or f"lost: cursor run {rid or aid} ended with status {status}")
     rec = {"type": "result", "subtype": "success" if code == 0 else "error", "is_error": code != 0}
-    rec |= {"result": res or why, "session_id": aid} | paid
+    rec |= {"result": res or why} | paid
     exit_line = json.dumps({"type": "ccu.exit", "code": code, "why": why}) if why else EXIT + f"{json.dumps(code)}}}"
     with path.open("a") as out:
         out.write(json.dumps(rec) + "\n" + exit_line + "\n")

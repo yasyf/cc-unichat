@@ -1767,3 +1767,188 @@ async def test_late_cursor_stop_records_paid_usage_once_across_repeated_callback
             assert st[run_id].dollars == pytest.approx(5.7886) and st[run_id].tokens == expected_tokens
         finally:
             replayed.db.close()
+
+
+@pytest.mark.anyio
+async def test_cursor_usage_scoped_empty_runs_exact_match_and_unlabelled_ambiguity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payloads: dict[str | None, dict[str, Any]] = {
+        "cr-empty": {
+            "runs": [],
+            "totalUsage": {"inputTokens": 500},
+            "cost": {"chargedCents": 500.0},
+        },
+        "cr-mixed-id": {
+            "runs": [
+                {"id": "cr-other", "usage": {"inputTokens": 500}, "cost": {"chargedCents": 500.0}},
+                {"id": "cr-mixed-id", "usage": {"inputTokens": 300}, "cost": {"chargedCents": 300.0}},
+            ],
+            "totalUsage": {"inputTokens": 800},
+            "cost": {"chargedCents": 800.0},
+        },
+        "cr-unlabelled-first": {
+            "runs": [
+                {"usage": {"inputTokens": 500}, "cost": {"chargedCents": 500.0}},
+                {"id": "cr-unlabelled-first", "usage": {"inputTokens": 300}, "cost": {"chargedCents": 300.0}},
+            ],
+            "cost": {"chargedCents": 800.0},
+        },
+        "cr-runid": {
+            "runs": [
+                {"id": "row-1", "runId": "cr-other", "usage": {"inputTokens": 500}, "cost": {"chargedCents": 500.0}},
+                {"id": "row-2", "runId": "cr-runid", "usage": {"inputTokens": 300}, "cost": {"chargedCents": 300.0}},
+            ],
+        },
+        "cr-single-unlabelled": {
+            "runs": [{"usage": {"inputTokens": 300}, "cost": {"chargedCents": 300.0}}],
+            "totalUsage": {"inputTokens": 500},
+            "cost": {"chargedCents": 500.0},
+        },
+        "cr-single-wrong": {
+            "runs": [{"id": "cr-other", "usage": {"inputTokens": 500}, "cost": {"chargedCents": 500.0}}],
+            "totalUsage": {"inputTokens": 500},
+            "cost": {"chargedCents": 500.0},
+        },
+        "cr-two-unlabelled": {
+            "runs": [
+                {"usage": {"inputTokens": 500}, "cost": {"chargedCents": 500.0}},
+                {"usage": {"inputTokens": 300}, "cost": {"chargedCents": 300.0}},
+            ],
+            "cost": {"chargedCents": 800.0},
+        },
+        "cr-wrong-and-unlabelled": {
+            "runs": [
+                {"id": "cr-other", "usage": {"inputTokens": 500}, "cost": {"chargedCents": 500.0}},
+                {"usage": {"inputTokens": 300}, "cost": {"chargedCents": 300.0}},
+            ],
+            "cost": {"chargedCents": 800.0},
+        },
+        "cr-no-row-cost": {
+            "runs": [{"id": "cr-no-row-cost", "usage": {"inputTokens": 120}}],
+            "totalUsage": {"inputTokens": 500},
+            "cost": {"chargedCents": 500.0},
+        },
+        "cr-agent-only": {
+            "totalUsage": {"inputTokens": 500},
+            "cost": {"chargedCents": 500.0},
+        },
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.method == "GET" and req.url.path == "/v1/agents/bc-u/usage"
+        return httpx.Response(200, json=payloads[req.url.params.get("runId")])
+
+    client = CursorCloud("k", transport=httpx.MockTransport(handler))
+    # M5: empty runs on scoped request returns zero, not $5 agent total.
+    assert await client.usage("bc-u", "cr-empty") == ({}, 0.0)
+    assert await client.usage_scoped("bc-u", "cr-empty") == ({}, 0.0, True)
+
+    # M6: exact run ID match across mixed rows ($3 not first $5); single unlabelled accepted only if unambiguous.
+    assert await client.usage("bc-u", "cr-mixed-id") == ({"inputTokens": 300}, pytest.approx(3.0))
+    assert await client.usage("bc-u", "cr-unlabelled-first") == ({"inputTokens": 300}, pytest.approx(3.0))
+    assert await client.usage("bc-u", "cr-runid") == ({"inputTokens": 300}, pytest.approx(3.0))
+    assert await client.usage_scoped("bc-u", "cr-single-unlabelled") == ({"inputTokens": 300}, pytest.approx(3.0), True)
+    assert await client.usage("bc-u", "cr-single-wrong") == ({}, 0.0)
+    assert await client.usage("bc-u", "cr-two-unlabelled") == ({}, 0.0)
+    assert await client.usage("bc-u", "cr-wrong-and-unlabelled") == ({}, 0.0)
+    assert await client.usage_scoped("bc-u", "cr-no-row-cost") == ({"inputTokens": 120}, 0.0, True)
+    assert await client.usage_scoped("bc-u", "cr-agent-only") == ({"inputTokens": 500}, pytest.approx(5.0), False)
+
+    # Scoped cursor_paid marks scoped=True and carries session_id; unscoped marks scoped=False.
+    head = {"agent_id": "bc-u", "model": "gemini-4-neon"}
+    scoped_paid = await run.cursor_paid(client, head, "cr-mixed-id")
+    assert scoped_paid["session_id"] == "bc-u" and scoped_paid["scoped"] is True
+    assert run.ending(scoped_paid, 0, 1)["scoped"] is True
+    unscoped_paid = await run.cursor_paid(client, head, "cr-agent-only")
+    assert unscoped_paid["session_id"] == "bc-u" and unscoped_paid["scoped"] is False
+    assert "scoped" not in run.ending(unscoped_paid, 0, 1)
+
+
+@pytest.mark.anyio
+async def test_late_cursor_stop_with_empty_runs_charges_zero_and_still_releases_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_started, allow_create = asyncio.Event(), asyncio.Event()
+    archived: list[str] = []
+    now = [1000.0]
+
+    class EmptyUsageTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, req: httpx.Request) -> httpx.Response:
+            match (req.method, req.url.path):
+                case ("POST", "/v1/agents"):
+                    create_started.set()
+                    await allow_create.wait()
+                    return httpx.Response(201, json={"agent": {"id": "bc-zero"}, "run": {"id": "cr-zero"}})
+                case ("POST", "/v1/agents/bc-zero/runs/cr-zero/cancel"):
+                    return httpx.Response(200, json={"status": "CANCELLED"})
+                case ("GET", "/v1/agents/bc-zero/usage"):
+                    return httpx.Response(
+                        200,
+                        json={"runs": [], "totalUsage": {"inputTokens": 500}, "cost": {"chargedCents": 500.0}},
+                    )
+                case ("POST", "/v1/agents/bc-zero/archive"):
+                    archived.append(req.url.path)
+                    return httpx.Response(200, json={"status": "ARCHIVED"})
+            raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    async def fake_judge(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["question"] == "route":
+            return "judge.answered", effect.data["about"], {"question": "route", "lane": "lane-a", "status": False}
+        return "judge.answered", effect.data["about"], {"question": effect.data["question"]}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "reacted", effect.data.get("source", id), {}
+
+    async def start_or_stub(id: str, effect: Effect, state: State) -> Outcome:
+        if effect.data["role"] != "implement":
+            return "run.ended", effect.data["run"], {"outcome": "ok", "result": "stubbed owner"}
+        return await EXECUTORS["run.start"](id, effect, state)
+
+    monkeypatch.setenv("CURSOR_API_KEY", "test-key")
+    monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setattr(changes, "REPOS", {"o/r": changes.Repo("o/r", config={"cursor_env": "env-1"})})
+    monkeypatch.setattr(run, "cursor_client", lambda: CursorCloud("test-key", transport=EmptyUsageTransport()))
+
+    async def no_secrets(*, fresh: bool = False) -> list[str]:
+        return []
+
+    monkeypatch.setattr(run, "remember_secrets", no_secrets)
+    (home := tmp_path / "home").mkdir()
+    executors = {
+        **{k: EXECUTORS[k] for k in ("run.follow", "run.check", "run.stop", "host.release")},
+        "run.start": start_or_stub,
+        "judge": fake_judge,
+        "react": noop,
+        "loader": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(home / "log.db"), executors, now=lambda: now[0])
+    daemon.submit("owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+    await settle(daemon)
+    daemon.submit("task", "ask-1", {"brief": "fix it", "role": "implement", "repo": "o/r"})
+    await create_started.wait()
+    run_id = next(r.id for r in daemon.state.of(Run) if r.role == "implement")
+    now[0] = 1010.0
+    daemon.submit("task.stopped", daemon.state[run_id].about, {"why": "superseded"})
+    for _ in range(10):
+        await asyncio.sleep(0)
+    finished_at = daemon.state[run_id].finished
+    now[0] = 1020.0
+    allow_create.set()
+    await settle(daemon)
+
+    got = daemon.state[run_id]
+    assert not got.open and got.outcome == "stopped" and got.finished == finished_at
+    assert got.dollars == 0.0 and got.tokens == {}
+    assert [e.kind for e in daemon.log.events() if e.subject == run_id] == ["run.ended", "run.started"]
+    rel = daemon.state[f"release-{run_id}"]
+    assert rel.open and archived == []
+    now[0] = rel.wait.deadline
+    daemon.submit("deadline.fired", rel.id, {"deadline": rel.wait.deadline})
+    await settle(daemon)
+    assert archived == ["/v1/agents/bc-zero/archive"]
+    assert f"release-{run_id}" not in daemon.state.subjects
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()
