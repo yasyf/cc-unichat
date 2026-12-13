@@ -2308,3 +2308,68 @@ def test_last_retry_release_preserves_foreign_live_owner_protection() -> None:
     f_end = story("deadline.fired", r_f2, deadline=story.at)
     assert releases(f_end) == [Effect("host.release", {"release": f"release-{r_f1}", "stream": "/s/f1.jsonl"})]
     assert not workspace_held(story.state, "w-2")
+
+
+def test_late_start_after_stop_dedups_retry_release_and_spares_foreign_retrying_owner() -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    # 1. Open Release from #219 retry drain suppresses a duplicate Release on late run.started.
+    story = routed()
+    story("task", "ask-1", brief="stop during kept retry", role="builder")
+    t1, r1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r1, host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+    story.at += 5.0
+    story("run.ended", r1, outcome="lost")
+    [r2] = [r.id for r in story.state.live(Run) if r.about == t1]
+    story("task.stopped", t1, why="stopped")
+    end_eff = story("run.ended", r2, outcome="stopped", result="stopped: stopped")
+    assert releases(end_eff) == [Effect("host.release", {"release": f"release-{r1}", "stream": "/s/1.jsonl"})]
+    late_open = story("run.started", r2, host="m-1", workspace="w-1", stream="/s/2.jsonl", pid=None)
+    assert releases(late_open) == [] and f"release-{r2}" not in story.state.subjects
+    assert Effect("run.stop", {"run": r2}) in late_open
+
+    # 2. Already-completed Release from #219 retry drain suppresses a second Release on late run.started.
+    story("task", "ask-1", brief="stop after drain finished", role="builder")
+    t2, r3 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r3, host="m-2", workspace="w-2", stream="/s/3.jsonl", pid=8)
+    story.at += 5.0
+    story("run.ended", r3, outcome="lost")
+    [r4] = [r.id for r in story.state.live(Run) if r.about == t2]
+    story("task.stopped", t2, why="stopped")
+    story("run.ended", r4, outcome="stopped", result="stopped: stopped")
+    story("host.released", f"release-{r3}", host="m-2", workspace="w-2")
+    assert story.state[r3].released is True and f"release-{r3}" not in story.state.subjects
+    late_done = story("run.started", r4, host="m-2", workspace="w-2", stream="/s/4.jsonl", pid=None)
+    assert releases(late_done) == [] and f"release-{r4}" not in story.state.subjects
+    assert story.state[r4].released is True
+
+    # 3. Foreign open retrying Task holding w-3 protects w-3 against a closed run's late run.started.
+    story("task", "ask-1", brief="foreign retrying", role="builder")
+    rf1 = f"run-{story.state.seq}"
+    story("run.started", rf1, host="m-3", workspace="w-3", stream="/s/f1.jsonl", pid=9)
+    story.at += 5.0
+    story("run.ended", rf1, outcome="lost")
+    assert workspace_held(story.state, "w-3")
+    story("task", "ask-1", brief="stopped other", role="builder")
+    to, ro = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("task.stopped", to, why="stopped")
+    story("run.ended", ro, outcome="stopped", result="stopped: stopped")
+    late_for = story("run.started", ro, host="m-3", workspace="w-3", stream="/s/o.jsonl", pid=None)
+    assert releases(late_for) == [] and f"release-{ro}" not in story.state.subjects
+    assert story.state[ro].released is False
+
+    # 4. Prior fenced round's released workspace does not suppress a fresh round's late run.started release.
+    story("task", "ask-1", brief="reworked", role="builder")
+    tr, rr1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", rr1, host="m-4", workspace="w-4", stream="/s/r1.jsonl", pid=10)
+    story("run.ended", rr1, outcome="ok")
+    story("host.released", f"release-{rr1}", host="m-4", workspace="w-4")
+    fence = story.state.seq + 1
+    rr2 = f"run-{fence}"
+    story.state = story.state.put(
+        replace(story.state[tr], needs={"fence_seq": fence}),
+        Run(id=rr2, wait=None, role="builder", about=tr, lane="lane-a", outcome="stopped"),
+    )
+    late_new = story("run.started", rr2, host="m-4", workspace="w-4", stream="/s/r2.jsonl", pid=None)
+    assert releases(late_new) == [Effect("host.release", {"release": f"release-{rr2}", "stream": "/s/r2.jsonl"})]
