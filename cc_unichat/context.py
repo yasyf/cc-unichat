@@ -571,7 +571,7 @@ async def fetch(clone: Path, ref: str = "HEAD", *, track: bool = True, timeout: 
     try:
         op = git(clone, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", f"+{ref}:{into}")
         await (op if timeout is None else asyncio.wait_for(op, timeout))
-        sha = (await git(clone, "rev-parse", into)).strip()
+        sha = (await git(clone, "rev-parse", f"{into}^{{commit}}")).strip()
     except TimeoutError as e:
         if timeout is None or str(e):
             raise
