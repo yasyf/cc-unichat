@@ -1377,7 +1377,7 @@ def published(state: State, event: Event) -> Result:
         covers = [p for p in live if p.ref and valid_cover(state, post, p.id)]
         keeper = max(covers, key=lambda p: (post_channel(p) == ch, is_root(p), post_key(p)), default=None)
         if keeper is None and pc != ch and (kept := active_card(state.subjects, about, surface=pc, skip=post.id)):
-            keeper = kept if web == (ch == WEB) or post_channel(kept) != pc else None
+            keeper = kept if post_channel(kept) != pc else None
         if keeper is not None:
             state, more = fold_posts(state, event, [post], keeper.id)
             return state, [*effects, *more]

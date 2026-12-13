@@ -23,6 +23,24 @@ async def fake_slack(*args: str) -> dict[str, object]:
             "blocks": [
                 {"type": "header", "text": {"type": "plain_text", "text": "PR card", "emoji": True}},
                 {"type": "section", "text": {"type": "mrkdwn", "text": "PR summary", "verbatim": True}},
+                {
+                    "type": "actions",
+                    "block_id": "card-actions",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": "Merge"},
+                            "action_id": "cc-slack-card:wait:0:merge",
+                            "value": '{"label": "Merge"}',
+                        },
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": "Hold"},
+                            "action_id": "cc-slack-card:wait:1:hold",
+                            "value": '{"label": "Hold"}',
+                        },
+                    ],
+                },
             ]
         }
     return {}
@@ -481,3 +499,295 @@ def test_withdrawn_card_chain_and_in_place_reuse_survive_sqlite_restart_and_full
     assert loaded[APPROVAL].open and isinstance(loaded[APPROVAL], Approval)
     assert not any(isinstance(s, Decision) and s.id != APPROVAL for s in loaded.subjects.values())
     assert Doc.of(loaded[p_orig.id].doc).options is not None
+
+
+def test_combined_move_dashboard_hold_reask_and_delayed_receipts_keep_one_slack_root(tmp_path: Path) -> None:
+    from cc_unichat import web
+    from cc_unichat.log import Log
+
+    def has_buttons(state: State, post_id: str) -> bool:
+        return any(b["type"] == "actions" or "accessory" in b for b in flat_blocks(draw(state, post_id).blocks))
+
+    # 1. Exact 9-step repro from task-143528: C1 -> hold -> C2 -> re-ask -> C2 confirm -> web -> hold -> re-ask.
+    story = built(verdict="green")
+    story("post.published", CARD, ref=ROOT_C1)
+    story("change.reported", PR, ready=False, why="hold on C1")
+    story("lane.configured", "lane-a", channel="C2")
+    moved = story("change.reported", PR, head=H1, ready=True)
+    c2_card = next(e.data["post"] for e in moved if e.kind == "publish")
+    story("post.published", c2_card, ref=ROOT_C2)
+    assert story.state[CARD].folded is True and story.state[CARD].cover == c2_card
+    assert not story.state[c2_card].folded
+
+    story("lane.configured", "lane-a", channel=f"{WEB}lane-a")
+    story("change.reported", PR, ready=False, why="hold on web")
+    assert story.state[CARD].folded is True and story.state[CARD].cover == c2_card
+    assert not story.state[c2_card].folded and "Withdrawn:" in str(draw(story.state, c2_card).blocks)
+    assert draw(story.state, CARD).blocks[0]["elements"][0]["elements"] == [
+        {"type": "text", "text": "Folded: "},
+        {"type": "link", "url": ROOT_C2, "text": "a later post covers it"},
+    ]
+
+    reasked = story("change.reported", PR, head=H1, ready=True)
+    web_card = next(p.id for p in story.state.of(Post) if p.about == APPROVAL and p.id not in (CARD, c2_card))
+    assert {e.data["post"] for e in reasked if e.kind == "publish"} == {web_card, c2_card}
+    assert (
+        story.state[CARD].folded is True and story.state[CARD].cover == c2_card and not has_buttons(story.state, CARD)
+    )
+    assert not story.state[c2_card].folded and has_buttons(story.state, c2_card)
+    story("post.published", web_card, ref=f"{WEB}{web_card}")
+    assert web.project(story.state, story.at)["decisions"][APPROVAL]["open"] is True
+    assert not story.state[web_card].folded
+
+    # 2. Reverse order (C1 -> C2 -> C1 -> web -> hold -> re-ask): live root CARD has older post_key than c2_card.
+    story("change.reported", PR, ready=False, why="hold before C1 return")
+    story("lane.configured", "lane-a", channel="C1")
+    story("change.reported", PR, head=H1, ready=True)
+    assert not story.state[CARD].folded and story.state[c2_card].folded is True and story.state[c2_card].cover == CARD
+
+    story("lane.configured", "lane-a", channel=f"{WEB}lane-a")
+    story("change.reported", PR, ready=False, why="hold on web after C1 return")
+    assert not story.state[CARD].folded and story.state[c2_card].folded is True and story.state[c2_card].cover == CARD
+    assert draw(story.state, c2_card).blocks[0]["elements"][0]["elements"] == [
+        {"type": "text", "text": "Folded: "},
+        {"type": "link", "url": ROOT_C1, "text": "a later post covers it"},
+    ]
+    reasked_again = story("change.reported", PR, head=H1, ready=True)
+    assert {e.data["post"] for e in reasked_again if e.kind == "publish"} == {web_card, CARD}
+    assert has_buttons(story.state, CARD) and not has_buttons(story.state, c2_card)
+
+    # 3. C1 -> C2 -> C3 (pending) -> hold -> web -> re-ask -> delayed C3 receipt folds to live Slack root.
+    s3 = built(verdict="green")
+    s3("post.published", CARD, ref=ROOT_C1)
+    c2_id = next(e.data["post"] for e in s3("lane.configured", "lane-a", channel="C2") if e.kind == "publish")
+    s3("post.published", c2_id, ref=ROOT_C2)
+    c3_id = next(e.data["post"] for e in s3("lane.configured", "lane-a", channel="C3") if e.kind == "publish")
+    s3("change.reported", PR, ready=False, why="held before C3")
+    s3("lane.configured", "lane-a", channel=f"{WEB}lane-a")
+    re3 = s3("change.reported", PR, head=H1, ready=True)
+    w3_id = next(p.id for p in s3.state.of(Post) if p.about == APPROVAL and p.id not in (CARD, c2_id, c3_id))
+    assert {e.data["post"] for e in re3 if e.kind == "publish"} == {w3_id, c2_id}
+    s3("post.published", w3_id, ref=f"{WEB}{w3_id}")
+    assert s3("post.published", c3_id, ref=ROOT_C3) == [Effect("publish", {"post": c3_id})]
+    assert s3.state[c3_id].folded is True and s3.state[c3_id].cover == c2_id and not has_buttons(s3.state, c3_id)
+    assert s3.state[CARD].folded is True and s3.state[CARD].cover == c2_id
+    assert not s3.state[c2_id].folded and has_buttons(s3.state, c2_id)
+    assert not s3.state[w3_id].folded
+
+    # 4. SQLite persistence & full rebuild parity across the 9-step C1 -> C2 -> web hold/re-ask path.
+    db = tmp_path / "nine-step.db"
+    lg = Log(db)
+    now = time.time()
+
+    def run_step(st: State, kind: str, subject: str, data: dict) -> State:
+        nonlocal now
+        now += 1.0
+        nxt, _ = lg.append(st, now, kind, subject, data)
+        return nxt
+
+    st = State()
+    st = run_step(st, "owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    st = run_step(st, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    st = run_step(st, "task", "ask-1", {"brief": "open PR"})
+    st = run_step(st, "change.reported", PR, {"run": "run-3", "head": H1})
+    st = run_step(
+        st,
+        "change.read",
+        PR,
+        {
+            "asked": H1,
+            "head": H1,
+            "title": "fix: the flake",
+            "body": "",
+            "state": "open",
+            "base": "main",
+            "branch": "fix",
+            "files": ["a.py"],
+            "comments": [],
+            "checks": {"ci": "success"},
+        },
+    )
+    st = run_step(st, "change.graded", PR, {"head": H1, "read": H1, "kind": None, "verdict": "green"})
+    p1 = next(p.id for p in st.of(Post) if p.about == APPROVAL)
+    st = run_step(st, "post.published", p1, {"ref": ROOT_C1})
+    st = run_step(st, "change.reported", PR, {"ready": False, "why": "hold 1"})
+    st = run_step(st, "lane.configured", "lane-a", {"channel": "C2"})
+    st = run_step(st, "change.reported", PR, {"head": H1, "ready": True})
+    p2 = next(p.id for p in st.of(Post) if p.about == APPROVAL and p.id != p1)
+    st = run_step(st, "post.published", p2, {"ref": ROOT_C2})
+    st = run_step(st, "lane.configured", "lane-a", {"channel": f"{WEB}lane-a"})
+    st = run_step(st, "change.reported", PR, {"ready": False, "why": "hold 2"})
+    st = run_step(st, "change.reported", PR, {"head": H1, "ready": True})
+    saved, rebuilt = lg.replay(), lg.replay(rebuild=True)
+    lg.db.close()
+    assert saved[p1].folded is True and saved[p1].cover == p2 and not saved[p2].folded
+    assert (saved[p1].folded, saved[p1].cover, saved[p2].folded, saved[p2].cover) == (
+        rebuilt[p1].folded,
+        rebuilt[p1].cover,
+        rebuilt[p2].folded,
+        rebuilt[p2].cover,
+    )
+
+
+def test_seeded_combined_withdrawals_moves_delayed_receipts_restarts_and_dashboard_preserve_single_root() -> None:
+    import random
+
+    from cc_unichat import web
+    from cc_unichat.log import unfired
+
+    def has_buttons(state: State, post_id: str) -> bool:
+        return any(b["type"] == "actions" or "accessory" in b for b in flat_blocks(draw(state, post_id).blocks))
+
+    channels = ("C1", "C2", "C3", f"{WEB}lane-a")
+
+    for seed in range(60):
+        rng = random.Random(seed)
+        story = built(verdict="green")
+
+        # Side subjects that must never be folded or lost across all combined card transitions.
+        story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Ordinary root update."}]})
+        ord_root = f"post-{story.state.seq}"
+        ord_ref = "https://acme.slack.com/archives/C1/p1700000000000050"
+        story("post.published", ord_root, ref=ord_ref)
+        story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Own reply."}]}, to=ord_root, withdraws=ord_root)
+        ord_reply = f"post-{story.state.seq}"
+        story("post.published", ord_reply, ref=f"{ord_ref[:-2]}51?thread_ts=1700000000.000050&cid=C1")
+
+        story("decide", "ask-1", doc=ASKED)
+        other_dec, other_card = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+        story("post.published", other_card, ref="https://acme.slack.com/archives/C1/p1700000000000060")
+
+        ref_seq = 100
+        had_slack_confirm = False
+        had_web_confirm = False
+
+        def check_step(effects: list[Effect]) -> None:
+            pubs = [e.data["post"] for e in effects if e.kind == "publish"]
+            assert len(pubs) == len(set(pubs)), (seed, pubs)
+
+            assert not story.state[ord_root].folded and not story.state[ord_root].gone, (seed, "ord_root")
+            assert story.state[other_dec].open and not story.state[other_card].folded, (seed, "other_dec")
+
+            dec = story.state[APPROVAL]
+            all_cards = [
+                p
+                for p in story.state.of(Post)
+                if p.about == APPROVAL and p.ref and not p.gone and reduce.is_card(p, dec)
+            ]
+            slack_cards = [p for p in all_cards if reduce.post_channel(p) != WEB]
+            web_cards = [p for p in all_cards if reduce.post_channel(p) == WEB]
+
+            unfolded_slack = [p for p in slack_cards if not p.folded]
+            actionable_slack = [p for p in slack_cards if has_buttons(story.state, p.id)]
+
+            assert len(unfolded_slack) <= 1, (
+                seed,
+                [(p.id, reduce.post_channel(p), p.folded, p.cover) for p in slack_cards],
+            )
+            if had_slack_confirm:
+                assert len(unfolded_slack) == 1, (seed, slack_cards)
+            if dec.open:
+                assert len(actionable_slack) == (1 if had_slack_confirm else 0), (seed, slack_cards)
+            elif dec.closed is not None:
+                assert actionable_slack == [], (seed, actionable_slack)
+                for p in unfolded_slack:
+                    assert "Withdrawn:" in str(draw(story.state, p.id).blocks), (seed, p.id)
+
+            for p in slack_cards:
+                if p.folded:
+                    assert not has_buttons(story.state, p.id), (seed, p.id)
+                    cid = reduce.valid_cover(story.state, p, p.cover)
+                    assert cid is not None and story.state[cid].ref and not story.state[cid].folded, (seed, p)
+                    assert reduce.post_channel(story.state[cid]) != WEB, (seed, p, cid)
+                    drawn = draw(story.state, p.id)
+                    assert drawn.blocks[0]["elements"][0]["elements"] == [
+                        {"type": "text", "text": "Folded: "},
+                        {"type": "link", "url": story.state[cid].ref, "text": "a later post covers it"},
+                    ], (seed, p.id, drawn.blocks[0])
+
+            for p in web_cards:
+                if p.folded:
+                    cid = reduce.valid_cover(story.state, p, p.cover)
+                    assert cid is not None and reduce.post_channel(story.state[cid]) == WEB, (seed, p, cid)
+            if dec.open and had_web_confirm:
+                assert any(not p.folded for p in web_cards), (seed, web_cards)
+                assert web.project(story.state, story.at)["decisions"][APPROVAL]["open"] is True, seed
+
+        if seed % 2 == 0:
+            ref_seq += 1
+            eff = story("post.published", CARD, ref=f"https://acme.slack.com/archives/C1/p1700000000000{ref_seq}")
+            had_slack_confirm = True
+            check_step(eff)
+
+        for step in range(55):
+            story.at += 1.0
+            dec = story.state[APPROVAL]
+            cards = [p for p in story.state.of(Post) if p.about == APPROVAL and not p.gone and reduce.is_card(p, dec)]
+            pending = [p for p in cards if not p.ref]
+            confirmed = [p for p in cards if p.ref]
+            action = rng.choice(
+                [
+                    "move",
+                    "move",
+                    "hold",
+                    "reask",
+                    "reask",
+                    "publish_pending",
+                    "publish_pending",
+                    "publish_edit",
+                    "refuse",
+                    "exhaust",
+                    "resurface",
+                    "restart",
+                    "bad_withdraw",
+                ]
+            )
+            effs: list[Effect] = []
+            if action == "move":
+                effs = story("lane.configured", "lane-a", channel=rng.choice(channels))
+            elif action == "hold" and dec.open:
+                effs = story("change.reported", PR, ready=False, why=f"hold-{step}")
+            elif action == "reask" and not dec.open:
+                effs = story("change.reported", PR, head=H1, ready=True)
+            elif action == "publish_pending" and pending:
+                p = rng.choice(pending)
+                ref_seq += 1
+                ch = reduce.post_channel(p)
+                ref = f"{WEB}{p.id}" if ch == WEB else f"https://acme.slack.com/archives/{ch}/p1700000000000{ref_seq}"
+                effs = story("post.published", p.id, ref=ref, drawn=f"d-{step}")
+                if ch == WEB:
+                    had_web_confirm = True
+                else:
+                    had_slack_confirm = True
+            elif action == "publish_edit" and confirmed:
+                p = rng.choice(confirmed)
+                effs = story("post.published", p.id, ref=p.ref, drawn=f"e-{step}")
+            elif action == "refuse" and (open_cards := [p for p in cards if p.open]):
+                p = rng.choice(open_cards)
+                effs = story(
+                    "effect.failed",
+                    f"f-{step}",
+                    kind="publish",
+                    error="SlackRefused('invalid_blocks')",
+                    refused={"post": p.id},
+                )
+            elif action == "exhaust" and (open_cards := [p for p in cards if p.open]):
+                p = rng.choice(open_cards)
+                for _ in range(reduce.PUBLISH_TRIES):
+                    if not story.state[p.id].open or story.state[p.id].wait.deadline is None:
+                        break
+                    dl = story.state[p.id].wait.deadline
+                    story.at = max(story.at, dl)
+                    effs = story("deadline.fired", p.id, deadline=dl)
+                    check_step(effs)
+                continue
+            elif action == "resurface" and dec.open and dec.wait.deadline is not None:
+                story.at = max(story.at, dec.wait.deadline)
+                effs = story("deadline.fired", APPROVAL, deadline=dec.wait.deadline)
+            elif action == "restart":
+                story.state = unfired(story.state, story.at + 1000.0)
+                effs = story("daemon.started", "daemon")
+            elif action == "bad_withdraw":
+                effs = story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Drop."}]}, withdraws="ask-1")
+                assert [e for e in effs if e.kind == "publish"] == []
+            check_step(effs)
