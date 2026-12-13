@@ -25,7 +25,7 @@ function plainLabel(text) {
 const money = (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n ?? 0);
 const itemHref = (id) => `#/item/${encodeURIComponent(id)}`;
 const laneHref = (id) => `#/lane/${encodeURIComponent(id)}`;
-const lanePageHref = (id) => (id && view?.pages?.[`page-${id}`] ? `#/page/${encodeURIComponent(`page-${id}`)}` : laneHref(id));
+const lanePageHref = (id) => (id && (view?.pages?.[`page-${id}`] || view?.lanes?.some((l) => l.id === id && l.page)) ? `#/page/${encodeURIComponent(`page-${id}`)}` : laneHref(id));
 const priorityHref = (id) => `#/priority/${encodeURIComponent(id)}`;
 const projectHref = (key) => `#/project/${encodeURIComponent(key ?? '')}`;
 const entries = (value) => Object.entries(value ?? {});
@@ -1370,7 +1370,7 @@ function sidebarPagesHTML() {
     ? `<details class="nav-withdrawn" data-key="nav-withdrawn"><summary>${withdrawn.length} withdrawn</summary>${withdrawn.map(withdrawnLink).join('')}</details>`
     : '';
   const folded = answered.length ? `<details class="nav-answered" data-key="nav-answered"><summary>Answered <span>${answered.length}</span></summary>${groupByProject(replied, 'apg', answeredLink)}${withdrawnHTML}</details>` : '';
-  return `<section><h2 class="nav-label">Pages</h2>${pageLink(view.pages.cost)}${grouped}${folded}</section>`;
+  return `<section><h2 class="nav-label">Pages</h2>${pageLink(view.pages?.cost ?? { id: 'cost', title: 'Where the money goes' })}${grouped}${folded}</section>`;
 }
 
 function initMobileSheet() {
@@ -3071,6 +3071,7 @@ window.addEventListener('hashchange', () => {
   render();
   window.scrollTo(0, scrolls.get(lastHash) ?? 0);
   reviewOpenItem();
+  flushSync();
 });
 
 document.addEventListener('pointerover', (event) => {
@@ -3294,21 +3295,51 @@ async function earlier() {
   renderPage();
 }
 
-const stream = new EventSource('/stream');
-stream.addEventListener('open', () => { setConnection('<span class="connection-dot connected"></span>Connected'); });
-stream.addEventListener('error', () => { setConnection('<span class="connection-dot reconnecting"></span>Reconnecting'); });
-stream.addEventListener('message', (event) => {
-  const message = JSON.parse(event.data);
-  view = applyView('history' in message ? null : view, message.view);
-  if ('history' in message && !message.since) {
-    [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
-    historyRange = message.range ?? null;
+const KIND_MAP = { ask: 'asks', task: 'tasks', run: 'runs', change: 'changes', decision: 'decisions', page: 'pages' };
+const staleRuns = new Set();
+let syncEpoch = 0, syncing = false, needRefresh = false, needCost = false, needAllRuns = false;
+
+function openPages() {
+  if (!view) return [];
+  if (route.page === 'page') return [route.id];
+  if (route.page === 'lane') return [`page-${route.id}`];
+  if (route.page === 'queue') { const q = focused(); return q ? [`page-${q.id}`] : []; }
+  if (route.page !== 'item') return [];
+  const id = route.id;
+  if (id === 'cost' || id.startsWith('page-')) return [id];
+  const dec = decisionOf(id);
+  if (dec || id.startsWith('dec-')) return [...new Set([`page-${id}`, ...(dec ? [`page-${dec.id}`] : [])])];
+  const ask = askOf(id);
+  const ln = ask?.lane && view.lanes.find((l) => l.id === ask.lane);
+  const pid = ln?.asks?.length === 1 && ln.asks[0] === id && ln.page ? ln.page : ask?.pages?.length === 1 ? ask.pages[0].id : null;
+  return pid ? [pid] : [];
+}
+
+function visibleRunItems() {
+  const ids = new Set();
+  const addRun = (r) => { ids.add(r.id); if (r.about && r.about in view.tasks) ids.add(r.about); if (r.ask && r.ask in view.asks) ids.add(r.ask); };
+  for (const rid of staleRuns) {
+    const r = runOf(rid);
+    if (!r) { needRefresh = true; return []; }
+    if (route.page === 'now' || route.page === 'agents') addRun(r);
+    else if (route.page === 'lane' && r.lane === route.id) { addRun(r); if (view.lanes.some((l) => l.id === route.id && l.page)) ids.add(`page-${route.id}`); }
+    else if ((route.page === 'project' && projectFor(route.id)?.lanes.some((l) => l.id === r.lane))
+      || (route.page === 'priority' && (r.lane === route.id || view.asks[r.ask]?.priorities?.includes(route.id)))) addRun(r);
+    else if (route.page === 'page' && (route.id === `page-${r.lane}` || (r.ask && pageOf(route.id)?.about === r.ask))) { ids.add(rid); ids.add(route.id); }
+    else if (route.page === 'item') {
+      if (route.id === rid) ids.add(rid);
+      else if (route.id === r.about) { ids.add(rid); ids.add(r.about); }
+      else if (route.id === r.ask) addRun(r);
+      else if (route.id in view.changes && (r.about === route.id || view.asks[r.ask]?.about === route.id)) ids.add(rid);
+    } else if (route.page === 'queue' && (route.params.get('show') ?? 'all') !== 'decisions') {
+      const q = focused();
+      if (q?.ask && (r.ask === q.ask || r.about === q.ask)) addRun(r);
+    }
   }
-  moments = mergeMoments(moments, humanizeMoments([...(message.since ? message.history : []), ...(message.moments ?? [])]));
-  if (historyRange && !historyRange.complete && moments.length) {
-    const latest = Math.max(...moments.map((m) => m.at));
-    if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
-  }
+  return [...ids];
+}
+
+function redrawView() {
   headingNameSet = null;
   for (const [id, receipt] of receipts) {
     if (!receipt.pending && !receipt.error && id in view.decisions && receipt.before !== JSON.stringify(view.decisions[id])) receipts.delete(id);
@@ -3318,12 +3349,115 @@ stream.addEventListener('message', (event) => {
     warmed = true;
     if ('requestIdleCallback' in window) requestIdleCallback(warm); else setTimeout(warm, 0);
   }
-  notify(message.news ?? []);
   reviewOpenItem();
+}
+
+async function flushSync() {
+  if (syncing || !view) return;
+  const hdrs = { 'X-Ccu-Token': $('meta[name=ccu-token]').content };
+  const pages = openPages();
+  const wantCost = route.page === 'now' || route.page === 'agents' || (route.page === 'page' && route.id === 'cost');
+  const wantAll = route.page === 'agents';
+  const doView = needRefresh || (wantAll && needAllRuns);
+  const runItems = doView ? [] : visibleRunItems();
+  if (!doView && needRefresh) return flushSync();
+  const doCost = !doView && wantCost && needCost;
+  const hasPage = (p) => p === 'cost' || view.listed?.some((l) => l.id === p) || view.lanes?.some((l) => l.page === p);
+  const missingPages = doView ? [] : pages.filter((p) => !pageOf(p) && !fetchedItems.has(p) && hasPage(p));
+  const items = [...new Set([...runItems, ...(doCost ? ['cost'] : []), ...missingPages])];
+  if (!doView && !items.length) return;
+  syncing = true;
+  const epoch = syncEpoch;
+  let ok = false;
+  try {
+    if (doView) {
+      needRefresh = false;
+      staleRuns.clear();
+      needCost = !wantCost;
+      needAllRuns = !wantAll;
+      const params = new URLSearchParams({ runs: wantAll ? 'all' : 'open', cost: wantCost ? '1' : '0' });
+      for (const p of pages.length ? pages : ['']) params.append('page', p);
+      const res = await fetch(`/api/view?${params}`, { headers: hdrs });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const fresh = await res.json();
+      if (epoch !== syncEpoch) return;
+      ok = true;
+      fetchedItems.clear();
+      const prevCost = view.cost;
+      view = applyView(null, fresh);
+      if (!fresh.cost && prevCost) view.cost = prevCost;
+    } else {
+      for (const id of runItems) staleRuns.delete(id);
+      if (doCost) needCost = false;
+      const got = await Promise.all(items.map(async (id) => {
+        const res = await fetch(`/api/item/${encodeURIComponent(id)}`, { headers: hdrs });
+        if (res.status === 404) return [id, null];
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return [id, await res.json()];
+      }));
+      if (epoch !== syncEpoch) return;
+      ok = true;
+      const patch = {};
+      for (const [id, row] of got) {
+        if (!row) { fetchedItems.set(id, false); if (id in (view.pages ?? {})) (patch.pages ??= {})[id] = null; continue; }
+        const { kind, ...clean } = row;
+        const bucket = KIND_MAP[kind];
+        if (bucket) (patch[bucket] ??= {})[clean.id || id] = clean;
+        if (id === 'cost' && clean.rows?.b0?.cost) patch.cost = clean.rows.b0.cost;
+      }
+      if (Object.keys(patch).length) {
+        view = applyView(view, patch);
+        if (patch.cost) for (const l of view.lanes) l.dollars = patch.cost.by?.lane?.[l.id] ?? 0;
+      }
+    }
+    redrawView();
+  } catch {
+    if (epoch === syncEpoch) {
+      if (doView) needRefresh = true;
+      else { for (const id of runItems) if (id.startsWith('run-')) staleRuns.add(id); if (doCost) needCost = true; }
+    }
+  } finally {
+    syncing = false;
+    if (ok && epoch === syncEpoch) flushSync();
+  }
+}
+
+const stream = new EventSource('/stream');
+stream.addEventListener('open', () => { setConnection('<span class="connection-dot connected"></span>Connected'); });
+stream.addEventListener('error', () => { setConnection('<span class="connection-dot reconnecting"></span>Reconnecting'); });
+stream.addEventListener('message', (event) => {
+  const message = JSON.parse(event.data);
+  const hadMoments = moments.length;
+  if ('history' in message) {
+    syncEpoch++;
+    needRefresh = needCost = needAllRuns = false;
+    staleRuns.clear();
+    fetchedItems.clear();
+    view = applyView(null, message.view);
+    if (!message.since) {
+      [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
+      historyRange = message.range ?? null;
+    }
+  }
+  const incoming = humanizeMoments([...(message.since ? message.history : []), ...(message.moments ?? [])]);
+  if (incoming.length) {
+    moments = mergeMoments(moments, incoming);
+    if (historyRange && !historyRange.complete && moments.length) {
+      const latest = Math.max(...moments.map((m) => m.at));
+      if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
+    }
+  }
+  if (message.refresh) needRefresh = true;
+  if (message.cost) needCost = true;
+  for (const id of message.runs ?? []) staleRuns.add(id);
+  if ('history' in message || moments.length !== hadMoments) redrawView();
+  if (message.refresh || message.cost || message.runs?.length) flushSync();
+  notify(message.news ?? []);
 });
 if (!location.hash || location.hash === '#main') history.replaceState(null, '', '#/queue');
 window.__ccuReady = async () => {
   const settled = () => {
+    if (syncing) return false;
     const s = document.getElementById('screen');
     if (!s || s.querySelector('.loading-state')) return false;
     return [...document.querySelectorAll('cc-page')].every((p) => {
