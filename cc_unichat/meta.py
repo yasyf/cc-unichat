@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .changes import spawned
+from .changes import Change, spawned
 from .effects import Outcome, executor, wait
-from .hosts import META
+from .hosts import META, seq
 from .model import OWNER, Ask, Effect, Event, Lane, State, Subject, Task, Wait, dashboard
-from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, on, schedule, settle
+from .reduce import AFTER, HANDLERS, JUDGE_LEASE, WAKE, Result, deliver, on, schedule, settle
 
 BLOCKING, REPORTED, BUS_DOWN, RETELL, tell_wait = "ask.", "reported: ", 75, 30.0, wait
 
@@ -16,6 +16,37 @@ class Defect(Subject):
     signatures: tuple[str, ...]
     tasked: int = 0
     ask: str | None = None
+    unhandled: int = 0
+
+
+def ancestors(state: State, ask_id: str) -> set[str]:
+    seen, cur = set[str](), ask_id
+    while cur and cur not in seen and isinstance(ask := state.subjects.get(cur), Ask):
+        seen.add(cur)
+        cur = ask.parent
+    return seen
+
+
+def shipped_ask(state: State, defect: Defect) -> Ask | None:
+    if not (isinstance(ask := state.subjects.get(defect.ask or ""), Ask) and ask.open):
+        return None
+    asks = {ask.id}
+    while extra := {a.id for a in state.of(Ask) if a.parent in asks and a.id not in asks}:
+        asks |= extra
+    if any(a.open for a in state.of(Ask) if a.id in asks and a.id != ask.id):
+        return None
+    if any(t.open and t.wait.deadline is None and t.role != "parent" for t in state.of(Task) if t.ask in asks):
+        return None
+    changes = [c for c in state.of(Change) if c.ask in asks]
+    return ask if any(c.status == "merged" for c in changes) and not any(c.open for c in changes) else None
+
+
+def surface(state: State, event: Event, ask: Ask, *, origin: int = 0) -> Result:
+    if not (ask.lane and ask.lane in state.subjects):
+        return state, []
+    if origin and origin != event.seq:
+        state = deliver(state, ask.lane, replace(event, seq=origin), ask.id, wake=False, live=True)
+    return settle(deliver(state, ask.lane, event, ask.id, live=True), ask.lane, event)
 
 
 def clusters(state: State) -> list[Defect]:
@@ -42,7 +73,7 @@ def earn(state: State, event: Event, defect: Defect) -> Result:
     rank = 1 if any(s.startswith(BLOCKING) for s in defect.signatures) else lane.rank
     ask = Ask(id=f"ask-{event.seq}.{defect.id}", wait=OWNER, words=words, source=defect.id, lane=META)
     task = Task(id=f"task-{event.seq}.{defect.id}", wait=OWNER, ask=ask.id, lane=META, brief=words, rank=rank)
-    state, effects = schedule(state.put(lane, ask, task, replace(defect, tasked=total, ask=ask.id)), event)
+    state, effects = schedule(state.put(lane, ask, task, replace(defect, tasked=total, ask=ask.id, unhandled=0)), event)
     state, more = settle(state, META, event)
     return state, [*effects, *more]
 
@@ -52,7 +83,9 @@ def tallied(before: State, state: State, event: Event, effects: list[Effect]) ->
     strays = {s for d in state.of(Defect) for s in d.signatures} - kept
     for d in [d for d in state.of(Defect) if strays.intersection(d.signatures)]:
         trimmed = replace(d, signatures=tuple(s for s in d.signatures if s not in strays))
-        state = state.put(replace(trimmed, tasked=min(d.tasked, count(state, trimmed))))
+        tasked = min(d.tasked, count(state, trimmed))
+        unhandled = min(d.unhandled, count(state, trimmed) - tasked)
+        state = state.put(replace(trimmed, tasked=tasked, unhandled=unhandled))
     for n, signature in enumerate(s for s in state.defects if s not in kept):
         reported, seen = signature.startswith(REPORTED), state.defects[signature] if signature in strays else 0
         wait = Wait(deadline=event.at + JUDGE_LEASE) if reported else None
@@ -60,8 +93,26 @@ def tallied(before: State, state: State, event: Event, effects: list[Effect]) ->
         named = {d.id: d.signatures[0] for d in clusters(state)}
         judge = {"question": "defect", "about": defect.id, "defect": signature, "clusters": named}
         state, effects = state.put(defect), [*effects, *([Effect("judge", judge)] if reported else [])]
+    if before.subjects is not state.subjects and (unhandled := [d for d in clusters(state) if d.unhandled and d.ask]):
+        merged = {
+            a
+            for c in state.of(Change)
+            if c.status == "merged" and getattr(before.subjects.get(c.id), "status", None) != "merged"
+            for a in ancestors(state, c.ask)
+        }
+        if cleared := [replace(d, unhandled=0) for d in unhandled if d.ask in merged]:
+            state = state.put(*cleared)
+    if event.kind == "problem" and isinstance(words := event.data.get("words"), str):
+        sig = f"{REPORTED}{words}"
+        if delta := state.defects.get(sig, 0) - before.defects.get(sig, 0):
+            for d in clusters(state):
+                if sig in d.signatures and (ask := shipped_ask(state, d)):
+                    state, more = surface(state.put(replace(d, unhandled=d.unhandled + delta)), event, ask)
+                    effects = [*effects, *more]
     fixed = [d for d in clusters(state) if d.ask and (ask := state.subjects.get(d.ask)) and not ask.open]
-    state = state.put(*(replace(d, ask=None, tasked=count(state, d)) for d in fixed))
+    state = state.put(
+        *(replace(d, ask=None, tasked=max(d.tasked, count(state, d) - d.unhandled), unhandled=0) for d in fixed)
+    )
     for defect in [d for d in clusters(state) if earns(state, d)]:
         state, more = earn(state, event, defect)
         effects = [*effects, *more]
@@ -105,17 +156,21 @@ HANDLERS["problem"] = lambda state, event: (state.defect(f"{REPORTED}{event.data
 HANDLERS["tool.refused"] = lambda state, event: (state.defect(event.data["signature"]), [])
 
 
-def joined(state: State, defect: Defect, cluster: str) -> State:
+def joined(state: State, event: Event, defect: Defect, cluster: str) -> Result:
     defect = replace(defect, wait=None)
     if not (isinstance(into := state.subjects.get(cluster), Defect) and into.signatures and not into.open):
-        return state.put(defect)
-    return state.put(replace(into, signatures=(*into.signatures, *defect.signatures)), replace(defect, signatures=()))
+        return state.put(defect), []
+    ask = shipped_ask(state, into)
+    unhandled = into.unhandled + (count(state, defect) if ask else 0)
+    merged = replace(into, signatures=(*into.signatures, *defect.signatures), unhandled=unhandled)
+    state = state.put(merged, replace(defect, signatures=()))
+    return surface(state, event, ask, origin=seq(defect.id)) if ask else (state, [])
 
 
 @on("judge:defect")
 def clustered(state: State, event: Event) -> Result:
     defect = state[event.subject]
-    return (joined(state, defect, event.data["cluster"]), []) if defect.open else (state, [])
+    return joined(state, event, defect, event.data["cluster"]) if defect.open else (state, [])
 
 
-WAKE[Defect] = lambda state, event, defect: (joined(state, defect, "new"), [])
+WAKE[Defect] = lambda state, event, defect: joined(state, event, defect, "new")

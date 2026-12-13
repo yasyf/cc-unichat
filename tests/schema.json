@@ -568,6 +568,10 @@
       "default": true,
       "type": "str | None"
     },
+    "unhandled": {
+      "default": true,
+      "type": "int"
+    },
     "wait": {
       "default": false,
       "type": "Wait | None"
