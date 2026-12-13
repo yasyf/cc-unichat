@@ -42,7 +42,6 @@ from evals.drives.adapter import (
     extract_explicit_decision_handles,
     infer_item_eval_kind,
     resolve_decision_doc,
-    resolve_eval_kind,
     resolve_item_id,
     runtime_pool_for_role,
     runtime_role_for_item,
@@ -1558,6 +1557,8 @@ def run_scripted_drive_offline(
         drain_outbox(base_at + 2.0, case.wakes[0].id, box2)
         close_owner_run(base_at + 2.1, case.wakes[0].id)
 
+        current_wake_idx = 0
+
         def _live_eligible_run(iid: str, run_id: str, task_id: str) -> tuple[Run, Task, str] | None:
             r = state.subjects.get(run_id)
             if not isinstance(r, Run) or not r.open or r.stream is None or r.host is None:
@@ -1589,13 +1590,12 @@ def run_scripted_drive_offline(
                 case,
                 iid,
                 t.role,
-                needs=t.needs,
                 explicit_kind=drive_kind,
+                brief=t.brief,
+                wake_idx=current_wake_idx or None,
                 reactive_recheck_handles=reactive_recheck_handles,
                 reactive_neutral_handles=reactive_neutral_handles,
             )
-            if live_kind == t.role and drive_kind is not None:
-                live_kind = resolve_eval_kind(t.role, drive_kind=drive_kind)
             return (r, t, live_kind)
 
         def active_worker_runs() -> dict[tuple[str, str], tuple[Run, Task]]:
@@ -1978,6 +1978,7 @@ def run_scripted_drive_offline(
             )
 
         for wake_pos, wake in enumerate(case.wakes):
+            current_wake_idx = wake.index
             last_stop = check_run_stop(
                 case,
                 wake_count=wakes_executed,

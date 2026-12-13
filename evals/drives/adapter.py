@@ -488,6 +488,14 @@ def resolve_eval_kind(
 _resolve_eval_kind = resolve_eval_kind
 
 
+_NON_EXPERIMENT_BRIEF_RE = re.compile(
+    r"\b(?:no\s+(?:experiment|benchmark|prototype|spike|matrix)\b"
+    r"|not\s+an?\s+(?:experiment|benchmark|prototype|spike)\b"
+    r"|docs?\s+update\b)",
+    re.IGNORECASE,
+)
+
+
 def infer_item_eval_kind(
     case: DriveCase,
     item_id: str,
@@ -495,24 +503,50 @@ def infer_item_eval_kind(
     *,
     needs: Mapping[str, Any] | None = None,
     explicit_kind: Any = None,
+    brief: str = "",
+    wake_idx: int | None = None,
     reactive_recheck_handles: frozenset[str] = frozenset(),
     reactive_neutral_handles: frozenset[str] = frozenset(),
 ) -> str:
-    if isinstance(needs, Mapping) and isinstance(ek := needs.get("eval_kind"), str) and ek:
-        return ek
-    if isinstance(explicit_kind, str) and explicit_kind in VALID_ITEM_KINDS:
-        return explicit_kind
-    if role in ("implement", "research", "review"):
-        return role
-    if role == "job":
+    """Infer an eval item kind from runtime role, drive kind, and revision context without hidden labels."""
+    del needs, reactive_neutral_handles
+    norm_role = role.strip().lower()
+    norm_ek = explicit_kind.strip().lower() if isinstance(explicit_kind, str) else ""
+    if norm_role in ("implement", "research", "review"):
+        return norm_role
+    if norm_role == "job":
+        if norm_ek in ("check", "experiment", "job"):
+            return norm_ek
         if item_id in reactive_recheck_handles:
             return "check"
-        if item_id in case.graph.items and case.graph.items[item_id].kind in ("check", "experiment", "job"):
-            return case.graph.items[item_id].kind
+        if (item := case.graph.items.get(item_id)) is not None:
+            if item.revised_kind in ("check", "experiment", "job") and (
+                wake_idx is None or item.revised_at_wake is None or wake_idx >= case.wake_index(item.revised_at_wake)
+            ):
+                return item.revised_kind
+            if item.kind in ("check", "experiment", "job"):
+                return item.kind
         return "job"
-    if item_id in case.graph.items and item_id not in reactive_neutral_handles:
-        return case.graph.items[item_id].kind
-    return role
+    if norm_role == "builder":
+        if norm_ek == "experiment":
+            return "experiment"
+        if (item := case.graph.items.get(item_id)) is not None:
+            if (
+                item.revised_kind == "experiment"
+                and (
+                    wake_idx is None
+                    or item.revised_at_wake is None
+                    or wake_idx >= case.wake_index(item.revised_at_wake)
+                )
+                and not _NON_EXPERIMENT_BRIEF_RE.search(brief or "")
+            ):
+                return "experiment"
+            if item.kind == "experiment":
+                return "experiment"
+        return "builder"
+    if norm_ek in VALID_ITEM_KINDS:
+        return norm_ek
+    return norm_role or "builder"
 
 
 def infer_item_pool(
@@ -523,9 +557,10 @@ def infer_item_pool(
     needs: Mapping[str, Any] | None = None,
     reactive_handles: frozenset[str] = frozenset(),
 ) -> str:
-    if isinstance(needs, Mapping) and isinstance(ep := needs.get("eval_pool"), str) and ep:
-        return ep
+    del needs
     if item_id in reactive_handles and role:
+        return runtime_pool_for_role(role)
+    if role:
         return runtime_pool_for_role(role)
     if item_id in case.graph.items:
         return case.graph.items[item_id].pool
@@ -2390,17 +2425,17 @@ class StructuredDriveAdapter:
                             else str(raw_worker or "builder")
                         )
                         drive_kind = raw_item.get("kind") if isinstance(raw_item.get("kind"), str) else None
+                        ev_widx = wake_by_id[wake_id].index if wake_id in wake_by_id else None
                         eval_kind = infer_item_eval_kind(
                             case,
                             iid,
                             role,
-                            needs=raw_item.get("needs") if isinstance(raw_item.get("needs"), Mapping) else None,
                             explicit_kind=drive_kind,
+                            brief=str(raw_item.get("brief") or ""),
+                            wake_idx=ev_widx,
                             reactive_recheck_handles=reactive_recheck_handles,
                             reactive_neutral_handles=reactive_neutral_handles,
                         )
-                        if eval_kind == role and drive_kind is not None:
-                            eval_kind = _resolve_eval_kind(role, drive_kind=drive_kind)
                         pool = infer_item_pool(
                             case,
                             iid,
@@ -2493,11 +2528,13 @@ class StructuredDriveAdapter:
                     iid = resolve_item_id_local(tid, brief=brief_str, command=cmd_str, after_items=after_iids)
                     if iid is None:
                         continue
+                    ev_widx = wake_by_id[wake_id].index if wake_id in wake_by_id else None
                     eval_kind = infer_item_eval_kind(
                         case,
                         iid,
                         role,
-                        needs=needs,
+                        brief=brief_str,
+                        wake_idx=ev_widx,
                         reactive_recheck_handles=reactive_recheck_handles,
                         reactive_neutral_handles=reactive_neutral_handles,
                     )
@@ -2736,8 +2773,11 @@ class StructuredDriveAdapter:
                             and iid in reactive_fix_handles[rpair.fix_id]
                         ):
                             reactive_fix_completed_ok.add(rpair.fix_id)
-                    for ev_tok in evidence_ids:
-                        emitted_evidence.add(ev_tok)
+                    if (status == "ok" and check_passed is not False) or (
+                        ev_kind == "check" and check_passed is False
+                    ):
+                        for ev_tok in evidence_ids:
+                            emitted_evidence.add(ev_tok)
                     if check_passed is True:
                         passed_checks.add(iid)
                     comp_data: dict[str, Any] = {
@@ -2997,17 +3037,17 @@ class StructuredDriveAdapter:
                                 else str(raw_worker or "builder")
                             )
                             drive_kind = raw_item.get("kind") if isinstance(raw_item.get("kind"), str) else None
+                            stub_widx = wake_by_id[wid].index if wid in wake_by_id else None
                             eval_kind = infer_item_eval_kind(
                                 case,
                                 iid,
                                 role,
-                                needs=raw_item.get("needs") if isinstance(raw_item.get("needs"), Mapping) else None,
                                 explicit_kind=drive_kind,
+                                brief=str(raw_item.get("brief") or ""),
+                                wake_idx=stub_widx,
                                 reactive_recheck_handles=reactive_recheck_handles,
                                 reactive_neutral_handles=reactive_neutral_handles,
                             )
-                            if eval_kind == role and drive_kind is not None:
-                                eval_kind = _resolve_eval_kind(role, drive_kind=drive_kind)
                             pool = infer_item_pool(
                                 case,
                                 iid,
@@ -3037,10 +3077,13 @@ class StructuredDriveAdapter:
                         iid = resolve_item_id_local(None, brief=brief, command=cmd_str, after_items=after_iids)
                         if iid is not None:
                             role = parsed.opts.get("--role", ("job" if parsed.subcmd == "job" else "builder"))[0]
+                            stub_widx = wake_by_id[wid].index if wid in wake_by_id else None
                             eval_kind = infer_item_eval_kind(
                                 case,
                                 iid,
                                 role,
+                                brief=brief,
+                                wake_idx=stub_widx,
                                 reactive_recheck_handles=reactive_recheck_handles,
                                 reactive_neutral_handles=reactive_neutral_handles,
                             )

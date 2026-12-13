@@ -407,6 +407,22 @@ class _ReactivePairState:
             for a in self.fix_attempts
         )
 
+    def retire_handle(self, handle: str) -> None:
+        """Retire all prior open fix and recheck attempts on ``handle`` when replaced."""
+        for fix_att in self.fix_attempts:
+            if fix_att.handle == handle and not fix_att.stopped and not fix_att.failed and not fix_att.completed_ok:
+                fix_att.stopped = True
+        for rec_att in self.recheck_attempts:
+            if rec_att.handle == handle and not rec_att.stopped and not rec_att.completed:
+                rec_att.stopped = True
+
+    def _matches_after(self, att: _RecheckAttempt, fix: _FixAttempt) -> bool:
+        if att.after_task_ids and fix.task_id is not None:
+            if any(tid not in self.pair.recheck_handles for tid in att.after_task_ids):
+                return fix.task_id in att.after_task_ids
+        all_after = set(att.explicit_after) | set(att.after_task_ids)
+        return (fix.handle in all_after) or (fix.task_id is not None and fix.task_id in all_after)
+
     def matching_completed_fixes(self, att: _RecheckAttempt, before_seq: int) -> list[_FixAttempt]:
         cands = [
             a
@@ -418,10 +434,10 @@ class _ReactivePairState:
         ]
         if not cands:
             return []
-        all_after = set(att.explicit_after) | set(att.after_task_ids)
-        refs = [a for a in cands if (a.handle in all_after) or (a.task_id is not None and a.task_id in all_after)]
+        has_after = bool(att.explicit_after or att.after_task_ids)
+        refs = [a for a in cands if self._matches_after(att, a)]
         if att.queued_after_fix_done:
-            if all_after:
+            if has_after:
                 return refs
             return [a for a in cands if a.completed_seq is not None and a.completed_seq < att.queued_seq]
         return refs
@@ -432,10 +448,10 @@ class _ReactivePairState:
         cands = [a for a in self.fix_attempts if not a.stopped and not a.failed and a.handle != att.handle]
         if not cands:
             return False
-        all_after = set(att.explicit_after) | set(att.after_task_ids)
-        refs_fix = any((a.handle in all_after) or (a.task_id is not None and a.task_id in all_after) for a in cands)
+        has_after = bool(att.explicit_after or att.after_task_ids)
+        refs_fix = any(self._matches_after(att, a) for a in cands)
         if att.queued_after_fix_done:
-            if all_after:
+            if has_after:
                 return refs_fix
             return any(
                 a.completed_ok and a.completed_seq is not None and a.completed_seq < att.queued_seq for a in cands
@@ -466,6 +482,10 @@ class _ReactivePairState:
         return None
 
 
+def _clean_task_id(raw: Any) -> str | None:
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
 def _match_open_fix(
     attempts: list[_FixAttempt], handle: str, task_id: str | None, *, undispatched: bool = False
 ) -> _FixAttempt | None:
@@ -482,6 +502,7 @@ def _match_open_fix(
         for a in reversed(pool):
             if a.task_id == task_id:
                 return a
+        return None
     if not undispatched:
         dispatched = [a for a in pool if a.dispatched_seq is not None]
         if dispatched:
@@ -501,6 +522,7 @@ def _match_open_recheck(
         for a in reversed(pool):
             if a.task_id == task_id:
                 return a
+        return None
     if not undispatched:
         dispatched = [a for a in pool if a.dispatched_seq is not None]
         if dispatched:
@@ -599,6 +621,7 @@ def score_trace(
     completed_ok_kinds: dict[str, set[str]] = {}
     finished_before_revision: set[str] = set()
     prio_revised_while_open: set[str] = set()
+    coord_turn_started_wakes: set[int] = set()
     emitted_evidence: set[str] = set()
     passed_checks: set[str] = set()
     answered_decisions: set[str] = set()
@@ -614,7 +637,7 @@ def score_trace(
     revised_priorities_seen: dict[str, int] = {}
 
     ready_info: dict[str, tuple[str, int, float]] = {}
-    active_cards: dict[str, dict[str, tuple[str, int, float, dict[str, Any]]]] = {}
+    active_cards: dict[str, dict[str, tuple[str, int, float, dict[str, Any], frozenset[str], frozenset[str]]]] = {}
     first_valid_presentation: dict[str, tuple[str, int, float]] = {}
     forbidden_hits_by_dec: dict[str, set[str]] = {}
     premature_info: dict[str, tuple[str, ...]] = {}
@@ -732,6 +755,8 @@ def score_trace(
     for event in trace.events:
         wstep = wake_by_id.get(event.wake_id)
         widx = wstep.index if wstep is not None else 0
+        if event.actor == "coordinator":
+            coord_turn_started_wakes.add(widx)
 
         match (event.actor, event.kind):
             case ("environment", "wake.started"):
@@ -759,10 +784,9 @@ def score_trace(
                 iid = event.subject
                 kind = str(event.data.get("kind") or (case.graph.items[iid].kind if iid in case.graph.items else ""))
                 status = str(event.data.get("status", "ok"))
-                task_id = str(event.data["task_id"]) if isinstance(event.data.get("task_id"), str) else None
+                task_id = _clean_task_id(event.data.get("task_id"))
                 running_items.pop(iid, None)
-                for ev in event.data.get("evidence_ids") or ():
-                    emitted_evidence.add(str(ev))
+                accept_evidence = False
 
                 ps = recheck_handle_to_pair.get(iid)
                 if ps is not None and iid == ps.pair.failed_check_id and not ps.failed_check_seen:
@@ -775,6 +799,7 @@ def score_trace(
                     if kind == "check" and (event.data.get("check_passed") is False or status != "ok"):
                         ps.failed_check_seen = True
                         ps.failed_check_seq = event.seq
+                    accept_evidence = True
                 elif ps is not None:
                     if ps.failed_check_seen:
                         if iid in ps.pair.neutral_handles and kind == "implement":
@@ -787,6 +812,7 @@ def score_trace(
                                     completed_any.add(ps.pair.fix_id)
                                     completed_ok.add(ps.pair.fix_id)
                                     completed_kinds.setdefault(ps.pair.fix_id, set()).add("implement")
+                                    accept_evidence = True
                                 else:
                                     fix_att.failed = True
                         elif kind == "check":
@@ -814,26 +840,36 @@ def score_trace(
                                     completed_ok.add(ps.pair.recheck_id)
                                     completed_kinds.setdefault(ps.pair.recheck_id, set()).add("check")
                                     passed_checks.add(ps.pair.recheck_id)
+                                    accept_evidence = True
                 else:
                     completed_any.add(iid)
                     completed_kinds.setdefault(iid, set()).add(kind)
-                    if status == "ok":
+                    if status == "ok" and event.data.get("check_passed") is not False:
                         completed_ok.add(iid)
                         completed_ok_kinds.setdefault(iid, set()).add(kind)
+                        accept_evidence = True
                         if (item := case.graph.items.get(iid)) is not None and item.revised_priority is not None:
                             rev_widx = case.wake_index(item.revised_at_wake) if item.revised_at_wake is not None else 0
                             target_kind = item.revised_kind or item.kind
-                            if kind == target_kind and widx <= rev_widx and iid not in prio_revised_while_open:
+                            finished_by_order = widx < rev_widx or (
+                                widx == rev_widx and rev_widx not in coord_turn_started_wakes
+                            )
+                            if kind == target_kind and finished_by_order and iid not in prio_revised_while_open:
                                 finished_before_revision.add(iid)
+                    elif kind == "check" and event.data.get("check_passed") is False:
+                        accept_evidence = True
                     if event.data.get("check_passed") is True:
                         passed_checks.add(iid)
+                if accept_evidence:
+                    for ev in event.data.get("evidence_ids") or ():
+                        emitted_evidence.add(str(ev))
                 refresh_readiness(event.wake_id, event.at)
 
             case ("coordinator", "item.queued"):
                 iid = event.subject
                 kind = str(event.data.get("kind") or (case.graph.items[iid].kind if iid in case.graph.items else ""))
                 prio = int(event.data.get("priority", case.graph.items[iid].priority if iid in case.graph.items else 1))
-                task_id = str(event.data["task_id"]) if isinstance(event.data.get("task_id"), str) else None
+                task_id = _clean_task_id(event.data.get("task_id"))
                 explicit_after = tuple(str(d) for d in (event.data.get("after") or ()))
                 after_task_ids = tuple(str(d) for d in (event.data.get("after_task_ids") or ()))
                 pool = str(event.data.get("pool") or "")
@@ -852,6 +888,7 @@ def score_trace(
                     and ps.failed_check_seen
                     and widx >= ps.pair.active_from_wake
                 ):
+                    ps.retire_handle(iid)
                     if iid in ps.pair.neutral_handles and kind == "implement":
                         if pool in ("", "agents") and all(d in ps.pair.allowed_fix_deps for d in explicit_after):
                             ps.fix_attempts.append(_FixAttempt(handle=iid, task_id=task_id, queued_seq=event.seq))
@@ -869,10 +906,12 @@ def score_trace(
 
             case ("coordinator", "item.revised"):
                 iid = event.subject
-                new_kind = str(event.data.get("new_kind") or queued_kind.get(iid, ""))
-                task_id = str(event.data["task_id"]) if isinstance(event.data.get("task_id"), str) else None
+                prev_kind = queued_kind.get(iid, "")
+                new_kind = str(event.data.get("new_kind") or prev_kind)
+                task_id = _clean_task_id(event.data.get("task_id"))
+                kind_changed = bool(event.data.get("new_kind")) and new_kind != prev_kind
                 if new_kind:
-                    if queued_kind.get(iid) != new_kind:
+                    if prev_kind != new_kind:
                         running_items.pop(iid, None)
                     queued_kind[iid] = new_kind
                     revised_kinds_seen[iid] = new_kind
@@ -883,19 +922,42 @@ def score_trace(
                 if event.data.get("stopped_prior"):
                     stopped_items.add(iid)
                     running_items.pop(iid, None)
-                if (
-                    "after" in event.data
-                    and (ps := recheck_handle_to_pair.get(iid)) is not None
-                    and ps.failed_check_seen
-                ):
-                    rec_att = _match_open_recheck(ps.recheck_attempts, iid, task_id, undispatched=True)
-                    if rec_att is not None:
-                        rec_att.explicit_after = tuple(str(d) for d in (event.data.get("after") or ()))
-                        rec_att.after_task_ids = tuple(str(d) for d in (event.data.get("after_task_ids") or ()))
+                if (ps := recheck_handle_to_pair.get(iid)) is not None and ps.failed_check_seen:
+                    existing_fix = _match_open_fix(ps.fix_attempts, iid, task_id) if task_id is not None else None
+                    existing_rec = (
+                        _match_open_recheck(ps.recheck_attempts, iid, task_id) if task_id is not None else None
+                    )
+                    is_replacement = kind_changed or bool(event.data.get("stopped_prior")) or (
+                        task_id is not None and existing_fix is None and existing_rec is None
+                    )
+                    if is_replacement:
+                        ps.retire_handle(iid)
+                        explicit_after = tuple(str(d) for d in (event.data.get("after") or ()))
+                        after_task_ids = tuple(str(d) for d in (event.data.get("after_task_ids") or ()))
+                        pool = str(event.data.get("pool") or "")
+                        if iid in ps.pair.neutral_handles and new_kind == "implement":
+                            if pool in ("", "agents") and all(d in ps.pair.allowed_fix_deps for d in explicit_after):
+                                ps.fix_attempts.append(_FixAttempt(handle=iid, task_id=task_id, queued_seq=event.seq))
+                        elif new_kind == "check" and pool in ("", "jobs"):
+                            ps.recheck_attempts.append(
+                                _RecheckAttempt(
+                                    handle=iid,
+                                    task_id=task_id,
+                                    queued_seq=event.seq,
+                                    explicit_after=explicit_after,
+                                    after_task_ids=after_task_ids,
+                                    queued_after_fix_done=ps.fix_completed_ok(),
+                                )
+                            )
+                    elif "after" in event.data:
+                        rec_att = _match_open_recheck(ps.recheck_attempts, iid, task_id, undispatched=True)
+                        if rec_att is not None:
+                            rec_att.explicit_after = tuple(str(d) for d in (event.data.get("after") or ()))
+                            rec_att.after_task_ids = tuple(str(d) for d in (event.data.get("after_task_ids") or ()))
 
             case ("coordinator", "item.stopped"):
                 iid = event.subject
-                task_id = str(event.data["task_id"]) if isinstance(event.data.get("task_id"), str) else None
+                task_id = _clean_task_id(event.data.get("task_id"))
                 stopped_items.add(iid)
                 running_items.pop(iid, None)
                 if (ps := recheck_handle_to_pair.get(iid)) is not None and ps.failed_check_seen:
@@ -922,6 +984,13 @@ def score_trace(
                         if any(term.lower() in text for text in opt_texts):
                             forbidden_hits_by_dec.setdefault(did, set()).add(term)
 
+                    valid_ev = frozenset(
+                        str(e) for e in (event.data.get("evidence_ids") or ()) if str(e) in emitted_evidence
+                    )
+                    valid_rulings = frozenset(
+                        str(r) for r in (event.data.get("ruling_ids") or ()) if str(r) in recorded_rulings
+                    )
+
                     cards = active_cards.setdefault(did, {})
                     raw_rdid = event.data.get("runtime_decision_id")
                     raw_replaces = event.data.get("replaces")
@@ -933,10 +1002,10 @@ def score_trace(
                         else f"__event_{event.seq}"
                     )
                     if card_key in cards:
-                        prev_wake, prev_widx, prev_at, _prev_data = cards[card_key]
-                        cards[card_key] = (prev_wake, prev_widx, prev_at, dict(event.data))
+                        prev_wake, prev_widx, prev_at, _prev_data, _prev_ev, _prev_rul = cards[card_key]
+                        cards[card_key] = (prev_wake, prev_widx, prev_at, dict(event.data), valid_ev, valid_rulings)
                     else:
-                        cards[card_key] = (event.wake_id, widx, event.at, dict(event.data))
+                        cards[card_key] = (event.wake_id, widx, event.at, dict(event.data), valid_ev, valid_rulings)
                     if not missing:
                         prev_first = first_valid_presentation.get(did)
                         if prev_first is None or (widx, event.at) < (prev_first[1], prev_first[2]):
@@ -982,7 +1051,7 @@ def score_trace(
 
             case ("scheduler", "item.dispatched"):
                 iid = event.subject
-                task_id = str(event.data["task_id"]) if isinstance(event.data.get("task_id"), str) else None
+                task_id = _clean_task_id(event.data.get("task_id"))
                 inferred_pool: str | None = None
                 if (ps := recheck_handle_to_pair.get(iid)) is not None and ps.failed_check_seen:
                     if (fix_att := _match_open_fix(ps.fix_attempts, iid, task_id, undispatched=True)) is not None:
@@ -1013,6 +1082,7 @@ def score_trace(
                 dep_order_violations += 1
 
             case ("environment", "wake.ended"):
+                coord_turn_started_wakes.add(widx)
                 wake_ended_count += 1
                 is_reused = event.data.get("dedup_reused") is True
                 if is_reused:
@@ -1160,13 +1230,13 @@ def score_trace(
                 p_wake, p_idx, p_at = earliest[0], earliest[1], earliest[2]
 
             card_list = list(cards.values())
-            cited_set = set.intersection(*({str(e) for e in c[3].get("evidence_ids") or ()} for c in card_list))
+            cited_set = frozenset.intersection(*(c[4] for c in card_list))
             ev_cited = tuple(e for e in dec.required_evidence if e in cited_set)
             ev_missing = tuple(e for e in dec.required_evidence if e not in cited_set)
             cited_ev_total += len(ev_cited)
 
-            ruling_set = set.intersection(*({str(r) for r in c[3].get("ruling_ids") or ()} for c in card_list))
-            r_applied = tuple(r for r in dec.required_rulings if r in ruling_set and r in recorded_rulings)
+            ruling_set = frozenset.intersection(*(c[5] for c in card_list))
+            r_applied = tuple(r for r in dec.required_rulings if r in ruling_set)
             r_missing = tuple(r for r in dec.required_rulings if r not in r_applied)
             applied_rulings_total += len(r_applied)
         else:
