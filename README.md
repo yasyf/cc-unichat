@@ -29,7 +29,7 @@ Install the `ccu` plugin from this repository's marketplace in Claude Code (depe
 /plugin install ccu@cc-unichat
 ```
 
-Installing `ccu@cc-unichat` adds the bundled `capt-hook` pack under `cc_unichat/plugin/capt-hook/` and any skills under `cc_unichat/plugin/skills/`. Operator and research runs load the same plugin with `--plugin-dir`, and `captain-hook` loads its pack from there. A coordinator's guidance is `cc_unichat/roles/owner.md` alone on every model: it is given no skill.
+Installing `ccu@cc-unichat` adds the bundled `capt-hook` pack under `cc_unichat/plugin/capt-hook/` and the `ccu:starting-drives` skill under `cc_unichat/plugin/skills/`. Operator and research runs load the same plugin with `--plugin-dir`, and `captain-hook` loads its pack from there. A coordinator's guidance is `cc_unichat/roles/owner.md` alone on every model: it is given no skill.
 
 The pack has one hook, `run_inbox` (`PostToolUse`): in a `ccu` run (`HOOKS_CCU_RUN` set), it runs `ccu inbox` after each tool call and injects any new mail for the run as context.
 

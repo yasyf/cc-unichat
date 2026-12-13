@@ -1,0 +1,85 @@
+{
+  "deliverable": "One retry report per library and a comparison table whose every cell links to the report section behind it",
+  "kinds": {
+    "library-report": {
+      "worker": "research",
+      "criteria": [
+        {
+          "text": "Each of the eight properties in the owner's note has its own '## <property>' section",
+          "check": "sections"
+        },
+        {
+          "text": "Every code citation is a GitHub blob link pinned to a 40-character commit and resolves",
+          "check": "links"
+        },
+        {
+          "text": "Each section's answer follows from its cited code and from a recorded run of the smallest program that shows it"
+        }
+      ],
+      "checks": [
+        {
+          "id": "sections",
+          "host": "local",
+          "command": "test \"$(grep -c '^## ' \"$CCU_RESULT\")\" -ge 8"
+        },
+        {
+          "id": "links",
+          "host": "local",
+          "command": "urls=$(grep -o 'https://github.com/[^ )]*/blob/[0-9a-f]\\{40\\}/[^ )#]*' \"$CCU_RESULT\" | sort -u) && test -n \"$urls\" && echo \"$urls\" | sed 's#https://github.com/\\([^/]*/[^/]*\\)/blob/#https://raw.githubusercontent.com/\\1/#' | xargs -n1 curl -fsS -o /dev/null"
+        }
+      ]
+    },
+    "comparison": {
+      "worker": "research",
+      "criteria": [
+        {
+          "text": "The table has one row per library and no empty cell",
+          "check": "table"
+        },
+        {
+          "text": "Every cell links to the report section it summarizes, and says what that section says"
+        }
+      ],
+      "checks": [
+        {
+          "id": "table",
+          "host": "local",
+          "command": "test \"$(grep -c '^|' \"$CCU_RESULT\")\" -ge 6 && ! grep -q '| *|' \"$CCU_RESULT\""
+        }
+      ]
+    }
+  },
+  "items": [
+    {
+      "id": "tenacity",
+      "kind": "library-report",
+      "brief": "Report how tenacity handles retries: read its retry code and tests at a pinned commit, run the smallest program that shows each of the eight properties in the owner's note, and record each run's output. Return the report as your whole result, one '## <property>' section per property"
+    },
+    {
+      "id": "backoff",
+      "kind": "library-report",
+      "brief": "Report how backoff handles retries: read its retry code and tests at a pinned commit, run the smallest program that shows each of the eight properties in the owner's note, and record each run's output. Return the report as your whole result, one '## <property>' section per property"
+    },
+    {
+      "id": "stamina",
+      "kind": "library-report",
+      "brief": "Report how stamina handles retries: read its retry code and tests at a pinned commit, run the smallest program that shows each of the eight properties in the owner's note, and record each run's output. Return the report as your whole result, one '## <property>' section per property"
+    },
+    {
+      "id": "urllib3-retry",
+      "kind": "library-report",
+      "brief": "Report how urllib3-retry handles retries: read its retry code and tests at a pinned commit, run the smallest program that shows each of the eight properties in the owner's note, and record each run's output. Return the report as your whole result, one '## <property>' section per property"
+    },
+    {
+      "id": "comparison",
+      "kind": "comparison",
+      "after": [
+        "tenacity",
+        "backoff",
+        "stamina",
+        "urllib3-retry"
+      ],
+      "brief": "Build the comparison table from the library reports: one row per library, one column per property, each cell linking to its report section. Return the table as your whole result"
+    }
+  ]
+}
