@@ -7317,7 +7317,7 @@ async def test_follow_parses_stream_once_per_tick_preserving_offset_partials_pro
     assert (parses, inspects) == (1 + 6 + 8, 2)
 
 
-async def test_apfs_prepared_checkouts_isolate_workers_checks_refs_push_at_exit_and_teardown(
+async def test_apfs_per_copy_refs_hooks_pushurl_isolation_and_teardown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", home := tmp_path / "home")
@@ -7325,164 +7325,134 @@ async def test_apfs_prepared_checkouts_isolate_workers_checks_refs_push_at_exit_
     monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
     monkeypatch.setattr(run, "APFS", run.APFS or ("cp", "-Rp"))
     home.mkdir()
-    for k, v in (
-        ("GIT_AUTHOR_NAME", "t"),
-        ("GIT_AUTHOR_EMAIL", "t@t"),
-        ("GIT_COMMITTER_NAME", "t"),
-        ("GIT_COMMITTER_EMAIL", "t@t"),
-    ):
+    names = {f"GIT_{w}_{k}": "t" for w in ("AUTHOR", "COMMITTER") for k in ("NAME", "EMAIL")}
+    for k, v in names.items():
         monkeypatch.setenv(k, v)
 
     def git(*argv: str) -> str:
-        return subprocess.run(
-            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True, text=True
-        ).stdout.strip()
+        return subprocess.run(["git", *argv], check=True, capture_output=True, text=True).stdout.strip()
 
-    bares, clones, pushers = {}, {}, {}
-    for name in ("mono", "docs"):
-        bare, clone, pusher = tmp_path / f"{name}.git", tmp_path / name, tmp_path / f"{name}-pusher"
-        git("init", "-q", "--bare", "-b", "main", str(bare))
-        git("clone", "-q", str(bare), str(pusher))
-        (pusher / "f.txt").write_text(f"{name}-v1\n")
-        git("-C", str(pusher), "add", "f.txt")
-        git("-C", str(pusher), "commit", "-q", "-m", f"{name} v1")
-        git("-C", str(pusher), "push", "-q", "origin", "main")
-        git("clone", "-q", str(bare), str(clone))
-        git("-C", str(clone), "checkout", "-q", "-b", "someone-elses-branch")
-        (clone / "wip.txt").write_text("local-wip\n")
-        git("-C", str(clone), "add", "wip.txt")
-        git("-C", str(clone), "commit", "-q", "-m", "local wip")
-        (pusher / "f.txt").write_text(f"{name}-v2\n")
-        git("-C", str(pusher), "commit", "-q", "-am", f"{name} v2")
-        git("-C", str(pusher), "push", "-q", "origin", "main")
-        bares[name], clones[name], pushers[name] = bare, clone, pusher
-        monkeypatch.setitem(REPOS, f"o/{name}", Repo(f"o/{name}", {}, clone))
-    monkeypatch.setitem(PROFILES["session"], "roots", {"DOCS_ROOT": "o/docs"})
+    def has_ref(repo_dir: Path, ref: str) -> bool:
+        return subprocess.run(["git", "-C", str(repo_dir), "rev-parse", "-q", "--verify", ref]).returncode == 0
 
-    main2 = git("-C", str(pushers["mono"]), "rev-parse", "HEAD")
-    wip_sha = git("-C", str(clones["mono"]), "rev-parse", "HEAD")
+    origin, push_dst, pusher, clone = (tmp_path / n for n in ("origin.git", "push.git", "pusher", "clone"))
+    hook_log = tmp_path / "hooks.log"
+    for b in (origin, push_dst):
+        git("init", "-q", "--bare", "-b", "main", str(b))
+    git("clone", "-q", str(origin), str(pusher))
+    (pusher / "f.txt").write_text("v1\n")
+    (hdir := pusher / ".hooks").mkdir()
+    for kind in ("pre-commit", "pre-push"):
+        (p := hdir / kind).write_text(f'#!/bin/sh\necho "{kind}:$1:$2" >> {shlex.quote(str(hook_log))}\n')
+        p.chmod(0o755)
+    git("-C", str(pusher), "add", ".")
+    git("-C", str(pusher), "commit", "-q", "-m", "v1")
+    git("-C", str(pusher), "push", "-q", "origin", "main", "main:refs/heads/gone")
+    git("-C", str(pusher), "push", "-q", str(push_dst), "main:main")
+    sha_a = git("-C", str(pusher), "rev-parse", "HEAD")
 
-    # 1. Two local workers get fresh independent copies of all configured roots at origin HEAD, private index/branches.
-    t1 = await run.checkouts("w1", "o/mono")
-    t2 = await run.checkouts("w2", "o/mono")
-    assert [p.name for p in t1] == ["mono", "docs"] and [p.name for p in t2] == ["mono", "docs"]
-    w1, w2 = t1[0], t2[0]
-    prep = home / "checkouts" / ".prepared" / "o" / "mono" / main2
-    assert prep.is_dir() and (w1 / ".git").is_dir() and (w2 / ".git").is_dir() and w1 != w2 != prep
-    assert all(worktrees(c) == 1 for c in clones.values())
-    for w in (w1, w2):
-        assert git("-C", str(w), "rev-parse", "HEAD") == main2
-        assert subprocess.run(["git", "-C", str(w), "symbolic-ref", "-q", "HEAD"]).returncode != 0
-        assert git("-C", str(w), "rev-parse", "--abbrev-ref", "origin/HEAD") == "origin/main"
-        assert "someone-elses-branch" not in git("-C", str(w), "for-each-ref", "refs/remotes/origin")
+    git("clone", "-q", str(origin), str(clone))
+    git("-C", str(clone), "config", "custom.onlyclone", "nope")
+    monkeypatch.setitem(REPOS, "o/mono", Repo("o/mono", {}, clone))
+
+    # 1. Fresh independent copies share an immutable template with private index/branches and no wholesale config copy.
+    w1, w2 = await run.checkout("w1", clone, "o/mono", sha_a), await run.checkout("w2", clone, "o/mono", sha_a)
+    prep = home / "checkouts" / ".prepared" / "o" / "mono" / sha_a
+    assert prep.is_dir() and (w1 / ".git").is_dir() and (w2 / ".git").is_dir() and worktrees(clone) == 1
+    assert git("-C", str(w1), "rev-parse", "--abbrev-ref", "origin/HEAD") == "origin/main"
+    assert has_ref(w1, "refs/remotes/origin/gone")
+    assert subprocess.run(["git", "-C", str(w1), "config", "--get", "custom.onlyclone"]).returncode != 0
     git("-C", str(w1), "checkout", "-q", "-b", "shared")
-    (w1 / "f.txt").write_text("w1-edit\n")
+    (w1 / "f.txt").write_text("edit\n")
     git("-C", str(w1), "add", "f.txt")
-    assert git("-C", str(w2), "status", "--porcelain") == ""
-    assert git("-C", str(prep), "status", "--porcelain") == ""
+    assert git("-C", str(w2), "status", "--porcelain") == "" and git("-C", str(prep), "status", "--porcelain") == ""
     git("-C", str(w2), "checkout", "-q", "-b", "shared")
-    assert git("-C", str(clones["mono"]), "branch", "--show-current") == "someone-elses-branch"
-    assert git("-C", str(clones["mono"]), "rev-parse", "HEAD") == wip_sha
     await run.cleanup_checkouts("w1", tmp_path / "no-gate")
     await run.cleanup_checkouts("w2", tmp_path / "no-gate")
-    assert not (home / "checkouts" / "w1").exists() and not (home / "checkouts" / "w2").exists() and prep.is_dir()
 
-    # 2. Detached exact requested SHA including changed refs.
-    git("-C", str(pushers["mono"]), "checkout", "-q", "-b", "feat")
-    (pushers["mono"] / "f.txt").write_text("feat-1\n")
-    git("-C", str(pushers["mono"]), "commit", "-q", "-am", "feat 1")
-    git("-C", str(pushers["mono"]), "push", "-q", "origin", "feat")
-    feat1 = git("-C", str(pushers["mono"]), "rev-parse", "HEAD")
-    f1_tree = await run.checkout("r-f1", clones["mono"], "o/mono", "refs/heads/feat")
-    assert git("-C", str(f1_tree), "rev-parse", "HEAD") == feat1 and (f1_tree / "f.txt").read_text() == "feat-1\n"
+    # 2. Same requested SHA after origin branches/HEAD move and old ref is pruned sees fresh refs and no spurious push.
+    (pusher / "f.txt").write_text("v2\n")
+    git("-C", str(pusher), "commit", "-q", "-am", "v2")
+    git("-C", str(pusher), "push", "-q", "origin", "main", "main:refs/heads/dev", ":refs/heads/gone")
+    sha_b = git("-C", str(pusher), "rev-parse", "HEAD")
+    git("-C", str(clone), "fetch", "-q", "--prune", "origin")
+    git("-C", str(clone), "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev")
 
-    (pushers["mono"] / "f.txt").write_text("feat-2\n")
-    git("-C", str(pushers["mono"]), "commit", "-q", "-am", "feat 2")
-    git("-C", str(pushers["mono"]), "push", "-q", "origin", "feat")
-    feat2 = git("-C", str(pushers["mono"]), "rev-parse", "HEAD")
-    f2_tree = await run.checkout("r-f2", clones["mono"], "o/mono", "refs/heads/feat")
-    assert git("-C", str(f2_tree), "rev-parse", "HEAD") == feat2 and (f2_tree / "f.txt").read_text() == "feat-2\n"
-    f1_again = await run.checkout("r-f1b", clones["mono"], "o/mono", feat1)
-    assert git("-C", str(f1_again), "rev-parse", "HEAD") == feat1
-    assert (home / "checkouts" / ".prepared" / "o" / "mono" / feat1).is_dir()
-    assert (home / "checkouts" / ".prepared" / "o" / "mono" / feat2).is_dir()
+    w3 = await run.checkout("w3", clone, "o/mono", sha_a)
+    assert git("-C", str(w3), "rev-parse", "HEAD") == sha_a
+    assert git("-C", str(w3), "rev-parse", "origin/main") == sha_b
+    assert git("-C", str(w3), "rev-parse", "--abbrev-ref", "origin/HEAD") == "origin/dev"
+    assert not has_ref(w3, "refs/remotes/origin/gone")
+    await run.cleanup_checkouts("w3", tmp_path / "no-gate")
 
-    # 3. Push-at-exit and teardown on independent APFS copies (unpushed pushes, clean and pushed do not).
-    async def run_detached(eid: str, cmd: str) -> dict[str, Any]:
-        tree = await run.checkout(eid, clones["mono"], "o/mono")
+    async def run_detached(
+        eid: str, cmd: str, ref: str | None = None, env: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        tree = await run.checkout(eid, clone, "o/mono", ref)
         stream, gate = home / f"{eid}.jsonl", home / f"{eid}.pid"
         stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
         py = (
             "import json, subprocess, sys; subprocess.run(['sh', '-c', sys.argv[1]], check=True); "
             "print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'ok'}), flush=True)"
         )
-        run.detach([sys.executable, "-c", py, cmd], stream, b"", gate, trees=[tree], record=f"refs/heads/ccu/{eid}")
+        run.detach([sys.executable, "-c", py, cmd], stream, b"", gate, env, [tree], f"refs/heads/ccu/{eid}")
         await until_true(lambda: run.inspect_stream(stream)[3] is not None)
         dummy = Run(id=f"run-{eid}", wait=OWNER, role="builder", about="t1", lane="lane-a", host="local")
         done = run.ended_from(dummy, run.inspect_stream(stream), stream)
         assert done is not None and done[2]["outcome"] == "ok" and not (home / "checkouts" / eid).exists()
         return done[2]
 
-    d_unpushed = await run_detached("apfs-unp", "echo x > f.txt && git commit -q -am unpushed")
-    assert git("-C", str(bares["mono"]), "rev-parse", "refs/heads/ccu/apfs-unp") == d_unpushed["head"]
-    d_clean = await run_detached("apfs-cln", "true")
-    assert d_clean["head"] == main2
-    assert subprocess.run(["git", "-C", str(bares["mono"]), "rev-parse", "refs/heads/ccu/apfs-cln"]).returncode != 0
-    d_pushed = await run_detached(
-        "apfs-psh", "echo y > f.txt && git commit -q -am pushed && git push -q origin HEAD:refs/heads/already-pushed"
-    )
-    assert d_pushed["head"] == git("-C", str(bares["mono"]), "rev-parse", "refs/heads/already-pushed")
-    assert subprocess.run(["git", "-C", str(bares["mono"]), "rev-parse", "refs/heads/ccu/apfs-psh"]).returncode != 0
-    assert prep.is_dir()
+    d_reset = await run_detached("apfs-rst", f"git reset -q --hard {sha_b}", ref=sha_a)
+    assert d_reset["head"] == sha_b and not has_ref(origin, "refs/heads/ccu/apfs-rst")
 
-    # 4. Local check via start_job gets its own fresh APFS copy at wrun.head and cleans up on exit.
+    git("-C", str(clone), "update-ref", "-d", "--no-deref", "refs/remotes/origin/HEAD")
+    w4 = await run.checkout("w4", clone, "o/mono", sha_a)
+    assert not has_ref(w4, "refs/remotes/origin/HEAD")
+    await run.cleanup_checkouts("w4", tmp_path / "no-gate")
+
+    # 3. Configured core.hooksPath (commit + push hooks) and distinct local remote.origin.pushurl work; template clean.
+    git("-C", str(clone), "config", "core.hooksPath", ".hooks")
+    git("-C", str(clone), "config", "remote.origin.pushurl", str(push_dst))
+    env = (await run.inherited_env()) | names
+
+    d_unp = await run_detached("apfs-unp", "echo x > f.txt && git commit -q -am unp", ref=sha_a, env=env)
+    assert git("-C", str(push_dst), "rev-parse", "refs/heads/ccu/apfs-unp") == d_unp["head"]
+    assert not has_ref(origin, "refs/heads/ccu/apfs-unp")
+    pub_cmd = "echo y > f.txt && git commit -q -am pub && git push -q origin HEAD:refs/heads/pub"
+    d_pub = await run_detached("apfs-pub", pub_cmd, ref=sha_a, env=env)
+    assert git("-C", str(push_dst), "rev-parse", "refs/heads/pub") == d_pub["head"]
+    assert not has_ref(push_dst, "refs/heads/ccu/apfs-pub") and not has_ref(origin, "refs/heads/pub")
+    logged = hook_log.read_text().splitlines()
+    assert logged.count("pre-commit::") == 2 and logged.count(f"pre-push:origin:{push_dst}") == 2
+    assert not (prep / ".git/packed-refs").exists() and not (prep / ".git/refs/remotes").exists()
+    assert subprocess.run(["git", "-C", str(prep), "config", "--get", "core.hooksPath"]).returncode != 0
+    assert subprocess.run(["git", "-C", str(prep), "config", "--get", "remote.origin.url"]).returncode != 0
+
+    # 4. #232 local check via start_job gets an APFS copy at wrun.head and cleans up on exit.
     ask = Ask(id="ask-c", wait=OWNER, words="w", source="ask-c", lane="lane-a")
     lane = Lane(id="lane-a", wait=OWNER, channel="C1")
-    work = Task(id="t-work", wait=OWNER, ask=ask.id, lane="lane-a", brief="b", role="builder", repo="o/mono")
-    wrun = Run(
-        id="run-1",
-        wait=None,
-        role="builder",
-        about=work.id,
-        lane="lane-a",
-        finished=1.0,
-        outcome="ok",
-        head=d_unpushed["head"],
-        result="r",
-    )
-    chk = Task(
-        id="t-chk",
-        wait=OWNER,
-        ask=ask.id,
-        lane="lane-a",
-        brief="c",
-        role=run.JOB,
-        repo="o/mono",
-        needs={"host": "local", "node": "check", "work": work.id, "command": "test -d .git && git rev-parse HEAD"},
-    )
-    crun = Run(id="r-chk", wait=OWNER, role=run.JOB, about=chk.id, lane="lane-a", host="local")
-    st = State().put(lane, ask, work, wrun, chk, crun)
+    work = Task(id="t-w", wait=OWNER, ask=ask.id, lane="lane-a", brief="b", role="builder", repo="o/mono")
+    wrun = Run(id="r-w", wait=None, role="builder", about="t-w", lane="lane-a", finished=1.0, outcome="ok", head=sha_b)
+    chk_needs = {"host": "local", "node": "check", "work": work.id, "command": "test -d .git && git rev-parse HEAD"}
+    chk = Task(id="t-c", wait=OWNER, ask=ask.id, lane="lane-a", brief="c", role=run.JOB, repo="o/mono", needs=chk_needs)
+    crun = Run(id="r-c", wait=OWNER, role=run.JOB, about=chk.id, lane="lane-a", host="local")
     eff = Effect("run.start", {"run": crun.id, "role": run.JOB, "about": chk.id, "lane": "lane-a"})
-    k, _, started = await run.start("chk-apfs", eff, st)
+    k, _, started = await run.start("chk-apfs", eff, State().put(lane, ask, work, wrun, chk, crun))
     assert k == "run.started"
-    cstream = Path(started["stream"])
-    await until_true(lambda: run.inspect_stream(cstream)[3] is not None)
-    cdone = run.ended_from(crun, run.inspect_stream(cstream), cstream)
-    assert cdone is not None and cdone[2]["outcome"] == "ok" and d_unpushed["head"] in cdone[2]["result"]
-    assert not (home / "checkouts" / "chk-apfs").exists()
-    assert (home / "checkouts" / ".prepared" / "o" / "mono" / d_unpushed["head"]).is_dir()
+    await until_true(lambda: run.inspect_stream(Path(started["stream"]))[3] is not None)
+    cdone = run.ended_from(crun, run.inspect_stream(Path(started["stream"])), Path(started["stream"]))
+    assert cdone is not None and cdone[2]["outcome"] == "ok" and sha_b in cdone[2]["result"]
+    assert not (home / "checkouts" / "chk-apfs").exists() and prep.is_dir()
 
 
-async def test_apfs_concurrent_publication_race_and_unsupported_fallback(
+async def test_apfs_concurrent_publication_race_and_fallback(
     clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", home := tmp_path / "home")
     home.mkdir()
     monkeypatch.setattr(run, "APFS", run.APFS or ("cp", "-Rp"))
 
-    # 1. Concurrent publication race: both racers build sibling scratch beside final, one wins rename, loser cleans own.
-    ready_count, both_built = 0, asyncio.Event()
-    rename_calls: list[tuple[Path, Path, int]] = []
+    ready_count, both_built, rename_calls = 0, asyncio.Event(), []
     orig_git, real_rename = run.context.git, os.rename
 
     async def barrier_git(repo_dir: Path, *args: str) -> str:
@@ -7496,8 +7466,7 @@ async def test_apfs_concurrent_publication_race_and_unsupported_fallback(
         return res
 
     def spy_rename(src: Any, dst: Any) -> None:
-        tmps = len([p for p in Path(dst).parent.iterdir() if p.name.startswith(".tmp-")])
-        rename_calls.append((Path(src), Path(dst), tmps))
+        rename_calls.append(len([p for p in Path(dst).parent.iterdir() if p.name.startswith(".tmp-")]))
         return real_rename(src, dst)
 
     monkeypatch.setattr(run.context, "git", barrier_git)
@@ -7507,23 +7476,15 @@ async def test_apfs_concurrent_publication_race_and_unsupported_fallback(
     monkeypatch.setattr(os, "rename", real_rename)
 
     base = home / "checkouts" / ".prepared" / "o" / "mono"
-    assert len(rename_calls) == 2 and rename_calls[0][2] == 2 and rename_calls[1][2] == 1
-    assert [p.name for p in base.iterdir() if p.name.startswith(".tmp-")] == []
+    assert rename_calls == [2, 1] and [p for p in base.iterdir() if p.name.startswith(".tmp-")] == []
     assert (t1 / ".git").is_dir() and (t2 / ".git").is_dir() and t1 != t2 and worktrees(clone) == 1
 
-    # 2. Normal fallback when APFS is unsupported on platform (APFS = ()).
-    monkeypatch.setattr(run, "APFS", ())
-    fb1 = await run.checkout("fb-plat", clone, "o/mono")
-    assert (fb1 / ".git").is_file() and worktrees(clone) == 2
-    await run.cleanup_checkouts("fb-plat", tmp_path / "no-gate")
-    assert not fb1.exists() and worktrees(clone) == 1
-
-    # 3. Normal fallback when APFS copy fails at runtime (e.g. non-APFS volume on macOS), cleaning partial target.
     fail_cp = tmp_path / "fail-cp"
     fail_cp.write_text('#!/bin/sh\nmkdir -p "$2" && : > "$2/partial"\nexit 1\n')
     fail_cp.chmod(0o755)
-    monkeypatch.setattr(run, "APFS", (str(fail_cp),))
-    fb2 = await run.checkout("fb-vol", clone, "o/mono")
-    assert (fb2 / ".git").is_file() and not (fb2 / "partial").exists() and worktrees(clone) == 2
-    await run.cleanup_checkouts("fb-vol", tmp_path / "no-gate")
-    assert not fb2.exists() and worktrees(clone) == 1
+    for eid, apfs in (("fb-plat", ()), ("fb-vol", (str(fail_cp),))):
+        monkeypatch.setattr(run, "APFS", apfs)
+        fb = await run.checkout(eid, clone, "o/mono")
+        assert (fb / ".git").is_file() and not (fb / "partial").exists() and worktrees(clone) == 2
+        await run.cleanup_checkouts(eid, tmp_path / "no-gate")
+        assert not fb.exists() and worktrees(clone) == 1

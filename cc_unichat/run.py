@@ -659,31 +659,37 @@ async def fetched(clone: Path) -> str:
     return (await context.git(clone, "rev-parse", "origin/HEAD^{commit}")).strip()
 
 
-async def prepared(clone: Path, name: str, sha: str) -> Path:
+async def apfs_checkout(clone: Path, name: str, sha: str, tree: Path) -> bool:
     (base := HOME / "checkouts" / ".prepared" / name).mkdir(parents=True, exist_ok=True)
-    if (ready := base / sha).is_dir():
-        return ready
-    scratch = base / f".tmp-{uuid.uuid4().hex}"
-    try:
-        await output("git", "-c", "init.defaultRefFormat=files", "init", "-q", str(scratch))
-        common = (await context.git(clone, "rev-parse", "--path-format=absolute", "--git-common-dir")).strip()
-        (scratch / ".git/objects/info/alternates").write_text(f"{common}/objects\n")
-        url = (await context.git(clone, "remote", "get-url", "origin")).strip()
-        await context.git(scratch, "remote", "add", "origin", url)
-        refs = await context.git(clone, "for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes/origin")
-        (scratch / ".git/packed-refs").write_text(refs)
-        if not (head := await spawned("git", "-C", str(clone), "symbolic-ref", "-q", "refs/remotes/origin/HEAD"))[0]:
-            await context.git(scratch, "symbolic-ref", "refs/remotes/origin/HEAD", head[1].strip())
-        await context.git(scratch, "checkout", "-q", "--detach", sha)
+    if not (ready := base / sha).is_dir():
+        scratch = base / f".tmp-{uuid.uuid4().hex}"
         try:
-            os.rename(scratch, ready)
-        except OSError:
-            if not ready.is_dir():
-                raise
-        return ready
-    finally:
-        if scratch.exists():
+            await output("git", "-c", "init.defaultRefFormat=files", "init", "-q", str(scratch))
+            common = (await context.git(clone, "rev-parse", "--path-format=absolute", "--git-common-dir")).strip()
+            (scratch / ".git/objects/info/alternates").write_text(f"{common}/objects\n")
+            await context.git(scratch, "checkout", "-q", "--detach", sha)
+            try:
+                os.rename(scratch, ready)
+            except OSError:
+                if not ready.is_dir():
+                    raise
+        finally:
             await asyncio.to_thread(shutil.rmtree, scratch, ignore_errors=True)
+    tree.parent.mkdir(parents=True, exist_ok=True)
+    if (await spawned(*APFS, str(ready), str(tree)))[0]:
+        await asyncio.to_thread(shutil.rmtree, tree, ignore_errors=True)
+        return False
+    g, r = ("git", "-C", str(clone)), "refs/remotes/origin"
+    url = (await context.git(clone, "remote", "get-url", "origin")).strip()
+    await context.git(tree, "remote", "add", "origin", url)
+    for key, get in (("remote.origin.pushurl", "--get-all"), ("core.hooksPath", "--get")):
+        for val in s[1].splitlines() if not (s := await spawned(*g, "config", get, key))[0] else ():
+            await context.git(tree, "config", "--add", key, val)
+    refs = await context.git(clone, "for-each-ref", "--format=%(symref) %(objectname) %(refname)", r)
+    (tree / ".git/packed-refs").write_text("".join(f"{x[1:]}\n" for x in refs.splitlines() if x[:1] == " "))
+    if not (head := await spawned(*g, "symbolic-ref", "-q", f"{r}/HEAD"))[0]:
+        await context.git(tree, "symbolic-ref", f"{r}/HEAD", head[1].strip())
+    return True
 
 
 async def checkout(id: str, clone: Path | None, name: str, ref: str | None = None) -> Path:
@@ -702,11 +708,8 @@ async def checkout(id: str, clone: Path | None, name: str, ref: str | None = Non
             raise RuntimeError(f"public HTTPS checkout of {name} failed: {said.strip() or f'exit {code}'}")
         return tree
     sha = await context.fetch(clone, ref, track=False) if ref else await fetched(clone)
-    if APFS:
-        tree.parent.mkdir(parents=True, exist_ok=True)
-        if not (await spawned(*APFS, str(await prepared(clone, name, sha)), str(tree)))[0]:
-            return tree
-        await asyncio.to_thread(shutil.rmtree, tree, ignore_errors=True)
+    if APFS and await apfs_checkout(clone, name, sha, tree):
+        return tree
     await context.git(clone, "worktree", "add", "-q", "--detach", "--no-checkout", str(tree))
     await context.git(tree, "reset", "-q", "--hard", sha)
     return tree
