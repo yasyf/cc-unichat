@@ -17,7 +17,7 @@ import time
 import tomllib
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, suppress
 from dataclasses import asdict
 from datetime import datetime
@@ -660,10 +660,27 @@ async def cleanup_checkouts(id: str, gate: Path) -> None:
             await output("git", "-C", str(target.clone), "worktree", "prune")
 
 
-async def claim_box(step: str, **extra: Any) -> dict[str, Any]:
+async def finish[T](coro: Coroutine[Any, Any, T]) -> tuple[T, bool]:
+    req = asyncio.create_task(coro)
+    try:
+        return await asyncio.shield(req), False
+    except asyncio.CancelledError as err:
+        if err.args != ("stopped",):
+            req.cancel()
+            raise
+        try:
+            return await req, True
+        except Exception:
+            raise asyncio.CancelledError("stopped") from None
+
+
+async def claim_box(step: str, head: dict[str, Any], **extra: Any) -> None:
     await refresh_remote_config(claim := remote("pool", "claim", step))
-    c = json.loads(await output(*claim))
-    return {"type": "ccu.start", **extra, "host": c["machine"], "workspace": c["workspace"], "step": step}
+    raw, cancelled = await finish(output(*claim))
+    c = json.loads(raw)
+    head.update({"type": "ccu.start", **extra, "host": c["machine"], "workspace": c["workspace"], "step": step})
+    if cancelled:
+        raise asyncio.CancelledError("stopped")
 
 
 def detach(
@@ -711,6 +728,35 @@ def header(stream: Path) -> tuple[dict[str, Any], int]:
     return parse_json(line) if line.endswith(b"\n") else {}, len(line)
 
 
+def has_receipt(id: str) -> bool:
+    stream = HOME / "runs" / f"{id}.jsonl"
+    return stream.with_suffix(".pid").exists() or bool((h := header(stream)[0]).get("agent_id") or h.get("workspace"))
+
+
+def late_receipt(run_id: str, stream: Path, gate: Path, head: Mapping[str, Any]) -> Outcome:
+    if not stream.is_file() and head:
+        stream.write_text(json.dumps(head) + "\n")
+    data: dict[str, Any] = {"stream": str(stream), "pid": read_pid(gate), "host": head.get("host")}
+    data |= {k: head[k] for k in ("workspace", "model") if k in head}
+    return "run.started", run_id, data
+
+
+async def abort_launch(
+    id: str, run_id: str, stream: Path, gate: Path, head: Mapping[str, Any], prior_ws: set[str]
+) -> Outcome:
+    with suppress(Exception):
+        await cleanup_checkouts(id, gate)
+    ws = head.get("workspace")
+    if gate.exists() or head.get("agent_id") or (ws and ws in prior_ws):
+        return late_receipt(run_id, stream, gate, head)
+    if ws:
+        try:
+            await output(*remote("destroy", ws))
+        except Exception:
+            return late_receipt(run_id, stream, gate, head)
+    return "run.ended", run_id, {"outcome": "stopped", "result": "stopped before start"}
+
+
 async def start_job(
     id: str, data: Mapping[str, Any], state: State, stream: Path, gate: Path, head: dict[str, Any]
 ) -> Outcome:
@@ -723,6 +769,7 @@ async def start_job(
     if wrun and wrun.head and (task.repo or (kind != "local" and PROFILES["hosts"].get("box_checkout"))):
         ref = wrun.head
     step = "ccu-" + id.replace(".", "-")
+    live_ws = {r.workspace for r in state.live(Run) if r.id != data["run"] and r.workspace}
     try:
         if kind == "local":
             trees: list[Path] = []
@@ -736,15 +783,20 @@ async def start_job(
             pid = detach([sys.executable, "-c", JOB_PY, cmd, *(["check"] * check)], stream, stdin, gate, env, trees)
             return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": "local"}
         prep = box_script(None, ref=ref, repo=task.repo) if check else ""
-        head = head or await claim_box(step, driver=BOX)
+        if not head:
+            await claim_box(step, head, driver=BOX)
         if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
             await keyed(head["host"], scope(head))
         step_cmd = remote("step", "--id", head["step"], *(["--stdin"] * check), head["host"])
         args = [cmd, "check", *([prep] if prep else [])] if check else [box_script(cmd, ref=ref, repo=task.repo)]
         pid = detach([*step_cmd, "--", "python3", "-c", JOB_PY, *args], stream, stdin, gate)
+    except asyncio.CancelledError as err:
+        if err.args != ("stopped",):
+            raise
+        return await abort_launch(id, data["run"], stream, gate, head, live_ws)
     except Exception as error:
-        if "workspace" in head:
+        if "workspace" in head and head["workspace"] not in live_ws:
             await output(*remote("destroy", head["workspace"]))
         await cleanup_checkouts(id, gate)
         return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
@@ -757,7 +809,11 @@ async def start_job(
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
     gate, head, cur = stream.with_suffix(".pid"), header(stream)[0], state[data["run"]]
-    if not gate.exists() and not head.get("agent_id") and (not cur.open or reduce.task_stopped(state, cur)):
+    if not cur.open or reduce.task_stopped(state, cur):
+        if gate.exists() or head.get("agent_id") or head.get("workspace"):
+            return late_receipt(data["run"], stream, gate, head)
+        with suppress(Exception):
+            await cleanup_checkouts(id, gate)
         extra = reduce.stopped_outcome(state, cur) or {"outcome": "stopped", "result": "stopped before start"}
         return "run.ended", data["run"], extra
     if not gate.exists() and not head.get("agent_id") and spend.stopped(state, cur, time.time()):
@@ -768,6 +824,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     profile, read = PROFILES["role"][data["role"]], len(state[data["run"]].inbox)
     bound = lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
     found: tuple[str, dict[str, Any]] | None = None
+    run_id, about = data["run"], data["about"]
+    prior_ws = {r.workspace for r in state.of(Run) if r.id != run_id and r.workspace and (r.open or r.about == about)}
     try:
         sub = state.subjects.get(data["about"])
         fresh = (node := sub.needs.get("node") if isinstance(sub, Task) else None) == "review"
@@ -782,7 +840,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 text, env = prompt(state, data).decode(), None
                 if aid:
                     note = "\n\n".join(filter(None, (worker_rules(data["role"]), text)))
-                    res = await client.followup(aid, note, steer=bool(data.get("steer") or task.needs.get("steer")))
+                    steer = bool(data.get("steer") or task.needs.get("steer"))
+                    res, _ = await finish(client.followup(aid, note, steer=steer))
                     rid, url = (res.get("run") or {}).get("id") or res.get("runId"), None
                 else:
                     target = repo(task.repo)
@@ -803,7 +862,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                         cached, run_name = not named and slug in hosts.CURSOR_ENVS, f"{data['run']} {task.brief}"
                         env = {"type": "cloud", "name": named} if named else await client.environment(task.repo)
                         try:
-                            res = await client.create(full, model=model, env=env, name=run_name, agent_id=want)
+                            res, _ = await finish(
+                                client.create(full, model=model, env=env, name=run_name, agent_id=want)
+                            )
                         except httpx.HTTPStatusError as err:
                             code, _ = hosts.cursor_error(err.response)
                             if not cached or not (err.response.status_code == 404 or code == "environment_not_found"):
@@ -811,7 +872,9 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                             if hosts.CURSOR_ENVS.get(slug) == env:
                                 hosts.CURSOR_ENVS.pop(slug, None)
                             env = await client.environment(task.repo)
-                            res = await client.create(full, model=model, env=env, name=run_name, agent_id=want)
+                            res, _ = await finish(
+                                client.create(full, model=model, env=env, name=run_name, agent_id=want)
+                            )
                     aid, rid, url = res["agent"]["id"], res["run"]["id"], res["agent"].get("url")
                 head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:{aid}", "agent_id": aid}
                 head |= {"run_id": rid, "url": url, "model": profile["model"]} | ({"env": env} if env else {})
@@ -823,7 +886,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         owner = data["role"] == "owner"
         since = bound.curated if owner and bound else 0.0
         prior = warm_run(state, data["about"], time.time(), since=since) if resuming and not sprite else None
-        resume, events_only, changed = prior.session if prior else None, False, None
+        resume, events_only, changed, current = prior.session if prior else None, False, None, None
         if owner:
             current = projection(state, data["about"])
             if prior is not None:
@@ -832,8 +895,6 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     changed, events_only = projection_diff(sent, current), True
                 else:
                     resume = None
-            if not gate.exists():
-                SENT[data["about"]] = (data["run"], current)
         cold = owner and not events_only and bound and bound.context
         notes = await context.notes_for(bound.context, bound.id) if cold else None
         body = prompt(state, data, resumed=events_only, changed=changed, notes=notes)
@@ -854,7 +915,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
             head["step"] = found["step"] or step
         elif not had_head:
-            head = await claim_box(step)
+            await claim_box(step, head)
         if not gate.exists():
             stream.write_text(json.dumps(head) + "\n")
         if sprite:
@@ -869,13 +930,18 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         roots = {var: repo.split("/")[1] for var, repo in PROFILES["session"]["roots"].items()}
         local |= {v: str(t) for v, n in roots.items() for t in trees if t.name == n}
         rec = f"refs/heads/ccu/{id}" if node == "work" and trees and (not repo_name or repo(repo_name).clone) else None
+        if owner and current is not None and not gate.exists():
+            SENT[data["about"]] = (data["run"], current)
         pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees, rec)
+    except asyncio.CancelledError as err:
+        if err.args != ("stopped",):
+            raise
+        return await abort_launch(id, data["run"], stream, gate, head, prior_ws)
     except Exception as error:
-        ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
-        if "workspace" in head and head["workspace"] not in ws:
+        if "workspace" in head and head["workspace"] not in prior_ws:
             await output(*remote("destroy", head["workspace"]))
         await cleanup_checkouts(id, gate)
-        outcome = "lost" if found or head.get("workspace") in ws else "unstarted"
+        outcome = "lost" if found or head.get("workspace") in prior_ws else "unstarted"
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
     extra |= {"keys_missing": gone} if sprite and (gone := MISSING.get(head["host"])) else {}
