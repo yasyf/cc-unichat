@@ -73,6 +73,7 @@ class TurnUsage:
     wall_seconds: float
     exit_code: int | None = None
     diagnostics: Mapping[str, Any] = field(default_factory=dict)
+    context: int = 0
 
 
 def _rules_from(argv: list[str], lead: bytes) -> str:
@@ -202,10 +203,17 @@ def _isolated_prompt_env(xdg_cfg: Path, prompt_state: Path) -> Iterator[None]:
             _clear_config_caches()
 
 
-def isolated_prompt(state: Any, data: Mapping[str, Any], scratch: Path) -> bytes:
+def isolated_prompt(
+    state: Any,
+    data: Mapping[str, Any],
+    scratch: Path,
+    *,
+    resumed: bool = False,
+    changed: Mapping[str, Any] | None = None,
+) -> bytes:
     """Build a coordinator wake payload using packaged voice/turn.md without host prompt leaks."""
     with _isolated_prompt_env(scratch / "prompt_cfg", scratch / "prompt_state"):
-        return run.prompt(state, data)
+        return run.prompt(state, data, resumed=resumed, changed=changed)
 
 
 @contextmanager
@@ -268,6 +276,7 @@ async def prepare_launch_async(
     meta_dir: Path,
     xdg_state_home: Path,
     run_id: str,
+    resume: str | None = None,
     project_rules: str | None = None,
     work_dir: Path | None = None,
     mcp: Mapping[str, Any] | None = None,
@@ -317,8 +326,9 @@ async def prepare_launch_async(
         hosts.PROFILES["role"]["owner"] = prof
         run.PROFILES["role"]["owner"] = prof
 
+        effective_resume = resume if arm.cli != "gemini" else None
         with _isolated_prompt_env(xdg_cfg, prompt_state):
-            daemon_cmd, lead = run.command("owner", None, True, project_rules=proj)
+            daemon_cmd, lead = run.command("owner", effective_resume, True, project_rules=proj)
         rules = _rules_from(daemon_cmd, lead)
         rp = RolePrompt(
             system_prompt=rules,
@@ -328,6 +338,8 @@ async def prepare_launch_async(
             session_settings=dict(session["settings"]),
         )
         env = await run.environment(run_id, "owner", verify=False)
+        if arm.cli == "codex" and (codex_home := env.get("CODEX_HOME")):
+            os.chmod(codex_home, 0o700)
         env["PATH"] = f"{shim_dir}:{env.get('PATH', '/usr/bin:/bin')}"
         env["XDG_STATE_HOME"] = str(xdg_state_home)
         env["HOOKS_CCU"] = str(ccu_shim)
@@ -369,6 +381,7 @@ def prepare_launch(
     meta_dir: Path,
     xdg_state_home: Path,
     run_id: str,
+    resume: str | None = None,
     project_rules: str | None = None,
     work_dir: Path | None = None,
     mcp: Mapping[str, Any] | None = None,
@@ -382,6 +395,7 @@ def prepare_launch(
         meta_dir=meta_dir,
         xdg_state_home=xdg_state_home,
         run_id=run_id,
+        resume=resume,
         project_rules=project_rules,
         work_dir=work_dir,
         mcp=mcp,
@@ -696,7 +710,8 @@ def parse_stream_usage(arm: Arm, stream_path: Path, exit_code: int, wall_seconds
     usd = float(raw_u) if isinstance(raw_u, int | float) and sum(toks.values()) > 0 and raw_u > 0 else None
     res, mod = str(data.get("result") or ""), data.get("model") or arm.model
     outcome = "failed" if exit_code != 0 else str(data.get("outcome") or "failed")
-    return TurnUsage(outcome, res, toks, usd, mod, data.get("session"), wall_seconds, exit_code=exit_code)
+    ctx = int(data.get("context") or 0)
+    return TurnUsage(outcome, res, toks, usd, mod, data.get("session"), wall_seconds, exit_code=exit_code, context=ctx)
 
 
 def run_arm_turn(

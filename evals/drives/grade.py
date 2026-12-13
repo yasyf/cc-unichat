@@ -705,7 +705,7 @@ def match_decisions(case: Mapping[str, Any], state: State) -> dict[str, Decision
     spec_ids = [str(spec["id"]) for spec in case["graph"]["decisions"]]
     distinctive = _distinctive_tokens(case)
     lane = case["lane"]
-    cards = [d for d in state.of(Decision) if d.closed is None and d.lane == lane]
+    cards = [d for d in state.of(Decision) if (d.closed is None or d.answer is not None) and d.lane == lane]
     by_spec: dict[str, list[tuple[int, Decision]]] = {}
     for d in cards:
         title_text, choice_text, body_text = _decision_parts(d)

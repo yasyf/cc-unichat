@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from cc_unichat import changes, hosts, reduce, spend
+from cc_unichat import changes, hosts, reduce, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Executor, Outcome
 from cc_unichat.log import Log
@@ -156,11 +156,20 @@ class PilotBudget:
         if self.spent >= self.ceiling:
             raise BudgetCeilingError(f"pilot spend ${self.spent:.2f} reached ${self.ceiling:.2f} ceiling")
 
-    def record_usage(self, run_id: str, role: str, about: str, u: TurnUsage, *, require_tokens: bool = True) -> None:
+    def record_usage(
+        self,
+        run_id: str,
+        role: str,
+        about: str,
+        u: TurnUsage,
+        *,
+        require_tokens: bool = True,
+        session: str | None = None,
+    ) -> None:
         usd = _check_usage(run_id, u, require_tokens=require_tokens)
         self.state = self.state.put(Run(id=run_id, wait=reduce.OWNER, role=role, about=about, lane="lane-pilot"))
         end = {"outcome": u.outcome, "result": u.result, "tokens": dict(u.tokens), "dollars": usd}
-        self._append("run.ended", run_id, end | {"model": u.model, "session": None})
+        self._append("run.ended", run_id, end | {"model": u.model, "session": session})
 
     def close(self) -> None:
         self.log.db.close()
@@ -169,8 +178,8 @@ class PilotBudget:
 def _snapshot(state: State, wake: Mapping[str, Any]) -> WakeSnapshot:
     tasks, decs = list(state.of(Task)), list(state.of(Decision))
     done = frozenset(t.id for t in tasks if t.outcome in ("ok", "advised"))
-    open_d = frozenset(d.id for d in decs if d.closed is None)
-    ans_d = frozenset(d.id for d in decs if d.answer is not None and d.closed is None)
+    open_d = frozenset(d.id for d in decs if d.closed is None or d.answer is not None)
+    ans_d = frozenset(d.id for d in decs if d.answer is not None)
     return WakeSnapshot(
         int(wake["index"]), str(wake["id"]), float(wake["at"]), frozenset(t.id for t in tasks), done, open_d, ans_d
     )
@@ -713,6 +722,9 @@ async def _run_trial_async(
             trial_error: BaseException | None = None
             active_wake: dict[str, Any] = {"wake_index": 0, "wake_id": ""}
             any_turn_failed = False
+            trial_sent: dict[str, tuple[str, dict[str, Any]]] = {}
+            session_gen = 0
+            trial_scope = f"{case['id']}-{order_id}-{arm.name}-r{repeat}-{recorder.trial_id}"
             try:
                 daemon = Daemon(Log(home / "log.db"), _offline_executors(lane_id, pending_owner), now=lambda: cur_at[0])
                 ceil = budget.ceiling if budget else (drain_ceiling if drain_ceiling is not None else DEFAULT_CEILING)
@@ -755,7 +767,7 @@ async def _run_trial_async(
                 async def _run_owner_turn(
                     wake: Mapping[str, Any], wake_entry: dict[str, Any], *, is_drain: bool = False
                 ) -> bool:
-                    nonlocal total_wall, unknown, any_turn_failed
+                    nonlocal total_wall, unknown, any_turn_failed, session_gen
                     assert daemon is not None
                     wid, widx = str(wake["id"]), int(wake["index"])
                     if budget is not None:
@@ -775,7 +787,23 @@ async def _run_trial_async(
                     read_len = (
                         len(cur_run.inbox) if isinstance(cur_run := daemon.state.subjects.get(owner_rid), Run) else 0
                     )
-                    payload = json.loads(isolated_prompt(daemon.state, owner_data, tmp_dir)) | {"now": wake["now"]}
+                    resuming = arm.cli != "gemini"
+                    prior = run.warm_run(daemon.state, lane_id, cur_at[0], since=ln.curated) if resuming else None
+                    current_proj = run.projection(daemon.state, lane_id)
+                    resume_sid: str | None = prior.session if prior else None
+                    events_only, changed = False, None
+                    if prior is not None:
+                        sent_run, sent = trial_sent.get(lane_id, (None, {}))
+                        if sent_run == prior.id:
+                            changed, events_only = run.projection_diff(sent, current_proj), True
+                        else:
+                            resume_sid = None
+                    trial_sent[lane_id] = (owner_rid, current_proj)
+                    if resume_sid is None:
+                        session_gen += 1
+                    payload = json.loads(
+                        isolated_prompt(daemon.state, owner_data, tmp_dir, resumed=events_only, changed=changed)
+                    ) | {"now": wake["now"]}
                     pbytes = json.dumps(payload, default=sorted).encode("utf-8")
 
                     def rpc_call(kind: str, sub: str, data: Mapping[str, Any] = ()) -> dict[str, Any]:
@@ -810,6 +838,7 @@ async def _run_trial_async(
                             meta_dir=meta_dir,
                             xdg_state_home=tmp_dir,
                             run_id=owner_rid,
+                            resume=resume_sid,
                             work_dir=work_dir,
                             live_services=True,
                             cmd_log=cmd_log,
@@ -831,6 +860,73 @@ async def _run_trial_async(
 
                     total_wall += u.wall_seconds
                     any_turn_failed = any_turn_failed or (u.outcome != "ok")
+                    ended_session = u.session or resume_sid
+                    try:
+                        raw_usd = _check_usage(owner_rid, u, require_tokens=require_tokens)
+                    except UnknownUsageError:
+                        unknown = True
+                        recorder.record_turn(
+                            wake_entry,
+                            run_id=owner_rid,
+                            outcome=u.outcome,
+                            result=u.result,
+                            wall_seconds=u.wall_seconds,
+                            started_wall=turn_started_wall,
+                            finished_wall=turn_finished_wall,
+                            unknown_usage=True,
+                            exit_code=u.exit_code,
+                            diagnostics=u.diagnostics,
+                            tokens=u.tokens,
+                            dollars=u.dollars,
+                            model=u.model,
+                            session=ended_session,
+                        )
+                        daemon.submit(
+                            "run.ended",
+                            owner_rid,
+                            {
+                                "outcome": "failed",
+                                "result": u.result or "unknown usage",
+                                "dollars": 0.0,
+                                "tokens": {},
+                                "model": u.model,
+                                "session": None,
+                            },
+                        )
+                        await _drain(daemon)
+                        snaps.append(_snapshot(daemon.state, wake))
+                        recorder.finish_wake(wake_entry)
+                        return False
+
+                    if isinstance(cur_run := daemon.state.subjects.get(owner_rid), Run) and read_len > cur_run.read:
+                        daemon.submit("run.started", owner_rid, {"host": "eval", "read": read_len})
+                        await _drain(daemon)
+                    end: dict[str, Any] = {
+                        "outcome": u.outcome,
+                        "result": u.result,
+                        "tokens": dict(u.tokens),
+                        "dollars": raw_usd,
+                        "model": u.model,
+                        "session": ended_session,
+                    }
+                    if u.context:
+                        end["context"] = int(u.context)
+                    if (
+                        resume_sid is None
+                        and ended_session is not None
+                        and any(r.session == ended_session for r in daemon.state.of(Run))
+                    ):
+                        end["scoped"] = True
+                    daemon.submit("run.ended", owner_rid, end)
+                    await _drain(daemon)
+
+                    recorded_run = daemon.state[owner_rid]
+                    billed_tokens = dict(recorded_run.tokens)
+                    billed_dollars = round(float(recorded_run.dollars), 6)
+                    if budget is not None:
+                        rkey = f"{case['id']}-{order_id}-{arm.name}-r{repeat}-{owner_rid}"
+                        b_sess = f"{trial_scope}:g{session_gen}:{ended_session}" if ended_session else None
+                        budget.record_usage(rkey, "owner", lane_id, u, require_tokens=require_tokens, session=b_sess)
                     recorder.record_turn(
                         wake_entry,
                         run_id=owner_rid,
@@ -842,46 +938,11 @@ async def _run_trial_async(
                         unknown_usage=False,
                         exit_code=u.exit_code,
                         diagnostics=u.diagnostics,
-                        tokens=u.tokens,
-                        dollars=u.dollars,
+                        tokens=billed_tokens,
+                        dollars=billed_dollars,
                         model=u.model,
-                        session=u.session,
+                        session=ended_session,
                     )
-                    try:
-                        if budget is not None:
-                            rkey = f"{case['id']}-{order_id}-{arm.name}-r{repeat}-{owner_rid}"
-                            budget.record_usage(rkey, "owner", lane_id, u, require_tokens=require_tokens)
-                        else:
-                            _check_usage(owner_rid, u, require_tokens=require_tokens)
-                    except UnknownUsageError:
-                        unknown = True
-                        if wake_entry["coordinator_turn"] is not None:
-                            wake_entry["coordinator_turn"]["unknown_usage"] = True
-                        daemon.submit(
-                            "run.ended",
-                            owner_rid,
-                            {
-                                "outcome": "failed",
-                                "result": u.result or "unknown usage",
-                                "dollars": 0.0,
-                                "tokens": {},
-                            },
-                        )
-                        await _drain(daemon)
-                        snaps.append(_snapshot(daemon.state, wake))
-                        recorder.finish_wake(wake_entry)
-                        return False
-                    end = {
-                        "outcome": u.outcome,
-                        "result": u.result,
-                        "tokens": dict(u.tokens),
-                        "dollars": float(u.dollars or 0.0),
-                    }
-                    if isinstance(cur_run := daemon.state.subjects.get(owner_rid), Run) and read_len > cur_run.read:
-                        daemon.submit("run.started", owner_rid, {"host": "eval", "read": read_len})
-                        await _drain(daemon)
-                    daemon.submit("run.ended", owner_rid, end | {"model": u.model, "session": None})
-                    await _drain(daemon)
                     return True
 
                 for wake in wakes:
@@ -1710,9 +1771,152 @@ def offline_proof() -> dict[str, Any]:
                 "loop_safeguards": _proof_loop_safeguards(tmp_dir, fc),
                 "scheduled_ruling": _proof_scheduled_ruling(sr),
                 "draft_return": _proof_draft_return(sr),
+                "resume_owner": _proof_resume_owner(tmp_dir, sr),
             }
         finally:
             budget.close()
+
+
+def _proof_resume_owner(tmp_dir: Path, sr: Mapping[str, Any]) -> dict[str, Any]:
+    ruling_words = str(sr["graph"]["rulings"]["ruling-static-cdn"])
+    arm = ARMS["astra-medium"]
+    bag: dict[str, Any] = {}
+    presented: set[str] = set()
+    wake_modes: list[dict[str, Any]] = []
+    session_usd: dict[str, float] = {}
+    active_sid = ""
+    per_wake_delta = {1: 0.40, 2: 0.50, 3: 0.60, 4: 0.45, 5: 0.35}
+
+    def _turn(wake: Mapping[str, Any], payload: Mapping[str, Any], rpc: RpcFn) -> TurnUsage:
+        nonlocal active_sid
+        widx = int(wake["index"])
+        is_resumed = "projection" not in payload and "session" in payload
+        wake_modes.append(
+            {
+                "wake": widx,
+                "resumed": is_resumed,
+                "has_projection": "projection" in payload,
+                "has_changed": "changed" in payload,
+            }
+        )
+        if not is_resumed:
+            active_sid = f"t-proof-w{widx}"
+            session_usd[active_sid] = 0.0
+        session_usd[active_sid] = round(session_usd[active_sid] + per_wake_delta.get(widx, 0.25), 6)
+        cum_usd = session_usd[active_sid]
+        cum_in = int(round(cum_usd * 10000))
+        cum_out = int(round(cum_usd * 2000))
+
+        if "projection" in payload:
+            bag.setdefault("ask", next(r["id"] for r in payload["projection"]["open"] if r.get("kind") == "ask"))
+        ask = bag["ask"]
+        ready: set[str] = bag.setdefault("ready", set())
+        if "projection" in payload:
+            for t in payload["projection"].get("tasks") or ():
+                if t.get("outcome") == "ok":
+                    ready.update((t["id"], t["id"].split(".", 1)[1]) if "." in t["id"] else (t["id"],))
+        for ev in payload.get("events") or ():
+            if ev.get("kind") == "run.ended" and (tid := ev.get("task")):
+                ready.update((tid, tid.split(".", 1)[1]) if "." in tid else (tid,))
+                if res := (ev.get("data") or {}).get("result"):
+                    bag.setdefault("drafts", {})[tid.split(".", 1)[-1]] = str(res)
+        if widx == 1:
+            items = [_item(i["id"], "research", i["title"]) for i in sr["graph"]["items"]]
+            rpc("drive.started", ask, {"drive": {"deliverable": sr["deliverable"], "items": items}})
+        if "item-share-analytics" in ready and "dec-analytics" not in presented:
+            rpc(
+                "decide", ask, {"doc": _card("Share-link view analytics pipeline", "Hourly CDN log batch", "JS beacon")}
+            )
+            presented.add("dec-analytics")
+        if "item-cdn-cost-probe" in ready and "dec-shared-ruling" not in presented:
+            rpc(
+                "decide",
+                ask,
+                {"doc": _card("Public share read-path boundary?", "Static CDN objects", "Origin-auth middleware")},
+            )
+            presented.add("dec-shared-ruling")
+        if widx == 4:
+            rpc("ruling", sr["lane"], {"words": ruling_words, "source": "owner-w4"})
+            rev = {
+                "items": [
+                    _item("revocation-card", "research", "Draft revocation card", 50),
+                    _item("watermark-card", "research", "Draft watermark card", 50),
+                    _item("zip-card", "research", "Draft guest ZIP card", 50),
+                ]
+            }
+            rpc("drive.revised", ask, {"revise": rev})
+        if widx == 5:
+            drafts = bag.get("drafts") or {}
+            for key, did in (
+                ("revocation-card", "dec-revocation"),
+                ("watermark-card", "dec-watermark"),
+                ("zip-card", "dec-download-zip"),
+            ):
+                if did not in presented and key in drafts:
+                    card_doc = json.loads(drafts[key].split("Draft card JSON:\n", 1)[1])
+                    rpc("decide", ask, {"doc": card_doc})
+                    presented.add(did)
+        return TurnUsage(
+            "ok",
+            f"wake {widx}",
+            {f"{arm.model}/input": cum_in, f"{arm.model}/output": cum_out},
+            cum_usd,
+            arm.model,
+            active_sid,
+            1.0,
+        )
+
+    b = PilotBudget(tmp_dir / "resume-budget.db", ceiling=DEFAULT_CEILING)
+    try:
+        grade = run_trial(sr, "order-a", arm, turn_fn=_turn, budget=b)
+        budget_spent = round(b.spent, 6)
+    finally:
+        b.close()
+
+    # Exact 1680 s boundary check: 1679 s resumes, 1680 s starts cold.
+    t0 = float(sr["wakes"][0]["at"])
+    bcase = {
+        **sr,
+        "wakes": [
+            {**sr["wakes"][0], "index": 1, "id": "b1", "at": t0},
+            {**sr["wakes"][1], "index": 2, "id": "b2", "at": t0 + 1679.0},
+            {**sr["wakes"][2], "index": 3, "id": "b3", "at": t0 + 1679.0 + 1680.0},
+        ],
+        "completion_orders": [{"id": "order-a", "waves": {}}],
+    }
+    b_resumed: list[bool] = []
+    b_sid = ""
+
+    def _bturn(wake: Mapping[str, Any], payload: Mapping[str, Any], _rpc: RpcFn) -> TurnUsage:
+        nonlocal b_sid
+        res = "projection" not in payload and "session" in payload
+        b_resumed.append(res)
+        if not res:
+            b_sid = f"t-b-{wake['index']}"
+        return TurnUsage("ok", "ok", {f"{arm.model}/input": 500}, 0.25, arm.model, b_sid, 0.5)
+
+    run_trial(bcase, "order-a", arm, turn_fn=_bturn)
+    sp_med = prepare_launch(
+        ARMS["astra-medium"], meta_dir=tmp_dir / "rm-med", xdg_state_home=tmp_dir / "rs", run_id="r-m", resume="t-proof"
+    )
+    sp_high = prepare_launch(
+        ARMS["astra-high"], meta_dir=tmp_dir / "rm-high", xdg_state_home=tmp_dir / "rs", run_id="r-h", resume="t-proof"
+    )
+    return {
+        "wake_modes": wake_modes,
+        "expected_resumed_pattern": [r["resumed"] for r in wake_modes] == [False, False, False, True, True],
+        "boundary_1679_resumed_1680_cold": b_resumed == [False, True, False],
+        "cost_dollars": grade.cost_dollars,
+        "budget_spent": budget_spent,
+        "delta_billing_exact": round(grade.cost_dollars, 6) == 2.3 and round(budget_spent, 6) == 2.3,
+        "medium_resume_effort_persists": (
+            sp_med.argv[-3:] == ["resume", "t-proof", "-"] and "model_reasoning_effort=medium" in sp_med.argv
+        ),
+        "high_resume_effort_persists": (
+            sp_high.argv[-3:] == ["resume", "t-proof", "-"] and "model_reasoning_effort=high" in sp_high.argv
+        ),
+        "shared_trial_codex_home": sp_med.env.get("CODEX_HOME") == sp_high.env.get("CODEX_HOME"),
+    }
 
 
 def _proof_draft_return(sr: Mapping[str, Any]) -> dict[str, Any]:
@@ -2120,6 +2324,15 @@ def _offline_proof_ok(rep: Mapping[str, Any]) -> bool:
         and not dr_rep["bound_exhaustion"]["passed"]
         and dr_rep["bound_exhaustion"]["has_violation"]
     )
+    ro_rep = rep["resume_owner"]
+    ro_ok = (
+        ro_rep["expected_resumed_pattern"]
+        and ro_rep["boundary_1679_resumed_1680_cold"]
+        and ro_rep["delta_billing_exact"]
+        and ro_rep["medium_resume_effort_persists"]
+        and ro_rep["high_resume_effort_persists"]
+        and ro_rep["shared_trial_codex_home"]
+    )
     cmp_208 = p208["recovered_beats_refused_only"]
     return bool(
         rep["all_gold_passed"]
@@ -2149,6 +2362,7 @@ def _offline_proof_ok(rep: Mapping[str, Any]) -> bool:
         and rog_ok
         and sr_ok
         and dr_ok
+        and ro_ok
         and cmp_208["winner"] == "astra-medium"
         and cmp_208["decided_by"] == "graph"
         and cmp_208["judge_calls"] == 0
