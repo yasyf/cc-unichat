@@ -1551,7 +1551,7 @@ async def test_a_local_job_guards_descendant_clone_pushes(tmp_path: Path, monkey
             monkeypatch.setenv(f"GIT_{who}_{what}", "t")
     public, private = seed_public_and_private_repos(tmp_path, dict(os.environ))
     cmd = (
-        f"set -e; cd {shlex.quote(str(tmp_path))}; "
+        f"set -e; export PATH={shlex.quote(os.environ.get('PATH', os.defpath))}; cd {shlex.quote(str(tmp_path))}; "
         f"git clone -q {shlex.quote(str(private))} j-priv; "
         f"git -C j-priv remote set-url origin {shlex.quote(str(public))}; "
         "git -C j-priv checkout -q -b leak; "
@@ -1582,11 +1582,114 @@ async def test_a_local_job_guards_descendant_clone_pushes(tmp_path: Path, monkey
     assert (kind, subject) == ("run.started", "run-1") and data["host"] == "local"
     running = replace(started_run, stream=data["stream"], pid=data["pid"], host="local")
     end_kind, end_subject, end_data = await follow_ended("1.1", running, state)
-    assert (end_kind, end_subject, end_data["outcome"]) == ("run.ended", "run-1", "ok")
+    assert (end_kind, end_subject, end_data["outcome"]) == ("run.ended", "run-1", "ok"), end_data.get("result")
     assert subprocess.run(["git", "-C", str(public), "rev-parse", "-q", "--verify", "leak"]).returncode != 0
     assert subprocess.run(["git", "-C", str(public), "rev-parse", "-q", "--verify", "clean"]).returncode == 0
     assert (tmp_path / "j-pub" / ".hook").read_text().strip() == "ran"
     assert list(user_home.iterdir()) == []
+
+
+async def test_local_job_push_guard_test_survives_macos_login_shell_path_reorder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_git, real_bash = shutil.which("git"), shutil.which("bash")
+    assert real_git and real_bash
+    trace = tmp_path / "git.trace"
+    hb_bin, old_usr_bin, mac_bash_bin = tmp_path / "hb-bin", tmp_path / "old-usr-bin", tmp_path / "mac-bash-bin"
+    write_script(
+        hb_bin / "git",
+        f'#!/bin/sh\nprintf "hb-git %s\\n" "$*" >> {shlex.quote(str(trace))}\nexec {shlex.quote(real_git)} "$@"\n',
+    )
+    old_git = write_script(
+        old_usr_bin / "git",
+        "#!/bin/sh\n"
+        f'printf "old-apple-git %s\\n" "$*" >> {shlex.quote(str(trace))}\n'
+        'if [ "$1" = "--version" ]; then echo "git version 2.50.1 (Apple Git-155)"; exit 0; fi\n'
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "hook" ]; then echo "git: hook is not a git command." >&2; exit 129; fi\n'
+        "done\n"
+        "unset GIT_CONFIG_PARAMETERS\n"
+        f'exec {shlex.quote(real_git)} "$@"\n',
+    )
+    write_script(
+        mac_bash_bin / "bash",
+        "#!/bin/sh\n"
+        'if [ "$1" = "-lc" ]; then\n'
+        "  shift\n"
+        f'  export PATH={shlex.quote(str(old_usr_bin))}:"$PATH"\n'
+        f'  exec {shlex.quote(real_bash)} -c "$@"\n'
+        "fi\n"
+        f'exec {shlex.quote(real_bash)} "$@"\n',
+    )
+
+    monkeypatch.setattr(run.sys, "platform", "darwin")
+    monkeypatch.setenv("PATH", os.pathsep.join((str(mac_bash_bin), str(hb_bin), str(old_usr_bin), os.environ["PATH"])))
+
+    pos_work = tmp_path / "pos"
+    pos_work.mkdir()
+    with monkeypatch.context() as inner:
+        await test_a_local_job_guards_descendant_clone_pushes(pos_work, inner)
+    pos_trace = trace.read_text().splitlines()
+    assert any(line.startswith("hb-git ") and " push " in line for line in pos_trace)
+    assert not any(line.startswith("old-apple-git ") for line in pos_trace)
+
+    trace.write_text("")
+    neg_work, neg_home = tmp_path / "neg", tmp_path / "neg-user-home"
+    neg_work.mkdir()
+    neg_home.mkdir()
+    with monkeypatch.context() as inner:
+        inner.setattr(run, "HOME", neg_work / "home")
+        inner.setenv("HOME", str(neg_home))
+        inner.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        for who in ("AUTHOR", "COMMITTER"):
+            for what in ("NAME", "EMAIL"):
+                inner.setenv(f"GIT_{who}_{what}", "t")
+        neg_pub, neg_priv = seed_public_and_private_repos(neg_work, dict(os.environ))
+        unrestored_cmd = (
+            f"set -e; cd {shlex.quote(str(neg_work))}; "
+            f"git clone -q {shlex.quote(str(neg_priv))} j-priv; "
+            f"git -C j-priv remote set-url origin {shlex.quote(str(neg_pub))}; "
+            "git -C j-priv checkout -q -b leak; "
+            "git -C j-priv commit -q --allow-empty -m leak; "
+            "if git -C j-priv push -q origin HEAD:leak 2>j-priv.err; then exit 99; fi"
+        )
+        lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+        task = Task(
+            id="task-neg",
+            wait=OWNER,
+            ask="ask-1",
+            lane="lane-a",
+            brief="unrestored path repro",
+            role=run.JOB,
+            needs={"command": unrestored_cmd, "host": "local"},
+        )
+        neg_run = Run(id="run-neg", wait=OWNER, about="task-neg", lane="lane-a", role=run.JOB)
+        state = State().put(lane, task, neg_run)
+        eff = Effect("run.start", {"run": "run-neg", "about": "task-neg", "role": run.JOB, "lane": "lane-a"})
+        kind, subject, data = await run.start("2.0", eff, state)
+        assert (kind, subject) == ("run.started", "run-neg") and data["host"] == "local"
+        end_k, end_s, end_d = await follow_ended(
+            "2.1", replace(neg_run, stream=data["stream"], pid=data["pid"], host="local"), state
+        )
+        assert (end_k, end_s, end_d["outcome"]) == ("run.ended", "run-neg", "failed")
+        assert "exit 99" in end_d["result"]
+        assert subprocess.run(["git", "-C", str(neg_pub), "rev-parse", "-q", "--verify", "leak"]).returncode == 0
+        assert any(line.startswith("old-apple-git ") and " push " in line for line in trace.read_text().splitlines())
+
+        (neg_home / ".gitconfig").write_text('[hook "ccu-history"]\n\tenabled = false\n')
+        dis_run = Run(id="run-dis", wait=OWNER, about="task-neg", lane="lane-a", role=run.JOB)
+        dis_eff = Effect("run.start", {"run": "run-dis", "about": "task-neg", "role": run.JOB, "lane": "lane-a"})
+        dk, ds, dd = await run.start("2.5", dis_eff, State().put(lane, task, dis_run))
+        assert (dk, ds, dd["outcome"]) == ("run.ended", "run-dis", "unstarted") and "disabled" in dd["result"]
+        (neg_home / ".gitconfig").unlink()
+
+        inner.setattr(run, "MAC_GIT", str(old_git))
+        fail_run = Run(id="run-fail", wait=OWNER, about="task-neg", lane="lane-a", role=run.JOB)
+        fail_state = State().put(lane, task, fail_run)
+        fail_eff = Effect("run.start", {"run": "run-fail", "about": "task-neg", "role": run.JOB, "lane": "lane-a"})
+        fk, fs, fd = await run.start("3.0", fail_eff, fail_state)
+        assert (fk, fs, fd["outcome"]) == ("run.ended", "run-fail", "unstarted")
+        assert str(old_git) in fd["result"] and "exit 129" in fd["result"]
 
 
 def write_script(path: Path, body: str) -> Path:
