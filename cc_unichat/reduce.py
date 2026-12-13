@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections import defaultdict
 from collections.abc import Callable, Collection, Mapping
@@ -224,16 +226,28 @@ def addressed(
     return Post(id=id, wait=OWNER, about=about, channel=ch, doc=doc, at=ev.at, to=dst, **kw)
 
 
+def doc_digest(doc: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(doc, sort_keys=True, default=sorted).encode()).hexdigest()[:16]
+
+
 def redraw(state: State, event: Event, about: str, doc: Mapping[str, Any] | None = None) -> Result:
     effects, sub = [], state.subjects.get(about)
     posts = [p for p in state.of(Post) if p.about == about and not (p.draft or p.gone) and (p.ref or not p.folded)]
     for drawn in posts:
+        old_doc = drawn.doc
         if doc is not None:
             if isinstance(sub, Decision) and not is_card(drawn, sub):
                 continue
             tail = [b for b in drawn.doc["blocks"] if b.get("kind") == "status"]
             drawn = replace(drawn, doc={**doc, "blocks": [*doc["blocks"], *tail]})
-        state, more = publish(state, event, drawn)
+        if doc is None or (bool(drawn.ref) and not drawn.where.startswith(WEB)):
+            state, more = publish(state, event, drawn)
+        elif drawn.ref or drawn.open:
+            if not drawn.ref and not drawn.where.startswith(WEB) and drawn.doc != old_doc:
+                drawn = replace(drawn, drawn=doc_digest(drawn.doc))
+            state, more = state.put(drawn), []
+        else:
+            more = []
         effects += more
     return state, effects
 
@@ -268,7 +282,8 @@ def put_decision(state: State, event: Event, decision: Decision) -> State:
 def sync_posts(state: State, event: Event, posts: Collection[Post]) -> Result:
     effects: list[Effect] = []
     for post in posts:
-        state, more = publish(state, event, post) if post.ref else (state.put(replace(post, wait=None)), [])
+        live = bool(post.ref) and not post.where.startswith(WEB)
+        state, more = publish(state, event, post) if live else (state.put(replace(post, wait=None)), [])
         effects += more
     return state, effects
 
@@ -281,6 +296,9 @@ def withdraw(state: State, event: Event, id: str, why: str = "withdrawn") -> Res
     decision = isinstance(s := state[id], Decision)
     updated = replace(s, wait=None, closed=why, closed_at=event.at) if decision else replace(s, wait=None)
     state = put_decision(state, event, updated) if decision else state.put(updated)
+    if decision and isinstance(a := state.subjects.get(s.ask or ""), Ask) and a.open and id in a.wait.until:
+        w = Wait(on := a.wait.until - {id}, a.wait.deadline, a.wait.owner or not (on or a.wait.deadline is not None))
+        state = state.put(replace(a, wait=w))
     fenced: list[Effect] = []
     if decision and not lane_stopped(state, s.lane):
         state, fenced = fence_dependents(state, event, (id,), reopen=True)
@@ -1275,7 +1293,12 @@ def published(state: State, event: Event) -> Result:
         state = state.defect("picture.failed")
     about, is_dec = state[post.about], isinstance(state[post.about], Decision)
     withdrawn, no_undo = is_dec and about.closed is not None, is_dec and undo_until(state, about.id) is None
-    stale = no_undo and (post.drawn or "").endswith(":undo")
+    sent_doc, sep, _ = (post.drawn or "").partition("/")
+    cur_doc = doc_digest(post.doc)
+    stale_doc = not post.where.startswith(WEB) and (
+        sent_doc != cur_doc if sep else (not was.ref and was.drawn is not None and post.drawn != was.drawn)
+    )
+    stale = (no_undo and (post.drawn or "").endswith(":undo")) or stale_doc
     if not was.ref:
         covered = [p for p in state.of(Post) if p.folded and p.cover == post.id and p.ref and not p.gone]
         state, effects = sync_posts(state, event, covered)

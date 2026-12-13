@@ -184,7 +184,7 @@ def run_order(state: State, gens: Mapping[str, int], r: Run) -> tuple[str, bool,
 
 def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
     fresh = {e.data["run"]: e.data for e in effects if e.kind == "run.start" and e.data["run"] in state.subjects}
-    state = state.put(*(replace(state[id], held=dict(data)) for id, data in fresh.items()))
+    state = state.put(*(replace(state[id], held=dict(data)) for id, data in fresh.items())) if fresh else state
     for n, effect in enumerate([e for e in effects if e.kind == "judge"]):
         if (about := state.subjects.get(effect.data.get("about") or "")) is None:
             continue
@@ -195,8 +195,28 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
             wait_run = [replace(about, wait=until(run.id))] if binds else []
             state, fresh[run.id] = state.put(run, *wait_run), run.held
             effects = [e for e in effects if e is not effect]
-    if not (held := [r for r in state.live(Run) if r.held is not None]):
+    b, plan, old = before.subjects.get(BUDGET), budget(state), budget(before)
+    rolled = bool(b and b.wait and b.wait.deadline is not None and event.at >= b.wait.deadline)
+    held, raises = [], []
+    for s in state.subjects.values():
+        if s.open:
+            if isinstance(s, Run) and s.held is not None:
+                held.append(s)
+            elif isinstance(s, Raise):
+                raises.append(s)
+    if not (held or raises or rolled or plan != old):
         return state, effects
+    day = today(event.at, plan.zone)
+    if rolled or plan.zone != old.zone or any(r.day != day for r in raises):
+        for r in [r for r in state.of(Raise) if r.day != day]:
+            if r.open:
+                state, more = reduce.withdraw(state, event, r.id, "expired")
+                effects = [*effects, *more]
+            elif (u := state.subjects.get(f"undo-{r.id}")) and u.open:
+                ev = replace(event, subject=u.id, data={"deadline": u.wait.deadline})
+                state, more = reduce.fired(state, ev)
+                effects = [*effects, *more]
+    lost = {r.key for r in before.live(Raise) if r.day == day and not state[r.id].open and state[r.id].answer is None}
     stopping, released, gens = set(), [], generations(state)
     for run in sorted(held, key=lambda r: run_order(state, gens, r)):
         if reduce.lane_stopped(state, lid := reduce.lane_of_run(state, run)):
@@ -218,34 +238,50 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
             continue
         key, wait = why
         if wait.until == {BUDGET} and BUDGET not in state.subjects:
-            state = state.put(replace(budget(state), wait=Wait(deadline=bounds(event.at, budget(state).zone)[1])))
+            state = state.put(replace(plan, wait=Wait(deadline=bounds(event.at, plan.zone)[1])))
         state, stopping = state.put(replace(run, wait=wait)), stopping | {run.id}
-        if run.id in fresh and wait.until == {BUDGET}:
-            state, told = tell(state, event, run, key)
+        rkeys = {rank(state, run), *(("meta",) if lane_of(state, run.id) == META else ())}
+        if wait.until == {BUDGET} and (run.id in fresh or run.wait != wait or rolled or (lost & rkeys)):
+            state, told = tell(state, event, run, key, day)
             released += told
-    return state, [*(e for e in effects if e.kind != "run.start" or e.data["run"] not in stopping), *released]
+    effects = [*(e for e in effects if e.kind != "run.start" or e.data["run"] not in stopping), *released]
+    for r in [r for r in state.live(Raise) if r.day == day]:
+        if used(state, r.key, event.at) >= ceiling(state, r.key, event.at):
+            if (doc := raise_doc(state, r.key, event.at, r.amount, r.label)) != r.doc:
+                state, more = reduce.redraw(state.put(replace(r, doc=doc)), event, r.id, doc)
+                effects = [*(e for e in effects if e not in more), *more]
+    return state, effects
 
 
-def tell(state: State, event: Event, run: Run, key: str) -> Result:
-    day, plan = today(event.at, budget(state).zone), budget(state)
-    ask = ask_of(state, run.id) or max((a.id for a in state.of(Ask) if a.lane == run.lane), key=seq, default=None)
-    if not run.lane or run.lane not in state.subjects or any(r.key == key and r.day == day for r in state.of(Raise)):
-        return state, []
-    if not isinstance(state.subjects.get(ask or ""), Ask):
-        return state, []
-    cap, amount, kind = ceiling(state, key, event.at), allowance(state, key, event.at), RANKS[key]
-    label, usd, who = f"{RAISE} ${amount:,.0f} today", used(state, key, event.at), kind.capitalize()
-    happened = f"{who} work spent ${usd:,.2f} today against its ${cap:,.2f} ceiling, so its new runs wait."
-    matters = f"They start at midnight ({plan.zone}) unless you raise it for today."
+def raise_doc(state: State, key: str, at: float, amount: float, label: str) -> dict[str, Any]:
+    kind, cap, usd, zone = RANKS[key], ceiling(state, key, at), used(state, key, at), budget(state).zone
+    happened = f"{kind.title()} work spent ${usd:,.2f} today against its ${cap:,.2f} ceiling, so its new runs wait."
+    matters = f"They start at midnight ({zone}) unless you raise it for today."
+    info = dict(ask=None, lane=META, doc={}, key=key, day=today(at, zone), amount=amount, label=label, answer=label)
+    next_cap = ceiling(after := state.put(Raise(id=f"dec-{1 << 60}.s", wait=None, **info)), key, at)
+    waiting = [r for r in state.live(Run) if r.held is not None and stopped(state, r, at) == (key, until(BUDGET))]
+    meta_rank = str(getattr(state.subjects.get(META), "rank", 2))
+    other_ok = key != "meta" or used(after, meta_rank, at) < ceiling(after, meta_rank, at)
+    starts = next_cap > usd and other_ok and all(stopped(after, r, at) is None for r in waiting)
+    detail = "Waiting runs start now." if starts else f"Raises to ${next_cap:,.2f}; runs still wait."
     opts = [
-        {"label": label, "detail": "Waiting runs start now.", "cost": f"up to ${amount:,.0f} more today"},
+        {"label": label, "detail": detail, "cost": f"up to ${amount:,.0f} more today"},
         {"label": KEEP, "detail": "Waiting runs start at midnight."},
     ]
     blocks = [{"kind": "story", "happened": happened, "matters": matters}, {"kind": "options", "options": opts}]
-    doc = {"title": f"Today's {kind} work reached its spend ceiling", "blocks": blocks}
-    info = dict(ask=ask, lane=run.lane, doc=doc, key=key, day=day, amount=amount, label=label)
-    state = state.put(raised := Raise(id=f"dec-{event.seq}.{key}", wait=OWNER, **info))
-    return publish(state, event, addressed(state, event, f"post-{event.seq}.{raised.id}", raised.id, doc))
+    return {"title": f"Today's {kind} work reached its spend ceiling", "blocks": blocks}
+
+
+def tell(state: State, event: Event, run: Run, key: str, day: str) -> Result:
+    ask = ask_of(state, run.id) or max((a.id for a in state.of(Ask) if a.lane == run.lane), key=seq, default=None)
+    blocked = any(r.key == key and r.day == day and (r.open or r.answer is not None) for r in state.of(Raise))
+    if not run.lane or run.lane not in state.subjects or blocked or not isinstance(state.subjects.get(ask or ""), Ask):
+        return state, []
+    amount = allowance(state, key, event.at)
+    doc = raise_doc(state, key, event.at, amount, label := f"{RAISE} ${amount:,.0f} today")
+    rid = f"dec-{event.seq}.{key}"
+    raised = Raise(id=rid, wait=OWNER, ask=ask, lane=run.lane, doc=doc, key=key, day=day, amount=amount, label=label)
+    return publish(s := state.put(raised), event, addressed(s, event, f"post-{event.seq}.{rid}", rid, doc))
 
 
 @on("budget.configured")
