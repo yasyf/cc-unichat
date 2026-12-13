@@ -36,6 +36,11 @@ from .speak import ROLES
 
 TASK_ROLES = sorted((r for r in PROFILES["role"] if r not in ROLES), key=lambda role: role != "implement")
 ROLE_HELP = "; ".join(f"{role}: {PROFILES['role'][role].get('help', '')}" for role in TASK_ROLES) + "."
+DEFAULT_VERBS = (
+    *"say curate decide task job schedule stop stop-lane lane ask deliverable ask-parent forward-to-parent".split(),
+    *"reply change show log ruling page check spend problem tell".split(),
+    *"context put|drive check|drive start|drive revise|drive stop".split("|"),
+)
 
 BOX_CONNECTS, BOX_RECONNECTS = 9, 20  # httpx backs off ~2 min over 9 refused connects, as a restart takes
 
@@ -101,11 +106,7 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
 
 
 def usage(*verbs: str) -> str:
-    named = verbs or (
-        *"say curate decide task job schedule stop stop-lane lane ask deliverable ask-parent forward-to-parent".split(),
-        *"reply change show log ruling page check spend problem tell".split(),
-        *"context put|drive check|drive start|drive revise|drive stop".split("|"),
-    )
+    named = verbs or DEFAULT_VERBS
     lines = []
     for words in (verb.split() for verb in named):
         cmd = main
@@ -739,6 +740,15 @@ def sim(paths: tuple[Path, ...], live: bool, runs: int, serve: int | None) -> No
         click.echo(f"{'FAIL' if failures else 'pass'}  {path.stem}  {notes}  {', '.join(failures)}".rstrip())
         failed |= bool(failures)
     raise SystemExit(int(failed))
+
+
+@main.command()
+@click.argument("verbs", nargs=-1)
+def mcp(verbs: tuple[str, ...]) -> None:
+    """Serve ccu's verbs as MCP tools on stdio: every verb its usage lists, steer and change, or only VERBS."""
+    from . import mcp as server
+
+    server.serve(verbs or (*DEFAULT_VERBS, "steer"))
 
 
 async def shown(scenario: Scenario, home: Path, port: int) -> None:
