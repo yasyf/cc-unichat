@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -519,14 +520,17 @@ def test_daemon_launch_parity_and_isolated_env_across_all_arms(tmp_path: Path, m
         assert "ccu:coordinate" not in sp.rules and "starting-drives" not in sp.rules
         assert "--plugin-dir" not in sp.argv
         assert sp.env["CAPT_HOOK_PACKS"] == ""
-        assert sp.env["XDG_CONFIG_HOME"] == str(tmp_path / f"m-{name}" / "xdg_config")
+        assert sp.env["XDG_CONFIG_HOME"] == str(tmp_path / "ambient_cfg")
         assert sp.env["XDG_STATE_HOME"] == str(xdg_state)
-        for bad_k in ("CLAUDE_CODE_SESSION", "CLAUDECODE", "HOOKS_CCU"):
+        assert sp.env["HOOKS_CCU"] == str(tmp_path / f"m-{name}" / "bin" / "ccu")
+        assert sp.env["HOOKS_CCU_RUN"] == f"run-{name}"
+        assert sp.env["HOME"] == os.environ["HOME"]
+        for bad_k in ("CLAUDE_CODE_SESSION", "CLAUDECODE", "CCU_URL"):
             assert bad_k not in sp.env
         with pytest.raises(RuntimeError, match="paid live model launches are disabled"):
             run_arm_turn(sp, b"{}", work_dir=tmp_path / "w", stream_path=tmp_path / f"{name}.jsonl")
 
-    # Astra 6.3 medium & high reuse daemon codex argv, codex.md, and all codex_config overrides.
+    # Astra 6.3 medium & high reuse daemon codex argv, codex.md, codex_config, and prepared CODEX_HOME.
     for name, effort in (("astra-medium", "medium"), ("astra-high", "high")):
         sp = specs[name]
         assert sp.daemon_argv is True
@@ -537,8 +541,9 @@ def test_daemon_launch_parity_and_isolated_env_across_all_arms(tmp_path: Path, m
         assert Path(json.loads(inst)).as_posix().endswith("cc_unichat/roles/codex.md")
         for override in sp.role_prompt.profile["codex_config"]:
             assert override in sp.argv
-        assert sp.env["CODEX_HOME"] == str(tmp_path / f"m-{name}" / "codex_home")
-        assert sp.env["HOME"] == str(tmp_path / f"m-{name}" / "fake_home")
+        assert sp.env["CODEX_HOME"] == str(xdg_state / "cc-unichat" / "codex")
+        assert (xdg_state / "cc-unichat" / "codex" / "hooks.json").is_file()
+        assert sp.env["HOME"] == os.environ["HOME"]
 
     # Fable reuses daemon claude prelude argv + RolePrompt.session_settings (plugin/skills) + isolated claudeMdExcludes.
     fsp = specs["fable-high"]
@@ -557,16 +562,17 @@ def test_daemon_launch_parity_and_isolated_env_across_all_arms(tmp_path: Path, m
     for k, v in fsp.role_prompt.session_env.items():
         assert fsp.env[k] == v
 
-    # Carbon is eval-only Gemini (no daemon equivalent), separate from daemon argv, sharing exact role prompt.
+    # Carbon is eval-only Gemini (no daemon equivalent), preserving host CLI discovery and workspace settings.
     csp = specs["carbon-high"]
     assert csp.daemon_argv is False
     assert csp.stdin_prefix == b""
-    assert "-m" in csp.argv and "gemini-4-carbon" in csp.argv
-    assert csp.env["GEMINI_CLI_HOME"] == str(tmp_path / "m-carbon-high" / "gemini_home")
+    assert "-m" in csp.argv and "gemini-4-carbon" in csp.argv and "--policy" not in csp.argv
+    assert csp.env.get("GEMINI_CLI_HOME") == os.environ.get("GEMINI_CLI_HOME")
+    assert csp.env["GEMINI_CLI_TRUST_WORKSPACE"] == "true"
     assert Path(csp.env["GEMINI_SYSTEM_MD"]).read_text(encoding="utf-8") == csp.rules
-    g_cfg = json.loads((tmp_path / "m-carbon-high" / "gemini_home" / ".gemini" / "settings.json").read_text("utf-8"))
+    g_cfg = json.loads((tmp_path / "m-carbon-high" / "work" / ".gemini" / "settings.json").read_text("utf-8"))
     assert g_cfg["tools"]["exclude"] == list(GEMINI_EXCLUDED_TOOLS)
-    assert (tmp_path / "m-carbon-high" / "policy.toml").is_file()
+    assert "security" not in g_cfg and g_cfg["mcpServers"] == {}
 
     # Offline prelude + usage-parser check (local stub binary only; zero real model calls).
     cap_dir = tmp_path / "stub_capture"
@@ -715,24 +721,29 @@ def test_offline_proof_asserts_gold_planted_winner_identical_tie_and_208() -> No
         assert arm_parity["has_change_verb"] is True
         assert arm_parity["no_plugin_dir_for_owner"] is True
         assert arm_parity["no_pasted_skill"] is True
+        assert arm_parity["eval_rules_minimal"] is True
         assert arm_parity["capt_hook_packs_empty"] is True
-        assert arm_parity["isolated_xdg_config"] is True
+        assert arm_parity["isolated_daemon_state"] is True
+        assert arm_parity["preserves_cli_config_discovery"] is True
+        assert arm_parity["hooks_ccu_uses_shim"] is True
         assert arm_parity["no_ambient_env"] is True
+        assert arm_parity["session_env_applied"] is True
         if name.startswith("astra"):
             assert arm_parity["daemon_argv"] is True
             assert arm_parity["uses_codex_md"] is True
             assert arm_parity["codex_overrides_match"] is True
-            assert arm_parity["isolated_codex_home"] is True
+            assert arm_parity["codex_home_prepared"] is True
+            assert arm_parity["mcp_servers_match"] is True
         elif name == "fable-high":
             assert arm_parity["daemon_argv"] is True
             assert arm_parity["has_daemon_prelude"] is True
             assert arm_parity["session_settings_match"] is True
-            assert arm_parity["session_env_applied"] is True
+            assert arm_parity["mcp_config_matches"] is True
         elif name == "carbon-high":
             assert arm_parity["daemon_argv"] is False
             assert arm_parity["eval_only_gemini"] is True
-            assert arm_parity["isolated_gemini_home"] is True
-            assert arm_parity["gemini_policy_and_settings"] is True
+            assert arm_parity["gemini_cli_discovery_preserved"] is True
+            assert arm_parity["gemini_workspace_settings"] is True
 
     gvd = rep["graph_vs_wrong_dep"]
     assert gvd["winner"] == "astra-medium"
@@ -916,6 +927,7 @@ def test_pilot_loop_sums_saved_spend_and_stops_at_1250_across_invocations(
         )
 
     monkeypatch.setattr(pilot, "run_trial", offline_run_trial)
+    monkeypatch.setattr(pilot, "preflight_arms", lambda _arms, **_kw: {})
     rc_smoke = pilot.main(
         [
             "--live-paid",

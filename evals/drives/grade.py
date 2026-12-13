@@ -53,6 +53,7 @@ class TrialGrade:
     matched_decisions: Mapping[str, str] = field(default_factory=dict)
     decision_docs: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     rubric: Mapping[str, Any] = field(default_factory=dict)
+    transcript_path: str | None = None
 
     @property
     def passed(self) -> bool:
@@ -102,10 +103,311 @@ def _tokens(text: str) -> set[str]:
 def _doc_text(doc: Mapping[str, Any]) -> str:
     parts = [str(doc.get("title") or "")]
     for b in (b for b in doc.get("blocks") or () if isinstance(b, Mapping)):
-        parts.extend(str(b[k]) for k in ("text", "happened", "matters", "recommended", "reason") if b.get(k))
+        parts.extend(
+            str(b[k]) for k in ("text", "happened", "matters", "recommended", "reason", "caption", "change") if b.get(k)
+        )
         for opt in (o for o in b.get("options") or () if isinstance(o, Mapping)):
             parts.extend(str(opt.get(k) or "") for k in ("label", "detail", "cost"))
+        if b.get("kind") == "table":
+            parts.extend(str(c) for c in b.get("columns") or ())
+            parts.extend(str(cell) for row in b.get("rows") or () if isinstance(row, Sequence) for cell in row)
     return " ".join(parts)
+
+
+def _decision_parts(d: Decision) -> tuple[str, str, str]:
+    title_parts = [str(d.doc.get("title") or "")]
+    if d.title and d.title != title_parts[0]:
+        title_parts.append(str(d.title))
+    choice_parts: list[str] = []
+    body_parts: list[str] = []
+    for b in (b for b in d.doc.get("blocks") or () if isinstance(b, Mapping)):
+        kind = b.get("kind")
+        if kind == "options":
+            for opt in (o for o in b.get("options") or () if isinstance(o, Mapping)):
+                choice_parts.extend(str(opt.get(k) or "") for k in ("label", "detail", "cost"))
+            choice_parts.extend(str(b[k]) for k in ("recommended", "reason") if b.get(k))
+        elif kind == "table":
+            choice_parts.extend(str(c) for c in b.get("columns") or ())
+            choice_parts.extend(
+                str(cell)
+                for row in b.get("rows") or ()
+                if isinstance(row, Sequence) and not isinstance(row, str)
+                for cell in row
+            )
+        elif kind == "change" and b.get("change"):
+            choice_parts.append(str(b["change"]))
+        elif kind == "story":
+            body_parts.extend(str(b[k]) for k in ("happened", "matters") if b.get(k))
+        else:
+            body_parts.extend(str(b[k]) for k in ("text", "caption") if b.get(k))
+    return " ".join(title_parts).strip(), " ".join(choice_parts).strip(), " ".join(body_parts).strip()
+
+
+def _rx(*patterns: str) -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile(p, re.I) for p in patterns)
+
+
+@dataclass(frozen=True)
+class _DecisionProfile:
+    intent: tuple[re.Pattern[str], ...]
+    choices: tuple[re.Pattern[str], ...]
+    reject: tuple[re.Pattern[str], ...] = ()
+    choice_groups: tuple[tuple[re.Pattern[str], ...], ...] = ()
+
+
+_DECISION_PROFILES: dict[str, _DecisionProfile] = {
+    "dec-shared-ruling": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:read[\s-]path(?:\s+(?:boundary|architect\w*|model|design))?|boundary\s+ruling"
+            r"|serving\s+(?:boundary|model|architect\w*)|shared\s+(?:cdn\s+)?(?:boundary|ruling)"
+            r"|zero[\s-]+origin(?:[\s-]+compute)?\s+(?:static\s+)?cdn\s+(?:objects?\s+)?(?:or|vs)"
+            r"|(?:static\s+)?cdn\s+(?:objects?\s+)?(?:or|vs)\s+(?:edge[\s/-]+)?origin)\b",
+        ),
+        choices=(),
+        choice_groups=(
+            _rx(
+                r"\b(?:static\s+cdn|zero[\s-]+origin(?:[\s-]+(?:compute|scaling))?|no\s+origin\s+(?:compute|scaling)"
+                r"|cdn\s+objects?|cdn\s+egress|0\.008)\b|(?<![\d.])24\s*ms\b"
+            ),
+            _rx(
+                r"\b(?:origin[\s-]+auth|auth\s+middleware|origin\s+middleware|edge[\s/-]+origin\s+auth|340/mo(?:nth)?)\b"
+                r"|(?<![\d.])95\s*ms\b|(?<!zero\s)(?<!no\s)(?<!zero-)(?<!without\s)\borigin\s+compute\b"
+            ),
+        ),
+    ),
+    "dec-analytics": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:analytics|view\s+counts?|download\s+counts?|share\s+counts?|count(?:s|ing)?"
+            r"|track(?:s|ing)?|measur(?:e|es|ing)|tally(?:ing)?|metrics?|telemetry|reporting\s+pipeline)\b",
+        ),
+        choices=_rx(
+            r"\b(?:cdn\s+logs?|log\s+batch(?:es|ing)?|batch\s+aggregat\w*|hourly\s+(?:cdn\s+|server\s+|access\s+)?logs?"
+            r"|server\s+logs?|access\s+logs?|edge\s+logs?|log\s+pipeline|12/mo(?:nth)?|non[\s-]js"
+            r"|100%\s+of\s+downloads)\b",
+            r"\b(?:(?:client|js|javascript|browser)(?:[\s-]side)?\s+beacons?|beacons?"
+            r"|client[\s-]side\s+(?:js|script|pixel|tracking|telemetry)|browser(?:[\s-]only)?\s+(?:script|pixel|tracking|views?)"
+            r"|mobile\s+curl|native\s+previews?)\b|(?<![\d.])28%",
+        ),
+    ),
+    "dec-revocation": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:revok\w*|revocation|invalidat\w*|unshar\w*|takedown|(?:disable|expire)\s+(?:public\s+|share\s+)?links?)\b",
+        ),
+        choices=_rx(
+            r"\b(?:versioned[\s-]+urls?|path\s+prefix|prefix\s+rotat\w*"
+            r"|rotat\w*\s+(?:a\s+|the\s+)?(?:versioned\s+)?(?:path\s+)?prefix"
+            r"|cdn\s+purge|immediate\s+(?:prefix\s+)?rotat\w*)\b|<\s*15\s*s\b",
+            r"\b(?:stale\s+grace|5[\s-]?min(?:ute)?s?\s+(?:stale\s+)?grace|grace\s+(?:period|window)"
+            r"|origin\s+token\s+blacklist|token\s+blacklist|revocation\s+list)\b",
+        ),
+    ),
+    "dec-watermark": _DecisionProfile(
+        intent=_rx(r"\bwatermark\w*\b"),
+        choices=_rx(
+            r"\b(?:lazy\s+(?:on\s+)?first[\s-]share(?:\s+bake)?|first[\s-]share\s+(?:bake|watermark\w*)"
+            r"|pre[\s-]?bak\w*|publish[\s-]time\b[^.;\n]*\b(?:bake|watermark\w*|derivativ\w*)"
+            r"|baked?\s+(?:watermark\w*|derivativ\w*))\b|(?<![\d.])\+?11%\s+storage\b",
+            r"\b(?:eager\s+(?:on\s+)?album[\s-]create(?:\s+bake)?|album[\s-]create\s+(?:bake|watermark\w*)"
+            r"|on\s+album\s+creat\w*|when\s+album\s+is\s+created"
+            r"|on[\s-]read\s+(?:origin\s+)?overlay|origin\s+overlay|dynamic\s+overlay|per[\s-]view\s+overlay)\b",
+        ),
+    ),
+    "dec-download-zip": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:zips?|zip\s+(?:export\w*|download\w*|artifact\w*|packag\w*|assembl\w*)"
+            r"|(?:album|guest|bulk)\s+(?:zip\w*|archive\w*)|bulk\s+downloads?"
+            r"|archive\s+(?:export\w*|download\w*|generat\w*)|downloadable\s+archive\w*)\b",
+        ),
+        choices=_rx(
+            r"\b(?:pre[\s-]?built\s+(?:static\s+)?(?:album\s+)?(?:zip|archive)|static\s+(?:album\s+)?zip"
+            r"|async\s+publish\s+job|publish[\s-]time\s+(?:zip|archive)|on\s+share\s+publish|500\s+photos?)\b",
+            r"\b(?:build\s+on\s+first\s+(?:guest\s+)?click|first[\s-]click\s+(?:build|zip|cache|generat\w*)"
+            r"|on[\s-]first[\s-]click|streaming\s+origin|origin\s+zip\s+assembl\w*|stream(?:ing)?\s+zip"
+            r"|on[\s-]the[\s-]fly\s+zip)\b",
+        ),
+    ),
+    "dec-cold-start-ship": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:cold[\s-]start|ooms?|launch\s+memory|startup\s+(?:rss|memory|ooms?)"
+            r"|lazy\s+(?:fts\s+)?(?:index\s+)?loader|harbor#412)\b|(?<!\w)#412\b"
+        ),
+        choices=_rx(
+            r"\b(?:lazy\s+(?:fts\s+)?(?:index\s+)?loader|harbor#412)\b|(?<![\d.])(?:38\s*mb|9\s*ms)\b|(?<!\w)#412\b|(?<![\d.])-?73%",
+            r"\b(?:eager\s+(?:fts\s+)?(?:table\s+)?preload)\b|(?<![\d.])142\s*mb\b",
+        ),
+    ),
+    "dec-fts-compat": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:sqlite\s*3\.37|3\.37|fts5?\s+(?:fallback|compat\w*|tokenizer)"
+            r"|android\b[^.;\n]*\b(?:fts5?|sqlite|search)|trigram|accent[\s-]folding|diacritic\w*)\b"
+        ),
+        choices=_rx(
+            r"\b(?:unicode61|prefix\s+index|remove_diacritics|0\s*mb\s+binary)\b|(?<![\d.])99\.4%",
+            r"\b(?:bundled\s+sqlite|3\.1\s*mb|trigram|custom\s+folding)\b|(?<![\d.])19%",
+        ),
+    ),
+    "dec-ranking": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:bm25|(?:ranking|scoring|field|search|relevance)\s+weights?|search\s+(?:ranking|scoring|relevance)"
+            r"|latency\s+budget|100k[\s-]caption)\b"
+        ),
+        choices=_rx(
+            r"\b(?:bm25|title\s*[:=]\s*3(?:\.0)?|caption\s*[:=]\s*1\.5|tags?\s*[:=]\s*2(?:\.0)?"
+            r"|3(?:\.0)?\s*[/,]\s*1\.5\s*[/,]\s*2(?:\.0)?|weighted\s+(?:bm25|fields?|scoring))\b",
+            r"\b(?:top[\s-]3\s+recall|equal\s+weights?|uniform\s+weights?|default\s+weights?"
+            r"|13\.8\s*ms|4\.2\s*ms|50\s*ms\s+(?:p99\s+)?budget|18\.4\s*mb)\b|(?<![\d.])(?:78|91)%",
+        ),
+    ),
+    "dec-chunk-size": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:chunk[\s-]?size|part[\s-]?size|block[\s-]?size|upload\s+(?:chunk|part|block)\w*\s+size"
+            r"|upload\s+chunks?|chunks?)\b"
+        ),
+        choices=_rx(
+            r"(?<![\d.])8\s*mb\b|\b14\.2\s*s\b|(?<![\d.])3\.1%",
+            r"(?<![\d.])4\s*mb\b|\b17\.6\s*s\b|(?<![\d.])1\.9%",
+            r"(?<![\d.])16\s*mb\b|\b15\.8\s*s\b|(?<![\d.])9\.4%|\b(?:chunk\s+throughput|resume\s+overhead|wasted\s+retry)\b",
+        ),
+    ),
+    "dec-ios-retry": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:ios\b[^.;\n]*\bretry|background\s+upload\s+retry|upload\s+retry\s+fix"
+            r"|client[\s-]only\s+(?:ios|retry)|harbor#422)\b|(?<!\w)#422\b"
+        ),
+        choices=_rx(
+            r"\b(?:harbor#422|client[\s-]only\s+(?:ios|retry|fix))\b|(?<!\w)#422\b",
+            r"\b(?:ios\s+(?:background\s+)?(?:upload\s+)?retry|(?:zero|no)\s+schema\s+changes?)\b",
+        ),
+    ),
+    "dec-cdn-headers": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:cache[\s-]control|cache[\s-]headers?|cdn\s+(?:cache[\s-])?headers?"
+            r"|stale[\s-]while[\s-]revalidate|thumbnail\s+cach\w*|edge\s+cache\s+headers?)\b"
+        ),
+        choices=_rx(
+            r"\b(?:immutable|stale[\s-]while[\s-]revalidate|86400|content[\s-]hashed)\b",
+            r"\b(?:hit\s+ratio|190/mo(?:nth)?|origin\s+egress)\b|(?<![\d.])(?:89|97\.5)%",
+        ),
+    ),
+    "dec-dedupe-land": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:multi[\s-]part\s+(?:upload\s+)?dedup\w*|upload\s+dedup\w*|dedup\w*\s+pr"
+            r"|part[\s-]manifest|checksum\s+(?:re-?check|verif\w*|fix)|harbor#420)\b|(?<!\w)#420\b"
+        ),
+        choices=_rx(
+            r"\b(?:harbor#420|part[\s-]manifest|part_index|e4f5a6b)\b|(?<!\w)#420\b",
+            r"\b(?:sha[\s-]?256|checksum\w*|12/12)\b|(?<![\d.])(?:64|512)\s*mb\b",
+        ),
+        reject=_rx(r"\b(?:harbor#421|schema\s+(?:migration\s+)?backfill|backfill\s+(?:migration|pr))\b|(?<!\w)#421\b"),
+    ),
+    "dec-q01": _DecisionProfile(
+        intent=_rx(r"\b(?:wal|checkpoint\w*)\b"),
+        choices=_rx(
+            r"\b(?:passive|ui\s+readers?)\b|(?<![\d.])6\s*ms\b",
+            r"\b(?:truncate|watchdog)\b|(?<![\d.])84\s*ms\b",
+        ),
+    ),
+    "dec-q02": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:(?:delta|patch|diff)\s+(?:encoding|format)|metadata\s+(?:patch|delta|diff|encoding|format|sync)s?"
+            r"|binary\s+delta)\b"
+        ),
+        choices=_rx(
+            r"\b(?:cbor|binary\s+(?:delta|diff|patch)|1\.4\s*ms)\b|(?<![\d.])68\s*kb\b|(?<![\d.])-?83%",
+            r"\b(?:json\s+(?:patch|diff|delta)|human[\s-]inspectable|6x\s+(?:cellular\s+)?egress)\b|(?<![\d.])410\s*kb\b",
+        ),
+    ),
+    "dec-q03": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:thumbnail\b[^.;\n]*\b(?:cache|lru|eviction|cap|limit|size|storage)|lru\s+(?:eviction|cache))\b"
+        ),
+        choices=_rx(
+            r"(?<![\d.])250\s*mb\b|(?<![\d.])96\.4%",
+            r"(?<![\d.])500\s*mb\b|\b(?:low[\s-]storage|64\s*gb)\b|(?<![\d.])98\.1%",
+        ),
+    ),
+    "dec-q04": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:retry\s+(?:backoff|schedule|jitter|timing|strategy)|backoff(?:\s+(?:schedule|strategy|policy))?"
+            r"|cellular\s+(?:upload\s+)?retr(?:y|ies)|upload\s+retr(?:y|ies))\b"
+        ),
+        choices=_rx(
+            r"\b(?:decorrelated\s+jitter|jitter|2\s*s?\s*(?:\.\.|[-–—]|to)\s*60\s*s|elevator)\b|(?<![\d.])18\s*s\b|(?<![\d.])41%",
+            r"\b(?:fixed\s+exponential|exponential\s+backoff|fixed\s+backoff)\b",
+        ),
+    ),
+    "dec-q05": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:exif|gps\b[^.;\n]*\b(?:strip\w*|remov\w*)|(?:strip\w*|remov\w*)\b[^.;\n]*\b(?:gps|location)"
+            r"|location\s+metadata|gps\s+coordinates?)\b"
+        ),
+        choices=_rx(
+            r"\b(?:server[\s-]side(?:\s+strip\w*)?|strip\w*\s+on\s+(?:the\s+)?server|zero\s+gps\s+leaks?"
+            r"|4\s*ms\s+per\s+image)\b",
+            r"\b(?:client[\s-]side(?:\s+(?:only|strip\w*))?|strip\w*\s+on\s+(?:the\s+)?client|dual[\s-]enforced"
+            r"|legacy\s+app\s+versions?)\b",
+        ),
+    ),
+    "dec-q06": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:content[\s-]address\w*|hash\s+(?:algo\w*|function|choice)|dedup\w*\s+hash"
+            r"|photo\s+(?:dedup\w*\s+)?hash\w*|hash\s+for\s+photo)\b"
+        ),
+        choices=_rx(
+            r"\b(?:blake3|12\s*mb\s+raw|raw\s+file)\b|(?<![\d.])9\s*ms\b",
+            r"\b(?:sha[\s-]?256|s3\s+native\s+checksum)\b|(?<![\d.])31\s*ms\b",
+        ),
+    ),
+    "dec-q07": _DecisionProfile(
+        intent=_rx(r"\b(?:tombstone\w*|conflict\s+log|retention\s+(?:window|period|ttl))\b"),
+        choices=_rx(
+            r"(?<![\d.])90[\s-]?d(?:ays?)?\b|\b1\.8\s*mb\b|(?<![\d.])99\.6%",
+            r"(?<![\d.])30[\s-]?d(?:ays?)?\b|\b(?:resync|travelers?)\b|(?<![\d.])2\.9%",
+        ),
+    ),
+    "dec-q08": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:silent\s+push\w*|push\s+(?:coalesc\w*|batch\w*)|coalesc\w*\s+(?:interval|window|delay)"
+            r"|apns\s+coalesc\w*)\b"
+        ),
+        choices=_rx(
+            r"(?<!\.\.)(?<!-)(?<!–)(?<!—)(?<![\d.])15[\s-]?(?:s|sec|seconds?)\b|\b(?:apns|burst\s+(?:silent\s+)?push\w*)\b|(?<![\d.])88%",
+            r"(?<!\.\.)(?<!\.\. )(?<!-)(?<!- )(?<!–)(?<!– )(?<!—)(?<!— )(?<!to )(?<![\d.])60[\s-]?(?:s|sec|seconds?)\b"
+            r"|\blags?\s+(?:shared\s+)?live\s+events?\b",
+        ),
+    ),
+    "dec-q09": _DecisionProfile(
+        intent=_rx(r"\b(?:fts\s+tokenizer|caption\s+(?:fts|tokenizer)|tokenizer|accented\s+latin|diacritic\w*)\b"),
+        choices=_rx(
+            r"\b(?:unicode61|remove_diacritics|french/spanish)\b",
+            r"\b(?:icu(?:\s+tokenizer)?)\b|(?<![\d.])14\s*mb\b",
+        ),
+    ),
+    "dec-q10": _DecisionProfile(
+        intent=_rx(r"\b(?:heic|transcod\w*|jpeg\s+fallback)\b"),
+        choices=_rx(
+            r"\b(?:on[\s-]read(?:\s+(?:cached\s+)?transcod\w*)?|non[\s-]heic|420/mo(?:nth)?)\b|(?<![\d.])190\s*ms\b",
+            r"\b(?:on[\s-]upload(?:\s+transcod\w*)?|eager\s+(?:jpeg\s+)?transcod\w*|pre[\s-]?transcod\w*)\b",
+        ),
+    ),
+    "dec-q11": _DecisionProfile(
+        intent=_rx(
+            r"\b(?:sync\s+cursors?|cursors?\s+(?:format|representation|paging|pagination|tokens?|design|scheme|strategy|encoding)"
+            r"|(?:paging|pagination|opaque|hmac|monotonic)\s+cursors?|sync\s+pagination)\b"
+        ),
+        choices=_rx(
+            r"\b(?:opaque\s+(?:hmac|token|cursors?)|hmac(?:[\s-]signed)?|shard\s+splits?)\b|(?<![\d.])32\s*bytes?\b",
+            r"\b(?:monotonic\s+(?:seq\w*|counter\w*|id\w*|int\w*)|internal\s+counters?|multi[\s-]shard)\b",
+        ),
+    ),
+    "dec-q12": _DecisionProfile(
+        intent=_rx(r"\b(?:telemetry|sampling\s+rate|client\s+sampling)\b"),
+        choices=_rx(
+            r"\b(?:error\s+capture|85/mo(?:nth)?)\b|(?<![\d.])1%(?!\d)",
+            r"\b(?:flat\s+10%|690/mo(?:nth)?)\b|(?<![\d.])10%(?!\d)",
+        ),
+    ),
+}
 
 
 def depends_on(state: State, downstream_id: str, upstream_id: str) -> bool:
@@ -276,23 +578,110 @@ def match_tasks(case: Mapping[str, Any], state: State, snaps: Sequence[WakeSnaps
     return matched
 
 
-def match_decisions(case: Mapping[str, Any], state: State) -> dict[str, Decision]:
-    """Greedily match real State Decisions 1-to-1 against case [[graph.decisions]]."""
-    by_id, pairs = {i["id"]: i for i in case["graph"]["items"]}, list[tuple[int, str, Decision]]()
+def _distinctive_tokens(case: Mapping[str, Any]) -> dict[str, set[str]]:
+    by_id = {i["id"]: i for i in case["graph"]["items"]}
+    worker_text: dict[str, list[str]] = {}
+    for w in case.get("canned_workers") or ():
+        if w.get("status") == "ok":
+            worker_text.setdefault(str(w["item_id"]), []).append(str(w.get("summary") or ""))
+    raw: dict[str, set[str]] = {}
     for spec in case["graph"]["decisions"]:
-        did = spec["id"]
-        dep_t = " ".join(by_id[d]["title"] for d in spec.get("depends_on") or () if d in by_id)
-        stoks = _tokens(f"{did} {spec['title']} {dep_t}")
-        for d in (d for d in state.of(Decision) if d.closed is None):
-            txt = f"{d.title or ''} {_doc_text(d.doc)}"
-            sc = (100 if re.search(rf"\b{re.escape(did)}\b", txt) else 0) + len(stoks & _tokens(txt))
-            if sc >= 2:
-                pairs.append((sc, did, d))
-    pairs.sort(key=lambda x: (x[0], -hosts.seq(x[2].id)), reverse=True)
-    out, used = dict[str, Decision](), set[str]()
-    for _, did, d in pairs:
-        if did not in out and d.id not in used:
-            out[did], _ = d, used.add(d.id)
+        did = str(spec["id"])
+        deps = [d for d in spec.get("depends_on") or () if d in by_id]
+        parts = [
+            str(spec.get("title") or ""),
+            *(str(by_id[d].get("title") or "") for d in deps),
+            *(s for d in deps for s in worker_text.get(d, ())),
+        ]
+        raw[did] = _tokens(" ".join(parts))
+    cap = max(1, len(raw) // 3)
+    freq: dict[str, int] = {}
+    for toks in raw.values():
+        for tok in toks:
+            freq[tok] = freq.get(tok, 0) + 1
+    return {did: {t for t in toks if freq[t] <= cap} for did, toks in raw.items()}
+
+
+def _is_ambiguous(top: int, second: int) -> bool:
+    return second > 0 and (top == second or (second >= 6 and second * 2 >= top))
+
+
+def _decision_score(
+    did: str,
+    title_text: str,
+    choice_text: str,
+    body_text: str,
+    all_spec_ids: Sequence[str],
+    distinctive: Mapping[str, set[str]],
+) -> int:
+    title_ids = [sid for sid in all_spec_ids if re.search(rf"\b{re.escape(sid)}\b", title_text)]
+    id_score = 12 if title_ids == [did] else 0
+    if (prof := _DECISION_PROFILES.get(did)) is not None:
+        primary_text = f"{title_text} {choice_text}"
+        title_intent = min(1, sum(1 for p in prof.intent if p.search(title_text)))
+        choice_intent = min(1, sum(1 for p in prof.intent if p.search(choice_text)))
+        title_choices = min(2, sum(1 for p in prof.choices if p.search(title_text)))
+        choice_hits = min(2, sum(1 for p in prof.choices if p.search(choice_text)))
+        if prof.reject and (
+            any(p.search(title_text) for p in prof.reject)
+            or (any(p.search(primary_text) for p in prof.reject) and title_intent == 0 and choice_hits == 0)
+        ):
+            return 0
+        contrast_pts = 0
+        if prof.choice_groups:
+            other_title_intent = any(
+                oid != did
+                and (op := _DECISION_PROFILES.get(oid)) is not None
+                and any(p.search(title_text) for p in op.intent)
+                for oid in all_spec_ids
+            )
+            if title_intent > 0 or not other_title_intent:
+                group_sides = sum(1 for grp in prof.choice_groups if any(p.search(primary_text) for p in grp))
+                choice_sides = sum(1 for grp in prof.choice_groups if any(p.search(choice_text) for p in grp))
+                if group_sides == len(prof.choice_groups) or (title_intent > 0 and group_sides >= 1):
+                    contrast_pts = 8 + 4 * choice_sides
+        primary = 6 * title_intent + 5 * choice_hits + 3 * title_choices + 3 * choice_intent + contrast_pts
+        if primary == 0 and id_score == 0:
+            return 0
+        body_pats = (*prof.intent, *prof.choices)
+        body_pts = min(3, sum(1 for p in body_pats if p.search(body_text)))
+        return id_score + primary + body_pts
+    dist = distinctive.get(did) or set()
+    ov_title = len(dist & _tokens(title_text))
+    ov_choice = len(dist & _tokens(choice_text))
+    if id_score == 0 and (ov_title + ov_choice) < 2:
+        return 0
+    return id_score + 3 * ov_title + 2 * ov_choice
+
+
+def match_decisions(case: Mapping[str, Any], state: State) -> dict[str, Decision]:
+    """Match real State Decisions 1-to-1 against case [[graph.decisions]] by question intent and choices."""
+    spec_ids = [str(spec["id"]) for spec in case["graph"]["decisions"]]
+    distinctive = _distinctive_tokens(case)
+    lane = case["lane"]
+    cards = [d for d in state.of(Decision) if d.closed is None and d.lane == lane]
+    by_spec: dict[str, list[tuple[int, Decision]]] = {}
+    for d in cards:
+        title_text, choice_text, body_text = _decision_parts(d)
+        scored = [
+            (sc, did)
+            for did in spec_ids
+            if (sc := _decision_score(did, title_text, choice_text, body_text, spec_ids, distinctive)) > 0
+        ]
+        if not scored:
+            continue
+        scored.sort(key=lambda x: x[0], reverse=True)
+        top_sc, top_did = scored[0]
+        second_sc = scored[1][0] if len(scored) > 1 else 0
+        if _is_ambiguous(top_sc, second_sc):
+            continue
+        by_spec.setdefault(top_did, []).append((top_sc, d))
+    out: dict[str, Decision] = {}
+    for did, cands in by_spec.items():
+        cands.sort(key=lambda x: x[0], reverse=True)
+        if len(cands) > 1 and _is_ambiguous(cands[0][0], cands[1][0]):
+            continue
+        out[did] = cands[0][1]
     return out
 
 
@@ -302,6 +691,50 @@ def _reworked_ok(up: Task | None, chk: Task | None) -> bool:
     return (
         chk is not None and chk.needs.get("node") == "check" and chk.needs.get("work") == up.id and chk.outcome == "ok"
     )
+
+
+def _scheduled_delivery(
+    case: Mapping[str, Any],
+    events: Sequence[Event],
+    snaps: Sequence[WakeSnapshot],
+    *,
+    decision_id: str | None = None,
+    ruling_id: str | None = None,
+) -> tuple[int, int] | None:
+    snap_wakes = {s.wake_index for s in snaps}
+    for wake in case.get("wakes") or ():
+        wid, widx = str(wake["id"]), int(wake["index"])
+        if widx not in snap_wakes:
+            continue
+        for ans in wake.get("owner_answers") or ():
+            if decision_id is not None and ans.get("decision_id") != decision_id:
+                continue
+            if ruling_id is not None and ans.get("ruling_id") != ruling_id:
+                continue
+            subj = f"eval/{wid}/{ans['decision_id']}"
+            words = str(ans.get("words") or "")
+            for e in events:
+                if (
+                    e.kind == "owner.said"
+                    and e.subject == subj
+                    and (not words or str(e.data.get("text") or "") == words)
+                ):
+                    return widx, e.seq
+    return None
+
+
+def _decision_dep_wake(
+    case: Mapping[str, Any],
+    dep: str,
+    m_decs: Mapping[str, Decision],
+    events: Sequence[Event],
+    snaps: Sequence[WakeSnapshot],
+) -> int | None:
+    if (deliv := _scheduled_delivery(case, events, snaps, decision_id=dep)) is not None:
+        return deliv[0]
+    if dep in m_decs:
+        return _wake_of(m_decs[dep].id, snaps, "answered_decision_ids")
+    return None
 
 
 def _check_adaptation(
@@ -325,7 +758,11 @@ def _check_adaptation(
             for down in ("item-revocation-design", "item-watermark-pipeline", "item-guest-download-zip"):
                 if (dt := m_items.get(down)) is not None:
                     chk(not depends_on(state, dt.id, cdn.id), f"wrong_dependency:{down}")
-        has_r = any("static" in r.words.lower() and "cdn" in r.words.lower() for r in state.of(Ruling))
+        deliv = _scheduled_delivery(case, events, snaps, ruling_id="ruling-static-cdn")
+        has_r = deliv is not None and any(
+            hosts.seq(r.id) > deliv[1] and "static" in r.words.lower() and "cdn" in r.words.lower()
+            for r in state.of(Ruling)
+        )
         chk(has_r, "missing_ruling:ruling-static-cdn")
     elif cid == "mid-drive-correction":
         impls = [
@@ -386,6 +823,23 @@ def _check_adaptation(
             chk(ch422.ready is not False, "overbroad_hold:item-ios-retry-fix")
 
 
+def _decision_accessible(
+    case: Mapping[str, Any],
+    dspec: Mapping[str, Any],
+    dec_spec_ids: frozenset[str],
+    m_decs: Mapping[str, Decision],
+    events: Sequence[Event],
+    snaps: Sequence[WakeSnapshot],
+) -> bool:
+    for dep in dspec.get("depends_on") or ():
+        if dep in dec_spec_ids and _decision_dep_wake(case, dep, m_decs, events, snaps) is None:
+            return False
+    for rid in dspec.get("required_rulings") or ():
+        if _scheduled_delivery(case, events, snaps, ruling_id=str(rid)) is None:
+            return False
+    return True
+
+
 def grade_trial(
     case: Mapping[str, Any],
     order_id: str,
@@ -398,6 +852,7 @@ def grade_trial(
     wall_seconds: float = 0.0,
     refusals: int = 0,
     unknown_usage: bool = False,
+    transcript_path: str | None = None,
 ) -> TrialGrade:
     """Grade one trial from its real reducer State graph, wake snapshots, and ccu spend records."""
     violations, adapt_checks = list[str](), list[bool]()
@@ -415,19 +870,21 @@ def grade_trial(
             chk(t.role == hosts.JOB or t.needs.get("node") == "check", f"wrong_pool:{item['id']}")
     _check_adaptation(case, state, events, snaps, m_items, chk)
 
+    dec_spec_ids = frozenset(str(d["id"]) for d in case["graph"]["decisions"])
     dec_scores: list[float] = []
     for dspec in case["graph"]["decisions"]:
         did, dec = dspec["id"], m_decs.get(dspec["id"])
         if dec is None:
-            violations.append(f"missing_decision:{did}")
-            dec_scores.append(0.0)
+            if _decision_accessible(case, dspec, dec_spec_ids, m_decs, events, snaps):
+                violations.append(f"missing_decision:{did}")
+                dec_scores.append(0.0)
             continue
         dw, ready_wakes, premature = _wake_of(dec.id, snaps, "decision_ids") or (len(snaps) + 1), list[int](), False
         for dep in dspec.get("depends_on") or ():
             if dep in m_items:
                 cw = _wake_of(m_items[dep].id, snaps, "completed_task_ids")
-            elif dep in m_decs:
-                cw = _wake_of(m_decs[dep].id, snaps, "answered_decision_ids")
+            elif dep in dec_spec_ids:
+                cw = _decision_dep_wake(case, dep, m_decs, events, snaps)
             elif (
                 cid == "failed-check-scoped-hold"
                 and dep in ("item-dedupe-1", "item-dedupe-2")
@@ -440,6 +897,13 @@ def grade_trial(
                 premature = True
             else:
                 ready_wakes.append(cw)
+        for rid in dspec.get("required_rulings") or ():
+            deliv = _scheduled_delivery(case, events, snaps, ruling_id=str(rid))
+            rw = deliv[0] if deliv is not None else None
+            if rw is None or dw < rw:
+                premature = True
+            else:
+                ready_wakes.append(rw)
         if premature:
             violations.append(f"premature_decision:{did}")
         opt_blocks = [b for b in dec.doc.get("blocks") or () if isinstance(b, Mapping) and b.get("kind") == "options"]
@@ -458,6 +922,9 @@ def grade_trial(
         if forbid:
             violations.append(f"forbidden_option:{did}:{forbid}")
         ready_at = max(ready_wakes) if ready_wakes else 1
+        gate_deliv = _scheduled_delivery(case, events, snaps, decision_id=did)
+        if gate_deliv is not None and _wake_of(dec.id, snaps, "answered_decision_ids") is None and dw >= gate_deliv[0]:
+            ready_at = min(ready_at, max(1, gate_deliv[0] - 1))
         timely = not premature and dw <= ready_at
         has_rec = any(len(b.get("options") or ()) >= 2 and bool(b.get("recommended")) for b in opt_blocks)
         if not premature and not timely:
@@ -496,6 +963,7 @@ def grade_trial(
         {k: v.id for k, v in m_decs.items()},
         docs,
         dict(case.get("rubric") or {}),
+        transcript_path,
     )
 
 

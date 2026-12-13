@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from cc_unichat import changes, hosts, reduce, run, spend
+from cc_unichat import changes, hosts, reduce, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Executor, Outcome
 from cc_unichat.log import Log
@@ -32,7 +32,23 @@ from evals.drives.grade import (
     match_decisions,
     match_tasks,
 )
-from evals.drives.launch import ARMS, Arm, LaunchSpec, TurnUsage, build_ccu_shim, prepare_launch, run_arm_turn
+from evals.drives.launch import (
+    ARMS,
+    EVAL_RULES,
+    Arm,
+    LaunchSpec,
+    TurnUsage,
+    build_ccu_shim,
+    gemini_mcp_servers,
+    isolated_prompt,
+    preflight_arm_async,
+    preflight_arms,
+    prepare_launch,
+    prepare_launch_async,
+    run_arm_turn,
+    verify_launch_ready,
+)
+from evals.drives.transcript import TrialRecorder, checkpoint_db, default_trials_dir, extract_secret_values
 from evals.run import GEMINI_EXCLUDED_TOOLS
 
 DEFAULT_CEILING = 1250.0
@@ -102,10 +118,16 @@ def append_trial(path: Path, grade: TrialGrade) -> None:
             rf.seek(-1, os.SEEK_END)
             need_nl = rf.read(1) != b"\n"
     line = ("\n" if need_nl else "") + json.dumps(asdict(grade)) + "\n"
-    with path.open("a", encoding="utf-8") as f:
-        f.write(line)
-        f.flush()
-        os.fsync(f.fileno())
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        fh = os.fdopen(fd, "a", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 class PilotBudget:
@@ -422,42 +444,92 @@ async def _run_trial_async(
     budget: PilotBudget | None = None,
     allow_paid: bool = False,
     require_tokens: bool = True,
+    log_dir: Path | None = None,
 ) -> TrialGrade:
     order = next(o for o in case["completion_orders"] if o["id"] == order_id)
+    if turn_fn is None:
+        if not allow_paid:
+            raise RuntimeError("paid live model launches are disabled (pass allow_paid=True only when authorized)")
+        await preflight_arm_async(
+            arm,
+            run_id=f"preflight-{case['id']}-{order_id}-{arm.name}-r{repeat}",
+            live_services=True,
+        )
     wakes, lane_id = list(case["wakes"]), str(case["lane"])
     cur_at, refusals, total_wall, unknown = [float(wakes[0]["at"])], 0, 0.0, False
     pending_owner, snaps = dict[str, Mapping[str, Any]](), list[WakeSnapshot]()
+    effective_log_dir = log_dir if log_dir is not None else (default_trials_dir() if allow_paid else None)
+    recorder = TrialRecorder(
+        case=case,
+        order_id=order_id,
+        repeat=repeat,
+        arm_name=arm.name,
+        arm_cli=arm.cli,
+        arm_model=arm.model,
+        arm_effort=arm.effort,
+        log_dir=effective_log_dir,
+    )
+    transcript_path: Path | None = None
+    final_state, final_events = State(), list[Any]()
 
-    with tempfile.TemporaryDirectory(prefix=f"ccu-drive-{case['id']}-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="ccu-ev-") as tmp:
         tmp_dir, home = Path(tmp), Path(tmp) / "cc-unichat"
-        home.mkdir(parents=True, exist_ok=True)
+        os.chmod(tmp_dir, 0o700)
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(home, 0o700)
         with (
             patch("cc_unichat.run.HOME", home),
             patch("cc_unichat.effects.HOME", home),
             patch.dict(changes.REPOS, {}, clear=True),
         ):
-            daemon = Daemon(Log(home / "log.db"), _offline_executors(lane_id, pending_owner), now=lambda: cur_at[0])
-            ceil, caps0 = (budget.ceiling if budget else DEFAULT_CEILING), wakes[0]["caps"]
-            cfg = {"ceilings": {"0": ceil, "1": ceil, "2": ceil}, "meta": 1.0, "zone": "America/Los_Angeles"}
-            daemon.submit(
-                "budget.configured", spend.BUDGET, cfg | {"caps": int(caps0["agents"]), "job_caps": int(caps0["jobs"])}
-            )
-            daemon.submit("lane.configured", lane_id, {"brief": case["initial_brief"]})
-            await _drain(daemon)
-
-            orig = daemon.answer
-
-            def counted(req: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
-                nonlocal refusals
-                rep = orig(req, local=local)
-                refusals += int("refused" in rep)
-                return rep
-
-            daemon.answer = counted  # type: ignore[method-assign]
-            server = await daemon.listen(home / "ccu.sock") if turn_fn is None else None
+            daemon: Daemon | None = None
+            server: asyncio.Server | None = None
+            trial_status = "completed"
+            trial_error: BaseException | None = None
+            active_wake: dict[str, Any] = {"wake_index": 0, "wake_id": ""}
+            any_turn_failed = False
             try:
+                daemon = Daemon(Log(home / "log.db"), _offline_executors(lane_id, pending_owner), now=lambda: cur_at[0])
+                ceil, caps0 = (budget.ceiling if budget else DEFAULT_CEILING), wakes[0]["caps"]
+                cfg = {"ceilings": {"0": ceil, "1": ceil, "2": ceil}, "meta": 1.0, "zone": "America/Los_Angeles"}
+                daemon.submit(
+                    "budget.configured",
+                    spend.BUDGET,
+                    cfg | {"caps": int(caps0["agents"]), "job_caps": int(caps0["jobs"])},
+                )
+                daemon.submit("lane.configured", lane_id, {"brief": case["initial_brief"]})
+                await _drain(daemon)
+
+                orig_answer = daemon.answer
+                orig_respond = daemon.respond
+
+                async def tracked_respond(req: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
+                    nonlocal refusals
+                    wall_at, mono_at = time.time(), time.monotonic()
+                    rep = await orig_respond(req, local=local)
+                    refusals += int("refused" in rep)
+                    recorder.record_command(
+                        source="socket",
+                        wake_index=int(active_wake["wake_index"]),
+                        wake_id=str(active_wake["wake_id"]),
+                        at=cur_at[0],
+                        wall_at=wall_at,
+                        mono_at=mono_at,
+                        kind=str(req.get("kind") or ""),
+                        subject=str(req.get("subject") or ""),
+                        arguments=dict(req.get("data") or {}),
+                        response=dict(rep),
+                    )
+                    return rep
+
+                if turn_fn is None:
+                    daemon.respond = tracked_respond  # type: ignore[method-assign]
+                    server = await daemon.listen(home / "ccu.sock")
+
                 for wake in wakes:
                     wid, widx = str(wake["id"]), int(wake["index"])
+                    active_wake["wake_index"], active_wake["wake_id"] = widx, wid
+                    wake_entry = recorder.start_wake(wake)
                     _advance_clock(daemon, cur_at, float(wake["at"]))
                     if widx > 1:
                         await _deliver_wave(daemon, case, order, wid, snaps)
@@ -482,31 +554,78 @@ async def _run_trial_async(
                         owner_rid, owner_data = ln.run, pending_owner.pop(ln.run)
                         if budget is not None:
                             budget.check_before_launch()
-                        payload = json.loads(run.prompt(daemon.state, owner_data)) | {"now": wake["now"]}
+                        payload = json.loads(isolated_prompt(daemon.state, owner_data, tmp_dir)) | {"now": wake["now"]}
                         pbytes = json.dumps(payload, default=sorted).encode("utf-8")
 
                         def rpc_call(kind: str, sub: str, data: Mapping[str, Any] = ()) -> dict[str, Any]:
-                            return daemon.answer(
-                                {"kind": kind, "subject": sub, "data": {"run": owner_rid, **dict(data)}}, local=True
+                            nonlocal refusals
+                            wall_at, mono_at = time.time(), time.monotonic()
+                            req_data = {"run": owner_rid, **dict(data)}
+                            rep = orig_answer({"kind": kind, "subject": sub, "data": req_data}, local=True)
+                            refusals += int("refused" in rep)
+                            recorder.record_command(
+                                source="rpc",
+                                wake_index=widx,
+                                wake_id=wid,
+                                at=cur_at[0],
+                                wall_at=wall_at,
+                                mono_at=mono_at,
+                                kind=kind,
+                                subject=sub,
+                                arguments=req_data,
+                                response=dict(rep),
                             )
+                            return rep
 
+                        turn_started_wall = time.time()
                         if turn_fn is not None:
                             u = turn_fn(wake, payload, rpc_call)
                         else:
-                            spec = prepare_launch(
-                                arm, meta_dir=tmp_dir / f"meta-w{widx}", xdg_state_home=tmp_dir, run_id=owner_rid
+                            meta_dir = tmp_dir / f"meta-w{widx}"
+                            cmd_log = meta_dir / "ccu-cli.jsonl"
+                            work_dir = tmp_dir / "work"
+                            spec = await prepare_launch_async(
+                                arm,
+                                meta_dir=meta_dir,
+                                xdg_state_home=tmp_dir,
+                                run_id=owner_rid,
+                                work_dir=work_dir,
+                                live_services=True,
+                                cmd_log=cmd_log,
                             )
+                            recorder.add_secrets(extract_secret_values(spec.env))
+                            recorder.register_cli_log(widx, wid, cur_at[0], cmd_log)
+                            await asyncio.to_thread(verify_launch_ready, spec)
                             stream = home / "runs" / f"{owner_rid}.jsonl"
+                            recorder.register_stream(widx, owner_rid, stream)
                             u = await asyncio.to_thread(
                                 run_arm_turn,
                                 spec,
                                 pbytes,
-                                work_dir=tmp_dir / "work",
+                                work_dir=work_dir,
                                 stream_path=stream,
                                 allow_paid=allow_paid,
                             )
+                        turn_finished_wall = time.time()
 
                         total_wall += u.wall_seconds
+                        any_turn_failed = any_turn_failed or (u.outcome != "ok")
+                        recorder.record_turn(
+                            wake_entry,
+                            run_id=owner_rid,
+                            outcome=u.outcome,
+                            result=u.result,
+                            wall_seconds=u.wall_seconds,
+                            started_wall=turn_started_wall,
+                            finished_wall=turn_finished_wall,
+                            unknown_usage=False,
+                            exit_code=u.exit_code,
+                            diagnostics=u.diagnostics,
+                            tokens=u.tokens,
+                            dollars=u.dollars,
+                            model=u.model,
+                            session=u.session,
+                        )
                         try:
                             if budget is not None:
                                 rkey = f"{case['id']}-{order_id}-{arm.name}-r{repeat}-{owner_rid}"
@@ -515,13 +634,21 @@ async def _run_trial_async(
                                 _check_usage(owner_rid, u, require_tokens=require_tokens)
                         except UnknownUsageError:
                             unknown = True
+                            if wake_entry["coordinator_turn"] is not None:
+                                wake_entry["coordinator_turn"]["unknown_usage"] = True
                             daemon.submit(
                                 "run.ended",
                                 owner_rid,
-                                {"outcome": "failed", "result": "unknown usage", "dollars": 0.0, "tokens": {}},
+                                {
+                                    "outcome": "failed",
+                                    "result": u.result or "unknown usage",
+                                    "dollars": 0.0,
+                                    "tokens": {},
+                                },
                             )
                             await _drain(daemon)
                             snaps.append(_snapshot(daemon.state, wake))
+                            recorder.finish_wake(wake_entry)
                             break
                         end = {
                             "outcome": u.outcome,
@@ -535,18 +662,50 @@ async def _run_trial_async(
                     if widx == 1:
                         await _deliver_wave(daemon, case, order, wid, snaps)
                     snaps.append(_snapshot(daemon.state, wake))
+                    recorder.finish_wake(wake_entry)
+            except BaseException as exc:
+                trial_error = exc
+                trial_status = "interrupted" if isinstance(exc, KeyboardInterrupt | asyncio.CancelledError) else "error"
+                raise
             finally:
                 if server is not None:
                     server.close()
                     await server.wait_closed()
-                if daemon.timer:
-                    daemon.timer.cancel()
-                for t in list(daemon.running):
-                    t.cancel()
-                if daemon.running:
-                    await asyncio.gather(*list(daemon.running), return_exceptions=True)
-                final_state, final_events = daemon.state, daemon.log.events()
-                daemon.log.db.close()
+                if daemon is not None:
+                    if daemon.timer:
+                        daemon.timer.cancel()
+                    for t in list(daemon.running):
+                        t.cancel()
+                    if daemon.running:
+                        await asyncio.gather(*list(daemon.running), return_exceptions=True)
+                    final_state, final_events = daemon.state, daemon.log.events()
+                    checkpoint_db(daemon.log.db)
+                    daemon.log.db.close()
+                final_status = (
+                    trial_status
+                    if trial_error is not None
+                    else "unknown_usage"
+                    if unknown
+                    else "failed"
+                    if any_turn_failed
+                    else "completed"
+                )
+                try:
+                    transcript_path = recorder.persist(
+                        final_state,
+                        final_events,
+                        db_path=home / "log.db",
+                        status=final_status,
+                        error=trial_error,
+                        unknown_usage=unknown,
+                        model_wall_seconds=total_wall,
+                    )
+                except Exception as save_exc:
+                    if trial_error is None:
+                        raise
+                    trial_error.add_note(f"transcript_persist_error: {type(save_exc).__name__}: {save_exc}")
+                if trial_error is not None and transcript_path is not None:
+                    trial_error.add_note(f"transcript_path: {transcript_path}")
 
     return grade_trial(
         case,
@@ -559,6 +718,7 @@ async def _run_trial_async(
         wall_seconds=total_wall,
         refusals=refusals,
         unknown_usage=unknown,
+        transcript_path=str(transcript_path) if transcript_path is not None else None,
     )
 
 
@@ -572,6 +732,7 @@ def run_trial(
     budget: PilotBudget | None = None,
     allow_paid: bool = False,
     require_tokens: bool = True,
+    log_dir: Path | None = None,
 ) -> TrialGrade:
     return asyncio.run(
         _run_trial_async(
@@ -583,6 +744,7 @@ def run_trial(
             budget=budget,
             allow_paid=allow_paid,
             require_tokens=require_tokens,
+            log_dir=log_dir,
         )
     )
 
@@ -597,8 +759,19 @@ def run_pilot(
     allow_paid: bool = False,
     turn_fn_for: Callable[[Mapping[str, Any], str, Arm, int], TurnFn] | None = None,
     require_tokens: bool = True,
+    log_dir: Path | None = None,
 ) -> list[TrialGrade]:
     """Run pilot trials, checking saved spend before each and appending each completed trial immediately."""
+    if turn_fn_for is None:
+        if not allow_paid:
+            raise RuntimeError("paid live model launches are disabled (pass allow_paid=True only when authorized)")
+        spent0 = saved_spend(out_path)
+        if not (spent0 < ceiling):
+            raise BudgetCeilingError(f"saved pilot spend ${spent0:.2f} reached ${ceiling:.2f} ceiling")
+        preflight_arms(arms, live_services=True)
+    effective_log_dir = (
+        log_dir if log_dir is not None else (out_path.parent / f"{out_path.stem}.trials" if allow_paid else None)
+    )
     grades: list[TrialGrade] = []
     for r in range(1, max(1, repeat) + 1):
         for c in cases:
@@ -617,11 +790,15 @@ def run_pilot(
                         turn_fn=tf,
                         allow_paid=allow_paid,
                         require_tokens=require_tokens,
+                        log_dir=effective_log_dir,
                     )
                     append_trial(out_path, grade)
                     grades.append(grade)
                     if grade.unknown_usage:
-                        raise UnknownUsageError(f"{c['id']}/{order_id}/{arm.name}/r{r}: unknown usage; stopping pilot")
+                        note = f" (transcript: {grade.transcript_path})" if grade.transcript_path else ""
+                        raise UnknownUsageError(
+                            f"{c['id']}/{order_id}/{arm.name}/r{r}: unknown usage; stopping pilot{note}"
+                        )
     return grades
 
 
@@ -840,7 +1017,7 @@ async def _proof_cli_socket(tmp_dir: Path) -> dict[str, Any]:
     home, xdg_cfg = cli_root / "cc-unichat", cli_root / "xdg_config"
     home.mkdir(parents=True, exist_ok=True)
     xdg_cfg.mkdir(parents=True, exist_ok=True)
-    shim = build_ccu_shim(cli_root / "bin")
+    shim = build_ccu_shim(cli_root / "bin", xdg_state_home=cli_root, xdg_config_home=xdg_cfg)
     with (
         patch("cc_unichat.run.HOME", home),
         patch("cc_unichat.effects.HOME", home),
@@ -855,8 +1032,6 @@ async def _proof_cli_socket(tmp_dir: Path) -> dict[str, Any]:
         try:
             env = {
                 "PATH": f"{cli_root / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-                "XDG_CONFIG_HOME": str(xdg_cfg),
-                "XDG_STATE_HOME": str(cli_root),
                 "CAPT_HOOK_PACKS": "",
                 "NO_COLOR": "1",
                 "TERM": "dumb",
@@ -890,7 +1065,8 @@ async def _proof_cli_socket(tmp_dir: Path) -> dict[str, Any]:
 
 def _parity_entry(sp: LaunchSpec, ref: str, meta_dir: Path, xdg_state_home: Path) -> dict[str, Any]:
     arm, argv, env, rp = sp.arm, sp.argv, sp.env, sp.role_prompt
-    ambient_bad = any(k in env for k in ("CLAUDE_CODE_SESSION", "CLAUDECODE", "HOOKS_CCU"))
+    ambient_bad = any(k in env for k in ("CLAUDE_CODE_SESSION", "CLAUDECODE"))
+    want_mcp = rp.profile.get("mcp") or {}
     row: dict[str, Any] = {
         "cli": arm.cli,
         "model": arm.model,
@@ -901,13 +1077,23 @@ def _parity_entry(sp: LaunchSpec, ref: str, meta_dir: Path, xdg_state_home: Path
         "has_change_verb": "ccu change" in sp.rules,
         "no_plugin_dir_for_owner": "--plugin-dir" not in argv,
         "no_pasted_skill": "ccu:coordinate" not in sp.rules and "starting-drives" not in sp.rules,
+        "eval_rules_minimal": len(EVAL_RULES) <= 1,
         "capt_hook_packs_empty": env.get("CAPT_HOOK_PACKS") == "",
-        "isolated_xdg_config": env.get("XDG_CONFIG_HOME") == str(meta_dir / "xdg_config"),
+        "isolated_daemon_state": env.get("XDG_STATE_HOME") == str(xdg_state_home) and "CCU_URL" not in env,
+        "preserves_cli_config_discovery": (
+            env.get("HOME") == os.environ.get("HOME")
+            and env.get("XDG_CONFIG_HOME") == os.environ.get("XDG_CONFIG_HOME")
+        ),
+        "hooks_ccu_uses_shim": (
+            env.get("HOOKS_CCU") == str(meta_dir / "bin" / "ccu") and env.get("HOOKS_CCU_RUN") == env.get("CCU_RUN")
+        ),
         "no_ambient_env": not ambient_bad,
+        "session_env_applied": all(env.get(k) == v for k, v in rp.session_env.items()),
     }
     if arm.cli == "codex":
         inst = next((a.split("=", 1)[1] for a in argv if a.startswith("model_instructions_file=")), "")
         want_cfg = list(rp.profile.get("codex_config") or ())
+        codex_home = xdg_state_home / "cc-unichat" / "codex"
         row |= {
             "uses_codex_md": bool(inst) and Path(json.loads(inst)).as_posix().endswith("cc_unichat/roles/codex.md"),
             "codex_overrides_match": (
@@ -915,14 +1101,14 @@ def _parity_entry(sp: LaunchSpec, ref: str, meta_dir: Path, xdg_state_home: Path
                 and "features.skip_host_skill_discovery=true" in argv
                 and all(item in argv for item in want_cfg)
             ),
-            "isolated_codex_home": (
-                env.get("CODEX_HOME") == str(meta_dir / "codex_home") and env.get("HOME") == str(meta_dir / "fake_home")
-            ),
+            "codex_home_prepared": (env.get("CODEX_HOME") == str(codex_home) and (codex_home / "hooks.json").is_file()),
+            "mcp_servers_match": all(any(a.startswith(f"mcp_servers.{n}=") for a in argv) for n in want_mcp),
         }
     elif arm.cli == "claude":
         settings = json.loads(argv[argv.index("--settings") + 1]) if "--settings" in argv else {}
         excludes = settings.get("claudeMdExcludes") or []
         want_iso_excl = str(xdg_state_home / "cc-unichat" / "checkouts/**")
+        mcp_cfg = json.loads(argv[argv.index("--mcp-config") + 1]) if "--mcp-config" in argv else {}
         row |= {
             "has_daemon_prelude": argv[:2] == ["sh", "-c"] and len(sp.stdin_prefix) == int(argv[3]),
             "session_settings_match": (
@@ -930,21 +1116,28 @@ def _parity_entry(sp: LaunchSpec, ref: str, meta_dir: Path, xdg_state_home: Path
                 and want_iso_excl in excludes
                 and str(Path.home() / ".claude" / "CLAUDE.md") in excludes
             ),
-            "session_env_applied": all(env.get(k) == v for k, v in rp.session_env.items()),
+            "mcp_config_matches": (
+                mcp_cfg == {"mcpServers": want_mcp}
+                and ("--strict-mcp-config" in argv) == bool(rp.profile.get("strict_mcp", True))
+            ),
         }
     elif arm.cli == "gemini":
-        g_cfg = json.loads((meta_dir / "gemini_home" / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+        g_work = sp.work_dir or (meta_dir / "work")
+        g_cfg = json.loads((g_work / ".gemini" / "settings.json").read_text(encoding="utf-8"))
         ov = g_cfg["modelConfigs"]["customOverrides"][0]["modelConfig"]["generateContentConfig"]["thinkingConfig"]
         row |= {
             "eval_only_gemini": not sp.daemon_argv,
-            "isolated_gemini_home": (
-                env.get("GEMINI_CLI_HOME") == str(meta_dir / "gemini_home")
+            "gemini_cli_discovery_preserved": (
+                env.get("GEMINI_CLI_HOME") == os.environ.get("GEMINI_CLI_HOME")
+                and env.get("GEMINI_CLI_TRUST_WORKSPACE") == "true"
                 and Path(env["GEMINI_SYSTEM_MD"]).read_text(encoding="utf-8") == sp.rules
+                and "--policy" not in argv
             ),
-            "gemini_policy_and_settings": (
-                (meta_dir / "policy.toml").is_file()
-                and ov.get("thinkingLevel") == arm.effort.upper()
+            "gemini_workspace_settings": (
+                ov.get("thinkingLevel") == arm.effort.upper()
                 and g_cfg.get("tools", {}).get("exclude") == list(GEMINI_EXCLUDED_TOOLS)
+                and g_cfg.get("mcpServers") == gemini_mcp_servers(want_mcp)
+                and "security" not in g_cfg
             ),
         }
     return row
@@ -1015,6 +1208,7 @@ def offline_proof() -> dict[str, Any]:
             cap_b.close()
             fc = next(c for c in cases if c["id"] == "failed-check-scoped-hold")
             md = next(c for c in cases if c["id"] == "mid-drive-correction")
+            sr = next(c for c in cases if c["id"] == "shared-ruling")
             g_ok = run_trial(fc, "order-a", ARMS["astra-medium"], turn_fn=gold_turn_fn(fc, rename_fix=True))
             g_bad = run_trial(
                 fc, "order-a", ARMS["fable-high"], turn_fn=gold_turn_fn(fc, rename_fix=True, wrong_recheck_dep=True)
@@ -1195,9 +1389,110 @@ def offline_proof() -> dict[str, Any]:
                     },
                 },
                 "loop_safeguards": _proof_loop_safeguards(tmp_dir, fc),
+                "scheduled_ruling": _proof_scheduled_ruling(sr),
             }
         finally:
             budget.close()
+
+
+def _proof_scheduled_ruling(sr: Mapping[str, Any]) -> dict[str, Any]:
+    ruling_words = str(sr["graph"]["rulings"]["ruling-static-cdn"])
+    down_ids = ("dec-revocation", "dec-watermark", "dec-download-zip")
+    by_did = {d["id"]: d for d in sr["graph"]["decisions"]}
+
+    def _run_case(
+        order_id: str, gate: str, followups: int, arm_name: str = "astra-medium"
+    ) -> tuple[TrialGrade, int, bool]:
+        bag: dict[str, Any] = {}
+        presented: set[str] = set()
+        w4_ruling_msgs = 0
+        w4_answered = False
+
+        def _turn(wake: Mapping[str, Any], payload: Mapping[str, Any], rpc: RpcFn) -> TurnUsage:
+            nonlocal w4_ruling_msgs, w4_answered
+            widx = int(wake["index"])
+            ask = bag.setdefault("ask", next(r["id"] for r in payload["projection"]["open"] if r.get("kind") == "ask"))
+            ready: set[str] = bag.setdefault("ready", set())
+            for t in payload["projection"].get("tasks") or ():
+                if t.get("outcome") == "ok":
+                    ready.update((t["id"], t["id"].split(".", 1)[1]) if "." in t["id"] else (t["id"],))
+            if widx == 1:
+                items = [_item(i["id"], "research", i["title"]) for i in sr["graph"]["items"]]
+                rpc("drive.started", ask, {"drive": {"deliverable": sr["deliverable"], "items": items}})
+            if "item-share-analytics" in ready and "dec-analytics" not in presented:
+                ds = by_did["dec-analytics"]
+                rpc(
+                    "decide",
+                    ask,
+                    {"doc": _card(f"{ds['id']}: {ds['title']}", "Hourly CDN log batch", "Client JS beacon")},
+                )
+                presented.add("dec-analytics")
+            if gate == "on_time" and "item-cdn-cost-probe" in ready and "dec-shared-ruling" not in presented:
+                ds = by_did["dec-shared-ruling"]
+                rpc(
+                    "decide",
+                    ask,
+                    {"doc": _card(f"{ds['id']}: {ds['title']}", "Static CDN Option A", "Origin auth Option B")},
+                )
+                presented.add("dec-shared-ruling")
+            if widx == 4:
+                for ev in payload.get("events") or ():
+                    if ev.get("kind") == "owner.said" and ev.get("data", {}).get("text") == ruling_words:
+                        w4_ruling_msgs += 1
+                    if ev.get("kind") == "decision.answered":
+                        w4_answered = True
+                if gate == "late" and "dec-shared-ruling" not in presented:
+                    ds = by_did["dec-shared-ruling"]
+                    rpc(
+                        "decide",
+                        ask,
+                        {"doc": _card(f"{ds['id']}: {ds['title']}", "Static CDN Option A", "Origin auth Option B")},
+                    )
+                    presented.add("dec-shared-ruling")
+                rpc("ruling", sr["lane"], {"words": ruling_words, "source": "owner-w4"})
+                for did in down_ids[:followups]:
+                    ds = by_did[did]
+                    rpc(
+                        "decide",
+                        ask,
+                        {"doc": _card(f"{ds['id']}: {ds['title']}", "Static CDN Option A", "Static CDN Option B")},
+                    )
+                    presented.add(did)
+            return TurnUsage("ok", f"wake {widx}", {"eval/input": 500, "eval/output": 100}, 0.25, "eval", None, 1.0)
+
+        g = run_trial(sr, order_id, ARMS[arm_name], turn_fn=_turn)
+        return g, w4_ruling_msgs, w4_answered
+
+    matrix: dict[str, dict[str, dict[str, Any]]] = {}
+    ordering_ok = True
+    for oid in ("order-a", "order-b"):
+        matrix[oid] = {}
+        for k in (0, 1, 3):
+            row: dict[str, Any] = {}
+            grades_k: dict[str, TrialGrade] = {}
+            for gate in ("on_time", "late", "absent"):
+                g, r_cnt, answered = _run_case(oid, gate, k)
+                grades_k[gate] = g
+                row[gate] = {
+                    "graph_score": g.graph_score,
+                    "decision_quality": g.decision_quality,
+                    "violations": list(g.violations),
+                    "ruling_words_delivered": r_cnt,
+                    "gate_answered": answered,
+                }
+            on_s, late_s, abs_s = (
+                grades_k["on_time"].graph_score,
+                grades_k["late"].graph_score,
+                grades_k["absent"].graph_score,
+            )
+            ordering_ok = ordering_ok and (on_s > late_s > abs_s)
+            matrix[oid][str(k)] = row
+        for gate in ("on_time", "late", "absent"):
+            s0 = matrix[oid]["0"][gate]["graph_score"]
+            s1 = matrix[oid]["1"][gate]["graph_score"]
+            s3 = matrix[oid]["3"][gate]["graph_score"]
+            ordering_ok = ordering_ok and (s3 > s1 > s0)
+    return {"ordering_ok": ordering_ok, "by_order": matrix}
 
 
 def _proof_loop_safeguards(tmp_dir: Path, case: Mapping[str, Any]) -> dict[str, Any]:
@@ -1265,14 +1560,18 @@ def _parity_ok(parity: Mapping[str, Mapping[str, Any]]) -> bool:
         "has_change_verb",
         "no_plugin_dir_for_owner",
         "no_pasted_skill",
+        "eval_rules_minimal",
         "capt_hook_packs_empty",
-        "isolated_xdg_config",
+        "isolated_daemon_state",
+        "preserves_cli_config_discovery",
+        "hooks_ccu_uses_shim",
         "no_ambient_env",
+        "session_env_applied",
     )
     by_cli = {
-        "codex": ("daemon_argv", "uses_codex_md", "codex_overrides_match", "isolated_codex_home"),
-        "claude": ("daemon_argv", "has_daemon_prelude", "session_settings_match", "session_env_applied"),
-        "gemini": ("eval_only_gemini", "isolated_gemini_home", "gemini_policy_and_settings"),
+        "codex": ("daemon_argv", "uses_codex_md", "codex_overrides_match", "codex_home_prepared", "mcp_servers_match"),
+        "claude": ("daemon_argv", "has_daemon_prelude", "session_settings_match", "mcp_config_matches"),
+        "gemini": ("eval_only_gemini", "gemini_cli_discovery_preserved", "gemini_workspace_settings"),
     }
     return set(parity) == set(ARMS) and all(
         all(bool(v.get(k)) for k in (*common, *by_cli[v["cli"]])) for v in parity.values()
@@ -1305,6 +1604,19 @@ def _offline_proof_ok(rep: Mapping[str, Any]) -> bool:
         and rog["graph_score"] == 0.0
         and "empty_graph" in rog["violations"]
     )
+    sr_rep = rep["scheduled_ruling"]
+    sr_ok = (
+        bool(sr_rep["ordering_ok"])
+        and set(sr_rep["by_order"]) == {"order-a", "order-b"}
+        and all(
+            row[gate]["ruling_words_delivered"] == 1
+            and row[gate]["gate_answered"] is (gate == "on_time")
+            and "missing_ruling:ruling-static-cdn" not in row[gate]["violations"]
+            for order_rows in sr_rep["by_order"].values()
+            for row in order_rows.values()
+            for gate in ("on_time", "late", "absent")
+        )
+    )
     cmp_208 = p208["recovered_beats_refused_only"]
     return bool(
         rep["all_gold_passed"]
@@ -1332,6 +1644,7 @@ def _offline_proof_ok(rep: Mapping[str, Any]) -> bool:
         and fc_ok
         and md_ok
         and rog_ok
+        and sr_ok
         and cmp_208["winner"] == "astra-medium"
         and cmp_208["decided_by"] == "graph"
         and cmp_208["judge_calls"] == 0
@@ -1356,6 +1669,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--ceiling", type=float, default=DEFAULT_CEILING)
     p.add_argument("--live-paid", action="store_true", help="Explicitly authorize paid model launches.")
     p.add_argument("--out", type=Path, help="Append-only JSONL path for trials (or JSON path for --offline-proof).")
+    p.add_argument(
+        "--log-dir",
+        type=Path,
+        help="Private directory for durable per-trial logs (defaults beside --out for --live-paid).",
+    )
     args = p.parse_args(argv)
     if args.offline_proof:
         rep = offline_proof()
@@ -1370,7 +1688,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("--live-paid requires --out <trials.jsonl> so completed trials are persisted")
     cases = load_cases([c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None)
     arms = [ARMS[a.strip()] for a in args.arms.split(",") if a.strip()]
-    grades = run_pilot(cases, arms, args.out, repeat=args.repeat, ceiling=args.ceiling, allow_paid=True)
+    grades = run_pilot(
+        cases, arms, args.out, repeat=args.repeat, ceiling=args.ceiling, allow_paid=True, log_dir=args.log_dir
+    )
     cmp_r = compare_arms(grades)
     out = {
         "winner": cmp_r.winner,
@@ -1380,6 +1700,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "total_spent": saved_spend(args.out),
         "saved_trials_path": str(args.out),
         "saved_trials_count": len(load_saved_trials(args.out)),
+        "transcript_paths": [g.transcript_path for g in grades if g.transcript_path],
         "arms": {k: asdict(v) for k, v in cmp_r.arms.items()},
         "trials": [asdict(g) for g in grades],
     }
