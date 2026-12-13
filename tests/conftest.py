@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import json
 import os
+import shlex
 import shutil
 import tempfile
 from typing import Any
@@ -20,6 +21,12 @@ os.makedirs(SHIMS := os.path.join(SCRATCH, "bin"))
 with open(CC_SLACK := os.path.join(SHIMS, "cc-slack"), "w") as shim:
     shim.write('#!/bin/sh\necho "tests never reach the live cc-slack daemon: cc-slack $*" >&2\nexit 1\n')
 os.chmod(CC_SLACK, 0o755)
+MAC_GIT_SHIM = ""
+if _REAL_GIT := shutil.which("git"):
+    MAC_GIT_SHIM = os.path.join(SCRATCH, "mac-git")
+    with open(MAC_GIT_SHIM, "w") as shim:
+        shim.write(f'#!/bin/sh\nexec {shlex.quote(_REAL_GIT)} "$@"\n')
+    os.chmod(MAC_GIT_SHIM, 0o755)
 os.environ["PATH"] = SHIMS + os.pathsep + os.environ["PATH"]
 os.environ["XDG_CONFIG_HOME"] = CONFIG = tempfile.mkdtemp(prefix="ccu-config-", dir="/tmp")
 for scratch in (SCRATCH, CONFIG):
@@ -77,6 +84,14 @@ def no_remembered_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
     from cc_unichat import config
 
     monkeypatch.setattr(config, "KEYS", {})
+
+
+@pytest.fixture(autouse=True)
+def no_runner_mac_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate tests from a macOS runner's Apple /usr/bin/git; tests that probe MAC_GIT set it explicitly."""
+    from cc_unichat import run
+
+    monkeypatch.setattr(run, "MAC_GIT", MAC_GIT_SHIM)
 
 
 @pytest.fixture

@@ -1928,6 +1928,127 @@ async def test_verify_push_guard_fails_closed_on_missing_disabled_tampered_and_b
         await run.verify_push_guard(base | {"PATH": str(hang_bin)}, home)
 
 
+MIN_MAC_GIT = (2, 54)
+REAL_MAC_GIT = run.MAC_GIT
+
+
+def git_version(git_bin: str) -> tuple[int, int] | None:
+    try:
+        done = subprocess.run([git_bin, "--version"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    match = re.search(r"\bgit version (\d+)\.(\d+)(?:\.\d+)?\b", done.stdout)
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def require_mac_git_254(git_bin: str) -> tuple[int, int]:
+    if not Path(git_bin).exists():
+        pytest.skip(f"{git_bin} is not present")
+    version = git_version(git_bin)
+    if version is None or version < MIN_MAC_GIT:
+        found = f"{version[0]}.{version[1]}" if version else "unreadable"
+        pytest.skip(f"{git_bin} is {found}; real Mac-path integration test requires Git 2.54+")
+    return version
+
+
+@pytest.mark.parametrize(
+    ("version_out", "expected", "runs"),
+    [
+        pytest.param("git version 2.39.5 (Apple Git-154)", (2, 39), False, id="apple-2.39.5-skips"),
+        pytest.param("git version 2.50.1 (Apple Git-155)", (2, 50), False, id="apple-2.50.1-skips"),
+        pytest.param("git version 2.53.9", (2, 53), False, id="below-boundary-2.53.9-skips"),
+        pytest.param("git version 1.99.0", (1, 99), False, id="old-major-1.99-skips"),
+        pytest.param("xcrun: error: invalid active developer path", None, False, id="unreadable-skips"),
+        pytest.param("git version 2.54.0", (2, 54), True, id="exact-boundary-2.54.0-runs"),
+        pytest.param("git version 2.54.0 (Apple Git-160)", (2, 54), True, id="apple-2.54.0-runs"),
+        pytest.param("git version 2.56.1", (2, 56), True, id="newer-2.56.1-runs"),
+        pytest.param("git version 3.0.0", (3, 0), True, id="next-major-3.0.0-runs"),
+    ],
+)
+async def test_mac_git_version_boundary_skips_below_2_54_and_runs_at_2_54_plus(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version_out: str,
+    expected: tuple[int, int] | None,
+    runs: bool,
+) -> None:
+    real_git = shutil.which("git")
+    assert real_git
+    probed = tmp_path / "mac-git-probed"
+    if runs:
+        body = (
+            "#!/bin/sh\n"
+            f'if [ "$1" = "--version" ]; then printf "%s\\n" {shlex.quote(version_out)}; exit 0; fi\n'
+            f": > {shlex.quote(str(probed))}\n"
+            f'exec {shlex.quote(real_git)} "$@"\n'
+        )
+    else:
+        body = (
+            "#!/bin/sh\n"
+            f'if [ "$1" = "--version" ]; then printf "%s\\n" {shlex.quote(version_out)}; exit 0; fi\n'
+            "exit 129\n"
+        )
+    sim_git = write_script(tmp_path / "sim-mac-git", body)
+    assert git_version(str(sim_git)) == expected
+
+    home = tmp_path / "ccu-home"
+    user_home = tmp_path / "user-home"
+    user_home.mkdir()
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(user_home),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_PARAMETERS": changes.push_guard(home),
+    }
+    monkeypatch.setattr(run.sys, "platform", "darwin")
+    monkeypatch.setattr(run, "MAC_GIT", str(sim_git))
+
+    if runs:
+        assert require_mac_git_254(str(sim_git)) == expected
+        await run.verify_push_guard(env, home)
+        assert probed.exists()
+        (user_home / ".gitconfig").write_text('[hook "ccu-history"]\n\tenabled = false\n')
+        with pytest.raises(RuntimeError, match="disabled"):
+            await run.verify_push_guard(env, home)
+    else:
+        with pytest.raises(pytest.skip.Exception):
+            require_mac_git_254(str(sim_git))
+        with pytest.raises(RuntimeError, match="exit 129") as exc_info:
+            await run.verify_push_guard(env, home)
+        assert str(sim_git) in str(exc_info.value)
+
+
+def test_require_mac_git_254_skips_missing_and_erroring_binaries(tmp_path: Path) -> None:
+    with pytest.raises(pytest.skip.Exception):
+        require_mac_git_254(str(tmp_path / "missing-git"))
+    err_git = write_script(tmp_path / "err-git", "#!/bin/sh\nexit 1\n")
+    assert git_version(str(err_git)) is None
+    with pytest.raises(pytest.skip.Exception):
+        require_mac_git_254(str(err_git))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="real /usr/bin/git integration test runs on macOS")
+async def test_real_mac_usr_bin_git_verifies_push_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert REAL_MAC_GIT == "/usr/bin/git"
+    require_mac_git_254(REAL_MAC_GIT)
+    monkeypatch.setattr(run, "MAC_GIT", REAL_MAC_GIT)
+    home = tmp_path / "ccu-home"
+    user_home = tmp_path / "user-home"
+    user_home.mkdir()
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(user_home),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_PARAMETERS": changes.push_guard(home),
+    }
+    await run.verify_push_guard(env, home)
+    (user_home / ".gitconfig").write_text('[hook "ccu-history"]\n\tenabled = false\n')
+    with pytest.raises(RuntimeError, match="disabled"):
+        await run.verify_push_guard(env, home)
+
+
 @pytest.mark.parametrize(
     ("failure", "why"),
     [
