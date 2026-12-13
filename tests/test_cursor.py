@@ -4012,3 +4012,336 @@ async def test_cursor_retry_after_900_lost_attempt_cancels_stale_follower_and_re
         st_c, effs = reduce.reduce(st_c, Event(idx, 2000.0 + idx, kind, subject, data))
         assert not st_c["run-3"].open and st_c["run-3"].outcome == "lost"
         assert not [e for e in effs if e.kind == "run.follow" and e.data["run"] == "run-3"]
+
+
+@pytest.mark.anyio
+async def test_cursor_same_run_id_superseding_and_stale_stream_followers_never_interfere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "STEP", 0.5)
+    monkeypatch.setattr(run, "ALIVE", 30.0)
+
+    # A. Open run sleeping on 429 Retry-After: 900 receives a fresh run.follow under the SAME Run.id:
+    # daemon immediately cancels the stale sleeping follower so advancing past t+900 makes zero stale calls.
+    clock = [1000.0]
+    waits: list[tuple[float, asyncio.Future[None]]] = []
+
+    async def scheduled_wait(seconds: float) -> None:
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        waits.append((clock[0] + seconds, fut))
+        await fut
+
+    monkeypatch.setattr(run, "follow_wait", scheduled_wait)
+    gate_new = asyncio.Event()
+    stream_calls: list[tuple[float, str | None]] = []
+
+    class HeldStream(httpx.AsyncByteStream):
+        def __init__(self, first: bytes, hold: asyncio.Event, tail: bytes) -> None:
+            self._first, self._hold, self._tail = first, hold, tail
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield self._first
+            await self._hold.wait()
+            yield self._tail
+
+        async def aclose(self) -> None:
+            pass
+
+    def same_id_handler(req: httpx.Request) -> httpx.Response:
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents"):
+                return httpx.Response(201, json={"agent": {"id": "bc-same"}, "run": {"id": "cr-same"}})
+            case ("GET", "/v1/agents/bc-same/stream"):
+                stream_calls.append((clock[0], req.headers.get("Last-Event-ID")))
+                if len(stream_calls) == 1:
+                    return httpx.Response(429, headers={"Retry-After": "900"})
+                return httpx.Response(
+                    200,
+                    stream=HeldStream(
+                        sse("tool_call", {"callId": "c1", "name": "Edit", "args": {"path": "same.py"}}, eid="e1"),
+                        gate_new,
+                        sse("status", {"agentId": "bc-same", "status": "FINISHED"}, eid="e2"),
+                    ),
+                )
+            case ("GET", "/v1/agents/bc-same/runs/cr-same"):
+                return httpx.Response(200, json={"id": "cr-same", "status": "FINISHED", "result": "same-id ok"})
+            case ("GET", "/v1/agents/bc-same/usage"):
+                return httpx.Response(
+                    200,
+                    json={"runs": [{"usage": {"inputTokens": 200, "outputTokens": 50}, "cost": {"chargedCents": 4}}]},
+                )
+            case ("POST", "/v1/agents/bc-same/archive"):
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, same_id_handler)
+    home_a = tmp_path / "home-same-id"
+    home_a.mkdir()
+    monkeypatch.setattr(run, "HOME", home_a)
+    daemon = cursor_daemon(home_a, now=lambda: clock[0])
+    try:
+        await launch_implement(daemon)
+        while not waits:
+            await asyncio.sleep(0.005)
+        impl = next(r for r in daemon.state.of(Run) if r.role == "implement")
+        old_follow_ids = [i for i, e in daemon.log.pending("run.follow") if e.data["run"] == impl.id]
+        assert len(old_follow_ids) == 1 and waits[0][0] == 1900.0 and not waits[0][1].cancelled()
+
+        # Trigger a fresh run.follow under the SAME Run.id via run.alive with offset.
+        clock[0] = 1050.0
+        daemon.submit("run.alive", impl.id, {"offset": Path(impl.stream).stat().st_size, "progress": "restarted"})
+        while len(stream_calls) < 2:
+            await asyncio.sleep(0.005)
+        new_follow_ids = [i for i, e in daemon.log.pending("run.follow") if e.data["run"] == impl.id]
+        assert waits[0][1].cancelled()
+        assert len(new_follow_ids) == 1 and new_follow_ids[0] != old_follow_ids[0]
+
+        # Advance past old t+900 while fresh follower is live: zero stale stream calls and run stays open.
+        clock[0] = 1950.0
+        for due, fut in list(waits):
+            if due <= clock[0] and not fut.done():
+                fut.set_result(None)
+        await asyncio.sleep(0.01)
+        assert len(stream_calls) == 2 and daemon.state[impl.id].open
+
+        gate_new.set()
+        await asyncio.wait_for(settle(daemon), 2.0)
+        final = daemon.state[impl.id]
+        assert not final.open and final.outcome == "ok" and final.result == "same-id ok"
+        assert final.dollars == pytest.approx(0.04) and daemon.log.pending() == []
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+    # B. Even an uncancelled stale follower pointing at an older stream under the SAME Run.id is dropped by
+    # daemon.execute and cannot close, fail, or overwrite a fresh open retry under that Run.id.
+    home_b = tmp_path / "home-stale-stream"
+    home_b.mkdir()
+    old_stream = write_spool(home_b, "old", "bc-old", "cr-old")
+    fresh_stream = write_spool(home_b, "fresh", "bc-fresh", "cr-fresh")
+    stale_gate = asyncio.Event()
+
+    async def stale_follow_exec(id: str, effect: Effect, state: State) -> Outcome:
+        await stale_gate.wait()
+        return "run.ended", effect.data["run"], {"outcome": "lost", "result": "stale 404"}
+
+    daemon_b = Daemon(Log(home_b / "log.db"), {"run.follow": stale_follow_exec})
+    try:
+        daemon_b.state = State().put(
+            Lane(id="lane-a", wait=None, channel="C1"),
+            Ask(id="ask-1", wait=Wait(owner=True), words="fix", source="C1:1", lane="lane-a"),
+            Task(
+                id="task-1",
+                wait=Wait(owner=True),
+                ask="ask-1",
+                lane="lane-a",
+                brief="fix",
+                role="implement",
+                repo="o/r",
+            ),
+            Run(
+                id="run-1",
+                wait=Wait(deadline=2000.0),
+                role="implement",
+                about="task-1",
+                lane="lane-a",
+                stream=str(fresh_stream),
+                host=f"{CURSOR}:bc-fresh",
+            ),
+        )
+        stale_eff = Effect("run.follow", {"run": "run-1", "stream": str(old_stream), "offset": 0})
+        task = asyncio.create_task(daemon_b.execute("stale.0", stale_eff))
+        await asyncio.sleep(0)
+        stale_gate.set()
+        await asyncio.wait_for(task, 1.0)
+        assert daemon_b.state["run-1"].open and daemon_b.state["run-1"].stream == str(fresh_stream)
+        assert daemon_b.log.events() == []
+    finally:
+        if daemon_b.timer:
+            daemon_b.timer.cancel()
+        daemon_b.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_cursor_stop_during_retry_after_preserves_late_usage_and_restart_after_failed_follow_recovers_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "STEP", 0.01)
+    monkeypatch.setattr(run, "ALIVE", 30.0)
+
+    # A. Stop during 429 Retry-After: 900 where run.stop initially fails through lease loss (closing as lost with $0,
+    # cancelling the sleeping follower immediately), then a late run.stop reports paid usage: recorded ONCE via
+    # run.usage across replay without reopening the run or waking the stale follower at t+900.
+    clock = [1000.0]
+    waits: list[tuple[float, asyncio.Future[None]]] = []
+
+    async def scheduled_wait(seconds: float) -> None:
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        waits.append((clock[0] + seconds, fut))
+        await fut
+
+    monkeypatch.setattr(run, "follow_wait", scheduled_wait)
+    stop_fails = True
+    stream_hits = 0
+
+    def stop_late_usage_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal stream_hits
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents"):
+                return httpx.Response(201, json={"agent": {"id": "bc-slu"}, "run": {"id": "cr-slu"}})
+            case ("GET", "/v1/agents/bc-slu/stream"):
+                stream_hits += 1
+                return httpx.Response(429, headers={"Retry-After": "900"})
+            case ("POST", "/v1/agents/bc-slu/runs/cr-slu/cancel"):
+                if stop_fails:
+                    return httpx.Response(503)
+                return httpx.Response(200, json={"status": "CANCELLED"})
+            case ("GET", "/v1/agents/bc-slu/usage"):
+                return httpx.Response(
+                    200,
+                    json={"runs": [{"usage": {"inputTokens": 400, "outputTokens": 100}, "cost": {"chargedCents": 42}}]},
+                )
+            case ("POST", "/v1/agents/bc-slu/archive"):
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, stop_late_usage_handler)
+    home_a = tmp_path / "home-stop-late"
+    home_a.mkdir()
+    monkeypatch.setattr(run, "HOME", home_a)
+    db_a = home_a / "log.db"
+    daemon_a = cursor_daemon(home_a, now=lambda: clock[0])
+    try:
+        await launch_implement(daemon_a)
+        while not waits:
+            await asyncio.sleep(0.005)
+        impl = next(r for r in daemon_a.state.of(Run) if r.role == "implement")
+        assert waits[0][0] == 1900.0 and stream_hits == 1
+
+        clock[0] = 1050.0
+        daemon_a.submit("task.stopped", impl.about, {"why": "stop during 900s"})
+        while any(e.kind == "run.stop" for _, e in daemon_a.log.pending()):
+            await asyncio.sleep(0.005)
+        assert daemon_a.state[impl.id].open and daemon_a.state[impl.id].lapses == 1
+
+        # Drive CHECK_LEASE deadlines until the stopping run closes as lost with $0.0, cancelling run.follow.
+        for step_n in range(1, 4):
+            clock[0] = 1050.0 + step_n * CHECK_LEASE
+            daemon_a.drain()
+            while any(e.kind in ("run.check", "run.stop") for _, e in daemon_a.log.pending()):
+                await asyncio.sleep(0.005)
+        closed_run = daemon_a.state[impl.id]
+        assert not closed_run.open and closed_run.outcome == "lost" and closed_run.dollars == 0.0
+        assert waits[0][1].cancelled()
+
+        # Advance past t+900: cancelled follower never wakes or hits /stream again.
+        clock[0] = 1950.0
+        await asyncio.sleep(0.01)
+        assert stream_hits == 1
+
+        # Late run.stop succeeds and reports paid usage -> recorded ONCE as run.usage without reopening.
+        stop_fails = False
+        await daemon_a.execute("late.stop", Effect("run.stop", {"run": impl.id}))
+        await daemon_a.execute("late.stop.dup", Effect("run.stop", {"run": impl.id}))
+        got = daemon_a.state[impl.id]
+        assert not got.open and got.outcome == "lost" and got.dollars == pytest.approx(0.42)
+        assert [e.kind for e in daemon_a.log.events() if e.kind == "run.usage" and e.subject == impl.id] == [
+            "run.usage"
+        ]
+        assert not [e for e in daemon_a.log.events() if e.kind == "run.ended" and e.subject == impl.id]
+    finally:
+        if daemon_a.timer:
+            daemon_a.timer.cancel()
+        daemon_a.log.db.close()
+
+    for rebuild in (False, True):
+        replayed = Log(db_a)
+        try:
+            st = replayed.replay(rebuild=rebuild)
+            assert not st[impl.id].open and st[impl.id].outcome == "lost" and st[impl.id].dollars == pytest.approx(0.42)
+        finally:
+            replayed.db.close()
+
+    # B. Restart after run.follow failed (not in outbox): daemon.started() + resume() spawns ONE follower from
+    # Last-Event-ID, run.check refreshes lease without spawning a duplicate follower, and run completes once.
+    home_b = tmp_path / "home-restart-failed"
+    home_b.mkdir()
+    monkeypatch.setattr(run, "HOME", home_b)
+    monkeypatch.setattr(run, "follow_wait", run.effects.wait)
+    headers_b: list[str | None] = []
+    status_b = 0
+
+    def restart_failed_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal status_b
+        match (req.method, req.url.path):
+            case ("GET", "/v1/agents/bc-rf/stream"):
+                headers_b.append(req.headers.get("Last-Event-ID"))
+                chunks = [
+                    sse("tool_call", {"callId": "c2", "name": "Edit", "args": {"path": "rf.py"}}, eid="e2"),
+                    sse("status", {"agentId": "bc-rf", "status": "FINISHED"}, eid="e3"),
+                ]
+                return httpx.Response(200, stream=SSEStream(chunks))
+            case ("GET", "/v1/agents/bc-rf/runs/cr-rf"):
+                status_b += 1
+                if not headers_b:
+                    return httpx.Response(200, json={"id": "cr-rf", "status": "RUNNING"})
+                return httpx.Response(200, json={"id": "cr-rf", "status": "FINISHED", "result": "restarted ok"})
+            case ("GET", "/v1/agents/bc-rf/usage"):
+                return httpx.Response(
+                    200,
+                    json={"runs": [{"usage": {"inputTokens": 90, "outputTokens": 30}, "cost": {"chargedCents": 2}}]},
+                )
+            case ("POST", "/v1/agents/bc-rf/archive"):
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, restart_failed_handler)
+    stream_b = write_spool(
+        home_b,
+        "rf",
+        "bc-rf",
+        "cr-rf",
+        {"type": "cursor.tool_call", "event_id": "e1", "callId": "c1", "name": "Read", "args": {"path": "rf.py"}},
+    )
+    log_b = Log(home_b / "log.db")
+    st_b = State()
+    st_b, _ = log_b.append(st_b, 1.0, "owner.said", "C1:1", {"text": "fix it", "channel": "C1"})
+    st_b, _ = log_b.append(st_b, 2.0, "judge.answered", "ask-1", {"question": "route", "lane": "lane-a"})
+    st_b, box_b = log_b.append(st_b, 3.0, "task", "ask-1", {"brief": "fix it", "role": "implement", "repo": "o/r"})
+    start_id_b = next(i for i, e in box_b if e.kind == "run.start")
+    st_b, box_s = log_b.append(
+        st_b,
+        4.0,
+        "run.started",
+        "run-3",
+        {"stream": str(stream_b), "pid": None, "host": f"{CURSOR}:bc-rf"},
+        done=start_id_b,
+    )
+    follow_id_b = next(i for i, e in box_s if e.kind == "run.follow")
+    # Simulate failed follow removed from outbox before restart.
+    st_b, _ = log_b.append(
+        st_b, 5.0, "effect.failed", follow_id_b, {"kind": "run.follow", "error": "503"}, done=follow_id_b
+    )
+    assert log_b.pending("run.follow") == []
+    log_b.db.close()
+
+    daemon_b = cursor_daemon(home_b)
+    try:
+        daemon_b.started()
+        assert len(daemon_b.log.pending("run.follow")) == 1
+        assert len(daemon_b.log.pending("run.check")) == 1
+        daemon_b.resume()
+        await asyncio.wait_for(settle(daemon_b), 2.0)
+        ended_b = [e for e in daemon_b.log.events() if e.kind == "run.ended" and e.subject == "run-3"]
+        assert headers_b == ["e1"]
+        assert len(ended_b) == 1 and ended_b[0].data["outcome"] == "ok" and ended_b[0].data["result"] == "restarted ok"
+        assert daemon_b.state["run-3"].dollars == pytest.approx(0.02)
+        assert [(s["tool"], s["title"]) for s in run.steps(stream_b)["steps"]] == [
+            ("Read", "rf.py"),
+            ("Edit", "rf.py"),
+        ]
+    finally:
+        if daemon_b.timer:
+            daemon_b.timer.cancel()
+        daemon_b.log.db.close()

@@ -1245,6 +1245,8 @@ class BoxHost(Host):
 
 
 def cursor_retry_delay(err: BaseException, attempt: int, floor: float = 0.0) -> float | None:
+    if attempt >= len(FOLLOW_BACKOFF):
+        return None
     if isinstance(err, httpx.HTTPStatusError):
         if (code := err.response.status_code) not in (408, 429) and not (300 <= code < 400 or 500 <= code < 600):
             return None
@@ -1277,8 +1279,8 @@ class CursorHost(Host):
         while True:
             err: BaseException | None = None
             saw, sent_id, stream_err, stream_ra, opened = False, last_id, None, 0.0, loop.time()
+            prior = max(opened - since, waited)
             if not terminal:
-                prior = max(opened - since, waited)
                 try:
                     async with aclosing(client.stream(aid, last_event_id=last_id)) as it:
                         while True:
@@ -1319,10 +1321,11 @@ class CursorHost(Host):
                                 terminal = {"status": st, "result": txt}
                                 break
                 except httpx.HTTPStatusError as e:
-                    if (code := e.response.status_code) == 429 or (code != 404 and cursor_retry_delay(e, 0) is None):
-                        err = e
-                    elif code != 404 and (ra := effects.retry_after(e.response.headers.get("retry-after"))):
-                        stream_err, stream_ra = e, ra
+                    if (code := e.response.status_code) != 404:
+                        if code == 429 or cursor_retry_delay(e, 0) is None:
+                            err = e
+                        elif ra := effects.retry_after(e.response.headers.get("retry-after")):
+                            stream_err, stream_ra = e, ra
                 except (httpx.HTTPError, httpx.StreamError):
                     pass
             if done := ended_from(run, inspect_stream(stream), stream):
@@ -1333,7 +1336,7 @@ class CursorHost(Host):
                     outcome = await cursor_settle(client, stream, head, run, **kw)
                 except TRANSIENT as e:
                     err = e
-            elapsed = max(loop.time() - since, waited + loop.time() - opened)
+            elapsed = prior + loop.time() - opened
             window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
             if err is None and outcome[0] == "run.ended":
                 return outcome
@@ -1341,7 +1344,7 @@ class CursorHost(Host):
                 if elapsed >= window or attempt >= len(FOLLOW_BACKOFF):
                     return outcome
                 delay = min(FOLLOW_BACKOFF[attempt], window - elapsed)
-            elif attempt >= len(FOLLOW_BACKOFF) or (delay := cursor_retry_delay(err, attempt, stream_ra)) is None:
+            elif (delay := cursor_retry_delay(err, attempt, stream_ra)) is None:
                 raise err
             await follow_wait(delay)
             waited, attempt = elapsed + delay, attempt + 1

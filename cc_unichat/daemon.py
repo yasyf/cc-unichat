@@ -229,9 +229,14 @@ class Daemon:
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
-        stale = {id for id, e in self.log.pending("rewrite") if pages.stale(self.state, e)}
+        fresh = {e.data["run"]: id for id, e in outbox if e.kind == "run.follow"}
         if isinstance(prev := before.subjects.get(subject), Run) and prev.open and not self.state[subject].open:
-            stale |= {id for id, e in self.log.pending("run.follow") if e.data["run"] == subject}
+            fresh[subject] = ""
+        stale = {id for id, e in self.log.pending("rewrite") if pages.stale(self.state, e)}
+        if fresh:
+            stale |= {
+                id for id, e in self.log.pending("run.follow") if (r := e.data["run"]) in fresh and id != fresh[r]
+            }
         self.cancel(stale)
         for id, effect in outbox:
             self.spawn(id, effect)
@@ -271,6 +276,9 @@ class Daemon:
         if id in self.cancelled:
             self.cancelled.discard(id)
             return
+        if outcome is not None and effect.kind == "run.follow" and (stream := effect.data.get("stream")) is not None:
+            if isinstance(cur := self.state.subjects.get(effect.data["run"]), Run) and cur.stream != stream:
+                outcome = None
         if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
             outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
         if outcome is None:
