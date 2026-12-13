@@ -461,19 +461,26 @@ async def _run_trial_async(
                     _advance_clock(daemon, cur_at, float(wake["at"]))
                     if widx > 1:
                         await _deliver_wave(daemon, case, order, wid, snaps)
-                    for ans in wake.get("owner_answers") or ():
+                    owner_answers = wake.get("owner_answers") or ()
+                    delivered_answers = 0
+                    for ans in owner_answers:
                         if (target := match_decisions(case, daemon.state).get(ans["decision_id"])) and target.open:
                             daemon.submit("decision.answered", target.id, {"answer": ans["choice"]})
                             await _drain(daemon)
-                        if words := ans.get("words"):
-                            daemon.submit("owner.said", f"eval/{wid}/{ans['decision_id']}", {"text": words})
-                            await _drain(daemon)
+                            delivered_answers += 1
+                            if words := ans.get("words"):
+                                daemon.submit("owner.said", f"eval/{wid}/{ans['decision_id']}", {"text": words})
+                                await _drain(daemon)
                     for msg in wake.get("owner_messages") or ():
                         daemon.submit("owner.said", f"eval/{msg['id']}", {"text": msg["text"]})
                         await _drain(daemon)
 
                     ln = daemon.state[lane_id]
-                    if isinstance(ln, Lane) and ln.run is None:
+                    if (
+                        isinstance(ln, Lane)
+                        and ln.run is None
+                        and (not owner_answers or delivered_answers > 0 or bool(wake.get("owner_messages")))
+                    ):
                         daemon.submit("owner.said", f"eval/{wid}/wake", {"text": wake["trigger"]})
                         await _drain(daemon)
                         ln = daemon.state[lane_id]
