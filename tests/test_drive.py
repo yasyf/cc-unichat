@@ -1754,24 +1754,21 @@ def test_review_118032_atomically_refuse_edits_affecting_running_checks_and_succ
     }
     story("drive.started", ask2, drive=defn2)
 
-    # 1. Running check c1 on 'a': refuse editing, removing, or prepending before c1 by name!
+    # 1. Running check c1 on 'a': edits/removals/prepends/kind-edits are NOT refused and do NOT interrupt c1!
+    ask1 = story.state[a].ask
     story("run.ended", live_run(story.state, a), outcome="ok", result="built")
     c1_run = live_run(story.state, a_c1)
-    for bad_rev in (
+    for ok_rev in (
         {"items": [{"id": "a", "checks": [{"id": "c1", "command": "echo changed"}]}]},
         {"items": [{"id": "a", "criteria": None, "checks": []}]},
         {"items": [{"id": "a", "checks": [{"id": "c0", "command": "echo pre"}, {"id": "c1", "command": "echo v1"}]}]},
         {"kinds": {"shared": {"checks": [{"id": "c1", "command": "echo kind-changed"}]}}},
     ):
-        target = ask2 if "kinds" in bad_rev else "lane-a"
-        if target == "lane-a":
-            target = story.state[a].ask
-        err = refuse_revise(story.state, target, bad_rev)
-        assert err and "c1" in err and a_c1 in err, (bad_rev, err)
+        target = ask2 if "kinds" in ok_rev else ask1
+        assert refuse_revise(story.state, target, ok_rev) is None, ok_rev
     assert story.state[c1_run].open and not hosts.run_fenced(story.state, story.state[c1_run])
 
     # Safe edit while c1 is running: append c2 AFTER c1 + boost priority -> accepted, c1 undisturbed!
-    ask1 = story.state[a].ask
     eff_safe_chk = story(
         "drive.revised",
         ask1,
@@ -1789,11 +1786,16 @@ def test_review_118032_atomically_refuse_edits_affecting_running_checks_and_succ
     assert story.state[c1_run].open and not hosts.run_fenced(story.state, story.state[c1_run])
     assert story.state[a].needs["children"] == [a_c1, f"{a}.check.c2"]
 
-    # 2. Running review on 'with_rev': refuse changing criteria or prepending check by review id!
+    # 2. Running review on 'with_rev': changing criteria is NOT refused, does NOT interrupt rev_run, and applies next!
     story("run.ended", live_run(story.state, wrev), outcome="ok", result="draft")
     rev_run = live_run(story.state, wrev_r)
-    err_rev = refuse_revise(story.state, ask1, {"items": [{"id": "with_rev", "criteria": [{"text": "Stricter"}]}]})
-    assert err_rev and wrev_r in err_rev and story.state[rev_run].open
+    eff_rev = story("drive.revised", ask1, revise={"items": [{"id": "with_rev", "criteria": [{"text": "Stricter"}]}]})
+    assert not any(e.kind == "run.stop" for e in eff_rev)
+    assert story.state[rev_run].open and not hosts.run_fenced(story.state, story.state[rev_run])
+    assert "Quality" in story.state[wrev_r].brief and "pending" in story.state[wrev].needs
+    story("run.ended", rev_run, outcome="ok", result=_verdict(True, "c1", "v1 quality ok"))
+    assert story.state[wrev_r].open and "verdict" not in story.state[wrev_r].needs
+    assert "Stricter" in story.state[wrev_r].brief and live_run(story.state, wrev_r) != rev_run
 
     # 3. Complete a's checks so down1 is RUNNING; complete over so down_over is RUNNING.
     story("run.ended", c1_run, outcome="ok", result="v1 ok")
@@ -3610,7 +3612,7 @@ async def test_review_rework_replay_rebuild_no_stale_approval_or_duplicate_work(
         assert "seq" in rev_reply
         assert daemon.state[rv_r].open and "verdict" not in daemon.state[rv_r].needs
         rv_r_live = live_run(daemon.state, rv_r)
-        # Fence via another criteria edit while rv_r_live is running -> late passing run.ended must be refused/ignored!
+        # Amending criteria while rv_r_live is running is accepted without interrupting rv_r_live; V3 runs next!
         rev_reply2 = daemon.answer(
             {
                 "kind": "drive.revised",
@@ -3618,11 +3620,19 @@ async def test_review_rework_replay_rebuild_no_stale_approval_or_duplicate_work(
                 "data": {"revise": {"items": [{"id": "revisable", "criteria": [{"text": "V3 check"}]}]}},
             }
         )
-        assert "refused" in rev_reply2 and "(running)" in rev_reply2["refused"]
-        # Now crash rv_r_live (max_rework=0, block_successors=False) -> advised, no stale verdict!
+        assert "seq" in rev_reply2
+        assert daemon.state[rv_r_live].open and not hosts.run_fenced(daemon.state, daemon.state[rv_r_live])
+        assert "V2 stricter check" in daemon.state[rv_r].brief and "pending" in daemon.state[rv_w].needs
+        # Crashing rv_r_live (max_rework=0, block_successors=False) flushes V3 rather than settling on stale V2!
         daemon.submit("run.ended", rv_r_live, {"outcome": "failed", "result": "v2 review crash"})
+        assert daemon.state[rv_r].open and "V3 check" in daemon.state[rv_r].brief
+        assert "verdict" not in daemon.state[rv_r].needs and "advised" not in daemon.state[rv_r].needs
+        rv_r_v3 = live_run(daemon.state, rv_r)
+        assert rv_r_v3 != rv_r_live
+        # Now crash rv_r_v3 under V3 -> advised with V3 failure reason, no stale verdict!
+        daemon.submit("run.ended", rv_r_v3, {"outcome": "failed", "result": "v3 review crash"})
         assert daemon.state[rv_r].outcome == "advised" and "verdict" not in daemon.state[rv_r].needs
-        assert "v2 review crash" in (daemon.state[rv_r].why or "")
+        assert "v3 review crash" in (daemon.state[rv_r].why or "")
         # Unrelated sibling revise does not reopen an advised review or duplicate its runs.
         rv_runs_before = len([r for r in daemon.state.of(Run) if r.about == rv_r])
         sib_rev = daemon.answer(
@@ -4499,3 +4509,574 @@ def test_review_capacity_accounting_and_legacy_replay(tmp_path: Path, monkeypatc
         assert Log(db).replay() == st and Log(db).replay(rebuild=True) == st and st.defects == {}
     finally:
         log.db.close()
+
+
+@pytest.mark.anyio
+async def test_live_amendments_during_work_check_review_queued_siblings_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Amendments during work/check/review never refuse or interrupt active rounds, update queued siblings
+    immediately, never count stale evidence for new criteria, update reviewer briefs, and replay without compiling."""
+    assert not hasattr(drive, "plan_children")
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    stops: list[str] = []
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        if effect.kind == "run.stop":
+            stops.append(effect.data["run"])
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    db = tmp_path / "log.db"
+    daemon = Daemon(Log(db), execs, now=lambda: 200.0)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        pre_rows = daemon.log.db.execute("select id, kind, data from subjects").fetchall()
+        pre_meta = daemon.log.db.execute("select key, value from state").fetchall()
+
+        def assert_replay_without_compiler() -> None:
+            cur_rows = daemon.log.db.execute("select id, kind, data from subjects").fetchall()
+            cur_meta = daemon.log.db.execute("select key, value from state").fetchall()
+
+            def forbidden(*args: Any, **kwargs: Any) -> Any:
+                raise AssertionError("replay must not recompile or revalidate stored drive plans")
+
+            with daemon.log.db:
+                daemon.log.db.execute("delete from subjects")
+                daemon.log.db.executemany("insert into subjects values(?,?,?)", pre_rows)
+                daemon.log.db.execute("delete from state")
+                daemon.log.db.executemany("insert into state values(?,?)", pre_meta)
+            try:
+                with monkeypatch.context() as mp:
+                    for name in (
+                        "compile_drive",
+                        "plan_start",
+                        "plan_revise",
+                        "validate_schema",
+                        "validate_fields",
+                        "merge_kinds",
+                    ):
+                        mp.setattr(drive, name, forbidden)
+                    mp.setattr(hosts, "valid_work", forbidden)
+                    assert Log(db).replay() == daemon.state
+                    assert Log(db).replay(rebuild=True) == daemon.state
+                    assert daemon.state.defects == {}
+            finally:
+                with daemon.log.db:
+                    daemon.log.db.execute("delete from subjects")
+                    daemon.log.db.executemany("insert into subjects values(?,?,?)", cur_rows)
+                    daemon.log.db.execute("delete from state")
+                    daemon.log.db.executemany("insert into state values(?,?)", cur_meta)
+
+        defn = {
+            "deliverable": "Live amendments across work, check, review, and queued siblings",
+            "limits": {"workers": 3, "jobs": 4},
+            "kinds": {
+                "impl": {
+                    "worker": "builder",
+                    "criteria": [{"text": "V1 check", "check": "c1"}, {"text": "V1 review criterion"}],
+                    "checks": [{"id": "c1", "command": "echo v1"}],
+                    "verify": True,
+                    "max_rework": 2,
+                }
+            },
+            "items": [
+                {"id": "during_work", "kind": "impl", "brief": "Amend while work runs", "priority": 5},
+                {"id": "during_check", "kind": "impl", "brief": "Amend while check runs", "priority": 4},
+                {"id": "during_review", "kind": "impl", "brief": "Amend while review runs", "priority": 3},
+                {"id": "pool_sib", "kind": "impl", "brief": "Pool-queued sibling", "priority": 1},
+                {"id": "down_chk", "worker": "rote", "brief": "After during_check", "after": ["during_check"]},
+                {"id": "down_rev", "worker": "rote", "brief": "After during_review", "after": ["during_review"]},
+            ],
+        }
+        st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        assert "seq" in st
+        ask_id = st["ask"]
+        dw, dc, dr, ps = (st["tasks"][k] for k in ("during_work", "during_check", "during_review", "pool_sib"))
+        dchk, drev = st["tasks"]["down_chk"], st["tasks"]["down_rev"]
+        # Deterministic dispatch respects workers=3: top 3 priorities launch; pool_sib stays queued.
+        dw_r0, dc_r0, dr_r0 = live_run(daemon.state, dw), live_run(daemon.state, dc), live_run(daemon.state, dr)
+        assert not any(r.about == ps for r in daemon.state.of(Run))
+
+        # 1. During WORK running on during_work: amend directly -> no stop, children update to V2 immediately.
+        rv_w = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {
+                    "revise": {
+                        "items": [
+                            {
+                                "id": "during_work",
+                                "criteria": [{"text": "W2 check", "check": "c1"}, {"text": "W2 reviewer proof"}],
+                                "checks": [{"id": "c1", "command": "echo w2"}],
+                            }
+                        ]
+                    }
+                },
+            }
+        )
+        assert "seq" in rv_w and stops == []
+        assert daemon.state[dw_r0].open and not hosts.run_fenced(daemon.state, daemon.state[dw_r0])
+        assert daemon.state[f"{dw}.check.c1"].needs["command"] == "echo w2"
+        assert "W2 reviewer proof" in daemon.state[f"{dw}.review"].brief
+        # Complete dc & dr work first (dc enters check on jobs pool; dr enters review on workers pool);
+        # keep pool_sib queued by adding another higher-priority queued sibling after during_check.
+        daemon.submit("run.ended", dw_r0, {"outcome": "ok", "result": "dw round 0"})
+        # pool_sib takes the freed worker slot (dc, dr, pool_sib = 3/3 workers); finish dc work so a worker slot opens.
+        ps_r0 = live_run(daemon.state, ps)
+        daemon.submit("run.ended", dc_r0, {"outcome": "ok", "result": "dc v0"})
+        dc_chk_r0 = live_run(daemon.state, f"{dc}.check.c1")
+        # Now dw's w2 check fails -> rework round 1 launches immediately with W2 criteria & checks in prompt!
+        daemon.submit("run.ended", live_run(daemon.state, f"{dw}.check.c1"), {"outcome": "failed", "result": "w2 fail"})
+        dw_r1 = live_run(daemon.state, dw)
+        dw_proj = json.loads(run.prompt(daemon.state, {"run": dw_r1, "about": dw, "role": "builder"}))["projection"]
+        assert dw_proj["criteria"][1]["text"] == "W2 reviewer proof"
+        assert dw_proj["checks"] == [{"id": "c1", "command": "echo w2", "host": "box"}]
+        daemon.submit("run.ended", dw_r1, {"outcome": "ok", "result": "dw round 1"})
+        daemon.submit("run.ended", live_run(daemon.state, f"{dw}.check.c1"), {"outcome": "ok", "result": "w2 ok"})
+        dw_rev_run = live_run(daemon.state, f"{dw}.review")
+        dw_rev_proj = json.loads(
+            run.prompt(daemon.state, {"run": dw_rev_run, "about": f"{dw}.review", "role": "review"})
+        )["projection"]
+        assert "W2 reviewer proof" in dw_rev_proj["subject"]["brief"]
+        assert "V1 review criterion" not in dw_rev_proj["subject"]["brief"]
+        daemon.submit("run.ended", dw_rev_run, {"outcome": "ok", "result": _verdict(True, "c2", "w2 proof verified")})
+        assert daemon.state[f"{dw}.review"].outcome == "ok"
+
+        # Move during_review into RUNNING review; keep pool_sib running + add two queued siblings (pool & dep queued).
+        daemon.submit("run.ended", dr_r0, {"outcome": "ok", "result": "dr v0"})
+        daemon.submit("run.ended", live_run(daemon.state, f"{dr}.check.c1"), {"outcome": "ok", "result": "dr c1 v1"})
+        dr_rev_r0 = live_run(daemon.state, f"{dr}.review")
+        add_q = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {
+                    "revise": {
+                        "limits": {"workers": 2},
+                        "items": [
+                            {"id": "queued_pool", "kind": "impl", "brief": "Queued on worker cap", "priority": 0},
+                            {
+                                "id": "queued_next",
+                                "kind": "impl",
+                                "brief": "Queued sibling waiting on during_check",
+                                "after": ["during_check"],
+                            },
+                        ],
+                    }
+                },
+            }
+        )
+        assert "seq" in add_q and ps_r0 == live_run(daemon.state, ps)
+        qp, qn = add_q["tasks"]["queued_pool"], add_q["tasks"]["queued_next"]
+        assert not any(r.about in (qp, qn) for r in daemon.state.of(Run))
+
+        # 2 & 3. Amend kind 'impl' while during_check.check.c1 AND during_review.review are BOTH RUNNING!
+        rv_kind = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {
+                    "revise": {
+                        "kinds": {
+                            "impl": {
+                                "criteria": [{"text": "V2 check", "check": "c1"}, {"text": "V2 strict review"}],
+                                "checks": [{"id": "c1", "command": "echo v2"}],
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        assert "seq" in rv_kind and rv_kind["kinds"] == {"impl": 2} and stops == []
+        # Active check & active review are NOT interrupted and keep original V1 command/brief!
+        assert daemon.state[dc_chk_r0].open and not hosts.run_fenced(daemon.state, daemon.state[dc_chk_r0])
+        assert daemon.state[f"{dc}.check.c1"].needs["command"] == "echo v1"
+        assert daemon.state[dr_rev_r0].open and not hosts.run_fenced(daemon.state, daemon.state[dr_rev_r0])
+        assert "V1 review criterion" in daemon.state[f"{dr}.review"].brief
+        # Both pool-queued and dep-queued siblings update IMMEDIATELY to V2 before ever starting!
+        for sib_id in (qp, qn):
+            assert daemon.state[f"{sib_id}.check.c1"].needs["command"] == "echo v2"
+            assert "V2 strict review" in daemon.state[f"{sib_id}.review"].brief
+            assert "V1 review criterion" not in daemon.state[f"{sib_id}.review"].brief
+        assert_replay_without_compiler()
+
+        # Raise workers limit back so newly unblocked checks/reviews/successors launch without slot waiting.
+        assert "seq" in daemon.answer(
+            {"kind": "drive.revised", "subject": ask_id, "data": {"revise": {"limits": {"workers": 6}}}}
+        )
+        # pool_sib & queued_pool both run; queued_pool starts with V2 criteria & checks in its round-0 prompt!
+        qp_r0 = live_run(daemon.state, qp)
+        qp_proj = json.loads(run.prompt(daemon.state, {"run": qp_r0, "about": qp, "role": "builder"}))["projection"]
+        assert qp_proj["criteria"][1]["text"] == "V2 strict review"
+        assert qp_proj["checks"] == [{"id": "c1", "command": "echo v2", "host": "box"}]
+
+        # Case 2A: during_check's active V1 check PASSES -> stale V1 pass NOT counted; V2 check runs next!
+        daemon.submit("run.ended", dc_chk_r0, {"outcome": "ok", "result": "v1 stale check pass"})
+        assert daemon.state[f"{dc}.check.c1"].open and daemon.state[f"{dc}.check.c1"].needs["command"] == "echo v2"
+        assert "V2 strict review" in daemon.state[f"{dc}.review"].brief
+        assert not any(r.about in (f"{dc}.review", dchk, qn) for r in daemon.state.of(Run))
+        dc_chk_r1 = live_run(daemon.state, f"{dc}.check.c1")
+        assert dc_chk_r1 != dc_chk_r0
+        daemon.submit("run.ended", dc_chk_r1, {"outcome": "ok", "result": "v2 fresh check pass"})
+        dc_rev_r0 = live_run(daemon.state, f"{dc}.review")
+        dc_rev_proj = json.loads(
+            run.prompt(daemon.state, {"run": dc_rev_r0, "about": f"{dc}.review", "role": "review"})
+        )["projection"]
+        assert "V2 strict review" in dc_rev_proj["subject"]["brief"]
+        assert dc_rev_proj["evidence"][0]["checks"] == [{"id": "c1", "outcome": "ok", "result": "v2 fresh check pass"}]
+        daemon.submit("run.ended", dc_rev_r0, {"outcome": "ok", "result": _verdict(True, "c2", "v2 check & review ok")})
+        assert any(r.about == dchk for r in daemon.state.of(Run))
+        assert any(r.about == qn for r in daemon.state.of(Run))
+
+        # Case 3A: during_review's active V1 review PASSES -> stale V1 verdict CLEARED, V2 check+review run!
+        daemon.submit("run.ended", dr_rev_r0, {"outcome": "ok", "result": _verdict(True, "c2", "stale v1 approval")})
+        assert daemon.state[f"{dr}.check.c1"].open and daemon.state[f"{dr}.check.c1"].needs["command"] == "echo v2"
+        assert daemon.state[f"{dr}.review"].open and "verdict" not in daemon.state[f"{dr}.review"].needs
+        assert "V2 strict review" in daemon.state[f"{dr}.review"].brief
+        assert not any(r.about == drev for r in daemon.state.of(Run))
+        daemon.submit("run.ended", live_run(daemon.state, f"{dr}.check.c1"), {"outcome": "ok", "result": "dr c1 v2 ok"})
+        dr_rev_r1 = live_run(daemon.state, f"{dr}.review")
+        assert dr_rev_r1 != dr_rev_r0
+        dr_rev_proj = json.loads(
+            run.prompt(daemon.state, {"run": dr_rev_r1, "about": f"{dr}.review", "role": "review"})
+        )["projection"]
+        assert "V2 strict review" in dr_rev_proj["subject"]["brief"]
+        assert "V1 review criterion" not in dr_rev_proj["subject"]["brief"]
+        assert "earlier_runs" not in dr_rev_proj
+        assert dr_rev_proj["evidence"][0]["checks"] == [{"id": "c1", "outcome": "ok", "result": "dr c1 v2 ok"}]
+        daemon.submit("run.ended", dr_rev_r1, {"outcome": "ok", "result": _verdict(True, "c2", "dr v2 verified")})
+        assert any(r.about == drev for r in daemon.state.of(Run))
+        assert daemon.state[f"{dr}.review"].needs["verdict"] == "dr v2 verified"
+        drev_ev = hosts.dep_evidence(daemon.state, daemon.state[drev])[0]
+        assert "dr v2 verified" in drev_ev["gate_result"] and "stale v1 approval" not in drev_ev["gate_result"]
+
+        # Case 3B: Amend queued_next during its check -> check FAILS -> rework round 1 uses amended criteria!
+        daemon.submit("run.ended", live_run(daemon.state, qn), {"outcome": "ok", "result": "qn v0"})
+        qn_chk_r0 = live_run(daemon.state, f"{qn}.check.c1")
+        rv_qn = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {
+                    "revise": {
+                        "items": [
+                            {
+                                "id": "queued_next",
+                                "criteria": [{"text": "V3 check", "check": "c1"}, {"text": "V3 final review"}],
+                                "checks": [{"id": "c1", "command": "echo v3"}],
+                            }
+                        ]
+                    }
+                },
+            }
+        )
+        assert "seq" in rv_qn and stops == [] and daemon.state[qn_chk_r0].open
+        daemon.submit("run.ended", qn_chk_r0, {"outcome": "failed", "result": "v2 check failed"})
+        qn_w_r1 = live_run(daemon.state, qn)
+        assert daemon.state[qn].needs["reworks"] == 1
+        assert daemon.state[f"{qn}.check.c1"].needs["command"] == "echo v3"
+        assert "V3 final review" in daemon.state[f"{qn}.review"].brief
+        qn_proj = json.loads(run.prompt(daemon.state, {"run": qn_w_r1, "about": qn, "role": "builder"}))["projection"]
+        assert qn_proj["checks"] == [{"id": "c1", "command": "echo v3", "host": "box"}]
+        assert qn_proj["criteria"][1]["text"] == "V3 final review"
+
+        # Case 3C: Amend queued_pool during its review -> review FAILS -> rework round 1 uses V4 criteria & brief!
+        daemon.submit("run.ended", qp_r0, {"outcome": "ok", "result": "qp v0"})
+        daemon.submit("run.ended", live_run(daemon.state, f"{qp}.check.c1"), {"outcome": "ok", "result": "qp c1 ok"})
+        qp_rev_r0 = live_run(daemon.state, f"{qp}.review")
+        rv_qp = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {
+                    "revise": {
+                        "items": [
+                            {
+                                "id": "queued_pool",
+                                "criteria": [{"text": "V4 check", "check": "c1"}, {"text": "V4 rework review"}],
+                                "checks": [{"id": "c1", "command": "echo v4"}],
+                            }
+                        ]
+                    }
+                },
+            }
+        )
+        assert "seq" in rv_qp and stops == [] and daemon.state[qp_rev_r0].open
+        assert "V2 strict review" in daemon.state[f"{qp}.review"].brief
+        daemon.submit("run.ended", qp_rev_r0, {"outcome": "ok", "result": _verdict(False, "c2", "v2 proof missing")})
+        qp_w_r1 = live_run(daemon.state, qp)
+        assert daemon.state[qp].needs["reworks"] == 1
+        assert daemon.state[f"{qp}.check.c1"].needs["command"] == "echo v4"
+        assert "V4 rework review" in daemon.state[f"{qp}.review"].brief
+        daemon.submit("run.ended", qp_w_r1, {"outcome": "ok", "result": "qp v1 fixed"})
+        daemon.submit("run.ended", live_run(daemon.state, f"{qp}.check.c1"), {"outcome": "ok", "result": "v4 ok"})
+        qp_rev_r1 = live_run(daemon.state, f"{qp}.review")
+        qp_rev_proj = json.loads(
+            run.prompt(daemon.state, {"run": qp_rev_r1, "about": f"{qp}.review", "role": "review"})
+        )["projection"]
+        assert "V4 rework review" in qp_rev_proj["subject"]["brief"]
+        assert "V2 strict review" not in qp_rev_proj["subject"]["brief"]
+        assert qp_rev_proj["evidence"][0]["checks"] == [{"id": "c1", "outcome": "ok", "result": "v4 ok"}]
+        assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+        assert_replay_without_compiler()
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_deferred_gate_rewiring_removal_teardown_advisory_undo_and_graph_refusals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deferred revisions preserve gate rewiring, teardown always_after, gate removal, revert to original,
+    lost-retry flush, undo mid-review flush, and invalid graph refusals without dangling waits."""
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    stops: list[str] = []
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        if effect.kind == "run.stop":
+            stops.append(effect.data["run"])
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    db = tmp_path / "log.db"
+    daemon = Daemon(Log(db), execs, now=lambda: 300.0)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        daemon.submit("lane.asked", "lane-a", {"text": "Drive with decision"})
+        ask_id = f"ask-{daemon.state.seq}"
+        daemon.submit("run.ended", daemon.state["lane-a"].run, {"outcome": "ok"})
+        daemon.submit("decide", ask_id, {"doc": ASKED})
+        dec_id = f"dec-{daemon.state.seq}"
+        daemon.submit("decision.answered", dec_id, {"answer": "Merge"})
+
+        st = daemon.answer(
+            {
+                "kind": "drive.started",
+                "subject": ask_id,
+                "data": {
+                    "drive": {
+                        "deliverable": "Gate rewiring, removal, teardown, undo, and graph refusals",
+                        "items": [
+                            {
+                                "id": "exp",
+                                "worker": "builder",
+                                "brief": "Resource owner",
+                                "checks": [{"id": "c1", "command": "echo c1"}],
+                                "resources": ["vm-a"],
+                                "teardown": "td",
+                            },
+                            {"id": "td", "worker": "operator", "brief": "Cleanup vm-a", "after": ["exp"]},
+                            {
+                                "id": "strip",
+                                "worker": "builder",
+                                "brief": "Checks removed while running",
+                                "checks": [{"id": "s1", "command": "echo s1"}],
+                            },
+                            {"id": "after_strip", "worker": "rote", "brief": "After strip", "after": ["strip"]},
+                            {
+                                "id": "strip_ok",
+                                "worker": "builder",
+                                "brief": "Checks removed while running, completes ok",
+                                "checks": [{"id": "s2", "command": "echo s2"}],
+                            },
+                            {
+                                "id": "after_strip_ok",
+                                "worker": "rote",
+                                "brief": "After strip_ok",
+                                "after": ["strip_ok"],
+                            },
+                            {
+                                "id": "revertable",
+                                "worker": "builder",
+                                "brief": "Amended then reverted",
+                                "criteria": [{"text": "Orig criterion"}],
+                            },
+                            {
+                                "id": "undone",
+                                "worker": "builder",
+                                "brief": "After decision",
+                                "after": [dec_id],
+                                "criteria": [{"text": "U1 criterion"}],
+                            },
+                        ],
+                    }
+                },
+            }
+        )
+        assert "seq" in st
+        exp, td = st["tasks"]["exp"], st["tasks"]["td"]
+        strip, after_strip = st["tasks"]["strip"], st["tasks"]["after_strip"]
+        strip_ok, after_strip_ok = st["tasks"]["strip_ok"], st["tasks"]["after_strip_ok"]
+        rev_item, undone = st["tasks"]["revertable"], st["tasks"]["undone"]
+
+        # Move all 5 items into running check / review!
+        for tid in (exp, strip, strip_ok, rev_item, undone):
+            daemon.submit("run.ended", live_run(daemon.state, tid), {"outcome": "ok", "result": f"{tid} ok"})
+        exp_c1_run = live_run(daemon.state, f"{exp}.check.c1")
+        strip_s1_run = live_run(daemon.state, f"{strip}.check.s1")
+        strip_s2_run = live_run(daemon.state, f"{strip_ok}.check.s2")
+        rev_r0 = live_run(daemon.state, f"{rev_item}.review")
+        undone_r0 = live_run(daemon.state, f"{undone}.review")
+
+        # 1. Replace exp's check c1 -> c2 AND add new downstream d_new after exp while c1 is running!
+        r1 = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {
+                    "revise": {
+                        "items": [
+                            {"id": "exp", "checks": [{"id": "c2", "command": "echo c2"}]},
+                            {"id": "d_new", "worker": "rote", "brief": "Added during deferral", "after": ["exp"]},
+                        ]
+                    }
+                },
+            }
+        )
+        assert "seq" in r1 and stops == [] and daemon.state[exp_c1_run].open
+        d_new = r1["tasks"]["d_new"]
+        # While c1 runs, d_new and td depend on active gate exp.check.c1 (never missing exp.check.c2!).
+        assert daemon.state[d_new].after == (f"{exp}.check.c1",)
+        assert daemon.state[td].after == (f"{exp}.check.c1",)
+        assert daemon.state[td].needs["always_after"] == [f"{exp}.check.c1"]
+        assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+
+        # Invalid graph refusals STILL hold while checks/reviews are running (incl pending ID collision & cycle!).
+        for bad_rev, want in (
+            ({"items": [{"id": "exp.check.c2", "worker": "builder", "brief": "collide"}]}, "collision"),
+            ({"items": [{"id": "td", "after": []}]}, "missing_teardown"),
+            ({"drop": ["td"]}, "missing_teardown"),
+            ({"items": [{"id": "d_new", "after": ["exp", "td"]}, {"id": "td", "after": ["exp", "d_new"]}]}, "cycle"),
+            ({"items": [{"id": "exp", "worker": "find"}]}, "started"),
+            ({"items": [{"id": "d_new", "after": ["nonexistent"]}]}, "unknown_endpoint"),
+        ):
+            bad = daemon.answer({"kind": "drive.revised", "subject": ask_id, "data": {"revise": bad_rev}})
+            assert "refused" in bad and want in bad["refused"], (bad_rev, bad)
+
+        # Complete exp.check.c1 -> flushes pending: c2 created, d_new & td (incl always_after) rewired to c2!
+        daemon.submit("run.ended", exp_c1_run, {"outcome": "ok", "result": "c1 ok"})
+        assert daemon.state[f"{exp}.check.c2"].open
+        assert daemon.state[d_new].after == (f"{exp}.check.c2",)
+        assert daemon.state[td].after == (f"{exp}.check.c2",)
+        assert daemon.state[td].needs["always_after"] == [f"{exp}.check.c2"]
+        assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+        # Fail c2 across reworks -> exp rejected -> td STILL runs via rewired always_after!
+        for _ in range(3):
+            daemon.submit("run.ended", live_run(daemon.state, f"{exp}.check.c2"), {"outcome": "failed", "result": "no"})
+            if daemon.state[exp].open:
+                daemon.submit("run.ended", live_run(daemon.state, exp), {"outcome": "ok", "result": "retry"})
+        assert daemon.state[f"{exp}.check.c2"].outcome == "rejected"
+        assert any(r.about == td for r in daemon.state.of(Run))
+        assert not any(r.about == d_new for r in daemon.state.of(Run))
+
+        # 2. Remove ALL checks on strip (lost try 1) & strip_ok (ok) while running -> gates advance to work!
+        r2 = daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {"revise": {"items": [{"id": "strip", "checks": []}, {"id": "strip_ok", "checks": []}]}},
+            }
+        )
+        assert "seq" in r2 and stops == [] and daemon.state[strip_s1_run].open and daemon.state[strip_s2_run].open
+        daemon.submit("run.ended", strip_s1_run, {"outcome": "lost", "result": "lost try 1"})
+        assert daemon.state[f"{strip}.check.s1"].outcome == "superseded"
+        assert daemon.state[after_strip].after == (strip,)
+        assert any(r.about == after_strip for r in daemon.state.of(Run))
+        daemon.submit("run.ended", strip_s2_run, {"outcome": "ok", "result": "s2 ok"})
+        assert daemon.state[after_strip_ok].after == (strip_ok,)
+        assert any(r.about == after_strip_ok for r in daemon.state.of(Run))
+        assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+
+        # 3. Amend revertable V1 -> V2 -> back to V1 while review runs -> pending clears, V1 pass counts!
+        assert "seq" in daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {"revise": {"items": [{"id": "revertable", "criteria": [{"text": "Temp V2"}]}]}},
+            }
+        )
+        assert "pending" in daemon.state[rev_item].needs
+        assert "seq" in daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {"revise": {"items": [{"id": "revertable", "criteria": [{"text": "Orig criterion"}]}]}},
+            }
+        )
+        assert "pending" not in daemon.state[rev_item].needs and daemon.state[rev_r0].open
+        daemon.submit("run.ended", rev_r0, {"outcome": "ok", "result": _verdict(True, "c1", "orig verified")})
+        assert daemon.state[f"{rev_item}.review"].outcome == "ok"
+        assert daemon.state[f"{rev_item}.review"].needs["verdict"] == "orig verified"
+
+        # 4. Amend undone while review runs, then decision.undone -> decision.answered flushes U2 before re-launch!
+        assert "seq" in daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {"revise": {"items": [{"id": "undone", "criteria": [{"text": "U2 updated criterion"}]}]}},
+            }
+        )
+        assert "pending" in daemon.state[undone].needs and daemon.state[undone_r0].open
+        daemon.submit("decision.undone", dec_id, {})
+        assert hosts.run_fenced(daemon.state, daemon.state[undone_r0])
+        daemon.submit("decision.answered", dec_id, {"answer": "Merge"})
+        assert "pending" not in daemon.state[undone].needs
+        assert "U2 updated criterion" in daemon.state[f"{undone}.review"].brief
+        assert dangling(daemon.state) == [] and stalled(daemon.state) == []
+
+        # 5. Stopping a lane while an item has a pending amendment never revives children when the run finishes!
+        daemon.submit("lane.configured", "lane-stop", {"channel": "C2"})
+        st2 = daemon.answer(
+            {
+                "kind": "drive.started",
+                "subject": "lane-stop",
+                "data": {
+                    "drive": {
+                        "deliverable": "Stopped lane with pending amendment",
+                        "items": [
+                            {
+                                "id": "s1",
+                                "worker": "builder",
+                                "brief": "Stop mid-check",
+                                "checks": [{"id": "chk", "command": "echo v1"}],
+                            }
+                        ],
+                    }
+                },
+            }
+        )
+        s1 = st2["tasks"]["s1"]
+        daemon.submit("run.ended", live_run(daemon.state, s1), {"outcome": "ok", "result": "s1 ok"})
+        s1_chk_run = live_run(daemon.state, f"{s1}.check.chk")
+        assert "seq" in daemon.answer(
+            {
+                "kind": "drive.revised",
+                "subject": "lane-stop",
+                "data": {"revise": {"items": [{"id": "s1", "checks": [{"id": "chk", "command": "echo v2"}]}]}},
+            }
+        )
+        assert "pending" in daemon.state[s1].needs
+        assert "seq" in daemon.answer({"kind": "lane.stopped", "subject": "lane-stop", "data": {"why": "done"}})
+        daemon.submit("run.ended", s1_chk_run, {"outcome": "stopped", "result": "stopped: done"})
+        assert not daemon.state[f"{s1}.check.chk"].open and daemon.state[f"{s1}.check.chk"].outcome == "stopped"
+        assert not any(t.lane == "lane-stop" for t in daemon.state.live(Task))
+        assert Log(db).replay() == daemon.state and Log(db).replay(rebuild=True) == daemon.state
+        assert daemon.state.defects == {"host.lost:box": 1}
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
