@@ -12,9 +12,19 @@ from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import Daemon, refusal
 from cc_unichat.hosts import CAPS, META
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Run, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Release, Run, State, Task, Wait, until
 from cc_unichat.pages import Page
-from cc_unichat.reduce import CHECK_LEASE, JUDGE_LEASE, PUBLISH_TRIES, RUN_LEASE, deliver, place, reduce
+from cc_unichat.reduce import (
+    CHECK_LEASE,
+    JUDGE_LEASE,
+    PUBLISH_TRIES,
+    RELEASE_LEASE,
+    RUN_LEASE,
+    deliver,
+    place,
+    reduce,
+    workspace_held,
+)
 from cc_unichat.run import projection
 from cc_unichat.spend import BUDGET, DEFAULT
 
@@ -2109,3 +2119,192 @@ def test_place_never_picks_folded_roots_for_decision_updates_while_preserving_ex
     assert story("curated", "lane-a", fold=[u1], covers={u1: other}) == [Effect("publish", {"post": u1})]
     assert story.state[u1].folded is True
     assert place(story.state, dec3) is None
+
+
+def test_last_retry_releases_workspace_once_for_lost_twice_unstarted_and_sibling_dedup() -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    # 1. Lost twice on same workspace: kept on first loss, released once on terminal second loss, durable retry works.
+    story = routed()
+    story("task", "ask-1", brief="lost twice", role="builder")
+    r1 = f"run-{story.state.seq}"
+    story("run.started", r1, host="m-1", workspace="w-1", stream="/s/1.jsonl", pid=7)
+    story.at += 10.0
+    first_loss = story("run.ended", r1, outcome="lost")
+    assert releases(first_loss) == []
+    assert story.state[r1].released is False
+    [r2] = [r.id for r in story.state.live(Run) if r.about == "task-3"]
+    story("run.started", r2, host="m-1", workspace="w-1", stream="/s/2.jsonl", pid=8)
+    story.at += 10.0
+    second_loss = story("run.ended", r2, outcome="lost")
+    want = Effect("host.release", {"release": f"release-{r2}", "stream": "/s/2.jsonl"})
+    assert releases(second_loss) == [want]
+    assert story.state["task-3"].outcome == "lost"
+    assert f"release-{r1}" not in story.state.subjects and story.state[f"release-{r2}"].open
+    # Durable release retry still works and clears sibling retained state on success.
+    story("effect.failed", "9.1", kind="host.release", error="RuntimeError('transient')")
+    story.at = story.state[f"release-{r2}"].wait.deadline
+    assert story("deadline.fired", f"release-{r2}", deadline=story.at) == [want]
+    story("host.released", f"release-{r2}", host="m-1", workspace="w-1")
+    assert f"release-{r2}" not in story.state.subjects
+    assert story.state[r2].released is True and story.state[r1].released is True
+
+    # 2. Retry never started (RUN_LEASE fires with stream=None): releases retained same-task receipt once.
+    story("task", "ask-1", brief="retry never started", role="builder")
+    t_ns, r_ns1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r_ns1, host="m-2", workspace="w-2", stream="/s/ns1.jsonl", pid=9)
+    story.at += 10.0
+    assert releases(story("run.ended", r_ns1, outcome="lost")) == []
+    [r_ns2] = [r.id for r in story.state.live(Run) if r.about == t_ns]
+    assert story.state[r_ns2].stream is None
+    story.at = story.state[r_ns2].wait.deadline
+    ns_end = story("deadline.fired", r_ns2, deadline=story.at)
+    want_ns = Effect("host.release", {"release": f"release-{r_ns1}", "stream": "/s/ns1.jsonl"})
+    assert releases(ns_end) == [want_ns]
+    assert story.state[t_ns].outcome == "lost" and story.state[f"release-{r_ns1}"].open
+    story("host.released", f"release-{r_ns1}", host="m-2", workspace="w-2")
+    assert story.state[r_ns1].released is True and f"release-{r_ns1}" not in story.state.subjects
+
+    # 3. Terminal unstarted with no stream: first unstarted retries without releasing; second releases retained receipt.
+    story("task", "ask-1", brief="unstarted twice", role="builder")
+    t_u, r_u1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r_u1, host="m-3", workspace="w-3", stream="/s/u1.jsonl", pid=10)
+    story.at += 10.0
+    assert releases(story("run.ended", r_u1, outcome="lost")) == []
+    [r_u2] = [r.id for r in story.state.live(Run) if r.about == t_u]
+    story.at += 5.0
+    assert releases(story("run.ended", r_u2, outcome="unstarted", result="unstarted: transient")) == []
+    assert story.state[t_u].open
+    [r_u3] = [r.id for r in story.state.live(Run) if r.about == t_u]
+    story.at += 5.0
+    u_end = story("run.ended", r_u3, outcome="unstarted", result="unstarted: down")
+    want_u = Effect("host.release", {"release": f"release-{r_u1}", "stream": "/s/u1.jsonl"})
+    assert releases(u_end) == [want_u]
+    assert story.state[t_u].outcome == "unstarted" and story.state[f"release-{r_u1}"].open
+    story("host.released", f"release-{r_u1}", host="m-3", workspace="w-3")
+    assert story.state[r_u1].released is True
+
+    # 4. Sibling dedup: two retained receipts on same workspace emit one release (latest), distinct workspaces emit one
+    #    each, and an already-open Release for a workspace suppresses a duplicate.
+    story("task", "ask-1", brief="dedup siblings", role="builder")
+    t_d, r_d_live = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    older = Run(
+        id="run-100",
+        wait=None,
+        role="builder",
+        about=t_d,
+        lane="lane-a",
+        host="m-4",
+        workspace="w-4",
+        outcome="lost",
+        stream="/s/d-old.jsonl",
+        finished=10.0,
+        released=False,
+    )
+    newer = Run(
+        id="run-101",
+        wait=None,
+        role="builder",
+        about=t_d,
+        lane="lane-a",
+        host="m-4",
+        workspace="w-4",
+        outcome="lost",
+        stream="/s/d-new.jsonl",
+        finished=20.0,
+        released=False,
+    )
+    distinct = Run(
+        id="run-102",
+        wait=None,
+        role="builder",
+        about=t_d,
+        lane="lane-a",
+        host="m-5",
+        workspace="w-5",
+        outcome="lost",
+        stream="/s/d-other.jsonl",
+        finished=15.0,
+        released=False,
+    )
+    already = Run(
+        id="run-103",
+        wait=None,
+        role="builder",
+        about=t_d,
+        lane="lane-a",
+        host="m-6",
+        workspace="w-6",
+        outcome="lost",
+        stream="/s/d-busy.jsonl",
+        finished=18.0,
+        released=False,
+    )
+    open_rel = Release(id="release-run-103", wait=Wait(deadline=story.at + RELEASE_LEASE), stream="/s/d-busy.jsonl")
+    prior_u = Run(id="run-104", wait=None, role="builder", about=t_d, lane="lane-a", outcome="unstarted", finished=25.0)
+    story.state = story.state.put(older, newer, distinct, already, open_rel, prior_u)
+    dedup_effs = releases(story("run.ended", r_d_live, outcome="unstarted", result="unstarted: down"))
+    assert dedup_effs == [
+        Effect("host.release", {"release": "release-run-101", "stream": "/s/d-new.jsonl"}),
+        Effect("host.release", {"release": "release-run-102", "stream": "/s/d-other.jsonl"}),
+    ]
+    assert "release-run-100" not in story.state.subjects
+
+
+def test_last_retry_release_preserves_foreign_live_owner_protection() -> None:
+    def releases(effects: list[Effect]) -> list[Effect]:
+        return [e for e in effects if e.kind == "host.release"]
+
+    # 1. Foreign live Run owns w-1: terminal retry (both with stream and via retained receipt) must not release w-1.
+    story = routed()
+    story("task", "ask-1", brief="owner A", role="builder")
+    t_a, r_a1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r_a1, host="m-1", workspace="w-1", stream="/s/a1.jsonl", pid=7)
+    story.at += 5.0
+    story("run.ended", r_a1, outcome="lost")
+    [r_a2] = [r.id for r in story.state.live(Run) if r.about == t_a]
+
+    story("task", "ask-1", brief="foreign live owner", role="builder")
+    r_foreign = f"run-{story.state.seq}"
+    story("run.started", r_foreign, host="m-1", workspace="w-1", stream="/s/f.jsonl", pid=8)
+    assert workspace_held(story.state, "w-1")
+
+    story.at = story.state[r_a2].wait.deadline
+    assert releases(story("deadline.fired", r_a2, deadline=story.at)) == []
+    assert story.state[t_a].outcome == "lost" and story.state[r_a1].released is False
+    assert f"release-{r_a1}" not in story.state.subjects
+
+    # Once the foreign live owner finishes, it releases w-1 cleanly.
+    foreign_end = story("run.ended", r_foreign, outcome="ok")
+    assert releases(foreign_end) == [
+        Effect("host.release", {"release": f"release-{r_foreign}", "stream": "/s/f.jsonl"})
+    ]
+    story("host.released", f"release-{r_foreign}", host="m-1", workspace="w-1")
+
+    # 2. Foreign open retrying Task holding w-2 (its retry has stream=None, workspace=None) also protects w-2.
+    story("task", "ask-1", brief="retrying foreign", role="builder")
+    t_f, r_f1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r_f1, host="m-2", workspace="w-2", stream="/s/f1.jsonl", pid=9)
+    story.at += 5.0
+    story("run.ended", r_f1, outcome="lost")
+    [r_f2] = [r.id for r in story.state.live(Run) if r.about == t_f]
+    assert story.state[r_f2].workspace is None and workspace_held(story.state, "w-2")
+
+    story("task", "ask-1", brief="other task on w-2", role="builder")
+    t_b, r_b1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", r_b1, host="m-2", workspace="w-2", stream="/s/b1.jsonl", pid=10)
+    story.at += 5.0
+    story("run.ended", r_b1, outcome="lost")
+    [r_b2] = [r.id for r in story.state.live(Run) if r.about == t_b]
+    story("run.started", r_b2, host="m-2", workspace="w-2", stream="/s/b2.jsonl", pid=11)
+    story.at += 5.0
+    assert releases(story("run.ended", r_b2, outcome="lost")) == []
+    assert story.state[t_b].outcome == "lost" and story.state[r_b2].released is False
+    assert f"release-{r_b2}" not in story.state.subjects and f"release-{r_b1}" not in story.state.subjects
+
+    # When the retrying foreign task terminates (retry never started), it releases w-2 once.
+    story.at = story.state[r_f2].wait.deadline
+    f_end = story("deadline.fired", r_f2, deadline=story.at)
+    assert releases(f_end) == [Effect("host.release", {"release": f"release-{r_f1}", "stream": "/s/f1.jsonl"})]
+    assert not workspace_held(story.state, "w-2")
