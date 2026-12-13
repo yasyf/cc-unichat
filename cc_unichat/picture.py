@@ -80,6 +80,11 @@ DRAWN = re.compile(r'<html[^>]*\bdata-drawn="([^"]*)"')
 SIZE = re.compile(r"(\d+)x(\d+)")
 FAILED, LOCAL = re.compile(r'<html[^>]*\bdata-grammars="([^"]+)"'), "/local/grammars/"
 WAIT_DRAWN = "Promise.resolve(window.__done)"
+SETTLE = (
+    "typeof window.__ccuReady==='function'?window.__ccuReady(true):"
+    "new Promise(r=>{let p='',n=0,t=0;const f=()=>requestAnimationFrame(()=>{const e=document.documentElement,"
+    "k=`${e.scrollWidth}x${e.scrollHeight}`;n=k===p?n+1:0;p=k;if(n>=2||++t>=30)r();else f();});f();})"
+)
 Handler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
 Clip = Callable[[str], tuple[int, int]]
 
@@ -249,9 +254,15 @@ async def drive(
     params: dict[str, Any] = {"format": "png"}
     if clip is not None:
         cw, ch = clip(dom)
-        if ch > height:
-            await devtools.call("Emulation.setDeviceMetricsOverride", metrics | {"height": min(16384, ch)}, session)
-            await devtools.evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))", session)
+        cur = height
+        for _ in range(4):
+            if (want := min(16384, ch)) <= cur:
+                break
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics | {"height": want}, session)
+            cur = want
+            await devtools.evaluate(SETTLE, session)
+            dom = str(await devtools.evaluate("document.documentElement.outerHTML", session))
+            cw, ch = clip(dom)
         params |= {"clip": {"x": 0, "y": 0, "width": cw, "height": ch, "scale": 1}, "captureBeyondViewport": True}
     shot = await devtools.call("Page.captureScreenshot", params, session)
     return dom, base64.b64decode(shot["data"])
