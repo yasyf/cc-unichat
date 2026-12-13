@@ -23,9 +23,9 @@ SLEPT = 60.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.updated task.stopped lane.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell drive.started drive.revised".split()
+    "lane.asked ask.deliverable curated problem tell drive.started drive.revised budget.ceiling".split()
 )
-MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
+MAKES = frozenset("change.reported lane.configured lane.asked ruling context.put problem budget.ceiling".split())
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
 
 
@@ -37,10 +37,13 @@ def normalize_change(subject: Any, data: Mapping[str, Any]) -> tuple[Any, Mappin
 
 
 def prepare(
-    state: State, kind: str, subject: str, data: Mapping[str, Any], *, local: bool = False
+    state: State, kind: str, subject: str, data: Mapping[str, Any], *, local: bool = False, at: float | None = None
 ) -> str | Mapping[str, Any]:
     if kind not in TOOLS:
         return kind
+    if kind == "budget.ceiling":
+        why = spend.ceiling_refusal(state, subject, data, time.time() if at is None else at, local)
+        return data if why is None else why
     subjects = state.subjects
     run, lane = (r := subjects.get(data.get("run"))), r.lane if isinstance(r, Run) else None
     if local and isinstance(run, Run) and hosts.host(run) == "remote":
@@ -120,8 +123,8 @@ def prepare(
     return why if (rule := reduce.RULES.get(kind)) and (why := rule(subjects, subject, data)) is not None else data
 
 
-def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) -> str | None:
-    got = prepare(state, request["kind"], request["subject"], request["data"], local=local)
+def refusal(state: State, request: Mapping[str, Any], *, local: bool = False, at: float | None = None) -> str | None:
+    got = prepare(state, request["kind"], request["subject"], request["data"], local=local, at=at)
     return got if isinstance(got, str) else None
 
 
@@ -216,15 +219,25 @@ class Daemon:
             self.drain()
         return self.append(kind, subject, data, done, queued)
 
-    def wake(self) -> None:
-        if (drift := self.now() - time.monotonic()) - self.drift > SLEPT:
+    def wake(self, at: float | None = None) -> None:
+        now = self.now() if at is None else at
+        if (drift := now - time.monotonic()) - self.drift > SLEPT:
             self.drift = drift
-            self.append("host.woke", "host", {}, None, None)
+            self.append("host.woke", "host", {}, None, None, at=now)
         self.drift = drift
 
-    def append(self, kind: str, subject: str, data: Mapping[str, Any], done: str | None, queued: int | None) -> State:
-        self.wake()
-        before, at = self.state, self.now()
+    def append(
+        self,
+        kind: str,
+        subject: str,
+        data: Mapping[str, Any],
+        done: str | None,
+        queued: int | None,
+        at: float | None = None,
+    ) -> State:
+        at = self.now() if at is None else at
+        self.wake(at)
+        before = self.state
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
@@ -345,7 +358,9 @@ class Daemon:
         if not check:
             self.flush()
             self.drain()
-            self.wake()
+        at = self.now()
+        if not check:
+            self.wake(at)
         if kind == "task" and (data.get("needs") or {}).get("fyi"):
             subject = found.id if (found := reduce.owning(self.state, subject)) else subject
         if kind == "task" and data.get("role") == hosts.JOB:
@@ -358,9 +373,9 @@ class Daemon:
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
             subject = found
-        if isinstance(ev_data := prepare(self.state, ev_kind, subject, data, local=local), str):
+        if isinstance(ev_data := prepare(self.state, ev_kind, subject, data, local=local, at=at), str):
             return {"refused": ev_data}
-        trial = Event(self.state.seq + 1, self.now(), ev_kind, subject, json.loads(json.dumps(ev_data)))
+        trial = Event(self.state.seq + 1, at, ev_kind, subject, json.loads(json.dumps(ev_data)))
         try:  # a call its handler cannot apply is refused to the caller, not logged and lost as a defect
             reduce.applied(self.state, trial)
         except Exception as error:  # still tallied, so a handler bug earns its fix
@@ -371,7 +386,7 @@ class Daemon:
             return {"refused": f"{ev_kind} {subject} cannot be applied: {detail}"}
         if check:
             return drive.check_summary(self.state, ev_data["plan"])
-        state = self.append(kind, subject, ev_data, None, None)
+        state = self.append(kind, subject, ev_data, None, None, at=at)
         if kind == "lane.stopped":
             ctask = next((t.id for t in state.live(Task) if t.needs.get("cleanup_for") == subject), None)
             return {"seq": state.seq, "cleanup": ctask}

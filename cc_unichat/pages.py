@@ -26,7 +26,7 @@ from .hosts import JOB, META, PROFILES, blocked_by, capped, failed_ancestor, loc
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task, Wait
 from .picture import MODULES, SITE
 from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, undo_until, unheard
-from .spend import BUDGET, answered_card, clock, lane_of, summary
+from .spend import BUDGET, Raise, answered_card, clock, lane_of, summary
 
 COST, DASHBOARD, OK = "cost", "http://127.0.0.1:41330/", ("ok", "handoff", "due", "forwarded", "answered")
 BOUND = set("cards live progress tasks waits approve stack staging path change cost metrics custom".split())
@@ -557,7 +557,8 @@ def rows(
     ids = named or [s.id for s in work if s.ask in asks or kind in ("lane", "priority") and s.lane == of]
     if not named and block["kind"] == "waits":
         ids = list(dict.fromkeys([*ids, *(c for a in asks if a in summaries for c in summaries[a].controls)]))
-    kept, absorbed = units(state, [i for i in ids if i in state.subjects])
+    ids = [i for i in ids if (s := state.subjects.get(i)) and not (isinstance(s, Raise) and not s.label)]
+    kept, absorbed = units(state, ids)
     items = [shown(state, i, by, summaries, absorbed.get(i, ()), at, posts) for i in kept]
     out: dict[str, Any] = {"items": items, "decisions": [], "prs": [], "tasks": []}
     for item, s in ((i, state[i["id"]]) for i in items):
@@ -703,7 +704,7 @@ def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any, Any] | None
         s = ask_summaries(state, by, at, posts)
     page, raw, about = state[id], state[id].blocks, state.subjects.get(state[id].about)
     match state.subjects.get(id.removeprefix("page-")):
-        case Decision() as dec:
+        case Decision() as dec if not (isinstance(dec, Raise) and not dec.label):
             about, raw = dec, [{"kind": "cards", "items": [dec.id]}, *raw]
         case Lane() as lane:
             kept = {b["kind"] for b in raw if b["kind"] in BOUND}
@@ -763,7 +764,7 @@ def closed_line(
 def withdrawn(state: State, page: Page, posts: Mapping[str, Sequence[Post]] | None = None) -> bool:
     dec = page.id.startswith("page-dec-")
     s = state.subjects.get(page.id.removeprefix("page-") if dec else page.about)
-    return rejected(state, s, posts) if isinstance(s, Decision) else dec
+    return (rejected(state, s, posts) or (isinstance(s, Raise) and not s.label)) if isinstance(s, Decision) else dec
 
 
 def listed(state: State, at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None) -> list[dict[str, Any]]:
