@@ -123,10 +123,6 @@ host = "local"
 plugin = true
 help = "work that needs the owner's machine identity"
 
-[role.operator.mcp.ccu]
-command = "ccu"
-args = ["mcp", "show", "log", "spend", "problem", "tell"]
-
 [role.find]
 model = "sonnet"
 effort = "medium"
@@ -141,10 +137,6 @@ plugin = true
 effort = "medium"
 host = "local"
 help = "reading and checks, no code"
-
-[role.research.mcp.ccu]
-command = "ccu"
-args = ["mcp", "show", "log", "spend", "problem", "tell"]
 
 [role.review]
 model = "opus"

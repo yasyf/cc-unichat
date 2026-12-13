@@ -6,8 +6,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
-from cc_unichat import cli, mcp, spend
+from cc_unichat import cli, config, mcp, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
@@ -267,3 +268,15 @@ async def test_answer_protocol_initialize_list_call_drive_check_and_notification
 
     assert not is_error
     assert text.startswith("ok: 1 item, first-generation width 1")
+
+
+def test_operator_and_research_profiles_omit_ccu_mcp_while_cli_stays_available() -> None:
+    roles = config.settings()["role"]
+    for role in ("operator", "research"):
+        assert "mcp" not in roles[role]
+        assert roles[role]["strict_mcp"] is False
+        argv = run.command(role, None, True)[0]
+        assert "--strict-mcp-config" not in argv
+        assert json.loads(argv[argv.index("--mcp-config") + 1]) == {"mcpServers": {}}
+    helped = CliRunner().invoke(cli.main, ["mcp", "--help"])
+    assert helped.exit_code == 0 and "Serve ccu's verbs as MCP tools on stdio" in helped.output
