@@ -60,7 +60,8 @@ MAC_GIT, GUARD_TIMEOUT = "/usr/bin/git", 10.0
 GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
 PRIVATE = partial(os.open, mode=0o600)
 PUBLIC_GIT = "https://github.com"
-APFS = ("cp", "-cRp") if sys.platform == "darwin" else ()
+CLONE = "import ctypes, sys; sys.exit(ctypes.CDLL(None).clonefile(*map(str.encode, sys.argv[1:]), 0) and 1)"
+APFS = (sys.executable, "-Ic", CLONE) if sys.platform == "darwin" else ()
 PUBLIC_ENV = (
     "PATH TMPDIR SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE LANG LC_ALL LC_CTYPE "
     "HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy"
