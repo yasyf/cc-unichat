@@ -127,14 +127,11 @@ def evaluate_verdict(review_task: Task | None, body: str | None) -> tuple[bool, 
     def bad(status: str, detail: str) -> tuple[bool, str, list[dict[str, Any]]]:
         return False, detail[:500], [{"id": "review", "kind": "review", "status": status, "detail": detail}]
 
-    v = None
-    if body:
-        if len(blocks := VERDICT_RE.findall(body)) > 1:
-            return bad("missing_evidence", "ambiguous review output: multiple verdict blocks")
-        p = parse_json(blocks[0].strip() if blocks else body.strip())
-        v = p if "verdict" in p else None
+    if len(blocks := VERDICT_RE.findall(body or "")) > 1:
+        return bad("missing_evidence", "ambiguous review output: multiple verdict blocks")
+    v = parse_json(blocks[0] if blocks else (body or ""))
     crit = ", ".join(c["id"] for c in (review_task.needs.get("criteria") or () if review_task else ())) or "review"
-    if not isinstance(v, Mapping):
+    if "verdict" not in v:
         excerpt = " ".join((body or "").split())[:200]
         base = f"missing verdict for {crit}"
         return bad("missing_evidence", f"{base}: {excerpt}" if excerpt else f"{base} (empty review output)")
