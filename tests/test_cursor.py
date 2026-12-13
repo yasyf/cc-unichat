@@ -3068,6 +3068,8 @@ async def test_cursor_follower_stop_during_open_stream_and_during_429_retry_afte
         if daemon_b.timer:
             daemon_b.timer.cancel()
         daemon_b.log.db.close()
+
+
 async def test_cursor_stream_creation_follow_and_settle_use_mode_0600_and_preserve_existing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3151,3 +3153,689 @@ async def test_cursor_stream_creation_follow_and_settle_use_mode_0600_and_preser
     assert lk == "run.ended" and ldata["outcome"] == "ok"
     assert stat.S_IMODE(legacy.stat().st_mode) == 0o644
     assert [json.loads(line)["type"] for line in legacy.read_text().splitlines()] == ["ccu.start", "result", "ccu.exit"]
+
+
+def git_run(real_git: str, *argv: str) -> str:
+    import subprocess
+
+    r = subprocess.run(
+        [real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True, text=True
+    )
+    return r.stdout.strip()
+
+
+def make_demo_repo(tmp_path: Path) -> tuple[str, Path, Path, Path, str, str]:
+    import shutil
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    bare, pusher, clone = tmp_path / "o" / "demo.git", tmp_path / "pusher", tmp_path / "clone"
+    bare.parent.mkdir(parents=True, exist_ok=True)
+    git_run(real_git, "init", "-q", "--bare", "-b", "main", str(bare))
+    git_run(real_git, "clone", "-q", str(bare), str(pusher))
+    (pusher / "marker.txt").write_text("base\n")
+    git_run(real_git, "-C", str(pusher), "add", "marker.txt")
+    git_run(real_git, "-C", str(pusher), "commit", "-q", "-m", "initial")
+    git_run(real_git, "-C", str(pusher), "push", "-q", "origin", "main")
+    main1 = git_run(real_git, "-C", str(pusher), "rev-parse", "HEAD")
+    git_run(real_git, "-C", str(pusher), "checkout", "-q", "-b", "yasyf/feat-1")
+    (pusher / "marker.txt").write_text("v1\n")
+    git_run(real_git, "-C", str(pusher), "commit", "-q", "-am", "v1")
+    sha1 = git_run(real_git, "-C", str(pusher), "rev-parse", "HEAD")
+    git_run(real_git, "-C", str(pusher), "push", "-q", "origin", "yasyf/feat-1")
+    git_run(real_git, "clone", "-q", str(bare), str(clone))
+    return real_git, bare, pusher, clone, main1, sha1
+
+
+@pytest.mark.anyio
+async def test_cursor_drive_head_pins_check_and_review_after_branch_moves_and_preserves_non_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    real_git, bare, pusher, clone, _, sha1 = make_demo_repo(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    Log(home / "log.db").db.close()
+    (home / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run.effects, "HOME", home)
+    monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "KEYS", {})
+    monkeypatch.setattr(run, "PUBLIC_GIT", f"file://{tmp_path}")
+    monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CURSOR_API_KEY", "cur_test_key")
+    monkeypatch.setitem(REPOS, "o/demo", Repo("o/demo", {"cursor_env": "app"}, clone))
+
+    status_calls: list[str] = []
+    archived: list[str] = []
+    mode = {"sse_git": False, "aid": "bc-1", "rid": "cr-1"}
+    git_payload = {"branches": [{"repoUrl": "github.com/o/demo", "branch": "yasyf/feat-1"}]}
+    fake_prose = f"Done. Head SHA: {'0' * 40}\nBranch: bogus/branch"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        aid, rid = mode["aid"], mode["rid"]
+        match (req.method, req.url.path):
+            case ("POST", "/v1/agents"):
+                return httpx.Response(201, json={"agent": {"id": aid, "url": f"https://c/{aid}"}, "run": {"id": rid}})
+            case ("GET", p) if p == f"/v1/agents/{aid}/stream":
+                ev = (
+                    sse("result", {"runId": rid, "status": "FINISHED", "text": fake_prose, "git": git_payload}, eid="1")
+                    if mode["sse_git"]
+                    else sse("status", {"agentId": aid, "status": "FINISHED"}, eid="1")
+                )
+                return httpx.Response(200, stream=SSEStream([ev]))
+            case ("GET", p) if p == f"/v1/agents/{aid}/runs/{rid}":
+                status_calls.append(rid)
+                return httpx.Response(
+                    200, json={"id": rid, "status": "FINISHED", "result": fake_prose, "git": git_payload}
+                )
+            case ("GET", p) if p == f"/v1/agents/{aid}/usage":
+                return httpx.Response(
+                    200,
+                    json={
+                        "runs": [
+                            {
+                                "id": rid,
+                                "usage": {"inputTokens": 100, "outputTokens": 20},
+                                "cost": {"chargedCents": 42.0},
+                            }
+                        ]
+                    },
+                )
+            case ("POST", p) if p.endswith("/archive"):
+                archived.append(p)
+                return httpx.Response(200, json={"status": "ARCHIVED"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(run, "cursor_client", lambda: CursorCloud("cur_test_key", transport=transport))
+
+    capture = tmp_path / "cap"
+    capture.mkdir()
+    box_home_file = tmp_path / "box-home.txt"
+    fake_remote = tmp_path / "fake-cc-remote"
+    fake_remote.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['pool', 'claim']: print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
+        "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']: pass\n"
+        "elif args[:1] == ['step']:\n"
+        "    cmd = args[args.index('--') + 1 :]\n"
+        "    if cmd[:2] == ['uv', 'tool']: raise SystemExit(0)\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
+        f"    env['HOME'] = open({json.dumps(str(box_home_file))}).read().strip()\n"
+        "    env['GIT_CONFIG_NOSYSTEM'] = '1'\n"
+        "    env['GIT_CONFIG_COUNT'] = '1'\n"
+        f"    env['GIT_CONFIG_KEY_0'] = 'url.file://{bare}.insteadOf'\n"
+        "    env['GIT_CONFIG_VALUE_0'] = 'https://github.com/o/demo'\n"
+        "    if cmd[0] == 'python3': cmd[0] = sys.executable\n"
+        "    raise SystemExit(subprocess.call(cmd, env=env, cwd=env['HOME']))\n"
+    )
+    fake_remote.chmod(0o755)
+    monkeypatch.setattr(run, "remote", lambda *verb: [str(fake_remote), *verb])
+
+    def probe_cmd(tag: str) -> str:
+        return (
+            "python3 -c 'import os, pathlib, subprocess; "
+            f"d = pathlib.Path({json.dumps(str(capture))}); "
+            'hd = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(); '
+            f'(d / "{tag}.head").write_text(hd); '
+            f'(d / "{tag}.marker").write_text(pathlib.Path("marker.txt").read_text().strip()); '
+            f'(d / "{tag}.res").write_text(pathlib.Path(os.environ["CCU_RESULT"]).read_text())\''
+        )
+
+    def rev_cmd(tag: str) -> tuple[list[str], bytes]:
+        py = (
+            "import json, pathlib, subprocess, sys; "
+            f"d = pathlib.Path({json.dumps(str(capture))}); "
+            f"(d / '{tag}.in').write_text(sys.stdin.read()); "
+            f"(d / '{tag}.head').write_text("
+            f"subprocess.check_output([{real_git!r}, 'rev-parse', 'HEAD'], text=True).strip()); "
+            f"(d / '{tag}.marker').write_text(pathlib.Path('marker.txt').read_text().strip()); "
+            'print(json.dumps({"type": "result", "subtype": "success", "is_error": False, '
+            '"result": "{\\"verdict\\": \\"pass\\", \\"reasons\\": [\\"exact sha checked\\"]}"}), flush=True)'
+        )
+        return [sys.executable, "-c", py], b""
+
+    async def wait_done(stream: Path, r: Run) -> dict[str, Any]:
+        for _ in range(400):
+            if (info := run.inspect_stream(stream))[3] is not None:
+                done = run.ended_from(r, info, stream)
+                assert done is not None
+                return done[2]
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"{r.id} did not exit")
+
+    lane = Lane(id="lane-a", wait=Wait(owner=True), channel="C1")
+    st_s = State().put(lane)
+    st_s, _ = run.reduce.reduce(
+        st_s,
+        Event(
+            1,
+            1.0,
+            "drive.started",
+            "lane-a",
+            {
+                "drive": {
+                    "deliverable": "Cursor head handoff",
+                    "items": [
+                        {
+                            "id": "w",
+                            "worker": "implement",
+                            "repo": "o/demo",
+                            "brief": "Implement change",
+                            "checks": [
+                                {"id": "loc", "command": probe_cmd("loc"), "host": "local"},
+                                {"id": "box", "command": probe_cmd("box"), "host": "box"},
+                            ],
+                            "verify": True,
+                        },
+                        {
+                            "id": "wb",
+                            "worker": "implement",
+                            "repo": "o/demo",
+                            "brief": "Implement box-reviewed change",
+                            "verify": "builder",
+                        },
+                    ],
+                }
+            },
+        ),
+    )
+    wid, cloc, cbox, rev = "task-1.w", "task-1.w.check.loc", "task-1.w.check.box", "task-1.w.review"
+    wbid, revb = "task-1.wb", "task-1.wb.review"
+    wrun_id = next(r.id for r in st_s.live(Run) if r.about == wid)
+
+    sk, _, sdata = await run.start(
+        "10.0", Effect("run.start", {"run": wrun_id, "role": "implement", "about": wid, "lane": "lane-a"}), st_s
+    )
+    assert sk == "run.started"
+    wstream = Path(sdata["stream"])
+    st_s, _ = run.reduce.reduce(st_s, Event(2, 2.0, "run.started", wrun_id, sdata))
+    fk, _, fdata = await run.follow(
+        "10.1", Effect("run.follow", {"run": wrun_id, "stream": str(wstream), "offset": 0}), st_s
+    )
+    assert fk == "run.ended" and fdata["outcome"] == "ok" and fdata["head"] == sha1 and "head_error" not in fdata
+    assert fdata["dollars"] == 0.42 and fdata["scoped"] is True and status_calls == ["cr-1"]
+    assert any(json.loads(line) == {"type": "ccu.head", "head": sha1} for line in wstream.read_text().splitlines())
+
+    # Move yasyf/feat-1 forward to sha2 AND advance main before any check or review launches.
+    (pusher / "marker.txt").write_text("v2-moved\n")
+    git_run(real_git, "-C", str(pusher), "commit", "-q", "-am", "move branch")
+    sha2 = git_run(real_git, "-C", str(pusher), "rev-parse", "HEAD")
+    git_run(real_git, "-C", str(pusher), "push", "-q", "origin", "yasyf/feat-1")
+    git_run(real_git, "-C", str(pusher), "checkout", "-q", "main")
+    (pusher / "marker.txt").write_text("main-moved\n")
+    git_run(real_git, "-C", str(pusher), "commit", "-q", "-am", "move main")
+    git_run(real_git, "-C", str(pusher), "push", "-q", "origin", "main")
+    assert sha2 != sha1
+
+    st_s, _ = run.reduce.reduce(st_s, Event(3, 3.0, "run.ended", wrun_id, fdata))
+    assert st_s[wrun_id].head == sha1
+    rk, _, rdata = await run.release(
+        "10.2", Effect("host.release", {"release": f"release-{wrun_id}", "stream": str(wstream)}), st_s
+    )
+    assert rk == "host.released" and archived == ["/v1/agents/bc-1/archive"] and rdata["workspace"] == "bc-1"
+
+    # Local check launches at immutable sha1 even though yasyf/feat-1 moved to sha2 and main moved.
+    cloc_run = next(r.id for r in st_s.live(Run) if r.about == cloc)
+    lk, _, lstart = await run.start(
+        "11.0", Effect("run.start", {"run": cloc_run, "role": hosts.JOB, "about": cloc, "lane": "lane-a"}), st_s
+    )
+    assert lk == "run.started"
+    ldata = await wait_done(Path(lstart["stream"]), st_s[cloc_run])
+    assert ldata["outcome"] == "ok" and (capture / "loc.head").read_text() == sha1
+    assert (capture / "loc.marker").read_text() == "v1" and (capture / "loc.res").read_text() == fake_prose
+    st_s, _ = run.reduce.reduce(st_s, Event(4, 4.0, "run.ended", cloc_run, ldata))
+
+    # Box check launches at immutable sha1 too.
+    bh_chk = tmp_path / "box-chk"
+    bh_chk.mkdir()
+    box_home_file.write_text(str(bh_chk))
+    monkeypatch.setitem(
+        run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_checkout": "~/other", "box_repo": "o/other"}
+    )
+    cbox_run = next(r.id for r in st_s.live(Run) if r.about == cbox)
+    bk, _, bstart = await run.start(
+        "12.0", Effect("run.start", {"run": cbox_run, "role": hosts.JOB, "about": cbox, "lane": "lane-a"}), st_s
+    )
+    assert bk == "run.started"
+    bdata = await wait_done(Path(bstart["stream"]), st_s[cbox_run])
+    assert (
+        bdata["outcome"] == "ok"
+        and (capture / "box.head").read_text() == sha1
+        and (capture / "box.marker").read_text() == "v1"
+    )
+    st_s, _ = run.reduce.reduce(st_s, Event(5, 5.0, "run.ended", cbox_run, bdata))
+
+    # Local review (configured clone) launches at immutable sha1 AND dep_evidence carries ref=sha1.
+    rev_run = next(r.id for r in st_s.live(Run) if r.about == rev)
+    monkeypatch.setattr(run, "command", lambda *a, **kw: rev_cmd("rev-loc"))
+    rk1, _, rstart1 = await run.start(
+        "13.0", Effect("run.start", {"run": rev_run, "role": "review", "about": rev, "lane": "lane-a"}), st_s
+    )
+    assert rk1 == "run.started"
+    rd1 = await wait_done(Path(rstart1["stream"]), st_s[rev_run])
+    assert rd1["outcome"] == "ok" and "head" not in rd1
+    assert (capture / "rev-loc.head").read_text() == sha1 and (capture / "rev-loc.marker").read_text() == "v1"
+    rev_proj = json.loads((capture / "rev-loc.in").read_text())["projection"]
+    assert rev_proj["evidence"][0]["ref"] == sha1 and rev_proj["evidence"][0]["repo"] == "o/demo"
+
+    # Unconfigured public HTTPS fallback: cursor_head via SSE result.git (no status call) + review at sha2.
+    monkeypatch.setitem(REPOS, "o/demo", Repo("o/demo", {"cursor_env": "app"}, None))
+    mode |= {"sse_git": True, "aid": "bc-2", "rid": "cr-2"}
+    status_calls.clear()
+    wb_run = next(r.id for r in st_s.live(Run) if r.about == wbid)
+    sk2, _, sdata2 = await run.start(
+        "14.0", Effect("run.start", {"run": wb_run, "role": "implement", "about": wbid, "lane": "lane-a"}), st_s
+    )
+    assert sk2 == "run.started"
+    st_s, _ = run.reduce.reduce(st_s, Event(6, 6.0, "run.started", wb_run, sdata2))
+    fk2, _, fdata2 = await run.follow(
+        "14.1", Effect("run.follow", {"run": wb_run, "stream": sdata2["stream"], "offset": 0}), st_s
+    )
+    assert fk2 == "run.ended" and fdata2["head"] == sha2 and status_calls == []
+    st_s, _ = run.reduce.reduce(st_s, Event(7, 7.0, "run.ended", wb_run, fdata2))
+
+    # Move yasyf/feat-1 again to sha3; baked box review AND public HTTPS local review stay pinned to sha2.
+    git_run(real_git, "-C", str(pusher), "checkout", "-q", "yasyf/feat-1")
+    (pusher / "marker.txt").write_text("v3-moved\n")
+    git_run(real_git, "-C", str(pusher), "commit", "-q", "-am", "v3")
+    git_run(real_git, "-C", str(pusher), "push", "-q", "origin", "yasyf/feat-1")
+
+    bh_rev = tmp_path / "box-rev"
+    bh_rev.mkdir()
+    git_run(real_git, "clone", "-q", str(bare), str(bh_rev / "baked"))
+    box_home_file.write_text(str(bh_rev))
+    monkeypatch.setitem(
+        run.PROFILES, "hosts", run.PROFILES["hosts"] | {"box_checkout": "~/baked", "box_repo": "o/demo"}
+    )
+    revb_run = next(r.id for r in st_s.live(Run) if r.about == revb)
+    monkeypatch.setattr(run, "command", lambda *a, **kw: rev_cmd("rev-box"))
+    rbk, _, rbstart = await run.start(
+        "15.0", Effect("run.start", {"run": revb_run, "role": "builder", "about": revb, "lane": "lane-a"}), st_s
+    )
+    assert rbk == "run.started"
+    rbd = await wait_done(Path(rbstart["stream"]), st_s[revb_run])
+    assert rbd["outcome"] == "ok" and "head" not in rbd
+    assert (capture / "rev-box.head").read_text() == sha2 and (capture / "rev-box.marker").read_text() == "v2-moved"
+
+    # Public HTTPS local review (no clone configured) also checks out immutable sha2.
+    pub_rev_run = Run(id="run-pub-rev", wait=Wait(owner=True), role="review", about=revb, lane="lane-a")
+    st_pub = st_s.put(pub_rev_run)
+    monkeypatch.setattr(run, "command", lambda *a, **kw: rev_cmd("rev-pub"))
+    pk, _, pstart = await run.start(
+        "15.5", Effect("run.start", {"run": "run-pub-rev", "role": "review", "about": revb, "lane": "lane-a"}), st_pub
+    )
+    assert pk == "run.started"
+    pd = await wait_done(Path(pstart["stream"]), pub_rev_run)
+    assert (
+        pd["outcome"] == "ok"
+        and (capture / "rev-pub.head").read_text() == sha2
+        and (capture / "rev-pub.marker").read_text() == "v2-moved"
+    )
+
+    # Non-drive implement task and Cursor review (node=="review") never resolve or record head or call ls-remote.
+    ls_calls: list[tuple[str, ...]] = []
+    real_spawned = run.spawned
+
+    async def spy_spawned(*argv: str, **kw: Any) -> tuple[int, str]:
+        if "ls-remote" in argv:
+            ls_calls.append(argv)
+        return await real_spawned(*argv, **kw)
+
+    monkeypatch.setattr(run, "spawned", spy_spawned)
+    for tag, needs in (("nondrive", {}), ("cursor-review", {"node": "review", "work": wid})):
+        mode |= {"sse_git": False, "aid": f"bc-{tag}", "rid": f"cr-{tag}"}
+        t_st = task_state(needs=needs)
+        t_st = t_st.put(replace(t_st["task-1"], repo="o/demo"))
+        nk, _, ns = await run.start(
+            f"nd-{tag}", Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"}), t_st
+        )
+        assert nk == "run.started"
+        t_st = t_st.put(replace(t_st["run-1"], stream=ns["stream"], host=ns["host"], model=ns["model"]))
+        nfk, _, nfd = await run.follow(
+            f"ndf-{tag}", Effect("run.follow", {"run": "run-1", "stream": ns["stream"], "offset": 0}), t_st
+        )
+        assert nfk == "run.ended" and nfd["outcome"] == "ok" and "head" not in nfd and "head_error" not in nfd
+    assert ls_calls == []
+
+
+@pytest.fixture(scope="module")
+def cursor_demo_repo(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, Path, Path, Path, str, str]:
+    return make_demo_repo(tmp_path_factory.mktemp("cursor-demo"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("git_meta", "want_head", "want_err"),
+    [
+        pytest.param(None, False, None, id="no-git"),
+        pytest.param({}, False, None, id="empty-git"),
+        pytest.param({"branches": []}, False, None, id="empty-branches"),
+        pytest.param(
+            {"branches": [{"repoUrl": "github.com/o/other", "branch": "yasyf/feat-1"}]},
+            False,
+            "o/other",
+            id="wrong-repo",
+        ),
+        pytest.param(
+            {
+                "branches": [
+                    {"repoUrl": "github.com/o/demo", "branch": "b1"},
+                    {"repoUrl": "github.com/o/demo", "branch": "b2"},
+                ]
+            },
+            False,
+            "ambiguous cursor branches",
+            id="ambiguous-multi-branch",
+        ),
+        pytest.param(
+            {"branches": [{"repoUrl": "github.com/o/demo", "branch": "yasyf/feat-1"}, {"branch": "other"}]},
+            False,
+            "missing repoUrl",
+            id="missing-repo-url",
+        ),
+        pytest.param({"branches": [{"repoUrl": "github.com/o/demo"}]}, False, "missing branch", id="missing-branch"),
+        pytest.param(
+            {"branches": [{"repoUrl": "github.com/o/demo", "branch": "bad..ref"}]},
+            False,
+            "invalid cursor branch",
+            id="invalid-branch",
+        ),
+        pytest.param("bad-git", False, "malformed", id="malformed-git"),
+        pytest.param(
+            {"branches": [{"repoUrl": "github.com/o/demo", "branch": "yasyf/missing"}]},
+            False,
+            "not found",
+            id="branch-missing-on-remote",
+        ),
+        pytest.param(
+            {
+                "branches": [
+                    {"repoUrl": "github.com/o/demo", "branch": "yasyf/feat-1"},
+                    {"repoUrl": "https://github.com/O/DEMO.git", "branch": "refs/heads/yasyf/feat-1"},
+                ]
+            },
+            True,
+            None,
+            id="dedup-same-branch-url-variants",
+        ),
+    ],
+)
+async def test_cursor_drive_head_no_push_wrong_repo_and_ambiguous_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cursor_demo_repo: tuple[str, Path, Path, Path, str, str],
+    git_meta: Any,
+    want_head: bool,
+    want_err: str | None,
+) -> None:
+    _, _, _, clone, _, sha1 = cursor_demo_repo
+    prose = f"Branch: yasyf/feat-1\nHead SHA: {sha1}"
+    run_resp: dict[str, Any] = {"id": "cr-1", "status": "FINISHED", "result": prose}
+    if git_meta is not None:
+        run_resp["git"] = git_meta
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/agents/bc-1/runs/cr-1":
+            return httpx.Response(200, json=run_resp)
+        if req.url.path == "/v1/agents/bc-1/usage":
+            return httpx.Response(200, json={"runs": [{"id": "cr-1", "usage": {}, "cost": {"chargedCents": 10.0}}]})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    configure(tmp_path, monkeypatch, handler)
+    monkeypatch.setitem(REPOS, "o/demo", Repo("o/demo", {"cursor_env": "app"}, clone))
+    st = task_state(needs={"node": "work", "item": "w"})
+    st = st.put(replace(st["task-1"], repo="o/demo"))
+    stream = run.HOME / "runs" / "case.jsonl"
+    stream.parent.mkdir(parents=True, exist_ok=True)
+    head = {
+        "type": "ccu.start",
+        "driver": CURSOR,
+        "host": f"{CURSOR}:bc-1",
+        "agent_id": "bc-1",
+        "run_id": "cr-1",
+        "model": "gemini-4-neon",
+    }
+    stream.write_text(json.dumps(head) + "\n")
+
+    kind, _, data = await run.cursor_settle(run.cursor_client(), stream, head, st["run-1"], st)
+    assert kind == "run.ended" and data["outcome"] == "ok" and data["result"] == prose
+    if want_head:
+        assert data["head"] == sha1 and "head_error" not in data
+    else:
+        assert "head" not in data
+        if want_err is None:
+            assert "head_error" not in data
+        else:
+            assert want_err in data["head_error"] and want_err in capsys.readouterr().err
+
+    if want_err == "not found":
+        monkeypatch.setitem(REPOS, "o/demo", Repo("o/demo", {"cursor_env": "app"}, None))
+        monkeypatch.setattr(run, "PUBLIC_GIT", f"file://{tmp_path / 'nope'}")
+        s2 = run.HOME / "runs" / "lsfail.jsonl"
+        s2.write_text(json.dumps(head) + "\n")
+        _, _, d2 = await run.cursor_settle(
+            run.cursor_client(),
+            s2,
+            head,
+            st["run-1"],
+            st,
+            status="FINISHED",
+            result=prose,
+            git={"branches": [{"repoUrl": "github.com/o/demo", "branch": "yasyf/feat-1"}]},
+        )
+        assert d2["outcome"] == "ok" and "head" not in d2 and "could not resolve" in d2["head_error"]
+
+
+@pytest.mark.anyio
+async def test_cursor_drive_head_retry_rework_stop_restart_and_no_stale_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_git, _, pusher, clone, main1, sha1 = make_demo_repo(tmp_path)
+    (pusher / "marker.txt").write_text("v2\n")
+    git_run(real_git, "-C", str(pusher), "commit", "-q", "-am", "v2")
+    sha2 = git_run(real_git, "-C", str(pusher), "rev-parse", "HEAD")
+    git_run(real_git, "-C", str(pusher), "push", "-q", "origin", "HEAD:refs/heads/yasyf/feat-2")
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run.effects, "HOME", home)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CURSOR_API_KEY", "cur_test_key")
+    monkeypatch.setitem(REPOS, "o/demo", Repo("o/demo", {"cursor_env": "app"}, clone))
+
+    gits: dict[str, dict[str, Any] | None] = {
+        "cr-1": {"branches": [{"repoUrl": "github.com/o/demo", "branch": "yasyf/feat-1"}]},
+        "cr-2": {"branches": [{"repoUrl": "github.com/o/demo", "branch": "yasyf/feat-2"}]},
+        "cr-3": {"branches": []},
+        "cr-cancel": {"branches": [{"repoUrl": "github.com/o/demo", "branch": "yasyf/feat-1"}]},
+    }
+    statuses: dict[str, str] = {"cr-1": "FINISHED", "cr-2": "FINISHED", "cr-3": "FINISHED", "cr-cancel": "CANCELLED"}
+    cancelled: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        parts = req.url.path.strip("/").split("/")
+        if req.method == "GET" and len(parts) == 5 and parts[3] == "runs":
+            rid = parts[4]
+            body: dict[str, Any] = {"id": rid, "status": statuses[rid], "result": f"res-{rid}"}
+            if gits.get(rid) is not None:
+                body["git"] = gits[rid]
+            return httpx.Response(200, json=body)
+        if req.method == "POST" and req.url.path.endswith("/cancel"):
+            cancelled.append(req.url.path)
+            return httpx.Response(200, json={"status": "CANCELLED"})
+        if req.method == "GET" and req.url.path.endswith("/usage"):
+            return httpx.Response(
+                200,
+                json={
+                    "runs": [
+                        {
+                            "id": req.url.params.get("runId"),
+                            "usage": {"inputTokens": 50},
+                            "cost": {"chargedCents": 55.0},
+                        }
+                    ]
+                },
+            )
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(run, "cursor_client", lambda: CursorCloud("cur_test_key", transport=transport))
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys(
+        "run.start run.follow run.check run.stop title judge publish operator.tell host.release".split(), noop
+    )
+    db = home / "log.db"
+    d = Daemon(Log(db), execs, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        ans = d.answer(
+            {
+                "kind": "drive.started",
+                "subject": "lane-a",
+                "data": {
+                    "drive": {
+                        "deliverable": "Retry rework stop restart",
+                        "items": [
+                            {
+                                "id": "w",
+                                "worker": "implement",
+                                "repo": "o/demo",
+                                "brief": "Fix",
+                                "checks": [{"id": "c", "command": "true", "host": "local"}],
+                                "verify": True,
+                                "max_rework": 3,
+                            },
+                            {"id": "ws", "worker": "implement", "repo": "o/demo", "brief": "Stop target"},
+                            {"id": "wa", "worker": "implement", "repo": "o/demo", "brief": "Cancel and amb target"},
+                        ],
+                    }
+                },
+            }
+        )
+        wid, cid, rid = ans["tasks"]["w"], f"{ans['tasks']['w']}.check.c", f"{ans['tasks']['w']}.review"
+        wsid, waid = ans["tasks"]["ws"], ans["tasks"]["wa"]
+
+        def prep_stream(name: str, aid: str, crid: str) -> tuple[Path, dict[str, Any]]:
+            p = home / "runs" / f"{name}.jsonl"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            hd = {
+                "type": "ccu.start",
+                "driver": CURSOR,
+                "host": f"{CURSOR}:{aid}",
+                "agent_id": aid,
+                "run_id": crid,
+                "model": "gemini-4-neon",
+            }
+            p.write_text(json.dumps(hd) + "\n")
+            return p, hd
+
+        # 1. Retry after lost: run 1 lost -> no head; retry run 2 succeeds -> sha1.
+        r1 = next(r.id for r in d.state.live(Run) if r.about == wid)
+        d.submit("run.ended", r1, {"outcome": "lost", "result": "lost: dropped"})
+        assert d.state[r1].head is None
+        r2 = next(r.id for r in d.state.live(Run) if r.about == wid)
+        p2, h2 = prep_stream("r2", "bc-1", "cr-1")
+        d.submit("run.started", r2, {"stream": str(p2), "pid": None, "host": h2["host"], "model": h2["model"]})
+        k2, _, d2 = await run.cursor_settle(run.cursor_client(), p2, h2, d.state[r2], d.state)
+        assert k2 == "run.ended" and d2["head"] == sha1
+
+        # Restart window A: stream has ccu.head + ccu.exit; branch moves before run.check -> still recovers sha1!
+        (pusher / "marker.txt").write_text("v1-moved\n")
+        git_run(real_git, "-C", str(pusher), "commit", "-q", "-am", "move feat-1")
+        git_run(real_git, "-C", str(pusher), "push", "-q", "origin", "HEAD:refs/heads/yasyf/feat-1")
+        ck_rec, _, rec_data = await run.check("chk-rec", Effect("run.check", {"run": r2}), d.state)
+        assert ck_rec == "run.ended" and rec_data["head"] == sha1
+        d.submit("run.ended", r2, rec_data)
+        assert d.state[r2].head == sha1 and run.work_head(d.state, d.state[rid]) == sha1
+
+        # 2. Rework round 1: check fails -> r3; restart window B (probe before ccu.exit) resolves sha2.
+        d.submit(
+            "run.ended",
+            next(r.id for r in d.state.live(Run) if r.about == cid),
+            {"outcome": "failed", "result": "fail"},
+        )
+        r3 = next(r.id for r in d.state.live(Run) if r.about == wid)
+        p3, h3 = prep_stream("r3", "bc-2", "cr-2")
+        d.submit("run.started", r3, {"stream": str(p3), "pid": None, "host": h3["host"], "model": h3["model"]})
+        ck3, _, d3 = await run.check("chk-3", Effect("run.check", {"run": r3}), d.state)
+        assert ck3 == "run.ended" and d3["head"] == sha2
+        d.submit("run.ended", r3, d3)
+        assert d.state[r3].head == sha2 and run.work_head(d.state, d.state[rid]) == sha2
+        assert hosts.dep_evidence(d.state, d.state[cid])[0]["ref"] == sha2
+
+        # Restart window C: Log replay & rebuild preserve run.head == sha2.
+        assert Log(db).replay()[r3].head == sha2 and Log(db).replay(rebuild=True)[r3].head == sha2
+
+        # 3. Rework round 2 with NO push: must NOT leak stale sha2 or sha1 to downstream check or review!
+        d.submit(
+            "run.ended",
+            next(r.id for r in d.state.live(Run) if r.about == cid),
+            {"outcome": "failed", "result": "fail 2"},
+        )
+        r4 = next(r.id for r in d.state.live(Run) if r.about == wid)
+        p4, h4 = prep_stream("r4", "bc-3", "cr-3")
+        d.submit("run.started", r4, {"stream": str(p4), "pid": None, "host": h4["host"], "model": h4["model"]})
+        _, _, d4 = await run.cursor_settle(run.cursor_client(), p4, h4, d.state[r4], d.state)
+        assert d4["outcome"] == "ok" and "head" not in d4
+        d.submit("run.ended", r4, d4)
+        assert d.state[r4].head is None and run.work_head(d.state, d.state[rid]) is None
+        assert "ref" not in hosts.dep_evidence(d.state, d.state[cid])[0]
+
+        # 4. Stop: run.stop cancels + records usage + no head; CANCELLED ignores git; stopped strips raced head.
+        rs = next(r.id for r in d.state.live(Run) if r.about == wsid)
+        ps, hs = prep_stream("rs", "bc-stop", "cr-stop")
+        d.submit("run.started", rs, {"stream": str(ps), "pid": None, "host": hs["host"], "model": hs["model"]})
+        d.submit("task.stopped", wsid, {"why": "operator stop"})
+        sk, _, sd = await run.stop("stp-1", Effect("run.stop", {"run": rs}), d.state)
+        assert sk == "run.ended" and sd["outcome"] == "stopped" and sd["dollars"] == 0.55 and "head" not in sd
+        assert cancelled == ["/v1/agents/bc-stop/runs/cr-stop/cancel"]
+        d.submit("run.ended", rs, sd | {"head": sha1})
+        assert d.state[rs].head is None
+
+        # Non-FINISHED Cursor status (CANCELLED) never records head even when git.branches is present.
+        wa_run = d.state[next(r.id for r in d.state.live(Run) if r.about == waid)]
+        pc, hc = prep_stream("rc", "bc-c", "cr-cancel")
+        _, _, dc = await run.cursor_settle(run.cursor_client(), pc, hc, wa_run, d.state)
+        assert dc["outcome"] == "lost" and "head" not in dc
+
+        # Restart recovery of ambiguous head_error from stream ccu.head line.
+        pa, ha = prep_stream("ra", "bc-amb", "cr-amb")
+        _, _, da = await run.cursor_settle(
+            run.cursor_client(),
+            pa,
+            ha,
+            wa_run,
+            d.state,
+            status="FINISHED",
+            result="ok",
+            git={
+                "branches": [
+                    {"repoUrl": "github.com/o/demo", "branch": "a"},
+                    {"repoUrl": "github.com/o/demo", "branch": "b"},
+                ]
+            },
+        )
+        assert "head" not in da and "ambiguous cursor branches" in da["head_error"]
+        rec_amb = run.ended_from(wa_run, run.inspect_stream(pa), pa)
+        assert rec_amb is not None and "head" not in rec_amb[2] and rec_amb[2]["head_error"] == da["head_error"]
+        assert main1 != sha1
+    finally:
+        for task in list(d.running):
+            task.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
