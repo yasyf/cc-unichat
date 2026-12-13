@@ -507,7 +507,8 @@ def fence_task(
         if close is not None
         else dict(wait=OWNER, outcome=None, why=None, after=task.after if after is None else after)
     )
-    nt = replace(task, needs={**task.needs, **dict(needs), "fence_seq": event.seq}, **kw)
+    base = {k: v for k, v in task.needs.items() if close is not None or k not in ("verdict", "advised")}
+    nt = replace(task, needs={**base, **dict(needs), "fence_seq": event.seq}, **kw)
     state = state.drop(*held).put(nt, *stopped) if held else state.put(nt, *stopped)
     return state, [Effect("run.stop", {"run": r.id}) for r in active]
 
@@ -546,22 +547,22 @@ def close_children(state: State, event: Event, task: Task, outcome: str, why: st
     return state, effects
 
 
-def rework_or_fail(
-    state: State, event: Event, node: Task, reason: str, failures: list[dict[str, Any]], *, reworkable: bool
-) -> Result:
+def rework_or_fail(state: State, event: Event, node: Task, reason: str, failures: list[dict[str, Any]]) -> Result:
     if not isinstance(work := state.subjects.get(node.needs.get("work") or ""), Task):
         return complete_task(state, event, node, "rejected", why=reason)
     reworks, cap = int(work.needs.get("reworks", 0)), int(work.needs.get("max_rework", 2))
     hist = [*(work.needs.get("history") or ()), {"round": reworks, "node": node.id, "failures": failures}]
-    if reworkable and reworks < cap:
-        wn = {**work.needs, "reworks": reworks + 1, "failures": failures, "history": hist}
-        state, effects = state.put(replace(work, wait=OWNER, outcome=None, why=None, needs=wn)), []
-        for child in [node, *child_nodes(state, work, node.id)]:
+    if reworks < cap:
+        wn = {"reworks": reworks + 1, "failures": failures, "history": hist}
+        state, effects = fence_task(state, event, work, needs=wn)
+        for child in child_nodes(state, work):
             state, more = fence_task(state, event, state[child.id])
             effects += more
         return sync_waits(state)[0], effects
+    state = state.put(replace(work, needs={**work.needs, "failures": failures, "history": hist}))
     if not work.needs.get("block_successors", True):
-        return complete_task(state, event, replace(node, needs={**node.needs, "advised": failures}), "ok")
+        nn = {k: v for k, v in node.needs.items() if k != "verdict"} | {"advised": failures}
+        return complete_task(state, event, replace(node, needs=nn), "advised", why=reason)
     state, ce = close_children(state, event, node, "rejected", reason)
     state, more = complete_task(state, event, node, "rejected", why=reason, wake=True)
     return state, [*ce, *more]
@@ -570,26 +571,31 @@ def rework_or_fail(
 def finish_task_run(
     state: State, event: Event, task: Task, run: Run, outcome: str, text: str | None, data: Mapping[str, Any]
 ) -> Result:
-    node = task.needs.get("node")
+    from . import drive
+
+    node, clean = task.needs.get("node"), (text or "").strip()
     if outcome != "stopped":
         if node == "check" and outcome != "ok":
             cid = task.needs.get("check_id", task.id)
-            fail = [{"id": cid, "kind": "check", "status": outcome, "detail": text or outcome}]
-            return rework_or_fail(state, event, task, text or f"check {cid} {outcome}", fail, reworkable=True)
+            fail = [{"id": cid, "kind": "check", "status": outcome, "detail": clean or outcome}]
+            return rework_or_fail(state, event, task, clean or f"check {cid} {outcome}", fail)
         if node == "review":
             if run.role != task.role or outcome != "ok":
-                d = text or f"reviewer {run.id} ended {outcome}"
+                if run.role != task.role:
+                    d = f"reviewer {run.id} ran as {run.role}, expected {task.role}"
+                else:
+                    body = clean.removeprefix(f"{outcome}:").strip()
+                    d = f"review {outcome}: {body}" if body else f"reviewer {run.id} ended {outcome}"
                 fail = [{"id": "review", "kind": "review", "status": "error", "detail": d}]
-                return rework_or_fail(state, event, task, d, fail, reworkable=False)
-            from . import drive
-
-            ok, reworkable, summary, fails = drive.evaluate_verdict(task, data, text)
+                return rework_or_fail(state, event, task, d, fail)
+            ok, summary, fails = drive.evaluate_verdict(task, data, text)
             if ok:
-                return complete_task(state, event, replace(task, needs={**task.needs, "verdict": summary}), "ok")
-            return rework_or_fail(state, event, task, summary, fails, reworkable=reworkable)
+                nn = {k: v for k, v in task.needs.items() if k != "advised"} | {"verdict": summary}
+                return complete_task(state, event, replace(task, needs=nn), "ok")
+            return rework_or_fail(state, event, task, summary, fails)
     ce: list[Effect] = []
     if outcome == "stopped" or (node == "work" and outcome != "ok"):
-        state, ce = close_children(state, event, task, outcome, text or f"{node or 'task'} {task.id} {outcome}")
+        state, ce = close_children(state, event, task, outcome, clean or f"{node or 'task'} {task.id} {outcome}")
     state, more = complete_task(state, event, task, outcome, why=text if outcome == "stopped" else None)
     return state, [*ce, *more]
 
@@ -630,7 +636,7 @@ def complete_task(
 ) -> Result:
     closed = replace(task, wait=None, outcome=outcome, **({"why": why} if why is not None else {}))
     state, _ = sync_waits(state.put(closed))
-    has_down = outcome == "ok" and any(task.id in deps(t) for t in state.live(Task))
+    has_down = outcome in ("ok", "advised") and any(task.id in deps(t) for t in state.live(Task))
     yield_for = state.subjects.get(task.needs.get("for") or "")
     if (caller := state.subjects.get(task.needs.get("follow") or "")) and caller.open:
         return state, []

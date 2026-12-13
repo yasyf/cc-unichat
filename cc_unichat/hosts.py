@@ -99,6 +99,12 @@ def latest_run(state: State, task_id: str) -> Run | None:
     return max((r for r in runs if seq(r.id) >= fence), key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
 
 
+def gate_result(state: State, task: Task) -> str | None:
+    if task.outcome == "advised" and task.why:
+        return task.why
+    return last.result if (last := latest_run(state, task.id)) and last.result is not None else task.why
+
+
 def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
     match state.subjects.get(dep_id):
         case Task(role="parent"):
@@ -106,7 +112,7 @@ def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
         case Task() as t:
             if always:
                 return "ready" if not t.open or failed_ancestor(state, t) else "waiting"
-            return "waiting" if t.open else "ready" if t.outcome == "ok" else (t.outcome or "failed")
+            return "waiting" if t.open else "ready" if t.outcome in ("ok", "advised") else (t.outcome or "failed")
         case Decision() as d:
             return "waiting" if d.open else "ready" if d.answer is not None and d.closed is None else "withdrawn"
         case _:
@@ -176,12 +182,7 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
                     "result": last.result if last else src.why,
                 }
                 if src.id != dep.id:
-                    glast = latest_run(state, dep.id)
-                    extra |= {
-                        "gate": dep.id,
-                        "gate_outcome": dep.outcome,
-                        "gate_result": glast.result if glast else dep.why,
-                    }
+                    extra |= {"gate": dep.id, "gate_outcome": dep.outcome, "gate_result": gate_result(state, dep)}
                 rows.append(row | extra)
             case Decision(wait=None, answer=str() as ans, closed=None) as dec:
                 row = {"id": dec.id, "kind": "decision", "title": dec.title or dec.doc.get("title")}
