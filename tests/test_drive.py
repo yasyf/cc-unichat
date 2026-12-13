@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, drive, hosts, pages, run, spend
+from cc_unichat import changes, cli, drive, hosts, pages, run, spend
 from cc_unichat.daemon import Daemon, refusal
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
@@ -976,6 +976,43 @@ def test_partial_revise_started_unstarted_split_kind_amendments_and_remove_crite
 
     assert Log(db).replay(rebuild=True) == state
     log.db.close()
+
+
+@pytest.mark.anyio
+async def test_a_local_job_on_a_repo_with_no_configured_clone_is_refused_before_it_queues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    daemon = Daemon(Log(tmp_path / "clone.db"), execs, now=lambda: 100.0)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        daemon.submit("lane.asked", "lane-a", {"text": "Drive work"})
+        ask, owner = f"ask-{daemon.state.seq}", daemon.state["lane-a"].run
+        check = {"id": "c1", "command": "python3 -m compileall -q pkg", "host": "local"}
+        defn = {
+            "deliverable": "Notes",
+            "items": [{"id": "a", "worker": "builder", "repo": "o/r", "brief": "W", "checks": [check]}],
+        }
+        job = {"brief": "Compile", "role": "job", "repo": "o/r", "needs": {"command": "true", "host": "local"}}
+        asks = [("drive.check", "lane-a", {"run": owner, "drive": defn}), ("task", ask, job)]
+        for kind, subject, data in asks:
+            assert (
+                "o/r has no clone under [repos]"
+                in daemon.answer({"kind": kind, "subject": subject, "data": data}, local=True)["refused"]
+            )
+        monkeypatch.setitem(changes.REPOS, "o/r", changes.Repo("o/r", {}, clone=tmp_path))
+        assert all("refused" not in daemon.answer({"kind": k, "subject": s, "data": d}, local=True) for k, s, d in asks)
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
 
 
 @pytest.mark.anyio
@@ -5826,7 +5863,10 @@ async def test_obsolete_needs_removed_needs_after_inert_and_legacy_stored_plan_r
         assert Log(db).replay(rebuild=True) == state
 
 
-def test_compiled_output_started_comparison_noop_gate_rewire_and_exotic_teardown() -> None:
+def test_compiled_output_started_comparison_noop_gate_rewire_and_exotic_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(changes.REPOS, "acme/app", changes.Repo("acme/app", {}, clone=Path("/acme")))
     # 1. Compiled-output comparison checks every immutable field (direct and via kind) while allowing
     #    no-op restatements, default-equivalent kind edits, kind detachment, and upstream gate rewiring.
     s1 = setup_lane_story(caps=10, job_caps=10)

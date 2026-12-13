@@ -41,6 +41,8 @@ def valid_work(
 ) -> list[str]:
     repo, effort, cmd, ref = (opts.get(k) for k in ("repo", "effort", "command", "ref"))
     if role == JOB:
+        from . import changes  # changes imports hosts
+
         hk = BOX if opts.get("host") is None else opts.get("host")
         checks = [
             (not isinstance(cmd, str) or not cmd.strip(), "a job needs a command"),
@@ -48,6 +50,7 @@ def valid_work(
             (hk == "local" and not local, "a remote run may schedule only box jobs"),
             (ref is not None and (not isinstance(ref, str) or not VALID_REF.fullmatch(ref)), f"invalid --ref {ref!r}"),
             (hk == "local" and bool(ref) and not repo, "--ref with --host local requires --repo"),
+            (hk == "local" and isinstance(repo, str) and not changes.repo(repo).clone, changes.NO_CLONE.format(repo)),
             (effort is not None, "job cannot set effort"),
         ]
     else:
