@@ -18,8 +18,7 @@ from .model import OWNER, Ask, Event, Lane, Run, State, Subject, Task, until
 
 SCHEMA = json.loads(files(__package__).joinpath("drive.schema.json").read_text())
 VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n[ \t]*```", re.S)
-TASK_ROLES = frozenset(r for r in PROFILES["role"] if r not in ("owner", "side"))
-FORBIDDEN_REV = frozenset({"owner", "side", "parent", JOB})
+TASK_ROLES = frozenset(PROFILES["role"]) - {"owner", "side", "parent", JOB}
 KIND_KEYS = frozenset(SCHEMA["$defs"]["kind_fields"]["properties"])
 SPEC_KEYS = KIND_KEYS | frozenset(("kind", "after", "needs"))
 TASK_IMMUTABLE = ("brief", "role", "repo", "effort", "group", "advances", "pick")
@@ -113,16 +112,14 @@ def substantive(v: Any) -> bool:
     return bool((s := text(v)) and sum(any(c.isalnum() for c in w) for w in s.split()) >= 2)
 
 
-def evaluate_verdict(
-    review_task: Task, data: Mapping[str, Any], body: str | None
-) -> tuple[bool, str, list[dict[str, Any]]]:
+def evaluate_verdict(review_task: Task, body: str | None) -> tuple[bool, str, list[dict[str, Any]]]:
     """Validate reviewer pass/fail verdict with reasons; never treat plain, malformed, or thin output as passing."""
 
     def bad(status: str, detail: str) -> tuple[bool, str, list[dict[str, Any]]]:
         return False, detail[:500], [{"id": "review", "kind": "review", "status": status, "detail": detail}]
 
-    v = data.get("verdict") if isinstance(data.get("verdict"), Mapping) else None
-    if v is None and "verdict" not in data and body:
+    v = None
+    if body:
         if len(blocks := VERDICT_RE.findall(body)) > 1:
             return bad("missing_evidence", "ambiguous review output: multiple verdict blocks")
         p = parse_json(blocks[0].strip() if blocks else body.strip())
@@ -193,7 +190,7 @@ def validate_fields(
         (True, verify.strip()) if isinstance(verify, str) else (verify is True or bool(unchecked), "review")
     )
     review = None
-    if want_rev and chk(rrole in PROFILES["role"] and rrole not in FORBIDDEN_REV, loc, f"invalid reviewer {rrole!r}"):
+    if want_rev and chk(rrole in TASK_ROLES, loc, f"invalid reviewer {rrole!r}"):
         if rrole == "implement" and not partial:
             report(hosts.valid_work(rrole, {"repo": repo}, local=local, roles=TASK_ROLES), "verify: ")
         extra = {k: v for k, v in (("repo", repo), ("ref", ref)) if v}

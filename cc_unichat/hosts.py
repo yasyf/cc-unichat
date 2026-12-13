@@ -214,9 +214,7 @@ def pool_cap(state: State, task: Task, pool: str) -> int:
     return caps if isinstance(caps, int) else int(caps[str(task.rank)]) if caps else CAPS[task.rank]
 
 
-def drive_key(task: Task) -> Any:
-    if (d := task.needs.get("drive")) is not None:
-        return d
+def drive_key(task: Task) -> int | None:
     return seq(task.id) if task.needs.get("node") and "." in task.id else None
 
 

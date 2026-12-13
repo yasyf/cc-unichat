@@ -227,10 +227,10 @@ def make_invalid_cases() -> list[tuple[str, dict[str, Any], str, str]]:
         "res-n",
     )
     add(
-        "needs-reserved-drive-rejected",
-        lambda d: d["items"].append({"id": "res-d", "worker": "builder", "brief": "Sneak", "needs": {"drive": "x"}}),
+        "needs-reserved-pool-limit-rejected",
+        lambda d: d["items"].append({"id": "res-p", "worker": "builder", "brief": "Sneak", "needs": {"pool_limit": 9}}),
         "schema",
-        "res-d",
+        "res-p",
     )
     add(
         "needs-command-fallback-rejected",
@@ -596,8 +596,8 @@ async def test_unchecked_criterion_uses_ordinary_reviewer_with_criteria_and_dep_
     story2("run.ended", live_run(story2.state, w2), outcome="ok", result=final_result)
     verdict = '```json:ccu-verdict\n{"verdict": "pass", "reasons": ["measured p99=11ms over 10k ops"]}\n```'
     effs_ok = story2("run.ended", live_run(story2.state, r2), outcome="ok", result=verdict)
-    assert story2.state[r2].outcome == "ok"
-    assert story2.state[r2].needs["verdict"] == "measured p99=11ms over 10k ops"
+    assert story2.state[r2].outcome == "ok" and "verdict" not in story2.state[r2].needs
+    assert "measured p99=11ms over 10k ops" in (hosts.gate_result(story2.state, story2.state[r2]) or "")
     assert any(e.kind == "run.start" and e.data["about"] == d2 for e in effs_ok)
     assert dangling(story2.state) == [] and stalled(story2.state) == []
 
@@ -691,8 +691,8 @@ def test_checked_criterion_grades_by_job_exit_and_prompts_show_criteria_and_chec
     story("run.ended", w_run1, outcome="ok", result="attempt 1")
     story("run.ended", live_run(story.state, c1), outcome="ok", result="ruff clean")
     story("run.ended", live_run(story.state, c2), outcome="ok", result="12 passed")
-    verdict = {"verdict": "pass", "reasons": ["diff is clean and concise"]}
-    story("run.ended", live_run(story.state, rev), outcome="ok", verdict=verdict)
+    verdict = json.dumps({"verdict": "pass", "reasons": ["diff is clean and concise"]})
+    story("run.ended", live_run(story.state, rev), outcome="ok", result=verdict)
     story("run.ended", live_run(story.state, jo), outcome="ok", result="done")
     eff_ship = story("run.ended", live_run(story.state, joc), outcome="ok", result="smoke green")
     assert [e.data["about"] for e in eff_ship if e.kind == "run.start"] == [ship]
@@ -924,14 +924,14 @@ def test_partial_revise_started_unstarted_split_kind_amendments_and_remove_crite
     assert rw_prompt["criteria"] == [{"id": "c1", "text": "V2 check pass", "check": "c2"}]
     assert rw_prompt["checks"] == [{"id": "c2", "command": "echo v2-check", "host": "box"}]
 
-    ok_v = {"verdict": "pass", "reasons": ["verified v1 evidence"]}
+    ok_v = json.dumps({"verdict": "pass", "reasons": ["verified v1 evidence"]})
     for w, c, rv in (
         (r_over, f"{r_over}.check.c1", f"{r_over}.review"),
         (sib, f"{sib}.check.s1", f"{sib}.review"),
     ):
         step(20.0, "run.ended", live_run(state, w), {"outcome": "ok", "result": f"art {w}"})
         step(21.0, "run.ended", live_run(state, c), {"outcome": "ok", "result": "ok"})
-        step(22.0, "run.ended", live_run(state, rv), {"outcome": "ok", "verdict": ok_v})
+        step(22.0, "run.ended", live_run(state, rv), {"outcome": "ok", "result": ok_v})
 
     step(25.0, "drive.revised", "lane-a", {"revise": {"items": [{"id": "r_run", "criteria": None}]}})
     assert "criteria" not in state[r_run].needs
@@ -1132,8 +1132,8 @@ def test_property_compiled_drive_lifecycle_never_stalls_or_dangles(seed: int) ->
         ],
     }
     story("drive.started", ask_id, drive=defn)
-    ok_v = {"verdict": "pass", "reasons": ["all checks passed cleanly"]}
-    bad_v = {"verdict": "fail", "reasons": ["criterion failed check"]}
+    ok_v = json.dumps({"verdict": "pass", "reasons": ["all checks passed cleanly"]})
+    bad_v = json.dumps({"verdict": "fail", "reasons": ["criterion failed check"]})
     for step_i in range(35):
         moves: list[tuple[str, str, dict[str, Any]]] = []
         for r in story.state.live(Run):
@@ -1141,7 +1141,7 @@ def test_property_compiled_drive_lifecycle_never_stalls_or_dangles(seed: int) ->
                 t = story.state.subjects.get(r.about)
                 if isinstance(t, Task) and t.needs.get("node") == "review":
                     v = rng.choice([ok_v, bad_v])
-                    moves.append(("run.ended", r.id, {"outcome": "ok", "verdict": v}))
+                    moves.append(("run.ended", r.id, {"outcome": "ok", "result": v}))
                 else:
                     moves.append(("run.ended", r.id, {"outcome": rng.choice(["ok", "ok", "failed", "stopped"])}))
         for d in story.state.of(Decision):
@@ -1335,8 +1335,8 @@ def test_revise_edge_cases_teardown_cycles_limits_role_verify_block_successors_a
     assert story.state[adv].needs["failures"]
     assert story.state[adv_c].why == "minor warning"
     assert any(e.kind == "run.start" and e.data["about"] == adv_r for e in eff_adv)
-    verdict = {"verdict": "pass", "reasons": ["advisory warning acceptable"]}
-    eff_aa = story("run.ended", live_run(story.state, adv_r), outcome="ok", verdict=verdict)
+    verdict = json.dumps({"verdict": "pass", "reasons": ["advisory warning acceptable"]})
+    eff_aa = story("run.ended", live_run(story.state, adv_r), outcome="ok", result=verdict)
     assert any(e.kind == "run.start" and e.data["about"] == after_adv for e in eff_aa)
 
     story("lane.asked", "lane-a", text="Second drive")
@@ -3201,7 +3201,8 @@ def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
     eff_pass = story(
         "run.ended", live_run(story.state, rev), outcome="ok", result=_verdict(True, "c3", "measured p99=9ms verified")
     )
-    assert story.state[rev].outcome == "ok" and story.state[rev].needs["verdict"] == "measured p99=9ms verified"
+    assert story.state[rev].outcome == "ok" and "verdict" not in story.state[rev].needs
+    assert "measured p99=9ms verified" in (hosts.gate_result(story.state, story.state[rev]) or "")
     assert [e.data["about"] for e in eff_pass if e.kind == "run.start"] == [ship]
     ev_ship = hosts.dep_evidence(story.state, story.state[ship])
     assert ev_ship[0]["result"] == "artifact v2 p99=9ms" and ev_ship[0]["gate_outcome"] == "ok"
@@ -3289,102 +3290,88 @@ def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
 
 
 @pytest.mark.parametrize(
-    ("crit", "data", "body", "expected_substr"),
+    ("crit", "body", "expected_substr"),
     [
-        ([{"id": "c1", "text": "x"}], {}, "Looks good to me!", "Looks good to me!"),
-        ([{"id": "c1", "text": "x"}], {}, "", "empty review output"),
-        ([{"id": "c1", "text": "x"}], {}, None, "empty review output"),
-        ([{"id": "c1", "text": "x"}], {}, "```json:ccu-verdict\n{broken\n```", "missing verdict for c1"),
+        ([{"id": "c1", "text": "x"}], "Looks good to me!", "Looks good to me!"),
+        ([{"id": "c1", "text": "x"}], "", "empty review output"),
+        ([{"id": "c1", "text": "x"}], None, "empty review output"),
+        ([{"id": "c1", "text": "x"}], "```json:ccu-verdict\n{broken\n```", "missing verdict for c1"),
         (
             [{"id": "c1", "text": "x"}],
-            {},
             f"{_verdict(True, 'c1', 'first block fake')}\n{_verdict(False, 'c1', 'second block real')}",
             "multiple verdict blocks",
         ),
-        ([{"id": "c1", "text": "x"}], {}, json.dumps({"reasons": ["measured 11ms p99"]}), "missing verdict for c1"),
+        ([{"id": "c1", "text": "x"}], json.dumps({"reasons": ["measured 11ms p99"]}), "missing verdict for c1"),
         (
             [{"id": "c1", "text": "x"}],
-            {},
             json.dumps({"passed": True, "criteria": {"c1": {"passed": True, "evidence": "measured 11ms p99"}}}),
             "missing verdict for c1",
         ),
         (
             [{"id": "c1", "text": "x"}],
-            {},
             json.dumps({"verdict": True, "reasons": ["measured 11ms p99"]}),
             "invalid verdict True",
         ),
         (
             [{"id": "c1", "text": "x"}],
-            {},
             json.dumps({"verdict": 1, "reasons": ["measured 11ms p99"]}),
             "invalid verdict 1",
         ),
         (
             [{"id": "c1", "text": "x"}],
-            {},
             json.dumps({"verdict": "ok", "reasons": ["measured 11ms p99"]}),
             "invalid verdict 'ok'",
         ),
         (
             [{"id": "c1", "text": "x"}],
-            {},
             json.dumps({"verdict": ["pass"], "reasons": ["measured 11ms p99"]}),
             "invalid verdict ['pass']",
         ),
-        ([{"id": "c1", "text": "x"}], {}, json.dumps({"verdict": "pass"}), "missing reasons for c1"),
-        ([{"id": "c1", "text": "x"}], {}, json.dumps({"verdict": "pass", "reasons": []}), "thin or missing reasons"),
+        ([{"id": "c1", "text": "x"}], json.dumps({"verdict": "pass"}), "missing reasons for c1"),
+        ([{"id": "c1", "text": "x"}], json.dumps({"verdict": "pass", "reasons": []}), "thin or missing reasons"),
         (
             [{"id": "c1", "text": "x"}],
-            {},
             json.dumps({"verdict": "pass", "reasons": "measured 11ms p99"}),
             "thin or missing reasons",
         ),
         (
             [{"id": "c1", "text": "x"}],
-            {},
             json.dumps({"verdict": "pass", "reasons": ["ok"]}),
             "thin or missing reasons",
         ),
         (
             [{"id": "c1", "text": "x"}],
-            {},
             json.dumps({"verdict": "pass", "reasons": ["- -"]}),
             "thin or missing reasons",
         ),
         (
             [{"id": "c1", "text": "x"}],
-            {},
             json.dumps({"verdict": "pass", "reasons": ["measured 11ms p99", "ok"]}),
             "thin or missing reasons",
         ),
         (
             [{"id": "c1", "text": "x"}],
-            {},
             json.dumps({"verdict": "pass", "reasons": [["two", "words"]]}),
             "thin or missing reasons",
         ),
         (
             [{"id": "c1", "text": "x"}],
-            {},
             json.dumps({"verdict": "fail", "reasons": ["unsafe rollback", "missing p99 numbers"]}),
             "unsafe rollback",
         ),
-        ([], {}, json.dumps({"verdict": "pass"}), "missing reasons for review"),
-        ([], {}, json.dumps({"verdict": "pass", "reasons": ["lgtm"]}), "thin or missing reasons"),
-        ([], {}, json.dumps({"verdict": "pass", "reasons": ["--- ---"]}), "thin or missing reasons"),
-        ([{"id": "c1", "text": "x"}], {"verdict": "not-a-dict"}, _verdict(True), "missing verdict for c1"),
+        ([], json.dumps({"verdict": "pass"}), "missing reasons for review"),
+        ([], json.dumps({"verdict": "pass", "reasons": ["lgtm"]}), "thin or missing reasons"),
+        ([], json.dumps({"verdict": "pass", "reasons": ["--- ---"]}), "thin or missing reasons"),
         (
             [{"id": "c1", "text": "x"}],
-            {},
             json.dumps({"verdict": "fail", "reasons": [""]}),
             "review failed without reasons",
         ),
-        ([{"id": "c1", "text": "x"}], {}, json.dumps({"verdict": "fail"}), "review failed without reasons"),
+        ([{"id": "c1", "text": "x"}], json.dumps({"verdict": "fail"}), "review failed without reasons"),
     ],
 )
 def test_thin_malformed_and_contradictory_review_verdicts_never_pass(
-    crit: list[dict[str, str]], data: dict[str, Any], body: str | None, expected_substr: str
+    crit: list[dict[str, str]], body: str | None, expected_substr: str
 ) -> None:
     review_task = Task(
         id="task-1.x.review",
@@ -3395,14 +3382,13 @@ def test_thin_malformed_and_contradictory_review_verdicts_never_pass(
         role="review",
         needs={"node": "review", "criteria": crit},
     )
-    ok, summary, fails = drive.evaluate_verdict(review_task, data, body)
+    ok, summary, fails = drive.evaluate_verdict(review_task, body)
     assert ok is False and fails and expected_substr in summary
 
     # Verify pass verdict with substantive reasons passes and preserves evidence (both prose+fence and raw JSON).
     empty_crit = replace(review_task, needs={"node": "review", "criteria": []})
     ok_c, sum_c, fails_c = drive.evaluate_verdict(
         empty_crit,
-        {},
         "Checked diff and tests.\n```json:ccu-verdict\n"
         + json.dumps({"verdict": "pass", "reasons": ["verified checks and diff", "no regressions found"]})
         + "\n```",
@@ -3410,7 +3396,7 @@ def test_thin_malformed_and_contradictory_review_verdicts_never_pass(
     assert ok_c is True and sum_c == "verified checks and diff; no regressions found" and fails_c == []
     # Verify fail verdict preserves every reason row for rework.
     ok_f, sum_f, fails_f = drive.evaluate_verdict(
-        review_task, {}, json.dumps({"verdict": "fail", "reasons": ["missing p99 numbers", "race on retry"]})
+        review_task, json.dumps({"verdict": "fail", "reasons": ["missing p99 numbers", "race on retry"]})
     )
     assert ok_f is False and sum_f == "missing p99 numbers; race on retry"
     assert [f["detail"] for f in fails_f] == ["missing p99 numbers", "race on retry"]
@@ -3667,7 +3653,8 @@ async def test_review_rework_replay_rebuild_no_stale_approval_or_duplicate_work(
         daemon.submit(
             "run.ended", live_run(daemon.state, rv_r), {"outcome": "ok", "result": _verdict(True, "c1", "v1 approved")}
         )
-        assert daemon.state[rv_r].outcome == "ok" and daemon.state[rv_r].needs["verdict"] == "v1 approved"
+        assert daemon.state[rv_r].outcome == "ok" and "verdict" not in daemon.state[rv_r].needs
+        assert "v1 approved" in (hosts.gate_result(daemon.state, daemon.state[rv_r]) or "")
         rev_reply = daemon.answer(
             {
                 "kind": "drive.revised",
@@ -3677,6 +3664,7 @@ async def test_review_rework_replay_rebuild_no_stale_approval_or_duplicate_work(
         )
         assert "seq" in rev_reply
         assert daemon.state[rv_r].open and "verdict" not in daemon.state[rv_r].needs
+        assert hosts.gate_result(daemon.state, daemon.state[rv_r]) is None
         rv_r_live = live_run(daemon.state, rv_r)
         # Amending criteria while rv_r_live is running is accepted without interrupting rv_r_live; V3 runs next!
         rev_reply2 = daemon.answer(
@@ -4367,8 +4355,8 @@ cat "$FAKE_STREAM"
     assert [c["result"] for c in p1["evidence"][0]["checks"]] == ["lint r1 ok", "unit r1 ok"]
     assert "lint r0 ok" not in json.dumps(p1["evidence"])
     eff_ship = story("run.ended", rev_run1_id, **rev_end1)
-    assert story.state[rev].outcome == "ok"
-    assert story.state[rev].needs["verdict"] == "Verified regression test in o/docs checkout; Both lint and unit passed"
+    assert story.state[rev].outcome == "ok" and "verdict" not in story.state[rev].needs
+    assert "Verified regression test in o/docs checkout" in (hosts.gate_result(story.state, story.state[rev]) or "")
     assert [e.data["about"] for e in eff_ship if e.kind == "run.start"] == [ship]
 
     # Case B: job item with repo + exact commit SHA ref pins reviewer checkout AND dep_evidence to that exact revision.
@@ -4802,6 +4790,7 @@ async def test_live_amendments_during_work_check_review_queued_siblings_and_repl
         daemon.submit("run.ended", dr_rev_r0, {"outcome": "ok", "result": _verdict(True, "c2", "stale v1 approval")})
         assert daemon.state[f"{dr}.check.c1"].open and daemon.state[f"{dr}.check.c1"].needs["command"] == "echo v2"
         assert daemon.state[f"{dr}.review"].open and "verdict" not in daemon.state[f"{dr}.review"].needs
+        assert hosts.gate_result(daemon.state, daemon.state[f"{dr}.review"]) is None
         assert "V2 strict review" in daemon.state[f"{dr}.review"].brief
         assert not any(r.about == drev for r in daemon.state.of(Run))
         daemon.submit("run.ended", live_run(daemon.state, f"{dr}.check.c1"), {"outcome": "ok", "result": "dr c1 v2 ok"})
@@ -4816,7 +4805,7 @@ async def test_live_amendments_during_work_check_review_queued_siblings_and_repl
         assert dr_rev_proj["evidence"][0]["checks"] == [{"id": "c1", "outcome": "ok", "result": "dr c1 v2 ok"}]
         daemon.submit("run.ended", dr_rev_r1, {"outcome": "ok", "result": _verdict(True, "c2", "dr v2 verified")})
         assert any(r.about == drev for r in daemon.state.of(Run))
-        assert daemon.state[f"{dr}.review"].needs["verdict"] == "dr v2 verified"
+        assert "verdict" not in daemon.state[f"{dr}.review"].needs
         drev_ev = hosts.dep_evidence(daemon.state, daemon.state[drev])[0]
         assert "dr v2 verified" in drev_ev["gate_result"] and "stale v1 approval" not in drev_ev["gate_result"]
 
@@ -5093,7 +5082,8 @@ async def test_deferred_gate_rewiring_removal_teardown_advisory_undo_and_graph_r
         assert "pending" not in daemon.state[rev_item].needs and daemon.state[rev_r0].open
         daemon.submit("run.ended", rev_r0, {"outcome": "ok", "result": _verdict(True, "c1", "orig verified")})
         assert daemon.state[f"{rev_item}.review"].outcome == "ok"
-        assert daemon.state[f"{rev_item}.review"].needs["verdict"] == "orig verified"
+        assert "verdict" not in daemon.state[f"{rev_item}.review"].needs
+        assert "orig verified" in (hosts.gate_result(daemon.state, daemon.state[f"{rev_item}.review"]) or "")
 
         # 4. Amend undone while review runs, then decision.undone -> decision.answered flushes U2 before re-launch!
         assert "seq" in daemon.answer(
@@ -5685,6 +5675,8 @@ async def test_obsolete_needs_removed_needs_after_inert_and_legacy_stored_plan_r
     for obsolete in (
         "after",
         "advised",
+        "drive",
+        "verdict",
         "resources",
         "card",
         "produces",
@@ -5717,7 +5709,6 @@ async def test_obsolete_needs_removed_needs_after_inert_and_legacy_stored_plan_r
         "done",
         "cleanup_for",
         "external_cloud",
-        "drive",
         "item",
         "node",
         "order",
@@ -5732,7 +5723,6 @@ async def test_obsolete_needs_removed_needs_after_inert_and_legacy_stored_plan_r
         "fence_seq",
         "failures",
         "history",
-        "verdict",
         "spec",
         "teardown",
         "limits",
@@ -6124,3 +6114,96 @@ def test_dead_items_nested_failed_cleanup_no_stale_limits_resurrection_and_non_l
     assert dangling(s2.state) == [] and stalled(s2.state) == []
     assert dangling(s3.state) == [] and stalled(s3.state) == []
     assert dangling(s4.state) == [] and stalled(s4.state) == []
+
+
+@pytest.mark.anyio
+async def test_dead_verdict_drive_needs_and_duplicate_preflight_removed(tmp_path: Path) -> None:
+    from cc_unichat import daemon as daemon_mod
+
+    assert not hasattr(daemon_mod, "drive_plan")
+    assert not hasattr(drive, "FORBIDDEN_REV")
+
+    # 1. needs.drive is inert: cannot spoof drive_key or split a drive's pool_limit on drive or ordinary tasks.
+    s1 = setup_lane_story(caps=10, job_caps=10)
+    d_spoof = {
+        "deliverable": "Pool limit resists needs.drive",
+        "limits": {"workers": 1},
+        "items": [
+            {"id": "a", "worker": "builder", "brief": "A", "needs": {"drive": "pool-a"}},
+            {"id": "b", "worker": "builder", "brief": "B", "needs": {"drive": "pool-b"}},
+        ],
+    }
+    s1("drive.started", "lane-a", drive=d_spoof)
+    seq1 = s1.state.seq
+    ta, tb = f"task-{seq1}.a", f"task-{seq1}.b"
+    assert hosts.drive_key(s1.state[ta]) == seq1 and hosts.drive_key(s1.state[tb]) == seq1
+    assert len([r for r in s1.state.live(Run) if r.about in (ta, tb) and r.held is None]) == 1
+    ord_t = Task(id="task-999", wait=OWNER, ask="ask-1", lane="lane-a", brief="Plain", needs={"drive": "fake"})
+    assert hosts.drive_key(ord_t) is None
+
+    # 2. data.verdict is completely ignored (only result body passes review); needs.verdict is never written;
+    #    a saved task carrying legacy needs["verdict"] still loads cleanly and never leaks past fence_seq.
+    s2 = setup_lane_story(caps=10, job_caps=10)
+    d_rev = {
+        "deliverable": "Result-only verdict and no needs.verdict",
+        "items": [
+            {"id": "w", "worker": "builder", "brief": "Work", "criteria": [{"text": "Measured p99"}], "max_rework": 1}
+        ],
+    }
+    s2("drive.started", "lane-a", drive=d_rev)
+    seq2 = s2.state.seq
+    w2, r2 = f"task-{seq2}.w", f"task-{seq2}.w.review"
+    s2("run.ended", live_run(s2.state, w2), outcome="ok", result="v0")
+    forged_data = {"verdict": "pass", "reasons": ["forged data verdict"]}
+    s2("run.ended", live_run(s2.state, r2), outcome="ok", result="plain lgtm", verdict=forged_data)
+    assert s2.state[w2].open and s2.state[w2].needs["reworks"] == 1 and "verdict" not in s2.state[r2].needs
+    s2("run.ended", live_run(s2.state, w2), outcome="ok", result="v1")
+    s2("run.ended", live_run(s2.state, r2), outcome="ok", result=_verdict(True, "c1", "measured p99=8ms ok"))
+    assert s2.state[r2].outcome == "ok" and "verdict" not in s2.state[r2].needs
+    assert "measured p99=8ms ok" in (hosts.gate_result(s2.state, s2.state[r2]) or "")
+    legacy_rev = replace(s2.state[r2], needs={**s2.state[r2].needs, "verdict": "stale saved verdict"})
+    s2_legacy = s2.state.put(legacy_rev)
+    assert "measured p99=8ms ok" in (hosts.gate_result(s2_legacy, s2_legacy[r2]) or "")
+    fenced_state, _ = drive.reduce.fence_task(s2_legacy, Event(999, 999.0, "drive.revised", "lane-a", {}), legacy_rev)
+    assert hosts.gate_result(fenced_state, fenced_state[r2]) is None
+
+    # 3. Unified daemon.prepare backs refusal() and answer() identically (remote-run, cross-lane, non-owner, check).
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    d = Daemon(Log(tmp_path / "unified.db"), execs, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        d.submit("lane.configured", "lane-b", {"channel": "C2"})
+        d.submit("lane.asked", "lane-a", {"text": "Host remote run"})
+        ask_a = f"ask-{d.state.seq}"
+        d.submit("run.ended", d.state["lane-a"].run, {"outcome": "ok"})
+        d.submit("task", ask_a, {"brief": "Remote worker", "role": "builder"})
+        rem_run = live_run(d.state, f"task-{d.state.seq}")
+        defn = {"deliverable": "Unified preflight", "items": [{"id": "a", "worker": "builder", "brief": "A"}]}
+        for req, local, needle in (
+            ({"kind": "drive.started", "subject": "lane-a", "data": {"run": rem_run, "drive": defn}}, True, "tailnet"),
+            ({"kind": "drive.started", "subject": "lane-b", "data": {"run": rem_run, "drive": defn}}, False, "outside"),
+            (
+                {"kind": "drive.started", "subject": "lane-a", "data": {"run": rem_run, "drive": defn}},
+                False,
+                "coordinator",
+            ),
+            ({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}}, False, "outside"),
+        ):
+            why = refusal(d.state, req, local=local)
+            ans = d.answer(req, local=local)
+            assert why is not None and needle in why and ans == {"refused": why}
+        assert refusal(d.state, {"kind": "drive.check", "subject": "lane-a", "data": {"drive": defn}}) == "drive.check"
+        chk = d.answer({"kind": "drive.check", "subject": "lane-a", "data": {"drive": defn}}, local=True)
+        assert chk["ok"] is True and d.state.defects == {}
+    finally:
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
