@@ -1,0 +1,111 @@
+{
+  "deliverable": "A ruling for every open question in the service requirements, each with a record, and a design page whose every section cites the ruling behind it",
+  "kinds": {
+    "research": {
+      "worker": "research",
+      "criteria": [
+        {
+          "text": "Every source line that bears on the question is quoted and linked"
+        },
+        {
+          "text": "Each number names its measurement and conditions"
+        },
+        {
+          "text": "The evidence separates the recommendation from the runner-up, and the pick is stated against the sibling questions it constrains"
+        }
+      ],
+      "verify": true
+    },
+    "bench": {
+      "worker": "job",
+      "repo": "acme/svc-design"
+    },
+    "card-draft": {
+      "worker": "research",
+      "criteria": [
+        {
+          "text": "The draft is a decision card ccu accepts",
+          "check": "card"
+        },
+        {
+          "text": "A reader holding only the card can say what each option costs"
+        },
+        {
+          "text": "The recommendation names the evidence that separates it from the runner-up"
+        }
+      ],
+      "checks": [
+        {
+          "id": "card",
+          "host": "local",
+          "command": "ccu check decide - < \"$CCU_RESULT\""
+        }
+      ]
+    },
+    "fit-check": {
+      "worker": "review",
+      "criteria": [
+        {
+          "text": "Each pick in the cluster is tested against every other pick, and every conflict names the item that must change"
+        }
+      ]
+    }
+  },
+  "items": [
+    {
+      "id": "q-storage",
+      "kind": "research",
+      "priority": 1,
+      "advances": "The storage ruling",
+      "brief": "Answer requirements question 3 (where session state is stored) from docs/requirements.md: options, costs, recommendation"
+    },
+    {
+      "id": "q-cache",
+      "kind": "research",
+      "advances": "The cache ruling",
+      "brief": "Answer requirements question 5 (read cache in front of storage) from docs/requirements.md: options, costs, recommendation"
+    },
+    {
+      "id": "exp-cache",
+      "kind": "bench",
+      "teardown": "exp-cache-teardown",
+      "pick": "Whether a read cache goes in front of storage",
+      "brief": "Measure p50 and p99 read latency with and without the cache on one tagged machine",
+      "command": "scripts/bench-cache --launch --tag drive=svc-design-cache --json | tail -n 1 | python3 -m json.tool"
+    },
+    {
+      "id": "exp-cache-teardown",
+      "kind": "bench",
+      "brief": "Terminate every machine exp-cache started and prove none remains",
+      "command": "scripts/bench-cache --terminate --tag drive=svc-design-cache && test -z \"$(aws ec2 describe-instances --filters Name=tag:drive,Values=svc-design-cache Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text)\""
+    },
+    {
+      "id": "card-storage",
+      "kind": "card-draft",
+      "after": [
+        "q-storage",
+        "fit-state"
+      ],
+      "brief": "Draft the storage decision card from q-storage's result and fit-state's findings; return the card document as your whole result"
+    },
+    {
+      "id": "card-cache",
+      "kind": "card-draft",
+      "after": [
+        "q-cache",
+        "exp-cache",
+        "fit-state"
+      ],
+      "brief": "Draft the cache decision card from q-cache, exp-cache and fit-state's findings; return the card document as your whole result"
+    },
+    {
+      "id": "fit-state",
+      "kind": "fit-check",
+      "after": [
+        "q-storage",
+        "q-cache"
+      ],
+      "brief": "Test the storage and cache picks against each other and name the item that must change for each conflict"
+    }
+  ]
+}

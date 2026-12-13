@@ -1,0 +1,92 @@
+---
+name: starting-drives
+description: Designs and starts a ccu drive, a task graph of agent workers in which every item is held to acceptance criteria by commands that code runs and by an independent verifier. Use when opening a body of work with many units on a ccu lane (research, a set of decisions, a migration), when writing or revising a drive definition or a coordinator's brief, when running `ccu drive check`, `start`, `revise` or `stop`, and when a running drive works one item at a time, sits idle behind an open card, or produces work someone has to review by hand.
+---
+
+# Starting a drive
+
+A drive is a definition that ccu runs, and three parties act on it. Code starts every item the graph makes ready, up to the worker limit. It runs each finished item's checks, starts its verifier, and returns a failure to the worker that produced it. The coordinator, the lane's LLM, owns the definition once the drive starts: it adds and drops items, reprioritizes, raises a kind's criteria when a result shows a gap, and decides what reaches the human. You, the session starting the drive, design the definition, write the coordinator's brief and start it. Afterwards you pass the human's words on and leave the work alone.
+
+Structure a drive needs therefore goes in the definition, where code enforces it on every item. The brief carries the goal and leaves the route to the coordinator's judgment.
+
+## The definition
+
+One JSON file. [item.md](item.md) has every field.
+
+```json
+{
+  "deliverable": "One retry report per library and a table comparing them",
+  "kinds": {
+    "report": {
+      "worker": "research",
+      "criteria": [
+        {"text": "Each property has its own '## <property>' section", "check": "sections"},
+        {"text": "Each answer follows from the code it cites"}
+      ],
+      "checks": [{"id": "sections", "host": "local", "command": "test \"$(grep -c '^## ' \"$CCU_RESULT\")\" -ge 8"}]
+    }
+  },
+  "items": [
+    {"id": "tenacity", "kind": "report", "brief": "Report how tenacity handles retries"},
+    {"id": "backoff", "kind": "report", "brief": "Report how backoff handles retries"},
+    {"id": "table", "worker": "research", "brief": "Compare the libraries from their reports", "after": ["tenacity", "backoff"]}
+  ]
+}
+```
+
+`kinds` holds each kind of item and `items` the starting graph; an item inherits its kind. Here the first criterion is graded by the `sections` command. The second has no check, so code starts a reviewer that judges it from the result. `table` waits for both reports.
+
+## Design principles
+
+**Scout the list first.** Send a reader to enumerate the units from the sources before defining anything. A list the coordinator discovers one unit at a time is worked one unit at a time.
+
+**A kind states the work and what a finished item rests on.** Name what one worker produces. Say what the work consists of, such as which sources are read in full and what is measured. Give criteria a reader can test against the result. A worker meets a kind that says "research X and recommend" with the easiest defensible answer.
+
+**Sort every criterion into a check or the verifier.** A check is a shell command graded by its exit status; it reads the worker's result as a file and, for code, runs at the worker's pushed head. The verifier is a second worker that sees the result and the unchecked criteria and none of the first worker's reasoning. Use a check wherever a command can decide, because a command costs no agent and its verdict is not an opinion. Any criterion left over is one you test by hand.
+
+**An edge means "cannot be correct without."** Reading order and importance are `priority`. An edge is wrong when the first generation is narrower than the worker limit while items wait.
+
+**What waits on the human starts without them.** An item that ends in a ruling splits into its research, which needs nothing, and a card draft that comes after the research. The draft is an ordinary item held to its kind. The coordinator posts the verified draft and then adds what rests on the answer, so leave those items out and name them in the brief. An open card then holds only what has an edge from it.
+
+**Outside resources carry a teardown.** An item that starts a machine or a paid service names the item that removes it; that item is done when the provider's own listing shows the resource gone.
+
+**The brief is a goal.** Give the human's words verbatim, the deliverable and where the sources are. Order lives in the graph. The coordinator applies a sentence such as "finish this one first" to every item for the life of the drive.
+
+**A correction amends the kind.** When the human faults one item, pass the coordinator their words. The missing criterion goes into the kind, as a check or for the verifier, and code then holds every item of that kind to it, finished ones included.
+
+<examples>
+<example label="thin kind">
+Research item: research the question, list the options, recommend one.
+Nothing says what evidence a recommendation needs, so nothing can fail.
+</example>
+<example label="defined kind">
+Research item. Work: read every source line that bears on the question; survey how comparable systems answer it, with links; cost each surviving option from a measurement or a citation; where no number separates two options, file the experiment as a job item and wait on it.
+Checks: every quote is verbatim in its source; every cited measurement exists.
+Verifier: the option set is complete and none is invented; the evidence separates the pick from the runner-up; a reader holding only the result can say what each option costs.
+Each line can fail, and each failure says what to fix.
+</example>
+</examples>
+
+## Commands
+
+```sh
+ccu lane LANE --brief "<the human's words, the deliverable, the source paths>"
+ccu drive check LANE definition.json    # dry run; changes nothing
+ccu drive start LANE definition.json    # compiles and dispatches the first generation
+ccu show ASK --list                     # every item's task, checks and review
+ccu steer LANE "<the human's new words>"
+ccu drive revise LANE change.json       # only what changes; applied at once
+ccu drive stop LANE "<why>"             # permanent for the lane
+```
+
+`check` prints one line, such as `ok: 7 items, first-generation width 3, worker limit 10`, or the list of what it refuses. Fix the definition until it passes, then start; `start` prints the ask id that the later commands use.
+
+Look once after starting. The graph shows every scouted item. Running workers equal the limit unless nothing more is ready. The first finished item shows its checks run and its review started. Where one of these is missing, revise the definition, since a steer to the coordinator fixes only one turn.
+
+A drive that finishes needs no stop. `stop` abandons the lane. It cancels the work, withdraws open cards and runs the teardown of every item that started, and the lane accepts no drive afterwards.
+
+## More
+
+- [examples.md](examples.md): a research drive, a decision drive and a migration drive, each with a definition file that passes `ccu drive check`. Read the one nearest your drive before writing a definition.
+- [item.md](item.md): every field, how checks and verifiers run, each command's output, what a revision may change, and what `check` refuses.
+- [faults.md](faults.md): what a mis-designed drive looks like while running and which part of the definition to change.

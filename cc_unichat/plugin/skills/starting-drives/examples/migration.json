@@ -1,0 +1,113 @@
+{
+  "deliverable": "No call to the old payments client remains in acme/payments and the test suite passes",
+  "kinds": {
+    "package-change": {
+      "worker": "implement",
+      "repo": "acme/payments",
+      "criteria": [
+        {
+          "text": "The test suite passes at the pushed head",
+          "check": "tests"
+        },
+        {
+          "text": "No legacy_payments call remains in the package the brief names"
+        },
+        {
+          "text": "Behavior is unchanged: every changed call keeps its arguments, errors and retries"
+        }
+      ],
+      "checks": [
+        {
+          "id": "tests",
+          "command": "make test"
+        }
+      ],
+      "verify": true
+    },
+    "open-pr": {
+      "worker": "rote",
+      "repo": "acme/payments"
+    },
+    "removal": {
+      "worker": "implement",
+      "repo": "acme/payments",
+      "criteria": [
+        {
+          "text": "The old client and every reference to it are gone at the pushed head",
+          "check": "gone"
+        },
+        {
+          "text": "The test suite passes at the pushed head",
+          "check": "tests"
+        }
+      ],
+      "checks": [
+        {
+          "id": "gone",
+          "command": "git grep -n 'legacy_payments'; test $? -eq 1"
+        },
+        {
+          "id": "tests",
+          "command": "make test"
+        }
+      ]
+    }
+  },
+  "items": [
+    {
+      "id": "pkg-billing",
+      "kind": "package-change",
+      "brief": "Move every legacy_payments call in packages/billing to payments.Client on a branch based on main"
+    },
+    {
+      "id": "pkg-invoices",
+      "kind": "package-change",
+      "brief": "Move every legacy_payments call in packages/invoices to payments.Client on a branch based on main"
+    },
+    {
+      "id": "pkg-ledger",
+      "kind": "package-change",
+      "brief": "Move every legacy_payments call in packages/ledger to payments.Client on a branch based on main"
+    },
+    {
+      "id": "pkg-refunds",
+      "kind": "package-change",
+      "after": [
+        "pkg-ledger"
+      ],
+      "brief": "Move every legacy_payments call in packages/refunds to payments.Client on a branch based on pkg-ledger's branch, whose new types it imports"
+    },
+    {
+      "id": "pr-billing",
+      "kind": "open-pr",
+      "after": [
+        "pkg-billing"
+      ],
+      "brief": "Open one pull request for the branch and head sha that pkg-billing's result names, and report it with ccu change"
+    },
+    {
+      "id": "pr-invoices",
+      "kind": "open-pr",
+      "after": [
+        "pkg-invoices"
+      ],
+      "brief": "Open one pull request for the branch and head sha that pkg-invoices's result names, and report it with ccu change"
+    },
+    {
+      "id": "pr-ledger",
+      "kind": "open-pr",
+      "after": [
+        "pkg-ledger"
+      ],
+      "brief": "Open one pull request for the branch and head sha that pkg-ledger's result names, and report it with ccu change"
+    },
+    {
+      "id": "pr-refunds",
+      "kind": "open-pr",
+      "after": [
+        "pkg-refunds"
+      ],
+      "brief": "Open one pull request for the branch and head sha that pkg-refunds's result names, and report it with ccu change"
+    }
+  ]
+}
