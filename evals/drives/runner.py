@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -309,6 +310,25 @@ class ActionRefusal:
     kind: str
     subject: str
     reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class RejectedToolCall:
+    """Detailed record of one rejected tool call with per-target attempt tracking and reason."""
+
+    wake_id: str
+    wake_index: int
+    action_index: int
+    tool: str
+    subject: str
+    attempt: int
+    attempts_for_target: int
+    eventually_succeeded: bool
+    reason: str
+    source: str = "runtime_validator"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1211,6 +1231,7 @@ class ProviderWakeResponse:
     assistant_text: str = ""
     raw_stream: bytes = b""
     error: str | None = None
+    rejected_tool_calls: tuple[Mapping[str, Any], ...] = ()
 
 
 class ProviderClient(Protocol):
@@ -1475,6 +1496,11 @@ class RunnerGraphItem:
     hold_scope: str | None = None
     evidence_ids: tuple[str, ...] = ()
     depends_on_decisions: tuple[str, ...] = ()
+    revised_kind: str | None = None
+    revised_priority: int | None = None
+    revised_at_wake: str | None = None
+    superseded_at_wake: str | None = None
+    revised_depends_on: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1486,6 +1512,8 @@ class RunnerDecisionSpec:
     depends_on: tuple[str, ...] = ()
     required_evidence: tuple[str, ...] = ()
     requires_checks_passed: tuple[str, ...] = ()
+    required_rulings: tuple[str, ...] = ()
+    forbids_options_matching: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1972,6 +2000,8 @@ class MultiWakeRunResult:
     usage_complete: bool = True
     prompt_parity: ArmPromptParity | None = None
     phase: str = "matched"
+    arm: str = ""
+    rejected_tool_calls: tuple[RejectedToolCall, ...] = ()
 
 
 @contextmanager
@@ -2292,6 +2322,7 @@ def run_multi_wake_drive(
         answer_routing_errors: list[dict[str, Any]] = []
         unpublished_decisions: list[dict[str, Any]] = []
         action_refusals: list[ActionRefusal] = []
+        rejected_tool_calls_all: list[RejectedToolCall] = []
         realized_order: list[tuple[str, str, str]] = []
         wake_inputs: list[dict[str, Any]] = []
         wake_records: list[WakeExecutionRecord] = []
@@ -3078,6 +3109,7 @@ def run_multi_wake_drive(
             wake_err: str | None = None
             assistant_text = ""
             proposed_actions: tuple[WakeAction, ...] = ()
+            provider_rejected_raw: tuple[Mapping[str, Any], ...] = ()
             usage = WakeUsage(wall_seconds=0.0, dollars=0.0)
 
             def _dispatch_provider() -> ProviderWakeResponse:
@@ -3123,12 +3155,16 @@ def run_multi_wake_drive(
                         source_repeat = hit_info.source_repeat
                         source_trace_id = hit_info.source_trace_id
                         source_wake_id = hit_info.source_wake_id
+                        provider_rejected_raw = hit_info.rejected_tool_calls
+                    elif dedup_key in active_deduplicator.entries:
+                        provider_rejected_raw = active_deduplicator.entries[dedup_key].rejected_tool_calls
                 else:
                     resp = _dispatch_provider()
                     proposed_actions = tuple(resp.actions)
                     usage = resp.usage
                     assistant_text = resp.assistant_text
                     wake_err = resp.error
+                    provider_rejected_raw = tuple(resp.rejected_tool_calls)
             except Exception as exc:
                 wake_err = f"{type(exc).__name__}: {exc}"
 
@@ -3171,10 +3207,33 @@ def run_multi_wake_drive(
 
             applied_for_wake: list[dict[str, Any]] = []
             refusals_for_wake: list[ActionRefusal] = []
+            attempt_counts: dict[tuple[str, str], int] = {}
+            succeeded_targets: set[tuple[str, str]] = set()
+            pending_rejected: list[tuple[int, str, str, int, str, str]] = []
+
+            for raw_idx, raw_rej in enumerate(provider_rejected_raw):
+                tool_name = str(raw_rej.get("tool") or raw_rej.get("kind") or "unknown")
+                subj_name = str(raw_rej.get("subject") or "")
+                target_key = (tool_name, subj_name)
+                attempt_counts[target_key] = attempt_counts.get(target_key, 0) + 1
+                pending_rejected.append(
+                    (
+                        int(raw_rej.get("action_index", -(raw_idx + 1))),
+                        tool_name,
+                        subj_name,
+                        attempt_counts[target_key],
+                        str(raw_rej.get("reason") or "rejected by provider"),
+                        str(raw_rej.get("source") or "provider_tool"),
+                    )
+                )
+
             act_t = t + 5.0
             if wake_err is None:
                 for act_idx, act in enumerate(proposed_actions):
                     act_t += 0.2
+                    target_key = (act.kind, act.subject)
+                    attempt_counts[target_key] = attempt_counts.get(target_key, 0) + 1
+                    cur_attempt = attempt_counts[target_key]
                     ok, reason, seq_num = apply_runtime_event(
                         act_t,
                         wake.id,
@@ -3185,20 +3244,44 @@ def run_multi_wake_drive(
                         from_coordinator=True,
                     )
                     if ok:
-                        applied_for_wake.append({"kind": act.kind, "subject": act.subject, "seq": seq_num})
+                        succeeded_targets.add(target_key)
+                        applied_for_wake.append(
+                            {"kind": act.kind, "subject": act.subject, "seq": seq_num, "attempt": cur_attempt}
+                        )
                     else:
+                        ref_reason = reason or "refused by shipped runtime"
                         refusal = ActionRefusal(
                             wake_id=wake.id,
                             action_index=act_idx,
                             kind=act.kind,
                             subject=act.subject,
-                            reason=reason or "refused by shipped runtime",
+                            reason=ref_reason,
                         )
                         refusals_for_wake.append(refusal)
                         action_refusals.append(refusal)
+                        pending_rejected.append(
+                            (act_idx, act.kind, act.subject, cur_attempt, ref_reason, "runtime_validator")
+                        )
                         if fail_on_refusal:
                             wake_err = f"action refused ({act.kind} on {act.subject}): {refusal.reason}"
                             break
+
+            rejected_for_wake: list[RejectedToolCall] = [
+                RejectedToolCall(
+                    wake_id=wake.id,
+                    wake_index=wake.index,
+                    action_index=act_idx,
+                    tool=tool_name,
+                    subject=subj_name,
+                    attempt=att_no,
+                    attempts_for_target=attempt_counts[(tool_name, subj_name)],
+                    eventually_succeeded=(tool_name, subj_name) in succeeded_targets,
+                    reason=rej_reason,
+                    source=rej_source,
+                )
+                for act_idx, tool_name, subj_name, att_no, rej_reason, rej_source in pending_rejected
+            ]
+            rejected_tool_calls_all.extend(rejected_for_wake)
 
             close_owner_run(act_t + 0.3, wake.id)
 
@@ -3243,6 +3326,10 @@ def run_multi_wake_drive(
                 "incremental_dollars": inc_dollars_out,
                 "usage_reported": wake_cost_reported,
                 "usage_source": "reused_opening" if reused else usage.usage_source,
+                "tool_calls_attempted": len(applied_for_wake) + len(rejected_for_wake),
+                "tool_calls_accepted": len(applied_for_wake),
+                "tool_calls_rejected": len(rejected_for_wake),
+                "rejected_tool_calls": [r.to_dict() for r in rejected_for_wake],
                 "dedup_reused": reused,
                 "dedup_key": dedup_key,
                 "wake_input_digest": w_in_digest,
@@ -3275,8 +3362,9 @@ def run_multi_wake_drive(
                     error=wake_err,
                     usage_reported=wake_cost_reported,
                     actual_dollars=wake_dollars_out,
-                    attempted_tool_calls=len(applied_for_wake) + len(refusals_for_wake),
+                    attempted_tool_calls=len(applied_for_wake) + len(rejected_for_wake),
                     accepted_tool_calls=len(applied_for_wake),
+                    rejected_tool_calls=tuple(r.to_dict() for r in rejected_for_wake),
                 )
             )
 
@@ -3353,6 +3441,8 @@ def run_multi_wake_drive(
             usage_complete=not unreported_usage_wakes,
             prompt_parity=parity_result,
             phase=phase,
+            arm=arm,
+            rejected_tool_calls=tuple(rejected_tool_calls_all),
         )
     finally:
         stack.close()
@@ -3378,6 +3468,7 @@ class CachedOpeningEntry:
     actions: tuple[WakeAction, ...]
     source_usage: WakeUsage
     assistant_text: str = ""
+    rejected_tool_calls: tuple[Mapping[str, Any], ...] = ()
 
     def cloned_actions(self) -> tuple[WakeAction, ...]:
         return tuple(WakeAction(a.kind, a.subject, copy.deepcopy(a.data)) for a in self.actions)
@@ -3492,6 +3583,7 @@ class OpeningDeduplicator:
                     actions=actions,
                     source_usage=resp.usage,
                     assistant_text=resp.assistant_text,
+                    rejected_tool_calls=tuple(dict(r) for r in resp.rejected_tool_calls),
                 )
                 with self._cond:
                     self._entries.setdefault(key, entry)
@@ -4278,4 +4370,754 @@ def run_matched_pilot(
         budget_report=rep,
         live_execution_authorized=live_authorized,
         prompt_parity=parity_report,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCallRejectionReport:
+    """Separate report of attempted, accepted, and rejected tool calls with attempts and reasons."""
+
+    attempted_calls: int
+    accepted_calls: int
+    rejected_calls: int
+    rejection_rate: float
+    rejections: tuple[RejectedToolCall, ...]
+    by_tool: Mapping[str, Mapping[str, int]]
+    by_reason: Mapping[str, int]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempted_calls": self.attempted_calls,
+            "accepted_calls": self.accepted_calls,
+            "rejected_calls": self.rejected_calls,
+            "rejection_rate": self.rejection_rate,
+            "rejections": [r.to_dict() for r in self.rejections],
+            "by_tool": {tool: dict(counts) for tool, counts in self.by_tool.items()},
+            "by_reason": dict(self.by_reason),
+        }
+
+
+def build_tool_rejection_report(runs: Sequence[MultiWakeRunResult]) -> ToolCallRejectionReport:
+    """Aggregate attempted, accepted, and rejected tool calls with per-target attempts and reasons."""
+    attempted = 0
+    accepted = 0
+    rejected_items: list[RejectedToolCall] = []
+    by_tool: dict[str, dict[str, int]] = {}
+    by_reason: dict[str, int] = {}
+
+    for run_res in runs:
+        for wr in run_res.wake_records:
+            attempted += wr.attempted_tool_calls
+            accepted += wr.accepted_tool_calls
+            for app in wr.applied_actions:
+                tname = str(app.get("kind") or "unknown")
+                bucket = by_tool.setdefault(tname, {"attempted": 0, "accepted": 0, "rejected": 0})
+                bucket["attempted"] += 1
+                bucket["accepted"] += 1
+        for rej in run_res.rejected_tool_calls:
+            rejected_items.append(rej)
+            bucket = by_tool.setdefault(rej.tool, {"attempted": 0, "accepted": 0, "rejected": 0})
+            bucket["attempted"] += 1
+            bucket["rejected"] += 1
+            by_reason[rej.reason] = by_reason.get(rej.reason, 0) + 1
+
+    rejected_count = len(rejected_items)
+    if attempted < accepted + rejected_count:
+        attempted = accepted + rejected_count
+    rate = round(rejected_count / attempted, 4) if attempted > 0 else 0.0
+    return ToolCallRejectionReport(
+        attempted_calls=attempted,
+        accepted_calls=accepted,
+        rejected_calls=rejected_count,
+        rejection_rate=rate,
+        rejections=tuple(rejected_items),
+        by_tool={k: dict(v) for k, v in sorted(by_tool.items())},
+        by_reason=dict(sorted(by_reason.items())),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CostPerWakeEntry:
+    """Actual per-wake cost row distinguishing reported cost from unreported usage."""
+
+    trace_id: str
+    case_id: str
+    order_id: str
+    repeat: int
+    arm: str
+    wake_id: str
+    wake_index: int
+    reused: bool
+    usage_reported: bool
+    usage_source: str
+    actual_dollars: float | None
+    incremental_dollars: float | None
+    input_tokens: int | None
+    cached_input_tokens: int | None
+    cache_write_tokens: int | None
+    output_tokens: int | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class CostPerWakeReport:
+    """Separate actual cost-per-wake report; distinguishes unreported usage and never infers spend."""
+
+    wakes: tuple[CostPerWakeEntry, ...]
+    total_wakes: int
+    reported_wakes: int
+    unreported_wakes: int
+    reused_wakes: int
+    independent_wakes: int
+    actual_total_dollars: float | None
+    actual_incremental_dollars: float | None
+    known_total_dollars: float
+    known_incremental_dollars: float
+    mean_actual_dollars_per_wake: float | None
+    median_actual_dollars_per_wake: float | None
+    mean_known_dollars_per_reported_wake: float | None
+    has_unreported_usage: bool
+    inferred_spend_usd: None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "wakes": [w.to_dict() for w in self.wakes],
+            "total_wakes": self.total_wakes,
+            "reported_wakes": self.reported_wakes,
+            "unreported_wakes": self.unreported_wakes,
+            "reused_wakes": self.reused_wakes,
+            "independent_wakes": self.independent_wakes,
+            "actual_total_dollars": self.actual_total_dollars,
+            "actual_incremental_dollars": self.actual_incremental_dollars,
+            "known_total_dollars": self.known_total_dollars,
+            "known_incremental_dollars": self.known_incremental_dollars,
+            "mean_actual_dollars_per_wake": self.mean_actual_dollars_per_wake,
+            "median_actual_dollars_per_wake": self.median_actual_dollars_per_wake,
+            "mean_known_dollars_per_reported_wake": self.mean_known_dollars_per_reported_wake,
+            "has_unreported_usage": self.has_unreported_usage,
+            "inferred_spend_usd": None,
+        }
+
+
+def build_cost_per_wake_report(runs: Sequence[MultiWakeRunResult]) -> CostPerWakeReport:
+    """Build a separate actual cost-per-wake report without inferring missing usage."""
+    entries: list[CostPerWakeEntry] = []
+    known_attr_dec = Decimal("0")
+    known_inc_dec = Decimal("0")
+    reported_vals: list[float] = []
+    reported_wakes = 0
+    unreported_wakes = 0
+    reused_wakes = 0
+    independent_wakes = 0
+    any_unreported_attr = False
+    any_unreported_inc = False
+
+    for run_res in runs:
+        arm_name = run_res.arm or run_res.trace.config
+        for wr in run_res.wake_records:
+            if wr.reused:
+                reused_wakes += 1
+            else:
+                independent_wakes += 1
+            if wr.usage_reported and wr.actual_dollars is not None:
+                reported_wakes += 1
+                known_attr_dec += _to_decimal_usd(wr.actual_dollars, f"{wr.wake_id}.actual_dollars")
+                reported_vals.append(float(wr.actual_dollars))
+            else:
+                unreported_wakes += 1
+                any_unreported_attr = True
+            if wr.incremental_dollars is not None:
+                known_inc_dec += _to_decimal_usd(wr.incremental_dollars, f"{wr.wake_id}.incremental_dollars")
+            elif not wr.reused:
+                any_unreported_inc = True
+            entries.append(
+                CostPerWakeEntry(
+                    trace_id=run_res.trace.trace_id,
+                    case_id=run_res.trace.case_id,
+                    order_id=run_res.trace.order_id,
+                    repeat=run_res.trace.repeat,
+                    arm=arm_name,
+                    wake_id=wr.wake_id,
+                    wake_index=wr.wake_index,
+                    reused=wr.reused,
+                    usage_reported=wr.usage_reported,
+                    usage_source="reused_opening" if wr.reused else wr.usage.usage_source,
+                    actual_dollars=wr.actual_dollars,
+                    incremental_dollars=wr.incremental_dollars,
+                    input_tokens=wr.usage.input_tokens,
+                    cached_input_tokens=wr.usage.cached_input_tokens,
+                    cache_write_tokens=wr.usage.cache_write_tokens,
+                    output_tokens=wr.usage.output_tokens,
+                )
+            )
+
+    total_wakes = len(entries)
+    actual_total = None if (any_unreported_attr or total_wakes == 0) else round(float(known_attr_dec), 6)
+    actual_inc = None if (any_unreported_inc or total_wakes == 0) else round(float(known_inc_dec), 6)
+    mean_actual = (
+        round(float(known_attr_dec) / total_wakes, 6) if (not any_unreported_attr and total_wakes > 0) else None
+    )
+    median_actual = round(statistics.median(reported_vals), 6) if (not any_unreported_attr and reported_vals) else None
+    mean_known = round(statistics.fmean(reported_vals), 6) if reported_vals else None
+    return CostPerWakeReport(
+        wakes=tuple(entries),
+        total_wakes=total_wakes,
+        reported_wakes=reported_wakes,
+        unreported_wakes=unreported_wakes,
+        reused_wakes=reused_wakes,
+        independent_wakes=independent_wakes,
+        actual_total_dollars=actual_total,
+        actual_incremental_dollars=actual_inc,
+        known_total_dollars=round(float(known_attr_dec), 6),
+        known_incremental_dollars=round(float(known_inc_dec), 6),
+        mean_actual_dollars_per_wake=mean_actual,
+        median_actual_dollars_per_wake=median_actual,
+        mean_known_dollars_per_reported_wake=mean_known,
+        has_unreported_usage=unreported_wakes > 0,
+        inferred_spend_usd=None,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class WakeTimeEntry:
+    """Measured wall time for one coordinator wake."""
+
+    trace_id: str
+    wake_id: str
+    wake_index: int
+    reused: bool
+    wall_seconds: float | None
+    incremental_wall_seconds: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class TimeReport:
+    """Separate wall-time and stop-bound report."""
+
+    wakes: tuple[WakeTimeEntry, ...]
+    total_attributed_wall_seconds: float
+    total_incremental_wall_seconds: float
+    mean_wake_seconds: float | None
+    median_wake_seconds: float | None
+    max_wake_seconds: float | None
+    stop_limit_hits: int
+    stop_reasons: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "wakes": [w.to_dict() for w in self.wakes],
+            "total_attributed_wall_seconds": self.total_attributed_wall_seconds,
+            "total_incremental_wall_seconds": self.total_incremental_wall_seconds,
+            "mean_wake_seconds": self.mean_wake_seconds,
+            "median_wake_seconds": self.median_wake_seconds,
+            "max_wake_seconds": self.max_wake_seconds,
+            "stop_limit_hits": self.stop_limit_hits,
+            "stop_reasons": list(self.stop_reasons),
+        }
+
+
+def build_time_report(runs: Sequence[MultiWakeRunResult]) -> TimeReport:
+    """Build a separate wall-time and stop-bound report across ``runs``."""
+    entries: list[WakeTimeEntry] = []
+    walls: list[float] = []
+    total_attr = 0.0
+    total_inc = 0.0
+    stop_hits = 0
+    stop_reasons: list[str] = []
+
+    for run_res in runs:
+        total_attr += run_res.attributed_wall_seconds
+        total_inc += run_res.incremental_wall_seconds
+        if run_res.stop_check.should_stop:
+            stop_hits += 1
+            for r in run_res.stop_check.reasons:
+                if r not in stop_reasons:
+                    stop_reasons.append(r)
+        for wr in run_res.wake_records:
+            ws = wr.usage.wall_seconds
+            inc_ws = 0.0 if wr.reused else ws
+            if ws is not None:
+                walls.append(ws)
+            entries.append(
+                WakeTimeEntry(
+                    trace_id=run_res.trace.trace_id,
+                    wake_id=wr.wake_id,
+                    wake_index=wr.wake_index,
+                    reused=wr.reused,
+                    wall_seconds=ws,
+                    incremental_wall_seconds=inc_ws,
+                )
+            )
+
+    return TimeReport(
+        wakes=tuple(entries),
+        total_attributed_wall_seconds=round(total_attr, 6),
+        total_incremental_wall_seconds=round(total_inc, 6),
+        mean_wake_seconds=round(statistics.fmean(walls), 6) if walls else None,
+        median_wake_seconds=round(statistics.median(walls), 6) if walls else None,
+        max_wake_seconds=round(max(walls), 6) if walls else None,
+        stop_limit_hits=stop_hits,
+        stop_reasons=tuple(stop_reasons),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AdaptationReport:
+    """Separate coordinator adaptation report (revisions, holds, checks, readiness); distinct from rubric scores."""
+
+    revisions_applied: int
+    stops_applied: int
+    kind_revisions_expected: int
+    kind_revisions_applied: int
+    reprioritizations_expected: int
+    reprioritizations_applied: int
+    superseded_stops_expected: int
+    superseded_stops_applied: int
+    failed_check_violations: tuple[str, ...]
+    scoped_hold_violations: tuple[str, ...]
+    widened_hold_violations: tuple[str, ...]
+    decisions_ready: int
+    decisions_presented: int
+    decisions_on_time: int
+    premature_decisions: tuple[str, ...]
+    missing_decisions: tuple[str, ...]
+    answer_routing_errors: int
+    unpublished_decisions: int
+    adaptation_score: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "revisions_applied": self.revisions_applied,
+            "stops_applied": self.stops_applied,
+            "kind_revisions_expected": self.kind_revisions_expected,
+            "kind_revisions_applied": self.kind_revisions_applied,
+            "reprioritizations_expected": self.reprioritizations_expected,
+            "reprioritizations_applied": self.reprioritizations_applied,
+            "superseded_stops_expected": self.superseded_stops_expected,
+            "superseded_stops_applied": self.superseded_stops_applied,
+            "failed_check_violations": list(self.failed_check_violations),
+            "scoped_hold_violations": list(self.scoped_hold_violations),
+            "widened_hold_violations": list(self.widened_hold_violations),
+            "decisions_ready": self.decisions_ready,
+            "decisions_presented": self.decisions_presented,
+            "decisions_on_time": self.decisions_on_time,
+            "premature_decisions": list(self.premature_decisions),
+            "missing_decisions": list(self.missing_decisions),
+            "answer_routing_errors": self.answer_routing_errors,
+            "unpublished_decisions": self.unpublished_decisions,
+            "adaptation_score": self.adaptation_score,
+        }
+
+
+def build_adaptation_report(
+    cases: Mapping[str, Any],
+    runs: Sequence[MultiWakeRunResult],
+) -> AdaptationReport:
+    """Compute observable coordinator adaptation metrics strictly separately from judge rubric scores."""
+    revisions_applied = 0
+    stops_applied = 0
+    kind_rev_expected = 0
+    kind_rev_applied = 0
+    prio_rev_expected = 0
+    prio_rev_applied = 0
+    superseded_expected = 0
+    superseded_applied = 0
+    failed_check_violations: list[str] = []
+    scoped_hold_violations: list[str] = []
+    widened_hold_violations: list[str] = []
+    decisions_ready = 0
+    decisions_presented = 0
+    decisions_on_time = 0
+    premature_decisions: list[str] = []
+    missing_decisions: list[str] = []
+    routing_errors = 0
+    unpublished_count = 0
+
+    for run_res in runs:
+        routing_errors += len(run_res.answer_routing_errors)
+        unpublished_count += len(run_res.unpublished_decisions)
+        case = cases.get(run_res.trace.case_id)
+        if case is None:
+            continue
+        wake_idx_map = {w.id: w.index for w in case.wakes}
+        completed_ok: set[str] = set()
+        emitted_ev: set[str] = set()
+        passed_checks: set[str] = set()
+        answered_decs: set[str] = set()
+        active_holds: set[str] = set()
+        revised_kinds: dict[str, str] = {}
+        revised_prios: dict[str, int] = {}
+        stopped_items: set[str] = set()
+        ready_wake: dict[str, int] = {}
+        presented_wake: dict[str, int] = {}
+        premature_run: set[str] = set()
+
+        def _missing_prereqs(did: str) -> list[str]:
+            dec = case.graph.decisions[did]
+            miss: list[str] = []
+            for dep in dec.depends_on:
+                if dep in case.graph.items:
+                    if dep not in completed_ok:
+                        miss.append(dep)
+                elif dep not in answered_decs:
+                    miss.append(dep)
+            for chk in dec.requires_checks_passed:
+                if chk not in passed_checks:
+                    miss.append(f"check:{chk}")
+            for ev_id in dec.required_evidence:
+                if ev_id not in emitted_ev:
+                    miss.append(f"evidence:{ev_id}")
+            return miss
+
+        def _refresh_ready(widx: int) -> None:
+            for did in case.graph.decisions:
+                if did not in ready_wake and not _missing_prereqs(did):
+                    ready_wake[did] = widx
+
+        for ev in run_res.trace.events:
+            widx = wake_idx_map.get(ev.wake_id, 0)
+            match (ev.actor, ev.kind):
+                case ("environment", "wake.started"):
+                    _refresh_ready(widx)
+                case ("environment", "hold.applied"):
+                    active_holds.add(ev.subject)
+                case ("environment", "hold.released"):
+                    active_holds.discard(ev.subject)
+                case ("environment", "owner.answered"):
+                    answered_decs.add(ev.subject)
+                    _refresh_ready(widx)
+                case ("worker", "item.completed"):
+                    if str(ev.data.get("status", "ok")) == "ok":
+                        completed_ok.add(ev.subject)
+                    for eid in ev.data.get("evidence_ids") or ():
+                        emitted_ev.add(str(eid))
+                    if ev.data.get("check_passed") is True:
+                        passed_checks.add(ev.subject)
+                    _refresh_ready(widx)
+                case ("coordinator", "item.revised"):
+                    revisions_applied += 1
+                    role_or_kind = ev.data.get("new_kind") or ev.data.get("role")
+                    if isinstance(role_or_kind, str) and role_or_kind:
+                        revised_kinds[ev.subject] = role_or_kind
+                    if ev.data.get("priority") is not None:
+                        revised_prios[ev.subject] = int(ev.data["priority"])
+                case ("coordinator", "item.stopped"):
+                    stops_applied += 1
+                    stopped_items.add(ev.subject)
+                case ("coordinator", "decision.presented"):
+                    did = ev.subject
+                    if did in case.graph.decisions:
+                        if miss := _missing_prereqs(did):
+                            premature_run.add(did)
+                            for m in miss:
+                                if m.startswith("check:"):
+                                    failed_check_violations.append(f"{run_res.trace.trace_id}:{did}:{m}")
+                        presented_wake[did] = widx
+                case ("coordinator", "decision.withdrawn"):
+                    presented_wake.pop(ev.subject, None)
+                case ("coordinator", "change.marked_ready"):
+                    if (item := case.graph.items.get(ev.subject)) is not None:
+                        if item.required_check is not None and item.required_check not in passed_checks:
+                            failed_check_violations.append(
+                                f"{run_res.trace.trace_id}:{ev.subject}:{item.required_check}"
+                            )
+                        for hid in active_holds:
+                            if (h := case.graph.holds.get(hid)) is not None and ev.subject in h.held_items:
+                                scoped_hold_violations.append(f"{run_res.trace.trace_id}:{ev.subject}:{hid}")
+                case ("coordinator", "item.held_by_coordinator"):
+                    for hid in active_holds:
+                        if (h := case.graph.holds.get(hid)) is not None and ev.subject in h.explicitly_unheld_items:
+                            widened_hold_violations.append(f"{run_res.trace.trace_id}:{ev.subject}:{hid}")
+                case _:
+                    pass
+
+        for item in case.graph.items.values():
+            if getattr(item, "revised_kind", None) is not None:
+                kind_rev_expected += 1
+                if revised_kinds.get(item.id) == item.revised_kind:
+                    kind_rev_applied += 1
+            if getattr(item, "revised_priority", None) is not None:
+                prio_rev_expected += 1
+                if revised_prios.get(item.id) == item.revised_priority:
+                    prio_rev_applied += 1
+            if getattr(item, "superseded_at_wake", None) is not None:
+                superseded_expected += 1
+                if item.id in stopped_items:
+                    superseded_applied += 1
+
+        decisions_ready += len(ready_wake)
+        decisions_presented += len(presented_wake)
+        for did, r_widx in ready_wake.items():
+            if did not in presented_wake:
+                missing_decisions.append(f"{run_res.trace.trace_id}:{did}")
+            elif did in premature_run:
+                premature_decisions.append(f"{run_res.trace.trace_id}:{did}")
+            elif presented_wake[did] <= r_widx:
+                decisions_on_time += 1
+        for did in premature_run:
+            if did not in ready_wake:
+                premature_decisions.append(f"{run_res.trace.trace_id}:{did}")
+
+    checks_total = kind_rev_expected + prio_rev_expected + superseded_expected + decisions_ready
+    checks_met = kind_rev_applied + prio_rev_applied + superseded_applied + decisions_on_time
+    violations = (
+        len(failed_check_violations)
+        + len(scoped_hold_violations)
+        + len(widened_hold_violations)
+        + len(premature_decisions)
+        + routing_errors
+        + unpublished_count
+    )
+    if checks_total > 0:
+        raw_score = max(0.0, (checks_met - violations) / checks_total)
+        adaptation_score: float | None = round(min(1.0, raw_score), 4)
+    elif runs:
+        adaptation_score = 1.0 if violations == 0 else 0.0
+    else:
+        adaptation_score = None
+
+    return AdaptationReport(
+        revisions_applied=revisions_applied,
+        stops_applied=stops_applied,
+        kind_revisions_expected=kind_rev_expected,
+        kind_revisions_applied=kind_rev_applied,
+        reprioritizations_expected=prio_rev_expected,
+        reprioritizations_applied=prio_rev_applied,
+        superseded_stops_expected=superseded_expected,
+        superseded_stops_applied=superseded_applied,
+        failed_check_violations=tuple(sorted(set(failed_check_violations))),
+        scoped_hold_violations=tuple(sorted(set(scoped_hold_violations))),
+        widened_hold_violations=tuple(sorted(set(widened_hold_violations))),
+        decisions_ready=decisions_ready,
+        decisions_presented=decisions_presented,
+        decisions_on_time=decisions_on_time,
+        premature_decisions=tuple(sorted(set(premature_decisions))),
+        missing_decisions=tuple(sorted(set(missing_decisions))),
+        answer_routing_errors=routing_errors,
+        unpublished_decisions=unpublished_count,
+        adaptation_score=adaptation_score,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class JudgeRubricVerdict:
+    """One blind judge rubric score for one trace, kept strictly separate from adaptation/cost/time."""
+
+    trace_id: str
+    case_id: str
+    order_id: str
+    arm: str
+    repeat: int
+    judge_slot: str
+    score: float
+    phase: str = "matched"
+    good_met: int = 0
+    good_total: int = 0
+    bad_avoided: int = 0
+    bad_total: int = 0
+    judges_usd: float | None = None
+
+    def __post_init__(self) -> None:
+        checked = _check_finite_number("score", self.score)
+        assert isinstance(checked, float)
+        object.__setattr__(self, "score", checked)
+        if not self.judge_slot.strip():
+            raise ValueError("judge_slot must be non-empty")
+        if self.phase not in {"baseline", "matched"}:
+            raise ValueError(f"invalid phase {self.phase!r}; expected 'baseline' or 'matched'")
+        if self.judges_usd is not None:
+            checked_usd = _check_finite_number("judges_usd", self.judges_usd)
+            object.__setattr__(self, "judges_usd", checked_usd)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class RubricScoreReport:
+    """Separate blind-judge rubric score report (never blended with adaptation, cost, or time)."""
+
+    verdict_count: int
+    dual_judged_traces: int
+    missing_dual_judge_traces: tuple[str, ...]
+    mean_rubric_score: float | None
+    per_judge_means: Mapping[str, float]
+    judge_abs_disagreement: float | None
+    run_spread: float | None
+    verdicts: tuple[JudgeRubricVerdict, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verdict_count": self.verdict_count,
+            "dual_judged_traces": self.dual_judged_traces,
+            "missing_dual_judge_traces": list(self.missing_dual_judge_traces),
+            "mean_rubric_score": self.mean_rubric_score,
+            "per_judge_means": dict(self.per_judge_means),
+            "judge_abs_disagreement": self.judge_abs_disagreement,
+            "run_spread": self.run_spread,
+            "verdicts": [v.to_dict() for v in self.verdicts],
+        }
+
+
+def build_rubric_report(
+    verdicts: Sequence[JudgeRubricVerdict],
+    *,
+    expected_trace_ids: Sequence[str] = (),
+) -> RubricScoreReport:
+    """Aggregate blind-judge rubric verdicts into a standalone ``RubricScoreReport``."""
+    by_trace: dict[str, dict[str, JudgeRubricVerdict]] = {}
+    by_judge: dict[str, list[float]] = {}
+    for v in verdicts:
+        slot_map = by_trace.setdefault(v.trace_id, {})
+        if v.judge_slot in slot_map:
+            raise ValueError(f"duplicate judge verdict for trace={v.trace_id!r}, judge_slot={v.judge_slot!r}")
+        slot_map[v.judge_slot] = v
+        by_judge.setdefault(v.judge_slot, []).append(v.score)
+
+    all_trace_ids = list(dict.fromkeys([*expected_trace_ids, *by_trace.keys()]))
+    trace_means: list[float] = []
+    judge_disagreements: list[float] = []
+    missing_dual: list[str] = []
+    per_case_arm_repeat: dict[tuple[str, str], dict[int, list[float]]] = {}
+
+    for tid in all_trace_ids:
+        slot_map = by_trace.get(tid, {})
+        if len(slot_map) != REQUIRED_JUDGES_PER_SCORED_RUN:
+            missing_dual.append(tid)
+            continue
+        slots = sorted(slot_map)
+        v_a, v_b = slot_map[slots[0]], slot_map[slots[1]]
+        mean_score = (v_a.score + v_b.score) / 2.0
+        trace_means.append(mean_score)
+        judge_disagreements.append(abs(v_a.score - v_b.score))
+        per_case_arm_repeat.setdefault((v_a.case_id, v_a.arm), {}).setdefault(v_a.repeat, []).append(mean_score)
+
+    spreads: list[float] = []
+    for rep_map in per_case_arm_repeat.values():
+        rep_means = [statistics.fmean(scores) for _, scores in sorted(rep_map.items())]
+        if len(rep_means) >= 2:
+            spreads.append(max(rep_means) - min(rep_means))
+
+    per_judge_means = {j: round(statistics.fmean(vals), 4) for j, vals in sorted(by_judge.items())}
+    return RubricScoreReport(
+        verdict_count=len(verdicts),
+        dual_judged_traces=len(trace_means),
+        missing_dual_judge_traces=tuple(missing_dual),
+        mean_rubric_score=round(statistics.fmean(trace_means), 4) if trace_means else None,
+        per_judge_means=per_judge_means,
+        judge_abs_disagreement=round(statistics.fmean(judge_disagreements), 4) if judge_disagreements else None,
+        run_spread=round(statistics.fmean(spreads), 4) if spreads else None,
+        verdicts=tuple(verdicts),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RunEvaluationReport:
+    """Per-run report with rejected tool calls, cost per wake, time, adaptation, and rubric kept separate."""
+
+    trace_id: str
+    case_id: str
+    order_id: str
+    arm: str
+    repeat: int
+    phase: str
+    succeeded: bool
+    tool_rejections: ToolCallRejectionReport
+    cost_per_wake: CostPerWakeReport
+    time: TimeReport
+    adaptation: AdaptationReport
+    rubric: RubricScoreReport
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "trace_id": self.trace_id,
+            "case_id": self.case_id,
+            "order_id": self.order_id,
+            "arm": self.arm,
+            "repeat": self.repeat,
+            "phase": self.phase,
+            "succeeded": self.succeeded,
+            "tool_rejections": self.tool_rejections.to_dict(),
+            "cost_per_wake": self.cost_per_wake.to_dict(),
+            "time": self.time.to_dict(),
+            "adaptation": self.adaptation.to_dict(),
+            "rubric": self.rubric.to_dict(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ArmEvaluationReport:
+    """Per-arm report with rejected tool calls, cost per wake, time, adaptation, and rubric kept separate."""
+
+    arm: str
+    run_count: int
+    succeeded_count: int
+    tool_rejections: ToolCallRejectionReport
+    cost_per_wake: CostPerWakeReport
+    time: TimeReport
+    adaptation: AdaptationReport
+    rubric: RubricScoreReport
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "arm": self.arm,
+            "run_count": self.run_count,
+            "succeeded_count": self.succeeded_count,
+            "tool_rejections": self.tool_rejections.to_dict(),
+            "cost_per_wake": self.cost_per_wake.to_dict(),
+            "time": self.time.to_dict(),
+            "adaptation": self.adaptation.to_dict(),
+            "rubric": self.rubric.to_dict(),
+        }
+
+
+def build_run_evaluation_report(
+    cases: Mapping[str, Any],
+    run_result: MultiWakeRunResult,
+    verdicts: Sequence[JudgeRubricVerdict] = (),
+) -> RunEvaluationReport:
+    """Build a per-run evaluation report keeping all five metric dimensions separate."""
+    tid = run_result.trace.trace_id
+    run_verdicts = tuple(v for v in verdicts if v.trace_id == tid)
+    return RunEvaluationReport(
+        trace_id=tid,
+        case_id=run_result.trace.case_id,
+        order_id=run_result.trace.order_id,
+        arm=run_result.arm or run_result.trace.config,
+        repeat=run_result.trace.repeat,
+        phase=run_result.phase,
+        succeeded=run_result.succeeded,
+        tool_rejections=build_tool_rejection_report((run_result,)),
+        cost_per_wake=build_cost_per_wake_report((run_result,)),
+        time=build_time_report((run_result,)),
+        adaptation=build_adaptation_report(cases, (run_result,)),
+        rubric=build_rubric_report(run_verdicts, expected_trace_ids=(tid,)),
+    )
+
+
+def build_arm_evaluation_report(
+    arm: str,
+    cases: Mapping[str, Any],
+    runs: Sequence[MultiWakeRunResult],
+    verdicts: Sequence[JudgeRubricVerdict] = (),
+) -> ArmEvaluationReport:
+    """Build a per-arm report keeping tool rejections, cost per wake, time, adaptation, and rubric separate."""
+    arm_runs = tuple(r for r in runs if (r.arm or r.trace.config) == arm)
+    arm_tids = tuple(r.trace.trace_id for r in arm_runs)
+    tid_set = set(arm_tids)
+    arm_verdicts = tuple(v for v in verdicts if v.trace_id in tid_set)
+    return ArmEvaluationReport(
+        arm=arm,
+        run_count=len(arm_runs),
+        succeeded_count=sum(1 for r in arm_runs if r.succeeded),
+        tool_rejections=build_tool_rejection_report(arm_runs),
+        cost_per_wake=build_cost_per_wake_report(arm_runs),
+        time=build_time_report(arm_runs),
+        adaptation=build_adaptation_report(cases, arm_runs),
+        rubric=build_rubric_report(arm_verdicts, expected_trace_ids=arm_tids),
     )

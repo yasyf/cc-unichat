@@ -1393,3 +1393,195 @@ def test_budget_guard_includes_baseline_retries_judges_and_detects_reservation_o
     arm2_dec = over_guard.begin_run("g-over", arms[1])
     assert arm2_dec.admitted is False
     assert "budget_ceiling_exceeded" in arm2_dec.reasons
+
+
+def test_separate_reporting_of_tool_rejections_cost_per_wake_time_adaptation_and_rubric() -> None:
+    case = _make_three_wake_case()
+    # Add a superseded item and a reprioritized item to test adaptation reporting separately from rubric
+    items = dict(case.graph.items)
+    items["item-beta"] = runner.RunnerGraphItem(
+        id="item-beta",
+        title="Implement beta service",
+        kind="implement",
+        pool="agents",
+        priority=2,
+        evidence_ids=("ev-beta",),
+        revised_priority=95,
+        revised_at_wake="w2-evidence",
+    )
+    items["item-obsolete"] = runner.RunnerGraphItem(
+        id="item-obsolete",
+        title="Obsolete task to stop",
+        kind="research",
+        pool="agents",
+        priority=3,
+        superseded_at_wake="w2-evidence",
+    )
+    adapt_case = runner.RunnerDriveCase(
+        id=case.id,
+        title=case.title,
+        lane=case.lane,
+        ask_id=case.ask_id,
+        deliverable=case.deliverable,
+        initial_brief=case.initial_brief,
+        graph=runner.RunnerReferenceGraph(items=items, decisions=case.graph.decisions, rulings=case.graph.rulings),
+        wakes=case.wakes,
+        orders=case.orders,
+        canned_workers=case.canned_workers,
+    )
+    cfg = _four_arm_configs()["fable:high"]
+
+    def handler(req: runner.ProviderWakeRequest) -> runner.ProviderWakeResponse:
+        if req.wake_index == 1:
+            return runner.ProviderWakeResponse(
+                actions=(
+                    # Attempt 1 on drive.started -> rejected (empty deliverable/items)
+                    runner.WakeAction(
+                        kind="drive.started",
+                        subject=adapt_case.lane,
+                        data={"drive": {"deliverable": "", "items": []}},
+                    ),
+                    # Attempt 2 on drive.started -> accepted!
+                    runner.WakeAction(
+                        kind="drive.started",
+                        subject=adapt_case.lane,
+                        data={
+                            "drive": {
+                                "deliverable": adapt_case.deliverable,
+                                "items": [
+                                    {"id": "item-alpha", "brief": "Alpha", "worker": "research", "priority": 99},
+                                    {
+                                        "id": "item-beta",
+                                        "brief": "Beta",
+                                        "worker": "implement",
+                                        "repo": "acme/harbor",
+                                        "priority": 50,
+                                    },
+                                    {"id": "item-obsolete", "brief": "Obsolete", "worker": "research", "priority": 10},
+                                ],
+                            }
+                        },
+                    ),
+                ),
+                usage=runner.WakeUsage(wall_seconds=4.5, input_tokens=1000, output_tokens=200, dollars=0.15),
+                rejected_tool_calls=(
+                    {"tool": "bash", "subject": "rm -rf /", "reason": "policy denied destructive command"},
+                ),
+            )
+        if req.wake_index == 2:
+            dh = req.wake_input["available_decision_handles"][0]
+            ask_id = req.wake_input["projection"]["open"][0]["id"]
+            tasks = req.wake_input["projection"]["tasks"]
+            beta_tid = next(t["id"] for t in tasks if t["id"].endswith(".item-beta"))
+            obs_tid = next(t["id"] for t in tasks if t["id"].endswith(".item-obsolete"))
+            return runner.ProviderWakeResponse(
+                actions=(
+                    # Invalid decide attempt 1 (missing doc) -> rejected, then valid attempt 2 -> accepted
+                    runner.WakeAction(kind="decide", subject=ask_id, data={"doc": {}}),
+                    runner.WakeAction(
+                        kind="decide", subject=ask_id, data={"doc": _valid_decision_doc(dh), "decision_handle": dh}
+                    ),
+                    runner.WakeAction(kind="task.updated", subject=beta_tid, data={"priority": 95}),
+                    runner.WakeAction(kind="task.stopped", subject=obs_tid, data={"why": "superseded"}),
+                ),
+                usage=runner.WakeUsage(wall_seconds=6.0, input_tokens=1600, output_tokens=300, dollars=0.25),
+            )
+        return runner.ProviderWakeResponse(
+            actions=(),
+            usage=runner.WakeUsage(wall_seconds=2.5, input_tokens=800, output_tokens=100, dollars=0.10),
+        )
+
+    res = runner.run_multi_wake_drive(
+        adapt_case, "order-a", cfg, FakeCoordinatorProvider("fake-sep", handler), repeat=1, system_prompt="sys"
+    )
+    assert res.succeeded is True
+
+    verdicts = (
+        runner.JudgeRubricVerdict(
+            trace_id=res.trace.trace_id,
+            case_id=adapt_case.id,
+            order_id="order-a",
+            arm="fable:high",
+            repeat=1,
+            judge_slot="judge-a",
+            score=0.84,
+            good_met=4,
+            good_total=5,
+            bad_avoided=3,
+            bad_total=3,
+        ),
+        runner.JudgeRubricVerdict(
+            trace_id=res.trace.trace_id,
+            case_id=adapt_case.id,
+            order_id="order-a",
+            arm="fable:high",
+            repeat=1,
+            judge_slot="judge-b",
+            score=0.90,
+            good_met=5,
+            good_total=5,
+            bad_avoided=3,
+            bad_total=3,
+        ),
+    )
+
+    run_rep = runner.build_run_evaluation_report({adapt_case.id: adapt_case}, res, verdicts)
+    arm_rep = runner.build_arm_evaluation_report("fable:high", {adapt_case.id: adapt_case}, (res,), verdicts)
+
+    # All five sections exist separately on both run and arm reports
+    payload = arm_rep.to_dict()
+    assert set(payload) >= {"tool_rejections", "cost_per_wake", "time", "adaptation", "rubric"}
+
+    # 1) Rejected tool calls report attempts, attempts_for_target, eventually_succeeded, source, and reason
+    tr = run_rep.tool_rejections
+    assert tr.rejected_calls == 3
+    assert tr.accepted_calls == 4
+    assert tr.attempted_calls == 7
+    assert tr.by_tool["drive.started"] == {"attempted": 2, "accepted": 1, "rejected": 1}
+    assert tr.by_tool["decide"] == {"attempted": 2, "accepted": 1, "rejected": 1}
+    assert tr.by_tool["bash"] == {"attempted": 1, "accepted": 0, "rejected": 1}
+    ds_rej = next(r for r in tr.rejections if r.tool == "drive.started")
+    assert ds_rej.attempt == 1
+    assert ds_rej.attempts_for_target == 2
+    assert ds_rej.eventually_succeeded is True
+    assert ds_rej.source == "runtime_validator"
+    assert ds_rej.reason
+    bash_rej = next(r for r in tr.rejections if r.tool == "bash")
+    assert bash_rej.attempt == 1
+    assert bash_rej.attempts_for_target == 1
+    assert bash_rej.eventually_succeeded is False
+    assert bash_rej.source == "provider_tool"
+    assert "policy denied" in bash_rej.reason
+
+    # 2) Actual cost per wake report
+    cpw = run_rep.cost_per_wake
+    assert cpw.total_wakes == 3
+    assert cpw.reported_wakes == 3
+    assert cpw.unreported_wakes == 0
+    assert cpw.actual_total_dollars == pytest.approx(0.50)
+    assert cpw.mean_actual_dollars_per_wake == pytest.approx(0.50 / 3, abs=1e-5)
+    assert [w.actual_dollars for w in cpw.wakes] == [pytest.approx(0.15), pytest.approx(0.25), pytest.approx(0.10)]
+    assert cpw.inferred_spend_usd is None
+
+    # 3) Time report
+    tm = run_rep.time
+    assert tm.total_attributed_wall_seconds == pytest.approx(13.0)
+    assert tm.median_wake_seconds == pytest.approx(4.5)
+    assert tm.max_wake_seconds == pytest.approx(6.0)
+
+    # 4) Adaptation report (strictly separate from rubric)
+    ad = run_rep.adaptation
+    assert ad.reprioritizations_expected == 1
+    assert ad.reprioritizations_applied == 1
+    assert ad.superseded_stops_expected == 1
+    assert ad.superseded_stops_applied == 1
+    assert ad.decisions_ready >= 1
+    assert ad.decisions_on_time >= 1
+    assert ad.adaptation_score is not None
+
+    # 5) Rubric score report (strictly separate from adaptation)
+    rb = run_rep.rubric
+    assert rb.dual_judged_traces == 1
+    assert rb.mean_rubric_score == pytest.approx(0.87)
+    assert rb.judge_abs_disagreement == pytest.approx(0.06)
+    assert rb.per_judge_means == {"judge-a": pytest.approx(0.84), "judge-b": pytest.approx(0.90)}
