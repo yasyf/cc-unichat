@@ -1539,8 +1539,12 @@ def closed_child(before: State, state: State, event: Event, effects: list[Effect
     if parents := [t for t in state.live(Task) if t.role == "parent"]:
         direct = lane_work(state)[3]
         for t in parents:
-            if any(up not in direct for up in t.wait.until):
-                state = state.put(replace(t, wait=None, outcome="stopped", why="parent lane idle without replying"))
+            stopped = next((up for up in t.wait.until if lane_stopped(state, up)), None)
+            if stopped or any(up not in direct for up in t.wait.until):
+                why = (
+                    f"parent lane stopped: {state[stopped].stopped}" if stopped else "parent lane idle without replying"
+                )
+                state = state.put(replace(t, wait=None, outcome="stopped", why=why))
                 state, more = settle(deliver(state, t.lane, event, t.ask), t.lane, event)
                 effects, _ = [*effects, *more], direct.add(t.lane)
     return state, effects
