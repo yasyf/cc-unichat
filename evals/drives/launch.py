@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -17,17 +18,10 @@ from unittest.mock import patch
 
 from cc_unichat import changes, config, hosts, run
 from cc_unichat.model import OWNER, Run
-from evals.run import (
-    GEMINI_EXCLUDED_TOOLS,
-    RolePrompt,
-    compute_dollars,
-    load_models,
-    resolve_host_bin,
-    write_gemini_policy,
-    write_gemini_settings,
-)
+from evals.run import GEMINI_EXCLUDED_TOOLS, RolePrompt, compute_dollars, load_models
 
 PROJECT_FILE = Path(__file__).resolve().parents[1] / "project.md"
+EVAL_RULES: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -55,6 +49,7 @@ class LaunchSpec:
     env: dict[str, str]
     role_prompt: RolePrompt
     daemon_argv: bool = True
+    work_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -74,138 +69,278 @@ def _rules_from(argv: list[str], lead: bytes) -> str:
     return str(json.loads(next(a.split("=", 1)[1] for a in argv if a.startswith("developer_instructions="))))
 
 
-def _gemini_cmd() -> list[str]:
-    found = resolve_host_bin("gemini", required=False)
-    if not found:
-        return ["gemini"]
-    gbin = Path(found).resolve()
-    with gbin.open("rb") as fh:
-        first = fh.readline(256)
-    if first.startswith(b"#!") and b"node" in first:
-        return [resolve_host_bin("node", required=False) or "node", str(gbin)]
-    return [str(gbin)]
+def _clear_config_caches() -> None:
+    config.found.cache_clear()
+    config.repo_file.cache_clear()
+    config.layers.cache_clear()
+
+
+def _run_coro_sync(coro: Any) -> Any:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    try:
+        coro.send(None)
+    except StopIteration as done:
+        return done.value
+    coro.close()
+    raise RuntimeError("coroutine unexpectedly suspended inside running event loop")
+
+
+def _live_owner_tooling() -> dict[str, Any]:
+    """Read non-project coordinator tooling (MCP/Exa, session settings, kept secret names) from live config layers."""
+    _clear_config_caches()
+    try:
+        tables, _ = config.layers()
+        merged = config.merged(config.merged(tables[0], tables[1]), tables[2])
+        owner = merged.get("role", {}).get("owner", {})
+        session = merged.get("session", {})
+        kept_secrets = {
+            name: copy.deepcopy(spec)
+            for name, spec in (merged.get("secrets") or {}).items()
+            if isinstance(spec, Mapping) and spec.get("inherit") is False
+        }
+        return {
+            "mcp": copy.deepcopy(owner.get("mcp") or {}),
+            "strict_mcp": bool(owner.get("strict_mcp", True)),
+            "owner_env": copy.deepcopy(owner.get("env") or {}),
+            "owner_args": list(owner.get("args") or ()),
+            "codex_config": list(owner.get("codex_config") or ()),
+            "session_env": copy.deepcopy(session.get("env") or {}),
+            "session_settings": copy.deepcopy(session.get("settings") or {}),
+            "session_args": list(session.get("args") or ()),
+            "session_disallowed": list(session.get("disallowed") or ()),
+            "session_denied": list(session.get("denied") or ()),
+            "kept_secrets": kept_secrets,
+            "title_key_env": str((merged.get("title") or {}).get("key_env", "CEREBRAS_API_KEY")),
+        }
+    finally:
+        _clear_config_caches()
+
+
+def _normalize_env_ref(value: str) -> str:
+    if value.startswith("${") and value.endswith("}"):
+        var = value[2:-1].partition(":-")[0]
+        return f"${{{var}}}" if var else value
+    return value
+
+
+def gemini_mcp_servers(mcp: Mapping[str, Any]) -> dict[str, Any]:
+    """Translate cc_unichat role MCP specs into Gemini CLI settings.json mcpServers without expanding secrets."""
+    out: dict[str, Any] = {}
+    for name, spec in mcp.items():
+        if not isinstance(spec, Mapping):
+            continue
+        headers = {str(k): _normalize_env_ref(str(v)) for k, v in (spec.get("headers") or {}).items()}
+        stype = spec.get("type")
+        if "url" in spec and stype != "sse":
+            entry: dict[str, Any] = {"httpUrl": str(spec["url"])}
+            if headers:
+                entry["headers"] = headers
+            out[str(name)] = entry
+        elif "url" in spec:
+            entry = {"url": str(spec["url"])}
+            if headers:
+                entry["headers"] = headers
+            out[str(name)] = entry
+        else:
+            out[str(name)] = {str(k): copy.deepcopy(v) for k, v in spec.items() if k != "type"}
+    return out
+
+
+def _write_gemini_workspace_settings(
+    path: Path,
+    model: str,
+    effort: str,
+    excluded_tools: tuple[str, ...],
+    mcp: Mapping[str, Any],
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    settings: dict[str, Any] = {
+        "general": {"enableAutoUpdate": False},
+        "privacy": {"usageStatisticsEnabled": False},
+        "hooksConfig": {"enabled": False},
+        "tools": {"exclude": list(excluded_tools)},
+        "mcpServers": gemini_mcp_servers(mcp),
+        "modelConfigs": {
+            "customOverrides": [
+                {
+                    "match": {"model": model},
+                    "modelConfig": {
+                        "generateContentConfig": {
+                            "thinkingConfig": {
+                                "includeThoughts": True,
+                                "thinkingLevel": effort.upper(),
+                            }
+                        }
+                    },
+                }
+            ]
+        },
+    }
+    path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
 
 
 @contextmanager
-def _isolated_package_config(meta_dir: Path, xdg_state_home: Path) -> Iterator[dict[str, Any]]:
-    xdg_cfg = meta_dir / "xdg_config"
-    prompt_state = meta_dir / "prompt_state"
+def _isolated_prompt_env(xdg_cfg: Path, prompt_state: Path) -> Iterator[None]:
     xdg_cfg.mkdir(parents=True, exist_ok=True)
     prompt_state.mkdir(parents=True, exist_ok=True)
-    iso_home = xdg_state_home / "cc-unichat"
-
-    def _clear_caches() -> None:
-        config.found.cache_clear()
-        config.repo_file.cache_clear()
-        config.layers.cache_clear()
-
     with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_cfg), "XDG_STATE_HOME": str(prompt_state)}):
-        _clear_caches()
+        _clear_config_caches()
         try:
-            pkg = copy.deepcopy(config.layers()[0][0])
-            with (
-                patch.dict(config.SETTINGS, pkg, clear=True),
-                patch.dict(hosts.PROFILES, pkg, clear=True),
-                patch.dict(run.PROFILES, pkg, clear=True),
-                patch.dict(changes.REPOS, {}, clear=True),
-                patch.object(run, "HOME", iso_home),
-            ):
-                yield pkg
+            yield
         finally:
-            _clear_caches()
+            _clear_config_caches()
 
 
-def build_ccu_shim(bin_dir: Path) -> Path:
+def isolated_prompt(state: Any, data: Mapping[str, Any], scratch: Path) -> bytes:
+    """Build a coordinator wake payload using packaged voice/turn.md without host prompt leaks."""
+    with _isolated_prompt_env(scratch / "prompt_cfg", scratch / "prompt_state"):
+        return run.prompt(state, data)
+
+
+@contextmanager
+def _eval_runtime_config(
+    meta_dir: Path,
+    xdg_state_home: Path,
+    tooling: Mapping[str, Any],
+) -> Iterator[dict[str, Any]]:
+    iso_home = xdg_state_home / "cc-unichat"
+    with _isolated_prompt_env(meta_dir / "xdg_config", meta_dir / "prompt_state"):
+        pkg = copy.deepcopy(config.layers()[0][0])
+    pkg["session"]["env"] = copy.deepcopy(tooling["session_env"])
+    pkg["session"]["settings"] = copy.deepcopy(tooling["session_settings"])
+    pkg["session"]["args"] = list(tooling["session_args"])
+    pkg["session"]["disallowed"] = list(tooling["session_disallowed"])
+    pkg["session"]["denied"] = list(tooling["session_denied"])
+    pkg["session"]["packs"] = []
+    pkg["secrets"] = copy.deepcopy(tooling["kept_secrets"])
+    pkg["title"]["key_env"] = tooling["title_key_env"]
+    with (
+        patch.dict(config.SETTINGS, pkg, clear=True),
+        patch.dict(hosts.PROFILES, pkg, clear=True),
+        patch.dict(run.PROFILES, pkg, clear=True),
+        patch.dict(changes.REPOS, {}, clear=True),
+        patch.object(run, "HOME", iso_home),
+    ):
+        yield pkg
+
+
+def build_ccu_shim(
+    bin_dir: Path,
+    *,
+    xdg_state_home: Path | None = None,
+    xdg_config_home: Path | None = None,
+) -> Path:
     bin_dir.mkdir(parents=True, exist_ok=True)
     shim, root = bin_dir / "ccu", Path(__file__).resolve().parents[2]
-    shim.write_text(
-        f'#!/bin/sh\nexport PYTHONPATH="{root}${{PYTHONPATH:+:$PYTHONPATH}}"\n'
-        f'exec "{sys.executable}" -m cc_unichat "$@"\n',
-        encoding="utf-8",
-    )
+    lines = [
+        "#!/bin/sh",
+        f'export PYTHONPATH="{root}${{PYTHONPATH:+:$PYTHONPATH}}"',
+    ]
+    if xdg_state_home is not None:
+        lines.append(f'export XDG_STATE_HOME="{xdg_state_home}"')
+    if xdg_config_home is not None:
+        lines.append(f'export XDG_CONFIG_HOME="{xdg_config_home}"')
+    lines.append("unset CCU_URL")
+    lines.append(f'exec "{sys.executable}" -m cc_unichat "$@"')
+    shim.write_text("\n".join(lines) + "\n", encoding="utf-8")
     shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return shim
 
 
 def prepare_launch(
-    arm: Arm, *, meta_dir: Path, xdg_state_home: Path, run_id: str, project_rules: str | None = None
+    arm: Arm,
+    *,
+    meta_dir: Path,
+    xdg_state_home: Path,
+    run_id: str,
+    project_rules: str | None = None,
+    work_dir: Path | None = None,
+    mcp: Mapping[str, Any] | None = None,
+    strict_mcp: bool | None = None,
 ) -> LaunchSpec:
-    """Build launch argv/prefix/env via shipped daemon run.command plus eval-only Gemini (no daemon equivalent)."""
+    """Build launch argv/prefix/env via shipped daemon run.command + run.environment (plus eval-only Gemini adapter)."""
     proj = PROJECT_FILE.read_text(encoding="utf-8") if project_rules is None else project_rules
+    if EVAL_RULES:
+        proj = "\n\n".join(filter(None, (proj, *EVAL_RULES)))
     meta_dir.mkdir(parents=True, exist_ok=True)
-    shim_dir, xdg_cfg, tmp_dir = meta_dir / "bin", meta_dir / "xdg_config", meta_dir / "tmp"
+    shim_dir, xdg_cfg = meta_dir / "bin", meta_dir / "xdg_config"
+    prompt_state = meta_dir / "prompt_state"
+    resolved_work = meta_dir / "work" if work_dir is None else work_dir
     xdg_cfg.mkdir(parents=True, exist_ok=True)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    build_ccu_shim(shim_dir)
-    base = {
-        "PATH": f"{shim_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-        "XDG_CONFIG_HOME": str(xdg_cfg),
-        "XDG_STATE_HOME": str(xdg_state_home),
-        "TMPDIR": str(tmp_dir),
-        "CAPT_HOOK_PACKS": "",
-        "CCU_RUN": run_id,
-        "NO_COLOR": "1",
-        "TERM": "dumb",
-    }
-    with _isolated_package_config(meta_dir, xdg_state_home) as pkg:
+    resolved_work.mkdir(parents=True, exist_ok=True)
+    ccu_shim = build_ccu_shim(shim_dir, xdg_state_home=xdg_state_home, xdg_config_home=xdg_cfg)
+
+    tooling = _live_owner_tooling()
+    effective_mcp = copy.deepcopy(dict(mcp)) if mcp is not None else copy.deepcopy(tooling["mcp"])
+    effective_strict = tooling["strict_mcp"] if strict_mcp is None else bool(strict_mcp)
+
+    with _eval_runtime_config(meta_dir, xdg_state_home, tooling) as pkg:
         session = pkg["session"]
-        prof = copy.deepcopy(pkg["role"]["owner"]) | {"model": arm.model, "effort": arm.effort}
-        if arm.cli != "codex":
+        prof = copy.deepcopy(pkg["role"]["owner"]) | {
+            "model": arm.model,
+            "effort": arm.effort,
+            "plugin": False,
+            "mcp": effective_mcp,
+            "strict_mcp": effective_strict,
+            "env": copy.deepcopy(tooling["owner_env"]),
+            "args": list(tooling["owner_args"]),
+        }
+        prof.pop("advisor", None)
+        if arm.cli == "codex":
+            prof["codex_config"] = list(tooling["codex_config"])
+        else:
             prof.pop("instructions", None)
             prof.pop("codex_config", None)
+        pkg["role"]["owner"] = prof
+        hosts.PROFILES["role"]["owner"] = prof
+        run.PROFILES["role"]["owner"] = prof
+
+        with _isolated_prompt_env(xdg_cfg, prompt_state):
+            daemon_cmd, lead = run.command("owner", None, True, project_rules=proj)
+        rules = _rules_from(daemon_cmd, lead)
+        rp = RolePrompt(
+            system_prompt=rules,
+            plugin_dir=str(run.PLUGIN),
+            profile=dict(prof),
+            session_env=dict(session["env"]),
+            session_settings=dict(session["settings"]),
+        )
+        env = _run_coro_sync(run.environment(run_id, "owner", verify=False))
+        env["PATH"] = f"{shim_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+        env["XDG_STATE_HOME"] = str(xdg_state_home)
+        env["HOOKS_CCU"] = str(ccu_shim)
+        env.pop("CCU_URL", None)
+
         if arm.cli in ("codex", "claude"):
-            hosts.PROFILES["role"]["owner"] = prof
-            run.PROFILES["role"]["owner"] = prof
-            argv, lead = run.command("owner", None, True, project_rules=proj)
-            rules = _rules_from(argv, lead)
-            rp = RolePrompt(
-                system_prompt=rules,
-                plugin_dir=str(run.PLUGIN),
-                profile=dict(prof),
-                session_env=dict(session["env"]),
-                session_settings=dict(session["settings"]),
-            )
-            env = {**base, **rp.session_env}
-            if arm.cli == "codex":
-                fake_home, codex_home = meta_dir / "fake_home", meta_dir / "codex_home"
-                fake_home.mkdir(parents=True, exist_ok=True)
-                codex_home.mkdir(parents=True, exist_ok=True)
-                env |= {"HOME": str(fake_home), "CODEX_HOME": str(codex_home)}
-                if key := os.environ.get("OPENAI_API_KEY"):
-                    env["OPENAI_API_KEY"] = key
-            else:
-                env["HOME"] = str(Path.home())
-            return LaunchSpec(arm, argv, lead, rules, env, rp, daemon_argv=True)
+            return LaunchSpec(arm, daemon_cmd, lead, rules, env, rp, daemon_argv=True, work_dir=resolved_work)
         if arm.cli == "gemini":
-            rules = _rules_from(*run.command("owner", None, True, project_rules=proj))
-            rp = RolePrompt(
-                system_prompt=rules,
-                plugin_dir=str(run.PLUGIN),
-                profile=dict(prof),
-                session_env=dict(session["env"]),
-                session_settings=dict(session["settings"]),
-            )
-            g_home, sys_md, policy = meta_dir / "gemini_home", meta_dir / "system.md", meta_dir / "policy.toml"
+            sys_md = meta_dir / "system.md"
             sys_md.write_text(rules, encoding="utf-8")
-            write_gemini_policy(policy, "owner")
-            write_gemini_settings(g_home / ".gemini" / "settings.json", arm.model, arm.effort, GEMINI_EXCLUDED_TOOLS)
-            flags = ("-e", "none", "-o", "stream-json", "--skip-trust", "--policy", str(policy))
+            _write_gemini_workspace_settings(
+                resolved_work / ".gemini" / "settings.json",
+                arm.model,
+                arm.effort,
+                GEMINI_EXCLUDED_TOOLS,
+                effective_mcp,
+            )
             argv = [
-                *_gemini_cmd(),
+                "gemini",
                 "-m",
                 arm.model,
-                *flags,
+                "-e",
+                "none",
+                "-o",
+                "stream-json",
                 "--approval-mode",
                 "yolo",
-                "--include-directories",
-                str(meta_dir),
                 "-p",
                 "",
             ]
-            env = base | {"HOME": str(Path.home()), "GEMINI_CLI_HOME": str(g_home), "GEMINI_SYSTEM_MD": str(sys_md)}
-            if key := os.environ.get("GEMINI_API_KEY"):
-                env["GEMINI_API_KEY"] = key
-            return LaunchSpec(arm, argv, b"", rules, env, rp, daemon_argv=False)
+            env |= {"GEMINI_SYSTEM_MD": str(sys_md), "GEMINI_CLI_TRUST_WORKSPACE": "true"}
+            return LaunchSpec(arm, argv, b"", rules, env, rp, daemon_argv=False, work_dir=resolved_work)
     raise ValueError(f"unsupported arm cli: {arm.cli}")
 
 
@@ -263,6 +398,12 @@ def run_arm_turn(
     if not allow_paid:
         raise RuntimeError("paid live model launches are disabled (pass allow_paid=True only when authorized)")
     work_dir.mkdir(parents=True, exist_ok=True)
+    if spec.arm.cli == "gemini" and spec.work_dir is not None and spec.work_dir.resolve() != work_dir.resolve():
+        src = spec.work_dir / ".gemini" / "settings.json"
+        dst = work_dir / ".gemini" / "settings.json"
+        if src.is_file() and not dst.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
     stream_path.parent.mkdir(parents=True, exist_ok=True)
     t0, body = time.monotonic(), spec.stdin_prefix + prompt_bytes
     with tempfile.TemporaryFile("w+b") as feed:
@@ -270,6 +411,10 @@ def run_arm_turn(
         feed.seek(0)
         proc = subprocess.run(spec.argv, stdin=feed, capture_output=True, env=spec.env, cwd=work_dir, timeout=timeout)
     wall = round(time.monotonic() - t0, 3)
-    head = json.dumps({"type": "ccu.start", "host": "local", "model": spec.arm.model}).encode() + b"\n"
+    stream_path.with_suffix(".log").write_bytes(proc.stderr)
+    head_obj: dict[str, Any] = {"type": "ccu.start", "host": "local"}
+    if spec.arm.cli != "claude":
+        head_obj["model"] = spec.arm.model
+    head = json.dumps(head_obj).encode() + b"\n"
     stream_path.write_bytes(head + proc.stdout + f"\n{run.EXIT}{proc.returncode}}}\n".encode())
     return parse_stream_usage(spec.arm, stream_path, proc.returncode, wall)

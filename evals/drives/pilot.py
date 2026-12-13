@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from cc_unichat import changes, hosts, reduce, run, spend
+from cc_unichat import changes, hosts, reduce, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Executor, Outcome
 from cc_unichat.log import Log
@@ -32,7 +32,18 @@ from evals.drives.grade import (
     match_decisions,
     match_tasks,
 )
-from evals.drives.launch import ARMS, Arm, LaunchSpec, TurnUsage, build_ccu_shim, prepare_launch, run_arm_turn
+from evals.drives.launch import (
+    ARMS,
+    EVAL_RULES,
+    Arm,
+    LaunchSpec,
+    TurnUsage,
+    build_ccu_shim,
+    gemini_mcp_servers,
+    isolated_prompt,
+    prepare_launch,
+    run_arm_turn,
+)
 from evals.run import GEMINI_EXCLUDED_TOOLS
 
 DEFAULT_CEILING = 1250.0
@@ -482,7 +493,7 @@ async def _run_trial_async(
                         owner_rid, owner_data = ln.run, pending_owner.pop(ln.run)
                         if budget is not None:
                             budget.check_before_launch()
-                        payload = json.loads(run.prompt(daemon.state, owner_data)) | {"now": wake["now"]}
+                        payload = json.loads(isolated_prompt(daemon.state, owner_data, tmp_dir)) | {"now": wake["now"]}
                         pbytes = json.dumps(payload, default=sorted).encode("utf-8")
 
                         def rpc_call(kind: str, sub: str, data: Mapping[str, Any] = ()) -> dict[str, Any]:
@@ -493,15 +504,20 @@ async def _run_trial_async(
                         if turn_fn is not None:
                             u = turn_fn(wake, payload, rpc_call)
                         else:
+                            work_dir = tmp_dir / "work"
                             spec = prepare_launch(
-                                arm, meta_dir=tmp_dir / f"meta-w{widx}", xdg_state_home=tmp_dir, run_id=owner_rid
+                                arm,
+                                meta_dir=tmp_dir / f"meta-w{widx}",
+                                xdg_state_home=tmp_dir,
+                                run_id=owner_rid,
+                                work_dir=work_dir,
                             )
                             stream = home / "runs" / f"{owner_rid}.jsonl"
                             u = await asyncio.to_thread(
                                 run_arm_turn,
                                 spec,
                                 pbytes,
-                                work_dir=tmp_dir / "work",
+                                work_dir=work_dir,
                                 stream_path=stream,
                                 allow_paid=allow_paid,
                             )
@@ -840,7 +856,7 @@ async def _proof_cli_socket(tmp_dir: Path) -> dict[str, Any]:
     home, xdg_cfg = cli_root / "cc-unichat", cli_root / "xdg_config"
     home.mkdir(parents=True, exist_ok=True)
     xdg_cfg.mkdir(parents=True, exist_ok=True)
-    shim = build_ccu_shim(cli_root / "bin")
+    shim = build_ccu_shim(cli_root / "bin", xdg_state_home=cli_root, xdg_config_home=xdg_cfg)
     with (
         patch("cc_unichat.run.HOME", home),
         patch("cc_unichat.effects.HOME", home),
@@ -855,8 +871,6 @@ async def _proof_cli_socket(tmp_dir: Path) -> dict[str, Any]:
         try:
             env = {
                 "PATH": f"{cli_root / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-                "XDG_CONFIG_HOME": str(xdg_cfg),
-                "XDG_STATE_HOME": str(cli_root),
                 "CAPT_HOOK_PACKS": "",
                 "NO_COLOR": "1",
                 "TERM": "dumb",
@@ -890,7 +904,8 @@ async def _proof_cli_socket(tmp_dir: Path) -> dict[str, Any]:
 
 def _parity_entry(sp: LaunchSpec, ref: str, meta_dir: Path, xdg_state_home: Path) -> dict[str, Any]:
     arm, argv, env, rp = sp.arm, sp.argv, sp.env, sp.role_prompt
-    ambient_bad = any(k in env for k in ("CLAUDE_CODE_SESSION", "CLAUDECODE", "HOOKS_CCU"))
+    ambient_bad = any(k in env for k in ("CLAUDE_CODE_SESSION", "CLAUDECODE"))
+    want_mcp = rp.profile.get("mcp") or {}
     row: dict[str, Any] = {
         "cli": arm.cli,
         "model": arm.model,
@@ -901,13 +916,23 @@ def _parity_entry(sp: LaunchSpec, ref: str, meta_dir: Path, xdg_state_home: Path
         "has_change_verb": "ccu change" in sp.rules,
         "no_plugin_dir_for_owner": "--plugin-dir" not in argv,
         "no_pasted_skill": "ccu:coordinate" not in sp.rules and "starting-drives" not in sp.rules,
+        "eval_rules_minimal": len(EVAL_RULES) <= 1,
         "capt_hook_packs_empty": env.get("CAPT_HOOK_PACKS") == "",
-        "isolated_xdg_config": env.get("XDG_CONFIG_HOME") == str(meta_dir / "xdg_config"),
+        "isolated_daemon_state": env.get("XDG_STATE_HOME") == str(xdg_state_home) and "CCU_URL" not in env,
+        "preserves_cli_config_discovery": (
+            env.get("HOME") == os.environ.get("HOME")
+            and env.get("XDG_CONFIG_HOME") == os.environ.get("XDG_CONFIG_HOME")
+        ),
+        "hooks_ccu_uses_shim": (
+            env.get("HOOKS_CCU") == str(meta_dir / "bin" / "ccu") and env.get("HOOKS_CCU_RUN") == env.get("CCU_RUN")
+        ),
         "no_ambient_env": not ambient_bad,
+        "session_env_applied": all(env.get(k) == v for k, v in rp.session_env.items()),
     }
     if arm.cli == "codex":
         inst = next((a.split("=", 1)[1] for a in argv if a.startswith("model_instructions_file=")), "")
         want_cfg = list(rp.profile.get("codex_config") or ())
+        codex_home = xdg_state_home / "cc-unichat" / "codex"
         row |= {
             "uses_codex_md": bool(inst) and Path(json.loads(inst)).as_posix().endswith("cc_unichat/roles/codex.md"),
             "codex_overrides_match": (
@@ -915,14 +940,14 @@ def _parity_entry(sp: LaunchSpec, ref: str, meta_dir: Path, xdg_state_home: Path
                 and "features.skip_host_skill_discovery=true" in argv
                 and all(item in argv for item in want_cfg)
             ),
-            "isolated_codex_home": (
-                env.get("CODEX_HOME") == str(meta_dir / "codex_home") and env.get("HOME") == str(meta_dir / "fake_home")
-            ),
+            "codex_home_prepared": (env.get("CODEX_HOME") == str(codex_home) and (codex_home / "hooks.json").is_file()),
+            "mcp_servers_match": all(any(a.startswith(f"mcp_servers.{n}=") for a in argv) for n in want_mcp),
         }
     elif arm.cli == "claude":
         settings = json.loads(argv[argv.index("--settings") + 1]) if "--settings" in argv else {}
         excludes = settings.get("claudeMdExcludes") or []
         want_iso_excl = str(xdg_state_home / "cc-unichat" / "checkouts/**")
+        mcp_cfg = json.loads(argv[argv.index("--mcp-config") + 1]) if "--mcp-config" in argv else {}
         row |= {
             "has_daemon_prelude": argv[:2] == ["sh", "-c"] and len(sp.stdin_prefix) == int(argv[3]),
             "session_settings_match": (
@@ -930,21 +955,28 @@ def _parity_entry(sp: LaunchSpec, ref: str, meta_dir: Path, xdg_state_home: Path
                 and want_iso_excl in excludes
                 and str(Path.home() / ".claude" / "CLAUDE.md") in excludes
             ),
-            "session_env_applied": all(env.get(k) == v for k, v in rp.session_env.items()),
+            "mcp_config_matches": (
+                mcp_cfg == {"mcpServers": want_mcp}
+                and ("--strict-mcp-config" in argv) == bool(rp.profile.get("strict_mcp", True))
+            ),
         }
     elif arm.cli == "gemini":
-        g_cfg = json.loads((meta_dir / "gemini_home" / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+        g_work = sp.work_dir or (meta_dir / "work")
+        g_cfg = json.loads((g_work / ".gemini" / "settings.json").read_text(encoding="utf-8"))
         ov = g_cfg["modelConfigs"]["customOverrides"][0]["modelConfig"]["generateContentConfig"]["thinkingConfig"]
         row |= {
             "eval_only_gemini": not sp.daemon_argv,
-            "isolated_gemini_home": (
-                env.get("GEMINI_CLI_HOME") == str(meta_dir / "gemini_home")
+            "gemini_cli_discovery_preserved": (
+                env.get("GEMINI_CLI_HOME") == os.environ.get("GEMINI_CLI_HOME")
+                and env.get("GEMINI_CLI_TRUST_WORKSPACE") == "true"
                 and Path(env["GEMINI_SYSTEM_MD"]).read_text(encoding="utf-8") == sp.rules
+                and "--policy" not in argv
             ),
-            "gemini_policy_and_settings": (
-                (meta_dir / "policy.toml").is_file()
-                and ov.get("thinkingLevel") == arm.effort.upper()
+            "gemini_workspace_settings": (
+                ov.get("thinkingLevel") == arm.effort.upper()
                 and g_cfg.get("tools", {}).get("exclude") == list(GEMINI_EXCLUDED_TOOLS)
+                and g_cfg.get("mcpServers") == gemini_mcp_servers(want_mcp)
+                and "security" not in g_cfg
             ),
         }
     return row
@@ -1265,14 +1297,18 @@ def _parity_ok(parity: Mapping[str, Mapping[str, Any]]) -> bool:
         "has_change_verb",
         "no_plugin_dir_for_owner",
         "no_pasted_skill",
+        "eval_rules_minimal",
         "capt_hook_packs_empty",
-        "isolated_xdg_config",
+        "isolated_daemon_state",
+        "preserves_cli_config_discovery",
+        "hooks_ccu_uses_shim",
         "no_ambient_env",
+        "session_env_applied",
     )
     by_cli = {
-        "codex": ("daemon_argv", "uses_codex_md", "codex_overrides_match", "isolated_codex_home"),
-        "claude": ("daemon_argv", "has_daemon_prelude", "session_settings_match", "session_env_applied"),
-        "gemini": ("eval_only_gemini", "isolated_gemini_home", "gemini_policy_and_settings"),
+        "codex": ("daemon_argv", "uses_codex_md", "codex_overrides_match", "codex_home_prepared", "mcp_servers_match"),
+        "claude": ("daemon_argv", "has_daemon_prelude", "session_settings_match", "mcp_config_matches"),
+        "gemini": ("eval_only_gemini", "gemini_cli_discovery_preserved", "gemini_workspace_settings"),
     }
     return set(parity) == set(ARMS) and all(
         all(bool(v.get(k)) for k in (*common, *by_cli[v["cli"]])) for v in parity.values()
