@@ -35,13 +35,8 @@ CHROME_APPS = (
 )
 CHROME_NAMES = ("google-chrome", "chromium", "chromium-browser", "chrome")
 REMAP = "import os, sys; a = sys.argv; os.dup2(int(a[1]), 3); os.dup2(int(a[2]), 4); os.execvp(a[3], a[3:])"
-TYPES = {
-    ".js": "text/javascript",
-    ".mjs": "text/javascript",
-    ".css": "text/css",
-    ".html": "text/html",
-    ".wasm": "application/wasm",
-}
+JS = "text/javascript"
+TYPES = {".js": JS, ".mjs": JS, ".css": "text/css", ".html": "text/html", ".wasm": "application/wasm"}
 PAGE = """<!doctype html>
 <html data-print><head><meta charset="utf-8"><style>
 html,body{margin:0;background:#fff}
@@ -81,7 +76,7 @@ SIZE = re.compile(r"(\d+)x(\d+)")
 FAILED, LOCAL = re.compile(r'<html[^>]*\bdata-grammars="([^"]+)"'), "/local/grammars/"
 WAIT_DRAWN = "Promise.resolve(window.__done)"
 SETTLE = (
-    "typeof window.__ccuReady==='function'?window.__ccuReady():"
+    "typeof window.__ccuReady==='function'?window.__ccuReady(true):"
     "new Promise(r=>{let p='',n=0,t=0;const f=()=>requestAnimationFrame(()=>{const e=document.documentElement,"
     "k=`${e.scrollWidth}x${e.scrollHeight}`;n=k===p?n+1:0;p=k;if(n>=2||++t>=30)r();else f();});f();})"
 )
@@ -171,8 +166,7 @@ def named(kind: str, source: str, grammars: dict[str, str]) -> str:
 def grammar(name: str, grammars: dict[str, str]) -> tuple[int, bytes]:
     if not name:
         return 200, response(200, json.dumps(sorted(grammars)).encode())
-    found = name in grammars
-    return (200, response(200, grammars[name].encode(), TYPES[".js"])) if found else (404, response(404, b""))
+    return (200, response(200, grammars[name].encode(), JS)) if name in grammars else (404, response(404, b""))
 
 
 async def draw(kind: str, source: str, folder: Path) -> Path:
@@ -188,9 +182,8 @@ async def draw(kind: str, source: str, folder: Path) -> Path:
             print(f"the {kind} drew without the grammars that failed: {html.unescape(failed[1])}", file=sys.stderr)
         if not (drawn := DRAWN.search(dom)):
             raise PictureError(f"Chrome gave no verdict on the {kind}")
-        why = EMPTY.get(kind.split(":")[0], f"the {kind} drew nothing")
         if (said := html.unescape(drawn[1])) == "empty":
-            raise PictureError(why)
+            raise PictureError(EMPTY.get(kind.split(":")[0], f"the {kind} drew nothing"))
         if not (size := SIZE.fullmatch(said)):
             raise PictureError(said)
         return int(size[1]), int(size[2])
@@ -237,12 +230,11 @@ def served(root: Path, grammars: dict[str, str] | None = None) -> Handler:
 async def drive(
     devtools: DevTools, url: str, size: tuple[int, int], scale: int, wait: str, clip: Clip | None
 ) -> tuple[str, bytes]:
-    width, height = size
     target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
     session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
     await devtools.call("Page.enable", session=session)
     await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
-    metrics = {"width": width, "height": height, "deviceScaleFactor": scale, "mobile": False}
+    metrics = {"width": size[0], "height": size[1], "deviceScaleFactor": scale, "mobile": False}
     await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
     nav = await devtools.call("Page.navigate", {"url": url}, session)
     if error := nav.get("errorText"):
@@ -253,16 +245,14 @@ async def drive(
     dom = str(await devtools.evaluate("document.documentElement.outerHTML", session))
     params: dict[str, Any] = {"format": "png"}
     if clip is not None:
-        cw, ch = clip(dom)
-        cur = height
+        cur, (cw, ch) = size[1], clip(dom)
         for _ in range(4):
             if (want := min(16384, ch)) <= cur:
                 break
             await devtools.call("Emulation.setDeviceMetricsOverride", metrics | {"height": want}, session)
-            cur = want
             await devtools.evaluate(SETTLE, session)
             dom = str(await devtools.evaluate("document.documentElement.outerHTML", session))
-            cw, ch = clip(dom)
+            cur, (cw, ch) = want, clip(dom)
         params |= {"clip": {"x": 0, "y": 0, "width": cw, "height": ch, "scale": 1}, "captureBeyondViewport": True}
     shot = await devtools.call("Page.captureScreenshot", params, session)
     return dom, base64.b64decode(shot["data"])
@@ -277,7 +267,6 @@ async def capture(
     wait: str = "",
     clip: Clip | None = None,
 ) -> tuple[str, bytes]:
-    width, height = size
     flags = (
         "--headless=new",
         "--incognito",
@@ -287,7 +276,7 @@ async def capture(
         f"--user-data-dir={profile}",
         "--use-mock-keychain",
         "--remote-debugging-pipe",
-        f"--window-size={width},{height}",
+        f"--window-size={size[0]},{size[1]}",
     )
     executable, (to_r, to_w), (from_r, from_w) = chrome(), os.pipe(), os.pipe()
     argv = (sys.executable, "-IS", "-c", REMAP, str(to_r), str(from_w), executable, *flags)

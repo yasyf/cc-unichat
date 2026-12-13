@@ -187,6 +187,5 @@ async def shot(decided: Mapping[str, Any], scratch: Path, page: str) -> Path:
         m = (d := picture.DRAWN.search(dom)) and picture.SIZE.fullmatch(d[1])
         return (int(m[1]), int(m[2])) if m else (1280, 720)
 
-    _, png = await picture.capture(url, scratch / "profile", size=(1280, 720), wait=READY, clip=full_box)
-    out.write_bytes(png)
+    out.write_bytes((await picture.capture(url, scratch / "profile", size=(1280, 720), wait=READY, clip=full_box))[1])
     return out
