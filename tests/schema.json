@@ -1222,6 +1222,10 @@
       "default": true,
       "type": "float | None"
     },
+    "head": {
+      "default": true,
+      "type": "str | None"
+    },
     "held": {
       "default": true,
       "type": "Mapping[str, Any] | None"

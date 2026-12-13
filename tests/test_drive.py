@@ -6665,3 +6665,480 @@ async def test_pending_check_and_review_removal_honored_on_final_failure_and_unb
         if d.timer:
             d.timer.cancel()
         d.log.db.close()
+
+
+def test_drive_worker_prompt_and_owner_role_describe_check_handoff() -> None:
+    from cc_unichat import config
+
+    story = setup_lane_story()
+    story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Produce report",
+            "items": [
+                {
+                    "id": "w",
+                    "worker": "builder",
+                    "brief": "Write the report",
+                    "criteria": [{"text": "Passes check", "check": "c1"}, {"text": "Looks right"}],
+                    "checks": [{"id": "c1", "command": "true"}],
+                }
+            ],
+        },
+    )
+    s = story.state.seq
+    wid, cid, rid = f"task-{s}.w", f"task-{s}.w.check.c1", f"task-{s}.w.review"
+    note = run.projection(story.state, wid)["result"]
+    assert "final message" in note and "deliverable" in note and "never a pointer to a file" in note
+    for other in (cid, rid, "lane-a"):
+        assert "result" not in run.projection(story.state, other)
+    owner = config.text("roles/owner.md")
+    assert "$CCU_RESULT" in owner and "worker's checkout ended on" in owner and "not the worker's reply" not in owner
+
+
+@pytest.mark.anyio
+async def test_check_result_handoff_ccu_result_and_worker_exit_commit_on_local_and_box(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run.effects, "HOME", home)
+    monkeypatch.setattr(run.effects, "URL", "")
+    monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+    for k, v in (
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@t"),
+        ("GIT_COMMITTER_NAME", "t"),
+        ("GIT_COMMITTER_EMAIL", "t@t"),
+    ):
+        monkeypatch.setenv(k, v)
+
+    def git(*argv: str) -> str:
+        r = subprocess.run(
+            [real_git, "-c", "user.name=t", "-c", "user.email=t@t", *argv],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip()
+
+    bare, pusher, clone = tmp_path / "demo.git", tmp_path / "pusher", tmp_path / "clone"
+    git("init", "-q", "--bare", "-b", "main", str(bare))
+    git("clone", "-q", str(bare), str(pusher))
+    (pusher / "marker.txt").write_text("demo-main\n")
+    git("-C", str(pusher), "add", "marker.txt")
+    git("-C", str(pusher), "commit", "-q", "-m", "initial")
+    git("-C", str(pusher), "push", "-q", "origin", "main")
+    main1 = git("-C", str(pusher), "rev-parse", "HEAD")
+    git("clone", "-q", str(bare), str(clone))
+    monkeypatch.setitem(run.REPOS, "o/demo", changes.Repo("o/demo", {}, clone))
+
+    async def wait_exit(stream: Path, r: Run) -> tuple[str, dict[str, Any]]:
+        for _ in range(400):
+            info = run.inspect_stream(stream)
+            if info[3] is not None:
+                done = run.ended_from(r, info, stream)
+                assert done is not None
+                return done[0], done[2]
+            await asyncio.sleep(0.02)
+        raise AssertionError(f"run {r.id} did not exit in time")
+
+    async def run_job(eid: str, state: State, run_id: str, task_id: str) -> tuple[str, dict[str, Any]]:
+        eff = Effect("run.start", {"run": run_id, "role": hosts.JOB, "about": task_id, "lane": "lane-a"})
+        kind, _, data = await run.start(eid, eff, state)
+        return (kind, data) if kind == "run.ended" else await wait_exit(Path(data["stream"]), state[run_id])
+
+    async def run_worker(eid: str, shell_cmd: str, *, record: bool = True) -> dict[str, Any]:
+        tree = await run.checkout(eid, clone, "o/demo")
+        stream, gate = home / f"{eid}.jsonl", home / f"{eid}.pid"
+        stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        py = (
+            "import json, subprocess, sys; "
+            "p = subprocess.run(['sh', '-c', sys.argv[1]], check=True); "
+            "print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':'ok'}), flush=True)"
+        )
+        run.detach(
+            [sys.executable, "-c", py, shell_cmd],
+            stream,
+            b"",
+            gate,
+            trees=[tree],
+            record=f"refs/heads/ccu/{eid}" if record else None,
+        )
+        dummy = Run(id=f"run-{eid}", wait=OWNER, role="builder", about="task-1", lane="lane-a", host="local")
+        kind, data = await wait_exit(stream, dummy)
+        assert kind == "run.ended" and data["outcome"] == "ok"
+        assert not (home / "checkouts" / eid).exists()
+        assert len(git("-C", str(clone), "worktree", "list").splitlines()) == 1
+        return data
+
+    d_unpushed = await run_worker(
+        "w-unpushed",
+        "echo worker-local-commit > marker.txt && git add marker.txt && git commit -q -m local-only",
+    )
+    worker_sha = d_unpushed["head"]
+    assert worker_sha and worker_sha != main1
+    assert git("-C", str(bare), "rev-parse", "refs/heads/ccu/w-unpushed") == worker_sha
+
+    d_nocommit = await run_worker("w-nocommit", "true")
+    assert d_nocommit["head"] == main1
+    assert subprocess.run([real_git, "-C", str(bare), "rev-parse", "refs/heads/ccu/w-nocommit"]).returncode != 0
+
+    d_pushed = await run_worker(
+        "w-pushed",
+        "echo worker-pushed > marker.txt && git add marker.txt && git commit -q -m pushed"
+        " && git push -q origin HEAD:refs/heads/already-pushed",
+    )
+    assert d_pushed["head"] == git("-C", str(bare), "rev-parse", "refs/heads/already-pushed")
+    assert subprocess.run([real_git, "-C", str(bare), "rev-parse", "refs/heads/ccu/w-pushed"]).returncode != 0
+
+    (pusher / "marker.txt").write_text("main-moved\n")
+    git("-C", str(pusher), "commit", "-q", "-am", "advance main")
+    git("-C", str(pusher), "push", "-q", "origin", "main")
+    main2 = git("-C", str(pusher), "rev-parse", "HEAD")
+
+    capture = tmp_path / "cap"
+    capture.mkdir()
+    pwn = tmp_path / "pwned"
+    reply = f"Report with $(touch {pwn}) `id` 'q' \"dq\"\nLine 2"
+
+    def probe(tag: str, *, check_no_url: bool = False) -> str:
+        guard = 'assert "CCU_URL" not in os.environ; ' if check_no_url else ""
+        return (
+            "python3 -c 'import os, pathlib, stat, subprocess; "
+            f"{guard}"
+            'p = pathlib.Path(os.environ["CCU_RESULT"]); '
+            f"d = pathlib.Path({json.dumps(str(capture))}); "
+            f'(d / "{tag}.res").write_text(p.read_text()); '
+            f'(d / "{tag}.path").write_text(str(p)); '
+            f'(d / "{tag}.mode").write_text(oct(stat.S_IMODE(p.stat().st_mode))); '
+            f'(d / "{tag}.cwd").write_text(os.getcwd()); '
+            'hd = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(); '
+            f'(d / "{tag}.head").write_text(hd); '
+            f'(d / "{tag}.marker").write_text(pathlib.Path("marker.txt").read_text().strip())\''
+        )
+
+    step_args_log = capture / "step.args"
+    fake_remote = tmp_path / "fake-cc-remote"
+    fake_remote.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys, tempfile\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['pool', 'claim']:\n"
+        "    print(json.dumps({'machine': 'bx-1', 'workspace': 'ws-1'}))\n"
+        "elif args[:2] == ['keys', 'push'] or args[:1] == ['destroy']:\n"
+        "    pass\n"
+        "elif args[:1] == ['step']:\n"
+        f"    open({json.dumps(str(step_args_log))}, 'a').write(json.dumps(args) + '\\n')\n"
+        "    cmd = args[args.index('--') + 1 :]\n"
+        "    with tempfile.TemporaryDirectory() as box_home:\n"
+        "        env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
+        "        env['HOME'] = box_home\n"
+        "        env['GIT_CONFIG_COUNT'] = '1'\n"
+        f"        env['GIT_CONFIG_KEY_0'] = 'url.file://{bare}.insteadOf'\n"
+        "        env['GIT_CONFIG_VALUE_0'] = 'https://github.com/o/demo'\n"
+        "        if cmd[0] == 'python3': cmd[0] = sys.executable\n"
+        "        raise SystemExit(subprocess.call(cmd, env=env))\n"
+    )
+    fake_remote.chmod(0o755)
+    monkeypatch.setattr(run, "remote", lambda *verb: [str(fake_remote), *verb])
+
+    def start_check_story(host: str, cmd: str, *, ref: str | None = None) -> tuple[Story, str, str]:
+        item: dict[str, Any] = {
+            "id": "w",
+            "worker": "builder",
+            "repo": "o/demo",
+            "brief": "Do work",
+            "checks": [{"id": "c", "command": cmd, "host": host}],
+        }
+        if ref is not None:
+            item["ref"] = ref
+        st = setup_lane_story()
+        st("drive.started", "lane-a", drive={"deliverable": "Check handoff", "items": [item]})
+        s = st.state.seq
+        return st, f"task-{s}.w", f"task-{s}.w.check.c"
+
+    st_loc, w_loc, c_loc = start_check_story("local", probe("loc"))
+    st_loc("run.ended", live_run(st_loc.state, w_loc), outcome="ok", result=reply, head=worker_sha)
+    k, d = await run_job("chk-loc", st_loc.state, live_run(st_loc.state, c_loc), c_loc)
+    assert k == "run.ended" and d["outcome"] == "ok" and not pwn.exists()
+    assert (capture / "loc.res").read_text() == reply
+    assert (capture / "loc.mode").read_text() == "0o600"
+    assert (capture / "loc.head").read_text() == worker_sha
+    assert (capture / "loc.marker").read_text() == "worker-local-commit"
+    assert not Path((capture / "loc.path").read_text()).exists()
+    assert not (home / "checkouts" / "chk-loc").exists()
+    assert hosts.dep_evidence(st_loc.state, st_loc.state[c_loc])[0]["result"] == reply
+
+    st_nc, w_nc, c_nc = start_check_story("local", probe("nc"))
+    st_nc("run.ended", live_run(st_nc.state, w_nc), outcome="ok", result="no commit", head=main1)
+    k, d = await run_job("chk-nc", st_nc.state, live_run(st_nc.state, c_nc), c_nc)
+    assert k == "run.ended" and d["outcome"] == "ok"
+    assert (capture / "nc.head").read_text() == main1 and (capture / "nc.marker").read_text() == "demo-main"
+
+    monkeypatch.setitem(
+        run.PROFILES,
+        "hosts",
+        run.PROFILES["hosts"] | {"box_checkout": str(tmp_path / "other-box"), "box_repo": "o/other"},
+    )
+    st_box, w_box, c_box = start_check_story("box", probe("box", check_no_url=True))
+    st_box("run.ended", live_run(st_box.state, w_box), outcome="ok", result=reply, head=worker_sha)
+    k, d = await run_job("chk-box", st_box.state, live_run(st_box.state, c_box), c_box)
+    assert k == "run.ended" and d["outcome"] == "ok"
+    assert (capture / "box.res").read_text() == reply
+    assert (capture / "box.head").read_text() == worker_sha
+    assert (capture / "box.marker").read_text() == "worker-local-commit"
+    assert not Path((capture / "box.path").read_text()).exists()
+    assert "--stdin" in json.loads(step_args_log.read_text().splitlines()[-1])
+
+    baked = tmp_path / "box-baked"
+    git("clone", "-q", str(bare), str(baked))
+    monkeypatch.setitem(
+        run.PROFILES,
+        "hosts",
+        run.PROFILES["hosts"] | {"box_checkout": str(baked), "box_repo": "o/demo"},
+    )
+    k, d = await run_job("chk-baked", st_box.state, live_run(st_box.state, c_box), c_box)
+    assert k == "run.ended" and d["outcome"] == "ok"
+    assert (capture / "box.cwd").read_text() == str(baked)
+    assert (capture / "box.head").read_text() == worker_sha
+    assert not Path((capture / "box.path").read_text()).exists()
+
+    prose_with_sha = f"Head SHA: {worker_sha}\nCommit {worker_sha[:10]} ready"
+    for host, tag in (("local", "nohead-loc"), ("box", "nohead-box")):
+        st_nh, w_nh, c_nh = start_check_story(host, probe(tag))
+        st_nh("run.ended", live_run(st_nh.state, w_nh), outcome="ok", result=prose_with_sha)
+        k, d = await run_job(f"chk-{tag}", st_nh.state, live_run(st_nh.state, c_nh), c_nh)
+        assert k == "run.ended" and d["outcome"] == "ok"
+        assert (capture / f"{tag}.res").read_text() == prose_with_sha
+        assert (capture / f"{tag}.head").read_text() == main2
+        assert (capture / f"{tag}.marker").read_text() == "main-moved"
+
+    ord_out = capture / "ord.env"
+    ord_cmd = (
+        "python3 -c 'import os, pathlib; "
+        f'pathlib.Path({json.dumps(str(ord_out))}).write_text(str("CCU_RESULT" in os.environ))\''
+    )
+    ord_task = Task(
+        id="task-ord",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="Plain job",
+        role=hosts.JOB,
+        needs={"command": ord_cmd, "host": "local"},
+    )
+    ord_run = Run(id="run-ord", wait=OWNER, role=hosts.JOB, about="task-ord", lane="lane-a", host="local")
+    k, d = await run_job("ord-loc", State().put(ord_task, ord_run), "run-ord", "task-ord")
+    assert k == "run.ended" and d["outcome"] == "ok" and ord_out.read_text() == "False"
+
+    ran_bad = capture / "ran-bad"
+    for host, eid in (("local", "chk-bad-loc"), ("box", "chk-bad-box")):
+        st_bad, w_bad, c_bad = start_check_story(host, f"touch {ran_bad}")
+        st_bad("run.ended", live_run(st_bad.state, w_bad), outcome="ok", result="ok", head="0" * 40)
+        k, d = await run_job(eid, st_bad.state, live_run(st_bad.state, c_bad), c_bad)
+        assert k == "run.ended" and d["outcome"] == "unstarted" and not ran_bad.exists()
+        assert not (home / "checkouts" / eid).exists()
+
+
+@pytest.mark.anyio
+async def test_detach_cleans_up_checkout_before_exit_marker_and_preserves_exit_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(run, "HOME", home)
+    bare, pusher, clone = tmp_path / "r.git", tmp_path / "p", tmp_path / "c"
+    env_git = os.environ | {
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+    }
+    subprocess.run([real_git, "init", "-q", "--bare", "-b", "main", str(bare)], check=True, env=env_git)
+    subprocess.run([real_git, "clone", "-q", str(bare), str(pusher)], check=True, env=env_git)
+    (pusher / "f").write_text("x\n")
+    subprocess.run([real_git, "-C", str(pusher), "add", "f"], check=True, env=env_git)
+    subprocess.run([real_git, "-C", str(pusher), "commit", "-q", "-m", "init"], check=True, env=env_git)
+    subprocess.run([real_git, "-C", str(pusher), "push", "-q", "origin", "main"], check=True, env=env_git)
+    subprocess.run([real_git, "clone", "-q", str(bare), str(clone)], check=True, env=env_git)
+
+    shim_dir = tmp_path / "bin"
+    shim_dir.mkdir()
+    shim = shim_dir / "git"
+    shim.write_text(
+        f'#!/bin/sh\ncase " $* " in *" worktree remove "*) sleep 0.25 ;; esac\nexec {json.dumps(real_git)} "$@"\n'
+    )
+    shim.chmod(0o755)
+    slow_env = os.environ | {"PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+    for code in (0, 42):
+        eid = f"tidy-{code}"
+        tree = await run.checkout(eid, clone, "o/r")
+        stream, gate = home / f"{eid}.jsonl", home / f"{eid}.pid"
+        stream.write_text(json.dumps({"type": "ccu.start", "host": "local"}) + "\n")
+        run.detach([sys.executable, "-c", f"import sys; sys.exit({code})"], stream, b"", gate, slow_env, [tree])
+        exited = None
+        for _ in range(400):
+            if (exited := run.inspect_stream(stream)[3]) is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert exited is not None and exited["code"] == code
+        assert not tree.exists() and not tree.parent.exists()
+        wt = subprocess.check_output([real_git, "-C", str(clone), "worktree", "list"], text=True).splitlines()
+        assert len(wt) == 1
+
+
+@pytest.mark.anyio
+async def test_unstarted_check_neither_passes_nor_reworks_and_revise_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell host.release".split(), noop)
+    db = tmp_path / "unstarted-check.db"
+    d = Daemon(Log(db), execs, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        ans = d.answer(
+            {
+                "kind": "drive.started",
+                "subject": "lane-a",
+                "data": {
+                    "drive": {
+                        "deliverable": "Unstarted check semantics",
+                        "items": [
+                            {
+                                "id": "w1",
+                                "worker": "builder",
+                                "brief": "Main work",
+                                "criteria": [
+                                    {"text": "C1", "check": "c1"},
+                                    {"text": "C2", "check": "c2"},
+                                    {"text": "R"},
+                                ],
+                                "checks": [
+                                    {"id": "c1", "command": "echo check1"},
+                                    {"id": "c2", "command": "echo check2"},
+                                ],
+                                "teardown": "td",
+                                "max_rework": 2,
+                            },
+                            {"id": "succ", "worker": "builder", "brief": "After w1", "after": ["w1"]},
+                            {"id": "td", "worker": "operator", "brief": "Cleanup w1", "after": ["w1"]},
+                            {
+                                "id": "w2",
+                                "worker": "builder",
+                                "brief": "Pending revise target",
+                                "checks": [{"id": "c1", "command": "echo old"}],
+                            },
+                            {
+                                "id": "w3",
+                                "worker": "builder",
+                                "brief": "Genuine failure target",
+                                "checks": [{"id": "c1", "command": "false"}],
+                            },
+                        ],
+                    }
+                },
+            }
+        )
+        ask_id, t = ans["ask"], ans["tasks"]
+        w1, succ, td, w2, w3 = t["w1"], t["succ"], t["td"], t["w2"], t["w3"]
+        c1, c2, rev = f"{w1}.check.c1", f"{w1}.check.c2", f"{w1}.review"
+
+        head_sha = "a" * 40
+        w1_run = live_run(d.state, w1)
+        d.submit("run.ended", w1_run, {"outcome": "ok", "result": "deliverable", "head": head_sha})
+        assert d.state[w1_run].head == head_sha
+        assert d.state["lane-a"].run is None
+
+        r1 = live_run(d.state, c1)
+        d.submit("run.ended", r1, {"outcome": "unstarted", "result": "checkout exited 128"})
+        r2 = live_run(d.state, c1)
+        assert r2 != r1 and d.state[c1].open and d.state[w1].needs["reworks"] == 0 and not d.state[w1].open
+
+        d.submit("run.ended", r2, {"outcome": "unstarted", "result": "checkout exited 128"})
+        assert not d.state[w1].open and d.state[w1].outcome == "ok"
+        assert d.state[w1].needs["reworks"] == 0 and "failures" not in d.state[w1].needs
+        assert d.state[c1].outcome == "unstarted" and d.state[c1].why == "checkout exited 128"
+        assert d.state[c2].outcome == "unstarted" and d.state[rev].outcome == "unstarted"
+        assert d.state[succ].open and hosts.blocked_by(d.state, d.state[succ]) == {rev: "unstarted"}
+        assert any(r.about == td for r in d.state.live(Run))
+        assert d.state["lane-a"].run is not None
+
+        d.submit("run.ended", live_run(d.state, td), {"outcome": "ok", "result": "cleaned"})
+        rv = d.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {
+                    "revise": {
+                        "items": [
+                            {
+                                "id": "w1",
+                                "checks": [
+                                    {"id": "c1", "command": "echo fixed"},
+                                    {"id": "c2", "command": "echo check2"},
+                                ],
+                            }
+                        ]
+                    }
+                },
+            }
+        )
+        assert "seq" in rv and not d.state[w1].open and d.state[w1].needs["reworks"] == 0
+        assert d.state[c1].open and d.state[c2].open and d.state[rev].open
+        d.submit("run.ended", live_run(d.state, c1), {"outcome": "ok", "result": "ok"})
+        d.submit("run.ended", live_run(d.state, c2), {"outcome": "ok", "result": "ok"})
+        d.submit("run.ended", live_run(d.state, rev), {"outcome": "ok", "result": _verdict(True, "R")})
+        assert any(r.about == succ for r in d.state.live(Run))
+
+        d.submit("run.ended", live_run(d.state, w2), {"outcome": "ok", "result": "w2 done"})
+        w2c = f"{w2}.check.c1"
+        d.submit("run.ended", live_run(d.state, w2c), {"outcome": "unstarted", "result": "first miss"})
+        w2r2 = live_run(d.state, w2c)
+        rv2 = d.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {"revise": {"items": [{"id": "w2", "checks": [{"id": "c1", "command": "echo new"}]}]}},
+            }
+        )
+        assert "seq" in rv2 and "pending" in d.state[w2].needs
+        d.submit("run.ended", w2r2, {"outcome": "unstarted", "result": "second miss"})
+        assert d.state[w2c].open and d.state[w2c].needs["command"] == "echo new"
+        assert "pending" not in d.state[w2].needs
+
+        d.submit("run.ended", live_run(d.state, w3), {"outcome": "ok", "result": "w3 done"})
+        d.submit("run.ended", live_run(d.state, f"{w3}.check.c1"), {"outcome": "failed", "result": "exit 1"})
+        assert d.state[w3].open and d.state[w3].needs["reworks"] == 1
+
+        assert d.state.defects == {}
+        assert Log(db).replay() == d.state
+        assert Log(db).replay(rebuild=True) == d.state
+    finally:
+        for task in list(d.running):
+            task.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
