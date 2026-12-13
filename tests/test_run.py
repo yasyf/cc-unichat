@@ -277,10 +277,10 @@ async def test_a_local_run_streams_its_tool_calls_progress_and_cost(
     assert "--output-format stream-json --verbose" in argv
 
 
-async def test_a_checkout_role_works_in_fresh_checkouts_of_every_clone_and_removes_them_when_it_exits(
+async def test_a_role_with_an_explicit_profile_repo_works_in_one_fresh_checkout_and_removes_it_when_it_exits(
     fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setitem(PROFILES["role"]["owner"], "checkout", True)
+    monkeypatch.setitem(PROFILES["role"]["owner"], "repo", "o/docs")
 
     def git(*argv: str) -> None:
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True)
@@ -298,16 +298,16 @@ async def test_a_checkout_role_works_in_fresh_checkouts_of_every_clone_and_remov
         git("-C", str(pusher), "push", "-q", "origin", "HEAD")
         clones[name] = clone
         monkeypatch.setitem(REPOS, f"o/{name}", Repo(f"o/{name}", {}, clone))
-    monkeypatch.setitem(PROFILES["session"], "roots", {"DOCS_ROOT": "o/docs"})
+    monkeypatch.setitem(PROFILES["session"], "roots", {"DOCS_ROOT": "o/docs", "MONO_ROOT": "o/mono"})
     server = daemon(run.HOME)
     async with await server.listen(run.HOME / "ccu.sock"):
         server.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
         await settle(server)
     cwd = Path((fakes / "cwd").read_text().strip())
-    assert cwd.name == "mono" and cwd.parent.parent == (run.HOME / "checkouts").resolve()
-    assert (fakes / "head").read_text().strip() == "mono today"
-    assert (fakes / "siblings").read_text().split() == ["docs", "mono"]
-    assert (fakes / "roots").read_text().strip() == str(cwd.parent / "docs")
+    assert cwd.name == "docs" and cwd.parent.parent == (run.HOME / "checkouts").resolve()
+    assert (fakes / "head").read_text().strip() == "docs today"
+    assert (fakes / "siblings").read_text().split() == ["docs"]
+    assert (fakes / "roots").read_text().strip() == str(cwd)
     await until_true(lambda: not cwd.parent.exists())
     for clone in clones.values():
         listed = subprocess.run(["git", "-C", str(clone), "worktree", "list"], capture_output=True, text=True)
@@ -340,10 +340,10 @@ def worktrees(clone: Path) -> int:
 
 
 async def test_a_start_cut_short_by_a_restart_checks_out_again_over_its_own_tree(clone: Path) -> None:
-    first = await run.checkouts("run-7")
-    second = await run.checkouts("run-7")
+    first = await run.checkout("run-7", clone, "o/mono")
+    second = await run.checkout("run-7", clone, "o/mono")
 
-    assert first == second and (second[0] / ".git").exists()
+    assert first == second and (second / ".git").exists()
     assert worktrees(clone) == 2
 
 
@@ -351,6 +351,7 @@ async def test_a_start_that_fails_after_its_checkout_leaves_no_checkout_behind(
     clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path / "home")
+    monkeypatch.setitem(PROFILES["role"]["owner"], "repo", "o/mono")
     monkeypatch.setattr(run, "detach", lambda *a, **kw: (_ for _ in ()).throw(OSError("spawn failed")))
     events, state = Log(tmp_path / "log.db"), State()
     for kind, subject, data in (
@@ -382,7 +383,7 @@ async def test_a_checkout_retries_failed_fetch_twice_and_falls_back_to_origin_he
     fails: int,
     expected_head: str,
 ) -> None:
-    monkeypatch.setitem(PROFILES["role"]["owner"], "checkout", True)
+    monkeypatch.setitem(PROFILES["role"]["owner"], "repo", "o/mono")
     real_git = shutil.which("git")
     assert real_git is not None
 
@@ -1362,7 +1363,7 @@ def test_a_roles_configured_mcp_servers_and_denied_tools_reach_it_and_a_builder_
 
 
 def test_checkout_and_a_strict_mcp_config_are_two_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(PROFILES["role"], "find", PROFILES["role"]["find"] | {"checkout": True})
+    monkeypatch.setitem(PROFILES["role"], "find", PROFILES["role"]["find"] | {"repo": "o/mono"})
     monkeypatch.setitem(PROFILES["role"], "review", PROFILES["role"]["review"] | {"strict_mcp": False})
     assert "--strict-mcp-config" in command("find", None, True)[0]
     assert "--strict-mcp-config" not in command("review", None, True)[0]

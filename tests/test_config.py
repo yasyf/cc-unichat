@@ -277,6 +277,35 @@ def test_a_bad_toml_in_the_repo_layer_names_it_and_leaves_the_others(tmp_path: P
     assert [p.split(":")[0] for p in config.problems()] == [".claude/unichat/config.toml is not valid TOML"]
 
 
+def test_role_repo_default_layers_clears_and_reports_invalid_values(tmp_path: Path, layers: tuple[Path, Path]) -> None:
+    from cc_unichat import run
+
+    state, machine = layers
+    clone = published(tmp_path, "app", {"config.toml": '[role.research]\nrepo = "o/app"\n'})
+    state.write_text(f'[repos]\n"o/app" = "{clone}"\n')
+    assert config.settings()["role"]["research"]["repo"] == "o/app" and config.problems() == []
+
+    (machine / "config.toml").write_text('[role.research]\nrepo = "o/other"\n')
+    config.layers.cache_clear()
+    config.SETTINGS.clear()
+    assert config.settings()["role"]["research"]["repo"] == "o/other" and config.problems() == []
+
+    (machine / "config.toml").write_text('[role.research]\nrepo = ""\n')
+    config.layers.cache_clear()
+    config.SETTINGS.clear()
+    assert config.problems() == []
+    assert run.target_repo(config.settings()["role"]["research"], None) == (None, None)
+
+    (machine / "config.toml").write_text('[role.research]\nrepo = "not-a-repo"\n\n[role.find]\nrepo = true\n')
+    config.layers.cache_clear()
+    config.SETTINGS.clear()
+    mine = f"{machine}/config.toml"
+    assert config.problems() == [
+        f"{mine}: [role.find] repo True is not owner/repo",
+        f"{mine}: [role.research] repo 'not-a-repo' is not owner/repo",
+    ]
+
+
 def test_a_file_in_no_layer_is_an_error_naming_where_it_was_looked_for(layers: tuple[Path, Path]) -> None:
     with pytest.raises(FileNotFoundError, match=r"roles/nobody.md is in no layer"):
         config.text("roles/nobody.md")
