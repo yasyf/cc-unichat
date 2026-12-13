@@ -5989,3 +5989,206 @@ async def test_appended_emits_alive_on_step_change_with_step_floor_and_keeps_ali
         kind2, _, data2 = await asyncio.wait_for(task2, 0.5)
     assert kind2 == "run.alive" and data2["progress"] == "Grep ALIVE"
     assert loop.time() - t_change < 0.25
+
+
+async def test_authoritative_final_result_survives_late_background_notices_across_stream_and_live_follow(
+    tmp_path: Path,
+) -> None:
+    def asst(text: str, *, mid: str = "m1", tool: str | None = None, parent: str | None = None) -> dict[str, Any]:
+        blocks: list[dict[str, Any]] = []
+        if text:
+            blocks.append({"type": "text", "text": text})
+        if tool:
+            blocks.append({"type": "tool_use", "id": f"tu-{mid}", "name": tool, "input": {"command": "echo ok"}})
+        ev: dict[str, Any] = {"type": "assistant", "message": {"id": mid, "content": blocks}}
+        return ev | ({"parent_tool_use_id": parent} if parent else {})
+
+    def res(text: str, usd: float, *, idx: int = 0, is_error: bool = False) -> dict[str, Any]:
+        return {
+            "type": "result",
+            "subtype": "error" if is_error else "success",
+            "is_error": is_error,
+            "result": text,
+            "result_index": idx,
+            "session_id": "s-1",
+            "modelUsage": {"claude-opus-5-5": {"inputTokens": 10, "outputTokens": 5, "costUSD": usd}},
+        }
+
+    bg_user = {
+        "type": "user",
+        "message": {"role": "user", "content": "<task-notification>watcher exited</task-notification>"},
+    }
+    bg_sys = {"type": "system", "subtype": "task_notification", "status": "completed"}
+
+    async def check_parity(name: str, rows: list[dict[str, Any]], split_at: int = 2) -> dict[str, Any]:
+        p = tmp_path / f"{name}.jsonl"
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        info = run.inspect_stream(p)
+        from_inspect = run.ended_from(Run(id="run-1", wait=OWNER, role="review", about="t-1"), info, p)
+        assert from_inspect is not None
+        cut = sum(len(json.dumps(r).encode()) + 1 for r in rows[:split_at])
+        ev = asyncio.Event()
+
+        async def wake() -> None:
+            await ev.wait()
+
+        with p.open("rb") as fh:
+            from_appended = await run.appended(
+                fh, Run(id="run-1", wait=OWNER, role="review", about="t-1", stream=str(p)), cut, wake
+            )
+        assert from_appended[2]["result"] == from_inspect[2]["result"]
+        assert from_appended[2]["dollars"] == from_inspect[2]["dollars"]
+        return from_inspect[2]
+
+    # Case 1: Multi-result stream: result #0 has findings/SHA, late watcher ack is result #1.
+    auth1 = (
+        "Full Chrome findings: B1 failed, B2 failed.\n"
+        "Branch: feat/x\nHead SHA: 8649f8889ef8d2bddb04fc8ef8ae9bb3680e95bc"
+    )
+    out1 = await check_parity(
+        "multi-result-bg",
+        [
+            {"type": "ccu.start", "host": "local"},
+            asst("", mid="m1", tool="Bash"),
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "tu-m1", "content": "ok"}],
+                },
+            },
+            asst(auth1, mid="m2"),
+            res(auth1, 0.40, idx=0),
+            bg_sys,
+            bg_user,
+            asst("Noted, background watcher exited cleanly.", mid="m3"),
+            res("Noted, background watcher exited cleanly.", 0.45, idx=1),
+            {"type": "ccu.exit", "code": 0},
+        ],
+        split_at=5,
+    )
+    assert out1["result"] == auth1 and out1["dollars"] == 0.45 and out1["outcome"] == "ok"
+
+    # Case 2: Single-result stream (141247) + subagent noise + TaskStop cleanup after background notice.
+    auth2 = "Chrome findings: zero regressions on /dashboard."
+    out2 = await check_parity(
+        "single-result-bg",
+        [
+            {"type": "ccu.start", "host": "local"},
+            asst("subagent scratch text", mid="sub1", parent="tu-sub"),
+            asst(auth2, mid="m2"),
+            bg_user,
+            asst("", mid="m3", tool="TaskStop"),
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "tu-m3", "content": "stopped"}],
+                },
+            },
+            asst("Background server stopped.", mid="m4"),
+            res("Background server stopped.", 0.30, idx=0),
+            {"type": "ccu.exit", "code": 0},
+        ],
+        split_at=3,
+    )
+    assert out2["result"] == auth2 and out2["dollars"] == 0.30
+
+    # Case 3: Reviewer verdict before watcher cleanup Bash tool cannot be displaced by a verdict-less cleanup reply.
+    verdict = 'Three blockers.\n```json:ccu-verdict\n{"verdict": "fail", "reasons": ["B1", "B2", "B3"]}\n```'
+    out3 = await check_parity(
+        "verdict-protected",
+        [
+            {"type": "ccu.start", "host": "local"},
+            asst(verdict, mid="m1"),
+            res(verdict, 0.50, idx=0),
+            bg_user,
+            asst("", mid="m2", tool="Bash"),
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "tu-m2", "content": "killed"}],
+                },
+            },
+            asst("Watcher cleaned up.", mid="m3"),
+            res("Watcher cleaned up.", 0.55, idx=1),
+            {"type": "ccu.exit", "code": 0},
+        ],
+        split_at=4,
+    )
+    assert out3["result"] == verdict and out3["dollars"] == 0.55
+
+    # Case 4: Genuine continuation after mid-work background notice (real tool_use) produces the new result.
+    final4 = "Fixed all 3 failures.\nHead SHA: 1234567890abcdef1234567890abcdef12345678"
+    out4 = await check_parity(
+        "genuine-continuation",
+        [
+            {"type": "ccu.start", "host": "local"},
+            asst("Waiting for background pytest run.", mid="m1"),
+            bg_user,
+            asst("", mid="m2", tool="Edit"),
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "tu-m2", "content": "edited"}],
+                },
+            },
+            asst(final4, mid="m3"),
+            res(final4, 0.60, idx=0),
+            {"type": "ccu.exit", "code": 0},
+        ],
+        split_at=3,
+    )
+    assert out4["result"] == final4
+
+    # Case 5: tool_result containing literal '<task-notification>' string never false-triggers notice protection!
+    final5 = "Found <task-notification> in run.py tests."
+    out5 = await check_parity(
+        "literal-tag-in-tool-result",
+        [
+            {"type": "ccu.start", "host": "local"},
+            asst("Searching codebase.", mid="m1"),
+            asst("", mid="m2", tool="Grep"),
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "tu-m2", "content": "match: <task-notification>"}
+                    ],
+                },
+            },
+            asst(final5, mid="m3"),
+            res(final5, 0.20, idx=0),
+            {"type": "ccu.exit", "code": 0},
+        ],
+        split_at=3,
+    )
+    assert out5["result"] == final5
+
+    # Case 6: Stale earlier attempts never displace the winning non-fenced ok run in latest_run / work_result.
+    wt = Task(
+        id="task-10.w", wait=None, ask="ask-1", lane="lane-a", brief="work", outcome="ok", needs={"fence_seq": 15}
+    )
+    st = State().put(
+        wt,
+        Run(
+            id="run-10", wait=None, role="implement", about="task-10.w", outcome="ok", finished=999.0, result="STALE R0"
+        ),
+        Run(
+            id="run-16",
+            wait=None,
+            role="implement",
+            about="task-10.w",
+            outcome="unstarted",
+            finished=500.0,
+            result="UNSTARTED",
+        ),
+        Run(
+            id="run-17", wait=None, role="implement", about="task-10.w", outcome="ok", finished=400.0, result="AUTH R1"
+        ),
+    )
+    assert run.hosts.latest_run(st, "task-10.w").id == "run-17"
+    assert run.hosts.work_result(st, wt) == "AUTH R1"

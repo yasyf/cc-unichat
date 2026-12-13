@@ -1337,6 +1337,85 @@ def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
         queue.close()
 
 
+BG_SUBTYPES = frozenset(("task_notification", "task_completed", "background_task_notification"))
+BG_TAGS = ("<task-notification>", "<system_notification>")
+VERDICT_MARK = "```json:ccu-verdict"
+
+
+def is_bg_notice(event: Mapping[str, Any]) -> bool:
+    if event.get("parent_tool_use_id"):
+        return False
+    if event.get("type") == "system":
+        return event.get("subtype") in BG_SUBTYPES
+    if event.get("type") != "user":
+        return False
+    content = (event.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return any(tag in content for tag in BG_TAGS)
+    if isinstance(content, list):
+        has_tr = any(isinstance(b, Mapping) and b.get("type") == "tool_result" for b in content)
+        texts = (b.get("text") or "" for b in content if isinstance(b, Mapping) and b.get("type") == "text")
+        return not has_tr and any(tag in t for t in texts for tag in BG_TAGS)
+    return False
+
+
+class ResultTracker:
+    def __init__(self) -> None:
+        self.raw: dict[str, Any] | None = None
+        self.auth: str | None = None
+        self.pending: str | None = None
+        self.saved: str | None = None
+        self.notice: bool = False
+
+    def feed(self, event: Mapping[str, Any]) -> None:
+        if event.get("parent_tool_use_id"):
+            return
+        et = event.get("type")
+        if is_bg_notice(event):
+            if not self.notice:
+                self.saved, self.notice = self.pending or self.auth, True
+            return
+        if et == "assistant":
+            blocks = c if isinstance(c := (event.get("message") or {}).get("content"), list) else ()
+            tools = [b.get("name") for b in blocks if isinstance(b, Mapping) and b.get("type") == "tool_use"]
+            texts = [b.get("text") or "" for b in blocks if isinstance(b, Mapping) and b.get("type") == "text"]
+            body = "\n".join(t for t in texts if t.strip()).strip()
+            if any(name != "TaskStop" for name in tools):
+                self.pending = None
+                if self.notice:
+                    self.notice, self.saved = False, None
+            elif not tools and body and not self.notice:
+                self.pending = body
+            return
+        if et == "user":
+            content = (event.get("message") or {}).get("content")
+            has_tr = isinstance(content, list) and any(
+                isinstance(b, Mapping) and b.get("type") == "tool_result" for b in content
+            )
+            if not has_tr:
+                self.notice, self.saved, self.pending = False, None, None
+            return
+        if et == "result":
+            self.raw = dict(event)
+            if event.get("is_error") or event.get("subtype") != "success":
+                return
+            rtext = event.get("result") if isinstance(event.get("result"), str) else ""
+            if self.notice and self.saved:
+                self.auth = rtext if VERDICT_MARK in rtext and VERDICT_MARK not in self.saved else self.saved
+            elif self.auth and VERDICT_MARK in self.auth and VERDICT_MARK not in rtext:
+                return
+            elif rtext.strip():
+                self.auth = rtext
+            elif self.pending:
+                self.auth = self.pending
+
+    @property
+    def result(self) -> dict[str, Any] | None:
+        if self.raw is None or self.raw.get("is_error") or self.raw.get("subtype") != "success" or not self.auth:
+            return self.raw
+        return self.raw | {"result": self.auth}
+
+
 def paid_map(events: Sequence[Mapping[str, Any]]) -> dict[Any, tuple[float, dict[str, int]]]:
     msgs = (e["message"] for e in events if e.get("type") == "assistant" and e["message"].get("usage"))
     return {m.get("id"): cost(m) for m in msgs}
@@ -1344,27 +1423,31 @@ def paid_map(events: Sequence[Mapping[str, Any]]) -> dict[Any, tuple[float, dict
 
 async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Awaitable[None]]) -> Outcome:
     loop, progress, held = asyncio.get_running_loop(), None, b""
-    since, start, tr = loop.time(), offset, codex.Translator()
+    since, start, tr, tracker = loop.time(), offset, codex.Translator(), ResultTracker()
     spool.seek(0)
     prior = [tr.translate(parse_json(line)) for line in spool.read(offset).splitlines()]
-    result, paid = next((e for e in reversed(prior) if e.get("type") == "result"), None), paid_map(prior)
+    for e in prior:
+        tracker.feed(e)
+    paid = paid_map(prior)
     while True:
         *lines, held = (held + spool.read()).split(b"\n")
         for line in lines:
             offset += len(line) + 1
             event = tr.translate(parse_json(line))
+            tracker.feed(event)
             if event.get("type") == "assistant" and event["message"].get("usage"):
                 paid[event["message"].get("id")] = cost(event["message"])
             match event.get("type"):
                 case "result":
-                    result = event
+                    pass
                 case "ccu.exit":
-                    out = ending(result, event["code"], offset, event.get("why"), Path(spool.name))
-                    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if result and paid else {})
+                    res = tracker.result
+                    out = ending(res, event["code"], offset, event.get("why"), Path(spool.name))
+                    return "run.ended", run.id, out | ({"context": spent(paid)["context"]} if res and paid else {})
                 case _:
                     progress = summary(event) or progress
         window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
-        due = None if result or offset == start else since + window - loop.time()
+        due = None if tracker.result or offset == start else since + window - loop.time()
         try:
             if due is not None and due <= 0:
                 raise TimeoutError
@@ -1407,8 +1490,11 @@ def inspect_stream(stream: Path) -> Spool:
     head, skip = (parse_json(first), len(first) + 1) if sep else ({}, len(raw))
     tr = codex.Translator(head.get("model") or "")
     events = [tr.translate(parse_json(line)) for line in raw.splitlines()]
+    tracker = ResultTracker()
+    for e in events:
+        tracker.feed(e)
     rev = list(reversed(events))
-    result = next((e for e in rev if e.get("type") == "result"), None)
+    result = tracker.result
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
     paid = paid_map(events)
     progress = next((s for s in map(summary, rev) if s), None)

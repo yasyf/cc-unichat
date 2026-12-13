@@ -97,8 +97,18 @@ def run_fenced(state: State, run: Run) -> bool:
 
 def latest_run(state: State, task_id: str) -> Run | None:
     fence = t.needs.get("fence_seq", 0) if isinstance(t := state.subjects.get(task_id), Task) else 0
-    runs = (r for r in state.of(Run) if r.about == task_id and r.role != "judge" and r.finished is not None)
-    return max((r for r in runs if seq(r.id) >= fence), key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
+    runs = [
+        r
+        for r in state.of(Run)
+        if r.about == task_id and r.role != "judge" and r.finished is not None and seq(r.id) >= fence
+    ]
+    if isinstance(t, Task) and t.outcome == "ok" and (ok := [r for r in runs if r.outcome == "ok"]):
+        runs = ok
+    return max(runs, key=lambda r: (r.finished or 0.0, seq(r.id)), default=None)
+
+
+def work_result(state: State, task: Task) -> str | None:
+    return last.result if (last := latest_run(state, task.id)) else task.why
 
 
 def gate_result(state: State, task: Task) -> str | None:
@@ -181,7 +191,7 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
                 extra: dict[str, Any] = {
                     "outcome": src.outcome,
                     "run": last.id if last else None,
-                    "result": last.result if last else src.why,
+                    "result": work_result(state, src),
                 }
                 extra |= ({"repo": src.repo} if src.repo else {}) | ({"ref": r} if (r := src.needs.get("ref")) else {})
                 if chks := [
