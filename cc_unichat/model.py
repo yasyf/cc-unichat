@@ -245,8 +245,9 @@ class State:
         return replace(self, subjects=MappingProxyType({**self.subjects, **{s.id: s for s in subjects}}), _day=None)
 
     def drop(self, *ids: str) -> State:
+        dead = set(ids)
         return replace(
-            self, subjects=MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids}), _day=None
+            self, subjects=MappingProxyType({k: v for k, v in self.subjects.items() if k not in dead}), _day=None
         )
 
     def of[S: Subject](self, cls: type[S]) -> Iterator[S]:

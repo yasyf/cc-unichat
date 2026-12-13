@@ -530,9 +530,8 @@ def box_lines(state: State, task: str, seen: Read, log: Log | None = None) -> tu
 
     seen keeps each run's read offset, lines and exit, so a follower reads only what was appended."""
     lines: list[str] = []
-    runs = sorted((r for r in state.of(Run) if r.about == task), key=lambda r: seq(r.id))
-    runs = log.task_runs(task, state) if not runs and log is not None else runs
-    for r in runs:
+    runs = [r for r in state.of(Run) if r.about == task] or (log.task_runs(task, state) if log else [])
+    for r in sorted(runs, key=lambda r: seq(r.id)):
         offset, out, code = seen.get(r.id, (0, [], None))
         if r.stream and Path(r.stream).is_file():
             with open(r.stream, "rb") as spool:
@@ -696,7 +695,7 @@ def detach(
         )
     script = (
         f"{claim}; ccu_h=''; {pre}tidy() {{ :; {tidy}}}; trap 'trap \"\" TERM; tidy; exit 143' TERM; "
-        f"\"$@\"; rc=$?; trap '' TERM; {post}tidy >&2; printf '{EXIT}%s%s}}\\n' \"$rc\" \"$ccu_h\""
+        f'"$@"; rc=$?; trap \'\' TERM; {post}tidy >&2; printf \'{EXIT}%s%s}}\\n\' "$rc" "$ccu_h"'
     )
     fed = stream.with_suffix(".in")
     fed.write_bytes(stdin)

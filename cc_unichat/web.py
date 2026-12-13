@@ -190,11 +190,8 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
     if isinstance(s, Task):
         ask_tasks = [t.id for t in state.of(Task) if t.ask == s.ask] if s.ask else [s.id]
         _, absorbed = pages.units(state, ask_tasks)
-        runs = (
-            log.task_runs(s.id, state)
-            if not s.open and log is not None
-            else [r for r in state.of(Run) if r.role != "judge" and r.about == s.id]
-        )
+        src = log.task_runs(s.id, state) if not s.open and log else state.of(Run)
+        runs = [r for r in src if r.role != "judge" and r.about == s.id]
         return {"kind": "task"} | task_row(state, s, runs, absorbed.get(s.id, ()), at)
     if isinstance(s, Change):
         return {"kind": "change"} | change_row(state, s, lane_names(state))
@@ -517,15 +514,11 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
 def with_runs(events: Sequence[Event], state: State | None, log: Log | None) -> State | None:
     if not (state and log):
         return state
-    ids = {
-        rid
+    raw = (
+        e.subject if e.kind == "run.ended" else e.data.get("run") if e.kind == "change.reported" else None
         for e in events
-        if isinstance(
-            rid := e.subject if e.kind == "run.ended" else e.data.get("run") if e.kind == "change.reported" else None,
-            str,
-        )
-        and rid not in state.subjects
-    }
+    )
+    ids = {r for r in raw if isinstance(r, str) and r not in state.subjects}
     return state.put(*old.values()) if ids and (old := log.runs(ids, state)) else state
 
 

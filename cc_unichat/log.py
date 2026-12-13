@@ -13,23 +13,23 @@ from . import judge, spend
 from . import reduce as reducers
 from .hosts import JOB
 from .hosts import seq as id_seq
-from .model import Effect, Event, Run, State, Subject, Task, Undo, Wait, until
+from .model import OWNER, Effect, Event, Run, State, Subject, Task, Undo, Wait, until
 from .reduce import reduce
 
-SESSION_SQL = (
-    "coalesce(json_extract(data, '$.session'), "
-    "case when json_extract(data, '$.host') like 'cursor:_%' then substr(json_extract(data, '$.host'), 8) end)"
+SID_EXPR = (
+    "coalesce(json_extract(data,'$.session'),"
+    "case when json_extract(data,'$.host') like 'cursor:_%' then substr(json_extract(data,'$.host'),8) end)"
 )
-SESSION_WHERE = (
-    "kind in ('run.started', 'run.alive', 'run.ended', 'run.usage') and "
-    "(json_extract(data, '$.session') is not null or json_extract(data, '$.host') like 'cursor:_%')"
+SID_COND = (
+    "kind in ('run.started','run.alive','run.ended','run.usage') and "
+    "(json_extract(data,'$.session') is not null or json_extract(data,'$.host') like 'cursor:_%')"
 )
 SCHEMA = f"""
 pragma journal_mode = wal; pragma synchronous = normal;
 create table if not exists events (seq integer primary key, at real not null, kind text not null,
     subject text not null, data text not null);
 create index if not exists events_subject on events (subject, seq);
-create index if not exists events_session on events ({SESSION_SQL}) where {SESSION_WHERE};
+create index if not exists events_session on events ({SID_EXPR}) where {SID_COND};
 create table if not exists outbox (id text primary key, kind text not null, data text not null);
 create table if not exists subjects (id text primary key, kind text not null, data text not null);
 create table if not exists state (key text primary key, value text not null);
@@ -181,13 +181,6 @@ def run_spec(rid: str, state: State, live: bool = False) -> tuple[int, str, str,
     return (*info, "local" if isinstance(t, Task) and t.role == JOB and t.needs.get("host") == "local" else None)
 
 
-def ev_sid(data: Mapping[str, Any]) -> str | None:
-    if sid := data.get("session"):
-        return sid
-    h = data.get("host")
-    return h[7:] if isinstance(h, str) and h.startswith("cursor:") and h[7:] else None
-
-
 def fold_run(mini: State, ev: Event, full: State) -> State:
     d, r = ev.data, mini.subjects.get(ev.subject)
     match ev.kind:
@@ -209,19 +202,16 @@ def fold_run(mini: State, ev: Event, full: State) -> State:
         case "deadline.fired" if isinstance(r, Run) and r.open:
             if r.stream is not None and r.lapses < reducers.HEARTBEAT_LIMIT:
                 return mini.put(replace(r, lapses=r.lapses + 1))
-            stopped = isinstance(t := full.subjects.get(r.about), Task) and t.outcome == "stopped"
+            st = isinstance(t := full.subjects.get(r.about), Task) and t.outcome == "stopped"
             early = (
-                r.stream is None
-                and stopped
-                and (r.started is None or d.get("deadline", 0) < r.started + reducers.RUN_LEASE)
+                r.stream is None and st and (r.started is None or d.get("deadline", 0) < r.started + reducers.RUN_LEASE)
             )
             out = reducers.stopped_outcome(full, r) if early else {}
             miss = f"lost: no heartbeat ({reducers.HEARTBEAT_LIMIT - 1} checks)"
             why = out.get("result") or (
-                "lost: run never started" if r.stream is None else "lost: stop did not finish" if stopped else miss
+                "lost: run never started" if r.stream is None else "lost: stop did not finish" if st else miss
             )
-            u = reducers.finish_run(r, ev, out.get("outcome", "lost"), why)
-            return spend.record(mini, mini.put(u), ev, [])[0]
+            return spend.record(mini, mini.put(reducers.finish_run(r, ev, out.get("outcome", "lost"), why)), ev, [])[0]
     return mini
 
 
@@ -233,9 +223,12 @@ class Log:
         if not readonly:
             self.db.executescript(SCHEMA)
 
-    def events(self, seqs: Sequence[int] | None = None, *, after: int = 0) -> list[Event]:
-        where = f"where seq in ({', '.join('?' * len(seqs))})" if seqs is not None else "where seq > ?" if after else ""
-        params: Sequence[int] = seqs if seqs is not None else (after,) if after else ()
+    def events(
+        self, seqs: Sequence[int] | None = None, *, after: int = 0, subjects: Sequence[str] | None = None
+    ) -> list[Event]:
+        col, xs = ("subject", subjects) if subjects is not None else ("seq", seqs)
+        where = f"where {col} in ({', '.join('?' * len(xs))})" if xs is not None else "where seq > ?" if after else ""
+        params: Sequence[Any] = xs if xs is not None else (after,) if after else ()
         rows = self.db.execute(f"select seq, at, kind, subject, data from events {where} order by seq", params)
         return [Event(seq, at, kind, subject, json.loads(data)) for seq, at, kind, subject, data in rows]
 
@@ -338,49 +331,32 @@ class Log:
             out |= {r: s for r in todo if isinstance(s := tmp.subjects.get(r), Run)}
         if not (specs := {r: sp for r in todo if r not in out and (sp := run_spec(r, state)) is not None}):
             return out
-        evs = self._run_events(specs)
-        if sids := {v for e in evs if (v := ev_sid(e.data))}:
-            marks = ", ".join("?" * len(sids))
-            q = f"select distinct subject from events where {SESSION_WHERE} and {SESSION_SQL} in ({marks})"
+
+        def fetch(rs: Collection[str]) -> list[Event]:
+            return self.events(subjects=[s for r in rs for s in (r, f"release-{r}")])
+
+        evs = fetch(specs)
+        if sids := {v for e in evs if (v := spend.session_of(None, e.data))}:
+            q = f"select distinct subject from events where {SID_COND} and {SID_EXPR} in ({', '.join('?' * len(sids))})"
             if extra := {
                 s: sp
                 for (s,) in self.db.execute(q, tuple(sids))
                 if s not in specs and (sp := run_spec(s, state, True)) is not None
             }:
                 specs |= extra
-                evs = sorted([*evs, *self._run_events(extra)], key=lambda e: e.seq)
-        present = {e.subject for e in evs if e.subject in specs}
-        if not present:
+                evs = sorted([*evs, *fetch(extra)], key=lambda e: e.seq)
+        if not (present := {e.subject for e in evs if e.subject in specs}):
             return out
         by_seq = {e.seq: e.at for e in self.events(list({specs[r][0] for r in present}))}
         seeds = [
-            (
-                s,
-                0,
-                Run(
-                    id=r,
-                    wait=Wait(deadline=(at or 0.0) + reducers.RUN_LEASE),
-                    role=role,
-                    about=about,
-                    lane=lane,
-                    host=h,
-                    started=at,
-                ),
-            )
+            (s, 0, Run(id=r, wait=OWNER, role=role, about=about, lane=lane, host=h, started=by_seq.get(s)))
             for r in present
             for s, role, about, lane, h in (specs[r],)
-            for at in (by_seq.get(s),)
         ]
         mini = State()
         for _, kind, item in sorted([*seeds, *((e.seq, 1, e) for e in evs)], key=lambda x: (x[0], x[1])):
             mini = mini.put(item) if kind == 0 else fold_run(mini, item, state)
         return out | {r: s for r in todo & present if isinstance(s := mini.subjects.get(r), Run) and not s.open}
-
-    def _run_events(self, specs: Mapping[str, Any]) -> list[Event]:
-        subs = [s for rid in specs for s in (rid, f"release-{rid}")]
-        marks = ", ".join("?" * len(subs))
-        q = f"select seq, at, kind, subject, data from events where subject in ({marks}) order by seq"
-        return [Event(s, a, k, sub, json.loads(d)) for s, a, k, sub, d in self.db.execute(q, subs)]
 
     def sent(self) -> Sent:
         out: Sent = {}

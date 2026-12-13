@@ -153,10 +153,11 @@ def settled(run: Run) -> bool:
     return run.usage in ("scoped", "cumulative") or (run.usage is None and has_usage(run.dollars, run.tokens))
 
 
-def session_of(run: Run, data: Mapping[str, Any] | None = None) -> str | None:
-    if sid := (data or {}).get("session") or run.session:
+def session_of(run: Run | None, data: Mapping[str, Any] | None = None) -> str | None:
+    if sid := (data or {}).get("session") or (run.session if run else None):
         return sid
-    return (run.host.removeprefix(f"{CURSOR}:") or None) if run.host and run.host.startswith(f"{CURSOR}:") else None
+    h = (data or {}).get("host") or (run.host if run else None)
+    return (h.removeprefix(f"{CURSOR}:") or None) if isinstance(h, str) and h.startswith(f"{CURSOR}:") else None
 
 
 def cumulative(run: Run) -> bool:
@@ -358,20 +359,25 @@ def prune(state: State, at: float) -> State:
                 sessions.update((a,) if isinstance(a := s.needs.get("agent_id"), str) and a else ())
                 for d in s.after:
                     pinned.add(d)
-                    if isinstance(dt := subs.get(d), Task) and dt.needs.get("node") in ("check", "review"):
+                    dt = subs.get(d)
+                    if isinstance(dt, Task) and dt.needs.get("node") in ("check", "review"):
                         if isinstance(w := subs.get(dt.needs.get("work") or ""), Task):
                             pinned |= {w.id, *(w.needs.get("children") or ())}
             elif isinstance(s, Run):
-                raw = (session_of(s, s.held), (s.held or {}).get("agent_id"))
-                sessions |= {v for v in raw if isinstance(v, str) and v}
-        elif isinstance(s, Run) and s.finished is not None and s.finished < start:
-            if not isinstance(t := subs.get(s.about), Task):
-                continue
+                sessions |= {
+                    v for v in (session_of(s, s.held), (s.held or {}).get("agent_id")) if isinstance(v, str) and v
+                }
+        elif (
+            isinstance(s, Run)
+            and s.finished is not None
+            and s.finished < start
+            and isinstance(t := subs.get(s.about), Task)
+        ):
             prior += 1
-            if not t.open and isinstance(a := subs.get(t.ask), Ask) and not a.open:
-                if f"release-{s.id}" not in subs and s.released is not False and s.usage != "partial":
-                    if not (isinstance(fol := subs.get(t.needs.get("follow") or ""), Run) and fol.open):
-                        cands.append((s, t))
+            a, fol = subs.get(t.ask), subs.get(t.needs.get("follow") or "")
+            ok = not t.open and isinstance(a, Ask) and not a.open and not (isinstance(fol, Run) and fol.open)
+            if ok and f"release-{s.id}" not in subs and s.released is not False and s.usage != "partial":
+                cands.append((s, t))
     drop = [
         r.id
         for r, t in cands
