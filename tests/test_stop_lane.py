@@ -847,7 +847,6 @@ async def test_drive_proof_4_review_launch_guard_on_lane_stop(
             d.submit("lane.stopped", "lane-proof", {"why": "operator halted drive-proof-4"})
             advance(claim_at)
             release_claim.set()
-            await setup_entered.wait()
 
         advance(setup_at)
         release_setup.set()
@@ -855,7 +854,8 @@ async def test_drive_proof_4_review_launch_guard_on_lane_stop(
             await asyncio.gather(*active)
 
         calls = (fakes / "cc-remote").read_text().splitlines()
-        assert any(c.startswith("pool claim ") for c in calls) and any("uv tool install" in c for c in calls)
+        assert any(c.startswith("pool claim ") for c in calls)
+        assert any("uv tool install" in c for c in calls) == (claim_at < 0)
         assert detached == [], f"{item} started actual process after lane Stop: {detached}"
         assert not (fakes / "claude").exists()
         assert not any(c.startswith("step --id ") for c in calls)
