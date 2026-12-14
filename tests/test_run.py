@@ -4830,10 +4830,6 @@ async def test_a_remote_host_gets_its_keys_again_before_its_github_app_token_exp
     run.pushed("m-2", b'{"machine": "m-2"}')
     assert run.renew("m-2") is None and len(calls) == 5 and run.KEYS["m-2"] == math.inf
 
-    run.pushed("m-3", json.dumps({"machine": "m-3", "expires": hour, "missing": {"github_app": "exit 1"}}).encode())
-    retry = run.KEYS["m-3"] - time.time() - run.RENEW
-    assert run.MISSING_RETRY - 5 < retry <= run.MISSING_RETRY, "a key that failed to push is pushed again in 5 min"
-
 
 async def test_a_hung_key_push_never_blocks_follow_or_probe_and_runs_one_push_per_host(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -4903,21 +4899,23 @@ async def test_start_ignores_unparseable_keys_push_output_and_clears_cached_expi
     assert (kind, data["host"]) == ("run.started", "m-1") and "m-1" not in run.KEYS
 
 
-async def test_start_names_the_keys_a_push_left_out_and_pushes_again_in_five_minutes(
-    fakes: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+async def test_start_fails_immediately_when_required_keys_are_missing_without_exposing_values(
+    fakes: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    why = "github_app key command ccx vcs auth token --json acme/mono: exit status 1"
+    secret = "secret-value-do-not-leak"
     monkeypatch.setenv("FAKE_STREAM", str(SPRITE))
-    monkeypatch.setenv("FAKE_KEYS", json.dumps({"machine": "m-1", "missing": {"github_app": why}}))
-    for name in ("KEYS", "MISSED", "MISSING"):
-        monkeypatch.setattr(run, name, {})
+    monkeypatch.setenv(
+        "FAKE_KEYS", json.dumps({"machine": "m-1", "missing": {"github_app": secret, "github": "secret-2"}})
+    )
+    monkeypatch.setattr(run, "KEYS", {"m-1": time.time() + 7200})
     story = routed()
     story("task", "ask-1", brief="build it")
     effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
     kind, _, data = await run.start("6.0", effect, story.state)
-    assert (kind, data["keys_missing"]) == ("run.started", {"github_app": why})
-    assert run.MISSING_RETRY - 5 < run.KEYS["m-1"] - time.time() - run.RENEW <= run.MISSING_RETRY
-    assert f"m-1 lacks keys, pushing again in 5 minutes: {why}" in capsys.readouterr().err
+    assert (kind, data["outcome"]) == ("run.ended", "unstarted")
+    assert "m-1 missing required keys: github, github_app" in data["result"]
+    assert secret not in data["result"] and "secret-2" not in data["result"] and "m-1" not in run.KEYS
+    assert "destroy w-1" in (fakes / "cc-remote").read_text()
 
 
 def make_remote_config_repo(tmp_path: Path, *, repo_url: str = "https://github.com/acme/mono") -> tuple[Path, Path]:

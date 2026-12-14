@@ -41,10 +41,10 @@ from .speak import ROLES, flat, prefix, system, told, worker_rules
 
 WARM, ALIVE, STEP, EXIT, PRICES = 240.0, 30.0, 2.0, '{"type":"ccu.exit","code":', PROFILES["prices"]
 SENT: dict[str, tuple[str, dict[str, Any]]] = {}
-KEYS, MISSED, MISSING = dict[str, float](), dict[str, int](), dict[str, dict[str, str]]()
+KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
-RENEW, RENEW_TIMEOUT, MISSING_RETRY, MISSING_TRIES = PROFILES["hosts"]["renew_before"], 120.0, 300.0, 3
+RENEW, RENEW_TIMEOUT = PROFILES["hosts"]["renew_before"], 120.0
 REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
@@ -538,7 +538,7 @@ async def keyed(machine: str, only: list[str] | None = None) -> None:
         said = await output(*push_keys(machine, only))
         try:
             pushed(machine, said)
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             KEYS.pop(machine, None)
 
 
@@ -796,7 +796,6 @@ async def start_job(
         await cleanup_checkouts(id, gate)
         return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
-    extra |= {"keys_missing": gone} if (gone := MISSING.get(head["host"])) else {}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"]} | extra
 
 
@@ -950,7 +949,6 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         outcome = "lost" if found or head.get("workspace") in ws else "unstarted"
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
-    extra |= {"keys_missing": gone} if sprite and (gone := MISSING.get(head["host"])) else {}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
 
 
@@ -1328,15 +1326,13 @@ class Host:
 
 
 def pushed(host: str, said: bytes) -> None:
-    reply, soon = json.loads(said or b"{}") or {}, time.time() + RENEW
+    reply = json.loads(said or b"{}") or {}
+    if missing := reply.get("missing"):
+        KEYS.pop(host, None)
+        names = ", ".join(sorted(map(str, missing))) if isinstance(missing, Mapping | list) else ""
+        raise RuntimeError(f"{host} missing required keys" + (f": {names}" if names else ""))
     expiry = datetime.fromisoformat(at).timestamp() if (at := reply.get("expires")) else math.inf
-    missing = MISSING[host] = {str(k): str(v)[:300] for k, v in (reply.get("missing") or {}).items()}
-    tries = MISSED[host] = MISSED.get(host, 0) + 1 if missing else 0
-    retry = soon + MISSING_RETRY if missing and tries <= MISSING_TRIES else math.inf
-    if missing:
-        again = "again in 5 minutes" if retry < math.inf else f"no more after {tries} pushes, only at its next renewal"
-        print(f"ccu: warning: {host} lacks keys, pushing {again}: {'; '.join(missing.values())}", file=sys.stderr)
-    KEYS[host] = max(min(expiry, retry), soon + 60)
+    KEYS[host] = max(expiry, time.time() + RENEW + 60)
 
 
 async def renewing(host: str, only: list[str] | None) -> None:
