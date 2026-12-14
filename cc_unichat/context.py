@@ -30,7 +30,7 @@ ROOT_IDLESS = frozenset({"PRIMER.md", "RULES.md", "brief.md", "architecture.md",
 IDLESS_KINDS = frozenset({"notes", "requirements"})
 FRONT = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 HEADING, QUOTE = re.compile(r"^#\s+(.+)$", re.MULTILINE), re.compile(r"^>\s*(.+)$", re.MULTILINE)
-DV_ID = re.compile(r"DV-(.+)-(\d+)")
+DIGITS, DV_ID = re.compile(r"(\d+)"), re.compile(r"DV-(.+)-(\d+)")
 SLUG, PART = re.compile(r"[^a-z0-9]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 CONFIG_BACKOFF, CONFIG_TIMEOUT, config_wait = (2.0, 4.0, 8.0, 16.0), 60.0, wait
 CONFIG_LOCK: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
@@ -170,6 +170,13 @@ def qualifies(state: State, cites: tuple[str, ...], criterion: str | None = None
     )
 
 
+def bound_lane(state: State, repo_name: str, project: str, lane_id: str | None = None) -> Lane | None:
+    if lane_id and isinstance(found := state.subjects.get(lane_id), Lane):
+        return found
+    lanes = (ln for ln in state.of(Lane) if ln.context and split_context(ln.context)[0] == repo_name)
+    return next((ln for ln in lanes if project_of(ln.context or "") == project), None)
+
+
 def resolve_lane(state: State, subject: str, data: Mapping[str, Any], meta: Mapping[str, Any]) -> Lane | None:
     run = state.subjects.get(data.get("run") or "")
     candidates = [subject, run.lane if isinstance(run, Run) else None, data.get("lane"), meta.get("lane")]
@@ -189,12 +196,11 @@ def wake_lanes(state: State, event: Event, lanes: Iterable[str]) -> Result:
     return state, effects
 
 
-def fail_context(state: State, event: Event, repo_name: str, lane_id: str | None, ids: Iterable[str]) -> Result:
-    state = update_pending(state, ids, status="failed", pr=None)
+def affected_lanes(state: State, repo_name: str, lane_id: str | None) -> list[str]:
     if lane_id and lane_id in state.subjects:
-        return wake_lanes(state, event, [lane_id])
+        return [lane_id]
     bound = [ln for ln in state.of(Lane) if ln.context and split_context(ln.context)[0] == repo_name]
-    return wake_lanes(state, event, [ln.id for ln in bound if ln.open] or [ln.id for ln in bound])
+    return [ln.id for ln in bound if ln.open] or [ln.id for ln in bound]
 
 
 def index_rows(state: State, ctx: str) -> list[str]:
@@ -292,6 +298,12 @@ def update_pending(state: State, ids: Iterable[str], **kw: Any) -> State:
     return state.put(*recs) if recs else state
 
 
+def next_id(state: State, project: str, prefix: str, width: int) -> str:
+    head = f"{project}/{prefix}"
+    nums = [int(m[1]) for r in state.of(Record) if r.id.startswith(head) and (m := DIGITS.fullmatch(r.id[len(head) :]))]
+    return f"{prefix}{max(nums, default=0) + 1:0{width}d}"
+
+
 def resolve_one(state: State, subject: str, data: Mapping[str, Any], seq: int = 0) -> dict[str, Any]:
     text, raw_name = data.get("text", ""), data.get("name")
     meta, body = parse(text)
@@ -321,9 +333,7 @@ def resolve_one(state: State, subject: str, data: Mapping[str, Any], seq: int = 
             if lane.indexed is None:
                 raise PermissionError(f"{lane.id} has not finished indexing {lane.context}")
             prefix, width = (NUMBERED[kind][0], NUMBERED[kind][2]) if kind in NUMBERED else (f"DV-{rec_lane}-", 2)
-            head = f"{project}/{prefix}"
-            nums = [int(s) for r in state.of(Record) if r.id.startswith(head) and (s := r.id[len(head) :]).isdecimal()]
-            local_id = f"{prefix}{max(nums, default=0) + 1:0{width}d}"
+            local_id = next_id(state, project, prefix, width)
         elif derived:
             local_id = check(derived, "record id")
         else:
@@ -445,7 +455,8 @@ def ctx_failed(state: State, event: Event) -> Result:
     if (op_id := data.get("op_id")) and op_id in state.subjects:
         state = state.drop(op_id)
     ids = data.get("ids") or ([data["id"]] if data.get("id") else ())
-    return fail_context(state, event, data["repo"], data.get("lane"), ids)
+    state = update_pending(state, ids, status="failed", pr=None)
+    return wake_lanes(state, event, affected_lanes(state, data["repo"], data.get("lane")))
 
 
 prev_failed = HANDLERS["effect.failed"]
@@ -459,7 +470,8 @@ def effect_failed(state: State, event: Event) -> Result:
         return state, effects
     state = state.put(replace(op, error=str(event.data.get("error") or "")))
     ids = [r for r, _ in op.records] or ([op.record] if op.record else ())
-    state, more = fail_context(state, event, op.repo, op.lane, ids)
+    state = update_pending(state, ids, status="failed", pr=None)
+    state, more = wake_lanes(state, event, affected_lanes(state, op.repo, op.lane))
     return state, [*effects, *more]
 
 
@@ -510,14 +522,11 @@ def indexed(state: State, event: Event) -> Result:
         for id in (rec.id, *([f"ruling-{rec.id}"] if f"ruling-{rec.id}" in state.subjects else []))
     ]
     state = state.drop(*drop_ids) if drop_ids else state
-    lanes = [(ln, p[1]) for ln in state.of(Lane) if ln.context and (p := split_context(ln.context))[0] == repo_name]
-    by_proj = {Path(path).name: ln for ln, path in reversed(lanes)}
     for item in event.data["records"]:
         project, record_id = item["project"], item["id"]
         kind = PREFIXES.get(record_id.partition("/")[2][:2], item["kind"])
         status, cites = item["status"], tuple(item.get("cites") or ())
-        found, existing = state.subjects.get(item.get("lane") or ""), state.subjects.get(record_id)
-        lane = found if isinstance(found, Lane) else by_proj.get(project)
+        lane, existing = bound_lane(state, repo_name, project, item.get("lane")), state.subjects.get(record_id)
         wait: Wait | None = None
         if kind == "deviation" and status == "open" and qualifies(state, cites, item.get("criterion")):
             wait = until(lane.id) if lane is not None else None
@@ -538,10 +547,11 @@ def indexed(state: State, event: Event) -> Result:
             state = state.drop(f"ruling-{record_id}")
         if wait is not None and lane is not None and not (isinstance(existing, Record) and existing.open):
             wake.add(lane.id)
-    for lane, path in lanes:
-        full = (base and path == base.strip("/")) or (proj and not base and Path(path).name == proj)
-        if full or (base is None and lane.indexed is not None):
-            state = state.put(replace(lane, indexed=commit))
+    for lane in list(state.of(Lane)):
+        if lane.context and (parts := split_context(lane.context))[0] == repo_name:
+            full = (base and parts[1] == base.strip("/")) or (proj and not base and Path(parts[1]).name == proj)
+            if full or (base is None and lane.indexed is not None):
+                state = state.put(replace(lane, indexed=commit))
     return wake_lanes(state, event, wake)
 
 
@@ -632,6 +642,12 @@ HANDLERS["config.merged"] = lambda state, event: (state, [Effect("config.fetch",
 def checkout_dir(repo_name: str, home: Path | None = None) -> Path:
     owner, _, name = repo_name.partition("/")
     return (home or HOME) / "context" / f"{check(owner, 'repo owner')}__{check(name, 'repo name')}"
+
+
+def diff_paths(out: str) -> tuple[list[str], list[str]]:
+    rows = [line.split("\t") for line in out.splitlines() if "\t" in line]
+    removed = [p[1] for p in rows if p[0] == "D" or (p[0].startswith("R") and len(p) >= 3)]
+    return [p[-1] for p in rows if p[0] != "D"], removed
 
 
 def record_entry(project: str, path: str, content: str) -> dict[str, Any] | None:
@@ -753,10 +769,9 @@ async def read(id: str, effect: Effect, state: State) -> Outcome:
                 g, s = ("git", "-C", str(target.clone)), data.get("since") or []
                 code, fork = await spawned(*g, "merge-base", "--octopus", *([s] if isinstance(s, str) else s), sha)
                 if s and code == 0:
-                    diff = await git(target.clone, "diff", "--name-status", "-M", fork.strip(), sha)
-                    rows = [line.split("\t") for line in diff.splitlines() if "\t" in line]
-                    present = [p[-1] for p in rows if p[0] != "D"]
-                    removed = [p[1] for p in rows if p[0] == "D" or (p[0].startswith("R") and len(p) >= 3)]
+                    present, removed = diff_paths(
+                        await git(target.clone, "diff", "--name-status", "-M", fork.strip(), sha)
+                    )
                 else:
                     listed = await git(target.clone, "ls-tree", "-r", "--name-only", sha, "--", target.context())
                     present = listed.splitlines()

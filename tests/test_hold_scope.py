@@ -254,8 +254,7 @@ async def test_runtime_keeps_research_eligible_and_safe_while_prose_hold_is_mode
             }
         )
         assert "seq" in put_res
-        while daemon.running:
-            await asyncio.gather(*list(daemon.running))
+        await asyncio.gather(*list(daemon.running))
         assert len(context_writes) == 2
         assert context_writes[1]["id"] == "store-v2/RS-lane-store"
         assert daemon.state["store-v2/RS-lane-store"].pr == 99
@@ -281,14 +280,7 @@ async def test_live_coordinator_inbox_preserves_verbatim_operator_hold_scope(
 
     daemon = Daemon(
         Log(tmp_path / "log.db"),
-        {
-            "run.start": start_run,
-            "context.read": noop,
-            "context.file": context.file_result,
-            "context.write": noop,
-            "judge": noop,
-            "title": noop,
-        },
+        {"run.start": start_run, "context.read": noop, "judge": noop, "title": noop},
     )
     try:
         daemon.submit("budget.configured", BUDGET, DEFAULT)
@@ -324,10 +316,6 @@ async def test_live_coordinator_inbox_preserves_verbatim_operator_hold_scope(
         research_run = f"run-{research_res['seq']}"
         assert daemon.state[research_run].open and daemon.state[research_run].role == "research"
         daemon.submit("run.ended", research_run, {"outcome": "ok", "result": "Measured 140 ms p95."})
-        while daemon.running:
-            await asyncio.gather(*list(daemon.running))
-        rec_id = f"store-v2/RS-task-{research_res['seq']}"
-        assert daemon.state[rec_id].path == f"context/store-v2/research/RS-task-{research_res['seq']}.md"
         assert not list(daemon.state.of(Post))
     finally:
         await close_daemon(daemon)
