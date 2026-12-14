@@ -21,7 +21,7 @@
       "repo": "acme/svc-design"
     },
     "card-draft": {
-      "worker": "research",
+      "worker": "operator",
       "criteria": [
         {
           "text": "The draft is a decision card ccu accepts",
