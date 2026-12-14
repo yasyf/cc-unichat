@@ -351,8 +351,9 @@ def version_key(dirname: str) -> tuple[int, ...]:
 
 ## Testing
 
-Tests live in `tests/`; run them with `uv run pytest`. Hook authors also write
-inline `tests = {...}` on each hook in `.claude/hooks/`, runnable with
+Tests live in `tests/` and CI runs them with `uv run pytest`; AGENTS.md ground
+rule 11 names the one case for a local run. Hook authors also write inline
+`tests = {...}` on each hook in `.claude/hooks/`, runnable with
 `uvx capt-hook test`.
 
 Write strict assertions against specific expected values; a test that can't fail
