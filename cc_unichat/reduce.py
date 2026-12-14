@@ -473,6 +473,12 @@ def owner_ask(state: State, ask: Ask) -> bool:
     return ask.parent is None and (ask.source == ask.id or ask.source not in state.subjects)
 
 
+def updates_for(state: State, ask: Ask) -> list[Post]:
+    get = state.subjects.get
+    ps = (p for p in told(state, ask) if not (p.returned or p.draft or p.gone or p.id.endswith(".thread")))
+    return [p for p in ps if (p.ref or p.open) and not isinstance(get(p.about), Decision)]
+
+
 def told(state: State, ask: Ask) -> list[Post]:
     tied = {s.id for s in state.subjects.values() if ask.id in (getattr(s, "ask", 0), getattr(s, "parent", 0))}
     return [p for p in state.of(Post) if p.about in tied | {ask.id}]

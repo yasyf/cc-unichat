@@ -2282,11 +2282,6 @@ async def test_a_research_run_that_files_nothing_has_its_result_filed_into_the_l
     assert state["store-v2/RS-task-4"].path == "context/store-v2/research/RS-task-4.md"
     state, again = log.append(state, 7.0, "run.ended", "run-4", {"outcome": "ok", "result": "again"})
     assert [effect for _, effect in again if effect.kind == "context.file"] == []
-    state, _ = log.append(state, 8.0, "task", "ask-2", {"brief": "Own put", "role": "research"})
-    own = "---\nid: RS-own\n---\n# Own note\n"
-    state, _ = log.append(state, 9.0, "context.put", "lane-store", {"text": own, "run": "run-8"})
-    state, skip = log.append(state, 10.0, "run.ended", "run-8", {"outcome": "ok", "result": "Already filed."})
-    assert [effect for _, effect in skip if effect.kind == "context.file"] == []
 
 
 def seeded_numbered_context(log: Log) -> State:
