@@ -354,7 +354,7 @@ def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
 @click.option("--eta", type=Eta(), help="Expected landing time for long work: future Unix seconds or e.g. 20m, 1.5h.")
 @click.option("--role", default="builder", type=click.Choice(TASK_ROLES), help=ROLE_HELP)
 @click.option("--repo", help="The repository an implement task changes, such as acme/app.")
-@click.option("--effort", type=click.Choice(["high", "xhigh"]), help="Effort for an implement task.")
+@click.option("--effort", type=click.Choice(["high", "xhigh"]), help="Effort for an agent task.")
 @click.option("--after", multiple=True, metavar="ID", help="Prerequisite task or decision id (repeatable).")
 @click.option("--priority", type=int, help="Priority within its generation (default 0; higher runs first).")
 @click.option("--advances", help="Which part of the ask's deliverable this task advances.")

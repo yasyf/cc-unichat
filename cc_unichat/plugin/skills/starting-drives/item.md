@@ -42,7 +42,7 @@ A definition is one JSON file. Unknown fields are refused at every level.
 |---|---|
 | `worker` | Required on the kind or the item. `research` for a deep answer, `find` for a lookup, `review` to challenge a result, `builder` to own a change until it is ready, `implement` for one code change on a cloud VM in `repo`, `rote` for a mechanical task such as opening a pull request, `operator` for work that needs the owner's machine identity, or `job` for a command with no agent |
 | `repo` | `owner/name`. The repository the worker and its checks run in. A worker on this machine also has every other configured clone checked out beside it; a worker or reviewer on a box has this one only |
-| `effort` | `high` or `xhigh`; a `job` takes none |
+| `effort` | `high` or `xhigh`; overrides the role default for every agent worker, and an item overrides its kind. A `job` takes none |
 | `criteria` | A list of `{"text", "check"?}`. With `check`, the named check grades it. Without, the reviewer judges it |
 | `checks` | A list of `{"id", "command", "host"?}`. `host` is `box` (the default) or `local` |
 | `verify` | `true`, or the role that reviews. `false` is refused, so omit the field. Any criterion without a check starts a `review` worker on its own, so `verify` is needed only to review an item whose criteria are all checked or to pick another role |
