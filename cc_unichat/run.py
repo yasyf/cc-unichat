@@ -967,9 +967,17 @@ def summary(event: Mapping[str, Any]) -> str | None:
     return None
 
 
-CURSOR_TOOLS = {"run_terminal_cmd": "Shell", "read_file": "Read", "edit_file": "Edit", "write_file": "Write"}
-CURSOR_TOOLS |= {"delete_file": "Delete", "grep_search": "Grep", "file_search": "Glob", "web_fetch": "WebFetch"}
-CURSOR_TOOLS |= {"web_search": "WebSearch"}
+CURSOR_TOOLS = {
+    "run_terminal_cmd": "Shell",
+    "read_file": "Read",
+    "edit_file": "Edit",
+    "write_file": "Write",
+    "delete_file": "Delete",
+    "grep_search": "Grep",
+    "file_search": "Glob",
+    "web_fetch": "WebFetch",
+    "web_search": "WebSearch",
+}
 ACTION_TOOLS = frozenset("Read Edit Write MultiEdit NotebookEdit Delete Grep Glob WebFetch WebSearch".split())
 SHELL_WRAP = re.compile(r"^(?:/\S+/)?(?:z|ba)?sh\s+-[a-z]*c\s+")
 STEP_ARGS = tuple("command pattern globPattern query path file_path url targetDirectory prompt title".split())
