@@ -1328,9 +1328,7 @@ class Host:
 def pushed(host: str, said: bytes) -> None:
     reply = json.loads(said or b"{}") or {}
     if missing := reply.get("missing"):
-        KEYS.pop(host, None)
-        names = ", ".join(sorted(map(str, missing))) if isinstance(missing, Mapping | list) else ""
-        raise RuntimeError(f"{host} missing required keys" + (f": {names}" if names else ""))
+        raise RuntimeError(f"{host} missing required keys: {', '.join(sorted(missing))}")
     expiry = datetime.fromisoformat(at).timestamp() if (at := reply.get("expires")) else math.inf
     KEYS[host] = max(expiry, time.time() + RENEW + 60)
 
