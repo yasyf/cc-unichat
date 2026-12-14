@@ -924,13 +924,13 @@ def test_child_spawn_routing_wait_and_close_paths() -> None:
     story("lane.configured", "lane-root", channel="C1", context="o/docs:context/p")
     story("owner.said", "https://acme.slack.com/archives/C1/p1", text="run drive", channel="C1")
     story("judge.answered", "ask-3", question="route", lane="lane-root", channel="C1")
-    story("lane.asked", "lane-child", text="own storage", parent="ask-3", **{"from": "ask-3"})
+    story("lane.asked", "lane-child", text="own storage", parent="ask-3")
     child = story.state["lane-child"]
     assert (child.parent, child.channel, child.context) == ("lane-root", "C1", "o/docs:context/p")
     assert (story.state["ask-5"].parent, story.state["ask-5"].words, story.state["ask-5"].brief) == (
         "ask-3",
-        "run drive",
         "own storage",
+        None,
     )
 
     story("run.ended", "run-4", outcome="ok")

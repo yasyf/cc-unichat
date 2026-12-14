@@ -1246,18 +1246,13 @@ HANDLERS["inbox.read"] = lambda s, e: (s.put(replace(s[e.subject], read=e.data["
 @on("lane.asked")
 def asked(state: State, event: Event) -> Result:
     id, d = f"ask-{event.seq}", event.data
-    src = state[d["from"]] if "from" in d else None
-    words, brief, origin = (src.words, d["text"], src.origin or src.id) if src else (d["text"], None, None)
-    extra = {k: d.get(k) for k in ("about", "parent")} | {"deliverable": d.get("deliverable", ""), "origin": origin}
-    ask = Ask(id=id, wait=OWNER, words=words, brief=brief, source=id, **extra)
+    extra = {k: d.get(k) for k in ("about", "parent")} | {"deliverable": d.get("deliverable", "")}
+    ask = Ask(id=id, wait=OWNER, words=d["text"], source=id, **extra)
     return route(state.put(ask), event, ask, event.subject)
 
 
 HANDLERS["ask.deliverable"] = lambda s, e: (s.put(replace(s[e.subject], deliverable=e.data["deliverable"])), [])
-RULES["lane.asked"] = lambda s, sub, d: (
-    stopped_msg(s, sub)
-    or (None if "from" not in d or isinstance(s.get(d["from"]), Ask) else f"{d['from']} is not an ask")
-)
+RULES["lane.asked"] = lambda s, sub, d: stopped_msg(s, sub)
 
 
 @on("ruling")
