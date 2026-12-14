@@ -82,7 +82,7 @@ ok: 5 items, first-generation width 4, worker limit 10
 $ ccu drive start lane-decision examples/decision.json
 {"seq": 12, "ask": "ask-12", "tasks": {"q-storage": "task-12.q-storage", "q-cache": "task-12.q-cache", "exp-cache": "task-12.exp-cache", "exp-cache-teardown": "task-12.exp-cache-teardown", "card-storage": "task-12.card-storage", "card-cache": "task-12.card-cache", "fit-state": "task-12.fit-state"}}
 $ ccu drive stop lane-decision "decision capture finished"
-{"seq": 13}
+{"seq": 13, "unfinished_teardown": ["exp-cache-teardown"]}
 ```
 
 - `ccu lane LANE --ledger LINE` or `--brief TEXT` makes the lane if ccu does not hold it, and starts nothing.

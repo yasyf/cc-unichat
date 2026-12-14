@@ -158,7 +158,7 @@ async def test_stop_lane_cancels_work_withdraws_only_open_cards_preserves_ruling
 
         d.log.db.execute("delete from outbox")
         reply = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "operator halted drive"}})
-        assert reply == {"seq": d.state.seq}
+        assert reply == {"seq": d.state.seq, "unfinished_teardown": []}
         assert d.state["lane-a"].cleanup_owner == MAIN
         assert f"ask-cleanup-lane-a.{MAIN}" not in d.state.subjects
         assert f"task-cleanup-lane-a.{MAIN}" not in d.state.subjects
@@ -253,7 +253,7 @@ async def test_controlling_lane_protected_and_owner_messages_never_silently_drop
 
         # Stop lane-drive, then owner replies in lane-drive's thread -> routes to surviving MAIN, never dropped.
         rep = d.answer({"kind": "lane.stopped", "subject": "lane-drive", "data": {"why": "halted", "owner": META}})
-        assert rep == {"seq": d.state.seq} and d.state["lane-drive"].cleanup_owner == META
+        assert rep == {"seq": d.state.seq, "unfinished_teardown": []} and d.state["lane-drive"].cleanup_owner == META
         assert d.state[META].run is None
         d.log.db.execute("delete from outbox")
         d.submit(
@@ -295,7 +295,7 @@ async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_s
         # Stop lane-a naming surviving lane-ops -> records cleanup_owner without creating a verification task or wake.
         d.log.db.execute("delete from outbox")
         rep = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}})
-        assert rep == {"seq": d.state.seq}
+        assert rep == {"seq": d.state.seq, "unfinished_teardown": []}
         assert d.state["lane-a"].cleanup_owner == "lane-ops"
         assert d.state["lane-ops"].run is None
         assert not any(t.needs.get("cleanup_for") == "lane-a" for t in d.state.of(Task))
@@ -306,7 +306,7 @@ async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_s
         clock[0] = 2020.0
         for extra in ({"owner": "lane-ops"}, {}, {"owner": "lane-a"}, {"owner": "lane-missing"}):
             rep_again = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", **extra}})
-            assert rep_again == {"seq": d.state.seq}
+            assert rep_again == {"seq": d.state.seq, "unfinished_teardown": []}
             assert d.state["lane-a"].cleanup_owner == "lane-ops"
             assert d.state["lane-a"].stopped_at == first_at
             assert d.state["lane-ops"].run is None
@@ -317,7 +317,7 @@ async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_s
         rep_ops = d.answer(
             {"kind": "lane.stopped", "subject": "lane-ops", "data": {"why": "retire ops", "owner": "lane-ops2"}}
         )
-        assert rep_ops == {"seq": d.state.seq}
+        assert rep_ops == {"seq": d.state.seq, "unfinished_teardown": []}
         assert d.state["lane-a"].cleanup_owner == "lane-ops2"
         assert d.state["lane-ops"].cleanup_owner == "lane-ops2"
         assert d.state["lane-ops2"].run is None
@@ -329,7 +329,7 @@ async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_s
         # If lane-ops2 stops WITHOUT replacement owner -> alerted & reassigned to MAIN (never dropped!).
         d.log.db.execute("delete from outbox")
         rep_ops2 = d.answer({"kind": "lane.stopped", "subject": "lane-ops2", "data": {"why": "retire ops2"}})
-        assert rep_ops2 == {"seq": d.state.seq}
+        assert rep_ops2 == {"seq": d.state.seq, "unfinished_teardown": []}
         assert d.state["lane-a"].cleanup_owner == MAIN
         assert d.state["lane-ops"].cleanup_owner == MAIN
         assert d.state["lane-ops2"].cleanup_owner == MAIN
@@ -400,11 +400,13 @@ async def test_cli_stop_owners_fallback_remaining_teardown_and_replay(
                 res = await asyncio.to_thread(runner.invoke, cli.main, list(args), env={})
                 assert res.exit_code == 0, res.output
                 out = json.loads(res.output)
-                assert set(out) == {"seq"}
+                assert set(out) == {"seq", "unfinished_teardown"}
                 return out
 
             # 1. Live owner via ccu drive stop.
-            await run_cli("drive", "stop", "lane-stopped", "halt 1", "--owner", "lane-live")
+            assert (await run_cli("drive", "stop", "lane-stopped", "halt 1", "--owner", "lane-live"))[
+                "unfinished_teardown"
+            ] == []
             assert d.state["lane-stopped"].cleanup_owner == "lane-live"
             assert d.state["lane-live"].run is None
 
@@ -420,8 +422,9 @@ async def test_cli_stop_owners_fallback_remaining_teardown_and_replay(
             await run_cli("drive", "stop", "lane-dead-own", "halt 4", "--owner", "lane-stopped")
             assert d.state["lane-dead-own"].cleanup_owner == MAIN
 
-            # 5. Drive stop records cleanup_owner without queuing a verification ask/task or waking the owner.
+            # 5. Drive stop reports unfinished teardown item IDs without queuing a verification task or waking the owner.
             r5 = await run_cli("drive", "stop", "lane-drive", "halt drive", "--owner", "lane-live")
+            assert r5["unfinished_teardown"] == ["td_open"]
             assert d.state["lane-drive"].cleanup_owner == "lane-live"
             assert d.state["lane-live"].run is None
             assert "task-cleanup-lane-drive.lane-live" not in d.state.subjects
@@ -475,7 +478,7 @@ async def test_late_launch_after_check_lease_and_restart_and_cli_drive_stop(
             )
             assert res.exit_code == 0, res.output
             out = json.loads(res.output)
-            assert out == {"seq": d1.state.seq}
+            assert out == {"seq": d1.state.seq, "unfinished_teardown": []}
         assert d1.state["lane-a"].stopped == "halt research" and d1.state["lane-a"].cleanup_owner == META
         assert d1.state[META].run is None
         deadline = d1.state[rid].wait.deadline
@@ -846,5 +849,55 @@ async def test_drive_proof_4_review_launch_guard_on_lane_stop(
         assert calls.count("destroy w-1 --config c.yaml") == 1
         assert f"release-{rid}" not in d.state.subjects
         assert not any(e.kind == "host.release" for _, e in d.log.pending())
+    finally:
+        await _close(d)
+
+
+async def test_drive_stop_reply_reports_unfinished_teardown_item_ids_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    d = Daemon(Log(tmp_path / "td.db"), _noop_executors(), now=lambda: 600.0)
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 10, "job_caps": 10})
+        for lid, ch in (("lane-drive", "C1"), ("lane-ops", "C2"), ("lane-empty", "C3")):
+            d.submit("lane.configured", lid, {"channel": ch})
+        defn = {
+            "deliverable": "Teardown reply regression",
+            "items": [
+                {"id": "exp_done", "worker": "builder", "brief": "Done", "teardown": "td_done"},
+                {"id": "td_done", "worker": "builder", "brief": "Done td"},
+                {"id": "exp_check", "worker": "builder", "brief": "Checked", "teardown": "td_check"},
+                {
+                    "id": "td_check",
+                    "worker": "builder",
+                    "brief": "Checked td",
+                    "checks": [{"id": "gone", "command": "true"}],
+                },
+                {"id": "exp_open", "worker": "builder", "brief": "Open", "teardown": "td_open"},
+                {"id": "td_open", "worker": "builder", "brief": "Open td"},
+            ],
+        }
+        st = d.answer({"kind": "drive.started", "subject": "lane-drive", "data": {"drive": defn}})
+        for item in ("exp_done", "td_done", "exp_check", "td_check"):
+            rid = next(r.id for r in d.state.live(Run) if r.about == st["tasks"][item])
+            d.submit("run.ended", rid, {"outcome": "ok", "result": "ok"})
+        assert d.state[f"{st['tasks']['td_check']}.check.gone"].open
+
+        async with await d.listen(tmp_path / "ccu.sock"):
+            runner = CliRunner()
+            d.log.db.execute("delete from outbox")
+            res = await asyncio.to_thread(
+                runner.invoke, cli.main, ["drive", "stop", "lane-drive", "halt drive", "--owner", "lane-ops"], env={}
+            )
+            assert res.exit_code == 0, res.output
+            assert json.loads(res.output) == {"seq": d.state.seq, "unfinished_teardown": ["td_check", "td_open"]}
+            assert d.state["lane-ops"].run is None
+            assert not any(t.lane == "lane-ops" for t in d.state.of(Task))
+            assert not any(e.kind in ("run.start", "publish", "operator.tell") for _, e in d.log.pending())
+
+            empty = await asyncio.to_thread(runner.invoke, cli.main, ["drive", "stop", "lane-empty", "done"], env={})
+            assert empty.exit_code == 0, empty.output
+            assert json.loads(empty.output) == {"seq": d.state.seq, "unfinished_teardown": []}
     finally:
         await _close(d)

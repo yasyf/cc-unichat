@@ -415,6 +415,8 @@ class Daemon:
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}
         if kind in ("drive.started", "drive.revised"):
             return drive.reply(state, ev_data["plan"]["ask_id"])
+        if kind == "lane.stopped":
+            return {"seq": state.seq, "unfinished_teardown": drive.unfinished_teardown(state, subject)}
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:
