@@ -15,12 +15,12 @@ Three drives of different shape, then the patterns they share. Each definition i
 
 ```console
 $ ccu drive check drive-check-scratch examples/research.json
-ok: 5 items, first-generation width 4, worker limit 10
+ok: 5 items, first-generation width 4, worker limit 10, job limit 10
 ```
 
 - **Deliverable.** One report per library and a comparison table whose every cell links to the report section behind it.
 - **Scout.** A reader lists the libraries and the properties the human's note asks about. The list becomes the items.
-- **Kind `library-report`.** A `research` worker returns the report as its whole result, so a check can read it.
+- **Kind `library-report`.** A `research` worker whose shared `work` tells every item to read the library's retry code and tests at a pinned commit, run the smallest program showing each of the eight properties, and return the report as its whole result, so a check can read it. Each item's `brief` names only its library.
   - Check `sections`: the result has a `## ` section per property. Form is a command's job.
   - Check `links`: every citation is a blob link pinned to a commit, and each one resolves.
   - Verifier: each answer follows from its cited code and a recorded run. Only a reader can judge that, so it has no check and code starts a reviewer for it.
@@ -37,7 +37,7 @@ All three checks read `$CCU_RESULT` and run `host: local`, since they need no re
 
 ```console
 $ ccu drive check drive-check-scratch examples/decision.json
-ok: 7 items, first-generation width 3, worker limit 10
+ok: 7 items, first-generation width 3, worker limit 10, job limit 10
 ```
 
 - **Deliverable.** A ruling for every open question, each with a record.
@@ -60,7 +60,7 @@ Check `card` reads `$CCU_RESULT`. The two `bench` commands read nothing from ccu
 
 ```console
 $ ccu drive check drive-check-scratch examples/migration.json
-ok: 8 items, first-generation width 3, worker limit 10
+ok: 8 items, first-generation width 3, worker limit 10, job limit 10
 ```
 
 - **Deliverable.** No call to the old client remains and CI is green.

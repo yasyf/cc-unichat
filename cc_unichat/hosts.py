@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from . import config
-from .model import Decision, Lane, Run, State, Task
+from .model import Ask, Decision, Lane, Run, State, Task
 
 PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
@@ -180,6 +180,17 @@ def work_ref(task: Task, head: str | None, remote: bool) -> str | None:
     return head if head and (task.repo or (remote and PROFILES["hosts"].get("box_checkout"))) else task.needs.get("ref")
 
 
+def shared_work(state: State, task: Task) -> str | None:
+    spec = task.needs.get("spec") or {}
+    if "work" in spec:
+        raw = spec["work"]
+    elif (k := spec.get("kind")) and isinstance(ask := state.subjects.get(task.ask), Ask):
+        raw = (ask.kinds.get(k) or {}).get("work")
+    else:
+        return None
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
 def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for d in deps(task):
@@ -190,6 +201,8 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
                 last = latest_run(state, src.id)
                 head = last.head if last else None
                 row = {"id": src.id, "kind": "task", "role": src.role, "title": src.title or src.brief[:160]}
+                if task.needs.get("node") == "review" and src.id == task.needs.get("work"):
+                    row |= {"brief": src.brief} | ({"work": sw} if (sw := shared_work(state, src)) else {})
                 extra: dict[str, Any] = {
                     "outcome": src.outcome,
                     "run": last.id if last else None,

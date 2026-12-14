@@ -210,6 +210,8 @@ def projection(state: State, about: str) -> dict[str, Any]:
             "Your final message is the item result: include the deliverable itself,"
             " never a pointer to a file on your machine."
         )
+        if sw := hosts.shared_work(state, subject):
+            out["work"] = sw
         if crit := n.get("criteria"):
             out["criteria"] = list(crit)
         if chks := [
