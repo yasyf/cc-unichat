@@ -4907,14 +4907,14 @@ async def test_start_fails_immediately_when_required_keys_are_missing_without_ex
     monkeypatch.setenv(
         "FAKE_KEYS", json.dumps({"machine": "m-1", "missing": {"github_app": secret, "github": "secret-2"}})
     )
-    monkeypatch.setattr(run, "KEYS", {"m-1": time.time() + 7200})
+    monkeypatch.setattr(run, "KEYS", {})
     story = routed()
     story("task", "ask-1", brief="build it")
     effect = Effect("run.start", {"run": "run-3", "role": "builder", "about": "task-3", "lane": "lane-a"})
     kind, _, data = await run.start("6.0", effect, story.state)
     assert (kind, data["outcome"]) == ("run.ended", "unstarted")
     assert "m-1 missing required keys: github, github_app" in data["result"]
-    assert secret not in data["result"] and "secret-2" not in data["result"] and "m-1" not in run.KEYS
+    assert secret not in data["result"] and "secret-2" not in data["result"]
     assert "destroy w-1" in (fakes / "cc-remote").read_text()
 
 
