@@ -21,7 +21,7 @@ from cc_unichat.hosts import CURSOR, META, CursorCloud, holds, host, local
 from cc_unichat.log import Log
 from cc_unichat.model import Ask, Effect, Event, Lane, Release, Run, State, Task, Wait
 from cc_unichat.reduce import RELEASE_LEASE, RUN_LEASE, reduce
-from cc_unichat.run import warm
+from cc_unichat.run import warm_run
 
 from .test_reduce import routed, settle
 
@@ -261,16 +261,16 @@ async def test_cursor_followup_and_steer_with_409_fallback(tmp_path: Path, monke
         finished=10_000.0,
     )
     monkeypatch.setattr(run.time, "time", lambda: 10_050.0)
-    assert warm(State().put(prior), "task-1", 10_050.0, cursor=True) == "bc-warm"
-    assert warm(State().put(prior), "task-1", 10_050.0, cursor=False) is None
+    assert (r := warm_run(State().put(prior), "task-1", 10_050.0, cursor=True)) and r.session == "bc-warm"
+    assert warm_run(State().put(prior), "task-1", 10_050.0, cursor=False) is None
     rel = Release(id="release-run-0", wait=None, stream="x")
     held = State().put(prior, rel)
-    assert warm(held, "task-1", 10_050.0, cursor=True) is None
+    assert warm_run(held, "task-1", 10_050.0, cursor=True) is None
     gone = {"host": f"{CURSOR}:bc-warm", "workspace": "bc-warm"}
     archived, _ = reduce(held, Event(1, 10_020.0, "host.released", "release-run-0", gone))
-    assert warm(archived, "task-1", 10_050.0, cursor=True) is None
+    assert warm_run(archived, "task-1", 10_050.0, cursor=True) is None
     shared, _ = reduce(held, Event(1, 10_020.0, "host.released", "release-run-0", gone | {"shared": True}))
-    assert warm(shared, "task-1", 10_050.0, cursor=True) == "bc-warm"
+    assert (r := warm_run(shared, "task-1", 10_050.0, cursor=True)) and r.session == "bc-warm"
 
     state = task_state(extra_runs=[prior])
     eff = Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"})
