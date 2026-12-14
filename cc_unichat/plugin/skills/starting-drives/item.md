@@ -41,33 +41,35 @@ A definition is one JSON file. Unknown fields are refused at every level.
 | Field | Holds |
 |---|---|
 | `worker` | Required on the kind or the item. `research` for a deep answer, `find` for a lookup, `review` to challenge a result, `builder` to own a change until it is ready, `implement` for one code change on a cloud VM in `repo`, `rote` for a mechanical task such as opening a pull request, `operator` for work that needs the owner's machine identity, or `job` for a command with no agent |
-| `repo` | `owner/name`. The repository the worker and its checks run in |
+| `repo` | `owner/name`. The repository the worker and its checks run in. A worker on this machine also has every other configured clone checked out beside it; a worker or reviewer on a box has this one only |
 | `effort` | `high` or `xhigh`; a `job` takes none |
 | `criteria` | A list of `{"text", "check"?}`. With `check`, the named check grades it. Without, the reviewer judges it |
 | `checks` | A list of `{"id", "command", "host"?}`. `host` is `box` (the default) or `local` |
 | `verify` | `true`, or the role that reviews. `false` is refused, so omit the field. Any criterion without a check starts a `review` worker on its own, so `verify` is needed only to review an item whose criteria are all checked or to pick another role |
 | `max_rework` | How many times a failed item returns to its worker: 0 to 5, default 2 |
 | `block_successors` | `false` lets later items proceed once rework is used up, carrying the failure as advice. By default, they stay blocked |
-| `teardown` | The id of the item that removes what this one starts outside ccu. Code adds the edge, so the teardown item needs no `after`, and it runs whether this item passes or fails |
-| `command`, `host`, `ref` | For a `job` worker only: the command, where it runs, and the branch or commit it checks out |
+| `teardown` | The id of the item that removes what this one starts outside ccu. Code adds the edge, so the teardown item needs no `after`, and it runs whether this item passes or fails. It starts after this item's last pass or rejection and does not wait for items that use what this one started, unless its own `after` names them. Its command is given no item id, so write the tag it removes into the command |
+| `command`, `host`, `ref` | For a `job` worker only: the command, where it runs, and the branch or commit it checks out. `ref` is taken as written, so a job that runs at another item's commit is added by the coordinator once that item's result names the commit |
 
 ## What an item becomes
 
 Starting a drive turns item `x` into task `task-N.x`, one `task-N.x.check.<id>` per check in the order written, and `task-N.x.review` when it has a reviewer, where `N` is the drive's sequence number. Each waits on the one before, and an item named in another's `after` is finished when the last of them passes.
 
-A failed check or a reviewer's objection sends the item back to its worker with the failure, and its checks and review run again on the new result. When `max_rework` is used up the item is rejected and what comes after it stays blocked; everything else keeps running. A `job` item is graded by its own exit status and is not reworked, so end its command with whatever proves the output.
+A worker is given its item's brief, its kind's criteria and check commands, the lane's brief, and the whole result of each item named in its `after`; a decision there gives the answer and the option picked. Results further upstream are not passed on, so name in `after` every item whose result the work reads.
 
-The reviewer's brief lists only the criteria that have no check. It sees the result and the check outcomes and ends with a pass or fail verdict and its reasons.
+A failed check or a reviewer's objection sends the item back to its worker with the failure, and its checks and review run again on the new result. When `max_rework` is used up the item is rejected and what comes after it stays blocked; everything else keeps running. A `job` item is graded by its own exit status and is not reworked, so end its command with whatever proves the output. A worker cannot end an item as not needed: every result goes to its checks and review, and the items after it run on it. An item that may prove unnecessary stays out of the definition for the coordinator to add.
+
+The reviewer's brief lists only the criteria that have no check. It sees the result and the check outcomes, works in the item's `repo` at the worker's commit, can search the web, and ends with a pass or fail verdict and its reasons.
 
 Ready work runs deepest in the graph first: a finished item's check or review, or an item whose dependencies just passed, starts ahead of an untouched first-generation item whatever its priority. `priority` orders work at the same depth.
 
 ## How a check runs
 
-A check is a job. Its `command` runs under `bash -lc` and its exit status is the grade. A worker that needs a measurement mid-item schedules its own with `ccu job ASK --yield -- COMMAND`: its run ends, the slot goes to other work, and the same worker is resumed with the job's output. Say so in the kind's work when its items may need one.
+A check is a job. Its `command` runs under `bash -lc` and its exit status is the grade. A worker that needs a measurement mid-item schedules its own with `ccu job ASK --yield -- COMMAND`: its run ends, the slot goes to other work, and the same worker is resumed with the job's output. `ASK` is `subject.ask` in the worker's prompt. A job that exits non-zero leaves the worker blocked and wakes the coordinator. An `implement` worker has no ccu and schedules none. Say so in the kind's work when its items may need one.
 
-- Code hands the check its item's result as a file; `$CCU_RESULT` holds the path. A research worker's result is the text of its final reply, so the brief asks for the artifact as the whole result.
+- Code hands the check its item's result as a file; `$CCU_RESULT` holds the path. A research worker's result is the text of its final reply, so the brief asks for the artifact as the whole result. Only a check is given it: a `job` item and a teardown read nothing from ccu.
 - When the worker ran in a checkout, on this machine or on a box, the check's tree is the item's `repo` at the commit that checkout ended on; code pushes that commit when the worker did not. An `implement` worker runs on a Cursor cloud VM and pushes the one branch it was started on; its check and its review run at that branch's tip. Its brief names no branch: a second branch leaves the item with no recorded head, and its checks then run on the default tree. It opens no pull request; a `rote` item after it opens one.
-- On `box`, the default, the command runs on a fresh machine with the `repo` fetched. On `local` it runs on the daemon's machine in the daemon user's login shell, which suits a check that only reads the result. A `local` job or check with a `repo` needs that repository configured as a local clone, and `check` refuses the definition otherwise.
+- On `box`, the default, the command runs on a fresh machine with the `repo` fetched. On `local` it runs on the daemon's machine in the daemon user's login shell, which suits a check that only reads the result; with no `repo` it runs outside any checkout. A box has no ccu. A `local` job or check with a `repo` needs that repository configured as a local clone, and `check` refuses the definition otherwise.
 - The last 32,000 characters of output go back to the worker as the failure, so print what is wrong.
 
 ## Commands and their output
@@ -87,7 +89,8 @@ $ ccu drive stop lane-decision "decision capture finished"
 
 - `ccu lane LANE --ledger LINE` or `--brief TEXT` makes the lane if ccu does not hold it, and starts nothing.
 - `check` is a dry run of `start` against the daemon's live state. The worker limit it prints is this machine's cap, lowered by `limits.workers`.
-- `start` dispatches the first generation and prints the ask and each item's task id. `revise` prints the same map.
+- `start` dispatches the first generation and prints the ask and each item's task id. `revise` prints the same map. It wakes no one: the coordinator first runs when an item finishes with nothing after it or is rejected, and a worker's `ccu tell` is held until then.
+- A lane keeps the brief it has. On a lane whose coordinator has already run, `ccu lane LANE --brief TEXT --fresh` makes its next wake read the new one.
 - `ccu show ask-12 --list` lists every task of the drive with its state, and `ccu show task-12.card-cache` prints one as JSON, including `runs` and `blocked_by`.
 - `start` and `revise` take `--ledger LINE` to record why on the lane.
 
@@ -147,7 +150,7 @@ Error: drive preflight failed:
 
 A refusal names each item it refuses and why. Fix those entries and send the revision again; repeating an entry that already applied is accepted.
 
-An item that rests on a human's answer is added once the card exists, with `"after": ["<draft item>", "dec-N"]`. A decision id that does not exist yet is refused as an unknown dependency, which is why such items stay out of the starting definition.
+An item that rests on a human's answer is added once the card exists, with `"after": ["<draft item>", "dec-N"]`. A decision id that does not exist yet is refused as an unknown dependency, which is why such items stay out of the starting definition. An option picked or an answer written on the card passes the decision; a reply in its thread opens a new ask and leaves it open.
 
 ## Stopping
 
