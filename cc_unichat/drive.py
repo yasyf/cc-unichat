@@ -726,3 +726,19 @@ def revise_drive(state: State, event: Event) -> reduce.Result:
 def reply(state: State, ask_id: str) -> dict[str, Any]:
     tasks = {t.needs["item"]: t.id for t in ask_works(state.subjects, ask_id) if t.outcome not in DEAD}
     return {"seq": state.seq, "ask": ask_id, "tasks": tasks}
+
+
+def unfinished_teardown(state: State, lane_id: str) -> list[str]:
+    tasks = [t for t in state.of(Task) if t.lane == lane_id and not t.needs.get("dropped")]
+    tds = {(t.ask, td) for t in tasks if isinstance(td := t.needs.get("teardown"), str)}
+    ok = ("ok", "advised")
+    return sorted(
+        {
+            item
+            for t in tasks
+            if t.needs.get("node") == "work"
+            and isinstance(item := t.needs.get("item"), str)
+            and (t.ask, item) in tds
+            and not (t.outcome in ok and all(state[c].outcome in ok for c in work_kids(t) if c in state.subjects))
+        }
+    )
