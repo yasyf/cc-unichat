@@ -44,7 +44,7 @@ ok: 7 items, first-generation width 3, worker limit 10
 - **Scout.** A reader lists the questions the requirements leave open and which answers change which other questions.
 - **Kind `research`.** Three criteria about evidence, all for the verifier: sources quoted, each number tied to its measurement, the evidence separating the pick from the runner-up.
 - **Kind `bench`.** A `job` in the design repository. `exp-cache` launches a tagged machine and ends by parsing its own output, because a job is graded by its exit status and is not reworked. It names `exp-cache-teardown`, which terminates the machine and exits 0 only when the provider lists none with the tag. The teardown item has no `after`; code adds the edge and runs it even when the experiment fails.
-- **Kind `card-draft`.** A worker writes the card from its research. Check `card` runs `ccu check decide` on the result file, so a malformed card returns to its worker before anyone reads it. Verifier: a reader holding only the card can say what each option costs.
+- **Kind `card-draft`.** A worker writes the card from its research. Check `card` runs `ccu check decide` on the result file, so a malformed card returns to its worker before anyone reads it. `ccu check decide` and `ccu check page` test shape only, and a refusal names the fields a block takes: a card with no picture and no recommendation passes, so the kind's own check or criteria say what a card must carry. Verifier: a reader holding only the card can say what each option costs.
 - **Kind `fit-check`.** A `review` worker tests the storage and cache picks against each other.
 - **Items.** Both questions and the experiment start at once. The fit check comes after both questions. Each card draft comes after its own research and the fit check, and `card-cache` after the experiment too, because a card whose pick conflicts with its sibling is wrong. `advances` and `pick` tell the coordinator what each item is for.
 - **Human.** The coordinator posts each verified draft with `ccu decide`.
@@ -78,7 +78,7 @@ Checks `ci` and `gone` rely on running at the worker's pushed head; at the defau
 
 - **Research then card.** Split any item that ends in a human decision. The research has no edge and runs at once.
 - **Added on the event.** Work that rests on an answer or a merge is added by the coordinator when it happens. Define its kind up front and name it in the brief.
-- **Measure to separate.** A research worker with no number that tells two options apart files an experiment and waits on it alone. Recommending whichever option happened to be measured is the commonest wrong pick a research drive makes.
+- **Measure to separate.** A research worker with no number that tells two options apart runs it with `ccu job --yield` when a command over existing code yields it. Otherwise its result names the missing number, and the coordinator adds the experiment and the research that follows it. Recommending whichever option happened to be measured is the commonest wrong pick a research drive makes.
 - **Result as artifact.** Ask for the artifact as the worker's whole result when a check must read it.
 - **Second lens.** Where a pick is costly to reverse, add a `review` item after it that tries to refute the evidence, beside the verifier that reads it as the human will.
 - **Fit check.** An item after a cluster of sibling results that tests them against each other and names what must change.
