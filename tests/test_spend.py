@@ -1273,17 +1273,16 @@ def test_stop_first_lane_preserves_one_actionable_raise_for_held_lanes_and_clean
     live_raises = list(story.state.live(Raise))
     assert len(live_raises) == 1
     new_raise = live_raises[0]
-    assert new_raise.id != old_raise.id and new_raise.lane != "lane-1"
+    assert new_raise.id != old_raise.id and new_raise.lane == "lane-2"
     assert not story.state[new_raise.lane].stopped
     assert "$3.00" in new_raise.doc["blocks"][0]["happened"]
     assert new_raise.doc["blocks"][1]["options"][0]["detail"] == "Raises to $2.00; runs still wait."
-    cleanup_task = next(t for t in story.state.live(Task) if t.needs.get("cleanup_for") == "lane-1")
-    assert not story.state[cleanup_task.lane].stopped
+    assert not any(t.needs.get("cleanup_for") == "lane-1" for t in story.state.live(Task))
     held_runs = [r for r in story.state.live(Run) if r.held is not None]
-    assert any(r.lane == "lane-2" for r in held_runs) and any(r.about == cleanup_task.id for r in held_runs)
+    assert [r.lane for r in held_runs] == ["lane-2"]
     assert dangling(story.state) == [] and stalled(story.state) == []
 
-    # Raising by $1 (to $2) leaves held runs waiting; raising by $5 starts lane 2 and cleanup runs.
+    # Raising by $1 (to $2) leaves held runs waiting; raising by $5 starts lane 2's held run.
     assert [e for e in story("decision.answered", new_raise.id, answer="Raise $1 today") if e.kind == "run.start"] == []
     assert all(story.state[r.id].held is not None for r in held_runs)
     story("decision.undone", new_raise.id)
@@ -1291,7 +1290,7 @@ def test_stop_first_lane_preserves_one_actionable_raise_for_held_lanes_and_clean
     started_ids = {e.data["run"] for e in started if e.kind == "run.start"}
     assert {r.id for r in held_runs} <= started_ids
 
-    # 2. Only lane 1 existed, stopped with cleanup on a live rank-2 lane -> exactly one Raise on cleanup lane.
+    # 2. Only lane 1 existed, stopped -> no cleanup run held, so no replacement Raise.
     solo = Story()
     solo("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
     lane(solo, 1)
@@ -1299,11 +1298,10 @@ def test_stop_first_lane_preserves_one_actionable_raise_for_held_lanes_and_clean
     solo_old = next(solo.state.live(Raise))
     solo("lane.stopped", "lane-1", why="cancelled")
     assert not solo.state[solo_old.id].open
-    solo_raises = list(solo.state.live(Raise))
-    assert len(solo_raises) == 1 and solo_raises[0].lane == "lane-main"
+    assert list(solo.state.live(Raise)) == []
     assert dangling(solo.state) == [] and stalled(solo.state) == []
 
-    # 3. Cleanup on a rank-1 live lane starts immediately while lane 2's already-held rank-2 run still gets one Raise.
+    # 3. Stopping lane 1 with rank-1 cleanup_owner does not wake lane-ops while lane 2's held run still gets one Raise.
     split = Story()
     split("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY)
     lane(split, 1)
@@ -1314,7 +1312,7 @@ def test_stop_first_lane_preserves_one_actionable_raise_for_held_lanes_and_clean
     split("run.ended", split.state["lane-2"].run, outcome="ok", dollars=0.0)
     assert split.state[split.state["lane-2"].run].held is not None
     stop_effs = split("lane.stopped", "lane-1", why="cancelled", owner="lane-ops")
-    assert any(e.kind == "run.start" and e.data["lane"] == "lane-ops" for e in stop_effs)
+    assert not any(e.kind == "run.start" and e.data["lane"] == "lane-ops" for e in stop_effs)
     split_raises = list(split.state.live(Raise))
     assert len(split_raises) == 1 and split_raises[0].lane == "lane-2"
     assert dangling(split.state) == [] and stalled(split.state) == []
