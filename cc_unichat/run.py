@@ -802,7 +802,7 @@ async def start_job(
 
 def guard_stopped(state: State, run: Run) -> None:
     now = get() if (get := CURRENT.get()) is not None else state
-    if why := reduce.stopped_msg(now.subjects, reduce.lane_of_run(now, run)):
+    if reduce.task_stopped(now, run) and (why := reduce.stopped_msg(now.subjects, reduce.lane_of_run(now, run))):
         raise RuntimeError(why)
 
 
