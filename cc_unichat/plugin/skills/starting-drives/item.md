@@ -82,7 +82,7 @@ ok: 5 items, first-generation width 4, worker limit 10
 $ ccu drive start lane-decision examples/decision.json
 {"seq": 12, "ask": "ask-12", "tasks": {"q-storage": "task-12.q-storage", "q-cache": "task-12.q-cache", "exp-cache": "task-12.exp-cache", "exp-cache-teardown": "task-12.exp-cache-teardown", "card-storage": "task-12.card-storage", "card-cache": "task-12.card-cache", "fit-state": "task-12.fit-state"}}
 $ ccu drive stop lane-decision "decision capture finished"
-{"seq": 13, "cleanup": "task-cleanup-lane-decision.lane-main"}
+{"seq": 13}
 ```
 
 - `ccu lane LANE --ledger LINE` or `--brief TEXT` makes the lane if ccu does not hold it, and starts nothing.
@@ -151,7 +151,7 @@ An item that rests on a human's answer is added once the card exists, with `"aft
 
 ## Stopping
 
-`ccu drive stop LANE WHY [--owner LANE]` stops the whole lane for good: `start`, `check` and `revise` are refused on it afterwards. Every open task closes as `stopped` and every open card is withdrawn. Teardown items whose owner had started still run. One cleanup task is filed on `lane-main`, or on `--owner`, for an operator to confirm nothing is left running. Stopping therefore suits an abandoned lane; to change course, revise.
+`ccu drive stop LANE WHY [--owner LANE]` stops the whole lane for good: `start`, `check` and `revise` are refused on it afterwards. Every open task closes as `stopped` and every open card is withdrawn. Teardown items whose owner had started still run. Stopping therefore suits an abandoned lane; to change course, revise.
 
 ## What `check` refuses
 

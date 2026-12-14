@@ -1417,8 +1417,6 @@ def stop_lane(state: State, event: Event) -> Result:
     lane = replace(lane, stopped=why, stopped_at=lane.stopped_at or event.at, cleanup_owner=eff_owner)
     lane = replace(lane, pending=(), held=(), asks=frozenset())
     updates: list[Subject] = [lane]
-    if eff_owner not in state.subjects:
-        updates.append(Lane(id=eff_owner, wait=OWNER, channel=model.dashboard(eff_owner)))
     effects, undo_decs, lease = [], [], Wait(deadline=event.at + CHECK_LEASE)
     for s in state.subjects.values():
         if not s.open:
@@ -1463,72 +1461,8 @@ def stop_lane(state: State, event: Event) -> Result:
         state = state.put(replace(dep, cleanup_owner=eff_owner))
         msg = f"Cleanup owner {lane_id} for stopped {dep.id} stopped; reassigned to {eff_owner}."
         effects.append(Effect("operator.tell", {"about": dep.id, "lane": dep.id, "text": msg}))
-    wake_owner = False
-    for cid, cwhy in [(lane_id, why), *((d.id, d.stopped) for d in deps_ln)]:
-        olds = sorted(
-            (t for t in state.live(Task) if t.needs.get("cleanup_for") == cid and t.lane != eff_owner),
-            key=lambda t: t.id,
-        )
-        for old in olds:
-            why_re = f"reassigned to {eff_owner}"
-            state, more = fence_task(state, event, old, close="stopped", why=why_re)
-            if isinstance(oa := state.subjects.get(f"ask-cleanup-{cid}.{old.lane}"), Ask) and oa.open:
-                state = state.put(replace(oa, wait=None, stopped=why_re))
-            state, sw = settle(state, old.lane, event)
-            effects += [*more, *sw]
-        tds = {
-            (t.ask, td)
-            for t in state.of(Task)
-            if t.lane == cid and not t.needs.get("dropped") and isinstance(td := t.needs.get("teardown"), str)
-        }
-        rem = sorted(
-            t.id
-            for t in state.of(Task)
-            if t.lane == cid
-            and (t.ask, t.needs.get("item")) in tds
-            and t.needs.get("node") == "work"
-            and not t.needs.get("dropped")
-            and not (
-                t.outcome in ("ok", "advised")
-                and all(
-                    state[c].outcome in ("ok", "advised") for c in t.needs.get("children") or () if c in state.subjects
-                )
-            )
-        )
-        tail = f" Remaining teardown: {', '.join(rem)}." if rem else ""
-        note = f"Verify cleanup and teardown for stopped {cid} ({cwhy}); external cloud resources are unverified.{tail}"
-        needs = {"cleanup_for": cid, "external_cloud": "unknown"} | ({"teardown": rem} if rem else {})
-        aid, tid = f"ask-cleanup-{cid}.{eff_owner}", f"task-cleanup-{cid}.{eff_owner}"
-        cur_ask, cur = state.subjects.get(aid), state.subjects.get(tid)
-        ask = cur_ask or Ask(id=aid, wait=OWNER, words=f"Verify cleanup for {cid}", source=aid, lane=eff_owner)
-        ask = replace(ask, wait=OWNER, stopped=None) if not ask.open else ask
-        live_cur = isinstance(cur, Task) and cur.open
-        merged = ({k: v for k, v in cur.needs.items() if k != "teardown"} | needs) if live_cur else needs
-        same = live_cur and isinstance(cur_ask, Ask) and cur_ask.open and cur.brief == note and cur.needs == merged
-        if not same:
-            fence = {"fence_seq": event.seq} if isinstance(cur, Task) and not cur.open else {}
-            task = (
-                replace(cur, brief=note, needs=merged)
-                if live_cur
-                else Task(
-                    id=tid,
-                    wait=OWNER,
-                    ask=aid,
-                    lane=eff_owner,
-                    rank=state[eff_owner].rank,
-                    role="operator",
-                    brief=note,
-                    needs=needs | fence,
-                )
-            )
-            state = deliver(state.put(ask, task), eff_owner, event, aid)
-            wake_owner = True
     state, sched = schedule(state, event)
-    effects += sched
-    if wake_owner:
-        state, woken = settle(state, eff_owner, event)
-        effects += woken
-    return state, effects
+    return state, [*effects, *sched]
 
 
 HANDLERS |= dict.fromkeys(

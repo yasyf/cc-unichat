@@ -410,9 +410,6 @@ class Daemon:
         if check:
             return drive.check_summary(self.state, ev_data["plan"])
         state = self.append(kind, subject, ev_data, None, None)
-        if kind == "lane.stopped":
-            ctask = next((t.id for t in state.live(Task) if t.needs.get("cleanup_for") == subject), None)
-            return {"seq": state.seq, "cleanup": ctask}
         if isinstance(op := state.subjects.get(f"ctx-op-{state.seq}"), context.Pending) and op.record:
             more = {"records": [{"id": i, "path": p} for i, p in op.records]} if len(op.records) > 1 else {}
             return {"seq": state.seq, "id": op.record, "path": op.path, **more}

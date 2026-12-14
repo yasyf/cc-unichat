@@ -428,7 +428,7 @@ def stop(task: str, why: str) -> None:
 @main.command("stop-lane")
 @click.argument("lane")
 @click.argument("why")
-@click.option("--owner", help="Live lane outside LANE to own the cleanup task (defaults to lane-main).")
+@click.option("--owner", help="Live lane outside LANE to own cleanup (defaults to lane-main).")
 def stop_lane(lane: str, why: str, owner: str | None) -> None:
     """Permanently stop the whole LANE (blocks all new work), cancel work, withdraw open cards, and assign cleanup."""
     send("lane.stopped", lane, why=why, **({"owner": owner} if owner is not None else {}))
