@@ -13,7 +13,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from . import hosts, reduce
-from .hosts import BOX, JOB, PROFILES, parse_json, seq
+from .hosts import BOX, JOB, PROFILES, parse_json, seq, text
 from .model import OWNER, Ask, Event, Lane, Run, State, Subject, Task, until
 
 SCHEMA = json.loads(files(__package__).joinpath("drive.schema.json").read_text())
@@ -36,10 +36,6 @@ class DriveError(ValueError):
     def __init__(self, issues: Sequence[tuple[str, str, str]]) -> None:
         self.issues = tuple(issues)
         super().__init__("drive preflight failed:\n" + "\n".join(f"- [{i}] ({c}): {m}" for i, c, m in self.issues))
-
-
-def text(v: Any) -> str | None:
-    return v.strip() if isinstance(v, str) and v.strip() else None
 
 
 @functools.cache
@@ -514,14 +510,12 @@ def plan_start(
 def check_summary(state: State, doc: Mapping[str, Any]) -> dict[str, Any]:
     lane, items, limits = state[doc["lane_id"]], doc.get("items", ()), doc.get("limits", {})
     n, w = len(items), sum(1 for sp in items if not sp.get("deps"))
-    base = Task(id="", wait=None, ask="", lane=lane.id, brief="", rank=lane.rank)
     repos = [sp["task"]["repo"] for sp in items if sp["task"]["role"] != JOB] or [None]
-    jrepos = [sp["task"]["repo"] for sp in items if sp["task"]["role"] == JOB or sp.get("checks")] or [None]
-    wcap = max(hosts.pool_cap(state, replace(base, repo=r), "agents") for r in repos)
-    jcap = max(hosts.pool_cap(state, replace(base, repo=r), "jobs") for r in jrepos)
-    eff, jeff = min(wcap, limits.get("workers", wcap)), min(jcap, limits.get("jobs", jcap))
-    line = f"ok: {n} item{'s' * (n != 1)}, first-generation width {w}, worker limit {eff}, job limit {jeff}"
-    return dict(ok=True, items=n, first_generation=w, worker_limit=eff, job_limit=jeff, text=line)
+    base = Task(id="", wait=None, ask="", lane=lane.id, brief="", rank=lane.rank)
+    cap = max(hosts.pool_cap(state, replace(base, repo=r), "agents") for r in repos)
+    eff = min(cap, limits["workers"]) if "workers" in limits else cap
+    line = f"ok: {n} item{'s' * (n != 1)}, first-generation width {w}, worker limit {eff}"
+    return dict(ok=True, items=n, first_generation=w, worker_limit=eff, text=line)
 
 
 def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, local: bool = True) -> dict[str, Any]:
