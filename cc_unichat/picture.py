@@ -254,16 +254,16 @@ async def drive(
     params: dict[str, Any] = {"format": "png"}
     if clip is not None:
         cw, ch = clip(dom)
-        cur = height
         for _ in range(4):
-            if (want := min(16384, ch)) <= cur:
+            if (want := min(16384, ch)) <= height:
                 break
             await devtools.call("Emulation.setDeviceMetricsOverride", metrics | {"height": want}, session)
-            cur = want
+            height = want
             await devtools.evaluate(SETTLE, session)
             dom = str(await devtools.evaluate("document.documentElement.outerHTML", session))
             cw, ch = clip(dom)
-        params |= {"clip": {"x": 0, "y": 0, "width": cw, "height": ch, "scale": 1}, "captureBeyondViewport": True}
+        box = {"x": 0, "y": 0, "width": cw, "height": ch, "scale": 1}
+        params |= {"clip": box, "captureBeyondViewport": cw > width or ch > height}
     shot = await devtools.call("Page.captureScreenshot", params, session)
     return dom, base64.b64decode(shot["data"])
 
