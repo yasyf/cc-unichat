@@ -10,7 +10,11 @@ Target Python 3.13+. Run `uv sync --extra dev` and `uv build`; CI runs `uv run p
 
 ## General Rules
 
-**Minimal changes.** Stay within scope; fix the issue, then stop.
+**Minimal changes.** Fix what a run showed, then stop. Start from what went wrong and where it was seen; every block in the diff should be something that defect needs. When you cannot say which run needs a block, leave it out and name it in your report as seen and not built. A brief or a review that lists further cases (a restart, a retry, a wrong input, a race) describes what its author thought of, not what happened: build the ones a run hit and say which you left. Stewardship, below, tidies and deletes in the lines you touch; it does not widen what the change fixes. Three changes from one day:
+
+- A lane was stopped and two reviews still started a few seconds later. The first candidate cancelled pending starts in the daemon, deduplicated releases, cleaned checkouts, settled claims and reconciled late receipts, with a test for each. What merged (#228) is a launch re-reading its lane's stop just before it starts a process. The other blocks answered sequences no run had produced.
+- A Cursor worker's check ran at the default head instead of the commit it pushed. The first candidate validated the agent's branch metadata, matched repositories and reported no push, several branches and ambiguous evidence as distinct errors. What merged (#232) asks the remote for the tip of the branch the agent names and fills the field other workers already fill; with nothing to read it stays empty and the check runs where it did before.
+- A local job whose child keeps its output pipe open could hang. No installed run had. The change built for it (#225) replaced a short read loop, introduced a truncation on Linux that needed more code and tests, and was closed. With no run to point at, the right size was a tally line.
 
 **Match surrounding code.** Follow the conventions of the file you're in, then the module.
 
@@ -24,7 +28,7 @@ Target Python 3.13+. Run `uv sync --extra dev` and `uv build`; CI runs `uv run p
 
 **Don't use external failures as an excuse to stop.** API quota, rate-limit, and outage errors rarely block the whole task; trace the catch sites and confirm a failure actually stops you before claiming it does.
 
-**Verify before asserting.** Don't report something as working, fixed, blocked, or impossible until you've checked — run it, read the output, reproduce the failure. "It should work" is not "it works."
+**Say what you observed.** Report something as working, fixed, blocked or impossible from what you saw, and say where you saw it: CI's result on the head you pushed, a log line, a row. For a code change in this repo that observation is CI on its pull request (ground rule 11), not a run of your own.
 
 **Reproduce before fixing.** When something breaks, isolate the smallest failing case before editing or re-running. Re-running the whole command while changing code between runs hides the root cause; narrow to the one failing call, payload, or test first.
 
@@ -36,7 +40,7 @@ Target Python 3.13+. Run `uv sync --extra dev` and `uv build`; CI runs `uv run p
 
 **Mechanical linting.** Running `ruff` is fine, and encouraged — the pre-commit hooks (prek: ruff + ty) also auto-format, fix import order, and print whole-project type warnings on every `git commit` (ty never blocks a commit); run `uvx prek install` once to activate them, or `uvx prek run --all-files` to clean everything up-front. Fix what needs human judgment and let the tooling own the mechanical churn. When reviewing code, don't flag mechanical lint violations (line length, whitespace, import order, trailing commas).
 
-**Testing.** The suite lives in `tests/` and CI grades it; never run it locally before CI has (ground rule 11). Test decisions, state transitions and failure modes with strict assertions, not wiring. The log is tested against a real SQLite file, never a mock.
+**Testing.** The suite lives in `tests/` and CI grades it (ground rule 11). A change carries the test that fails without it and passes with it, written as the sequence the run showed. A test per case a brief or reviewer listed, a repeat of the same test, or coverage of behaviour the change did not alter costs lines, slows CI and has to be rewritten the next time that function changes. The first head of the checkout change (#223) arrived with three tests whose names repeated its brief's list; the head that merged had a single test covering the two behaviours the change added. When you touch a test file, cut the tests that no longer fail without the code they name. Assert specific values on decisions and state transitions, not wiring. The log is tested against a real SQLite file, never a mock.
 
 **Writing docs.** When writing or revising docs, a README, a tutorial, a how-to, or reference, use the `writing-docs` skill (Diataxis modes, voice rules, and runnable code-sample rules) and run `slop-cop check <file> --lang=markdown` before you finish.
 
