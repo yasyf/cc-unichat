@@ -6,8 +6,8 @@
       "repo": "acme/payments",
       "criteria": [
         {
-          "text": "The test suite passes at the pushed head",
-          "check": "tests"
+          "text": "CI is green at the pushed head",
+          "check": "ci"
         },
         {
           "text": "No legacy_payments call remains in the package the brief names"
@@ -18,8 +18,8 @@
       ],
       "checks": [
         {
-          "id": "tests",
-          "command": "make test"
+          "id": "ci",
+          "command": "gh run watch --exit-status \"$(gh run list --commit \"$(git rev-parse HEAD)\" --limit 1 --json databaseId --jq '.[0].databaseId')\""
         }
       ],
       "verify": true
@@ -37,8 +37,8 @@
           "check": "gone"
         },
         {
-          "text": "The test suite passes at the pushed head",
-          "check": "tests"
+          "text": "CI is green at the pushed head",
+          "check": "ci"
         }
       ],
       "checks": [
@@ -47,8 +47,8 @@
           "command": "git grep -n 'legacy_payments'; test $? -eq 1"
         },
         {
-          "id": "tests",
-          "command": "make test"
+          "id": "ci",
+          "command": "gh run watch --exit-status \"$(gh run list --commit \"$(git rev-parse HEAD)\" --limit 1 --json databaseId --jq '.[0].databaseId')\""
         }
       ]
     }

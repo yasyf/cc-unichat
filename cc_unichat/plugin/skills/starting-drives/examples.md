@@ -63,16 +63,16 @@ $ ccu drive check drive-check-scratch examples/migration.json
 ok: 8 items, first-generation width 3, worker limit 10
 ```
 
-- **Deliverable.** No call to the old client remains and the test suite passes.
+- **Deliverable.** No call to the old client remains and CI is green.
 - **Scout.** A reader lists every call site, grouped by package, and which packages import another's new types.
-- **Kind `package-change`.** An `implement` worker pushes a branch and ends with its head sha. Check `tests` runs the suite on a box at that head. Verifier: the package the brief names has no old call left, and behavior is unchanged. The package differs per item and a kind's check is one command for all of them, so that criterion goes to the reviewer and the whole-repository search waits for the removal.
+- **Kind `package-change`.** An `implement` worker pushes a branch and ends with its head sha. Check `ci` waits for the repository's CI on that head and takes its result. Verifier: the package the brief names has no old call left, and behavior is unchanged. The package differs per item and a kind's check is one command for all of them, so that criterion goes to the reviewer and the whole-repository search waits for the removal.
 - **Kind `open-pr`.** A `rote` worker opens the pull request for one package's branch and reports it. An implement worker opens none, so each package has a `pr-` item after it.
-- **Kind `removal`.** Checks `gone` (a search for the old name finds nothing) and `tests`. No item uses it yet.
+- **Kind `removal`.** Checks `gone` (a search for the old name finds nothing) and `ci`. No item uses it yet.
 - **Items.** One per package, with one edge: `pkg-refunds` builds on `pkg-ledger`'s branch. One `pr-` item after each package.
 - **Human.** One approval per pull request, each arriving as its package passes.
 - **Brief.** The human's order, the migration note's path, and the removal: once the four pull requests merge, the coordinator adds a `removal` item based on main.
 
-Checks `tests` and `gone` use the default box and rely on running at the worker's pushed head; at the default branch they grade the wrong tree.
+Checks `ci` and `gone` rely on running at the worker's pushed head; at the default branch they grade the wrong tree.
 
 ## Patterns
 
