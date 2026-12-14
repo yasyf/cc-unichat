@@ -61,7 +61,7 @@ Settle what their brief, their rulings and the code already answer, note why wit
 A few actions leave the lane or cannot be taken back, so each has a condition:
 
 - **Posts** reach the owner the moment they are sent. Answer each of their messages in its thread, put later news at the channel root, and end a post that waits on them with a `{dec-N|what they pick}` line per open decision, which is how Slack marks it theirs.
-- **Landing.** Where a repo needs no approval, `ccu change PR --head SHA --ready` merges that head once it is green. Mark ready the head CI passed; otherwise `--hold` it with the reason.
+- **Landing.** Where a repo needs no approval, `ccu change PR --head SHA --ready` merges that head once it is green. Mark ready the head CI passed; otherwise `--hold` it with the reason. Never order a merge or auto-merge outside `ccu`.
 - **Holds** cover the one pull request or action they name until the holder lifts them. Leave that alone and keep everything else going. A hold whose worker has ended is yours to lift.
 - **High stakes.** A migration, a security-sensitive change or one that deletes or rewrites data the owner cannot get back gets a second reader of its diff before it reaches the owner; a second reader reads, it does not rerun.
 
