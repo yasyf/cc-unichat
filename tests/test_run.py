@@ -7313,3 +7313,72 @@ async def test_follow_parses_stream_once_per_tick_preserving_offset_partials_pro
     assert [e.get("event_id") for e in saved if e.get("event_id")] == ["e0", "e1", "e2", "e3", "e4", "e5", "e6"]
     # 1 header + 6 entry inspect_stream lines + 8 fresh cursor_settle inspect_stream lines (no duplicate seen pass).
     assert (parses, inspects) == (1 + 6 + 8, 2)
+
+
+async def test_explicit_kind_and_item_effort_applies_to_every_agent_role_and_omitted_keeps_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    (tmp_path / "config.toml").write_text("[remote]\n")
+    codex_find = PROFILES["role"]["find"] | {"model": "gpt-6.3-astra", "effort": "medium"}
+    monkeypatch.setitem(PROFILES["role"], "find", codex_find)
+    launched: dict[str, list[str]] = {}
+
+    async def fake_env(*args: Any, **kwargs: Any) -> dict[str, str]:
+        return {}
+
+    async def fake_checkouts(*args: Any, **kwargs: Any) -> list[Path]:
+        return []
+
+    async def fake_claim(step: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"type": "ccu.start", "host": "m-1", "workspace": "w-1", "step": step}
+
+    async def fake_noop(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        return 0, ""
+
+    def fake_detach(argv: list[str], stream: Path, *args: Any, **kwargs: Any) -> int:
+        launched[stream.stem] = argv
+        return 123
+
+    monkeypatch.setattr(run, "environment", fake_env)
+    monkeypatch.setattr(run, "checkouts", fake_checkouts)
+    monkeypatch.setattr(run, "claim_box", fake_claim)
+    monkeypatch.setattr(run, "keyed", fake_noop)
+    monkeypatch.setattr(run, "output", fake_noop)
+    monkeypatch.setattr(run, "remote", lambda *a: ["cc-remote", *a])
+    monkeypatch.setattr(run, "identities", lambda: ("true", {}))
+    monkeypatch.setattr(run, "detach", fake_detach)
+
+    story = Story()
+    story("budget.configured", BUDGET, **(DEFAULT | {"caps": 10}))
+    story("lane.configured", "lane-a", channel="C1")
+    effs = story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Verify effort propagation across agent roles",
+            "kinds": {"deep": {"worker": "research", "effort": "xhigh"}},
+            "items": [
+                {"id": "r_kind", "kind": "deep", "brief": "Deep research via kind"},
+                {"id": "r_default", "worker": "research", "brief": "Default research"},
+                {"id": "r_clear", "kind": "deep", "effort": None, "brief": "Cleared kind effort"},
+                {"id": "b_xhigh", "worker": "builder", "effort": "xhigh", "brief": "Remote xhigh builder"},
+                {"id": "c_xhigh", "worker": "find", "effort": "xhigh", "brief": "Codex xhigh find"},
+                {"id": "c_default", "worker": "find", "brief": "Codex default find"},
+            ],
+        },
+    )
+    starts = [e for e in effs if e.kind == "run.start"]
+    assert len(starts) == 6
+    by_item: dict[str, list[str]] = {}
+    for idx, eff in enumerate(starts):
+        item = story.state[eff.data["about"]].needs["item"]
+        kind, _, _ = await run.start(f"e-{idx}", eff, story.state)
+        assert kind == "run.started"
+        by_item[item] = launched[f"e-{idx}"]
+
+    for item, want in (("r_kind", "xhigh"), ("r_default", "medium"), ("r_clear", "medium"), ("b_xhigh", "xhigh")):
+        argv = by_item[item]
+        assert argv[argv.index("--effort") + 1] == want, (item, argv)
+    assert "model_reasoning_effort=xhigh" in codex_overrides(by_item["c_xhigh"])
+    assert "model_reasoning_effort=medium" in codex_overrides(by_item["c_default"])

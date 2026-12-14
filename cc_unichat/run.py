@@ -291,11 +291,12 @@ def command(
     project_rules: str = "",
     root: bool = True,
     fork: str | None = None,
+    effort: str | None = None,
 ) -> tuple[list[str], bytes]:
     from .cli import usage
 
     if fork is not None:
-        base = command("owner", None, local, model, project_rules, root=root)[0][:-1]
+        base = command("owner", None, local, model, project_rules, root=root, effort=effort)[0][:-1]
         return [*base, "-c", codex.gate(PROFILES["role"][role]["verbs"]), "--ephemeral", "fork", fork, "-"], b""
     session, profile = PROFILES["session"], PROFILES["role"][role]
     lead = system(role) if role in ROLES else f"{prefix()}\n\n{told(role)}"
@@ -303,16 +304,16 @@ def command(
     verbs = profile.get("verbs", ["problem", "tell"])
     lead = f"{lead}\n\n<usage>\n{usage() if role == 'owner' else usage(*verbs)}\n</usage>"
     rules = "\n\n".join([lead, *filter(None, (*(r.rules() for r in REPOS.values()), project_rules))])
+    effort = effort or profile["effort"]
     if codex.is_codex(picked := profile["model"]):
         inst = codex.instructions_file(p) if (p := profile.get("instructions")) else None
         mcp = [f"mcp_servers.{n}={codex.mcp_server(s)}" for n, s in profile.get("mcp", {}).items()]
         cfg = [*profile.get("codex_config", ()), *mcp]
-        return codex.argv(picked, profile["effort"], rules, resume=resume, instructions=inst, config=cfg), b""
+        return codex.argv(picked, effort, rules, resume=resume, instructions=inst, config=cfg), b""
     excluded = [str(Path.home() / ".claude" / "CLAUDE.md"), str(HOME / "checkouts/**")]
     extra = {"claudeMdExcludes": excluded} if local else {}
-    tools = [",".join(names) for names in (session["disallowed"], session["denied"]) if names]
-    denied = [arg for names in tools for arg in ("--disallowedTools", names)]
-    argv = ["claude", "-p", *session["args"], *denied, "--model", profile["model"], "--effort", profile["effort"]]
+    denied = [a for n in (session["disallowed"], session["denied"]) if n for a in ("--disallowedTools", ",".join(n))]
+    argv = ["claude", "-p", *session["args"], *denied, "--model", picked, "--effort", effort]
     argv += ["--strict-mcp-config"] if profile.get("strict_mcp", True) else []
     if (role != "owner" or root) and (advisor := (model if model and role == "owner" else profile.get("advisor"))):
         argv += ["--advisor", advisor]
@@ -815,9 +816,10 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     found: tuple[str, dict[str, Any]] | None = None
     try:
         sub = state.subjects.get(data["about"])
+        effort = (sub.effort if isinstance(sub, Task) else None) or profile["effort"]
         fresh = (node := sub.needs.get("node") if isinstance(sub, Task) else None) == "review"
         resuming = not fresh and profile.get("resume", True)
-        project_rules = await context.rules_for(bound.context) if bound and bound.context else ""
+        rules = await context.rules_for(bound.context) if bound and bound.context else ""
         if profile["host"] == CURSOR:
             if not head.get("agent_id"):
                 await remember_secrets()
@@ -841,8 +843,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                     anchor = unstarted[0] if unstarted else data["run"]
                     src = ask.source if isinstance(ask := state.subjects.get(task.ask), Ask) else ""
                     want = f"bc-{uuid.uuid5(uuid.NAMESPACE_URL, f'{src}:{anchor}')}"
-                    full = "\n\n".join(filter(None, (told(data["role"]), target.rules(), project_rules, text)))
-                    effort = task.effort or profile["effort"]
+                    full = "\n\n".join(filter(None, (told(data["role"]), target.rules(), rules, text)))
                     model = {"id": profile["model"], "params": [{"id": "reasoning_effort", "value": effort}]}
                     named, slug = target.config.get("cursor_env"), task.repo.strip().lower()
                     res = await client.agent(want) if unstarted else None
@@ -887,11 +888,10 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         notes = await context.notes_for(bound.context, bound.id) if cold else None
         body = prompt(state, data, resumed=events_only, changed=changed, notes=notes)
         picked, root = bound.model if bound else None, not (bound and bound.parent)
-        had_head = bool(head)
-        found = await kept(state, data["about"]) if sprite and not had_head and not fresh else None
+        found = await kept(state, data["about"]) if sprite and not head and not fresh else None
         resume = found["session"] if found and not found["step"] else resume
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
-        argv, lead = command(data["role"], resume, not sprite, picked, project_rules, root=root, fork=fork)
+        argv, lead = command(data["role"], resume, not sprite, picked, rules, root=root, fork=fork, effort=effort)
         want_trees = not sprite and profile.get("checkout") and not gate.exists()
         repo_name = sub.repo if isinstance(sub, Task) else None
         wrun = hosts.latest_run(state, w) if isinstance(sub, Task) and fresh and (w := sub.needs.get("work")) else None
@@ -904,7 +904,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         elif found:
             head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
             head["step"] = found["step"] or step
-        elif not had_head:
+        elif not head:
             head = await claim_box(step)
             guard_stopped(state, cur)
         if not gate.exists():
