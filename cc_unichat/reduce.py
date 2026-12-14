@@ -443,18 +443,19 @@ def live_by(state: State) -> tuple[dict[str, list[Subject]], set[str]]:
 
 
 def task_stopped(state: State, run: Run) -> bool:
-    return (
-        (isinstance(about := state.subjects.get(run.about), Task) and not about.open)
-        or run_fenced(state, run)
-        or lane_stopped(state, lane_of_run(state, run))
-    )
+    about = state.subjects.get(run.about)
+    if (isinstance(about, Task) and not about.open) or run_fenced(state, run):
+        return True
+    if not lane_stopped(state, lane_of_run(state, run)):
+        return False
+    return not (isinstance(about, Task) and (about.ask, about.needs.get("item")) in hosts.teardowns(state, about.lane))
 
 
 def stopped_outcome(state: State, run: Run) -> dict[str, str]:
     if isinstance(task := state.subjects.get(run.about), Task) and not task.open and task.outcome == "stopped":
         return {"outcome": "stopped", "result": f"stopped: {task.why}"}
-    if isinstance(ln := state.subjects.get(lane_of_run(state, run) or ""), Lane) and ln.stopped is not None:
-        return {"outcome": "stopped", "result": f"stopped: {ln.stopped}"}
+    if task_stopped(state, run) and isinstance(ln := state.subjects.get(lane_of_run(state, run) or ""), Lane):
+        return {"outcome": "stopped", "result": f"stopped: {ln.stopped}"} if ln.stopped is not None else {}
     return {}
 
 
@@ -884,22 +885,15 @@ def started(state: State, event: Event) -> Result:
     if not run.open and (run.stream is not None or data.get("stream") is None):
         return state, []
     lid = lane_of_run(state, run)
-    ls = lane_stopped(state, lid)
     fresh, stopped = run.stream is None and data.get("stream") is not None, not run.open or task_stopped(state, run)
+    ls = stopped and lane_stopped(state, lid)
     ws = ["workspace"] * (run.open or ls)
     kept = {k: data[k] for k in ("host", "attach", "model", "stream", *ws) if k in data}
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open or ls else None
     state, rel = (state, []) if run.open or ls or not holds(run) else release(state, event, run.id, data["stream"])
     lapses, fin = (max(run.lapses, 1), None if not run.open else run.finished) if ls else (run.lapses, run.finished)
-    run = replace(
-        run,
-        **kept,
-        pid=data.get("pid"),
-        wait=lease,
-        lapses=lapses,
-        finished=fin,
-        read=max(run.read, data.get("read", 0)),
-    )
+    run = replace(run, **kept, pid=data.get("pid"), wait=lease, lapses=lapses, finished=fin)
+    run = replace(run, read=max(run.read, data.get("read", 0)))
     stop = [Effect("run.stop", {"run": run.id}), *([] if ls or host(run) == CURSOR else rel)]
     state = state.put(run)
     if ls:
@@ -1417,19 +1411,20 @@ def stop_lane(state: State, event: Event) -> Result:
     lane = replace(lane, stopped=why, stopped_at=lane.stopped_at or event.at, cleanup_owner=eff_owner)
     lane = replace(lane, pending=(), held=(), asks=frozenset())
     updates: list[Subject] = [lane]
-    effects, undo_decs, lease = [], [], Wait(deadline=event.at + CHECK_LEASE)
+    effects, undo_decs, lease, tds = [], [], Wait(deadline=event.at + CHECK_LEASE), hosts.teardowns(state, lane_id)
+    keep = {t.id for t in state.live(Task) if t.lane == lane_id and (t.ask, t.needs.get("item")) in tds}
     for s in state.subjects.values():
         if not s.open:
             continue
         match s:
-            case Task(lane=ln) if ln == lane_id:
+            case Task(lane=ln) if ln == lane_id and s.id not in keep:
                 updates.append(replace(s, wait=None, outcome="stopped", why=why))
             case Ask(lane=ln) if ln == lane_id:
                 updates.append(replace(s, wait=None, front=None, stopped=why))
             case model.Undo(decision=did) if isinstance(d := state.subjects.get(did), Decision) and d.lane == lane_id:
                 updates.append(replace(s, wait=None))
                 undo_decs.append(did)
-            case Run() if lane_of_run(state, s) == lane_id:
+            case Run() if lane_of_run(state, s) == lane_id and s.about not in keep:
                 if s.role == "judge" or (s.held is not None and s.stream is None):
                     updates.append(
                         replace(s, wait=None, held=None, outcome="stopped", result=f"stopped: {why}", finished=event.at)

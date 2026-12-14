@@ -894,10 +894,82 @@ async def test_drive_stop_reply_reports_unfinished_teardown_item_ids_only(
             assert json.loads(res.output) == {"seq": d.state.seq, "unfinished_teardown": ["td_check", "td_open"]}
             assert d.state["lane-ops"].run is None
             assert not any(t.lane == "lane-ops" for t in d.state.of(Task))
-            assert not any(e.kind in ("run.start", "publish", "operator.tell") for _, e in d.log.pending())
+            assert d.state[st["tasks"]["td_open"]].open and d.state[f"{st['tasks']['td_check']}.check.gone"].open
+            assert any(r.about == st["tasks"]["td_open"] for r in d.state.live(Run))
+            assert not any(e.kind in ("publish", "operator.tell") for _, e in d.log.pending())
 
             empty = await asyncio.to_thread(runner.invoke, cli.main, ["drive", "stop", "lane-empty", "done"], env={})
             assert empty.exit_code == 0, empty.output
             assert json.loads(empty.output) == {"seq": d.state.seq, "unfinished_teardown": []}
+    finally:
+        await _close(d)
+
+
+async def test_stop_lane_runs_only_started_owner_teardown_and_closes_unstarted_owner_teardown(
+    tmp_path: Path,
+) -> None:
+    started: list[str] = []
+
+    async def spy_start(id: str, effect: Effect, state: State) -> Outcome | None:
+        run.guard_stopped(state, state[effect.data["run"]])
+        started.append(effect.data["about"])
+        return None
+
+    db = tmp_path / "td_stop.db"
+    d = Daemon(Log(db), _noop_executors(**{"run.start": spy_start}), now=lambda: 700.0)
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 10, "job_caps": 10})
+        d.submit("lane.configured", "lane-drive", {"channel": "C1"})
+        defn = {
+            "deliverable": "Drive-proof-10 teardown on stop",
+            "items": [
+                {"id": "exp", "worker": "builder", "brief": "Launch box", "teardown": "exp-teardown"},
+                {"id": "exp-teardown", "worker": "builder", "brief": "Delete exp box"},
+                {
+                    "id": "exp-late",
+                    "worker": "builder",
+                    "brief": "Later launch",
+                    "after": ["exp"],
+                    "teardown": "exp-late-teardown",
+                },
+                {"id": "exp-late-teardown", "worker": "builder", "brief": "Delete late box"},
+            ],
+        }
+        st = d.answer({"kind": "drive.started", "subject": "lane-drive", "data": {"drive": defn}})
+        while active := [t for t in d.running if not t.done()]:
+            await asyncio.gather(*active)
+        exp_id, td_id = st["tasks"]["exp"], st["tasks"]["exp-teardown"]
+        late_id, late_td_id = st["tasks"]["exp-late"], st["tasks"]["exp-late-teardown"]
+        exp_run = next(r.id for r in d.state.live(Run) if r.about == exp_id)
+        d.submit(
+            "run.started",
+            exp_run,
+            {"host": "bx_exp", "workspace": "w-exp", "stream": "/s/exp.jsonl", "pid": 1},
+        )
+        started.clear()
+
+        reply = d.answer({"kind": "lane.stopped", "subject": "lane-drive", "data": {"why": "operator halted drive"}})
+        while active := [t for t in d.running if not t.done()]:
+            await asyncio.gather(*active)
+
+        assert reply == {"seq": d.state.seq, "unfinished_teardown": ["exp-teardown"]}
+        assert started == [td_id]
+        assert not d.state[exp_id].open and d.state[exp_id].outcome == "stopped"
+        assert not d.state[late_id].open and d.state[late_id].outcome == "stopped"
+        assert not d.state[late_td_id].open and d.state[late_td_id].outcome == "stopped"
+        assert d.state[td_id].open
+        td_run = next(r.id for r in d.state.live(Run) if r.about == td_id)
+        assert reduce.stopped_outcome(d.state, d.state[td_run]) == {}
+
+        d.submit("run.started", td_run, {"host": "bx_td", "workspace": "w-td", "stream": "/s/td.jsonl", "pid": 2})
+        assert d.state[td_run].open and d.state[td_run].lapses == 0 and d.live_run(td_run)
+        assert any(e.kind == "run.follow" and e.data["run"] == td_run for _, e in d.log.pending())
+        assert not any(e.kind == "run.stop" and e.data["run"] == td_run for _, e in d.log.pending())
+        assert MAIN not in d.state.subjects
+        d.submit("run.ended", td_run, {"outcome": "ok", "result": "cleaned up"})
+        assert not d.state[td_id].open and d.state[td_id].outcome == "ok"
+        assert d.state[td_run].outcome == "ok" and d.state.defects == {}
+        assert dangling(d.state) == [] and stalled(d.state) == []
+        assert Log(db).replay(rebuild=True) == d.state
     finally:
         await _close(d)

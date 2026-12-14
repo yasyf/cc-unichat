@@ -160,10 +160,18 @@ def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]
     return (-gens.get(task.id, 0), -task.priority, seq(task.id), task.needs.get("order", 0))
 
 
+def teardowns(state: State, lane_id: str) -> set[tuple[str, str]]:
+    works = [t for t in state.of(Task) if t.lane == lane_id and t.needs.get("node") == "work"]
+    ran = {r.about for r in state.of(Run) if r.role != "judge" and (r.started is not None or r.stream)}
+    return {(t.ask, d) for t in works if t.id in ran and not t.needs.get("dropped") and (d := t.needs.get("teardown"))}
+
+
 def queued(state: State) -> list[Task]:
     busy = {r.about for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)}
     stopped, gens = {ln.id for ln in state.of(Lane) if ln.stopped is not None}, generations(state)
-    waiting = [t for t in state.live(Task) if t.id not in busy and t.lane not in stopped and runnable(state, t)]
+    tds = {k for lid in stopped for k in teardowns(state, lid)}
+    live = [t for t in state.live(Task) if t.lane not in stopped or (t.ask, t.needs.get("item")) in tds]
+    waiting = [t for t in live if t.id not in busy and runnable(state, t)]
     return sorted(waiting, key=lambda t: (t.rank, t.lane == META, *task_order(gens, t), t.id))
 
 

@@ -729,7 +729,7 @@ def reply(state: State, ask_id: str) -> dict[str, Any]:
 
 
 def unfinished_teardown(state: State, lane_id: str) -> list[str]:
+    tds, ok = hosts.teardowns(state, lane_id), ("ok", "advised")
     works = [t for t in state.of(Task) if t.lane == lane_id and t.needs.get("node") == "work"]
-    tds = {(t.ask, t.needs.get("teardown")) for t in works if not t.needs.get("dropped")}
-    unfinished = [t for t in works if any(state[i].outcome not in ("ok", "advised") for i in (t.id, *work_kids(t)))]
+    unfinished = [t for t in works if any(state[i].outcome not in ok for i in (t.id, *work_kids(t)))]
     return sorted({t.needs["item"] for t in unfinished if (t.ask, t.needs["item"]) in tds})
