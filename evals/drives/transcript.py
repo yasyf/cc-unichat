@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any
 
 from cc_unichat import hosts
 from cc_unichat.model import Decision, Event, State
+from evals.drives.grade import load_cases
 
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 SENSITIVE_ENV_KEY_RE = re.compile(r"(?i)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|COOKIE)")
@@ -80,7 +82,23 @@ SECRET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         "[REDACTED]",
     ),
 )
-BLIND_STRIP_EVENT_KEYS = frozenset({"model", "tokens", "dollars", "session"})
+BLIND_DROP_KEYS = frozenset({"model", "tokens", "dollars", "session", "spent", "usage", "cli_diagnostics"})
+BLIND_RECORD_KEYS = (
+    "schema_version",
+    "trial_id",
+    "case_id",
+    "order_id",
+    "repeat",
+    "status",
+    "error",
+    "unknown_usage",
+    "drain_exhausted",
+    "timing",
+    "wakes",
+    "commands",
+    "cards",
+    "events",
+)
 MAX_EXCERPT_CHARS = 4000
 MAX_CLI_TEXT_CHARS = 65536
 
@@ -126,36 +144,42 @@ def scrub_model_identity(text: str, extra_terms: Sequence[str] = ()) -> str:
     return out
 
 
-def sanitize_data(
-    value: Any,
-    *,
-    extra_secrets: Sequence[str] = (),
-    blind: bool = False,
-    extra_model_terms: Sequence[str] = (),
-) -> Any:
-    """Recursively redact secrets (and optionally model identity) into JSON-safe values."""
+def sanitize_data(value: Any, *, extra_secrets: Sequence[str] = ()) -> Any:
+    """Recursively redact secrets into JSON-safe values."""
     if isinstance(value, str):
-        clean = redact_secrets(value, extra_secrets)
-        return scrub_model_identity(clean, extra_model_terms) if blind else clean
+        return redact_secrets(value, extra_secrets)
     if value is None or isinstance(value, bool | int | float):
         return value
     if isinstance(value, Mapping):
-        return {
-            str(k): sanitize_data(v, extra_secrets=extra_secrets, blind=blind, extra_model_terms=extra_model_terms)
-            for k, v in value.items()
-        }
+        return {str(k): sanitize_data(v, extra_secrets=extra_secrets) for k, v in value.items()}
     if isinstance(value, list | tuple):
-        return [
-            sanitize_data(x, extra_secrets=extra_secrets, blind=blind, extra_model_terms=extra_model_terms)
-            for x in value
-        ]
+        return [sanitize_data(x, extra_secrets=extra_secrets) for x in value]
     if isinstance(value, set | frozenset):
-        return [
-            sanitize_data(x, extra_secrets=extra_secrets, blind=blind, extra_model_terms=extra_model_terms)
-            for x in sorted(value, key=str)
-        ]
-    clean = redact_secrets(str(value), extra_secrets)
-    return scrub_model_identity(clean, extra_model_terms) if blind else clean
+        return [sanitize_data(x, extra_secrets=extra_secrets) for x in sorted(value, key=str)]
+    return redact_secrets(str(value), extra_secrets)
+
+
+def blind(value: Any, terms: Sequence[str]) -> Any:
+    """Drop usage and CLI output at every depth and scrub identity from every key and string."""
+    if isinstance(value, str):
+        return scrub_model_identity(value, terms)
+    if isinstance(value, Mapping):
+        return {scrub_model_identity(k, terms): blind(v, terms) for k, v in value.items() if k not in BLIND_DROP_KEYS}
+    if isinstance(value, list):
+        return [blind(x, terms) for x in value]
+    return value
+
+
+def blind_transcript(record: Mapping[str, Any], case: Mapping[str, Any]) -> dict[str, Any]:
+    """Project a private trial record onto the reader's transcript, with no arm, model, CLI or usage."""
+    terms = tuple(t for t in (record["arm"], record["model"], record["cli"]) if t)
+    head = {
+        "case_title": str(case.get("title") or ""),
+        "lane": str(case["lane"]),
+        "deliverable": str(case.get("deliverable") or ""),
+        "initial_brief": str(case.get("initial_brief") or ""),
+    }
+    return blind({k: record[k] for k in BLIND_RECORD_KEYS} | head, terms)
 
 
 def safe_excerpt(raw: bytes | str | None, *, limit: int = MAX_EXCERPT_CHARS, extra_secrets: Sequence[str] = ()) -> str:
@@ -266,34 +290,20 @@ def extract_cards(state: State, events: Sequence[Event]) -> list[dict[str, Any]]
     return cards
 
 
-def serialize_events(
-    events: Sequence[Event],
-    *,
-    extra_secrets: Sequence[str] = (),
-    blind: bool = False,
-    extra_model_terms: Sequence[str] = (),
-) -> list[dict[str, Any]]:
-    """Serialize full daemon event log, stripping model/cost fields when blinded."""
-    rows: list[dict[str, Any]] = []
-    for ev in events:
-        data: Any = dict(ev.data) if isinstance(ev.data, Mapping) else ev.data
-        if blind and ev.kind in ("run.ended", "run.usage") and isinstance(data, dict):
-            data = {k: v for k, v in data.items() if k not in BLIND_STRIP_EVENT_KEYS}
-        rows.append(
-            {
-                "seq": ev.seq,
-                "at": ev.at,
-                "kind": ev.kind,
-                "subject": ev.subject,
-                "data": sanitize_data(
-                    data,
-                    extra_secrets=extra_secrets,
-                    blind=blind,
-                    extra_model_terms=extra_model_terms,
-                ),
-            }
-        )
-    return rows
+def serialize_events(events: Sequence[Event], *, extra_secrets: Sequence[str] = ()) -> list[dict[str, Any]]:
+    """Serialize the full daemon event log with secrets redacted."""
+    return [
+        {
+            "seq": ev.seq,
+            "at": ev.at,
+            "kind": ev.kind,
+            "subject": ev.subject,
+            "data": sanitize_data(
+                dict(ev.data) if isinstance(ev.data, Mapping) else ev.data, extra_secrets=extra_secrets
+            ),
+        }
+        for ev in events
+    ]
 
 
 def _extract_cli_refusal(stderr: str, exit_code: int) -> str | None:
@@ -342,10 +352,6 @@ class TrialRecorder:
         self.transcript_path: Path | None = None
         self.trial_record_path: Path | None = None
         self.daemon_db_path: Path | None = None
-
-    @property
-    def _model_terms(self) -> tuple[str, ...]:
-        return tuple(t for t in (self._arm_name, self._arm_model, self._arm_cli) if t)
 
     def add_secrets(self, values: Sequence[str]) -> None:
         self._extra_secrets.update(v for v in values if v and len(v) >= 6)
@@ -551,7 +557,6 @@ class TrialRecorder:
         finished_wall = time.time()
         total_wall = round(time.monotonic() - self._started_mono, 3)
         sec = tuple(sorted(self._extra_secrets, key=len, reverse=True))
-        mterms = self._model_terms
 
         if db_path.is_file():
             self.daemon_db_path = copy_private_db(db_path, self.trial_dir / "daemon.db")
@@ -561,7 +566,6 @@ class TrialRecorder:
 
         err_info = {"type": type(error).__name__, "message": str(error)} if error is not None else None
 
-        blind_wakes: list[dict[str, Any]] = []
         private_wakes: list[dict[str, Any]] = []
         timing_wakes: list[dict[str, Any]] = []
         for w in self._wakes:
@@ -581,13 +585,10 @@ class TrialRecorder:
                 "wall_seconds": w["wall_seconds"],
                 "coordinator_turn": turn,
             }
-            blind_wakes.append(sanitize_data(base_w, extra_secrets=sec, blind=True, extra_model_terms=mterms))
             priv_turn = (
                 {**turn, "usage": w["_private_usage"]} if turn is not None and w["_private_usage"] is not None else turn
             )
-            private_wakes.append(
-                sanitize_data({**base_w, "coordinator_turn": priv_turn}, extra_secrets=sec, blind=False)
-            )
+            private_wakes.append(sanitize_data({**base_w, "coordinator_turn": priv_turn}, extra_secrets=sec))
             timing_wakes.append(
                 {
                     "wake_index": w["wake_index"],
@@ -607,32 +608,10 @@ class TrialRecorder:
             "wakes": timing_wakes,
         }
 
-        blind_transcript = {
-            "schema_version": 1,
-            "trial_id": self.trial_id,
-            "case_id": str(self._case["id"]),
-            "case_title": str(self._case.get("title") or ""),
-            "order_id": self._order_id,
-            "repeat": self._repeat,
-            "lane": str(self._case["lane"]),
-            "deliverable": str(self._case.get("deliverable") or ""),
-            "initial_brief": str(self._case.get("initial_brief") or ""),
-            "status": status,
-            "error": sanitize_data(err_info, extra_secrets=sec, blind=True, extra_model_terms=mterms),
-            "unknown_usage": unknown_usage,
-            "drain_exhausted": drain_exhausted,
-            "timing": timing,
-            "wakes": blind_wakes,
-            "commands": sanitize_data(ordered_cmds, extra_secrets=sec, blind=True, extra_model_terms=mterms),
-            "cards": sanitize_data(raw_cards, extra_secrets=sec, blind=True, extra_model_terms=mterms),
-            "events": serialize_events(events, extra_secrets=sec, blind=True, extra_model_terms=mterms),
-        }
-        self.transcript_path = write_private_json(self.trial_dir / "transcript.json", blind_transcript)
-
         private_record = {
             "schema_version": 1,
             "trial_id": self.trial_id,
-            "transcript_path": str(self.transcript_path),
+            "transcript_path": str(self.trial_dir / "transcript.json"),
             "daemon_db_path": str(self.daemon_db_path) if self.daemon_db_path else None,
             "stream_paths": stream_paths,
             "case_id": str(self._case["id"]),
@@ -643,7 +622,7 @@ class TrialRecorder:
             "model": self._arm_model,
             "effort": self._arm_effort,
             "status": status,
-            "error": sanitize_data(err_info, extra_secrets=sec, blind=False),
+            "error": sanitize_data(err_info, extra_secrets=sec),
             "unknown_usage": unknown_usage,
             "drain_exhausted": drain_exhausted,
             "timing": timing,
@@ -656,10 +635,13 @@ class TrialRecorder:
                 "events": len(events),
             },
             "wakes": private_wakes,
-            "commands": sanitize_data(ordered_cmds, extra_secrets=sec, blind=False),
-            "cards": sanitize_data(raw_cards, extra_secrets=sec, blind=False),
-            "events": serialize_events(events, extra_secrets=sec, blind=False),
+            "commands": sanitize_data(ordered_cmds, extra_secrets=sec),
+            "cards": sanitize_data(raw_cards, extra_secrets=sec),
+            "events": serialize_events(events, extra_secrets=sec),
         }
+        self.transcript_path = write_private_json(
+            self.trial_dir / "transcript.json", blind_transcript(private_record, self._case)
+        )
         self.trial_record_path = write_private_json(self.trial_dir / "trial.json", private_record)
         return self.transcript_path
 
@@ -732,7 +714,21 @@ def _ccu_wrap(cmd_log: Path, argv: Sequence[str]) -> int:
     return proc.returncode
 
 
+def blind_copy(trial_json: Path, into: Path) -> Path:
+    """Write a reader's transcript of TRIAL_JSON under INTO at a path that names nothing about the trial."""
+    record = json.loads(trial_json.read_text(encoding="utf-8"))
+    case = load_cases([record["case_id"]])[0]
+    out = Path(tempfile.mkdtemp(prefix="blind.", dir=ensure_private_dir(into))) / "transcript.json"
+    return write_private_json(out, blind_transcript(record, case))
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "_ccu_wrap":
         raise SystemExit(_ccu_wrap(Path(sys.argv[2]), sys.argv[3:]))
-    raise SystemExit("usage: python -m evals.drives.transcript _ccu_wrap <cmd_log> [ccu args...]")
+    if len(sys.argv) == 4 and sys.argv[1] == "blind":
+        print(blind_copy(Path(sys.argv[2]), Path(sys.argv[3])))
+        raise SystemExit(0)
+    raise SystemExit(
+        "usage: python -m evals.drives.transcript _ccu_wrap <cmd_log> [ccu args...]\n"
+        "       python -m evals.drives.transcript blind <trial.json> <into-dir>"
+    )

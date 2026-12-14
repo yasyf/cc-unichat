@@ -24,6 +24,7 @@ from evals.drives.pilot import (
     run_pilot,
     run_trial,
 )
+from evals.drives.transcript import blind_copy
 
 MODEL_LEAK_TOKENS = (
     "astra",
@@ -439,11 +440,13 @@ def test_live_cli_socket_transcript_blinds_identity_scores_secrets_and_captures_
     assert tr["cards"][0]["doc"]["title"] == "Temp card"
     assert tr["cards"][0]["closed"] is not None
 
-    # Safe CLI diagnostics and timing are captured.
+    # Safe CLI diagnostics stay in the private record; the reader's transcript gets timing only.
     w1_turn = tr["wakes"][0]["coordinator_turn"]
     assert w1_turn["outcome"] == "ok" and w1_turn["exit_code"] == 0
-    assert "[REDACTED]" in w1_turn["cli_diagnostics"]["stderr_excerpt"]
-    assert w1_turn["cli_diagnostics"]["stderr_bytes"] > 0
+    assert "cli_diagnostics" not in w1_turn
+    w1_diag = json.loads(priv_text)["wakes"][0]["coordinator_turn"]["cli_diagnostics"]
+    assert "[REDACTED]" in w1_diag["stderr_excerpt"]
+    assert w1_diag["stderr_bytes"] > 0
     assert tr["timing"]["wall_seconds"] >= 0.0
 
 
@@ -497,9 +500,12 @@ def test_failure_retention_on_abnormal_cli_exit_unknown_usage_timeout_and_interr
     assert len(tr_fail["cards"]) == 1 and tr_fail["cards"][0]["doc"]["title"] == "Pre-crash card"
     turn_fail = tr_fail["wakes"][0]["coordinator_turn"]
     assert turn_fail["outcome"] == "failed" and turn_fail["exit_code"] == 1 and turn_fail["unknown_usage"] is True
-    assert "auth failure" in turn_fail["cli_diagnostics"]["stderr_excerpt"]
+    diag_fail = json.loads((tp_fail.parent / "trial.json").read_text(encoding="utf-8"))["wakes"][0]["coordinator_turn"][
+        "cli_diagnostics"
+    ]
+    assert "auth failure" in diag_fail["stderr_excerpt"]
     assert "sk-secret-fail-123456" not in tp_fail.read_text(encoding="utf-8")
-    assert "fatal cli output" in turn_fail["cli_diagnostics"]["stdout_tail"]
+    assert "fatal cli output" in diag_fail["stdout_tail"]
 
     # (b) Subprocess timeout preserves partial diagnostics and stops fail-closed with unknown_usage.
     timeout_script = "#!/bin/sh\necho 'partial stderr before timeout' >&2\necho 'partial stdout'\nsleep 5\n"
@@ -524,7 +530,8 @@ def test_failure_retention_on_abnormal_cli_exit_unknown_usage_timeout_and_interr
     assert g_to.unknown_usage is True and g_to.transcript_path is not None
     tr_to = json.loads(Path(g_to.transcript_path).read_text(encoding="utf-8"))
     assert tr_to["status"] == "unknown_usage"
-    diag_to = tr_to["wakes"][0]["coordinator_turn"]["cli_diagnostics"]
+    priv_to = json.loads((Path(g_to.transcript_path).parent / "trial.json").read_text(encoding="utf-8"))
+    diag_to = priv_to["wakes"][0]["coordinator_turn"]["cli_diagnostics"]
     assert diag_to["timed_out"] is True and diag_to["timeout_seconds"] == pytest.approx(0.3)
     assert "partial stderr before timeout" in diag_to["stderr_excerpt"]
 
@@ -594,3 +601,53 @@ def test_failure_retention_on_abnormal_cli_exit_unknown_usage_timeout_and_interr
     tr_cap = json.loads(tp_cap.read_text(encoding="utf-8"))
     assert tr_cap["status"] == "error" and tr_cap["error"]["type"] == "BudgetCeilingError"
     assert len(tr_cap["commands"]) >= 2 and len(tr_cap["events"]) > 0
+
+
+def test_blind_copy_drops_usage_and_cli_output_at_every_depth_and_names_nothing(tmp_path: Path) -> None:
+    usage = {"gpt-6.3-astra/input": 10, "gpt-6.3-astra/output": 5}
+    run_ended = {"kind": "run.ended", "data": {"result": "done", "tokens": usage, "model": "gpt-6.3-astra"}}
+    record = {
+        "schema_version": 1,
+        "trial_id": "trial-x",
+        "case_id": "shared-ruling",
+        "order_id": "order-a",
+        "repeat": 1,
+        "arm": "astra-high",
+        "cli": "codex",
+        "model": "gpt-6.3-astra",
+        "effort": "high",
+        "status": "ok",
+        "error": None,
+        "unknown_usage": False,
+        "drain_exhausted": False,
+        "timing": {"wall_seconds": 1.0, "wakes": []},
+        "wakes": [
+            {
+                "wake_index": 1,
+                "coordinator_turn": {
+                    "result": "Astra queued the probes",
+                    "cli_diagnostics": {"stderr_excerpt": "YOLO mode is enabled. tools.exclude is deprecated"},
+                    "usage": {"tokens": usage, "dollars": 0.5, "session": "s-1"},
+                },
+            }
+        ],
+        "commands": [{"index": 160, "kind": "task", "response": {"events": [run_ended]}}],
+        "cards": [],
+        "events": [{"seq": 1, "kind": "run.alive", "data": {"tokens": usage, "progress": "p"}}, run_ended],
+        "counts": {},
+    }
+    trial_json = tmp_path / "matrix-astra-high" / "trial.json"
+    trial_json.parent.mkdir()
+    trial_json.write_text(json.dumps(record), encoding="utf-8")
+
+    tp = blind_copy(trial_json, tmp_path / "readers")
+    text = tp.read_text(encoding="utf-8")
+    tr = json.loads(text)
+
+    assert tp.parent.parent == tmp_path / "readers" and tp.parent.name.startswith("blind.")
+    assert not (_all_keys(tr) & MODEL_KEYS) and "cli_diagnostics" not in text and "usage" not in _all_keys(tr)
+    for tok in ("astra", "gpt-6.3", "codex", "yolo", "tools.exclude"):
+        assert tok not in text.lower(), tok
+    assert tr["commands"][0]["response"]["events"][0]["data"] == {"result": "done"}
+    assert tr["wakes"][0]["coordinator_turn"]["result"] == "[redacted] queued the probes"
+    assert tr["lane"] == _case("shared-ruling")["lane"]
