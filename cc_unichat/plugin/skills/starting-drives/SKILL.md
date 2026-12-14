@@ -76,6 +76,7 @@ ccu lane LANE --brief "<the human's words, the deliverable, the source paths>"
 ccu drive check LANE definition.json    # dry run; changes nothing
 ccu drive start LANE definition.json    # compiles and dispatches the first generation
 ccu show ASK --list                     # every item's task, checks and review
+ccu log --after SEQ --limit 500         # every event since the start's seq; 50 without --limit
 ccu steer LANE "<the human's new words>"
 ccu drive revise LANE change.json       # only what changes; applied at once
 ccu drive stop LANE "<why>"             # permanent for the lane
@@ -85,7 +86,7 @@ ccu drive stop LANE "<why>"             # permanent for the lane
 
 Look once after starting. The graph shows every scouted item. Running workers equal the limit unless nothing more is ready. The first finished item shows its checks run and its review started. Where one of these is missing, revise the definition, since a steer to the coordinator fixes only one turn.
 
-A drive that finishes needs no stop. `stop` abandons the lane. It cancels the work, withdraws open cards and runs the teardown of every item that started, and the lane accepts no drive afterwards.
+A drive that finishes needs no stop. `stop` abandons the lane. It cancels the work and withdraws open cards, and the lane accepts no drive afterwards. No teardown runs after a stop: the reply's `unfinished_teardown` lists the teardown items that had not finished, and removing what they would have removed is yours.
 
 ## More
 

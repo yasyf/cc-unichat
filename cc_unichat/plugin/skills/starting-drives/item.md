@@ -151,7 +151,7 @@ An item that rests on a human's answer is added once the card exists, with `"aft
 
 ## Stopping
 
-`ccu drive stop LANE WHY [--owner LANE]` stops the whole lane for good: `start`, `check` and `revise` are refused on it afterwards. Every open task closes as `stopped` and every open card is withdrawn. Teardown items whose owner had started still run. Stopping therefore suits an abandoned lane; to change course, revise.
+`ccu drive stop LANE WHY [--owner LANE]` stops the whole lane for good: `start`, `check` and `revise` are refused on it afterwards. Every open task closes as `stopped` and every open card is withdrawn. No teardown item runs after a stop: the reply lists the unfinished ones as `unfinished_teardown`, and whoever stopped the lane removes those resources. Stopping therefore suits an abandoned lane; to change course, revise.
 
 ## What `check` refuses
 
