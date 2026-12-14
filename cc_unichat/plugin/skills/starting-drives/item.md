@@ -63,7 +63,7 @@ Ready work runs deepest in the graph first: a finished item's check or review, o
 
 ## How a check runs
 
-A check is a job. Its `command` runs under `bash -lc` and its exit status is the grade.
+A check is a job. Its `command` runs under `bash -lc` and its exit status is the grade. A worker that needs a measurement mid-item schedules its own with `ccu job ASK --yield -- COMMAND`: its run ends, the slot goes to other work, and the same worker is resumed with the job's output. Say so in the kind's work when its items may need one.
 
 - Code hands the check its item's result as a file; `$CCU_RESULT` holds the path. A research worker's result is the text of its final reply, so the brief asks for the artifact as the whole result.
 - When the worker ran in a checkout, on this machine or on a box, the check's tree is the item's `repo` at the commit that checkout ended on; code pushes that commit when the worker did not. An `implement` worker runs on a Cursor cloud VM and pushes the one branch it was started on; its check and its review run at that branch's tip. Its brief names no branch: a second branch leaves the item with no recorded head, and its checks then run on the default tree. It opens no pull request; a `rote` item after it opens one.

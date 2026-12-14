@@ -62,7 +62,7 @@ Research item: research the question, list the options, recommend one.
 Nothing says what evidence a recommendation needs, so nothing can fail.
 </example>
 <example label="defined kind">
-Research item. Work: read every source line that bears on the question; survey how comparable systems answer it, with links; cost each surviving option from a measurement or a citation; where no number separates two options, file the experiment as a job item and wait on it.
+Research item. Work: read every source line that bears on the question; survey how comparable systems answer it, with links; cost each surviving option from a measurement or a citation; where no number separates two options, run the experiment with `ccu job ASK --yield -- COMMAND`, which frees your slot and resumes you with its output.
 Checks: every quote is verbatim in its source; every cited measurement exists.
 Verifier: the option set is complete and none is invented; the evidence separates the pick from the runner-up; a reader holding only the result can say what each option costs.
 Each line can fail, and each failure says what to fix.
