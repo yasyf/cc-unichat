@@ -26,7 +26,7 @@ A definition is one JSON file. Unknown fields are refused at every level.
 | Field | Holds |
 |---|---|
 | `id` | Required. A short name of letters, digits, `_` and `-`, unique in the drive |
-| `brief` | Required. What this one worker is to do, written for a reader with no other context |
+| `brief` | Required. What this one worker is to do, written for a reader with no other context; put shared instructions in the kind's `work` |
 | `kind` | A name from `kinds`; the item takes every field of the kind |
 | `after` | Ids of items this one cannot be correct without; a decision in the same lane can be named by its `dec-N` id, and an earlier task there by the id of its last check or review, such as `task-7.ra.review`. It waits until each has passed its checks and review |
 | `priority` | An integer, default 0; higher runs first among ready work at the same depth of the graph |
@@ -43,6 +43,7 @@ A definition is one JSON file. Unknown fields are refused at every level.
 | `worker` | Required on the kind or the item. `research` for a deep answer, `find` for a lookup, `review` to challenge a result, `builder` to own a change until it is ready, `implement` for one code change on a cloud VM in `repo`, `rote` for a mechanical task such as opening a pull request, `operator` for work that needs the owner's machine identity, or `job` for a command with no agent |
 | `repo` | `owner/name`. The repository the worker and its checks run in. A worker on this machine also has every other configured clone checked out beside it; a worker or reviewer on a box has this one only |
 | `effort` | `high` or `xhigh`; overrides the role default for every agent worker, and an item overrides its kind. A `job` takes none |
+| `work` | Shared work text delivered alongside each item's `brief` and shown to its reviewer; amendable via `drive revise` like `criteria` |
 | `criteria` | A list of `{"text", "check"?}`. With `check`, the named check grades it. Without, the reviewer judges it |
 | `checks` | A list of `{"id", "command", "host"?}`. `host` is `box` (the default) or `local` |
 | `verify` | `true`, or the role that reviews. `false` is refused, so omit the field. Any criterion without a check starts a `review` worker on its own, so `verify` is needed only to review an item whose criteria are all checked or to pick another role |
@@ -55,11 +56,11 @@ A definition is one JSON file. Unknown fields are refused at every level.
 
 Starting a drive turns item `x` into task `task-N.x`, one `task-N.x.check.<id>` per check in the order written, and `task-N.x.review` when it has a reviewer, where `N` is the drive's sequence number. Each waits on the one before, and an item named in another's `after` is finished when the last of them passes.
 
-A worker is given its item's brief, its kind's criteria and check commands, the lane's brief, and the whole result of each item named in its `after`; a decision there gives the answer and the option picked. Results further upstream are not passed on, so name in `after` every item whose result the work reads.
+A worker is given its item's brief, its kind's `work`, criteria and check commands, the lane's brief, and the whole result of each item named in its `after`; a decision there gives the answer and the option picked. Results further upstream are not passed on, so name in `after` every item whose result the work reads.
 
 A failed check or a reviewer's objection sends the item back to its worker with the failure, and its checks and review run again on the new result. When `max_rework` is used up the item is rejected and what comes after it stays blocked; everything else keeps running. A `job` item is graded by its own exit status and is not reworked, so end its command with whatever proves the output. A worker cannot end an item as not needed: every result goes to its checks and review, and the items after it run on it. An item that may prove unnecessary stays out of the definition for the coordinator to add.
 
-The reviewer's brief lists only the criteria that have no check. It sees the result and the check outcomes, works in the item's `repo` at the worker's commit, can search the web, and ends with a pass or fail verdict and its reasons.
+The reviewer's brief lists only the criteria that have no check. It sees the item's complete brief, its applicable shared `work`, the result and the check outcomes, works in the item's `repo` at the worker's commit, can search the web, and ends with a pass or fail verdict and its reasons.
 
 Ready work runs deepest in the graph first: a finished item's check or review, or an item whose dependencies just passed, starts ahead of an untouched first-generation item whatever its priority. `priority` orders work at the same depth.
 
@@ -80,7 +81,7 @@ A check is a job. Its `command` runs under `bash -lc` and its exit status is the
 $ ccu lane lane-pass --ledger "lane for drive check"
 {"seq": 5}
 $ ccu drive check lane-pass examples/research.json
-ok: 5 items, first-generation width 4, worker limit 10
+ok: 5 items, first-generation width 4, worker limit 10, job limit 10
 $ ccu drive start lane-decision examples/decision.json
 {"seq": 12, "ask": "ask-12", "tasks": {"q-storage": "task-12.q-storage", "q-cache": "task-12.q-cache", "exp-cache": "task-12.exp-cache", "exp-cache-teardown": "task-12.exp-cache-teardown", "card-storage": "task-12.card-storage", "card-cache": "task-12.card-cache", "fit-state": "task-12.fit-state"}}
 $ ccu drive stop lane-decision "decision capture finished"
@@ -88,7 +89,7 @@ $ ccu drive stop lane-decision "decision capture finished"
 ```
 
 - `ccu lane LANE --ledger LINE` or `--brief TEXT` makes the lane if ccu does not hold it, and starts nothing.
-- `check` is a dry run of `start` against the daemon's live state. The worker limit it prints is this machine's cap, lowered by `limits.workers`.
+- `check` is a dry run of `start` against the daemon's live state. The worker and job limits it prints are this machine's caps, lowered by `limits.workers` and `limits.jobs`.
 - `start` dispatches the first generation and prints the ask and each item's task id. `revise` prints the same map. It wakes no one: the coordinator first runs when an item finishes with nothing after it or is rejected, and a worker's `ccu tell` is held until then.
 - A lane keeps the brief it has. On a lane whose coordinator has already run, `ccu lane LANE --brief TEXT --fresh` makes its next wake read the new one.
 - `ccu show ask-12 --list` lists every task of the drive with its state, and `ccu show task-12.card-cache` prints one as JSON, including `runs` and `blocked_by`.
@@ -137,7 +138,7 @@ This adds `stamina`, makes the unstarted `table` wait for it, raises `backoff`, 
 
 An item is started once a run for it has been dispatched. First-generation items within the worker limit are started the moment the drive starts.
 
-- A started item takes new `criteria`, `checks`, `verify` and `priority`, directly or through its kind. Its checks and review reopen and run against the new definition, finished items included.
+- A started item takes new `work`, `criteria`, `checks`, `verify` and `priority`, directly or through its kind. Its checks and review reopen and run against the new definition, finished items included.
 - A started item refuses a change to its `brief`, `worker`, `after` or any other field, and cannot be dropped. Add a new item for the changed work.
 - A change that would reopen an item is refused while an item after it is running.
 - A new item placed after an item that already failed is refused, since it would never run. Add the fix with no edge to the failed item, and point the unstarted items that waited on the failed one at the fix by replacing their `after`.

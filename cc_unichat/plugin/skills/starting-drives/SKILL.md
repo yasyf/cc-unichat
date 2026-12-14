@@ -5,7 +5,7 @@ description: Designs and starts a ccu drive, a task graph of agent workers in wh
 
 # Starting a drive
 
-A drive is a definition that ccu runs, and three parties act on it. Code starts every item the graph makes ready, up to the worker limit. It runs each finished item's checks, starts its verifier, and returns a failure to the worker that produced it. The coordinator, the lane's LLM, owns the definition once the drive starts: it adds and drops items, reprioritizes, amends a kind's criteria when results show a gap or show two of them cannot both be met, and decides what reaches the human. You, the session starting the drive, design the definition, write the coordinator's brief and start it. Afterwards you pass the human's words on and leave the work alone.
+A drive is a definition that ccu runs, and three parties act on it. Code starts every item the graph makes ready, up to the worker limit. It runs each finished item's checks, starts its verifier, and returns a failure to the worker that produced it. The coordinator, the lane's LLM, owns the definition once the drive starts: it adds and drops items, reprioritizes, amends a kind's `work` or criteria when results show a gap or show two of them cannot both be met, and decides what reaches the human. You, the session starting the drive, design the definition, write the coordinator's brief and start it. Afterwards you pass the human's words on and leave the work alone.
 
 Structure a drive needs therefore goes in the definition, where code enforces it on every item. The brief carries the goal and leaves the route to the coordinator's judgment.
 
@@ -19,6 +19,7 @@ One JSON file. [item.md](item.md) has every field.
   "kinds": {
     "report": {
       "worker": "research",
+      "work": "Read the library's retry code and tests at a pinned commit, run the smallest program showing each property, and return the report as your whole result.",
       "criteria": [
         {"text": "Each property has its own '## <property>' section", "check": "sections"},
         {"text": "Each answer follows from the code it cites"}
@@ -34,15 +35,15 @@ One JSON file. [item.md](item.md) has every field.
 }
 ```
 
-`kinds` holds each kind of item and `items` the starting graph; an item inherits its kind. Here the first criterion is graded by the `sections` command. The second has no check, so code starts a reviewer that judges it from the result. `table` waits for both reports.
+`kinds` holds each kind of item and `items` the starting graph; an item inherits its kind, so `work` is shared alongside each item's `brief`. Here the first criterion is graded by the `sections` command. The second has no check, so code starts a reviewer that judges it from the result. `table` waits for both reports.
 
 ## Design principles
 
 **Scout the list first.** Send a reader to enumerate the units from the sources before defining anything. A list the coordinator discovers one unit at a time is worked one unit at a time.
 
-**A kind states the work and what a finished item rests on.** Name what one worker produces. Say what the work consists of, such as which sources are read in full and what is measured. Give criteria a reader can test against the result. A worker meets a kind that says "research X and recommend" with the easiest defensible answer.
+**A kind states the work and what a finished item rests on.** Put shared instructions in the kind's `work` field so every item inherits them alongside its `brief` instead of repeating them across items. Name what one worker produces and what the work consists of, such as which sources are read in full and what is measured. Give criteria a reader can test against the result. A worker meets a kind that says "research X and recommend" with the easiest defensible answer.
 
-**Sort every criterion into a check or the verifier.** A check is a shell command graded by its exit status; it reads the worker's result as a file and, for code, runs at the commit the worker's checkout ended on. The verifier is a second worker that sees the result and the unchecked criteria and none of the first worker's reasoning. Use a check wherever a command can decide, because a command costs no agent and its verdict is not an opinion. Where the repository has CI, the tests are CI's: a code kind's check waits for CI on the pushed head and takes its result, and nothing runs the suite a second time.
+**Sort every criterion into a check or the verifier.** A check is a shell command graded by its exit status; it reads the worker's result as a file and, for code, runs at the commit the worker's checkout ended on. The verifier is a second worker that sees the item's brief, its applicable shared `work`, the result and the unchecked criteria, and none of the first worker's reasoning. Use a check wherever a command can decide, because a command costs no agent and its verdict is not an opinion. Where the repository has CI, the tests are CI's: a code kind's check waits for CI on the pushed head and takes its result, and nothing runs the suite a second time.
 
 **One result has to be able to meet all of a kind's criteria.** Before you start, take the unit with the most material to fit, such as the one with the most source files, write its result or have a reader write it, and hold that result to every criterion, the verifier's included. No command rehearses a kind, so run each check on it by hand: `CCU_RESULT=<file> bash -lc '<command>'`. A length cap beside "omits nothing", or one-line quotes beside "no quote narrower than its claim", fails each attempt for a new reason, and every round costs a worker and a reviewer. Loosen or drop the criterion that matters less. A check script that passes on fixtures does not show this.
 
@@ -54,7 +55,7 @@ One JSON file. [item.md](item.md) has every field.
 
 **The brief is a goal.** Give the human's words verbatim, the deliverable and where the sources are. Order lives in the graph. The coordinator applies a sentence such as "finish this one first" to every item for the life of the drive.
 
-**A correction amends the kind.** When the human faults one item, pass the coordinator their words. The missing criterion goes into the kind, as a check or for the verifier, and code then holds every item of that kind to it, finished ones included.
+**A correction amends the kind.** When the human faults one item, pass the coordinator their words. Put the shared correction in the kind's `work` or add the missing criterion as a check or for the verifier, and code then holds every item of that kind to it, started and finished ones included.
 
 <examples>
 <example label="thin kind">
@@ -82,7 +83,7 @@ ccu drive revise LANE change.json       # only what changes; applied at once
 ccu drive stop LANE "<why>"             # permanent for the lane
 ```
 
-`check` prints one line, such as `ok: 7 items, first-generation width 3, worker limit 10`, or the list of what it refuses. Fix the definition until it passes, then start; `start` prints the ask id that the later commands use.
+`check` prints one line, such as `ok: 7 items, first-generation width 3, worker limit 10, job limit 10`, or the list of what it refuses. Fix the definition until it passes, then start; `start` prints the ask id that the later commands use.
 
 Look once after starting. The graph shows every scouted item. Running workers equal the limit unless nothing more is ready. The first finished item shows its checks run and its review started. Where one of these is missing, revise the definition, since a steer to the coordinator fixes only one turn.
 

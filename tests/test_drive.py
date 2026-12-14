@@ -362,28 +362,29 @@ async def test_daemon_check_dry_run_stateful_refs_json_file_or_stdin_only(
         async with await daemon.listen(tmp_path / "ccu.sock"):
             r_file = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "check", "lane-a", str(jpath)])
             assert r_file.exit_code == 0, r_file.output
-            assert r_file.output.strip() == "ok: 3 items, first-generation width 2, worker limit 7"
+            assert r_file.output.strip() == "ok: 3 items, first-generation width 2, worker limit 7, job limit 10"
 
             r_stdin = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["drive", "check", "lane-a", "-"], input=json.dumps(defn)
             )
             assert r_stdin.exit_code == 0 and r_stdin.output == r_file.output
 
-            capped = dict(defn) | {"limits": {"workers": 4}}
+            capped = dict(defn) | {"limits": {"workers": 4, "jobs": 3}}
             r_cap = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["drive", "check", "lane-a", "-"], input=json.dumps(capped)
             )
             assert (
-                r_cap.exit_code == 0 and r_cap.output.strip() == "ok: 3 items, first-generation width 2, worker limit 4"
+                r_cap.exit_code == 0
+                and r_cap.output.strip() == "ok: 3 items, first-generation width 2, worker limit 4, job limit 3"
             )
 
-            high_lim = dict(defn) | {"limits": {"workers": 99}}
+            high_lim = dict(defn) | {"limits": {"workers": 99, "jobs": 99}}
             r_high = await asyncio.to_thread(
                 CliRunner().invoke, cli.main, ["drive", "check", "lane-a", "-"], input=json.dumps(high_lim)
             )
             assert (
                 r_high.exit_code == 0
-                and r_high.output.strip() == "ok: 3 items, first-generation width 2, worker limit 7"
+                and r_high.output.strip() == "ok: 3 items, first-generation width 2, worker limit 7, job limit 10"
             )
 
             r_inline = await asyncio.to_thread(
@@ -558,6 +559,7 @@ async def test_unchecked_criterion_uses_ordinary_reviewer_with_criteria_and_dep_
             "kind": "task",
             "role": "research",
             "title": "Produce benchmark note with thought trail",
+            "brief": "Produce benchmark note with thought trail",
             "outcome": "ok",
             "run": w_run,
             "result": final_result,
@@ -1235,7 +1237,7 @@ async def test_disposable_offline_store_cli_check_start_mid_run_revise_and_stop(
             seq0 = daemon.state.seq
             chk = await asyncio.to_thread(CliRunner().invoke, cli.main, ["drive", "check", "lane-drive", str(starter)])
             assert chk.exit_code == 0, chk.output
-            assert chk.output.strip() == "ok: 6 items, first-generation width 4, worker limit 10"
+            assert chk.output.strip() == "ok: 6 items, first-generation width 4, worker limit 10, job limit 10"
             assert daemon.state.seq == seq0
 
             st = await asyncio.to_thread(
@@ -1315,7 +1317,7 @@ def test_revise_edge_cases_teardown_cycles_limits_role_verify_block_successors_a
     chk1 = drive.check_summary(
         story.state, drive.plan_start(story.state.subjects, ask1, one, base_seq=story.state.seq + 1)
     )
-    assert chk1["text"] == "ok: 1 item, first-generation width 1, worker limit 3"
+    assert chk1["text"] == "ok: 1 item, first-generation width 1, worker limit 3, job limit 10"
 
     defn = {
         "deliverable": "Edge cases drive",
@@ -7818,3 +7820,137 @@ def test_structured_failed_reasons_exclude_passing_reasons_and_fail_closed() -> 
     assert story.state[wid].needs["failures"] == [
         {"id": "review", "kind": "review", "status": "failed", "detail": "c2: missing teardown regression test"}
     ]
+
+
+@pytest.mark.anyio
+async def test_shared_kind_work_revise_and_complete_reviewer_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    db = tmp_path / "log.db"
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    d = Daemon(Log(db), execs, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 8, "job_caps": 12})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        long_brief = "Report on engine A. " + ("detail " * 30) + "REQUIRED_TAIL_TOKEN: cite section 4.2."
+        assert len(long_brief) > 160
+        shared_v1 = "Shared protocol v1: read every source file in full and quote exact line numbers."
+        shared_v2 = "Shared protocol v2: also include latency p99 measurements for each cited path."
+        override_text = "Custom override work for item ov."
+        defn = {
+            "deliverable": "Shared-work reports",
+            "limits": {"workers": 6, "jobs": 5},
+            "kinds": {
+                "report": {
+                    "worker": "research",
+                    "work": shared_v1,
+                    "criteria": [{"text": "Meets every requirement in item brief and shared work"}],
+                }
+            },
+            "items": [
+                {"id": "a", "kind": "report", "brief": long_brief},
+                {"id": "ov", "kind": "report", "brief": "Report on override target", "work": override_text},
+                {"id": "clr", "kind": "report", "brief": "Report without shared work", "work": None},
+                {"id": "down", "kind": "report", "brief": "Synthesize A and override", "after": ["a", "ov"]},
+            ],
+        }
+        chk = d.answer({"kind": "drive.check", "subject": "lane-a", "data": {"drive": defn}})
+        assert chk["ok"] is True and chk["worker_limit"] == 6 and chk["job_limit"] == 5
+        assert chk["text"] == "ok: 4 items, first-generation width 3, worker limit 6, job limit 5"
+
+        st = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        assert "seq" in st
+        ask_id = st["ask"]
+        ta, tov, tclr, tdown = st["tasks"]["a"], st["tasks"]["ov"], st["tasks"]["clr"], st["tasks"]["down"]
+
+        def proj(tid: str, role: str) -> dict[str, Any]:
+            return json.loads(run.prompt(d.state, {"run": live_run(d.state, tid), "about": tid, "role": role}))[
+                "projection"
+            ]
+
+        # Each worker sees its own item brief plus applicable shared work (kind, override, or omitted when cleared).
+        pa, pov, pclr = proj(ta, "research"), proj(tov, "research"), proj(tclr, "research")
+        assert pa["subject"]["brief"] == long_brief and pa["work"] == shared_v1
+        assert pov["work"] == override_text
+        assert "work" not in pclr
+
+        # Give `a` a short generated title; finish `a`, `ov`, `clr` and verify reviewer gets complete brief + work.
+        d.submit("titled", ta, {"title": "Engine A report", "digest": "d1"})
+        d.submit("run.ended", live_run(d.state, ta), {"outcome": "ok", "result": "Report A v1"})
+        d.submit("run.ended", live_run(d.state, tov), {"outcome": "ok", "result": "Report OV v1"})
+        d.submit("run.ended", live_run(d.state, tclr), {"outcome": "ok", "result": "Report CLR v1"})
+
+        ra_rev, rov_rev, rclr_rev = f"{ta}.review", f"{tov}.review", f"{tclr}.review"
+        ev_a = proj(ra_rev, "review")["evidence"][0]
+        assert ev_a["title"] == "Engine A report"
+        assert ev_a["brief"] == long_brief and "REQUIRED_TAIL_TOKEN" in ev_a["brief"]
+        assert ev_a["work"] == shared_v1
+        assert proj(rov_rev, "review")["evidence"][0]["work"] == override_text
+        assert "work" not in proj(rclr_rev, "review")["evidence"][0]
+
+        # Pass `ov` and `a` reviews so `down` starts; non-review `down` does not repeat brief/work in dep_evidence.
+        d.submit("run.ended", live_run(d.state, rov_rev), {"outcome": "ok", "result": _verdict(True, "c1", "ov ok")})
+        d.submit("run.ended", live_run(d.state, ra_rev), {"outcome": "ok", "result": _verdict(True, "c1", "a ok")})
+        down_ev = {row["id"]: row for row in hosts.dep_evidence(d.state, d.state[tdown])}
+        assert "brief" not in down_ev[ta] and "work" not in down_ev[ta]
+
+        # Amending kind `work` refuses while successor `down` is running, and editing started item brief still refuses.
+        refused_run = d.answer(
+            {"kind": "drive.revised", "subject": ask_id, "data": {"revise": {"kinds": {"report": {"work": shared_v2}}}}}
+        )
+        assert "refused" in refused_run and "(running)" in refused_run["refused"]
+        refused_brief = d.answer(
+            {"kind": "drive.revised", "subject": ask_id, "data": {"revise": {"items": [{"id": "a", "brief": "New"}]}}}
+        )
+        assert "refused" in refused_brief and "cannot edit brief" in refused_brief["refused"]
+
+        # Fail `down` so nothing downstream of `a` runs, then amend kind `work` without editing individual briefs.
+        d.submit("run.ended", live_run(d.state, tdown), {"outcome": "failed", "result": "interrupted"})
+        rv = d.answer(
+            {"kind": "drive.revised", "subject": ask_id, "data": {"revise": {"kinds": {"report": {"work": shared_v2}}}}}
+        )
+        assert "seq" in rv
+        # `a` inherited kind work -> its review reopened with updated shared work; `ov` overrode work -> stays ok.
+        assert d.state[ra_rev].open and not d.state[rov_rev].open and d.state[rov_rev].outcome == "ok"
+        ev_a_v2 = proj(ra_rev, "review")["evidence"][0]
+        assert ev_a_v2["brief"] == long_brief and ev_a_v2["work"] == shared_v2
+
+        # When reopened review fails `a`, reworked `a` receives amended shared work while its brief stays unchanged.
+        d.submit(
+            "run.ended",
+            live_run(d.state, ra_rev),
+            {"outcome": "ok", "result": json.dumps({"verdict": "fail", "failed": ["missing p99 latency"]})},
+        )
+        assert d.state[ta].open and d.state[ta].needs["reworks"] == 1
+        pa_v2 = proj(ta, "research")
+        assert pa_v2["subject"]["brief"] == long_brief and pa_v2["work"] == shared_v2
+
+        # Unstarted item added under kind `report` inherits amended shared work; research example compiles with `work`.
+        rv_add = d.answer(
+            {
+                "kind": "drive.revised",
+                "subject": ask_id,
+                "data": {"revise": {"items": [{"id": "later", "kind": "report", "brief": "Report later"}]}},
+            }
+        )
+        assert "seq" in rv_add
+        assert proj(rv_add["tasks"]["later"], "research")["work"] == shared_v2
+
+        research_example = Path(__file__).parent.parent / "cc_unichat/plugin/skills/starting-drives/examples/research.json"
+        research_plan = drive.compile_drive(json.loads(research_example.read_text()))
+        assert research_plan["kinds"]["library-report"]["work"]
+
+        assert Log(db).replay(rebuild=True) == d.state
+    finally:
+        for task in list(d.running):
+            task.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()

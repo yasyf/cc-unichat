@@ -3,6 +3,7 @@
   "kinds": {
     "library-report": {
       "worker": "research",
+      "work": "Read the library's retry code and tests at a pinned commit, run the smallest program that shows each of the eight properties in the owner's note, and record each run's output. Return the report as your whole result, one '## <property>' section per property.",
       "criteria": [
         {
           "text": "Each of the eight properties in the owner's note has its own '## <property>' section",
@@ -53,22 +54,22 @@
     {
       "id": "tenacity",
       "kind": "library-report",
-      "brief": "Report how tenacity handles retries: read its retry code and tests at a pinned commit, run the smallest program that shows each of the eight properties in the owner's note, and record each run's output. Return the report as your whole result, one '## <property>' section per property"
+      "brief": "Report how tenacity handles retries"
     },
     {
       "id": "backoff",
       "kind": "library-report",
-      "brief": "Report how backoff handles retries: read its retry code and tests at a pinned commit, run the smallest program that shows each of the eight properties in the owner's note, and record each run's output. Return the report as your whole result, one '## <property>' section per property"
+      "brief": "Report how backoff handles retries"
     },
     {
       "id": "stamina",
       "kind": "library-report",
-      "brief": "Report how stamina handles retries: read its retry code and tests at a pinned commit, run the smallest program that shows each of the eight properties in the owner's note, and record each run's output. Return the report as your whole result, one '## <property>' section per property"
+      "brief": "Report how stamina handles retries"
     },
     {
       "id": "urllib3-retry",
       "kind": "library-report",
-      "brief": "Report how urllib3-retry handles retries: read its retry code and tests at a pinned commit, run the smallest program that shows each of the eight properties in the owner's note, and record each run's output. Return the report as your whole result, one '## <property>' section per property"
+      "brief": "Report how urllib3-retry handles retries"
     },
     {
       "id": "comparison",

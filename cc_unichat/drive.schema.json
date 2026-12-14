@@ -70,6 +70,7 @@
         "command": {"type": ["string", "null"], "pattern": "\\S"},
         "host": {"enum": ["box", "local", null]},
         "ref": {"type": ["string", "null"], "pattern": "^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$"},
+        "work": {"type": ["string", "null"], "pattern": "\\S"},
         "criteria": {"type": ["array", "null"], "items": {"$ref": "#/$defs/criterion"}},
         "checks": {"type": ["array", "null"], "items": {"$ref": "#/$defs/check"}},
         "verify": {"anyOf": [{"const": true}, {"$ref": "#/$defs/nonempty"}, {"type": "null"}]},
