@@ -48,7 +48,7 @@ from cc_unichat.model import (
     until,
 )
 from cc_unichat.reduce import RUN_LEASE
-from cc_unichat.run import command, environment, warm
+from cc_unichat.run import command, environment, warm_run
 from cc_unichat.speak import prefix, system
 from cc_unichat.spend import BUDGET, DEFAULT, Budget
 
@@ -2482,12 +2482,12 @@ def test_a_turn_resumes_only_while_the_cache_is_warm_and_always_gets_the_project
     lane = Lane(id="lane-a", wait=until("run-9"), channel="C1")
     ended = Run(id="run-2", wait=None, role="owner", about="lane-a", outcome="ok", session="s-1", finished=100.0)
     state = State().put(lane, ended)
-    assert warm(state, "lane-a", 100.0 + run.WARM - 1) == "s-1"
-    assert warm(state, "lane-a", 100.0 + run.WARM + 1) is None
+    assert (r := warm_run(state, "lane-a", 100.0 + run.WARM - 1)) and r.session == "s-1"
+    assert warm_run(state, "lane-a", 100.0 + run.WARM + 1) is None
     gpt = state.put(replace(ended, model="gpt-6.3-astra"))
-    assert warm(gpt, "lane-a", 100.0 + codex.WARM - 1) == "s-1"
-    assert warm(gpt, "lane-a", 100.0 + codex.WARM + 1) is None
-    assert warm(state.put(Run(**{**ended.__dict__, "outcome": "failed"})), "lane-a", 101.0) is None
+    assert (r := warm_run(gpt, "lane-a", 100.0 + codex.WARM - 1)) and r.session == "s-1"
+    assert warm_run(gpt, "lane-a", 100.0 + codex.WARM + 1) is None
+    assert warm_run(state.put(Run(**{**ended.__dict__, "outcome": "failed"})), "lane-a", 101.0) is None
     turn = json.loads(run.prompt(state, {"run": "run-2", "role": "owner", "about": "lane-a", "events": []}))
     assert turn["events"] == [] and turn["projection"]["subject"]["id"] == "lane-a"
     assert command("owner", "s-1", True)[0][-3:] == ["resume", "s-1", "-"]
@@ -3365,8 +3365,8 @@ async def test_fresh_lane_cuts_off_warm_sessions_and_carries_missed_returns(
     for at, kind, subject, data in timeline:
         state, outbox = log.append(state, at, kind, subject, data)
     assert state["lane-b"].curated == 208.0
-    assert warm(state, "lane-b", 210.0) == "pre-upgrade-session"
-    assert warm(state, "lane-b", 210.0, since=state["lane-b"].curated) is None
+    assert (r := warm_run(state, "lane-b", 210.0)) and r.session == "pre-upgrade-session"
+    assert warm_run(state, "lane-b", 210.0, since=state["lane-b"].curated) is None
     [turn] = [effect for _, effect in outbox if effect.kind == "run.start"]
     assert (await run.start("10.0", turn, state))[0] == "run.started"
     argv, raw = seen[0]
@@ -3398,8 +3398,8 @@ async def test_fresh_lane_cuts_off_warm_sessions_and_carries_missed_returns(
 def test_warm_returns_none_when_newest_run_failed() -> None:
     ok = Run(id="run-1", wait=None, role="owner", about="lane-a", outcome="ok", session="s-1", finished=100.0)
     bad = Run(id="run-2", wait=None, role="owner", about="lane-a", outcome="failed", session="s-2", finished=110.0)
-    assert warm(State().put(ok, bad), "lane-a", 120.0) is None
-    assert warm(State().put(ok), "lane-a", 120.0) == "s-1"
+    assert warm_run(State().put(ok, bad), "lane-a", 120.0) is None
+    assert (r := warm_run(State().put(ok), "lane-a", 120.0)) and r.session == "s-1"
 
 
 async def test_curated_brief_fresh_restart_and_context_meter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3430,8 +3430,8 @@ async def test_curated_brief_fresh_restart_and_context_meter(tmp_path: Path, mon
     )
     lane = Lane(id="lane-a", wait=until("run-9"), channel="C1", brief="Goal: ship", curated=95.0)
     state = State().put(lane, prior)
-    assert warm(state, "lane-a", 110.0, since=lane.curated) is None
-    assert warm(state, "lane-a", 110.0, since=80.0) == "s-1"
+    assert warm_run(state, "lane-a", 110.0, since=lane.curated) is None
+    assert (r := warm_run(state, "lane-a", 110.0, since=80.0)) and r.session == "s-1"
     wake = {"run": "run-1", "role": "owner", "about": "lane-a", "events": []}
     resumed = json.loads(run.prompt(state, wake, resumed=True))
     posting = config.text("voice/turn.md").strip()
@@ -5249,7 +5249,7 @@ async def test_superseding_stale_brief_forces_fresh_wake_and_shows_correction_on
         ):
             state, _ = log.append(state, at, kind, subject, data)
         run.SENT["lane-a"] = ("run-5", run.projection(state, "lane-a"))
-        assert run.warm(state, "lane-a", now) == "s-stale"
+        assert (r := run.warm_run(state, "lane-a", now)) and r.session == "s-stale"
 
         # Path A: supersede stale brief by clearing it and recording the correction in ledger.
         state, _ = log.append(

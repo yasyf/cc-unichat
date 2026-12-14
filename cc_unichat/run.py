@@ -76,10 +76,6 @@ def warm_run(state: State, about: str, now: float, *, cursor: bool = False, sinc
     return None if not ok or (cursor and (r.released or f"release-{r.id}" in state.subjects)) else r
 
 
-def warm(state: State, about: str, now: float, *, cursor: bool = False, since: float = 0.0) -> str | None:
-    return r.session if (r := warm_run(state, about, now, cursor=cursor, since=since)) else None
-
-
 def task_row(state: State, t: Task) -> dict[str, Any]:
     r = next((r for r in reversed(list(state.live(Run))) if r.about == t.id and r.role != "judge"), None)
     blk = hosts.blocked_by(state, t) if r is None else {}
@@ -546,9 +542,6 @@ Read = dict[str, tuple[int, list[str], int | None]]
 
 
 def box_lines(state: State, task: str, seen: Read) -> tuple[list[str], int | None]:
-    """A box job's printed lines across its retried runs, split as httpx splits them, and its exit once it has one.
-
-    seen keeps each run's read offset, lines and exit, so a follower reads only what was appended."""
     lines: list[str] = []
     for r in sorted((r for r in state.of(Run) if r.about == task), key=lambda r: seq(r.id)):
         offset, out, code = seen.get(r.id, (0, [], None))
@@ -831,7 +824,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 await remember_secrets()
                 task, client = state[data["about"]], cursor_client()
                 aid = None if fresh else (data.get("agent_id") or task.needs.get("agent_id"))
-                aid = aid or (warm(state, task.id, time.time(), cursor=True) if resuming else None)
+                if not aid and resuming and (r := warm_run(state, task.id, time.time(), cursor=True)):
+                    aid = r.session
                 text, env = prompt(state, data).decode(), None
                 if aid:
                     note = "\n\n".join(filter(None, (worker_rules(data["role"]), text)))
@@ -973,17 +967,9 @@ def summary(event: Mapping[str, Any]) -> str | None:
     return None
 
 
-CURSOR_TOOLS = {
-    "run_terminal_cmd": "Shell",
-    "read_file": "Read",
-    "edit_file": "Edit",
-    "write_file": "Write",
-    "delete_file": "Delete",
-    "grep_search": "Grep",
-    "file_search": "Glob",
-    "web_fetch": "WebFetch",
-    "web_search": "WebSearch",
-}
+CURSOR_TOOLS = {"run_terminal_cmd": "Shell", "read_file": "Read", "edit_file": "Edit", "write_file": "Write"}
+CURSOR_TOOLS |= {"delete_file": "Delete", "grep_search": "Grep", "file_search": "Glob", "web_fetch": "WebFetch"}
+CURSOR_TOOLS |= {"web_search": "WebSearch"}
 ACTION_TOOLS = frozenset("Read Edit Write MultiEdit NotebookEdit Delete Grep Glob WebFetch WebSearch".split())
 SHELL_WRAP = re.compile(r"^(?:/\S+/)?(?:z|ba)?sh\s+-[a-z]*c\s+")
 STEP_ARGS = tuple("command pattern globPattern query path file_path url targetDirectory prompt title".split())
@@ -1113,8 +1099,6 @@ def spent(paid: Mapping[str, tuple[float, dict[str, int]]]) -> dict[str, Any]:
 
 
 def silent(stream: Path) -> str | None:
-    """Why a fresh step that exited having written nothing past its head never ran: the last line its follower said.
-    A step on a kept box holds earlier work, so its silence is a loss, never a start to throw away."""
     first, _, rest = stream.read_bytes().partition(b"\n")
     meta = ("ccu.exit", "ccu.head")
     if parse_json(first).get("kept") or any(parse_json(line).get("type") not in meta for line in rest.splitlines()):
@@ -1227,7 +1211,6 @@ async def cursor_settle(
     return "run.ended", run.id, ending(rec, code, path.stat().st_size, why) | ({"head": sha} if sha else {})
 
 
-STEP_PROBE_TIMEOUT = 30.0
 STEP_PROBE = (
     "import fcntl, os, pathlib, sys\n"
     "steps = pathlib.Path.home() / '.cc-remote' / 'steps'\n"
@@ -1271,7 +1254,7 @@ async def box_workspaces() -> list[dict[str, Any]]:
 async def step_state(box_host: str, step: str) -> tuple[str, str]:
     argv = [*remote("step", box_host), "--", "python3", "-c", STEP_PROBE, step]
     try:
-        said = (await asyncio.wait_for(output(*argv), STEP_PROBE_TIMEOUT)).decode()
+        said = (await asyncio.wait_for(output(*argv), 30.0)).decode()
     except Exception as error:
         return "unknown", f"{type(error).__name__}: {error}"
     lines = [line.strip() for line in said.splitlines() if line.strip().startswith("ccu.step:")]
@@ -1283,8 +1266,6 @@ async def step_state(box_host: str, step: str) -> tuple[str, str]:
 
 
 async def kept(state: State, about: str) -> dict[str, Any] | None:
-    """Where a lost builder's work lives: its step, which `step --id` follows if it started and starts if it never did,
-    or, once that step ended unfinished, its session to resume on the same box."""
     ended = [r for r in state.of(Run) if r.about == about and r.finished and r.role != "judge" and r.workspace]
     last = max(ended, key=lambda r: r.finished, default=None)
     if not (last and last.outcome == "lost" and last.host and last.stream and last.released is not True):
