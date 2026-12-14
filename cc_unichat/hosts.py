@@ -169,9 +169,10 @@ def teardowns(state: State, lane_id: str) -> set[tuple[str, str]]:
 def queued(state: State) -> list[Task]:
     busy = {r.about for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)}
     stopped, gens = {ln.id for ln in state.of(Lane) if ln.stopped is not None}, generations(state)
-    tds = {k for lid in stopped for k in teardowns(state, lid)}
-    live = [t for t in state.live(Task) if t.lane not in stopped or (t.ask, t.needs.get("item")) in tds]
-    waiting = [t for t in live if t.id not in busy and runnable(state, t)]
+    live = [t for t in state.live(Task) if t.id not in busy]
+    tds = {k for lid in stopped & {t.lane for t in live} for k in teardowns(state, lid)}
+    live = [t for t in live if t.lane not in stopped or (t.ask, t.needs.get("item")) in tds]
+    waiting = [t for t in live if runnable(state, t)]
     return sorted(waiting, key=lambda t: (t.rank, t.lane == META, *task_order(gens, t), t.id))
 
 
