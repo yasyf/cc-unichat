@@ -428,7 +428,7 @@ def test_titling_emits_once_per_changed_subject_and_surfaces_prefer_the_stored_t
     assert Effect("title", {"about": "ask-1", "text": "Fix the flaky parser test on main"}) in said
     routed_effects = story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
     assert all(e.kind != "title" for e in routed_effects)
-    tasked = story("task", "ask-1", brief="Write regression test for parser edge case")
+    tasked = story("task", "ask-1", brief="Write regression test for parser edge case", needs={"node": "work"})
     assert Effect("title", {"about": "task-3", "text": "Write regression test for parser edge case"}) in tasked
     dec_doc = {
         "title": "Ship parser fix before Friday?",

@@ -605,7 +605,7 @@ def test_fired_check_back_leaves_work_rows_lane_rows_and_counts_while_open_check
     story = Story()
     story("owner.said", "web/1", text="Ship the rollout")
     story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
-    story("task", "ask-1", brief="Build rollout artifact", role="builder")
+    story("task", "ask-1", brief="Build rollout artifact", role="builder", needs={"node": "work"})
     real_task, real_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
     story("run.ended", real_run, outcome="ok", result="Done.")
     story("task", "ask-1", brief="Check back on deploy", at=60.0)

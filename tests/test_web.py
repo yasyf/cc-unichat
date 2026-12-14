@@ -464,8 +464,9 @@ async def test_stop_on_the_dashboard_stops_the_task_and_its_run_with_his_reason(
     await drain()
     assert stopped == [run]
     assert not daemon.state[run].open and daemon.state[run].outcome == "stopped"
-    row = web.project(daemon.state, daemon.now())["tasks"][task]
-    assert (row["status"], row["reason"]) == ("stopped", "not needed anymore")
+    assert task not in web.project(daemon.state, daemon.now())["tasks"]
+    row = web.item_row(daemon.state, task, daemon.now())
+    assert row is not None and (row["status"], row["reason"]) == ("stopped", "not needed anymore")
 
 
 async def posted(port: int, origin: str, token: str | None, payload: dict[str, object] | None = None) -> bytes:
@@ -898,7 +899,7 @@ async def test_dashboard_projection_hides_ids_separates_held_runs_and_translates
     daemon.submit("run.ended", "run-5", {"outcome": "unstarted", "result": "KeyError: 'cursor_env'"})
     daemon.submit("run.ended", "run-6-task-5", {"outcome": "unstarted", "result": "KeyError: 'cursor_env'"})
     brief2 = "Write code in o/r: add a slugify function to textkit with tests."
-    daemon.submit("task", "ask-2", {"brief": brief2, "role": "builder"})
+    daemon.submit("task", "ask-2", {"brief": brief2, "role": "builder", "needs": {"node": "work"}})
     daemon.submit("run.started", "run-8", {"host": "sprite-1", "stream": "/s/8.jsonl", "pid": 1})
     daemon.submit(
         "run.alive",
@@ -1634,7 +1635,7 @@ def test_an_ask_summary_shows_only_open_tasks_while_keeping_done_tasks_for_full_
     story = Story()
     story("owner.said", "web/1", text="Add README examples")
     story("judge.answered", "ask-1", question="route", lane=MAIN, channel=None)
-    story("task", "ask-1", brief="Add README examples", role="builder")
+    story("task", "ask-1", brief="Add README examples", role="builder", needs={"node": "work"})
     done_task, done_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
     story("run.ended", done_run, outcome="ok", result="Done.")
     story("task", "ask-1", brief="Check whether the README examples pull request (#4) has merged", at=120.0)
@@ -2043,7 +2044,9 @@ async def test_stopped_runs_are_neutral_history_dedupes_double_end_and_skips_coo
     daemon.submit("owner.said", "web/1", {"text": "Check GHA runner cost"})
     daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
     daemon.submit("run.ended", "run-2", {"outcome": "ok", "result": "Handled."})
-    daemon.submit("task", "ask-1", {"brief": "Measure GHA runner cost on main", "role": "builder"})
+    daemon.submit(
+        "task", "ask-1", {"brief": "Measure GHA runner cost on main", "role": "builder", "needs": {"node": "work"}}
+    )
     run_id = f"run-{daemon.state.seq}"
     task_id = f"task-{daemon.state.seq}"
     daemon.submit("task.stopped", task_id, {"why": "Already merged"})
@@ -2440,43 +2443,6 @@ def test_full_render_computes_ask_summaries_and_live_by_once(monkeypatch: pytest
     assert counts == {"ask_summaries": 1, "live_by": 1}
 
 
-def test_finished_lane_stays_on_now_with_page_summary_and_task_counts() -> None:
-    story = Story()
-    story("lane.configured", "lane-docs", context="o/docs:context/lane-docs", channel="C1")
-    story("lane.configured", "lane-empty", channel="C2")
-    story("lane.asked", "lane-docs", text="Research parser tooling")
-    story("task", "ask-3", brief="Audit parser choices", role="research")
-    story("run.ended", "run-4", outcome="ok", result="Done.", dollars=1.5)
-    story("say", "ask-3", doc={"blocks": [{"kind": "text", "text": "Complete."}]}, done=True)
-    story("post.published", "post-6", ref="https://acme.slack.com/archives/C1/p6", drawn="h1")
-    story(
-        "page",
-        "ask-3",
-        page="page-lane-docs",
-        title="Parser tooling research is complete",
-        summary="All 33 tooling decisions are recorded.",
-        blocks=[{"kind": "text", "text": "Nothing remains open."}],
-    )
-    view = web.project(story.state, 50.0)
-    assert view["asks"] == {}
-    assert pages.lane_name(story.state, "lane-docs") == "lane-docs"
-    assert [p["name"] for p in view["projects"]] == ["lane-docs"]
-    assert view["projects"][0]["lanes"] == [{"id": "lane-docs", "asks": []}]
-    assert view["pages"][pages.COST]["rows"]["b0"]["lanes"]["lane-docs"] == "lane-docs"
-    lane = next(ln for ln in view["lanes"] if ln["id"] == "lane-docs")
-    assert (lane["name"], lane["title"], lane["headline"], lane["summary"], lane["page"]) == (
-        "lane-docs",
-        "lane-docs",
-        "Parser tooling research is complete",
-        "All 33 tooling decisions are recorded.",
-        "page-lane-docs",
-    )
-    assert lane["dollars"] == 1.5
-    assert lane["tasks"] == {"done": 1, "failed": 0, "working": 0, "stopped": 0, "total": 1}
-    empty_lane = next(ln for ln in view["lanes"] if ln["id"] == "lane-empty")
-    assert empty_lane["tasks"] == {"done": 0, "failed": 0, "working": 0, "stopped": 0, "total": 0}
-
-
 @pytest.mark.anyio
 async def test_closed_change_route_serves_merged_pr_and_pages_project_cited_rulings(tmp_path: Path) -> None:
     daemon = Daemon(Log(tmp_path / "log.db"), {})
@@ -2730,12 +2696,12 @@ def test_now_lane_task_counts_match_the_lane_pages_unit_counts() -> None:
     failed_task, failed_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
     story("run.ended", failed_run, outcome="unstarted", result="KeyError: 'cursor_env'")
     story("run.ended", f"run-{story.state.seq}-{failed_task}", outcome="unstarted", result="KeyError: 'cursor_env'")
-    story("task", "ask-1", brief="Add slugify helper to textkit with unit tests", role="builder")
+    story(
+        "task", "ask-1", brief="Add slugify helper to textkit with unit tests", role="builder", needs={"node": "work"}
+    )
     story("run.ended", f"run-{story.state.seq}", outcome="ok", result="Done.")
     story("task", "ask-1", brief="Document slugify helper", role="builder")
     story("run.ended", f"run-{story.state.seq}", outcome="ok", result="Done.")
-    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
-    story("post.published", f"post-{story.state.seq}", ref="web/post-done", drawn="h1")
 
     view = web.project(story.state, 10.0)
     lane = next(ln for ln in view["lanes"] if ln["id"] == MAIN)
@@ -2755,14 +2721,14 @@ def test_now_lane_task_counts_match_the_lane_pages_unit_counts() -> None:
     story("owner.said", "web/2", text="Audit cache layers")
     ask2 = f"ask-{story.state.seq}"
     story("judge.answered", ask2, question="route", lane="lane-stopped", channel=None)
-    story("task", ask2, brief="Inspect redis cache", role="builder")
+    story("task", ask2, brief="Inspect redis cache", role="builder", needs={"node": "work"})
     stopped_task, stopped_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
     story("task.stopped", stopped_task, why="No longer needed")
     story("run.ended", stopped_run, outcome="stopped", result="stopped: No longer needed")
     story("task", ask2, brief="Inspect sqlite cache", role="builder")
     story("run.ended", f"run-{story.state.seq}", outcome="ok", result="Done.")
 
-    view2 = web.project(story.state, 10.0)
+    view2 = web.project(story.state, 10.0, drive=ask2)
     lane2 = next(ln for ln in view2["lanes"] if ln["id"] == "lane-stopped")
     page2 = view2["pages"]["page-lane-stopped"]
     tasks_block2 = next(b for b in page2["blocks"] if b["kind"] == "tasks")
@@ -3085,7 +3051,7 @@ def test_task_referenced_prior_day_runs_stay_in_view_runs_while_agents_filters_t
     story("owner.said", "web/live", text="Build storage index")
     live_ask = f"ask-{story.state.seq}"
     story("judge.answered", live_ask, question="route", lane="lane-storage", channel=None)
-    story("task", live_ask, brief="Write storage index", role="builder")
+    story("task", live_ask, brief="Write storage index", role="builder", needs={"node": "work"})
     task_id, first_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
     story("run.ended", story.state["lane-storage"].run, outcome="ok", result="Queued.")
     story("run.started", first_run, host="local", stream="/s/first.jsonl", pid=1)
@@ -4800,7 +4766,7 @@ def test_site_post_titles_and_progress_word_clip() -> None:
             "      ],",
             "    },",
             "    'ask-same': {",
-            '      id: \'ask-same\', title: "A heartbeat tracks the run; it doesn\'t renew a host lease",',
+            "      id: 'ask-same', title: \"A heartbeat tracks the run; it doesn't renew a host lease\",",
             "      status: 'done', open: true, tasks: [], changes: [], decisions: [], on: [],",
             "      posts: [",
             "        { id: 'post-same', at: 1030, doc: {",
@@ -4909,14 +4875,12 @@ def test_site_post_titles_and_progress_word_clip() -> None:
         {"kind": "text", "text": "\nOutro"},
     ]
     assert '<p class="post-title">Started tracing heartbeat and host lease code</p>' in got["askHtml"]
-    assert (
-        got["askHtml"].index('<p class="post-title">Started tracing heartbeat and host lease code</p>')
-        < got["askHtml"].index('data-doc="post-post-old"')
-    )
+    assert got["askHtml"].index('<p class="post-title">Started tracing heartbeat and host lease code</p>') < got[
+        "askHtml"
+    ].index('data-doc="post-post-old"')
     assert '<p class="post-title">Restart claims a fresh host instead</p>' in got["askHtml"]
-    assert (
-        got["askHtml"].index('<p class="post-title">Restart claims a fresh host instead</p>')
-        < got["askHtml"].index('data-doc="thread-post-thread"')
+    assert got["askHtml"].index('<p class="post-title">Restart claims a fresh host instead</p>') < got["askHtml"].index(
+        'data-doc="thread-post-thread"'
     )
     assert "post-title" not in got["sameHtml"] and headline not in got["sameHtml"]
     assert 'data-doc="post-post-same"' in got["sameHtml"]
@@ -5088,3 +5052,152 @@ def test_site_decision_labels_reuse_server_fields_and_preserve_older_inputs() ->
     assert "Answered 3:45 PM: Keep" in got["hostedLegacyAt"]
     assert "Closed 3:45 PM: Done elsewhere" in got["hostedClosed"]
     assert "Closed: Withdrawn." in got["rowClosed"]
+
+
+@pytest.mark.anyio
+async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1_700_000_100.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "web/old", {"text": "Migrate billing"})
+    d_old = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_old, {"question": "route", "lane": "lane-old", "channel": None})
+    daemon.submit("task", d_old, {"brief": "Audit invoices", "needs": {"node": "work"}})
+    t_old, r_old = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
+    daemon.submit("run.ended", r_old, {"outcome": "ok", "dollars": 1.0, "result": "Done."})
+    daemon.submit("decide", d_old, {"doc": QUESTION | {"title": "Cut over billing?"}})
+    dec_old = f"dec-{daemon.state.seq}"
+    daemon.submit("lane.asked", "lane-old", {"text": "Check billing alerts", "parent": d_old})
+    child_old = f"ask-{daemon.state.seq}"
+
+    now[0] = 1_700_000_200.0
+    daemon.submit("owner.said", "web/new", {"text": "Speed up dashboard"})
+    d_new = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_new, {"question": "route", "lane": "lane-new", "channel": None})
+    daemon.submit("task", d_new, {"brief": "Scope SSE stream", "needs": {"node": "work"}})
+    t_new, r_new = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
+    daemon.submit("run.started", r_new, {"host": "local", "stream": "/s/new.jsonl", "pid": 1})
+    daemon.submit("decide", d_new, {"doc": QUESTION | {"title": "Keep global band?"}})
+
+    daemon.submit("owner.said", "web/out", {"text": "Triage misc backlog"})
+    out_ask = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", out_ask, {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", out_ask, {"brief": "Old finished check"})
+    out_closed = f"task-{daemon.state.seq}"
+    daemon.submit("run.ended", f"run-{daemon.state.seq}", {"outcome": "ok", "dollars": 0.5, "result": "Done."})
+    daemon.submit("task", out_ask, {"brief": "Open misc check"})
+    out_open = f"task-{daemon.state.seq}"
+
+    daemon.submit("owner.said", "web/closed", {"text": "Finished drive"})
+    d_closed = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_closed, {"question": "route", "lane": "lane-closed", "channel": None})
+    daemon.submit("task", d_closed, {"brief": "Wrap up", "needs": {"node": "work"}})
+    daemon.submit("say", d_closed, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
+    daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/p-closed", "drawn": "h"})
+
+    view = web.project(daemon.state, now[0])
+    assert view["drive"] == d_new
+    assert [(r["id"], r["waiting"]) for r in view["drives"]] == [(d_new, 1), (d_old, 1), ("", 0)]
+    assert view["band"] == {"decisions": 2, "changes": 0, "incidents": []}
+    assert view["cost"]["dollars"] == pytest.approx(1.5)
+    assert set(view["asks"]) == {d_new} and set(view["tasks"]) == {t_new}
+    assert "page-lane-new" in view["pages"] and "page-lane-old" not in view["pages"]
+
+    old_view = web.project(daemon.state, now[0], drive=d_old)
+    assert set(old_view["asks"]) == {d_old, child_old} and t_old in old_view["tasks"]
+    assert "page-lane-old" in old_view["pages"] and "page-lane-new" not in old_view["pages"]
+
+    outside = web.project(daemon.state, now[0], drive="")
+    assert outside["drive"] == "" and set(outside["asks"]) == {out_ask}
+    assert set(outside["tasks"]) == {out_open} and out_closed not in outside["tasks"]
+    assert web.item_row(daemon.state, out_closed, now[0])["id"] == out_closed
+    assert web.item_row(daemon.state, "page-lane-old", now[0])["id"] == "page-lane-old"
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def connect(query: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, dict]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        w.write(f"GET /stream{query} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        return r, w, await frames(r)
+
+    r1, w1, f1 = await connect("")
+    r2, w2, f2 = await connect(f"?drive={d_closed}&about={dec_old}")
+    r3, w3, f3 = await connect("?drive=")
+    try:
+        assert (f1["view"]["drive"], f2["view"]["drive"], f3["view"]["drive"]) == (d_new, d_old, "")
+        projected: list[str | None] = []
+        orig = web.project
+
+        def counted(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            projected.append(args[2] if len(args) > 2 else kwargs.get("drive"))
+            return orig(*args, **kwargs)
+
+        monkeypatch.setattr(web, "project", counted)
+        daemon.submit("run.alive", r_new, {"progress": "Edit: web.py"})
+        pushed = await frames(r1)
+        assert pushed["view"]["tasks"][t_new]["progress"] == "Edit: web.py"
+        assert set(projected) == {d_new, d_old, ""} and len(projected) == 3
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(frames(r2), 0.2)
+    finally:
+        for w in (w1, w2, w3):
+            w.close()
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]
+    lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
+    humanizers = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
+    script = "\n".join(
+        [
+            f"let view = {json.dumps(view, default=sorted)};",
+            "let moments = [];",
+            f"let route = {{ page: 'now', id: '', params: new URLSearchParams('drive={d_new}') }};",
+            f"const location = {{ hash: '#/now?drive={d_new}' }};",
+            "const lastRunProgress = new Map();",
+            "const lastTaskProgress = new Map();",
+            "const fetched = [];",
+            "const fetchItem = (id) => fetched.push(id);",
+            helpers,
+            lookups,
+            humanizers,
+            *(
+                fn(n)
+                for n in (
+                    "safeHref",
+                    "link",
+                    "driveSwitcherHTML",
+                    "collectionName",
+                    "projectFor",
+                    "scopeAsks",
+                    "scopeHTML",
+                )
+            ),
+            "const switcher = driveSwitcherHTML();",
+            "const scopedLink = safeHref('#/agents');",
+            "const explicitLink = safeHref('#/now?drive=');",
+            "route = { page: 'lane', id: 'lane-old', params: new URLSearchParams() };",
+            "const shouldShowMap = () => false;",
+            "const filteredQueue = () => [];",
+            "const askSummaryHTML = () => '';",
+            "scopeHTML();",
+            "console.log(JSON.stringify({ switcher, scopedLink, explicitLink, fetched }));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert f'href="#/now?drive={d_old}"' in got["switcher"] and 'href="#/now?drive="' in got["switcher"]
+    assert '<span class="nav-count">1</span>' in got["switcher"] and 'aria-current="true"' in got["switcher"]
+    assert got["scopedLink"] == f"#/agents?drive={d_new}" and got["explicitLink"] == "#/now?drive="
+    assert got["fetched"] == ["page-lane-old"]
