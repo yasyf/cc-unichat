@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import itertools
 import json
 import math
@@ -105,14 +106,14 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
     return reply
 
 
+def command(verb: str) -> click.Command:
+    return functools.reduce(lambda c, w: c.commands[w], verb.split(), main)
+
+
 def usage(*verbs: str) -> str:
-    named = verbs or DEFAULT_VERBS
     lines = []
-    for words in (verb.split() for verb in named):
-        cmd = main
-        for word in words:
-            cmd = cmd.commands[word]
-        shown = ["ccu", *words]
+    for verb in verbs or DEFAULT_VERBS:
+        cmd, shown = command(verb), ["ccu", *verb.split()]
         for p in cmd.params:
             if isinstance(p, click.Argument):
                 shown.append(f"{p.metavar or p.human_readable_name}{'...' if p.nargs == -1 else ''}")
