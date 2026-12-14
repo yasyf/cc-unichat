@@ -52,7 +52,8 @@ CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset({"tokens", "dollars", "session", "offset"})
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
-LANE_QUIET, TASK_QUIET = frozenset("pending held run wait asks".split()), frozenset("criteria spec pending".split())
+LANE_QUIET = frozenset("pending held run wait asks".split())
+TASK_QUIET = frozenset("criteria spec pending shared_work".split())
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
 ROW_FIELDS = tuple("id kind role status outcome title words supersedes head ready queued checks".split())
 PLUGIN = Path(__file__).with_name("plugin")
@@ -210,7 +211,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
             "Your final message is the item result: include the deliverable itself,"
             " never a pointer to a file on your machine."
         )
-        if sw := hosts.shared_work(state, subject):
+        if sw := n.get("shared_work"):
             out["work"] = sw
         if crit := n.get("criteria"):
             out["criteria"] = list(crit)

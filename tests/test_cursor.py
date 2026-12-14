@@ -1865,17 +1865,16 @@ async def test_cursor_usage_scoped_empty_runs_exact_match_and_unlabelled_ambigui
 
     client = CursorCloud("k", transport=httpx.MockTransport(handler))
     # M5: empty runs on scoped request returns zero, not $5 agent total.
-    assert await client.usage("bc-u", "cr-empty") == ({}, 0.0)
     assert await client.usage_scoped("bc-u", "cr-empty") == ({}, 0.0, True)
 
     # M6: exact run ID match across mixed rows ($3 not first $5); single unlabelled accepted only if unambiguous.
-    assert await client.usage("bc-u", "cr-mixed-id") == ({"inputTokens": 300}, pytest.approx(3.0))
-    assert await client.usage("bc-u", "cr-unlabelled-first") == ({"inputTokens": 300}, pytest.approx(3.0))
-    assert await client.usage("bc-u", "cr-runid") == ({"inputTokens": 300}, pytest.approx(3.0))
+    assert await client.usage_scoped("bc-u", "cr-mixed-id") == ({"inputTokens": 300}, pytest.approx(3.0), True)
+    assert await client.usage_scoped("bc-u", "cr-unlabelled-first") == ({"inputTokens": 300}, pytest.approx(3.0), True)
+    assert await client.usage_scoped("bc-u", "cr-runid") == ({"inputTokens": 300}, pytest.approx(3.0), True)
     assert await client.usage_scoped("bc-u", "cr-single-unlabelled") == ({"inputTokens": 300}, pytest.approx(3.0), True)
-    assert await client.usage("bc-u", "cr-single-wrong") == ({}, 0.0)
-    assert await client.usage("bc-u", "cr-two-unlabelled") == ({}, 0.0)
-    assert await client.usage("bc-u", "cr-wrong-and-unlabelled") == ({}, 0.0)
+    assert await client.usage_scoped("bc-u", "cr-single-wrong") == ({}, 0.0, True)
+    assert await client.usage_scoped("bc-u", "cr-two-unlabelled") == ({}, 0.0, True)
+    assert await client.usage_scoped("bc-u", "cr-wrong-and-unlabelled") == ({}, 0.0, True)
     assert await client.usage_scoped("bc-u", "cr-no-row-cost") == ({"inputTokens": 120}, 0.0, True)
     assert await client.usage_scoped("bc-u", "cr-agent-only") == ({"inputTokens": 500}, pytest.approx(5.0), False)
 

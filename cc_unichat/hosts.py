@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from . import config
-from .model import Ask, Decision, Lane, Run, State, Task
+from .model import Decision, Lane, Run, State, Task
 
 PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
@@ -180,16 +180,6 @@ def work_ref(task: Task, head: str | None, remote: bool) -> str | None:
     return head if head and (task.repo or (remote and PROFILES["hosts"].get("box_checkout"))) else task.needs.get("ref")
 
 
-def text(v: Any) -> str | None:
-    return v.strip() if isinstance(v, str) and v.strip() else None
-
-
-def shared_work(state: State, task: Task) -> str | None:
-    spec = task.needs.get("spec") or {}
-    kind = ask.kinds.get(spec.get("kind") or "") if isinstance(ask := state.subjects.get(task.ask), Ask) else None
-    return text((dict(kind or ()) | spec).get("work"))
-
-
 def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for d in deps(task):
@@ -201,7 +191,7 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
                 head = last.head if last else None
                 row = {"id": src.id, "kind": "task", "role": src.role, "title": src.title or src.brief[:160]}
                 if task.needs.get("node") == "review" and src.id == task.needs.get("work"):
-                    row |= {"brief": src.brief} | ({"work": sw} if (sw := shared_work(state, src)) else {})
+                    row |= {"brief": src.brief} | ({"work": sw} if (sw := src.needs.get("shared_work")) else {})
                 extra: dict[str, Any] = {
                     "outcome": src.outcome,
                     "run": last.id if last else None,
@@ -431,9 +421,6 @@ class CursorCloud:
         src = (next(hit, None) or {}) if runs is not None else {"usage": b.get("totalUsage"), "cost": b.get("cost")}
         u, c = src.get("usage") or {}, src.get("cost") or {}
         return u, float(c.get("chargedCents", c.get("rawCostCents", 0.0))) / 100, runs is not None
-
-    async def usage(self, aid: str, rid: str | None = None) -> tuple[dict[str, Any], float]:
-        return (await self.usage_scoped(aid, rid))[:2]
 
     async def stream(self, aid: str, *, last_event_id: str | None = None) -> AsyncIterator[SSE]:
         hdrs = {"Authorization": f"Bearer {self.api_key}", "Accept": "text/event-stream"}
