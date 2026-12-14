@@ -422,6 +422,14 @@ def stop(task: str, why: str) -> None:
     send("task.stopped", task, why=why)
 
 
+@main.command()
+@click.argument("record")
+@click.argument("fields")
+def launch(record: str, fields: str) -> None:
+    """Open launch-<token> before a cloud launch or update it; FIELDS is JSON: lane, owner, retained, proof."""
+    send("launch", record, **json.loads(fields))
+
+
 @main.command("stop-lane")
 @click.argument("lane")
 @click.argument("why")
