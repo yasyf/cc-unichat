@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import functools
 import io
 import json
 import os
@@ -86,10 +85,6 @@ def compact(value: Any, fields: Sequence[str] = (), budget: int = DEFAULT_BUDGET
     return "\n".join(clip(row, wide) for row in rows)
 
 
-def command(verb: str) -> click.Command:
-    return functools.reduce(lambda c, w: c.commands[w], verb.split(), cli.main)
-
-
 def named(p: click.Parameter) -> str:
     return p.opts[0].lstrip("-") if isinstance(p, click.Option) else p.name
 
@@ -109,7 +104,7 @@ def param_schema(p: click.Parameter) -> dict[str, Any]:
 
 
 def tool_spec(verb: str) -> dict[str, Any]:
-    name, cmd = verb.replace(" ", "_"), command(verb)
+    name, cmd = verb.replace(" ", "_"), cli.command(verb)
     params = [p for p in cmd.params if (name, named(p)) != ("show", "json")]
     props = {named(p): param_schema(p) for p in params} | (READ_PROPS if name in DESCRIPTIONS else {})
     schema = {"type": "object", "properties": props, "required": [named(p) for p in params if p.required]}
@@ -146,7 +141,7 @@ def run_log(subject: str = "", fields: Sequence[str] = (), budget: int = DEFAULT
 
 def run_verb(verb: str, args: Mapping[str, Any]) -> str:
     argv, tail, piped = verb.split(), [], ""
-    for p in command(verb).params:
+    for p in cli.command(verb).params:
         if (value := args.get(named(p))) is None:
             continue
         words = [v if isinstance(v, str) else json.dumps(v) for v in (value if isinstance(value, list) else [value])]
