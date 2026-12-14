@@ -60,17 +60,17 @@ A worker is given its item's brief, its kind's `work`, criteria and check comman
 
 A failed check or a reviewer's objection sends the item back to its worker with the failure, and its checks and review run again on the new result. When `max_rework` is used up the item is rejected and what comes after it stays blocked; everything else keeps running. A `job` item is graded by its own exit status and is not reworked, so end its command with whatever proves the output. A worker cannot end an item as not needed: every result goes to its checks and review, and the items after it run on it. An item whose need turns on a result, such as a card for research that may recommend nothing, stays out of the definition for the coordinator to add.
 
-The reviewer's brief lists only the criteria that have no check. It sees the item's complete brief, its applicable shared `work`, the result and the check outcomes, works in the item's `repo` at the worker's commit, can search the web, and ends with a pass or fail verdict and its reasons.
+The reviewer's brief lists only the criteria that have no check. It sees the item's complete brief, its applicable shared `work`, the result and the check outcomes, works in the item's `repo` at the worker's commit, can search the web, and ends with a pass or fail verdict and its reasons. It is not given the results the item was built from; `ccu show task-N.<item>` prints them.
 
 Ready work runs deepest in the graph first: a finished item's check or review, or an item whose dependencies just passed, starts ahead of an untouched first-generation item whatever its priority. `priority` orders work at the same depth.
 
 ## How a check runs
 
-A check is a job. Its `command` runs under `bash -lc` and its exit status is the grade. A worker that needs a measurement mid-item schedules its own with `ccu job ASK --yield -- COMMAND`: its run ends, the slot goes to other work, and the same worker is resumed with the job's output. `ASK` is `subject.ask` in the worker's prompt. A job that exits non-zero leaves the worker blocked and wakes the coordinator. An `implement` worker has no ccu and schedules none. Say so in the kind's work when its items may need one.
+A check is a job. Its `command` runs under `bash -lc` and its exit status is the grade. A worker that needs a measurement mid-item schedules its own with `ccu job ASK --yield -- COMMAND`: its run ends, the slot goes to other work, and the same worker is resumed with the job's output. The job runs in the worker's `repo` unless `--repo` and `--ref` name another. `ASK` is `subject.ask` in the worker's prompt. A job that exits non-zero leaves the worker blocked and wakes the coordinator. An `implement` worker has no ccu and schedules none. Say so in the kind's work when its items may need one.
 
 - Code hands the check its item's result as a file; `$CCU_RESULT` holds the path. A research worker's result is the text of its final reply, so the brief asks for the artifact as the whole result. Only a check is given it: a `job` item and a teardown read nothing from ccu.
 - When the worker ran in a checkout, on this machine or on a box, the check's tree is the item's `repo` at the commit that checkout ended on; code pushes that commit when the worker did not. An `implement` worker runs on a Cursor cloud VM and pushes the one branch it was started on; its check and its review run at that branch's tip. Its brief names no branch: a second branch leaves the item with no recorded head, and its checks then run on the default tree. It opens no pull request; a `rote` item after it opens one.
-- On `box`, the default, the command runs on a fresh machine with the `repo` fetched. On `local` it runs on the daemon's machine in the daemon user's login shell, which suits a check that only reads the result; with no `repo` it runs outside any checkout. A check's box has no ccu; an agent's box does. A `local` job or check with a `repo` needs that repository configured as a local clone, and `check` refuses the definition otherwise.
+- On `box`, the default, the command runs on a fresh machine with the `repo` fetched one commit deep, so a check that reads history runs `local`. On `local` it runs on the daemon's machine in the daemon user's login shell, which suits a check that only reads the result; with no `repo` it runs outside any checkout. A check's box has no ccu; an agent's box does. A `local` job or check with a `repo` needs that repository configured as a local clone, and `check` refuses the definition otherwise.
 - The last 32,000 characters of output go back to the worker as the failure, so print what is wrong.
 
 ## Commands and their output
@@ -138,7 +138,7 @@ This adds `stamina`, makes the unstarted `table` wait for it, raises `backoff`, 
 
 An item is started once a run for it has been dispatched. First-generation items within the worker limit are started the moment the drive starts.
 
-- A started item takes new `work`, `criteria`, `checks`, `verify` and `priority`, directly or through its kind. Its checks and review reopen and run against the new definition, finished items included.
+- A started item takes new `work`, `criteria`, `checks`, `verify` and `priority`, directly or through its kind. Its checks and review reopen and run against the new definition, finished items included, so a check has to give the same answer after its item's change has landed: compare against the change's own base, never the tip of the default branch.
 - A started item refuses a change to its `brief`, `worker`, `after` or any other field, and cannot be dropped. Add a new item for the changed work.
 - A change that would reopen an item is refused while an item after it is running.
 - A new item placed after an item that already failed is refused, since it would never run. Add the fix with no edge to the failed item, and point the unstarted items that waited on the failed one at the fix by replacing their `after`.
