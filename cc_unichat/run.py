@@ -94,7 +94,8 @@ def ask_facts(state: State, ask: object) -> dict[str, Any]:
         return {}
     live = sorted(reduce.live_tasks(state, ask), key=lambda t: seq(t.id))
     last: dict[str, Any] | None = None
-    if pub := [p for p in reduce.updates_for(state, ask) if p.ref]:
+    ps = (p for p in reduce.told(state, ask) if p.ref and not (p.returned or p.draft or p.gone))
+    if pub := [p for p in ps if not p.id.endswith(".thread") and not isinstance(state.subjects.get(p.about), Decision)]:
         last = {"post": (p := pub[-1]).id, "at": spend.clock(state, p.at), "summary": flat(p.doc)[:200]}
         last |= {"lands": spend.clock(state, p.lands)} if p.lands is not None else {}
     return {"running": [task_row(state, t) for t in live], "last_told": last}

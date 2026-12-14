@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import cci, changes, picture, run
+from cc_unichat import cci, changes, context, picture, run
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
@@ -108,6 +108,7 @@ async def test_runtime_keeps_research_eligible_and_safe_while_prose_hold_is_mode
             "run.start": start_run,
             "operator.tell": tell_operator,
             "context.read": context_read,
+            "context.file": context.file_result,
             "context.write": context_write,
             "enqueue": enqueue,
             "change.read": noop,
@@ -226,17 +227,19 @@ async def test_runtime_keeps_research_eligible_and_safe_while_prose_hold_is_mode
         assert context_writes == [] and not list(daemon.state.of(Record))
         assert enqueues == [] and daemon.state["o/r#7"].ready is False
 
-        # Runtime guarantee (PR #149): completing the research run never auto-puts a context record.
+        # Completing a research run without its own put automatically files an RS record into the lane context.
         daemon.submit(
             "run.ended",
             research_run,
             {"outcome": "ok", "result": "R2 cold read p95 is 140 ms; saved local draft RS-r2.md only."},
         )
         daemon.submit("run.ended", hold_run, {"outcome": "ok"})
-        await asyncio.gather(*list(daemon.running))
+        while daemon.running:
+            await asyncio.gather(*list(daemon.running))
         assert daemon.state[research_task].outcome == "ok"
-        assert context_writes == []
-        assert not list(daemon.state.of(Record))
+        assert len(context_writes) == 1
+        assert context_writes[0]["id"] == f"store-v2/RS-{research_task}"
+        assert daemon.state[f"store-v2/RS-{research_task}"].pr == 99
         assert enqueues == [] and daemon.state["o/r#7"].ready is False
         assert not list(daemon.state.of(Post))
 
@@ -251,9 +254,10 @@ async def test_runtime_keeps_research_eligible_and_safe_while_prose_hold_is_mode
             }
         )
         assert "seq" in put_res
-        await asyncio.gather(*list(daemon.running))
-        assert len(context_writes) == 1
-        assert context_writes[0]["id"] == "store-v2/RS-lane-store"
+        while daemon.running:
+            await asyncio.gather(*list(daemon.running))
+        assert len(context_writes) == 2
+        assert context_writes[1]["id"] == "store-v2/RS-lane-store"
         assert daemon.state["store-v2/RS-lane-store"].pr == 99
 
         assert daemon.log.replay() == daemon.state
@@ -277,7 +281,14 @@ async def test_live_coordinator_inbox_preserves_verbatim_operator_hold_scope(
 
     daemon = Daemon(
         Log(tmp_path / "log.db"),
-        {"run.start": start_run, "context.read": noop, "judge": noop, "title": noop},
+        {
+            "run.start": start_run,
+            "context.read": noop,
+            "context.file": context.file_result,
+            "context.write": noop,
+            "judge": noop,
+            "title": noop,
+        },
     )
     try:
         daemon.submit("budget.configured", BUDGET, DEFAULT)
@@ -313,7 +324,10 @@ async def test_live_coordinator_inbox_preserves_verbatim_operator_hold_scope(
         research_run = f"run-{research_res['seq']}"
         assert daemon.state[research_run].open and daemon.state[research_run].role == "research"
         daemon.submit("run.ended", research_run, {"outcome": "ok", "result": "Measured 140 ms p95."})
-        assert not list(daemon.state.of(Record))
+        while daemon.running:
+            await asyncio.gather(*list(daemon.running))
+        rec_id = f"store-v2/RS-task-{research_res['seq']}"
+        assert daemon.state[rec_id].path == f"context/store-v2/research/RS-task-{research_res['seq']}.md"
         assert not list(daemon.state.of(Post))
     finally:
         await close_daemon(daemon)
