@@ -83,7 +83,6 @@ class Ask(Subject):
     about: str | None = None
     deleted: bool = False
     parent: str | None = None
-    origin: str | None = None
     brief: str | None = None
     deliverable: str = ""
     doing: str = ""

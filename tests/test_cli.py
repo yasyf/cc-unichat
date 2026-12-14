@@ -164,6 +164,8 @@ def test_cli_ask_batch_and_show_list_send_expected_events(monkeypatch: pytest.Mo
     assert CliRunner().invoke(main, ["lane", "lane-a", "--brief", "Plan A", "--fresh"]).exit_code == 0
     assert CliRunner().invoke(main, ["lane", "lane-a", "--brief", "Plan B"]).exit_code == 0
     assert CliRunner().invoke(main, ["ask", "lane-child", "Own storage", "--parent", "ask-1"]).exit_code == 0
+    bad_from = CliRunner().invoke(main, ["ask", "lane-child", "Own storage", "--from", "ask-1"])
+    assert bad_from.exit_code == 2 and "--from" in bad_from.output
     assert CliRunner().invoke(main, ["ask-parent", "ask-5", "Which table?"]).exit_code == 0
     assert CliRunner().invoke(main, ["forward-to-parent", "chg-1", "PR open"]).exit_code == 0
     assert CliRunner().invoke(main, ["forward-to-parent", "ask-5", "All done", "--done"]).exit_code == 0

@@ -398,14 +398,10 @@ def schedule(task: str, priority: int | None, after: tuple[str, ...], clear_afte
 @click.argument("lane")
 @click.argument("words")
 @click.option("--parent", metavar="ASK", help="Spawn or reuse a child lane under this ask.")
-@click.option("--from", "from", metavar="ASK", help="The ask holding the message this hands on: it shows them.")
 @click.option("--deliverable", help="What done means, in the owner's words.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
 def ask(lane: str, words: str, **kw: Any) -> None:
-    """Open an ask on a lane, yours for work no open ask covers, and print its id; --parent spawns a child lane.
-
-    With --from, WORDS is the brief.
-    """
+    """Open an ask on a lane, yours for work no open ask covers, and print its id; --parent spawns a child lane."""
     send("lane.asked", lane, text=words, **{k: v for k, v in kw.items() if v is not None})
 
 

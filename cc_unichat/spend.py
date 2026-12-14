@@ -68,8 +68,6 @@ def lane_of(state: State, id: str) -> str | None:
 
 
 def answered_card(state: State, ask: Ask) -> Decision | None:
-    if ask.origin and isinstance(src := state.subjects.get(ask.origin), Ask) and (card := answered_card(state, src)):
-        return card
     if not isinstance(card := state.subjects.get(ask.about or ""), Decision):
         return None
     if ask.lane is None or (card.answer is not None and ask.words.strip().casefold() == card.answer.strip().casefold()):
