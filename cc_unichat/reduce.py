@@ -1396,9 +1396,7 @@ def notify_cleanup(state: State, event: Event, lane_id: str) -> Result:
     owner = cleanup_owner(state.subjects, lane_id, state[lane_id].cleanup_owner)
     if owner not in state.subjects:
         state = state.put(Lane(id=owner, wait=OWNER, channel=model.dashboard(owner)))
-    aid = f"ask-cleanup-{lane_id}.{owner}"
-    ask = aid if isinstance(a := state.subjects.get(aid), Ask) and a.open else None
-    return settle(deliver(state, owner, event, ask), owner, event)
+    return settle(deliver(state, owner, event), owner, event)
 
 
 @on("lane.stopped")
