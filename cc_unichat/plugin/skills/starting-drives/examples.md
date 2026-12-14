@@ -15,7 +15,7 @@ Three drives of different shape, then the patterns they share. Each definition i
 
 ```console
 $ ccu drive check drive-check-scratch examples/research.json
-ok: 5 items, first-generation width 4, worker limit 10, job limit 10
+ok: 5 items, first-generation width 4, worker limit 10
 ```
 
 - **Deliverable.** One report per library and a comparison table whose every cell links to the report section behind it.
@@ -37,7 +37,7 @@ All three checks read `$CCU_RESULT` and run `host: local`, since they need no re
 
 ```console
 $ ccu drive check drive-check-scratch examples/decision.json
-ok: 7 items, first-generation width 3, worker limit 10, job limit 10
+ok: 7 items, first-generation width 3, worker limit 10
 ```
 
 - **Deliverable.** A ruling for every open question, each with a record.
@@ -60,7 +60,7 @@ Check `card` reads `$CCU_RESULT`. The two `bench` commands read nothing from ccu
 
 ```console
 $ ccu drive check drive-check-scratch examples/migration.json
-ok: 8 items, first-generation width 3, worker limit 10, job limit 10
+ok: 8 items, first-generation width 3, worker limit 10
 ```
 
 - **Deliverable.** No call to the old client remains and CI is green.

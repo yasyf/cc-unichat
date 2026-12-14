@@ -81,7 +81,7 @@ A check is a job. Its `command` runs under `bash -lc` and its exit status is the
 $ ccu lane lane-pass --ledger "lane for drive check"
 {"seq": 5}
 $ ccu drive check lane-pass examples/research.json
-ok: 5 items, first-generation width 4, worker limit 10, job limit 10
+ok: 5 items, first-generation width 4, worker limit 10
 $ ccu drive start lane-decision examples/decision.json
 {"seq": 12, "ask": "ask-12", "tasks": {"q-storage": "task-12.q-storage", "q-cache": "task-12.q-cache", "exp-cache": "task-12.exp-cache", "exp-cache-teardown": "task-12.exp-cache-teardown", "card-storage": "task-12.card-storage", "card-cache": "task-12.card-cache", "fit-state": "task-12.fit-state"}}
 $ ccu drive stop lane-decision "decision capture finished"
@@ -89,7 +89,7 @@ $ ccu drive stop lane-decision "decision capture finished"
 ```
 
 - `ccu lane LANE --ledger LINE` or `--brief TEXT` makes the lane if ccu does not hold it, and starts nothing.
-- `check` is a dry run of `start` against the daemon's live state. The worker and job limits it prints are this machine's caps, lowered by `limits.workers` and `limits.jobs`.
+- `check` is a dry run of `start` against the daemon's live state. The worker limit it prints is this machine's cap, lowered by `limits.workers`.
 - `start` dispatches the first generation and prints the ask and each item's task id. `revise` prints the same map. It wakes no one: the coordinator first runs when an item finishes with nothing after it or is rejected, and a worker's `ccu tell` is held until then.
 - A lane keeps the brief it has. On a lane whose coordinator has already run, `ccu lane LANE --brief TEXT --fresh` makes its next wake read the new one.
 - `ccu show ask-12 --list` lists every task of the drive with its state, and `ccu show task-12.card-cache` prints one as JSON, including `runs` and `blocked_by`.

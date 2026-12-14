@@ -180,15 +180,14 @@ def work_ref(task: Task, head: str | None, remote: bool) -> str | None:
     return head if head and (task.repo or (remote and PROFILES["hosts"].get("box_checkout"))) else task.needs.get("ref")
 
 
+def text(v: Any) -> str | None:
+    return v.strip() if isinstance(v, str) and v.strip() else None
+
+
 def shared_work(state: State, task: Task) -> str | None:
     spec = task.needs.get("spec") or {}
-    if "work" in spec:
-        raw = spec["work"]
-    elif (k := spec.get("kind")) and isinstance(ask := state.subjects.get(task.ask), Ask):
-        raw = (ask.kinds.get(k) or {}).get("work")
-    else:
-        return None
-    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+    kind = ask.kinds.get(spec.get("kind") or "") if isinstance(ask := state.subjects.get(task.ask), Ask) else None
+    return text((dict(kind or ()) | spec).get("work"))
 
 
 def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:

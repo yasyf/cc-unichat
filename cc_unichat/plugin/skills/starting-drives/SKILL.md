@@ -83,7 +83,7 @@ ccu drive revise LANE change.json       # only what changes; applied at once
 ccu drive stop LANE "<why>"             # permanent for the lane
 ```
 
-`check` prints one line, such as `ok: 7 items, first-generation width 3, worker limit 10, job limit 10`, or the list of what it refuses. Fix the definition until it passes, then start; `start` prints the ask id that the later commands use.
+`check` prints one line, such as `ok: 7 items, first-generation width 3, worker limit 10`, or the list of what it refuses. Fix the definition until it passes, then start; `start` prints the ask id that the later commands use.
 
 Look once after starting. The graph shows every scouted item. Running workers equal the limit unless nothing more is ready. The first finished item shows its checks run and its review started. Where one of these is missing, revise the definition, since a steer to the coordinator fixes only one turn.
 
