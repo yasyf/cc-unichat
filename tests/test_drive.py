@@ -7853,6 +7853,7 @@ def test_shared_kind_work_revise_and_complete_reviewer_context() -> None:
 
     pa = run.projection(story.state, ta)
     assert pa["subject"]["brief"] == long_brief and pa["work"] == shared_v1
+    assert "shared_work" not in pa["subject"]["needs"]
     assert run.projection(story.state, tov)["work"] == override_text
     assert "work" not in run.projection(story.state, tclr)
 
@@ -7861,6 +7862,7 @@ def test_shared_kind_work_revise_and_complete_reviewer_context() -> None:
         story("run.ended", live_run(story.state, tid), outcome="ok", result=res)
 
     ra_rev, rov_rev, rclr_rev = f"{ta}.review", f"{tov}.review", f"{tclr}.review"
+    assert story.state[ra_rev].needs["work"] == ta
     ev_a = run.projection(story.state, ra_rev)["evidence"][0]
     assert ev_a["title"] == "Engine A report" and ev_a["brief"] == long_brief and ev_a["work"] == shared_v1
     assert run.projection(story.state, rov_rev)["evidence"][0]["work"] == override_text
@@ -7890,7 +7892,13 @@ def test_shared_kind_work_revise_and_complete_reviewer_context() -> None:
     pa_v2 = run.projection(story.state, ta)
     assert pa_v2["subject"]["brief"] == long_brief and pa_v2["work"] == shared_v2
 
-    story("drive.revised", ask_id, revise={"items": [{"id": "later", "kind": "report", "brief": "Report later"}]})
+    story(
+        "drive.revised",
+        ask_id,
+        revise={"items": [{"id": "ov", "work": None}, {"id": "later", "kind": "report", "brief": "Report later"}]},
+    )
+    assert story.state[rov_rev].open and "work" not in run.projection(story.state, rov_rev)["evidence"][0]
+    assert "work" not in run.projection(story.state, tov)
     assert run.projection(story.state, f"task-{s}.later")["work"] == shared_v2
 
     research_example = Path(__file__).parent.parent / "cc_unichat/plugin/skills/starting-drives/examples/research.json"

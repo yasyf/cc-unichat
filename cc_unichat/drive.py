@@ -13,7 +13,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from . import hosts, reduce
-from .hosts import BOX, JOB, PROFILES, parse_json, seq, text
+from .hosts import BOX, JOB, PROFILES, parse_json, seq
 from .model import OWNER, Ask, Event, Lane, Run, State, Subject, Task, until
 
 SCHEMA = json.loads(files(__package__).joinpath("drive.schema.json").read_text())
@@ -25,7 +25,7 @@ TASK_IMMUTABLE = ("brief", "role", "repo", "effort", "group", "advances", "pick"
 NEEDS_IMMUTABLE = ("max_rework", "block_successors", "teardown", "command", "host", "ref")
 DEFAULT_REWORK, DEAD = 2, frozenset(("stopped", "failed", "rejected"))
 RUNTIME_NEEDS = ("reworks", "failures", "history", "fence_seq", "yielded_run", "children", "pending")
-MUTABLE_NEEDS = ("criteria", "pool_limit", "limits", "spec")
+MUTABLE_NEEDS = ("criteria", "pool_limit", "limits", "spec", "shared_work")
 NO_EVENT = Event(0, 0.0, "", "", {})
 Chk = Callable[..., bool]
 
@@ -109,8 +109,8 @@ def ask_works(subjects: Mapping[str, Subject], ask_id: str) -> list[Task]:
     return sorted(ws, key=lambda t: (t.needs.get("order", 0), seq(t.id), t.id))
 
 
-def substantive(v: Any) -> bool:
-    return bool((s := text(v)) and sum(any(c.isalnum() for c in w) for w in s.split()) >= 2)
+def substantive(v: str) -> bool:
+    return sum(any(c.isalnum() for c in w) for w in v.split()) >= 2
 
 
 def verdict_marked(body: str | None) -> bool:
@@ -134,7 +134,7 @@ def evaluate_verdict(review_task: Task | None, body: str | None) -> tuple[bool, 
     if type(v.get("verdict")) is not str or v["verdict"] not in ("pass", "fail"):
         return bad("missing_evidence", f"invalid verdict {v.get('verdict')!r}")
     raw = v.get("failed") if v["verdict"] == "fail" and "failed" in v else v.get("reasons")
-    reasons = [s for r in raw if (s := text(r))] if isinstance(raw, list) else []
+    reasons = [s for r in raw if isinstance(r, str) and (s := r.strip())] if isinstance(raw, list) else []
     if v["verdict"] == "fail":
         if not reasons:
             return bad("missing_evidence", "review failed without reasons")
@@ -198,7 +198,7 @@ def validate_fields(
         if rrole == "implement" and not partial:
             report(hosts.valid_work(rrole, {"repo": repo}, local=local, roles=TASK_ROLES), "verify: ")
         extra = {k: v for k, v in (("repo", repo), ("ref", ref)) if v}
-        fp_ex = extra | ({"work": wt} if (wt := text(eff.get("work"))) else {})
+        fp_ex = extra | ({"work": w} if (w := eff.get("work")) else {})
         fp = digest(dict(role=rrole, criteria=unchecked, checks=[j["fp"] for j in jobs]) | fp_ex)
         review = dict(role=rrole, criteria=unchecked, fp=fp) | extra
     mr = DEFAULT_REWORK if (v := eff.get("max_rework")) is None else int(v)
@@ -291,6 +291,7 @@ def compile_drive(
         cmd = eff.get("command") if role == JOB else None
         opt = {
             "criteria": kf["crit"] or None,
+            "shared_work": eff.get("work"),
             "pool_limit": limits.get("jobs" if role == JOB else "workers"),
             "limits": dict(limits) or None,
             "teardown": eff.get("teardown"),
