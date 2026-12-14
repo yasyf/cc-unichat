@@ -485,7 +485,8 @@ def filed(state: State, event: Event) -> Result:
     done = run.role == "research" and run.outcome == "ok" and run.result and lane and lane.context
     if not was_open or not done or any(r.run == run.id for r in state.of(Record)):
         return state, effects
-    text = f"---\nid: RS-{run.about}\n---\n\n# {state[run.about].brief.splitlines()[0]}\n\n{run.result}\n"
+    rid = re.sub(r"[^a-z0-9-]", "-", run.about.lower())
+    text = f"---\nid: RS-{rid}\n---\n\n# {state[run.about].brief.splitlines()[0]}\n\n{run.result}\n"
     return state, [*effects, Effect("context.file", {"lane": lane.id, "text": text, "run": run.id})]
 
 

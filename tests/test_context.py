@@ -2262,6 +2262,7 @@ async def test_every_runs_rules_carry_the_owners_brief_and_constraints_verbatim(
 async def test_a_research_run_that_files_nothing_has_its_result_filed_into_the_lane_context(tmp_path: Path) -> None:
     log = Log(tmp_path / "log.db")
     brief = "Rethink the verification picks\nGoal: one strategy"
+    drive = {"deliverable": "Pick one strategy", "items": [{"id": "q-T4", "worker": "research", "brief": brief}]}
     state, _ = replay(
         log,
         State(),
@@ -2269,18 +2270,19 @@ async def test_a_research_run_that_files_nothing_has_its_result_filed_into_the_l
             (1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}),
             (2.0, "owner.said", "C1/1.0", {"text": "Start store-v2", "channel": "C1"}),
             (3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-store", "channel": "C1"}),
-            (4.0, "task", "ask-2", {"brief": brief, "role": "research"}),
+            (4.0, "drive.started", "ask-2", {"drive": drive}),
         ],
     )
+    run_id = "run-4-task-4.q-T4"
     ended = {"outcome": "ok", "result": "Lean beats Verus for agents."}
-    state, out = log.append(state, 5.0, "run.ended", "run-4", ended)
+    state, out = log.append(state, 5.0, "run.ended", run_id, ended)
     filed = [effect for _, effect in out if effect.kind == "context.file"]
-    text = "---\nid: RS-task-4\n---\n\n# Rethink the verification picks\n\nLean beats Verus for agents.\n"
-    assert filed == [Effect("context.file", {"lane": "lane-store", "text": text, "run": "run-4"})]
+    text = "---\nid: RS-task-4-q-t4\n---\n\n# Rethink the verification picks\n\nLean beats Verus for agents.\n"
+    assert filed == [Effect("context.file", {"lane": "lane-store", "text": text, "run": run_id})]
     kind, subject, data = await context.file_result("5.0", filed[0], state)
     state, _ = log.append(state, 6.0, kind, subject, data)
-    assert state["store-v2/RS-task-4"].path == "context/store-v2/research/RS-task-4.md"
-    state, again = log.append(state, 7.0, "run.ended", "run-4", {"outcome": "ok", "result": "again"})
+    assert state["store-v2/RS-task-4-q-t4"].path == "context/store-v2/research/RS-task-4-q-t4.md"
+    state, again = log.append(state, 7.0, "run.ended", run_id, {"outcome": "ok", "result": "again"})
     assert [effect for _, effect in again if effect.kind == "context.file"] == []
 
 
