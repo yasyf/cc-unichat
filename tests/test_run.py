@@ -3304,7 +3304,7 @@ async def test_resumed_owner_wake_omits_projection_and_strips_run_ended_noise(
     assert seen[0][0][-3:] == ["resume", "s-warm", "-"] and "projection" not in resumed
     assert resumed["changed"] == {"tasks": [{"id": "task-5", "role": "builder", "title": "work", "outcome": "ok"}]}
     [ended] = resumed["events"]
-    assert ended["data"] == {"outcome": "ok", "result": "done"}
+    assert ended["data"] == {"outcome": "ok"}
 
     now = time.time()
     warm_task = Task(
@@ -3373,8 +3373,8 @@ async def test_fresh_lane_cuts_off_warm_sessions_and_carries_missed_returns(
     payload = json.loads(raw)
     assert "resume" not in argv and argv[-1] == "-" and "session" not in payload
     assert payload["projection"]["returns"] == [
-        {"task": "task-5", "run": "run-5", "outcome": "ok", "result": "First sibling found a release blocker"},
-        {"task": "task-6", "run": "run-8-task-6", "outcome": "ok", "result": "Second sibling finished"},
+        {"task": "task-5", "run": "run-5", "outcome": "ok"},
+        {"task": "task-6", "run": "run-8-task-6", "outcome": "ok"},
     ]
 
     prior_task = Task(id="task-0", wait=None, ask="ask-3", lane="lane-b", role="research", brief="old", outcome="ok")
@@ -3551,7 +3551,7 @@ def test_a_warm_wake_gets_one_short_line_per_changed_subject_and_reads_the_rest_
         rec_new,
     )
     after = run.projection(after_state, "lane-a")
-    assert after["returns"] == [{"task": "task-1", "run": "run-10", "outcome": "ok", "result": "done"}]
+    assert after["returns"] == [{"task": "task-1", "run": "run-10", "outcome": "ok"}]
 
     delta = run.projection_diff(before, after)
     assert "returns" not in delta and delta["caps"] == "changed"
@@ -3680,7 +3680,7 @@ def test_cold_projection_with_pr_change_and_finished_tasks_stays_small() -> None
     }
     assert not ({"body", "files", "comments", "heard", "prs", "reviewed"} & pr_row.keys())
     assert [t["id"] for t in proj["tasks"]] == ["task-62", "task-63", "task-64"]
-    assert proj["returns"] == [{"task": "task-63", "run": "run-63", "outcome": "ok", "result": "ready to merge"}]
+    assert proj["returns"] == [{"task": "task-63", "run": "run-63", "outcome": "ok"}]
 
     raw = json.dumps(proj, default=sorted)
     assert raw.count("Goal: shrink cold wakes") == 1
@@ -3850,7 +3850,7 @@ def test_cold_projection_keeps_everything_coordinator_needs_for_next_step() -> N
     assert by_id["proj/DV001"] == {"id": "proj/DV001", "kind": "record", "status": "open", "title": "Scope drifted"}
     assert [t["id"] for t in proj["tasks"]] == ["task-1", "task-2"]
     assert [r["id"] for r in proj["runs"]] == ["run-2"]
-    assert proj["returns"] == [{"task": "task-2", "run": "run-3", "outcome": "ok", "result": "flake in auth"}]
+    assert proj["returns"] == [{"task": "task-2", "run": "run-3", "outcome": "ok"}]
     assert [r["words"] for r in proj["rulings"]] == ["keep it small"]
     assert proj["brief"] == "Ship v2" and "brief" not in proj["subject"]
     assert proj["context"] == ["proj/DV001 [deviation open] Scope drifted"]
@@ -5353,11 +5353,15 @@ def test_task_return_prompt_names_run_and_task_ids_and_owner_prompt_points_to_cc
     resumed = json.loads(run.prompt(state, turn.data, resumed=True))
     [ended] = resumed["events"]
     assert ended["subject"] == "run-5" and ended["task"] == "task-5"
-    assert ended["data"] == {"outcome": "ok", "result": long_result}
+    assert ended["data"] == {"outcome": "ok"}
 
     cold = json.loads(run.prompt(state, turn.data, resumed=False))
     [cold_ended] = cold["events"]
     assert cold_ended["subject"] == "run-5" and cold_ended["task"] == "task-5"
+    assert cold_ended["data"] == {"outcome": "ok"}
+    assert cold["projection"]["returns"] == [{"task": "task-5", "run": "run-5", "outcome": "ok"}]
+    assert long_result not in json.dumps(resumed) and long_result not in json.dumps(cold)
+    assert state["run-5"].result == long_result
 
     assert run.returned(state, Event(6, 0.0, "run.ended", "run-3", {"outcome": "ok"})) == {}
 

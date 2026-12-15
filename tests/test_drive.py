@@ -2567,10 +2567,12 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
         owner_eff = next(e for _, e in daemon.log.pending() if e.kind == "run.start" and e.data["run"] == owner_run)
         p_owner = json.loads(run.prompt(daemon.state, owner_eff.data, resumed=False).decode())
         rev_ev = next(e for e in p_owner["events"] if e["subject"] == r_draft_rev)
-        assert rev_ev["work"] == {"task": draft, "run": r_draft1, "result": json.dumps(doc)}
+        assert rev_ev["work"] == {"task": draft, "run": r_draft1}
+        assert "result" not in rev_ev["data"]
         chk_evs = [e for e in p_owner["events"] if e.get("task") == f"{draft}.check.valid"]
         assert chk_evs and all("work" not in e for e in chk_evs)
-        assert doc["title"] in json.dumps(p_owner["projection"].get("returns", []))
+        assert {"task": draft, "run": r_draft1, "outcome": "ok"} in p_owner["projection"].get("returns", [])
+        assert doc["title"] not in json.dumps(p_owner) and daemon.state[r_draft1].result == json.dumps(doc)
 
         # Coordinator posts via normal ccu decide and adds deferred dependents via ccu drive revise.
         async with await daemon.listen(home1 / "ccu.sock"):
@@ -2733,7 +2735,8 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
         for resumed in (False, True):
             p_o2 = json.loads(run.prompt(d2.state, o2_eff.data, resumed=resumed).decode())
             assert p_o2["events"] == [e for e in p_o2["events"] if e["subject"] == r_rev_r1]
-            assert p_o2["events"][0]["work"] == {"task": draft2, "run": r_draft2_r1, "result": json.dumps(doc)}
+            assert p_o2["events"][0]["work"] == {"task": draft2, "run": r_draft2_r1}
+            assert json.dumps(doc) not in json.dumps(p_o2) and d2.state[r_draft2_r1].result == json.dumps(doc)
         # Stale round-0 review event must NOT attach round-1's work doc!
         r0_ev = next(e for e in d2.log.events() if e.kind == "run.ended" and e.subject == r_rev_r0)
         assert "work" not in run.returned(d2.state, r0_ev)
@@ -2747,7 +2750,7 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
         assert o3 is not None
         o3_eff = next(e for _, e in d2.log.pending() if e.kind == "run.start" and e.data["run"] == o3)
         p_o3 = json.loads(run.prompt(d2.state, o3_eff.data, resumed=False).decode())
-        assert p_o3["events"][0]["work"] == {"task": chk_d2, "run": r_chk_d2, "result": json.dumps(doc)}
+        assert p_o3["events"][0]["work"] == {"task": chk_d2, "run": r_chk_d2}
     finally:
         for t in list(d2.running):
             t.cancel()

@@ -102,7 +102,7 @@ def test_ten_busy_agents_allow_thirty_shared_jobs_across_lanes_and_finished_job_
     assert (JOB, job_31) in started_kinds
     assert ("builder", agent_11) not in started_kinds
     after_proj = run.projection(story.state, "lane-a")
-    expected = {"task": story.state[job_runs[0]].about, "run": job_runs[0], "outcome": "ok", "result": "p99=12ms"}
+    expected = {"task": story.state[job_runs[0]].about, "run": job_runs[0], "outcome": "ok"}
     assert expected in after_proj["returns"]
     assert after_proj["caps"]["agents"] == {"in_use": 10, "cap": 10, "scope": "lane"}
     assert after_proj["caps"]["jobs"] == {"in_use": 30, "cap": 30, "scope": "shared"}
@@ -696,18 +696,8 @@ async def test_remote_builder_delegates_mac_work_to_operator_task_under_same_ask
     await asyncio.sleep(0.05)
     assert d.state[op1.id].outcome == "ok" and d.state[op2.id].outcome == "ok"
     lane_returns = [item for lane_id, proj in woke if lane_id == "lane-a" for item in proj.get("returns", ())]
-    assert {
-        "task": op1.id,
-        "run": op1_run.id,
-        "outcome": "ok",
-        "result": "Rebaked image and retired old boxes",
-    } in lane_returns
-    assert {
-        "task": op2.id,
-        "run": op2_run.id,
-        "outcome": "ok",
-        "result": "macOS wake test passed on disposable Mac",
-    } in lane_returns
+    assert {"task": op1.id, "run": op1_run.id, "outcome": "ok"} in lane_returns
+    assert {"task": op2.id, "run": op2_run.id, "outcome": "ok"} in lane_returns
 
     for t in list(d.running):
         t.cancel()
