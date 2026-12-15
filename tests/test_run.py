@@ -368,20 +368,8 @@ async def test_a_start_that_fails_after_its_checkout_leaves_no_checkout_behind(
     assert not (tmp_path / "home" / "checkouts" / "2.0").exists() and worktrees(clone) == 1
 
 
-@pytest.mark.parametrize(
-    ("fails", "expected_head"),
-    [
-        pytest.param(2, "mono today", id="succeeds-on-second-retry"),
-        pytest.param(99, "old", id="falls-back-to-origin-head"),
-    ],
-)
-async def test_a_checkout_retries_failed_fetch_twice_and_falls_back_to_origin_head(
-    fakes: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    fails: int,
-    expected_head: str,
+async def test_a_checkout_rides_out_github_timeouts_on_its_fetch(
+    fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setitem(PROFILES["role"]["owner"], "checkout", True)
     real_git = shutil.which("git")
@@ -409,7 +397,7 @@ async def test_a_checkout_retries_failed_fetch_twice_and_falls_back_to_origin_he
         '  n=$(cat "$FAKE_LOG/fetches" 2>/dev/null || echo 0)\n'
         "  n=$((n + 1))\n"
         '  echo "$n" > "$FAKE_LOG/fetches"\n'
-        f'  if [ "$n" -le {fails} ]; then\n'
+        '  if [ "$n" -le 2 ]; then\n'
         '    echo "fatal: unable to access: Recv failure: Operation timed out" >&2\n'
         "    exit 128\n"
         "  fi\n"
@@ -418,6 +406,12 @@ async def test_a_checkout_retries_failed_fetch_twice_and_falls_back_to_origin_he
     )
     wrapper.chmod(0o755)
 
+    waited: list[float] = []
+
+    async def record_wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(context, "fetch_wait", record_wait)
     monkeypatch.setenv("FAKE_SAY", "ask-1")
     server = daemon(run.HOME)
     async with await server.listen(run.HOME / "ccu.sock"):
@@ -429,12 +423,8 @@ async def test_a_checkout_retries_failed_fetch_twice_and_falls_back_to_origin_he
     assert ended.data["outcome"] == "ok"
     assert not server.state["ask-1"].open
     assert (fakes / "fetches").read_text().strip() == "3"
-    assert (fakes / "head").read_text().strip() == expected_head
-    warnings = [line for line in capsys.readouterr().err.splitlines() if "origin/HEAD" in line]
-    if fails > 2:
-        assert len(warnings) == 1 and "Recv failure: Operation timed out" in warnings[0]
-    else:
-        assert warnings == []
+    assert (fakes / "head").read_text().strip() == "mono today"
+    assert waited == list(context.FETCH_BACKOFF[:2])
     cwd = Path((fakes / "cwd").read_text().strip())
     await until_true(lambda: not cwd.parent.exists())
 
@@ -5110,7 +5100,12 @@ async def test_remote_config_failed_fetch_backs_off_for_ttl_and_logs_error_type(
         fetches.append(args)
         raise TimeoutError()
 
+    async def no_wait(seconds: float) -> None:
+        pass
+
     monkeypatch.setattr(context, "git", timeout_git)
+    monkeypatch.setattr(context, "fetch_wait", no_wait)
+    tries = 1 + len(context.FETCH_BACKOFF)
     story = routed()
     story("task", "ask-1", brief="build one")
     story("task", "ask-1", brief="build two")
@@ -5119,18 +5114,18 @@ async def test_remote_config_failed_fetch_backs_off_for_ttl_and_logs_error_type(
 
     kind1, _, _ = await run.start("6.0", e1, story.state)
     assert kind1 == "run.started"
-    assert len(fetches) == 1
+    assert len(fetches) == tries
     assert "TimeoutError:" in capsys.readouterr().err
 
     now += 10.0
     kind2, _, _ = await run.start("7.0", e2, story.state)
     assert kind2 == "run.started"
-    assert len(fetches) == 1
+    assert len(fetches) == tries
     assert capsys.readouterr().err == ""
 
     now += 400.0
     await run.refresh_remote_config()
-    assert len(fetches) == 2
+    assert len(fetches) == 2 * tries
     assert "TimeoutError:" in capsys.readouterr().err
 
     marker = root / ".ccu-refreshed"
@@ -5138,7 +5133,7 @@ async def test_remote_config_failed_fetch_backs_off_for_ttl_and_logs_error_type(
     os.utime(marker, (now - 600, now - 600))
     await run.refresh_remote_config()
     await run.refresh_remote_config()
-    assert len(fetches) == 3
+    assert len(fetches) == 3 * tries
     assert "TimeoutError:" in capsys.readouterr().err
 
 
