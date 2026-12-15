@@ -711,11 +711,12 @@ def complete_task(
         return flush_pending(state, event, work, outcome, wake)
     state, blocked = sync_waits(state)
     has_down = outcome in ("ok", "advised") and any(task.id in deps(t) for t in state.live(Task))
-    yield_for = state.subjects.get(task.needs.get("for") or "")
     if (caller := state.subjects.get(task.needs.get("follow") or "")) and caller.open:
         return state, []
-    if not (isinstance(yield_for, Task) and yield_for.open and not blocked):
+    if not (isinstance(yf := state.subjects.get(task.needs.get("for") or ""), Task) and yf.open and not blocked):
         state = deliver(state, task.lane, event, task.ask, wake=(not has_down) if wake is None else wake)
+    elif isinstance(yr := state.subjects.get(yf.needs.get("yielded_run") or ""), Run) and yr.open:
+        state = state.put(replace(yr, inbox=(*yr.inbox, event.seq)))
     return settle(state, task.lane, event)
 
 
@@ -769,8 +770,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             return settle(retried(state, event, run), run.lane, event)
         case _:
             task, effects, kept, retry = state[run.about], [], False, False
-            fence = task.needs.get("fence_seq", 0)
-            yielded = task.needs.get("yielded_run") == run.id and bool(blockers(state, task)[0])
+            fence, unread = task.needs.get("fence_seq", 0), run.inbox[run.read :]
+            yielded = task.needs.get("yielded_run") == run.id and bool(blockers(state, task)[0] or unread)
             if task.open and seq(run.id) >= fence:
                 if yielded:
                     clean = {k: v for k, v in task.needs.items() if k != "yielded_run"}
