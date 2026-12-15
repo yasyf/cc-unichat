@@ -3231,7 +3231,6 @@ def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
     v_in1 = json.loads(
         run.prompt(story.state, {"run": live_run(story.state, rev), "about": rev, "role": "review"}).decode()
     )["projection"]
-    assert "earlier_runs" not in v_in1
     assert "Measured p99 reported" in v_in1["subject"]["brief"]
     assert v_in1["evidence"][0]["result"] == "artifact v1"
     assert v_in1["evidence"][0]["checks"] == [
@@ -3257,7 +3256,6 @@ def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
     v_in2 = json.loads(
         run.prompt(story.state, {"run": live_run(story.state, rev), "about": rev, "role": "review"}).decode()
     )["projection"]
-    assert "earlier_runs" not in v_in2
     assert v_in2["evidence"][0]["result"] == "artifact v2 p99=9ms"
     assert [c["result"] for c in v_in2["evidence"][0]["checks"]] == ["lint v2 ok", "unit v2 ok"]
     eff_pass = story(
@@ -4412,7 +4410,7 @@ cat "$FAKE_STREAM"
     stdin1 = json.loads((capture / "rev-r1.stdin").read_text())
     assert "--resume" not in argv1 and "sess-rev-0" not in argv1
     p1 = stdin1["projection"]
-    assert "earlier_runs" not in p1
+    assert p1["earlier_runs"] == [{"run": rev_run0_id, "outcome": "ok", "result": fail_reply, "progress": None}]
     assert p1["evidence"][0]["result"] == "Pushed v1 with regression test"
     assert [c["result"] for c in p1["evidence"][0]["checks"]] == ["lint r1 ok", "unit r1 ok"]
     assert "lint r0 ok" not in json.dumps(p1["evidence"])
@@ -4863,7 +4861,6 @@ async def test_live_amendments_during_work_check_review_queued_siblings_and_repl
         )["projection"]
         assert "V2 strict review" in dr_rev_proj["subject"]["brief"]
         assert "V1 review criterion" not in dr_rev_proj["subject"]["brief"]
-        assert "earlier_runs" not in dr_rev_proj
         assert dr_rev_proj["evidence"][0]["checks"] == [{"id": "c1", "outcome": "ok", "result": "dr c1 v2 ok"}]
         daemon.submit("run.ended", dr_rev_r1, {"outcome": "ok", "result": _verdict(True, "c2", "dr v2 verified")})
         assert any(r.about == drev for r in daemon.state.of(Run))
