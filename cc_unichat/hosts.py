@@ -50,6 +50,7 @@ def valid_work(
             (hk not in (BOX, "local"), f"unknown job host {hk}: expected box or local"),
             (hk == "local" and not local, "a remote run may schedule only box jobs"),
             (ref is not None and (not isinstance(ref, str) or not VALID_REF.fullmatch(ref)), f"invalid --ref {ref!r}"),
+            (isinstance(ref, str) and re.fullmatch(r"[0-9a-fA-F]{7,39}", ref), f"--ref {ref!r}: use full 40-char SHA"),
             (hk == "local" and bool(ref) and not repo, "--ref with --host local requires --repo"),
             (hk == "local" and isinstance(repo, str) and not changes.repo(repo).clone, changes.NO_CLONE.format(repo)),
             (effort is not None, "job cannot set effort"),

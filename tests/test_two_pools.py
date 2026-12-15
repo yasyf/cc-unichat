@@ -517,6 +517,8 @@ async def test_cli_job_and_daemon_refusals(monkeypatch: pytest.MonkeyPatch, tmp_
     assert "invalid --repo" in d.answer({"kind": "task", "subject": "ask-2", "data": bad_repo})["refused"]
     assert "invalid --ref" in d.answer({"kind": "task", "subject": "ask-2", "data": bad_ref})["refused"]
     assert "invalid --ref" in d.answer({"kind": "task", "subject": "ask-2", "data": bad_dash})["refused"]
+    short_ref = {"run": b_run, "role": JOB, "brief": "x", "needs": {"command": "ls", "ref": "dacc8531", "yield": True}}
+    assert "40-char" in d.answer({"kind": "task", "subject": "ask-2", "data": short_ref}, local=False)["refused"]
 
     # Security: a remote run (local=False) cannot schedule a host=local job on the Mac.
     remote_local = {
