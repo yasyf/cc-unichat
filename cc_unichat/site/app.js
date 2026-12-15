@@ -1412,6 +1412,7 @@ function setConnection(html) {
 }
 
 function driveSwitcherHTML() {
+  if (view.drives.length < 2) return '';
   const base = ['queue', 'now', 'agents', 'history'].includes(route.page) ? `#/${route.page}` : '#/now';
   return `<section aria-label="Drives"><h2 class="nav-label">Drives</h2>${view.drives.map((d) => {
     const active = d.id === view.drive;
