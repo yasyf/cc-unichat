@@ -32,7 +32,7 @@ FRONT = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
 HEADING, QUOTE = re.compile(r"^#\s+(.+)$", re.MULTILINE), re.compile(r"^>\s*(.+)$", re.MULTILINE)
 DIGITS, DV_ID = re.compile(r"(\d+)"), re.compile(r"DV-(.+)-(\d+)")
 SLUG, PART = re.compile(r"[^a-z0-9]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-CONFIG_BACKOFF, CONFIG_TIMEOUT, config_wait = (2.0, 4.0, 8.0, 16.0), 60.0, wait
+FETCH_BACKOFF, FETCH_TIMEOUT, fetch_wait = (2.0, 4.0, 8.0, 16.0), 60.0, wait
 CONFIG_LOCK: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 READ_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[Path, asyncio.Lock]] = WeakKeyDictionary()
 TRANSIENT_FETCH = re.compile(
@@ -596,18 +596,24 @@ async def git(clone: Path, *args: str) -> str:
     return said
 
 
-async def fetch(clone: Path, ref: str = "HEAD", *, track: bool = True, timeout: float | None = None) -> str:
-    into, g = f"refs/ccu/fetch/{uuid.uuid4().hex}", ("git", "-C", str(clone))
-    try:
+async def fetch(clone: Path, ref: str = "HEAD", *, track: bool = True) -> str:
+    g = ("git", "-C", str(clone))
+    for attempt in range(len(FETCH_BACKOFF) + 1):
+        into, last = f"refs/ccu/fetch/{uuid.uuid4().hex}", attempt == len(FETCH_BACKOFF)
         op = git(clone, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", f"+{ref}:{into}")
-        await (op if timeout is None else asyncio.wait_for(op, timeout))
-        sha = (await git(clone, "rev-parse", into)).strip()
-    except TimeoutError as e:
-        if timeout is None or str(e):
-            raise
-        raise TimeoutError(f"git fetch origin {ref} timed out after {timeout:g}s") from None
-    finally:
-        await spawned(*g, "update-ref", "-d", into)
+        try:
+            await asyncio.wait_for(op, FETCH_TIMEOUT)
+            sha = (await git(clone, "rev-parse", into)).strip()
+            break
+        except TimeoutError:
+            if last:
+                raise TimeoutError(f"git fetch origin {ref} timed out after {FETCH_TIMEOUT:g}s") from None
+        except RuntimeError as e:
+            if last or not TRANSIENT_FETCH.search(str(e)):
+                raise
+        finally:
+            await spawned(*g, "update-ref", "-d", into)
+        await fetch_wait(FETCH_BACKOFF[attempt])
     code, old = await spawned(*g, "rev-parse", "-q", "--verify", tracked := f"refs/remotes/origin/{ref}")
     if track and code == 0 and (await spawned(*g, "merge-base", "--is-ancestor", old.strip(), sha))[0] == 0:
         await spawned(*g, "update-ref", tracked, sha, old.strip())
@@ -616,23 +622,13 @@ async def fetch(clone: Path, ref: str = "HEAD", *, track: bool = True, timeout: 
 
 @executor("config.fetch")
 async def refetch(id: str, effect: Effect, state: State) -> Outcome:
-    base, lock = effect.data["base"], CONFIG_LOCK.setdefault(asyncio.get_running_loop(), asyncio.Lock())
-    for attempt in range(len(CONFIG_BACKOFF) + 1):
-        async with lock:
-            name, clone, head = config.target()
-            if (await git(clone, "rev-parse", "--abbrev-ref", "origin/HEAD")).strip() != f"origin/{base}":
-                return None
-            try:
-                await fetch(clone, base, timeout=CONFIG_TIMEOUT)
-            except (RuntimeError, TimeoutError) as e:
-                ok = isinstance(e, TimeoutError) or TRANSIENT_FETCH.search(str(e))
-                if not ok or attempt >= len(CONFIG_BACKOFF):
-                    raise
-            else:
-                config.found.cache_clear(), config.repo_file.cache_clear()
-                new = config.target()[2]
-                break
-        await config_wait(CONFIG_BACKOFF[attempt])
+    async with CONFIG_LOCK.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
+        name, clone, head = config.target()
+        if (await git(clone, "rev-parse", "--abbrev-ref", "origin/HEAD")).strip() != f"origin/{effect.data['base']}":
+            return None
+        await fetch(clone, effect.data["base"])
+        config.found.cache_clear(), config.repo_file.cache_clear()
+        new = config.target()[2]
     if not (diff := await git(clone, "diff", "--name-only", head, new, "--", CONFIG, PLUGIN)):
         return None
     code, said = await spawned(sys.executable, "-m", "cc_unichat", "daemon", "--check")
