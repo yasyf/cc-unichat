@@ -198,11 +198,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
     out |= {"open": rows, "tasks": told, "runs": slim} | ({"caps": lane_caps(state, subject)} if is_lane else {})
     n = subject.needs if (is_task := isinstance(subject, Task)) else {}
-    tries = (
-        [r for r in state.of(Run) if r.about == about and r.finished is not None]
-        if is_task and n.get("node") != "review"
-        else []
-    )
+    tries = [r for r in state.of(Run) if r.about == about and r.finished is not None] if is_task else []
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     ev = hosts.dep_evidence(state, subject) if is_task else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
