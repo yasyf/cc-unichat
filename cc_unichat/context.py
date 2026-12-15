@@ -15,11 +15,11 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from . import config, model
+from . import config, drive, hosts, model
 from .changes import CONFIG, PLUGIN, RED, REPOS, gh, repo, spawned
 from .doc import REF
 from .effects import EXECUTORS, HOME, Outcome, Refused, executor, wait
-from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, Wait, until
+from .model import OWNER, Ask, Decision, Effect, Event, Lane, Record, Ruling, Run, State, Subject, Task, Wait, until
 from .reduce import AFTER, HANDLERS, RULES, Result, addressed, deliver, on, publish, settle
 
 MODELS, FOLDERS = ("fable", "opus", "sonnet"), {"research": "research", "edge": "edges"}
@@ -473,6 +473,36 @@ def effect_failed(state: State, event: Event) -> Result:
     state = update_pending(state, ids, status="failed", pr=None)
     state, more = wake_lanes(state, event, affected_lanes(state, op.repo, op.lane))
     return state, [*effects, *more]
+
+
+prev_ended = HANDLERS["run.ended"]
+
+
+@on("run.ended")
+def filed(state: State, event: Event) -> Result:
+    was_open, (state, effects) = state[event.subject].open, prev_ended(state, event)
+    run = state[event.subject]
+    if not was_open or not isinstance(task := state.subjects.get(run.about), Task) or task.outcome != "ok":
+        return state, effects
+    work = state[wid] if (wid := task.needs.get("work")) else task
+    if drive.work_gate(work) != task.id:
+        return state, effects
+    src = hosts.latest_run(state, work.id)
+    lane = state.subjects.get(work.lane)
+    if not (src and src.role == "research" and src.result and lane and lane.context):
+        return state, effects
+    rid = f"RS-{SLUG.sub('-', work.id.lower())}"
+    rec = state.subjects.get(f"{project_of(lane.context)}/{rid}")
+    if isinstance(rec, Record) and rec.run == src.id:
+        return state, effects
+    text = f"---\nid: {rid}\n---\n\n# {work.brief.splitlines()[0]}\n\n{src.result}\n"
+    extra = {"read": rec.commit} if isinstance(rec, Record) and rec.commit else {}
+    return state, [*effects, Effect("context.file", {"lane": lane.id, "text": text, "run": src.id} | extra)]
+
+
+@executor("context.file")
+async def file_result(id: str, effect: Effect, state: State) -> Outcome:
+    return "context.put", effect.data["lane"], {k: effect.data[k] for k in ("text", "run", "read") if k in effect.data}
 
 
 prev_missed = HANDLERS["github.missed"]
