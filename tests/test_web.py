@@ -5175,7 +5175,8 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     hops = json.dumps([f"#/item/{t_old}", "#/page/page-lane-old", f"#/queue/{dec_old}"])
     script = "\n".join(
         [
-            f"let view = {json.dumps(view, default=sorted)}, onHash = null, lastHash = '#/now?drive={d_new}';",
+            f"let view = {json.dumps(view, default=sorted)}, moments = [], onHash = null;",
+            f"let lastHash = '#/now?drive={d_new}';",
             f"let route = {{ page: 'now', id: '', params: new URLSearchParams('drive={d_new}') }};",
             "let routeFromCustom = false, pendingCustomHash = null, focusId = null, focusIndex = 0;",
             "let mapSelected = null, historyLimit = 60;",
