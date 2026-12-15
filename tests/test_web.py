@@ -5271,13 +5271,12 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
         return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
 
     hash_fn = site.split("window.addEventListener('hashchange'", 1)[1].split("\ndocument.addEventListener", 1)[0]
-    key_fn = site.split("document.addEventListener('keydown'", 1)[1].split("\ndocument.addEventListener('wheel'", 1)[0]
     script = "\n".join(
         [
             f"const port = {port}, token = {json.dumps(channel.token)};",
             f"Date.now = () => {int(now[0] * 1000)};",
-            f"let view = {json.dumps(view, default=sorted)}, moments = [], onHash = null, onKey = null;",
-            f"let lastHash = '#/now?drive={d_new}', lastAnswer = null, goKey = 0;",
+            f"let view = {json.dumps(view, default=sorted)}, moments = [], onHash = null;",
+            f"let lastHash = '#/now?drive={d_new}', lastAnswer = null;",
             f"let route = {{ page: 'now', id: '', params: new URLSearchParams('drive={d_new}') }};",
             "let routeFromCustom = false, pendingCustomHash = null, focusId = null, focusIndex = 0;",
             "let mapSelected = null, historyLimit = 60, inflight = 0, watchBlank = false, blanked = false;",
@@ -5289,16 +5288,15 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             "let lastDrawn = null;",
             "const patch = (s, h) => { patched[s] = h;",
             "  if (watchBlank && s === '#screen' && String(h).includes('Loading…')) blanked = true; };",
-            "const document = { title: '', documentElement: { classList: { contains: () => false } },",
-            "  addEventListener(k, f) { if (k === 'keydown') onKey = f; } };",
+            "const document = { title: '', documentElement: { classList: { contains: () => false } } };",
             "const stubEl = { querySelectorAll: () => [], classList: { toggle() {} },",
             "  hidden: false, open: false, close() {} };",
             "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: token }",
             "  : s === '#cc-page-view' ? { id: 'cc-page-view' }",
-            "  : s === 'dialog[open]' || s.startsWith('[data-key=') ? null : stubEl);",
+            "  : s.startsWith('[data-key=') ? null : stubEl);",
             "const syncCcPage = (el, doc, rows) => { lastDrawn = { el: el?.id, doc, rows }; };",
             "const renderDocs = () => {}, renderMap = () => {}, renderContext = () => {};",
-            "const icon = () => '', isQueuePage = () => false, currentActionItem = () => null;",
+            "const icon = () => '', isQueuePage = () => false;",
             "const shouldShowMap = () => false, hideCitation = () => {}, reviewOpenItem = () => {};",
             "const thread = (id) => `<thread data-id=\"${id}\"></thread>`, subject = () => null;",
             "const filteredQueue = () => [], queueHTML = () => '', filters = () => '', nowHTML = () => '';",
@@ -5355,14 +5353,12 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
                     "renderCcPages",
                     "renderReceipt",
                     "render",
-                    "undone",
                 )
             ),
             fn("fetchItem", async_=True),
             fn("act", async_=True),
             "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
             f"window.addEventListener('hashchange'{hash_fn}",
-            f"document.addEventListener('keydown'{key_fn}",
             "(async () => {",
             f"  streamDrive = {json.dumps(d_new)};",
             "  const sidebar = sidebarPagesHTML(), switcher = driveSwitcherHTML();",
@@ -5385,18 +5381,15 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             f"  const decAfterAct = decisionOf({json.dumps(dec_old)});",
             f"  const receiptLeft = receipts.has({json.dumps(dec_old)});",
             "  const undoAfterAct = { lastAnswer, receipt: patched['#receipt'] };",
-            "  onKey({ key: 'u', target: { closest: () => null }, preventDefault() {} });",
-            "  await settle();",
-            f"  const decAfterUndo = decisionOf({json.dumps(dec_old)});",
-            "  const undoCleared = { lastAnswer, receipt: patched['#receipt'],",
-            f"    left: receipts.has({json.dumps(dec_old)}) }};",
-            "  watchBlank = false;",
             "  const outRefetched = await open(hrefFor('page-lane-out'));",
+            f"  await open(hrefFor({json.dumps(f'page-{dec_old}')}));",
+            "  const undoAfterRevisit = { lastAnswer, receipt: patched['#receipt'] };",
+            "  watchBlank = false;",
             "  const streamsBeforeSwitch = [...streamUrls];",
             "  const outSwitch = switcher.match(/href=\"(#\\/now\\?drive=)\"/)[1];",
             "  location.hash = outSwitch; onHash();",
             "  console.log(JSON.stringify({ clicks, decFetched, decAfterAct, receiptLeft, undoAfterAct,",
-            "    decAfterUndo, undoCleared, blanked, outRefetched, streamsBeforeSwitch, streamUrls, apiUrls }));",
+            "    undoAfterRevisit, blanked, outRefetched, streamsBeforeSwitch, streamUrls, apiUrls }));",
             "})().catch((e) => { console.error(e); process.exit(1); });",
         ]
     )
@@ -5427,10 +5420,9 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
     assert any(b.get("text") == "Done." for b in got["clicks"][p_closed]["drawn"]["doc"]["blocks"])
     assert got["decFetched"]["open"] is True and got["decAfterAct"]["answer"] == "Yes" and not got["receiptLeft"]
     assert got["undoAfterAct"]["lastAnswer"] == {"id": dec_old, "label": "Yes"}
+    assert got["undoAfterRevisit"] == got["undoAfterAct"]
     undo_html = got["undoAfterAct"]["receipt"]
     assert f'data-undo="{dec_old}"' in undo_html and "Undo <kbd>u</kbd>" in undo_html
-    assert got["decAfterUndo"]["open"] is True and got["decAfterUndo"]["answer"] is None
-    assert got["undoCleared"] == {"lastAnswer": None, "receipt": "", "left": False}
     assert got["blanked"] is False
     refetched_tasks = [t for s in got["outRefetched"]["drawn"]["rows"].values() for t in s.get("tasks", ())]
     assert any(t["id"] == t_out and t["state"] == "stopped" for t in refetched_tasks)

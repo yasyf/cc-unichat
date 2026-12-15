@@ -3116,8 +3116,9 @@ window.addEventListener('hashchange', () => {
     syncDriveHash(streamDrive);
   }
   if (route.page === 'page' && route.id && view && !(route.id in view.pages)) {
-    fetchedItems.delete(route.id);
-    if (route.id.startsWith('page-dec-')) fetchedItems.delete(route.id.slice(5));
+    if (fetchedItems.has(route.id)) fetchItem(route.id, true);
+    const decId = route.id.startsWith('page-dec-') ? route.id.slice(5) : null;
+    if (decId && !(decId in (view.decisions ?? {})) && fetchedItems.has(decId)) fetchItem(decId, true);
   }
   render();
   window.scrollTo(0, scrolls.get(lastHash) ?? 0);
