@@ -206,7 +206,7 @@ def test_failed_yield_job_resumes_worker_and_retries_while_explicit_after_still_
     assert story.state[t1].outcome == "ok"
 
     # Explicit after still requires success: failing tj2 blocks t_exp and wakes the coordinator.
-    if story.state["lane-a"].run:
+    while story.state["lane-a"].run:
         story("run.ended", story.state["lane-a"].run, outcome="ok")
     eff_exp = story("run.ended", rj2, outcome="failed", result="boom")
     assert any(e.kind == "run.start" and e.data["role"] == "owner" for e in eff_exp)
