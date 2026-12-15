@@ -757,44 +757,6 @@
       "type": "Wait | None"
     }
   },
-  "Launch": {
-    "id": {
-      "default": false,
-      "type": "str"
-    },
-    "lane": {
-      "default": false,
-      "type": "str"
-    },
-    "owner": {
-      "default": false,
-      "type": "str"
-    },
-    "proof": {
-      "default": true,
-      "type": "str"
-    },
-    "retained": {
-      "default": true,
-      "type": "tuple[str, ...]"
-    },
-    "spec": {
-      "default": true,
-      "type": "Mapping[str, Any]"
-    },
-    "title": {
-      "default": true,
-      "type": "str | None"
-    },
-    "title_digest": {
-      "default": true,
-      "type": "str | None"
-    },
-    "wait": {
-      "default": false,
-      "type": "Wait | None"
-    }
-  },
   "Page": {
     "about": {
       "default": false,
