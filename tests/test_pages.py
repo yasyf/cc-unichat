@@ -373,7 +373,7 @@ def test_retried_failed_task_collapses_into_one_unit_with_plain_reason_and_short
     assert len(task_rows) == 1
     [unit] = task_rows
     assert unit["id"] == "task-6" and unit["state"] == "working"
-    assert unit["title"] != brief2 and len(unit["title"]) <= 97 and unit["brief"] == brief2
+    assert unit["title"] != brief2 and len(unit["title"]) <= 97 and "brief" not in unit
     assert unit["progress"] == "Bash: git checkout -b add-slugify && cat > textkit/__init__.py <<'EOF'"
     assert unit["attempts"] == [
         {

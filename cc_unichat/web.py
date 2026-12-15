@@ -91,12 +91,14 @@ def run_title(state: State | None, r: Subject | None) -> str | None:
     return None if state and isinstance(about, Ask) and pages.answered_card(state, about) is not None else own
 
 
-def run_row(state: State, r: Run, names: Mapping[str, str], made: Mapping[str, list[dict[str, Any]]]) -> dict[str, Any]:
+def run_row(
+    state: State, r: Run, names: Mapping[str, str], made: Mapping[str, list[dict[str, Any]]], *, brief: bool = True
+) -> dict[str, Any]:
     st, h, why_r = pages.run_status(state, r)
     aid, ftitle = about_title(state, r.id, names)
     a, extra = state.subjects.get(r.about), {}
     if isinstance(a, Task):
-        extra = {"task_title": pages.heading(a.title, a.brief), "task_brief": a.brief}
+        extra = {"task_title": pages.heading(a.title, a.brief)} | ({"task_brief": a.brief} if brief else {})
     row = {f: getattr(r, f) for f in "id role about host attach outcome dollars result started finished".split()}
     row |= {"produced": made.get(r.id, []), "model": spend.model_of(r), "lane": r.lane or spend.lane_of(state, r.id)}
     row |= {"label": pages.role_name(r.role), "progress": r.progress if r.open else None, "has_steps": bool(r.stream)}
@@ -363,8 +365,9 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         )
     ]
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
+    task_ids = {t.id for t in tasks}
     keep = today_ids | {r.id for t in tasks for r in runs_by[t.id]}
-    runs = [run_row(state, r, names, made_by) for r in staff if r.open or r.id in keep]
+    runs = [run_row(state, r, names, made_by, brief=r.about not in task_ids) for r in staff if r.open or r.id in keep]
     inc = [
         {"id": a.id, "title": pages.ask_heading(state, a, 72), "drive": homes[a.id]}
         for a in live_asks
