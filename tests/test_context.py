@@ -2262,7 +2262,162 @@ async def test_every_runs_rules_carry_the_owners_brief_and_constraints_verbatim(
 async def test_a_research_run_that_files_nothing_has_its_result_filed_into_the_lane_context(tmp_path: Path) -> None:
     log = Log(tmp_path / "log.db")
     brief = "Rethink the verification picks\nGoal: one strategy"
-    drive = {"deliverable": "Pick one strategy", "items": [{"id": "q-T4", "worker": "research", "brief": brief}]}
+    indexed = {"commit": "init0", "base": "context/store-v2", "project": "store-v2", "records": []}
+    state, _ = replay(
+        log,
+        State(),
+        [
+            (1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}),
+            (2.0, "context.indexed", "o/docs", indexed),
+            (3.0, "owner.said", "C1/1.0", {"text": "Start store-v2", "channel": "C1"}),
+            (4.0, "judge.answered", "ask-3", {"question": "route", "lane": "lane-store", "channel": "C1"}),
+            (5.0, "task", "ask-3", {"brief": brief, "role": "research"}),
+            (6.0, "context.put", "lane-store", {"run": "run-5", "text": "---\nkind: observation\n---\n# Side note\n"}),
+        ],
+    )
+    assert state["store-v2/OB001"].run == "run-5"
+    ended = {"outcome": "ok", "result": "Lean beats Verus for agents."}
+    state, out = log.append(state, 7.0, "run.ended", "run-5", ended)
+    filed = [effect for _, effect in out if effect.kind == "context.file"]
+    text = "---\nid: RS-task-5\n---\n\n# Rethink the verification picks\n\nLean beats Verus for agents.\n"
+    assert filed == [Effect("context.file", {"lane": "lane-store", "text": text, "run": "run-5"})]
+    kind, subject, data = await context.file_result("7.0", filed[0], state)
+    state, _ = log.append(state, 8.0, kind, subject, data)
+    assert state["store-v2/RS-task-5"].path == "context/store-v2/research/RS-task-5.md"
+    state, again = log.append(state, 9.0, "run.ended", "run-5", {"outcome": "ok", "result": "again"})
+    assert [effect for _, effect in again if effect.kind == "context.file"] == []
+
+    state, _ = log.append(state, 10.0, "task", "ask-3", {"brief": "Self-filed standalone", "role": "research"})
+    put_same = {"run": "run-10", "text": "---\nid: RS-task-10\n---\n# Self-filed\n"}
+    state, _ = log.append(state, 11.0, "context.put", "lane-store", put_same)
+    state, skipped = log.append(state, 12.0, "run.ended", "run-10", {"outcome": "ok", "result": "Already filed."})
+    assert [effect for _, effect in skipped if effect.kind == "context.file"] == []
+
+
+async def test_drive_research_rework_files_once_on_pass_and_replaces_with_indexed_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin, clone = init_docs_repo(tmp_path)
+    init_sha = git(clone, "rev-parse", "HEAD")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    gh_calls: list[tuple[str, ...]] = []
+
+    async def fake_gh(*argv: str) -> str:
+        gh_calls.append(argv)
+        return "https://github.com/o/docs/pull/99\n" if argv[:2] == ("pr", "create") else ""
+
+    monkeypatch.setattr(context, "gh", fake_gh)
+
+    log = Log(tmp_path / "log.db")
+    brief = "Rethink the verification picks\nGoal: one strategy"
+    item = {"id": "q-T4", "worker": "research", "brief": brief, "criteria": [{"text": "Include measured p95"}]}
+    drive = {"deliverable": "Pick one strategy", "items": [item]}
+    indexed = {"commit": init_sha, "base": "context/store-v2", "project": "store-v2", "records": []}
+    state, _ = replay(
+        log,
+        State(),
+        [
+            (1.0, "lane.configured", "lane-store", {"model": "fable", "context": "o/docs:context/store-v2"}),
+            (2.0, "context.indexed", "o/docs", indexed),
+            (3.0, "owner.said", "C1/1.0", {"text": "Start store-v2", "channel": "C1"}),
+            (4.0, "judge.answered", "ask-3", {"question": "route", "lane": "lane-store", "channel": "C1"}),
+            (5.0, "drive.started", "ask-3", {"drive": drive}),
+        ],
+    )
+    state, out = log.append(state, 6.0, "run.ended", "run-5-task-5.q-T4", {"outcome": "ok", "result": "Draft attempt."})
+    assert [e for _, e in out if e.kind == "context.file"] == []
+    rev1 = next(e.data["run"] for _, e in out if e.kind == "run.start" and e.data["about"] == "task-5.q-T4.review")
+
+    fail_verdict = '```json:ccu-verdict\n{"verdict": "fail", "reasons": ["Missing p95 numbers"]}\n```'
+    state, out = log.append(state, 7.0, "run.ended", rev1, {"outcome": "ok", "result": fail_verdict})
+    assert [e for _, e in out if e.kind == "context.file"] == []
+    assert state["task-5.q-T4"].needs["reworks"] == 1
+    run2 = next(e.data["run"] for _, e in out if e.kind == "run.start" and e.data["about"] == "task-5.q-T4")
+
+    obs = {"run": run2, "text": "---\nkind: observation\n---\n# Side observation\n"}
+    state, _ = log.append(state, 8.0, "context.put", "lane-store", obs)
+    assert state["store-v2/OB001"].run == run2
+    state, out = log.append(state, 9.0, "run.ended", run2, {"outcome": "ok", "result": "Accepted report: p95 = 12 ms."})
+    assert [e for _, e in out if e.kind == "context.file"] == []
+    rev2 = next(e.data["run"] for _, e in out if e.kind == "run.start" and e.data["about"] == "task-5.q-T4.review")
+
+    pass_verdict = '```json:ccu-verdict\n{"verdict": "pass", "reasons": ["Verified p95 = 12 ms"]}\n```'
+    state, out = log.append(state, 10.0, "run.ended", rev2, {"outcome": "ok", "result": pass_verdict})
+    filed = [e for _, e in out if e.kind == "context.file"]
+    text2 = "---\nid: RS-task-5-q-t4\n---\n\n# Rethink the verification picks\n\nAccepted report: p95 = 12 ms.\n"
+    assert filed == [Effect("context.file", {"lane": "lane-store", "text": text2, "run": run2})]
+
+    kind, subject, data = await context.file_result("10.0", filed[0], state)
+    state, put_out = log.append(state, 11.0, kind, subject, data)
+    write1 = next(e for _, e in put_out if e.kind == "context.write")
+    assert write1.data["read"] == ""
+    wk1, _, wd1 = await context.write("11.0", write1, state)
+    assert wk1 == "context.written" and wd1["pr"] == "https://github.com/o/docs/pull/99"
+
+    rel = "context/store-v2/research/RS-task-5-q-t4.md"
+    (clone / rel).parent.mkdir(parents=True, exist_ok=True)
+    (clone / rel).write_text(write1.data["text"])
+    git(clone, "add", rel)
+    git(clone, "commit", "-qm", "land RS-task-5-q-t4")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    sha1 = git(clone, "rev-parse", "HEAD")
+    rec_entry = {
+        "id": "store-v2/RS-task-5-q-t4",
+        "project": "store-v2",
+        "kind": "research",
+        "path": rel,
+        "title": "Rethink the verification picks",
+        "status": "open",
+        "cites": [],
+        "lane": "lane-store",
+    }
+    state, _ = log.append(state, 12.0, "context.indexed", "o/docs", {"commit": sha1, "records": [rec_entry]})
+    assert state["store-v2/RS-task-5-q-t4"].commit == sha1
+
+    revise = {"items": [{"id": "q-T4", "criteria": [{"text": "Include measured p95 and p99"}]}]}
+    state, out = log.append(state, 13.0, "drive.revised", "ask-3", {"revise": revise})
+    rev3 = next(e.data["run"] for _, e in out if e.kind == "run.start" and e.data["about"] == "task-5.q-T4.review")
+    fail2 = '```json:ccu-verdict\n{"verdict": "fail", "reasons": ["Missing p99"]}\n```'
+    state, out = log.append(state, 14.0, "run.ended", rev3, {"outcome": "ok", "result": fail2})
+    assert [e for _, e in out if e.kind == "context.file"] == []
+    run3 = next(e.data["run"] for _, e in out if e.kind == "run.start" and e.data["about"] == "task-5.q-T4")
+
+    updated = "Updated report: p95 = 9 ms, p99 = 18 ms."
+    state, out = log.append(state, 15.0, "run.ended", run3, {"outcome": "ok", "result": updated})
+    assert [e for _, e in out if e.kind == "context.file"] == []
+    rev4 = next(e.data["run"] for _, e in out if e.kind == "run.start" and e.data["about"] == "task-5.q-T4.review")
+    pass2 = '```json:ccu-verdict\n{"verdict": "pass", "reasons": ["Verified p95 and p99"]}\n```'
+    state, out = log.append(state, 16.0, "run.ended", rev4, {"outcome": "ok", "result": pass2})
+    filed2 = [e for _, e in out if e.kind == "context.file"]
+    text3 = f"---\nid: RS-task-5-q-t4\n---\n\n# Rethink the verification picks\n\n{updated}\n"
+    assert filed2 == [Effect("context.file", {"lane": "lane-store", "text": text3, "run": run3, "read": sha1})]
+
+    kind, subject, data = await context.file_result("16.0", filed2[0], state)
+    state, put_out2 = log.append(state, 17.0, kind, subject, data)
+    write2 = next(e for _, e in put_out2 if e.kind == "context.write")
+    assert write2.data["read"] == sha1
+    wk2, _, wd2 = await context.write("17.0", write2, state)
+    assert wk2 == "context.written" and wd2["pr"] == "https://github.com/o/docs/pull/99"
+
+    (clone / rel).write_text("# Concurrent edit on main\n")
+    git(clone, "add", rel)
+    git(clone, "commit", "-qm", "concurrent edit")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    gh_calls.clear()
+    sk, _, sd = await context.write("18.0", write2, state)
+    assert sk == "context.failed" and f"changed on main since {sha1}" in sd["error"] and gh_calls == []
+
+
+async def test_drive_research_yield_to_job_and_same_id_suppression(tmp_path: Path) -> None:
+    log = Log(tmp_path / "log.db")
+    drive = {
+        "deliverable": "Yield and same-id checks",
+        "items": [
+            {"id": "y-T1", "worker": "research", "brief": "Measure cache yield", "criteria": [{"text": "Cite bench"}]},
+            {"id": "y-T2", "worker": "research", "brief": "Direct yield check"},
+            {"id": "y-T3", "worker": "research", "brief": "Self-filed reviewed", "criteria": [{"text": "Cite result"}]},
+        ],
+    }
     state, _ = replay(
         log,
         State(),
@@ -2273,17 +2428,57 @@ async def test_a_research_run_that_files_nothing_has_its_result_filed_into_the_l
             (4.0, "drive.started", "ask-2", {"drive": drive}),
         ],
     )
-    run_id = "run-4-task-4.q-T4"
-    ended = {"outcome": "ok", "result": "Lean beats Verus for agents."}
-    state, out = log.append(state, 5.0, "run.ended", run_id, ended)
-    filed = [effect for _, effect in out if effect.kind == "context.file"]
-    text = "---\nid: RS-task-4-q-t4\n---\n\n# Rethink the verification picks\n\nLean beats Verus for agents.\n"
-    assert filed == [Effect("context.file", {"lane": "lane-store", "text": text, "run": run_id})]
-    kind, subject, data = await context.file_result("5.0", filed[0], state)
-    state, _ = log.append(state, 6.0, kind, subject, data)
-    assert state["store-v2/RS-task-4-q-t4"].path == "context/store-v2/research/RS-task-4-q-t4.md"
-    state, again = log.append(state, 7.0, "run.ended", run_id, {"outcome": "ok", "result": "again"})
-    assert [effect for _, effect in again if effect.kind == "context.file"] == []
+    job1_data = {
+        "brief": "Run bench 1",
+        "role": "job",
+        "run": "run-4-task-4.y-T1",
+        "needs": {"command": "bench", "host": "box", "yield": True},
+    }
+    state, out = log.append(state, 5.0, "task", "ask-2", job1_data)
+    job1_run = next(e.data["run"] for _, e in out if e.kind == "run.start" and e.data["role"] == "job")
+    waiting = {"outcome": "ok", "result": "Waiting on job."}
+    state, out = log.append(state, 6.0, "run.ended", "run-4-task-4.y-T1", waiting)
+    assert state["task-4.y-T1"].open and state["task-4.y-T1"].outcome is None
+    assert [e for _, e in out if e.kind == "context.file"] == []
+
+    state, out = log.append(state, 7.0, "run.ended", job1_run, {"outcome": "ok", "result": "bench1: 14 ms"})
+    assert [e for _, e in out if e.kind == "context.file"] == []
+    resumed1 = next(e.data["run"] for _, e in out if e.kind == "run.start" and e.data["about"] == "task-4.y-T1")
+    state, out = log.append(state, 8.0, "run.ended", resumed1, {"outcome": "ok", "result": "Resumed report: 14 ms."})
+    assert [e for _, e in out if e.kind == "context.file"] == []
+    rev1 = next(e.data["run"] for _, e in out if e.kind == "run.start" and e.data["about"] == "task-4.y-T1.review")
+    pass1 = '```json:ccu-verdict\n{"verdict": "pass", "reasons": ["Verified 14 ms"]}\n```'
+    state, out = log.append(state, 9.0, "run.ended", rev1, {"outcome": "ok", "result": pass1})
+    expected1 = "---\nid: RS-task-4-y-t1\n---\n\n# Measure cache yield\n\nResumed report: 14 ms.\n"
+    assert [e for _, e in out if e.kind == "context.file"] == [
+        Effect("context.file", {"lane": "lane-store", "text": expected1, "run": resumed1})
+    ]
+
+    job2_data = {
+        "brief": "Run bench 2",
+        "role": "job",
+        "run": "run-4-task-4.y-T2",
+        "needs": {"command": "bench", "host": "box", "yield": True},
+    }
+    state, out = log.append(state, 10.0, "task", "ask-2", job2_data)
+    job2_run = next(e.data["run"] for _, e in out if e.kind == "run.start" and e.data["role"] == "job")
+    state, out = log.append(state, 11.0, "run.ended", "run-4-task-4.y-T2", {"outcome": "ok", "result": "Waiting too."})
+    assert state["task-4.y-T2"].open and state["task-4.y-T2"].outcome is None
+    assert [e for _, e in out if e.kind == "context.file"] == []
+    state, out = log.append(state, 12.0, "run.ended", job2_run, {"outcome": "ok", "result": "bench2: 19 ms"})
+    resumed2 = next(e.data["run"] for _, e in out if e.kind == "run.start" and e.data["about"] == "task-4.y-T2")
+    same2 = {"run": resumed2, "text": "---\nid: RS-task-4-y-t2\n---\n# Already filed\n"}
+    state, _ = log.append(state, 13.0, "context.put", "lane-store", same2)
+    state, out = log.append(state, 14.0, "run.ended", resumed2, {"outcome": "ok", "result": "Already filed."})
+    assert [e for _, e in out if e.kind == "context.file"] == []
+
+    same3 = {"run": "run-4-task-4.y-T3", "text": "---\nid: RS-task-4-y-t3\n---\n# Already filed\n"}
+    state, _ = log.append(state, 15.0, "context.put", "lane-store", same3)
+    state, out = log.append(state, 16.0, "run.ended", "run-4-task-4.y-T3", {"outcome": "ok", "result": "Self-filed."})
+    rev3 = next(e.data["run"] for _, e in out if e.kind == "run.start" and e.data["about"] == "task-4.y-T3.review")
+    pass3 = '```json:ccu-verdict\n{"verdict": "pass", "reasons": ["Verified self-filed"]}\n```'
+    state, out = log.append(state, 17.0, "run.ended", rev3, {"outcome": "ok", "result": pass3})
+    assert [e for _, e in out if e.kind == "context.file"] == []
 
 
 def seeded_numbered_context(log: Log) -> State:
