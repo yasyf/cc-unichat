@@ -215,6 +215,15 @@ class Record(Subject):
     run: str | None = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class Launch(Subject):
+    lane: str
+    owner: str
+    spec: Mapping[str, Any] = field(default_factory=dict)
+    retained: tuple[str, ...] = ()
+    proof: str = ""
+
+
 @dataclass(frozen=True)
 class Event:
     seq: int
