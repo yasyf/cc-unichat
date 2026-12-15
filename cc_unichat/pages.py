@@ -608,6 +608,8 @@ def rows(
 
 
 def page_title(state: State, page: Page) -> str:
+    if page.id.startswith("page-") and isinstance(d := state.subjects.get(page.id[5:]), Decision):
+        return (state[d.change].title if isinstance(d, Approval) else d.doc.get("title") or d.title) or page.title
     is_lane = not page.blocks and isinstance(state.subjects.get(page.about), Lane)
     return lane_name(state, page.about, True) if is_lane else page.title
 
