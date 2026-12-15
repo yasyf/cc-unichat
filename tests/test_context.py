@@ -3401,7 +3401,7 @@ async def test_context_read_prevents_stale_commit_regression_and_preserves_priva
     assert git(dest, "rev-parse", "HEAD") == sha2
     assert (dest / "context/store-v2/plans/CH02-b.md").exists()
 
-    async def stale_fetch(c: Path, ref: str = "HEAD", *, track: bool = True, timeout: float | None = None) -> str:
+    async def stale_fetch(c: Path, ref: str = "HEAD", *, track: bool = True) -> str:
         return sha1
 
     monkeypatch.setattr(context, "fetch", stale_fetch)
@@ -3432,13 +3432,13 @@ async def test_context_read_cancellation_releases_mirror_lock_for_waiters(
     entered, never = asyncio.Event(), asyncio.Event()
     calls = 0
 
-    async def slow_first_fetch(c: Path, ref: str = "HEAD", *, track: bool = True, timeout: float | None = None) -> str:
+    async def slow_first_fetch(c: Path, ref: str = "HEAD", *, track: bool = True) -> str:
         nonlocal calls
         calls += 1
         if calls == 1:
             entered.set()
             await never.wait()
-        return await real_fetch(c, ref, track=track, timeout=timeout)
+        return await real_fetch(c, ref, track=track)
 
     monkeypatch.setattr(context, "fetch", slow_first_fetch)
 
@@ -3462,3 +3462,34 @@ async def test_context_read_cancellation_releases_mirror_lock_for_waiters(
     assert [r["id"] for r in data["records"]] == ["store-v2/CH01"]
     assert git(context.checkout_dir("o/docs", tmp_path), "rev-parse", "HEAD") == sha
     assert "refs/ccu/" not in git(clone, "for-each-ref")
+
+
+@pytest.mark.anyio
+async def test_context_read_rides_out_a_github_timeout_on_its_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    (clone / "context/store-v2/plans").mkdir(parents=True)
+    (clone / "context/store-v2/plans/CH01-a.md").write_text("---\nid: CH01\nkind: chunk\nstatus: open\n---\n# A\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "c1")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha = git(clone, "rev-parse", "HEAD")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    real_git, waited = context.git, []
+
+    async def time_out_once(path: Path, *args: str) -> str:
+        if args[0] == "fetch" and not waited:
+            raise RuntimeError("git fetch: fatal: unable to access '...': Recv failure: Operation timed out")
+        return await real_git(path, *args)
+
+    async def record_wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(context, "git", time_out_once)
+    monkeypatch.setattr(context, "fetch_wait", record_wait)
+    kind, _, data = await context.read("1.0", Effect("context.read", {"repo": "o/docs", "commit": sha}), State())
+    assert (kind, data["commit"], waited) == ("context.indexed", sha, [context.FETCH_BACKOFF[0]])
+    assert [r["id"] for r in data["records"]] == ["store-v2/CH01"]

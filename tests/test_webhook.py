@@ -270,7 +270,7 @@ async def test_transient_config_fetch_timeout_keeps_last_good_config_and_refresh
             await release_wait.wait()
 
     monkeypatch.setattr(context, "git", flaky_git)
-    monkeypatch.setattr(context, "config_wait", gated_wait)
+    monkeypatch.setattr(context, "fetch_wait", gated_wait)
     monkeypatch.setattr(os, "kill", killed := Killed(None))
     daemon = Daemon(Log(tmp_path / "log.db"), EXECUTORS)
     daemon.submit("config.merged", "acme/app", {"base": "dev"})
@@ -284,7 +284,7 @@ async def test_transient_config_fetch_timeout_keeps_last_good_config_and_refresh
     release_wait.set()
     await asyncio.gather(*daemon.running)
     assert attempts == 3
-    assert waited == list(context.CONFIG_BACKOFF[:2])
+    assert waited == list(context.FETCH_BACKOFF[:2])
     assert config.raw("voice/gold.md") == "# New gold\n"
     assert daemon.log.pending() == []
     assert daemon.state.defects == {}
@@ -320,14 +320,14 @@ async def test_persistent_config_fetch_timeout_is_bounded_retains_last_good_conf
         waited.append(seconds)
 
     monkeypatch.setattr(context, "git", always_timeout)
-    monkeypatch.setattr(context, "config_wait", fast_wait)
+    monkeypatch.setattr(context, "fetch_wait", fast_wait)
     monkeypatch.setattr(os, "kill", killed := Killed(None))
     daemon = Daemon(Log(tmp_path / "log.db"), EXECUTORS)
     daemon.submit("config.merged", "acme/app", {"base": "dev"})
     await asyncio.gather(*daemon.running)
 
-    assert attempts == 1 + len(context.CONFIG_BACKOFF)
-    assert waited == list(context.CONFIG_BACKOFF)
+    assert attempts == 1 + len(context.FETCH_BACKOFF)
+    assert waited == list(context.FETCH_BACKOFF)
     assert shown(clone, "rev-parse", "origin/dev") == before_head
     assert (config.raw("voice/gold.md"), config.settings()["budget"]["zone"]) == ("# Old gold\n", "UTC")
     assert killed.calls == []
@@ -369,7 +369,7 @@ async def test_permanent_config_fetch_error_fails_immediately_without_retrying_o
         waited.append(seconds)
 
     monkeypatch.setattr(context, "git", perm_fail)
-    monkeypatch.setattr(context, "config_wait", record_wait)
+    monkeypatch.setattr(context, "fetch_wait", record_wait)
     daemon = Daemon(Log(tmp_path / "log.db"), EXECUTORS)
     daemon.submit("config.merged", "acme/app", {"base": "dev"})
     await asyncio.gather(*daemon.running)
@@ -397,27 +397,28 @@ async def test_hung_config_fetch_hits_timeout_cleans_temp_ref_and_recovers_on_re
 
     real_git, attempts, waited = context.git, 0, []
 
-    async def hang_once(path: Path, *args: str) -> str:
+    hung = 1 + len(context.FETCH_BACKOFF)
+
+    async def hang(path: Path, *args: str) -> str:
         nonlocal attempts
         if args and args[0] == "fetch":
             attempts += 1
-            if attempts == 1:
+            if attempts <= hung:
                 await asyncio.Event().wait()
         return await real_git(path, *args)
 
     async def fast_wait(seconds: float) -> None:
         waited.append(seconds)
-        monkeypatch.setattr(context, "CONFIG_TIMEOUT", 60.0)  # only the hung attempt is short; a real fetch may be slow
 
-    monkeypatch.setattr(context, "git", hang_once)
-    monkeypatch.setattr(context, "config_wait", fast_wait)
-    monkeypatch.setattr(context, "CONFIG_TIMEOUT", 0.05)
+    monkeypatch.setattr(context, "git", hang)
+    monkeypatch.setattr(context, "fetch_wait", fast_wait)
+    monkeypatch.setattr(context, "FETCH_TIMEOUT", 0.05)
     with pytest.raises(TimeoutError, match=r"git fetch origin dev timed out after 0\.05s"):
-        await context.fetch(clone, "dev", timeout=0.05)
+        await context.fetch(clone, "dev")
     assert shown(clone, "for-each-ref", "refs/ccu/fetch/") == ""
-    attempts, waited[:] = 0, []
+    attempts, hung, waited[:] = 0, 1, []
     assert await EXECUTORS["config.fetch"]("e1", Effect("config.fetch", {"base": "dev"}), State()) is None
-    assert attempts == 2 and waited == [context.CONFIG_BACKOFF[0]]
+    assert attempts == 2 and waited == [context.FETCH_BACKOFF[0]]
     assert config.raw("voice/gold.md") == "# New gold\n"
     assert shown(clone, "for-each-ref", "refs/ccu/fetch/") == ""
 
@@ -452,20 +453,16 @@ async def test_concurrent_config_merged_during_backoff_restarts_at_most_once(
         await release_wait.wait()
 
     monkeypatch.setattr(context, "git", fail_first)
-    monkeypatch.setattr(context, "config_wait", gated_wait)
+    monkeypatch.setattr(context, "fetch_wait", gated_wait)
     daemon = Daemon(Log(tmp_path / "log.db"), EXECUTORS)
     monkeypatch.setattr(os, "kill", killed := Killed(Log(daemon.log.path)))
 
     daemon.submit("config.merged", "acme/app", {"base": "dev"})
     await wait_entered.wait()
     daemon.submit("config.merged", "acme/app", {"base": "dev"})
-    other = [t for t in daemon.running if t.get_name() != "1.0"]
-    await asyncio.gather(*other)
-    assert len(killed.calls) == 1 and killed.calls[0][:2] == (os.getpid(), signal.SIGTERM)
-
     release_wait.set()
     await asyncio.gather(*daemon.running)
-    assert len(killed.calls) == 1
+    assert len(killed.calls) == 1 and killed.calls[0][:2] == (os.getpid(), signal.SIGTERM)
     assert daemon.log.pending() == []
     assert daemon.state.defects == {}
     daemon.log.db.close()
@@ -495,7 +492,7 @@ async def test_restart_during_config_fetch_backoff_replays_outbox_and_refreshes(
         await asyncio.Event().wait()
 
     monkeypatch.setattr(context, "git", fail_fetch)
-    monkeypatch.setattr(context, "config_wait", hold_wait)
+    monkeypatch.setattr(context, "fetch_wait", hold_wait)
     db = tmp_path / "log.db"
     first = Daemon(Log(db), EXECUTORS)
     first.submit("config.merged", "acme/app", {"base": "dev"})

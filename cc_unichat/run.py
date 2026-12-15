@@ -644,17 +644,6 @@ async def output(*argv: str) -> bytes:
     return said.encode()
 
 
-async def fetched(tree: Path) -> str:
-    said = ""
-    for _ in range(3):
-        code, said = await spawned("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", "HEAD")
-        if not code:
-            return "FETCH_HEAD"
-    now, why = time.strftime("%Y-%m-%d %H:%M:%S %Z"), f" ({s})" if (s := " ".join(said.split())) else ""
-    print(f"{now} ccu: warning: fetch failed for {tree}{why}; using origin/HEAD", file=sys.stderr, flush=True)
-    return "origin/HEAD"
-
-
 async def checkout(id: str, clone: Path | None, name: str, ref: str | None = None) -> Path:
     tree = HOME / "checkouts" / id / name.rpartition("/")[2]
     if clone is None:
@@ -670,10 +659,8 @@ async def checkout(id: str, clone: Path | None, name: str, ref: str | None = Non
         return tree
     if tree.exists():
         await output("git", "-C", str(clone), "worktree", "remove", "--force", str(tree))
-    await output("git", "-C", str(clone), "worktree", "add", "-q", "--detach", "--no-checkout", str(tree))
-    if ref:
-        await output("git", "-C", str(tree), "fetch", "-q", "--no-tags", "--refmap=", "origin", ref)
-    await output("git", "-C", str(tree), "reset", "-q", "--hard", "FETCH_HEAD" if ref else await fetched(tree))
+    sha = await context.fetch(clone, ref or "HEAD")
+    await output("git", "-C", str(clone), "worktree", "add", "-q", "--detach", str(tree), sha)
     return tree
 
 
