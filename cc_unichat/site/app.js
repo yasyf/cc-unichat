@@ -23,6 +23,12 @@ function plainLabel(text) {
     .trim();
 }
 const money = (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n ?? 0);
+const withDrive = (href, drive) => {
+  const [path, query = ''] = href.slice(1).split('?');
+  const params = new URLSearchParams(query);
+  params.set('drive', drive);
+  return `#${path}?${params}`;
+};
 const itemHref = (id) => `#/item/${encodeURIComponent(id)}`;
 const laneHref = (id) => `#/lane/${encodeURIComponent(id)}`;
 const lanePageHref = (id) => (id && view?.pages?.[`page-${id}`] ? `#/page/${encodeURIComponent(`page-${id}`)}` : laneHref(id));
@@ -81,12 +87,22 @@ const scrolls = new Map();
 const fetchedItems = new Map();
 const fetchedOf = (id, kind) => { const got = fetchedItems.get(id); return got && got.kind === kind ? got : null; };
 const askOf = (id) => view.asks[id] ?? fetchedOf(id, 'ask');
-const taskOf = (id) => view.tasks[id] ?? fetchedOf(id, 'task');
+const taskOf = (id) => { const t = view.tasks[id], f = fetchedOf(id, 'task'); return t && f ? { ...f, ...t } : (t ?? f); };
 const changeOf = (id) => view.changes[id] ?? fetchedOf(id, 'change');
 const decisionOf = (id) => view.decisions[id] ?? fetchedOf(id, 'decision');
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
-const runOf = (id) => view.runs.find((r) => r.id === id) ?? fetchedOf(id, 'run');
-const pageOf = (id) => view.pages?.[id] ?? fetchedOf(id, 'page');
+const runOf = (id) => { const r = view.runs.find((x) => x.id === id), f = fetchedOf(id, 'run'); return r && f ? { ...f, ...r } : (r ?? f); };
+const pageOf = (id) => { const p = view.pages?.[id], f = fetchedOf(id, 'page'); return p && f ? { ...f, ...p } : (p ?? f); };
+const hasDecisionStory = (p, rid, did) => Boolean(p && (p.summary || p.glance || p.has_blocks || p.blocks?.some((b) => !(b.kind === 'cards' && (b.items?.includes(rid) || b.items?.includes(did))))));
+const openPageId = () => {
+  if (!view) return null;
+  if (route.page === 'page') return route.id || null;
+  if (route.page === 'lane') return view.pages?.[`page-${route.id}`] ? `page-${route.id}` : null;
+  if (route.page !== 'item') return null;
+  const dec = decisionOf(route.id);
+  if (dec) { const p = pageOf(`page-${route.id}`) ?? pageOf(`page-${dec.id}`); return hasDecisionStory(p, route.id, dec.id) ? p.id : null; }
+  return route.id.startsWith('dec-') ? (pageOf(`page-${route.id}`)?.id ?? null) : (pageOf(route.id) ? route.id : null);
+};
 const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
 const hostedCardData = new WeakMap();
 const ccVisualCache = new WeakMap();
@@ -382,7 +398,7 @@ function applyView(current, patch) {
       }
     } else if (key === 'priorities') {
       for (const p of val) if (p.name) p.name = plainLabel(p.name);
-    } else if (key === 'listed') {
+    } else if (key === 'listed' || key === 'drives') {
       for (const p of val) if (p.title) p.title = plainLabel(p.title);
     }
     next[key] = val;
@@ -953,9 +969,9 @@ async function ccLoadSteps(runId, after) {
   return { ...page, steps: (page.steps ?? []).map(humanizeRunStep) };
 }
 
-async function fetchItem(id) {
-  if (fetchedItems.has(id)) return;
-  fetchedItems.set(id, null);
+async function fetchItem(id, force = false) {
+  if (!force && fetchedItems.has(id)) return;
+  if (!fetchedItems.has(id)) fetchedItems.set(id, null);
   try {
     const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
       headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content },
@@ -968,6 +984,11 @@ async function fetchItem(id) {
       else if (row.kind === 'page') humanizePageRows(row);
       fetchedItems.set(id, row);
       if (row.id && row.id !== id) fetchedItems.set(row.id, row);
+      if (row.kind === 'decision') {
+        const rid = row.id ?? id;
+        const receipt = receipts.get(rid);
+        if (receipt && !receipt.pending && !receipt.error && receipt.before !== JSON.stringify(row)) receipts.delete(rid);
+      }
       if (row.kind === 'ask' && route.page === 'item' && (route.id === id || route.id === row.id)) {
         for (const tid of row.tasks ?? []) if (!taskOf(tid)) fetchItem(tid);
       }
@@ -976,12 +997,17 @@ async function fetchItem(id) {
   } catch {
     fetchedItems.set(id, false);
   }
+  const pid = openPageId();
+  const openPage = pid ? pageOf(pid) : null;
   const currentItem = route.page === 'item' ? subject(route.id) : null;
   const needsRender =
-    ((route.page === 'item' || route.page === 'page')
+    pid === id
+    || ((route.page === 'item' || route.page === 'page')
       && (route.id === id
         || route.id === `page-${id}`
         || (route.page === 'item' && (askOf(route.id)?.tasks?.includes(id) || currentItem?.data?.ask === id))))
+    || Boolean(openPage?.blocks?.some((b) => b.kind === 'run' && (!b.run || b.run === id)))
+    || lastAnswer?.id === id
     || Boolean($(`[data-key="card-${CSS.escape(id)}"]`));
   if (needsRender) render();
 }
@@ -1401,15 +1427,30 @@ function setConnection(html) {
   patch('#mobile-connection', html);
 }
 
+function driveSwitcherHTML() {
+  if (view.drives.length < 2 && !view.drive) return '';
+  const base = ['queue', 'now', 'agents', 'history'].includes(route.page) ? `#/${route.page}` : '#/now';
+  return `<section aria-label="Drives"><h2 class="nav-label">Drives</h2>${view.drives.map((d) => {
+    const active = d.id === view.drive;
+    const label = d.id ? headingCase(d.title) : d.title;
+    const waiting = d.decisions + d.changes;
+    const badge = waiting ? `<small class="nav-count">${waiting}</small>` : '';
+    return `<a href="${esc(withDrive(base, d.id))}" class="collection-link drive-link ${active ? 'selected' : ''}"${active ? ' aria-current="true"' : ''} title="${esc(label)}"><span class="project-symbol" aria-hidden="true"></span><span>${esc(label)}</span>${badge}</a>`;
+  }).join('')}</section>`;
+}
+
 function renderChrome() {
   patch('#navigation', view.nav.map((nav) => link(nav.href, `${icon(nav.id)}<span>${esc(nav.label)}</span>${nav.id === 'queue' && view.queue.length ? `<span class="nav-count">${view.queue.length}</span>` : ''}`, `nav-link ${route.page === nav.id ? 'active' : ''}`)).join(''));
   for (const a of $('#navigation').querySelectorAll('a')) if (a.classList.contains('active')) a.setAttribute('aria-current', 'page');
-  const collectionsHTML = `${view.priorities.length ? `<section><h2 class="nav-label">Priorities</h2>${view.priorities.map((p) => { const name = headingCase(p.name); return link(priorityHref(p.id), `<span class="priority-symbol" aria-hidden="true">${p.rank === 0 ? '!' : '↗'}</span><span>${esc(name)}</span>`, `collection-link priority-link ${route.page === 'priority' && route.id === p.id ? 'selected' : ''}`, name); }).join('')}</section>` : ''}${view.projects.length ? `<section><h2 class="nav-label">Projects</h2>${view.projects.map((p) => link(projectHref(p.key), `<span class="project-symbol" aria-hidden="true"></span><span>${esc(p.name)}</span>`, `collection-link ${route.page === 'project' && route.id === p.key ? 'selected' : ''}`, p.name)).join('')}</section>` : ''}${sidebarPagesHTML()}`;
+  const collectionsHTML = `${driveSwitcherHTML()}${view.priorities.length ? `<section><h2 class="nav-label">Priorities</h2>${view.priorities.map((p) => { const name = headingCase(p.name); return link(priorityHref(p.id), `<span class="priority-symbol" aria-hidden="true">${p.rank === 0 ? '!' : '↗'}</span><span>${esc(name)}</span>`, `collection-link priority-link ${route.page === 'priority' && route.id === p.id ? 'selected' : ''}`, name); }).join('')}</section>` : ''}${view.projects.length ? `<section><h2 class="nav-label">Projects</h2>${view.projects.map((p) => link(projectHref(p.key), `<span class="project-symbol" aria-hidden="true"></span><span>${esc(p.name)}</span>`, `collection-link ${route.page === 'project' && route.id === p.key ? 'selected' : ''}`, p.name)).join('')}</section>` : ''}${sidebarPagesHTML()}`;
   patch('#collections', collectionsHTML);
   patch('#mobile-collections', collectionsHTML);
   const band = view.band;
-  patch('#attention-band', `${band.decisions ? link('#/queue?show=decisions', `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link('#/queue?show=changes', `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((id) => link(itemHref(id), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(headingCase(view.asks[id]?.title ?? ''))}</span>`, 'band-incident')).join('')}`);
-  $('#attention-band').hidden = !band.decisions && !band.changes && !band.incidents.length;
+  const hasBand = band.decisions || band.changes || band.incidents.length;
+  const bandDrive = (kind) => (view.queue.some((q) => q.kind === kind) ? view.drive : view.drives.find((d) => (kind === 'change' ? d.changes : d.decisions)).id);
+  const bandScope = hasBand && (view.drives.length > 1 || view.drive) ? '<span class="eyebrow">Across drives</span>' : '';
+  patch('#attention-band', `${bandScope}${band.decisions ? link(withDrive('#/queue?show=decisions', bandDrive('decision')), `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link(withDrive('#/queue?show=changes', bandDrive('change')), `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((inc) => link(withDrive(`#/item/${encodeURIComponent(inc.id)}`, inc.drive), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(headingCase(plainLabel(inc.title)))}</span>`, 'band-incident')).join('')}`);
+  $('#attention-band').hidden = !hasBand;
   if ($('#ask-dialog')?.open) patch('#general-composer', composer('', true));
   patch('#keys-content', `<dl class="shortcut-list">${entries(view.keys).map(([key, description]) => `<div><dt><kbd>${esc(key)}</kbd></dt><dd>${esc(description)}</dd></div>`).join('')}<div><dt><kbd>?</kbd></dt><dd>Show keyboard shortcuts</dd></div><div><dt><kbd>Esc</kbd></dt><dd>Close this sheet</dd></div></dl>`);
   const hasQueueItems = isQueuePage() && filteredQueue().length > 0;
@@ -1764,9 +1805,6 @@ function agentsHTML() {
     if (!byLane.has(laneId)) byLane.set(laneId, []);
     byLane.get(laneId).push(r);
   }
-  for (const [laneId, dollars] of entries(view.cost.by.lane)) {
-    if (dollars > 0 && !byLane.has(laneId)) byLane.set(laneId, []);
-  }
   if (!byLane.size) return '<div class="empty-state"><h2>No agents running.</h2><p>Workstreams and active runs will appear here.</p></div>';
   const latestStart = (runs) => Math.max(0, ...runs.map((r) => r.started ?? 0));
   const laneCards = [...byLane.entries()].sort(([la, a], [lb, b]) => {
@@ -1837,7 +1875,7 @@ function agentsHTML() {
 
 function scopeHTML() {
   const asks = scopeAsks();
-  const status = route.page === 'lane' && view.pages?.[`page-${route.id}`] ? `<section class="lane-status"><cc-page id="cc-page-lane" data-key="cc-page-lane-${esc(route.id)}" data-preserve></cc-page></section>` : '';
+  const status = route.page === 'lane' && pageOf(`page-${route.id}`)?.rows ? `<section class="lane-status"><cc-page id="cc-page-lane" data-key="cc-page-lane-${esc(route.id)}" data-preserve></cc-page></section>` : '';
   const proj = route.page === 'project' ? projectFor(route.id) : null;
   const overview = proj && visibleProjectLanes(proj).length
     ? projectLanesHTML(proj)
@@ -1979,7 +2017,7 @@ function mapDocument(type) {
     const shownRuns = agentRuns();
     const liveTotal = shownRuns.filter((r) => r.live).length;
     const heldTotal = shownRuns.filter((r) => r.status === 'held').length;
-    nodes = view.lanes.filter((l) => shownRuns.some((r) => r.lane === l.id) || l.asks.length || view.cost.by.lane[l.id]).map((lane) => {
+    nodes = view.lanes.filter((l) => shownRuns.some((r) => r.lane === l.id) || l.asks.length).map((lane) => {
       const runs = shownRuns.filter((r) => r.lane === lane.id);
       const children = ['owner', 'builder', ...new Set(runs.map((r) => r.role).filter((role) => !['owner', 'builder'].includes(role)))].map((role) => {
         const group = runs.filter((r) => r.role === role);
@@ -2611,6 +2649,10 @@ function itemHTML() {
     return `<article class="item-page cite-card" data-key="item-${esc(route.id)}">${citationHTML(data)}</article>`;
   }
   if (item.kind === 'Page') {
+    if (!data.rows) {
+      if (fetchedItems.get(data.id) !== false) fetchItem(data.id);
+      return '<div class="empty-state"><h2>Loading…</h2></div>';
+    }
     const decId = pageDecisionId(data);
     const askLine = data.ask ? `<p class="page-ask">${data.ask.title === pageLabel(data) ? link(itemHref(data.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(data.ask.id), esc(headingCase(data.ask.title)))}`}</p>` : '';
     return `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(data.id)}" data-preserve></cc-page>${decId ? thread(decId, item.title) : ''}</div>`;
@@ -2619,14 +2661,17 @@ function itemHTML() {
     if (data.page) {
       if (fetchedItems.get(route.id) !== false) fetchItem(route.id);
       const page = data.page;
+      if (!page.rows) {
+        if (fetchedItems.get(page.id) !== false) fetchItem(page.id);
+        return '<div class="empty-state"><h2>Loading…</h2></div>';
+      }
       const askLine = page.ask ? `<p class="page-ask">${page.ask.title === pageLabel(page) ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(headingCase(page.ask.title)))}`}</p>` : '';
       return `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${thread(route.id, item.title)}</div>`;
     }
     const decId = data.id || route.id;
     const queue = view.queue.find((q) => q.id === decId || q.id === route.id) ?? { ...data, id: decId, kind: data.change ? 'change' : 'decision', options: data.options, rank: 2, why: data.open ? 'waiting on you' : 'done', runs: [], priorities: [] };
     const decPage = pageOf(`page-${route.id}`) ?? pageOf(`page-${decId}`);
-    const hasStory = Boolean(decPage && (decPage.summary || decPage.glance || decPage.blocks?.some((b) => !(b.kind === 'cards' && (b.items?.includes(route.id) || b.items?.includes(decId))))));
-    const story = hasStory ? `<section class="decision-story"><cc-page id="cc-page-dec" headless data-key="cc-dec-${esc(decId)}" data-preserve></cc-page></section>` : '';
+    const story = hasDecisionStory(decPage, route.id, decId) && decPage.rows ? `<section class="decision-story"><cc-page id="cc-page-dec" headless data-key="cc-dec-${esc(decId)}" data-preserve></cc-page></section>` : '';
     return `${focusCard(queue)}${story}`;
   }
   if (item.kind === 'Pull request') {
@@ -2682,12 +2727,14 @@ function itemHTML() {
   if (item.kind === 'Task') {
     const st = data.status ?? (data.open ? 'working' : 'done');
     if (data.ask && !askOf(data.ask) && fetchedItems.get(data.ask) !== false) fetchItem(data.ask);
+    if (!('brief' in data) && fetchedItems.get(data.id) !== false) fetchItem(data.id);
     const attempts = (data.attempts ?? []).map((a, i) => attemptNoteHTML(a, `${route.id}-att-${i}`)).join('');
     const brief = data.brief ? `<details class="brief-disclosure" data-key="task-brief-${esc(route.id)}"><summary>Full brief</summary>${markdown(data.brief, `task-brief-${route.id}`)}</details>` : '';
     return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${errorFold(route.id, data.raw_reason)}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${data.open && data.role !== 'parent' ? `<button class="subtle-button" data-stop="${esc(route.id)}">Stop</button>${actionReceipt(`stop:${route.id}`)}` : ''}${attempts}${brief}${data.runs.map((id) => runOf(id)).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask')}${thread(route.id, headingCase(item.title))}</article>`;
   }
   const task = data.about && taskOf(data.about);
   const taskBrief = task?.brief || data.task_brief;
+  if ((!('result' in data) || (data.task_title && !taskBrief && !('task_brief' in data))) && fetchedItems.get(data.id) !== false) fetchItem(data.id);
   const brief = taskBrief ? `<details class="brief-disclosure run-brief" data-key="run-brief-${esc(route.id)}"><summary>Full brief</summary>${markdown(taskBrief, `run-brief-${route.id}`)}</details>` : '';
   return `<article class="item-page" data-key="item-${esc(route.id)}">${brief}<cc-page id="cc-page-run" headless data-key="cc-run-${esc(route.id)}" data-preserve></cc-page>${thread(route.id, headingCase(item.title))}</article>`;
 }
@@ -2706,7 +2753,9 @@ function renderPage() {
   const heldRuns = view.runs.filter((r) => r.status === 'held');
   if (route.page === 'queue') {
     const n = filteredQueue().length;
-    title = 'Your queue'; eyebrow = 'Queue'; subtitle = n ? `${n} ${n === 1 ? 'item needs' : 'items need'} your call` : '';
+    const cur = (view.drives.length > 1 || view.drive) && view.drives.find((d) => d.id === view.drive);
+    title = cur ? (cur.id ? headingCase(cur.title) : cur.title) : 'Your queue';
+    eyebrow = 'Queue'; subtitle = n ? `${n} ${n === 1 ? 'item needs' : 'items need'} your call` : '';
     html = queueHTML();
   } else if (['project', 'lane', 'priority'].includes(route.page)) {
     const proj = route.page === 'project' ? projectFor(route.id) : null;
@@ -2736,7 +2785,7 @@ function renderPage() {
     html = historyHTML();
   } else if (route.page === 'page') {
     const page = pageOf(route.id);
-    if (page) {
+    if (page?.rows) {
       const decId = pageDecisionId(page);
       if (decId && !decisionOf(decId) && fetchedItems.get(decId) !== false) fetchItem(decId);
       title = pageLabel(page); eyebrow = decId ? 'Decision' : 'Page'; subtitle = '';
@@ -2744,7 +2793,8 @@ function renderPage() {
       html = `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${decId ? thread(decId, title) : ''}</div>`;
     } else if (fetchedItems.get(route.id) !== false) {
       fetchItem(route.id);
-      title = route.id; eyebrow = 'Page'; subtitle = '';
+      if (route.id.startsWith('page-dec-') && !decisionOf(route.id.slice(5)) && fetchedItems.get(route.id.slice(5)) !== false) fetchItem(route.id.slice(5));
+      title = page ? pageLabel(page) : route.id; eyebrow = page && pageDecisionId(page) ? 'Decision' : 'Page'; subtitle = '';
       html = '<div class="empty-state"><h2>Loading…</h2></div>';
     } else {
       title = 'Page not found'; eyebrow = 'Unichat'; subtitle = '';
@@ -2802,10 +2852,15 @@ function renderCcPages() {
   const liveDecision = route.page === 'item' ? decisionOf(route.id) : null;
   const decId = liveDecision?.id || route.id;
   const archivedDecPage = route.page === 'item' && !liveDecision && route.id.startsWith('dec-') ? pageOf(`page-${route.id}`) : null;
-  const decided = liveDecision ? (pageOf(`page-${route.id}`) ?? pageOf(`page-${decId}`)) : null;
+  const rawDecided = liveDecision ? (pageOf(`page-${route.id}`) ?? pageOf(`page-${decId}`)) : null;
+  const decided = hasDecisionStory(rawDecided, route.id, decId) ? rawDecided : null;
   const itemPage = item?.kind === 'Page' ? item.data : null;
-  const page = route.page === 'page' ? pageOf(route.id) : route.page === 'lane' ? view.pages?.[`page-${route.id}`] : (itemPage ?? decided ?? archivedDecPage);
+  const page = route.page === 'page' ? pageOf(route.id) : route.page === 'lane' ? pageOf(`page-${route.id}`) : (itemPage ?? decided ?? archivedDecPage);
   if (page) {
+    if (!page.rows) {
+      if (fetchedItems.get(page.id) !== false) fetchItem(page.id);
+      return;
+    }
     const blocks = (page.blocks ?? [])
       .filter((b) => !(decided && b.kind === 'cards' && (b.items?.includes(route.id) || b.items?.includes(decId))))
       .map((b) => {
@@ -2813,12 +2868,22 @@ function renderCcPages() {
         const text = tasksBlockScope(b, page);
         return text ? { ...b, text } : b;
       });
+    const seenRuns = new Set();
+    const runsAll = view.runs.map((r) => { seenRuns.add(r.id); return toCcRunRow(runOf(r.id)); });
+    for (const b of blocks) {
+      if (b.kind !== 'run' || b.result != null) continue;
+      const rid = b.run || view.runs[0]?.id;
+      if (!rid) continue;
+      const r = runOf(rid);
+      if ((!r || !('result' in r)) && fetchedItems.get(rid) !== false) fetchItem(rid);
+      if (r && !seenRuns.has(r.id)) { seenRuns.add(r.id); runsAll.push(toCcRunRow(r)); }
+    }
     const pageDec = pageDecisionId(page);
     const listed = pageDec ? view.listed?.find((p) => p.id === page.id) : null;
     const settled = listed?.answer ? answeredText(listed.answer, listed.answered_at ?? listed.closed_at, true) : (listed?.closed ?? null);
     const glance = settled && page.glance ? { ...page.glance, status: settled } : page.glance;
     const doc = { title: pageLabel(page), ...(page.summary ? { summary: page.summary } : {}), ...(glance ? { glance } : {}), blocks };
-    const rowsMap = { all: { runs: view.runs.map(toCcRunRow) }, ...headingPageRows(page.rows) };
+    const rowsMap = { all: { runs: runsAll }, ...headingPageRows(page.rows) };
     syncCcPage($(route.page === 'page' || archivedDecPage || itemPage ? '#cc-page-view' : route.page === 'lane' ? '#cc-page-lane' : '#cc-page-dec'), doc, rowsMap);
     return;
   }
@@ -2951,7 +3016,7 @@ async function act(action, value, { receiptId, label = '', answer = false, head,
   const id = receiptId ?? action;
   const prior = receipts.get(id);
   if (prior?.pending) return false;
-  const receipt = { label, pending: true, before: JSON.stringify(view?.decisions[id] ?? null) };
+  const receipt = { label, pending: true, before: JSON.stringify(decisionOf(id) ?? null) };
   receipts.set(id, receipt);
   if (answer) lastAnswer = { id, label: label || 'Answer sent' };
   render();
@@ -2960,6 +3025,14 @@ async function act(action, value, { receiptId, label = '', answer = false, head,
     const response = await fetch('/act', { method: 'POST', headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content }, body: JSON.stringify(body) });
     if (response.status !== 200) throw new Error((await response.json()).error);
     receipt.pending = false;
+    const refresh = new Set();
+    if (!(id in (view?.decisions ?? {}))) {
+      if (fetchedItems.has(id)) refresh.add(id);
+      if (fetchedItems.has(`page-${id}`)) refresh.add(`page-${id}`);
+    }
+    const pid = openPageId();
+    if (pid && !view?.pages?.[pid]?.rows) refresh.add(pid);
+    for (const rid of refresh) fetchItem(rid, true);
     render();
     return true;
   } catch (error) {
@@ -3074,6 +3147,14 @@ window.addEventListener('hashchange', () => {
   focusIndex = 0;
   mapSelected = null;
   historyLimit = 60;
+  if (route.params.has('drive')) {
+    if (route.params.get('drive') !== streamDrive) return connectStream(route.params.get('drive'), routeAbout());
+  } else if (route.id && view && !inView(route.page, route.id)) {
+    return connectStream(null, route.id);
+  } else {
+    syncDriveHash(streamDrive);
+  }
+  refreshOpenPage();
   render();
   window.scrollTo(0, scrolls.get(lastHash) ?? 0);
   reviewOpenItem();
@@ -3300,34 +3381,70 @@ async function earlier() {
   renderPage();
 }
 
-const stream = new EventSource('/stream');
-stream.addEventListener('open', () => { setConnection('<span class="connection-dot connected"></span>Connected'); });
-stream.addEventListener('error', () => { setConnection('<span class="connection-dot reconnecting"></span>Reconnecting'); });
-stream.addEventListener('message', (event) => {
-  const message = JSON.parse(event.data);
-  view = applyView('history' in message ? null : view, message.view);
-  if ('history' in message && !message.since) {
-    [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
-    historyRange = message.range ?? null;
-  }
-  moments = mergeMoments(moments, humanizeMoments([...(message.since ? message.history : []), ...(message.moments ?? [])]));
-  if (historyRange && !historyRange.complete && moments.length) {
-    const latest = Math.max(...moments.map((m) => m.at));
-    if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
-  }
-  headingNameSet = null;
-  for (const [id, receipt] of receipts) {
-    if (!receipt.pending && !receipt.error && id in view.decisions && receipt.before !== JSON.stringify(view.decisions[id])) receipts.delete(id);
-  }
-  render();
-  if (!warmed) {
-    warmed = true;
-    if ('requestIdleCallback' in window) requestIdleCallback(warm); else setTimeout(warm, 0);
-  }
-  notify(message.news ?? []);
-  reviewOpenItem();
-});
-if (!location.hash || location.hash === '#main') history.replaceState(null, '', '#/queue');
+let stream = null;
+let streamDrive = null;
+const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes(route.page) ? route.id || '' : '');
+
+function inView(page, id) {
+  if (page === 'queue') return view.queue.some((q) => q.id === id);
+  if (page === 'item') return Boolean(view.asks[id] || view.tasks[id] || view.changes[id] || view.decisions[id] || view.pages[id] || view.citations?.[id] || view.runs.some((r) => r.id === id));
+  return true;
+}
+
+function syncDriveHash(drive) {
+  if (drive == null || route.params.get('drive') === drive) return;
+  history.replaceState(null, '', lastHash = withDrive(location.hash || '#/queue', drive));
+  route = readRoute();
+}
+
+function refreshOpenPage() {
+  const pid = openPageId();
+  if (!pid || view?.pages?.[pid]?.rows) return;
+  if (fetchedItems.has(pid) && fetchedItems.get(pid) !== false) fetchItem(pid, true);
+  const decId = pid.startsWith('page-dec-') ? pid.slice(5) : null;
+  if (decId && !(decId in (view.decisions ?? {})) && fetchedItems.has(decId) && fetchedItems.get(decId) !== false) fetchItem(decId, true);
+}
+
+function connectStream(drive = route.params.has('drive') ? route.params.get('drive') : null, about = routeAbout()) {
+  stream?.close();
+  streamDrive = drive;
+  const qs = new URLSearchParams();
+  if (drive !== null) qs.set('drive', drive);
+  if (about) qs.set('about', about);
+  stream = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
+  stream.addEventListener('open', () => { setConnection('<span class="connection-dot connected"></span>Connected'); });
+  stream.addEventListener('error', () => { setConnection('<span class="connection-dot reconnecting"></span>Reconnecting'); });
+  stream.addEventListener('message', (event) => {
+    const message = JSON.parse(event.data);
+    view = applyView('history' in message ? null : view, message.view);
+    streamDrive = view.drive;
+    syncDriveHash(view.drive);
+    if ('history' in message && !message.since) {
+      [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
+      historyRange = message.range ?? null;
+    }
+    moments = mergeMoments(moments, humanizeMoments([...(message.since ? message.history : []), ...(message.moments ?? [])]));
+    if (historyRange && !historyRange.complete && moments.length) {
+      const latest = Math.max(...moments.map((m) => m.at));
+      if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
+    }
+    headingNameSet = null;
+    for (const [id, receipt] of receipts) {
+      if (!receipt.pending && !receipt.error && id in view.decisions && receipt.before !== JSON.stringify(view.decisions[id])) receipts.delete(id);
+    }
+    refreshOpenPage();
+    render();
+    if (!warmed) {
+      warmed = true;
+      if ('requestIdleCallback' in window) requestIdleCallback(warm); else setTimeout(warm, 0);
+    }
+    notify(message.news ?? []);
+    reviewOpenItem();
+  });
+}
+
+if (!location.hash || location.hash === '#main') { history.replaceState(null, '', '#/queue'); route = readRoute(); }
+connectStream();
 let resizeSeq = 0;
 let readyDeadline = 0;
 window.addEventListener('resize', () => { resizeSeq += 1; });
@@ -3338,7 +3455,7 @@ window.__ccuReady = async (keep = false) => {
   };
   const settled = () => {
     const s = document.getElementById('screen');
-    if (!s || s.querySelector('.loading-state') || document.fonts.status !== 'loaded') return false;
+    if (!s || s.querySelector('.loading-state') || [...fetchedItems.values()].includes(null) || document.fonts.status !== 'loaded') return false;
     return [...document.querySelectorAll('cc-page')].every((p) => {
       const cs = p.dataset.ccState;
       if (cs === 'drawing') return false;
