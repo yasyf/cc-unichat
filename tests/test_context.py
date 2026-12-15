@@ -2298,6 +2298,12 @@ async def test_drive_research_rework_files_once_on_pass_and_replaces_with_indexe
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     origin, clone = init_docs_repo(tmp_path)
+    (clone / "context/store-v2").mkdir(parents=True)
+    (clone / "context/store-v2/RULES.md").write_text("Cite numbers.\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "seed context")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
     init_sha = git(clone, "rev-parse", "HEAD")
     monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
     gh_calls: list[tuple[str, ...]] = []
