@@ -557,9 +557,11 @@ def rows(
     ids = named or [s.id for s in work if s.ask in asks or kind in ("lane", "priority") and s.lane == of]
     if not named and block["kind"] == "waits":
         ids = list(dict.fromkeys([*ids, *(c for a in asks if a in summaries for c in summaries[a].controls)]))
-    kept, absorbed = units(state, [i for i in ids if i in state.subjects])
+    tasks_only = block["kind"] == "tasks"
+    live_ids = [i for i in ids if i in state.subjects and (not tasks_only or isinstance(state[i], Task))]
+    kept, absorbed = units(state, live_ids)
     items = [shown(state, i, by, summaries, absorbed.get(i, ()), at, posts) for i in kept]
-    out: dict[str, Any] = {"items": items, "decisions": [], "prs": [], "tasks": []}
+    out: dict[str, Any] = {"tasks": []} if tasks_only else {"items": items, "decisions": [], "prs": [], "tasks": []}
     for item, s in ((i, state[i["id"]]) for i in items):
         runs = by.get(s.id, ())
         if isinstance(s, Task):
@@ -567,7 +569,8 @@ def rows(
             spent = {"started": min((r.started for r in runs if r.started), default=None), "finished": ended}
             rec = next((x for r in runs for x in made.get(r.id, ())), None)
             spent |= {"dollars": sum(r.dollars for r in runs), "record": rec, "role": role_name(s.role)}
-            out["tasks"].append(item | spent | {"state": item["status"], "href": f"#/item/{s.id}"})
+            row = {k: v for k, v in item.items() if k != "brief"} if tasks_only else item
+            out["tasks"].append(row | spent | {"state": item["status"], "href": f"#/item/{s.id}"})
         elif isinstance(s, Change) and (s.open or named):
             card = s.approval if s.approval and state[s.approval].open else None
             opts = next((b for b in state[card].doc["blocks"] if b["kind"] == "options"), {}) if card else {}
@@ -687,7 +690,20 @@ def deliverable_blocks(state: State, about: Lane) -> list[dict[str, Any]]:
     return [{"kind": "text", "title": "Deliverables" if len(items) > 1 else "Deliverable", "text": "\n\n".join(parts)}]
 
 
-def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any, Any] | None = None) -> dict[str, Any]:
+def lane_rev(state: State, lane: Lane) -> str:
+    lid, prefix = lane.id, f"{context.project_of(lane.context)}/" if lane.context else None
+    bits: dict[str, Any] = {}
+    for s in state.subjects.values():
+        if prefix and isinstance(s, Record) and s.id.startswith(prefix):
+            bits[s.id] = (s.kind, s.status, s.title, s.path, s.commit, s.run, s.open)
+        elif s.wait is None:
+            continue
+        elif isinstance(s, Run) and s.role != "judge" and (s.lane or lane_of(state, s.id)) == lid:
+            bits[s.id] = (s.progress, s.started, s.host, s.held, bool(s.wait.until))
+    return reduce.digest(bits)[:16]
+
+
+def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, Any]:
     """A page drawn from live state: its blocks with every bound subject read as it stands now."""
     if id == COST:
         return {
@@ -696,15 +712,25 @@ def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any, Any] | None
             "blocks": [{"id": "b0", "kind": "cost"}],
             "rows": {"b0": rows(state, {"kind": "cost"}, at, {}, {}, {})},
         }
-    if pre is not None:
-        by, s, made, posts = pre
-    else:
-        by, made, posts = runs_by(state), produced(state), posts_by(state)
-        s = ask_summaries(state, by, at, posts)
     page, raw, about = state[id], state[id].blocks, state.subjects.get(state[id].about)
-    match state.subjects.get(id.removeprefix("page-")):
+    target = state.subjects.get(id.removeprefix("page-"))
+    if isinstance(target, Decision):
+        about = target
+    sub = state.subjects.get(about.ask or "") if isinstance(about, Decision | Change | Task) else about
+    out: dict[str, Any] = {"id": id, "title": page_title(state, page), "about": page.about} | (page.head or {})
+    if isinstance(sub, Ask):
+        out["ask"] = {"id": sub.id, "title": ask_heading(state, sub, 96), "words": sub.words}
+        out["ask"] |= {"open": sub.open, "his": sub.parent is None and sub.source not in state.subjects}
+        out["ask"] |= {"deliverable": goal} if (goal := context.deliverable_of(sub)) else {}
+        out["ask"] |= {"your_words": words} if (words := owner_words(state, sub)) else {}
+    if not full:
+        rev = {"rev": lane_rev(state, target)} if isinstance(target, Lane) else {}
+        return out | {"edit": page.edit} | ({"has_blocks": True} if page.blocks else {}) | rev
+    by, made, posts = runs_by(state), produced(state), posts_by(state)
+    s = ask_summaries(state, by, at, posts)
+    match target:
         case Decision() as dec:
-            about, raw = dec, [{"kind": "cards", "items": [dec.id]}, *raw]
+            raw = [{"kind": "cards", "items": [dec.id]}, *raw]
         case Lane() as lane:
             kept = {b["kind"] for b in raw if b["kind"] in BOUND}
             tail = [
@@ -712,15 +738,9 @@ def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any, Any] | None
             ]
             raw = [*deliverable_blocks(state, lane), *raw, *tail]
     blocks = [{"id": f"b{i}"} | b for i, b in enumerate(raw)]
-    sub = state.subjects.get(about.ask or "") if isinstance(about, Decision | Change | Task) else about
     default = {"scope": f"ask:{sub.id}"} if isinstance(sub, Ask) else {}
-    out = {"id": id, "title": page_title(state, page), "about": page.about, "blocks": blocks} | (page.head or {})
+    out["blocks"] = blocks
     out["rows"] = {b["id"]: rows(state, default | b, at, by, s, made, posts) for b in blocks if b["kind"] in BOUND}
-    if isinstance(sub, Ask):
-        out["ask"] = {"id": sub.id, "title": ask_heading(state, sub, 96), "words": sub.words}
-        out["ask"] |= {"open": sub.open, "his": sub.parent is None and sub.source not in state.subjects}
-        out["ask"] |= {"deliverable": goal} if (goal := context.deliverable_of(sub)) else {}
-        out["ask"] |= {"your_words": words} if (words := owner_words(state, sub)) else {}
     return out
 
 
