@@ -24,6 +24,7 @@ CURSOR_ENVS: dict[str, dict[str, str]] = {}
 ENV_INFLIGHT: dict[str, asyncio.Task[dict[str, str]]] = {}
 VALID_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 VALID_REF = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/@~^+-]*$")
+SHORT_SHA = re.compile(r"^[0-9a-fA-F]{7,39}$")
 SSE = tuple[str | None, str, dict[str, Any]]
 Slots = dict[str | None, list[tuple[str, Task | None]]]
 
@@ -50,6 +51,10 @@ def valid_work(
             (hk not in (BOX, "local"), f"unknown job host {hk}: expected box or local"),
             (hk == "local" and not local, "a remote run may schedule only box jobs"),
             (ref is not None and (not isinstance(ref, str) or not VALID_REF.fullmatch(ref)), f"invalid --ref {ref!r}"),
+            (
+                isinstance(ref, str) and bool(SHORT_SHA.fullmatch(ref)),
+                f"abbreviated --ref {ref!r}; pass the full 40-char SHA (git rev-parse {ref}) or refs/heads/{ref}",
+            ),
             (hk == "local" and bool(ref) and not repo, "--ref with --host local requires --repo"),
             (hk == "local" and isinstance(repo, str) and not changes.repo(repo).clone, changes.NO_CLONE.format(repo)),
             (effort is not None, "job cannot set effort"),

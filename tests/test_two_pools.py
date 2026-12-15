@@ -553,6 +553,41 @@ async def test_cli_job_and_daemon_refusals(monkeypatch: pytest.MonkeyPatch, tmp_
     d.log.db.close()
 
 
+async def test_abbreviated_ref_refused_before_yielding_while_full_sha_and_named_refs_pass(tmp_path: Path) -> None:
+    d = Daemon(Log(tmp_path / "short_ref.db"), {})
+    d.submit("budget.configured", BUDGET, DEFAULT)
+    d.submit("owner.said", "C1/1.0", {"text": "go", "channel": "C1"})
+    d.submit("judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    d.submit("task", "ask-2", {"brief": "work", "role": "builder", "repo": "yasyf/cc-unichat"})
+    t_work = f"task-{d.state.seq}"
+    b_run = next(r.id for r in d.state.live(Run) if r.role == "builder")
+    seq_before = d.state.seq
+
+    def submit_job(ref: str) -> dict[str, Any]:
+        needs = {"command": "pytest", "host": BOX, "ref": ref, "yield": True}
+        data = {"run": b_run, "role": JOB, "brief": "j", "needs": needs}
+        return d.answer({"kind": "task", "subject": "ask-2", "data": data})
+
+    refused = submit_job("dacc8531")["refused"]
+    assert "40-char" in refused and "git rev-parse dacc8531" in refused and "refs/heads/dacc8531" in refused
+    assert d.state.seq == seq_before and d.state[t_work].after == () and "yielded_run" not in d.state[t_work].needs
+
+    for short in ("107ce88", "0517121", "DACC8531", "a" * 39):
+        assert hosts.valid_work(JOB, {"command": "pytest", "host": BOX, "ref": short})
+    for named in ("main", "HEAD", "ci/cut-actions-minutes", "v1.2.3", "refs/heads/dacc8531", "decade"):
+        assert hosts.valid_work(JOB, {"command": "pytest", "host": BOX, "ref": named}) == []
+
+    full_sha = "dacc8531" + "0" * 32
+    ok = submit_job(full_sha)
+    assert "seq" in ok and f"task-{ok['seq']}" in d.state[t_work].after and d.state[t_work].needs["yielded_run"] == b_run
+    for t in list(d.running):
+        t.cancel()
+    await asyncio.gather(*list(d.running), return_exceptions=True)
+    if d.timer:
+        d.timer.cancel()
+    d.log.db.close()
+
+
 @pytest.mark.usefixtures("quiet_meta")
 async def test_remote_builder_delegates_mac_work_to_operator_task_under_same_ask(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
