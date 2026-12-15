@@ -49,7 +49,7 @@ REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
 CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=None)
-CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset({"tokens", "dollars", "session", "offset"})
+CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset("tokens dollars session offset result".split())
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
 LANE_QUIET = frozenset("pending held run wait asks".split())
@@ -223,7 +223,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     out |= {"rulings": [asdict(r) for r in applying]}
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
-        out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
+        out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome} for r in done]
     bound = state[lane] if lane and isinstance(state.subjects.get(lane), Lane) else None
     out |= {"ledger": list(recent)} if bound and (recent := bound.ledger[bound.briefed :]) else {}
     out |= {"brief": bound.brief} if bound and bound.brief else {}
@@ -435,7 +435,7 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
         kids = tuple(work.needs.get("children") or ()) if work else ()
         glast = hosts.latest_run(state, task.id) if kids and kids[-1] == task.id and task.outcome == "ok" else None
         wr = hosts.latest_run(state, work.id) if work and glast and glast.id == r.id else None
-        art = {"work": {"task": work.id, "run": wr.id, "result": wr.result}} if wr and wr.result is not None else {}
+        art = {"work": {"task": work.id, "run": wr.id}} if wr and wr.result is not None else {}
         return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why | art
     return {}
 
