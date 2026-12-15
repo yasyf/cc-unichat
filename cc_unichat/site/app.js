@@ -3097,7 +3097,7 @@ window.addEventListener('hashchange', () => {
   if (route.params.has('drive')) {
     if (route.params.get('drive') !== streamDrive) return connectStream(route.params.get('drive'), routeAbout());
   } else if (route.id && view && !inView(route.page, route.id)) {
-    return connectStream(null, route.id);
+    return connectStream(route.page === 'page' ? listedPage(route.id)?.drive ?? null : null, route.id);
   } else {
     syncDriveHash(streamDrive);
   }
@@ -3330,10 +3330,11 @@ async function earlier() {
 let stream = null;
 let streamDrive = null;
 const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes(route.page) ? route.id || '' : '');
+const listedPage = (id) => view?.listed?.find((p) => p.id === id);
 
 function inView(page, id) {
   if (page === 'queue') return view.queue.some((q) => q.id === id);
-  if (page === 'page') return id in view.pages;
+  if (page === 'page') return id === 'cost' || (view.drive === streamDrive && id in view.pages) || listedPage(id)?.drive === streamDrive;
   if (page === 'item') return Boolean(view.asks[id] || view.tasks[id] || view.changes[id] || view.decisions[id] || view.pages[id] || view.citations?.[id] || view.runs.some((r) => r.id === id));
   return true;
 }

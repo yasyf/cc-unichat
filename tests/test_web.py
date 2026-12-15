@@ -5103,6 +5103,8 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     t_closed = f"task-{daemon.state.seq}"
     daemon.submit("decide", d_closed, {"doc": QUESTION | {"title": "Follow up after close?"}})
     dec_closed = f"dec-{daemon.state.seq}"
+    daemon.submit("page", d_closed, {"title": "Closed summary", "blocks": [{"kind": "text", "text": "Done."}]})
+    p_closed = f"page-{daemon.state.seq}"
     daemon.submit("say", d_closed, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
     daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/p-closed", "drawn": "h"})
 
@@ -5126,6 +5128,7 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     outside = web.project(daemon.state, now[0], drive="")
     assert outside["drive"] == "" and set(outside["asks"]) == {out_ask, inc_ask}
     assert set(outside["tasks"]) == {out_closed, out_open, t_closed}
+    assert p_closed not in outside["pages"] and {p["id"]: p["drive"] for p in outside["listed"]}[p_closed] == ""
     q_by_id = {q["id"]: q for q in outside["queue"]}
     assert set(q_by_id) == {dec_lane, dec_closed} and any(u["id"] == t_blocked for u in q_by_id[dec_lane]["unlocks"])
     assert web.project(daemon.state, now[0], drive=d_closed)["drive"] == d_closed
@@ -5172,10 +5175,19 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
         return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
 
     hash_fn = site.split("window.addEventListener('hashchange'", 1)[1].split("\ndocument.addEventListener", 1)[0]
-    hops = json.dumps([f"#/item/{t_old}", "#/page/page-lane-old", f"#/queue/{dec_old}"])
+    hops = json.dumps(
+        [
+            f"#/item/{t_old}",
+            f"#/queue/{dec_old}",
+            "#/page/page-lane-old",
+            f"#/page/{p_closed}",
+            "#/page/page-lane-closed",
+        ]
+    )
     script = "\n".join(
         [
             f"let view = {json.dumps(view, default=sorted)}, moments = [], onHash = null;",
+            f"const outside = {json.dumps(outside, default=sorted)};",
             f"let lastHash = '#/now?drive={d_new}';",
             f"let route = {{ page: 'now', id: '', params: new URLSearchParams('drive={d_new}') }};",
             "let routeFromCustom = false, pendingCustomHash = null, focusId = null, focusIndex = 0;",
@@ -5199,12 +5211,13 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
             f"window.addEventListener('hashchange'{hash_fn}",
             f"streamDrive = {json.dumps(d_new)}; renderChrome();",
             f"location.hash = '#/item/{t_new}'; onHash(); const kept = location.hash;",
-            f"for (const h of {hops}) {{ location.hash = h; onHash(); }}",
+            f"for (const h of {hops}) {{ location.hash = h; onHash(); }} const quickKept = location.hash;",
             f"route = {{ page: 'queue', id: '', params: new URLSearchParams('drive={d_new}') }}; renderPage();",
             "const qHead = patched['#page-heading'];",
-            "view.drive = ''; renderPage(); const outHead = patched['#page-heading'];",
+            "view = outside; streamDrive = ''; renderPage(); const outHead = patched['#page-heading'];",
+            f"location.hash = '#/page/{p_closed}'; onHash(); const outKept = location.hash;",
             "const out = { band: patched['#attention-band'], col: patched['#collections'],",
-            "  qHead, outHead, kept, urls };",
+            "  qHead, outHead, kept, quickKept, outKept, urls };",
             "console.log(JSON.stringify(out));",
         ]
     )
@@ -5217,4 +5230,10 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     assert f'href="#/queue?show=changes&amp;drive={d_new}"' in got["band"]
     assert f'href="#/item/{inc_ask}?drive="' in got["band"] and "Payments outage" in got["band"]
     assert got["kept"] == f"#/item/{t_new}?drive={d_new}"
-    assert got["urls"] == [f"/stream?about={t_old}", "/stream?about=page-lane-old", f"/stream?about={dec_old}"]
+    assert got["quickKept"] == "#/page/page-lane-closed?drive=" and got["outKept"] == f"#/page/{p_closed}?drive="
+    assert got["urls"] == [
+        f"/stream?about={t_old}",
+        f"/stream?about={dec_old}",
+        f"/stream?drive={d_old}&about=page-lane-old",
+        f"/stream?drive=&about={p_closed}",
+    ]
