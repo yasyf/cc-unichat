@@ -674,10 +674,12 @@ def show(subject: str, listed: bool, raw: bool) -> None:
 @click.argument("text")
 @click.option("--operator", is_flag=True, help="Send it to the owner's operator instead, from any run.")
 @click.option("--to", "lane", help="Send it to this cci lane instead, as LANE or LANE@DRIVE, from any run.")
-def tell(text: str, operator: bool, lane: str | None) -> None:
+@click.option("--done", help="The ask this line finishes, closed with no post to the owner.")
+def tell(text: str, operator: bool, lane: str | None, done: str | None) -> None:
     """Pass a note to your lane's live coordinator, which reads it at its next tool call, to the operator, or to any
     other lane, such as a background session's, whose reply comes back to your lane."""
-    send("tell", os.environ["CCU_RUN"], text=text, **({"operator": True} if operator else {"to": lane} if lane else {}))
+    to = {"operator": True} if operator else {"to": lane} if lane else {}
+    send("tell", os.environ["CCU_RUN"], text=text, **to, **({"done": done} if done else {}))
 
 
 @main.command()

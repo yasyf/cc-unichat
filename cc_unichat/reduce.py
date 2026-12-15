@@ -1223,6 +1223,7 @@ HANDLERS["judge:checkback_note"] = lambda s, e: (advise(s, e) if s[e.subject].op
 @on("tell")
 def tell(state: State, event: Event) -> Result:
     lane = state[state[event.subject].lane]
+    state = state.put(replace(state[done], wait=None)) if (done := event.data.get("done")) else state
     if event.data.get("operator") or "to" in event.data:
         told = {"about": event.subject, "lane": lane.id, "text": event.data["text"]}
         return state, [Effect("operator.tell", told | ({"to": event.data["to"]} if "to" in event.data else {}))]
@@ -1230,8 +1231,11 @@ def tell(state: State, event: Event) -> Result:
 
 
 def tell_refusal(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
-    if not isinstance(subjects.get(subject), Run):
+    if not isinstance(run := subjects.get(subject), Run):
         return "ccu tell runs inside a ccu run"
+    ask = subjects.get(data.get("done", ""))
+    if "done" in data and not (isinstance(ask, Ask) and ask.open and ask.lane == run.lane):
+        return f"--done names an open ask of your lane, not {data['done']!r}"
     if (to := data.get("to")) is not None and not (isinstance(to, str) and CCI_LANE.fullmatch(to)):
         return f"--to names one cci lane, as LANE or LANE@DRIVE, not {to!r}"
     if to is not None and to.partition("@")[0].lower() in ("owner", "all", "owner-relay"):
