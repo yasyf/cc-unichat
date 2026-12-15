@@ -5123,6 +5123,7 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     d_closed = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d_closed, {"question": "route", "lane": "lane-closed", "channel": None})
     daemon.submit("task", d_closed, {"brief": "Wrap up", "needs": {"node": "work"}})
+    t_closed = f"task-{daemon.state.seq}"
     daemon.submit("decide", d_closed, {"doc": QUESTION | {"title": "Follow up after close?"}})
     dec_closed = f"dec-{daemon.state.seq}"
     daemon.submit("say", d_closed, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
@@ -5151,7 +5152,7 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
 
     outside = web.project(daemon.state, now[0], drive="")
     assert outside["drive"] == "" and set(outside["asks"]) == {out_ask, inc_ask}
-    assert set(outside["tasks"]) == {out_open} and out_closed not in outside["tasks"]
+    assert set(outside["tasks"]) == {out_open, t_closed} and out_closed not in outside["tasks"]
     assert {q["id"] for q in outside["queue"]} == {dec_lane, dec_closed}
     assert {t["id"] for t in outside["pages"][out_page]["rows"]["b0"]["tasks"]} == {out_closed, out_open}
 

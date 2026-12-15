@@ -412,9 +412,10 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     out["zone"] = zone
     pre = (runs_by, sums, made_by, all_posts)
     split = {a.lane for a in state.live(Ask) if a.lane and homes[a.id] != selected}
-    kept_pages = [p for p in shown_pages if p.about not in split]
-    out["pages"] = {pages.COST: cost_page} | {p.id: pages.view(state, p.id, at, pre) for p in kept_pages}
-    cited = targets | {t for p in kept_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
+    out["pages"] = {pages.COST: cost_page} | {
+        p.id: pages.view(state, p.id, at, pre) for p in shown_pages if p.about not in split
+    }
+    cited = targets | {t for p in all_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
     out["citations"] = {t: citation(state, s) for t in cited if isinstance(s := state.subjects.get(t), Ruling | Record)}
     return out | {"links": {t: href(state, t) for t in targets if t in state.subjects}}
 
@@ -679,10 +680,8 @@ class Web:
                 woke.set()
         if not self.streams:
             return
-        now, views = self.daemon.now(), {}
-        for drive in set(self.drives.values()):
-            view = project(after, now, drive)
-            views[drive] = (view, fingerprints(view))
+        now = self.daemon.now()
+        views = {d: (v := project(after, now, d), fingerprints(v)) for d in set(self.drives.values())}
         told = news(before, after)
         if not told and all(views[self.drives[w]][1] == d[1] for w, d in self.digests.items()):
             return
@@ -764,8 +763,7 @@ class Web:
                 reply = response(code, json.dumps(out).encode())
             elif method == "GET" and path == "/stream":
                 qs = parse_qs(query, keep_blank_values=True)
-                drive = qs["drive"][0] if "drive" in qs else None
-                about = qs["about"][0] if "about" in qs else None
+                drive, about = (qs[k][0] if k in qs else None for k in ("drive", "about"))
                 return await self.stream(writer, int(headers.get("last-event-id") or 0), drive, about)
             elif method == "GET" and path == "/history":
                 before = int(b) if (b := target.partition("before=")[2].split("&")[0]) else None
@@ -869,10 +867,8 @@ class Web:
     ) -> None:
         woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)
         about = replaced(self.daemon.state, about, self.daemon.log) if about else None
-        view = project(self.daemon.state, self.daemon.now(), drive, about)
-        shown = fingerprints(view)
-        digests = [shown, shown]
-        raw = self.snapshot(view, after)
+        shown = fingerprints(view := project(self.daemon.state, self.daemon.now(), drive, about))
+        digests, raw = [shown, shown], self.snapshot(view, after)
         writer.write(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
             b"Content-Encoding: gzip\r\nCache-Control: no-store\r\n\r\n"
@@ -891,9 +887,8 @@ class Web:
                 writer.write(gz.compress(raw) + gz.flush(zlib.Z_SYNC_FLUSH))
                 await writer.drain()
         finally:
-            self.streams.pop(woke)
-            self.digests.pop(woke)
-            self.drives.pop(woke)
+            for d in (self.streams, self.digests, self.drives):
+                d.pop(woke)
 
 
 def pressed(decision: Decision, key: str, head: str | None) -> Outcome:
