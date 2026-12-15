@@ -23,11 +23,18 @@ function plainLabel(text) {
     .trim();
 }
 const money = (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n ?? 0);
-const itemHref = (id) => `#/item/${encodeURIComponent(id)}`;
-const laneHref = (id) => `#/lane/${encodeURIComponent(id)}`;
-const lanePageHref = (id) => (id && view?.pages?.[`page-${id}`] ? `#/page/${encodeURIComponent(`page-${id}`)}` : laneHref(id));
-const priorityHref = (id) => `#/priority/${encodeURIComponent(id)}`;
-const projectHref = (key) => `#/project/${encodeURIComponent(key ?? '')}`;
+const withDrive = (href, drive = view?.drive, force = false) => {
+  if (drive == null || !href.startsWith('#/')) return href;
+  const [path, query = ''] = href.slice(1).split('?');
+  const params = new URLSearchParams(query);
+  if (force || !params.has('drive')) params.set('drive', drive);
+  return `#${path}?${params}`;
+};
+const itemHref = (id) => withDrive(`#/item/${encodeURIComponent(id)}`);
+const laneHref = (id) => withDrive(`#/lane/${encodeURIComponent(id)}`);
+const lanePageHref = (id) => (id && view?.pages?.[`page-${id}`] ? withDrive(`#/page/${encodeURIComponent(`page-${id}`)}`) : laneHref(id));
+const priorityHref = (id) => withDrive(`#/priority/${encodeURIComponent(id)}`);
+const projectHref = (key) => withDrive(`#/project/${encodeURIComponent(key ?? '')}`);
 const entries = (value) => Object.entries(value ?? {});
 const zone = () => view?.zone;
 const zoneLabel = () => zone() ?? 'local';
@@ -382,7 +389,7 @@ function applyView(current, patch) {
       }
     } else if (key === 'priorities') {
       for (const p of val) if (p.name) p.name = plainLabel(p.name);
-    } else if (key === 'listed') {
+    } else if (key === 'listed' || key === 'drives') {
       for (const p of val) if (p.title) p.title = plainLabel(p.title);
     }
     next[key] = val;
@@ -442,8 +449,11 @@ function relative(at) {
 }
 
 function safeHref(target) {
-  const href = view?.links?.[target] ?? target;
-  if (typeof href !== 'string' || href === location.hash) return null;
+  const mapped = view?.links?.[target];
+  const raw = mapped ?? target;
+  if (typeof raw !== 'string') return null;
+  const href = mapped == null && raw.startsWith('#/') && !/^#\/queue\/[^?]/.test(raw) ? withDrive(raw) : raw;
+  if (href === location.hash) return null;
   if (href.startsWith('#/')) return href;
   try {
     const url = new URL(href);
@@ -1312,9 +1322,9 @@ function focused() {
 
 function focusHref(id) {
   const params = new URLSearchParams(route.params);
-  if (route.page === 'queue') return `#/queue/${encodeURIComponent(id)}${params.size ? `?${params}` : ''}`;
+  if (route.page === 'queue') return withDrive(`#/queue/${encodeURIComponent(id)}${params.size ? `?${params}` : ''}`);
   params.set('focus', id);
-  return `#/${route.page}/${encodeURIComponent(route.id)}?${params}`;
+  return withDrive(`#/${route.page}/${encodeURIComponent(route.id)}?${params}`);
 }
 
 function queueHref(updates = {}) {
@@ -1322,7 +1332,7 @@ function queueHref(updates = {}) {
   params.delete('focus');
   for (const [key, value] of entries(updates)) value == null || value === '' || (key === 'show' && value === 'all') ? params.delete(key) : params.set(key, value);
   const base = ['project', 'priority', 'lane'].includes(route.page) ? `#/${route.page}/${encodeURIComponent(route.id)}` : '#/queue';
-  return base + (params.size ? `?${params}` : '');
+  return withDrive(base + (params.size ? `?${params}` : ''));
 }
 
 function pageGroupName(p) {
@@ -1401,14 +1411,25 @@ function setConnection(html) {
   patch('#mobile-connection', html);
 }
 
+function driveSwitcherHTML() {
+  const base = ['queue', 'now', 'agents', 'history'].includes(route.page) ? `#/${route.page}` : '#/now';
+  return `<section aria-label="Drives"><h2 class="nav-label">Drives</h2>${view.drives.map((d) => {
+    const active = d.id === view.drive;
+    const label = d.id ? headingCase(d.title) : d.title;
+    const badge = d.waiting ? `<span class="nav-count">${d.waiting}</span>` : '';
+    return `<a href="${esc(withDrive(base, d.id))}" class="collection-link drive-link ${active ? 'selected' : ''}"${active ? ' aria-current="true"' : ''} title="${esc(label)}"><span class="project-symbol" aria-hidden="true"></span><span>${esc(label)}</span>${badge}</a>`;
+  }).join('')}</section>`;
+}
+
 function renderChrome() {
   patch('#navigation', view.nav.map((nav) => link(nav.href, `${icon(nav.id)}<span>${esc(nav.label)}</span>${nav.id === 'queue' && view.queue.length ? `<span class="nav-count">${view.queue.length}</span>` : ''}`, `nav-link ${route.page === nav.id ? 'active' : ''}`)).join(''));
   for (const a of $('#navigation').querySelectorAll('a')) if (a.classList.contains('active')) a.setAttribute('aria-current', 'page');
-  const collectionsHTML = `${view.priorities.length ? `<section><h2 class="nav-label">Priorities</h2>${view.priorities.map((p) => { const name = headingCase(p.name); return link(priorityHref(p.id), `<span class="priority-symbol" aria-hidden="true">${p.rank === 0 ? '!' : '↗'}</span><span>${esc(name)}</span>`, `collection-link priority-link ${route.page === 'priority' && route.id === p.id ? 'selected' : ''}`, name); }).join('')}</section>` : ''}${view.projects.length ? `<section><h2 class="nav-label">Projects</h2>${view.projects.map((p) => link(projectHref(p.key), `<span class="project-symbol" aria-hidden="true"></span><span>${esc(p.name)}</span>`, `collection-link ${route.page === 'project' && route.id === p.key ? 'selected' : ''}`, p.name)).join('')}</section>` : ''}${sidebarPagesHTML()}`;
+  const collectionsHTML = `${driveSwitcherHTML()}${view.priorities.length ? `<section><h2 class="nav-label">Priorities</h2>${view.priorities.map((p) => { const name = headingCase(p.name); return link(priorityHref(p.id), `<span class="priority-symbol" aria-hidden="true">${p.rank === 0 ? '!' : '↗'}</span><span>${esc(name)}</span>`, `collection-link priority-link ${route.page === 'priority' && route.id === p.id ? 'selected' : ''}`, name); }).join('')}</section>` : ''}${view.projects.length ? `<section><h2 class="nav-label">Projects</h2>${view.projects.map((p) => link(projectHref(p.key), `<span class="project-symbol" aria-hidden="true"></span><span>${esc(p.name)}</span>`, `collection-link ${route.page === 'project' && route.id === p.key ? 'selected' : ''}`, p.name)).join('')}</section>` : ''}${sidebarPagesHTML()}`;
   patch('#collections', collectionsHTML);
   patch('#mobile-collections', collectionsHTML);
   const band = view.band;
-  patch('#attention-band', `${band.decisions ? link('#/queue?show=decisions', `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link('#/queue?show=changes', `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((id) => link(itemHref(id), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(headingCase(view.asks[id]?.title ?? ''))}</span>`, 'band-incident')).join('')}`);
+  const bandDrive = (kind) => (view.queue.some((q) => q.kind === kind) ? view.drive : view.drives.find((d) => (kind === 'change' ? d.changes : d.decisions)).id);
+  patch('#attention-band', `${band.decisions ? link(withDrive('#/queue?show=decisions', bandDrive('decision')), `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link(withDrive('#/queue?show=changes', bandDrive('change')), `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((inc) => link(withDrive(`#/item/${encodeURIComponent(inc.id)}`, inc.drive), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(headingCase(plainLabel(inc.title)))}</span>`, 'band-incident')).join('')}`);
   $('#attention-band').hidden = !band.decisions && !band.changes && !band.incidents.length;
   if ($('#ask-dialog')?.open) patch('#general-composer', composer('', true));
   patch('#keys-content', `<dl class="shortcut-list">${entries(view.keys).map(([key, description]) => `<div><dt><kbd>${esc(key)}</kbd></dt><dd>${esc(description)}</dd></div>`).join('')}<div><dt><kbd>?</kbd></dt><dd>Show keyboard shortcuts</dd></div><div><dt><kbd>Esc</kbd></dt><dd>Close this sheet</dd></div></dl>`);
@@ -1764,9 +1785,6 @@ function agentsHTML() {
     if (!byLane.has(laneId)) byLane.set(laneId, []);
     byLane.get(laneId).push(r);
   }
-  for (const [laneId, dollars] of entries(view.cost.by.lane)) {
-    if (dollars > 0 && !byLane.has(laneId)) byLane.set(laneId, []);
-  }
   if (!byLane.size) return '<div class="empty-state"><h2>No agents running.</h2><p>Workstreams and active runs will appear here.</p></div>';
   const latestStart = (runs) => Math.max(0, ...runs.map((r) => r.started ?? 0));
   const laneCards = [...byLane.entries()].sort(([la, a], [lb, b]) => {
@@ -1979,7 +1997,7 @@ function mapDocument(type) {
     const shownRuns = agentRuns();
     const liveTotal = shownRuns.filter((r) => r.live).length;
     const heldTotal = shownRuns.filter((r) => r.status === 'held').length;
-    nodes = view.lanes.filter((l) => shownRuns.some((r) => r.lane === l.id) || l.asks.length || view.cost.by.lane[l.id]).map((lane) => {
+    nodes = view.lanes.filter((l) => shownRuns.some((r) => r.lane === l.id) || l.asks.length).map((lane) => {
       const runs = shownRuns.filter((r) => r.lane === lane.id);
       const children = ['owner', 'builder', ...new Set(runs.map((r) => r.role).filter((role) => !['owner', 'builder'].includes(role)))].map((role) => {
         const group = runs.filter((r) => r.role === role);
@@ -2450,7 +2468,7 @@ function historyHref(day, hour) {
   const params = new URLSearchParams();
   if (day) params.set('day', day);
   if (hour != null) params.set('hour', hour);
-  return `#/history${params.size ? `?${params}` : ''}`;
+  return withDrive(`#/history${params.size ? `?${params}` : ''}`);
 }
 
 function historyRangeLabel() {
@@ -3074,6 +3092,18 @@ window.addEventListener('hashchange', () => {
   focusIndex = 0;
   mapSelected = null;
   historyLimit = 60;
+  if (route.params.has('drive')) {
+    const nextDrive = route.params.get('drive');
+    if (nextDrive !== streamDrive) {
+      connectStream(nextDrive, routeAbout());
+      return;
+    }
+  } else if (route.page === 'queue' && route.id && view && !view.queue.some((q) => q.id === route.id)) {
+    connectStream(null, route.id);
+    return;
+  } else {
+    syncDriveHash(streamDrive);
+  }
   render();
   window.scrollTo(0, scrolls.get(lastHash) ?? 0);
   reviewOpenItem();
@@ -3216,7 +3246,7 @@ document.addEventListener('keydown', (event) => {
   if (goKey && Date.now() - goKey < 1500) {
     goKey = 0;
     const page = { q: 'queue', n: 'now', a: 'agents', h: 'history' }[event.key];
-    if (page) { event.preventDefault(); location.hash = `#/${page}`; return; }
+    if (page) { event.preventDefault(); location.hash = withDrive(`#/${page}`); return; }
   }
   if (event.key === 'g') { goKey = Date.now(); return; }
   if (!view) return;
@@ -3300,34 +3330,63 @@ async function earlier() {
   renderPage();
 }
 
-const stream = new EventSource('/stream');
-stream.addEventListener('open', () => { setConnection('<span class="connection-dot connected"></span>Connected'); });
-stream.addEventListener('error', () => { setConnection('<span class="connection-dot reconnecting"></span>Reconnecting'); });
-stream.addEventListener('message', (event) => {
-  const message = JSON.parse(event.data);
-  view = applyView('history' in message ? null : view, message.view);
-  if ('history' in message && !message.since) {
-    [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
-    historyRange = message.range ?? null;
-  }
-  moments = mergeMoments(moments, humanizeMoments([...(message.since ? message.history : []), ...(message.moments ?? [])]));
-  if (historyRange && !historyRange.complete && moments.length) {
-    const latest = Math.max(...moments.map((m) => m.at));
-    if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
-  }
-  headingNameSet = null;
-  for (const [id, receipt] of receipts) {
-    if (!receipt.pending && !receipt.error && id in view.decisions && receipt.before !== JSON.stringify(view.decisions[id])) receipts.delete(id);
-  }
-  render();
-  if (!warmed) {
-    warmed = true;
-    if ('requestIdleCallback' in window) requestIdleCallback(warm); else setTimeout(warm, 0);
-  }
-  notify(message.news ?? []);
-  reviewOpenItem();
-});
+let stream = null;
+let streamDrive = null;
+const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes(route.page) ? route.id || '' : '');
+
+function syncDriveHash(drive) {
+  if (drive == null || route.params.get('drive') === drive) return;
+  history.replaceState(null, '', lastHash = withDrive(location.hash || '#/queue', drive, true));
+  route = readRoute();
+}
+
+function connectStream(drive = route.params.has('drive') ? route.params.get('drive') : null, about = routeAbout()) {
+  stream?.close();
+  streamDrive = drive;
+  const qs = new URLSearchParams();
+  if (drive !== null) qs.set('drive', drive);
+  if (about) qs.set('about', about);
+  const next = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
+  stream = next;
+  next.addEventListener('open', () => { if (stream === next) setConnection('<span class="connection-dot connected"></span>Connected'); });
+  next.addEventListener('error', () => {
+    if (stream !== next) return;
+    setConnection('<span class="connection-dot reconnecting"></span>Reconnecting');
+    if (streamDrive != null && !qs.has('drive')) connectStream(streamDrive, routeAbout());
+  });
+  next.addEventListener('message', (event) => {
+    if (stream !== next) return;
+    const message = JSON.parse(event.data);
+    view = applyView('history' in message ? null : view, message.view);
+    streamDrive = view.drive;
+    syncDriveHash(view.drive);
+    if ('history' in message && !message.since) {
+      [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
+      historyRange = message.range ?? null;
+    }
+    moments = mergeMoments(moments, humanizeMoments([...(message.since ? message.history : []), ...(message.moments ?? [])]));
+    if (historyRange && !historyRange.complete && moments.length) {
+      const latest = Math.max(...moments.map((m) => m.at));
+      if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
+    }
+    headingNameSet = null;
+    for (const [id, receipt] of receipts) {
+      if (!receipt.pending && !receipt.error && id in view.decisions && receipt.before !== JSON.stringify(view.decisions[id])) receipts.delete(id);
+    }
+    render();
+    if (!warmed) {
+      warmed = true;
+      if ('requestIdleCallback' in window) requestIdleCallback(warm); else setTimeout(warm, 0);
+    }
+    notify(message.news ?? []);
+    reviewOpenItem();
+  });
+}
+
 if (!location.hash || location.hash === '#main') history.replaceState(null, '', '#/queue');
+route = readRoute();
+lastHash = location.hash;
+connectStream();
 let resizeSeq = 0;
 let readyDeadline = 0;
 window.addEventListener('resize', () => { resizeSeq += 1; });
