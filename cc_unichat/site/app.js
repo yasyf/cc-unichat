@@ -1425,9 +1425,11 @@ function renderChrome() {
   patch('#collections', collectionsHTML);
   patch('#mobile-collections', collectionsHTML);
   const band = view.band;
+  const hasBand = band.decisions || band.changes || band.incidents.length;
   const bandDrive = (kind) => (view.queue.some((q) => q.kind === kind) ? view.drive : view.drives.find((d) => (kind === 'change' ? d.changes : d.decisions)).id);
-  patch('#attention-band', `${band.decisions ? link(withDrive('#/queue?show=decisions', bandDrive('decision')), `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link(withDrive('#/queue?show=changes', bandDrive('change')), `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((inc) => link(withDrive(`#/item/${encodeURIComponent(inc.id)}`, inc.drive), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(headingCase(plainLabel(inc.title)))}</span>`, 'band-incident')).join('')}`);
-  $('#attention-band').hidden = !band.decisions && !band.changes && !band.incidents.length;
+  const bandScope = hasBand && (view.drives.length > 1 || view.drive) ? '<span class="eyebrow">Across drives</span>' : '';
+  patch('#attention-band', `${bandScope}${band.decisions ? link(withDrive('#/queue?show=decisions', bandDrive('decision')), `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link(withDrive('#/queue?show=changes', bandDrive('change')), `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((inc) => link(withDrive(`#/item/${encodeURIComponent(inc.id)}`, inc.drive), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(headingCase(plainLabel(inc.title)))}</span>`, 'band-incident')).join('')}`);
+  $('#attention-band').hidden = !hasBand;
   if ($('#ask-dialog')?.open) patch('#general-composer', composer('', true));
   patch('#keys-content', `<dl class="shortcut-list">${entries(view.keys).map(([key, description]) => `<div><dt><kbd>${esc(key)}</kbd></dt><dd>${esc(description)}</dd></div>`).join('')}<div><dt><kbd>?</kbd></dt><dd>Show keyboard shortcuts</dd></div><div><dt><kbd>Esc</kbd></dt><dd>Close this sheet</dd></div></dl>`);
   const hasQueueItems = isQueuePage() && filteredQueue().length > 0;
@@ -2721,7 +2723,10 @@ function renderPage() {
   const heldRuns = view.runs.filter((r) => r.status === 'held');
   if (route.page === 'queue') {
     const n = filteredQueue().length;
-    title = 'Your queue'; eyebrow = 'Queue'; subtitle = n ? `${n} ${n === 1 ? 'item needs' : 'items need'} your call` : '';
+    const drives = view.drives ?? [];
+    const cur = (drives.length > 1 || view.drive) && drives.find((d) => d.id === view.drive);
+    const driveTitle = cur ? (cur.id ? headingCase(cur.title) : cur.title) : view.drive ? (view.asks[view.drive]?.title ? headingCase(plainLabel(view.asks[view.drive].title)) : view.drive) : '';
+    title = driveTitle || 'Your queue'; eyebrow = 'Queue'; subtitle = n ? `${n} ${n === 1 ? 'item needs' : 'items need'} your call` : '';
     html = queueHTML();
   } else if (['project', 'lane', 'priority'].includes(route.page)) {
     const proj = route.page === 'project' ? projectFor(route.id) : null;

@@ -5183,28 +5183,48 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
             "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
             "const window = { addEventListener(_k, f) { onHash = f; }, scrollY: 0, scrollTo() {} };",
             "const scrolls = new Map(), urls = [], patched = {}, patch = (s, h) => { patched[s] = h; };",
-            "const $ = () => ({ querySelectorAll: () => [], hidden: false, open: false, close() {} });",
+            "const docs = new Map(), document = { title: '' };",
+            "const $ = () => ({ querySelectorAll: () => [], classList: { toggle() {} },",
+            "  hidden: false, open: false, close() {} });",
             "const icon = () => '', sidebarPagesHTML = () => '', isQueuePage = () => false, hideCitation = () => {};",
             "const filteredQueue = () => [], currentActionItem = () => null, renderReceipt = () => {};",
+            "const queueHTML = () => '', filters = () => '', renderDocs = () => {}, renderCcPages = () => {};",
+            "const renderMap = () => {}, renderContext = () => {};",
             "const render = () => {}, reviewOpenItem = () => {};",
             "class EventSource { constructor(u) { urls.push(u); } addEventListener() {} close() {} }",
             "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
             "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
-            *(fn(n) for n in ("readRoute", "safeHref", "link", "driveSwitcherHTML", "renderChrome")),
+            *(fn(n) for n in ("readRoute", "safeHref", "link", "driveSwitcherHTML", "renderChrome", "renderPage")),
             "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
             f"window.addEventListener('hashchange'{hash_fn}",
             f"streamDrive = {json.dumps(d_new)}; renderChrome();",
+            "const band = patched['#attention-band'], col = patched['#collections'];",
+            f"route = {{ page: 'queue', id: '', params: new URLSearchParams('drive={d_new}') }}; renderPage();",
+            "const qHead = patched['#page-heading'];",
+            "view.drive = ''; renderPage(); const outHead = patched['#page-heading'];",
+            "view = { ...view, drive: '', drives: [{ id: '', title: 'Outside drives',",
+            "  waiting: 4, decisions: 3, changes: 1 }] };",
+            "renderChrome(); renderPage();",
+            "const soloBand = patched['#attention-band'], soloHead = patched['#page-heading'];",
+            f"view = {json.dumps(view, default=sorted)};",
             f"location.hash = '#/item/{t_new}'; onHash(); const kept = location.hash;",
             f"for (const h of {hops}) {{ location.hash = h; onHash(); }}",
-            "const out = { band: patched['#attention-band'], col: patched['#collections'], kept, urls };",
+            "const out = { band, col, qHead, outHead, soloBand, soloHead, kept, urls };",
             "console.log(JSON.stringify(out));",
         ]
     )
     got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
     assert f'href="#/now?drive={d_old}"' in got["col"] and 'href="#/now?drive="' in got["col"]
     assert '<small class="nav-count">2</small>' in got["col"] and 'aria-current="true"' in got["col"]
+    assert '<span class="eyebrow">Across drives</span>' in got["band"]
+    assert "Across drives" not in got["soloBand"]
+    assert ">Speed up dashboard</h1>" in got["qHead"] and ">Outside drives</h1>" in got["outHead"]
+    assert ">Your queue</h1>" in got["soloHead"]
     assert f'href="#/queue?show=decisions&amp;drive={d_old}"' in got["band"]
     assert f'href="#/queue?show=changes&amp;drive={d_new}"' in got["band"]
     assert f'href="#/item/{inc_ask}?drive="' in got["band"] and "Payments outage" in got["band"]
     assert got["kept"] == f"#/item/{t_new}?drive={d_new}"
     assert got["urls"] == [f"/stream?about={t_old}", "/stream?about=page-lane-old", f"/stream?about={dec_old}"]
+    css = (web.SITE / "app.css").read_text()
+    assert ".drive-link > span:last-of-type { min-width: 0;" in css and "-webkit-line-clamp: 2;" in css
+    assert ".mobile-collections .collection-link { min-height: 44px;" in css
