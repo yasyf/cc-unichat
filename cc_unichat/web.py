@@ -375,12 +375,10 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     decs, chgs = sum(r["decisions"] for r in drive_rows), sum(r["changes"] for r in drive_rows)
     out["band"] = {"decisions": decs, "changes": chgs, "incidents": inc}
     out |= {"queue": queue, "projects": projs, "priorities": [x for x in lanes if x["rank"] < 2], "lanes": lanes}
-    shown_pages = [
-        p
-        for p in state.of(pages.Page)
-        if (p.about in ids or p.about in lane_ids or p.id.removeprefix("page-") in ids)
-        and not pages.withdrawn(state, p, all_posts)
+    all_pages = [
+        p for p in state.of(pages.Page) if p.about in ids or p.about in lane_ids or p.id.removeprefix("page-") in ids
     ]
+    shown_pages = [p for p in all_pages if not pages.withdrawn(state, p, all_posts)]
     pages_by, sums = pages.grouped(shown_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
@@ -406,7 +404,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     out |= {"cost": cost, "listed": pages.listed(state, at, all_posts)}
     out["zone"] = zone
     out["pages"] = {pages.COST: cost_page} | {p.id: pages.view(state, p.id, at, full=False) for p in shown_pages}
-    cited = targets | {t for p in shown_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
+    cited = targets | {t for p in all_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
     out["citations"] = {t: citation(state, s) for t in cited if isinstance(s := state.subjects.get(t), Ruling | Record)}
     return out | {"links": {t: href(state, t) for t in targets if t in state.subjects}}
 
