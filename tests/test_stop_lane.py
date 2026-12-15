@@ -25,7 +25,6 @@ from cc_unichat.model import (
     Effect,
     Event,
     Lane,
-    Launch,
     Post,
     Record,
     Ruling,
@@ -159,7 +158,7 @@ async def test_stop_lane_cancels_work_withdraws_only_open_cards_preserves_ruling
 
         d.log.db.execute("delete from outbox")
         reply = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "operator halted drive"}})
-        assert reply == {"seq": d.state.seq, "unfinished_teardown": [], "launches": []}
+        assert reply == {"seq": d.state.seq, "unfinished_teardown": []}
         assert d.state["lane-a"].cleanup_owner == MAIN
         assert f"ask-cleanup-lane-a.{MAIN}" not in d.state.subjects
         assert f"task-cleanup-lane-a.{MAIN}" not in d.state.subjects
@@ -254,8 +253,7 @@ async def test_controlling_lane_protected_and_owner_messages_never_silently_drop
 
         # Stop lane-drive, then owner replies in lane-drive's thread -> routes to surviving MAIN, never dropped.
         rep = d.answer({"kind": "lane.stopped", "subject": "lane-drive", "data": {"why": "halted", "owner": META}})
-        assert rep == {"seq": d.state.seq, "unfinished_teardown": [], "launches": []}
-        assert d.state["lane-drive"].cleanup_owner == META
+        assert rep == {"seq": d.state.seq, "unfinished_teardown": []} and d.state["lane-drive"].cleanup_owner == META
         assert d.state[META].run is None
         d.log.db.execute("delete from outbox")
         d.submit(
@@ -297,7 +295,7 @@ async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_s
         # Stop lane-a naming surviving lane-ops -> records cleanup_owner without creating a verification task or wake.
         d.log.db.execute("delete from outbox")
         rep = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", "owner": "lane-ops"}})
-        assert rep == {"seq": d.state.seq, "unfinished_teardown": [], "launches": []}
+        assert rep == {"seq": d.state.seq, "unfinished_teardown": []}
         assert d.state["lane-a"].cleanup_owner == "lane-ops"
         assert d.state["lane-ops"].run is None
         assert not any(t.needs.get("cleanup_for") == "lane-a" for t in d.state.of(Task))
@@ -308,7 +306,7 @@ async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_s
         clock[0] = 2020.0
         for extra in ({"owner": "lane-ops"}, {}, {"owner": "lane-a"}, {"owner": "lane-missing"}):
             rep_again = d.answer({"kind": "lane.stopped", "subject": "lane-a", "data": {"why": "halt", **extra}})
-            assert rep_again == {"seq": d.state.seq, "unfinished_teardown": [], "launches": []}
+            assert rep_again == {"seq": d.state.seq, "unfinished_teardown": []}
             assert d.state["lane-a"].cleanup_owner == "lane-ops"
             assert d.state["lane-a"].stopped_at == first_at
             assert d.state["lane-ops"].run is None
@@ -319,7 +317,7 @@ async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_s
         rep_ops = d.answer(
             {"kind": "lane.stopped", "subject": "lane-ops", "data": {"why": "retire ops", "owner": "lane-ops2"}}
         )
-        assert rep_ops == {"seq": d.state.seq, "unfinished_teardown": [], "launches": []}
+        assert rep_ops == {"seq": d.state.seq, "unfinished_teardown": []}
         assert d.state["lane-a"].cleanup_owner == "lane-ops2"
         assert d.state["lane-ops"].cleanup_owner == "lane-ops2"
         assert d.state["lane-ops2"].run is None
@@ -331,7 +329,7 @@ async def test_durable_ordinary_cleanup_task_alerted_and_reassigned_when_owner_s
         # If lane-ops2 stops WITHOUT replacement owner -> alerted & reassigned to MAIN (never dropped!).
         d.log.db.execute("delete from outbox")
         rep_ops2 = d.answer({"kind": "lane.stopped", "subject": "lane-ops2", "data": {"why": "retire ops2"}})
-        assert rep_ops2 == {"seq": d.state.seq, "unfinished_teardown": [], "launches": []}
+        assert rep_ops2 == {"seq": d.state.seq, "unfinished_teardown": []}
         assert d.state["lane-a"].cleanup_owner == MAIN
         assert d.state["lane-ops"].cleanup_owner == MAIN
         assert d.state["lane-ops2"].cleanup_owner == MAIN
@@ -402,7 +400,7 @@ async def test_cli_stop_owners_fallback_remaining_teardown_and_replay(
                 res = await asyncio.to_thread(runner.invoke, cli.main, list(args), env={})
                 assert res.exit_code == 0, res.output
                 out = json.loads(res.output)
-                assert set(out) == {"seq", "unfinished_teardown", "launches"}
+                assert set(out) == {"seq", "unfinished_teardown"}
                 return out
 
             # 1. Live owner via ccu drive stop.
@@ -480,7 +478,7 @@ async def test_late_launch_after_check_lease_and_restart_and_cli_drive_stop(
             )
             assert res.exit_code == 0, res.output
             out = json.loads(res.output)
-            assert out == {"seq": d1.state.seq, "unfinished_teardown": [], "launches": []}
+            assert out == {"seq": d1.state.seq, "unfinished_teardown": []}
         assert d1.state["lane-a"].stopped == "halt research" and d1.state["lane-a"].cleanup_owner == META
         assert d1.state[META].run is None
         deadline = d1.state[rid].wait.deadline
@@ -893,11 +891,7 @@ async def test_drive_stop_reply_reports_unfinished_teardown_item_ids_only(
                 runner.invoke, cli.main, ["drive", "stop", "lane-drive", "halt drive", "--owner", "lane-ops"], env={}
             )
             assert res.exit_code == 0, res.output
-            assert json.loads(res.output) == {
-                "seq": d.state.seq,
-                "unfinished_teardown": ["td_check", "td_open"],
-                "launches": [],
-            }
+            assert json.loads(res.output) == {"seq": d.state.seq, "unfinished_teardown": ["td_check", "td_open"]}
             assert d.state["lane-ops"].run is None
             assert not any(t.lane == "lane-ops" for t in d.state.of(Task))
             assert d.state[st["tasks"]["td_open"]].open and d.state[f"{st['tasks']['td_check']}.check.gone"].open
@@ -906,7 +900,7 @@ async def test_drive_stop_reply_reports_unfinished_teardown_item_ids_only(
 
             empty = await asyncio.to_thread(runner.invoke, cli.main, ["drive", "stop", "lane-empty", "done"], env={})
             assert empty.exit_code == 0, empty.output
-            assert json.loads(empty.output) == {"seq": d.state.seq, "unfinished_teardown": [], "launches": []}
+            assert json.loads(empty.output) == {"seq": d.state.seq, "unfinished_teardown": []}
     finally:
         await _close(d)
 
@@ -958,7 +952,7 @@ async def test_stop_lane_runs_only_started_owner_teardown_and_closes_unstarted_o
         while active := [t for t in d.running if not t.done()]:
             await asyncio.gather(*active)
 
-        assert reply == {"seq": d.state.seq, "unfinished_teardown": ["exp-teardown"], "launches": []}
+        assert reply == {"seq": d.state.seq, "unfinished_teardown": ["exp-teardown"]}
         assert started == [td_id]
         assert not d.state[exp_id].open and d.state[exp_id].outcome == "stopped"
         assert not d.state[late_id].open and d.state[late_id].outcome == "stopped"
@@ -975,72 +969,6 @@ async def test_stop_lane_runs_only_started_owner_teardown_and_closes_unstarted_o
         d.submit("run.ended", td_run, {"outcome": "ok", "result": "cleaned up"})
         assert not d.state[td_id].open and d.state[td_id].outcome == "ok"
         assert d.state[td_run].outcome == "ok" and d.state.defects == {}
-        assert dangling(d.state) == [] and stalled(d.state) == []
-        assert Log(db).replay(rebuild=True) == d.state
-    finally:
-        await _close(d)
-
-
-async def test_launch_record_outlives_task_lane_and_restart_until_proof(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(cli, "HOME", tmp_path)
-    clock, db = [1000.0], tmp_path / "launch.db"
-    d = Daemon(Log(db), _noop_executors(), now=lambda: clock[0])
-
-    def ask(kind: str, subject: str, **data: Any) -> dict[str, Any]:
-        return d.answer({"kind": kind, "subject": subject, "data": data})
-
-    try:
-        d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 10})
-        d.submit("lane.configured", "lane-work", {"channel": "C1"})
-        d.submit("lane.configured", "lane-owner", {"channel": "C2"})
-        d.submit("lane.asked", "lane-work", {"text": "run cloud experiment"})
-        ask_id = next(a.id for a in d.state.live(Ask) if a.lane == "lane-work")
-        d.submit("run.ended", d.state["lane-work"].run, {"outcome": "ok"})
-        d.submit("task", ask_id, {"brief": "launch instance", "role": "builder"})
-        work_task = next(t.id for t in d.state.live(Task) if t.lane == "lane-work")
-
-        assert "refused" in ask("launch", "launch-t1", lane="lane-work")
-        assert "refused" in ask("launch", "t1", lane="lane-work", owner="alice")
-        async with await d.listen(tmp_path / "ccu.sock"):
-            res = await asyncio.to_thread(
-                CliRunner().invoke,
-                cli.main,
-                ["launch", "launch-t1", json.dumps({"lane": "lane-work", "owner": "alice"})],
-                env={},
-            )
-            assert res.exit_code == 0, res.output
-        assert "refused" not in ask("launch", "launch-t1", spec={"instance": "i-1"}, retained=["vol-1"])
-
-        ask("task.stopped", work_task, why="stop worker")
-        assert d.state["launch-t1"].open and not d.state[work_task].open
-        stop_rep = ask("lane.stopped", "lane-work", why="halt work", owner="lane-owner")
-        assert stop_rep["launches"] == ["launch-t1"] and d.state["launch-t1"].open
-        assert d.state["lane-owner"].run is None
-        clock[0] += 3601.0
-        d.drain()
-        assert d.state["lane-owner"].run is not None
-
-        assert MAIN not in d.state.subjects
-        ask("lane.stopped", "lane-owner", why="retire owner")
-        assert MAIN not in d.state.subjects
-        clock[0] += 3601.0
-        d.drain()
-        assert MAIN in d.state.subjects and d.state[MAIN].run is not None
-
-        await _close(d)
-        d = Daemon(Log(db), _noop_executors(), now=lambda: clock[0])
-        assert isinstance(d.state["launch-t1"], Launch)
-        assert d.state["launch-t1"].retained == ("vol-1",) and d.state["launch-t1"].spec == {"instance": "i-1"}
-        assert dangling(d.state) == [] and stalled(d.state) == []
-
-        assert "refused" in ask("launch", "launch-t1", lane="lane-work")
-        assert "still holds vol-1" in ask("launch", "launch-t1", proof="i-1 terminated")["refused"]
-        assert "refused" not in ask("launch", "launch-t1", lane=MAIN, owner="storage")
-        assert d.state["launch-t1"].lane == MAIN and d.state["launch-t1"].owner == "storage"
-        assert "refused" not in ask("launch", "launch-t1", retained=[], proof="i-1 terminated; vol-1 deleted")
-        assert not d.state["launch-t1"].open and "refused" in ask("launch", "launch-t1", retained=["x"])
         assert dangling(d.state) == [] and stalled(d.state) == []
         assert Log(db).replay(rebuild=True) == d.state
     finally:
