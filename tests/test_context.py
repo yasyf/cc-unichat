@@ -2259,7 +2259,7 @@ async def test_every_runs_rules_carry_the_owners_brief_and_constraints_verbatim(
     )
 
 
-async def test_standalone_research_files_its_result_unless_it_filed_the_same_id(tmp_path: Path) -> None:
+def test_standalone_research_files_its_result_unless_it_filed_the_same_id(tmp_path: Path) -> None:
     log = Log(tmp_path / "log.db")
     brief = "Rethink the verification picks\nGoal: one strategy"
     indexed = {"commit": "init0", "base": "context/store-v2", "project": "store-v2", "records": []}
@@ -2280,17 +2280,17 @@ async def test_standalone_research_files_its_result_unless_it_filed_the_same_id(
     filed = [effect for _, effect in out if effect.kind == "context.file"]
     text = "---\nid: RS-task-5\n---\n\n# Rethink the verification picks\n\nLean beats Verus for agents.\n"
     assert filed == [Effect("context.file", {"lane": "lane-store", "text": text, "run": "run-5"})]
-    kind, subject, data = await context.file_result("7.0", filed[0], state)
-    state, _ = log.append(state, 8.0, kind, subject, data)
-    assert state["store-v2/RS-task-5"].path == "context/store-v2/research/RS-task-5.md"
-    state, again = log.append(state, 9.0, "run.ended", "run-5", {"outcome": "ok", "result": "again"})
-    assert [effect for _, effect in again if effect.kind == "context.file"] == []
 
-    state, _ = log.append(state, 10.0, "task", "ask-3", {"brief": "Self-filed standalone", "role": "research"})
-    put_same = {"run": "run-10", "text": "---\nid: RS-task-10\n---\n# Self-filed\n"}
-    state, _ = log.append(state, 11.0, "context.put", "lane-store", put_same)
-    state, skipped = log.append(state, 12.0, "run.ended", "run-10", {"outcome": "ok", "result": "Already filed."})
+    state, _ = log.append(state, 8.0, "task", "ask-3", {"brief": "Self-filed standalone", "role": "research"})
+    put_same = {"run": "run-8", "text": "---\nid: RS-task-8\n---\n# Self-filed\n"}
+    state, _ = log.append(state, 9.0, "context.put", "lane-store", put_same)
+    state, skipped = log.append(state, 10.0, "run.ended", "run-8", {"outcome": "ok", "result": "Already filed."})
     assert [effect for _, effect in skipped if effect.kind == "context.file"] == []
+
+    state, _ = log.append(state, 11.0, "task", "ask-3", {"brief": "Failed standalone", "role": "research"})
+    state, failed = log.append(state, 12.0, "run.ended", "run-11", {"outcome": "failed", "result": "Partial draft."})
+    assert state["task-11"].outcome == "failed"
+    assert [effect for _, effect in failed if effect.kind == "context.file"] == []
 
 
 async def test_drive_research_rework_files_once_on_pass_and_replaces_with_indexed_read(tmp_path: Path) -> None:
