@@ -131,7 +131,11 @@ def test_every_open_ask_sits_in_exactly_one_project_and_each_priority_lists_its_
 
 
 def test_the_top_band_holds_only_what_he_can_act_on_and_incidents() -> None:
-    assert web.project(board().state, 0.0)["band"] == {"decisions": 2, "changes": 1, "incidents": ["ask-7"]}
+    assert web.project(board().state, 0.0)["band"] == {
+        "decisions": 2,
+        "changes": 1,
+        "incidents": [{"id": "ask-7", "title": "Staging is down", "drive": ""}],
+    }
 
 
 def test_an_answered_item_leaves_the_queue_and_undo_brings_it_back() -> None:
@@ -493,7 +497,7 @@ async def test_only_a_page_the_dashboard_served_can_write(tmp_path: Path) -> Non
     assert daemon.state.seq == 0
     assert await posted(port, here, channel.token) == b"HTTP/1.1 200 OK"
     assert daemon.state.seq >= 1
-    assert channel.token not in channel.snapshot().decode()
+    assert channel.token not in channel.snapshot(web.project(daemon.state, daemon.now())).decode()
     assert channel.token not in json.dumps([e.data for e in daemon.log.events()])
     for task in daemon.running:
         task.cancel()
@@ -2440,43 +2444,6 @@ def test_full_render_computes_ask_summaries_and_live_by_once(monkeypatch: pytest
     assert counts == {"ask_summaries": 1, "live_by": 1}
 
 
-def test_finished_lane_stays_on_now_with_page_summary_and_task_counts() -> None:
-    story = Story()
-    story("lane.configured", "lane-docs", context="o/docs:context/lane-docs", channel="C1")
-    story("lane.configured", "lane-empty", channel="C2")
-    story("lane.asked", "lane-docs", text="Research parser tooling")
-    story("task", "ask-3", brief="Audit parser choices", role="research")
-    story("run.ended", "run-4", outcome="ok", result="Done.", dollars=1.5)
-    story("say", "ask-3", doc={"blocks": [{"kind": "text", "text": "Complete."}]}, done=True)
-    story("post.published", "post-6", ref="https://acme.slack.com/archives/C1/p6", drawn="h1")
-    story(
-        "page",
-        "ask-3",
-        page="page-lane-docs",
-        title="Parser tooling research is complete",
-        summary="All 33 tooling decisions are recorded.",
-        blocks=[{"kind": "text", "text": "Nothing remains open."}],
-    )
-    view = web.project(story.state, 50.0)
-    assert view["asks"] == {}
-    assert pages.lane_name(story.state, "lane-docs") == "lane-docs"
-    assert [p["name"] for p in view["projects"]] == ["lane-docs"]
-    assert view["projects"][0]["lanes"] == [{"id": "lane-docs", "asks": []}]
-    assert view["pages"][pages.COST]["rows"]["b0"]["lanes"]["lane-docs"] == "lane-docs"
-    lane = next(ln for ln in view["lanes"] if ln["id"] == "lane-docs")
-    assert (lane["name"], lane["title"], lane["headline"], lane["summary"], lane["page"]) == (
-        "lane-docs",
-        "lane-docs",
-        "Parser tooling research is complete",
-        "All 33 tooling decisions are recorded.",
-        "page-lane-docs",
-    )
-    assert lane["dollars"] == 1.5
-    assert lane["tasks"] == {"done": 1, "failed": 0, "working": 0, "stopped": 0, "total": 1}
-    empty_lane = next(ln for ln in view["lanes"] if ln["id"] == "lane-empty")
-    assert empty_lane["tasks"] == {"done": 0, "failed": 0, "working": 0, "stopped": 0, "total": 0}
-
-
 @pytest.mark.anyio
 async def test_closed_change_route_serves_merged_pr_and_pages_project_cited_rulings(tmp_path: Path) -> None:
     daemon = Daemon(Log(tmp_path / "log.db"), {})
@@ -3230,8 +3197,8 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
     after = web.project(daemon.state, now[0])
     assert "dec-3" not in after["decisions"] and lane_dec not in after["decisions"]
     assert web.item_row(daemon.state, "dec-3", now[0])["undo_until"] is None
-    assert after["pages"]["page-dec-3"]["rows"]["b0"]["decisions"][0]["undo_until"] is None
-    assert {p["id"]: p for p in after["listed"]}["page-dec-3"]["undo_until"] is None
+    assert "page-dec-3" not in after["pages"]
+    assert web.item_row(daemon.state, "page-dec-3", now[0])["rows"]["b0"]["decisions"][0]["undo_until"] is None
 
     seq_before = daemon.state.seq
     for body in ({"action": "undo:dec-3"}, {"action": "key:dec-3", "value": "u"}):
@@ -5088,3 +5055,170 @@ def test_site_decision_labels_reuse_server_fields_and_preserve_older_inputs() ->
     assert "Answered 3:45 PM: Keep" in got["hostedLegacyAt"]
     assert "Closed 3:45 PM: Done elsewhere" in got["hostedClosed"]
     assert "Closed: Withdrawn." in got["rowClosed"]
+
+
+@pytest.mark.anyio
+async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1_700_000_100.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "web/old", {"text": "Migrate billing"})
+    d_old = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_old, {"question": "route", "lane": "lane-old", "channel": None})
+    daemon.submit("task", d_old, {"brief": "Audit invoices", "needs": {"node": "work"}})
+    t_old, r_old = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
+    daemon.submit("run.ended", r_old, {"outcome": "ok", "dollars": 1.0, "result": "Done."})
+    daemon.submit("decide", d_old, {"doc": QUESTION | {"title": "Cut over billing?"}})
+    dec_old = f"dec-{daemon.state.seq}"
+    daemon.submit("lane.asked", "lane-old", {"text": "Check billing alerts", "parent": d_old})
+    child_old = f"ask-{daemon.state.seq}"
+
+    now[0] = 1_700_000_200.0
+    daemon.submit("owner.said", "web/new", {"text": "Speed up dashboard"})
+    d_new = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_new, {"question": "route", "lane": "lane-shared", "channel": None})
+    daemon.submit("decide", "lane-shared", {"doc": QUESTION | {"title": "Freeze schema?"}})
+    dec_lane = f"dec-{daemon.state.seq}"
+    daemon.submit("task", d_new, {"brief": "Scope SSE stream", "needs": {"node": "work"}})
+    t_new, r_new = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
+    daemon.submit("task", d_new, {"brief": "Verify schema", "after": [dec_lane]})
+    t_blocked = f"task-{daemon.state.seq}"
+    daemon.submit("change.reported", PR, {"run": r_new, "head": H1})
+    daemon.submit("change.read", PR, {"asked": H1, "head": H1, **READ})
+    daemon.submit("change.graded", PR, {"head": H1, "read": H1, "kind": None, "verdict": "green"})
+    daemon.submit(
+        "page",
+        "lane-shared",
+        {"page": "page-lane-shared", "title": "Shared lane", "blocks": [{"kind": "cards", "items": [dec_old]}]},
+    )
+    daemon.submit("say", d_new, {"doc": {"blocks": [{"kind": "text", "text": f"See {{{dec_old}|billing}}"}]}})
+    daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/p-ref", "drawn": "h"})
+
+    daemon.submit("owner.said", "web/out", {"text": "Triage misc backlog"})
+    out_ask = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", out_ask, {"question": "route", "lane": "lane-shared", "channel": None})
+    daemon.submit("task", out_ask, {"brief": "Old finished check"})
+    out_closed = f"task-{daemon.state.seq}"
+    daemon.submit("run.ended", f"run-{daemon.state.seq}", {"outcome": "ok", "dollars": 0.5, "result": "Done."})
+    daemon.submit("task", out_ask, {"brief": "Open misc check"})
+    out_open = f"task-{daemon.state.seq}"
+
+    daemon.submit("owner.said", "web/inc", {"text": "Payments outage"})
+    inc_ask = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", inc_ask, {"question": "route", "lane": "lane-inc", "channel": None, "rank": 0})
+
+    daemon.submit("owner.said", "web/closed", {"text": "Finished drive"})
+    d_closed = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_closed, {"question": "route", "lane": "lane-closed", "channel": None})
+    daemon.submit("task", d_closed, {"brief": "Wrap up", "needs": {"node": "work"}})
+    t_closed = f"task-{daemon.state.seq}"
+    daemon.submit("decide", d_closed, {"doc": QUESTION | {"title": "Follow up after close?"}})
+    dec_closed = f"dec-{daemon.state.seq}"
+    daemon.submit("say", d_closed, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
+    daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/p-closed", "drawn": "h"})
+
+    view = web.project(daemon.state, now[0])
+    assert view["drive"] == d_new and all("at" not in r for r in view["drives"])
+    assert [(r["id"], r["waiting"], r["decisions"], r["changes"]) for r in view["drives"]] == [
+        (d_new, 1, 0, 1),
+        (d_old, 1, 1, 0),
+        ("", 2, 2, 0),
+    ]
+    assert view["band"] == {
+        "decisions": 3,
+        "changes": 1,
+        "incidents": [{"id": inc_ask, "title": "Payments outage", "drive": ""}],
+    }
+    assert view["cost"]["dollars"] == pytest.approx(1.5)
+    assert set(view["asks"]) == {d_new} and set(view["tasks"]) == {t_new, t_blocked}
+    assert {ln["id"] for ln in view["lanes"]} == {"lane-shared"} and view["priorities"] == []
+    assert view["pages"]["page-lane-shared"]["rows"]["b0"]["decisions"][0]["id"] == dec_old
+
+    old_view = web.project(daemon.state, now[0], drive=d_old)
+    assert set(old_view["asks"]) == {d_old, child_old} and t_old in old_view["tasks"]
+
+    outside = web.project(daemon.state, now[0], drive="")
+    assert outside["drive"] == "" and set(outside["asks"]) == {out_ask, inc_ask}
+    assert set(outside["tasks"]) == {out_closed, out_open, t_closed}
+    q_by_id = {q["id"]: q for q in outside["queue"]}
+    assert set(q_by_id) == {dec_lane, dec_closed} and any(u["id"] == t_blocked for u in q_by_id[dec_lane]["unlocks"])
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def connect(query: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, dict]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        w.write(f"GET /stream{query} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        return r, w, await frames(r)
+
+    r1, w1, f1 = await connect("")
+    r2, w2, f2 = await connect(f"?drive={d_closed}&about={dec_old}")
+    r3, w3, f3 = await connect(f"?about={dec_lane}")
+    try:
+        assert (f1["view"]["drive"], f2["view"]["drive"], f3["view"]["drive"]) == (d_new, d_old, "")
+        projected, orig = [], web.project
+        monkeypatch.setattr(
+            web, "project", lambda *a, **k: (projected.append(a[2] if len(a) > 2 else k.get("drive")), orig(*a, **k))[1]
+        )
+        now[0] += 5.0
+        daemon.submit("run.alive", r_new, {"progress": "Edit: web.py"})
+        assert (await frames(r1))["view"]["tasks"][t_new]["progress"] == "Edit: web.py"
+        assert set(projected) == {d_new, d_old, ""} and len(projected) == 3
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(frames(r2), 0.2)
+        now[0] += 5.0
+        daemon.submit("run.ended", r_new, {"outcome": "ok", "dollars": 0.0, "result": "Done."})
+        assert (await frames(r2))["moments"][-1]["subject"] == r_new
+    finally:
+        for w in (w1, w2, w3):
+            w.close()
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    script = "\n".join(
+        [
+            f"let view = {json.dumps(view, default=sorted)}, moments = [], older = null;",
+            f"let historyRange = null, warmed = true, lastHash = '#/now?drive={d_new}';",
+            f"let route = {{ page: 'now', id: '', params: new URLSearchParams('drive={d_new}') }};",
+            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const receipts = new Map(), lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const urls = [], patched = {}, patch = (s, h) => { patched[s] = h; };",
+            "const $ = () => ({ querySelectorAll: () => [], hidden: false, open: false });",
+            "const icon = () => '', sidebarPagesHTML = () => '', isQueuePage = () => false;",
+            "const filteredQueue = () => [], currentActionItem = () => null, renderReceipt = () => {};",
+            "const setConnection = () => {}, render = () => {}, notify = () => {}, reviewOpenItem = () => {};",
+            "const mergeMoments = (a) => a, humanizeMoments = (a) => a;",
+            "class EventSource { constructor(u) { this.h = {}; urls.push(u); }",
+            "  addEventListener(k, f) { this.h[k] = f; } close() {} }",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(fn(n) for n in ("readRoute", "safeHref", "link", "driveSwitcherHTML", "renderChrome")),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            "renderChrome();",
+            "const out = { band: patched['#attention-band'], col: patched['#collections'],",
+            f"  cross: safeHref({json.dumps(dec_old)}), scoped: safeHref('#/agents'),",
+            "  explicit: safeHref('#/now?drive=') };",
+            "route = { page: 'now', id: '', params: new URLSearchParams() }; location.hash = '#/now';",
+            "connectStream(); stream.h.message({ data: JSON.stringify({ view }) }); stream.h.error();",
+            "console.log(JSON.stringify({ ...out, urls }));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert f'href="#/now?drive={d_old}"' in got["col"] and 'href="#/now?drive="' in got["col"]
+    assert '<span class="nav-count">2</span>' in got["col"] and 'aria-current="true"' in got["col"]
+    assert f'href="#/queue?show=decisions&amp;drive={d_old}"' in got["band"]
+    assert f'href="#/queue?show=changes&amp;drive={d_new}"' in got["band"]
+    assert f'href="#/item/{inc_ask}?drive="' in got["band"] and "Payments outage" in got["band"]
+    assert got["cross"] == f"#/queue/{dec_old}" and got["scoped"] == f"#/agents?drive={d_new}"
+    assert got["explicit"] == "#/now?drive=" and got["urls"] == ["/stream", f"/stream?drive={d_new}"]
