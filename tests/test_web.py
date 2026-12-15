@@ -5217,4 +5217,136 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     assert f'href="#/queue?show=changes&amp;drive={d_new}"' in got["band"]
     assert f'href="#/item/{inc_ask}?drive="' in got["band"] and "Payments outage" in got["band"]
     assert got["kept"] == f"#/item/{t_new}?drive={d_new}"
-    assert got["urls"] == [f"/stream?about={t_old}", "/stream?about=page-lane-old", f"/stream?about={dec_old}"]
+    assert got["urls"] == [
+        f"/stream?about={t_old}",
+        f"/stream?drive={d_old}&about=page-lane-old",
+        f"/stream?about={dec_old}",
+    ]
+
+
+def test_same_scope_sidebar_page_clicks_fetch_instead_of_reconnecting(tmp_path: Path) -> None:
+    now = [1_700_000_100.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+
+    def ask(src: str, text: str, lane: str) -> str:
+        daemon.submit("owner.said", src, {"text": text})
+        aid = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", aid, {"question": "route", "lane": lane, "channel": None})
+        return aid
+
+    d_old = ask("web/old", "Migrate billing", "lane-old")
+    daemon.submit("task", d_old, {"brief": "Audit invoices", "needs": {"node": "work"}})
+
+    d_new = ask("web/new", "Speed up dashboard", "lane-new")
+    daemon.submit("task", d_new, {"brief": "Trim reconnects", "needs": {"node": "work"}})
+    daemon.submit("lane.asked", "lane-new", {"text": "Measure click path", "parent": d_new})
+    child = f"ask-{daemon.state.seq}"
+    daemon.submit("page", child, {"title": "Click audit", "blocks": [{"kind": "text", "text": "Measured."}]})
+    page_child = f"page-{daemon.state.seq}"
+    daemon.submit("say", child, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
+    daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/p-child", "drawn": "h"})
+
+    out_ask = ask("web/out", "Old outside ask", "lane-done")
+    daemon.submit("decide", out_ask, {"doc": QUESTION | {"title": "Retire legacy path?"}})
+    dec_out = f"dec-{daemon.state.seq}"
+    page_dec = f"page-{dec_out}"
+    daemon.submit("decision.answered", dec_out, {"answer": "Keep", "source": "web"})
+    daemon.submit("say", out_ask, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
+    daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/p-out", "drawn": "h"})
+    now[0] = 1_700_001_000.0
+
+    new_view = web.project(daemon.state, now[0], drive=d_new)
+    out_view = web.project(daemon.state, now[0], drive="")
+    listed = {p["id"]: p["drive"] for p in new_view["listed"]}
+    assert listed[page_child] == d_new and page_child not in new_view["pages"]
+    assert listed["page-lane-old"] == d_old
+    assert listed[page_dec] == "" and listed["page-lane-done"] == ""
+    assert {page_dec, "page-lane-done"}.isdisjoint(out_view["pages"])
+    rows = {
+        pid: web.item_row(daemon.state, pid, now[0])
+        for pid in (page_child, page_dec, "page-lane-done", dec_out)
+    }
+    assert all(rows.values())
+
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    hash_fn = site.split("window.addEventListener('hashchange'", 1)[1].split("\ndocument.addEventListener", 1)[0]
+    fetch_fn = "async function fetchItem(" + site.split("async function fetchItem(", 1)[1].split("\n}\n", 1)[0] + "\n}"
+    script = "\n".join(
+        [
+            f"const newView = {json.dumps(new_view, default=sorted)};",
+            f"const outView = {json.dumps(out_view, default=sorted)};",
+            f"const rows = {json.dumps(rows, default=sorted)};",
+            "let view = outView, moments = [], onHash = null, lastHash = '#/now?drive=';",
+            "let route = { page: 'now', id: '', params: new URLSearchParams('drive=') };",
+            "let routeFromCustom = false, pendingCustomHash = null, focusId = null, focusIndex = 0;",
+            "let mapSelected = null, historyLimit = 60;",
+            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const window = { addEventListener(_k, f) { onHash = f; }, scrollY: 0, scrollTo() {} };",
+            "const scrolls = new Map(), urls = [], fetched = [], patched = {}, patch = (s, h) => { patched[s] = h; };",
+            "const docs = new Map(), document = { title: '' }, CSS = { escape: (s) => s };",
+            "const fetchedItems = new Map(), lastRunProgress = new Map();",
+            "const fetchedOf = (id, kind) => { const g = fetchedItems.get(id); return g?.kind === kind ? g : null; };",
+            "const askOf = (id) => view.asks[id] ?? fetchedOf(id, 'ask');",
+            "const taskOf = (id) => view.tasks[id] ?? fetchedOf(id, 'task');",
+            "const decisionOf = (id) => view.decisions[id] ?? fetchedOf(id, 'decision');",
+            "const pageOf = (id) => view.pages?.[id] ?? fetchedOf(id, 'page');",
+            "const subject = () => null;",
+            "const $ = (sel) => sel.startsWith('[data-key=') ? null : ({ content: 'tok', querySelectorAll: () => [],",
+            "  classList: { toggle() {} }, hidden: false, open: false, close() {} });",
+            "const hideCitation = () => {}, shouldShowMap = () => false, thread = () => '';",
+            "const filters = () => '', renderDocs = () => {}, renderCcPages = () => {};",
+            "const renderMap = () => {}, renderContext = () => {}, reviewOpenItem = () => {};",
+            "const render = () => renderPage();",
+            "async function fetch(u) {",
+            "  fetched.push(u);",
+            "  const row = rows[decodeURIComponent(u.slice('/api/item/'.length))];",
+            "  return { ok: Boolean(row), async json() { return structuredClone(row); } };",
+            "}",
+            "class EventSource { constructor(u) { urls.push(u); } addEventListener() {} close() {} }",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(
+                fn(n)
+                for n in ("readRoute", "safeHref", "link", "pageCardTitle", "pageLabel", "pageDecisionId", "renderPage")
+            ),
+            fetch_fn,
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            f"window.addEventListener('hashchange'{hash_fn}",
+            "const tick = () => new Promise((r) => setTimeout(r, 0));",
+            "streamDrive = '';",
+            f"location.hash = '#/page/{page_dec}'; onHash(); await tick(); await tick();",
+            "const decHash = location.hash, decScreen = patched['#screen'], decHead = patched['#page-heading'];",
+            "location.hash = '#/page/page-lane-done'; onHash(); await tick();",
+            "const doneHash = location.hash, doneScreen = patched['#screen'];",
+            "const outUrls = [...urls];",
+            f"view = newView; streamDrive = {json.dumps(d_new)};",
+            f"location.hash = '#/page/{page_child}'; onHash(); await tick();",
+            "const childHash = location.hash, childScreen = patched['#screen'];",
+            "const sameScopeUrls = [...urls];",
+            "location.hash = '#/page/page-lane-old'; onHash();",
+            f"streamDrive = {json.dumps(d_new)}; fetchedItems.clear(); fetched.length = 0;",
+            f"location.hash = '#/page/{page_dec}'; onHash();",
+            "location.hash = '#/page/page-lane-done'; onHash(); await tick();",
+            "const rapidFetched = [...fetched];",
+            f"location.hash = '#/now?drive={d_new}'; onHash();",
+            "console.log(JSON.stringify({ decHash, decScreen, decHead, doneHash, doneScreen, outUrls,",
+            "  childHash, childScreen, sameScopeUrls, urls, rapidFetched }));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert got["outUrls"] == [] and got["sameScopeUrls"] == []
+    assert got["decHash"] == f"#/page/{page_dec}?drive=" and f'cc-page-{page_dec}' in got["decScreen"]
+    assert "Retire legacy path?" in got["decHead"]
+    assert got["doneHash"] == "#/page/page-lane-done?drive=" and "cc-page-page-lane-done" in got["doneScreen"]
+    assert got["childHash"] == f"#/page/{page_child}?drive={d_new}" and f"cc-page-{page_child}" in got["childScreen"]
+    assert got["urls"] == [
+        f"/stream?drive={d_old}&about=page-lane-old",
+        f"/stream?drive=&about={page_dec}",
+        f"/stream?drive={d_new}",
+    ]
+    assert got["rapidFetched"] == ["/api/item/page-lane-done"]
