@@ -714,7 +714,10 @@ def complete_task(
     yield_for = state.subjects.get(task.needs.get("for") or "")
     if (caller := state.subjects.get(task.needs.get("follow") or "")) and caller.open:
         return state, []
-    if not (isinstance(yield_for, Task) and yield_for.open and not blocked):
+    live_for = isinstance(yield_for, Task) and yield_for.open
+    if live_for and isinstance(yr := state.subjects.get(yield_for.needs.get("yielded_run") or ""), Run) and yr.open:
+        state = state.put(replace(yr, inbox=yr.inbox if event.seq in yr.inbox else (*yr.inbox, event.seq)))
+    if not (live_for and not blocked):
         state = deliver(state, task.lane, event, task.ask, wake=(not has_down) if wake is None else wake)
     return settle(state, task.lane, event)
 
@@ -769,8 +772,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             return settle(retried(state, event, run), run.lane, event)
         case _:
             task, effects, kept, retry = state[run.about], [], False, False
-            fence = task.needs.get("fence_seq", 0)
-            yielded = task.needs.get("yielded_run") == run.id and bool(blockers(state, task)[0])
+            fence, unread = task.needs.get("fence_seq", 0), run.inbox[run.read :]
+            yielded = task.needs.get("yielded_run") == run.id and bool(blockers(state, task)[0] or unread)
             if task.open and seq(run.id) >= fence:
                 if yielded:
                     clean = {k: v for k, v in task.needs.items() if k != "yielded_run"}

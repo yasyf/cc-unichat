@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from typing import Any
 
+import pytest
 from click.testing import CliRunner
 
 from cc_unichat import cli, hosts, pages, run
+from cc_unichat.daemon import Daemon
+from cc_unichat.effects import Outcome
 from cc_unichat.hosts import BOX, JOB, blocked_by, dep_evidence, lane_caps
-from cc_unichat.model import OWNER, Run, until
+from cc_unichat.log import Log
+from cc_unichat.model import OWNER, Effect, Run, State, until
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import Story
@@ -187,6 +193,7 @@ def test_failed_yield_job_unblocks_live_and_yielded_workers_and_distinct_pools_r
     )
     rj_ok = next(e.data["run"] for e in eff_retry if e.kind == "run.start")
     story("run.ended", rj_ok, outcome="ok", result="p99=9ms")
+    story("inbox.read", r1, read=len(story.state[r1].inbox))
     eff_done = story("run.ended", r1, outcome="ok", result="final report")
     assert not any(e.kind == "run.start" and e.data["about"] == t1 for e in eff_done)
     assert not story.state[t1].open and story.state[t1].outcome == "ok"
@@ -218,3 +225,74 @@ def test_cli_yield_and_decision_after_flags(monkeypatch: Any) -> None:
             },
         )
     ]
+
+
+@pytest.mark.anyio
+async def test_unread_yield_completion_resumes_caller_and_read_inbox_keeps_final_report(tmp_path: Path) -> None:
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    d = Daemon(Log(tmp_path / "unread.db"), execs, now=lambda: 100.0)
+    try:
+        d.submit("budget.configured", BUDGET, DEFAULT | {"caps": 4, "job_caps": 4})
+        d.submit("lane.configured", "lane-a", {"channel": "C1"})
+        defn = {
+            "deliverable": "Yield unread delivery",
+            "items": [
+                {"id": "cost-B2", "worker": "research", "brief": "Measure cost", "criteria": [{"text": "Cite bench"}]}
+            ],
+        }
+        st = d.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        ask_id, work = st["ask"], st["tasks"]["cost-B2"]
+        review = f"{work}.review"
+        r1 = next(r.id for r in d.state.live(Run) if r.about == work)
+
+        # Observed path (run-214005 / task-214153): yielded job fails before caller exits without reading inbox.
+        d.submit(
+            "task",
+            ask_id,
+            {"brief": "bench", "role": JOB, "run": r1, "needs": {"command": "bench", "host": BOX, "yield": True}},
+        )
+        tj1 = f"task-{d.state.seq}"
+        rj1 = next(r.id for r in d.state.live(Run) if r.about == tj1)
+        d.submit("run.ended", rj1, {"outcome": "failed", "result": "fatal: couldn't find remote ref dacc8531"})
+        assert d.state[r1].inbox == (d.state.seq,) and d.state[r1].read == 0
+        assert blocked_by(d.state, d.state[work]) == {} and d.state["lane-a"].run is None
+
+        # Caller exits unaware -> wait sentence is not graded; work resumes immediately with failed job evidence.
+        d.submit("run.ended", r1, {"outcome": "ok", "result": "Yielded to bench, waiting for results."})
+        assert d.state[work].open and d.state[work].needs.get("reworks", 0) == 0
+        assert not any(r.about == review for r in d.state.of(Run))
+        r2 = next(r.id for r in d.state.live(Run) if r.about == work)
+        assert r2 != r1
+        ev = run.projection(d.state, work)["evidence"]
+        assert len(ev) == 1 and ev[0]["id"] == tj1 and ev[0]["outcome"] == "failed" and "dacc8531" in ev[0]["result"]
+
+        # Live caller reads early completion from inbox and finishes real report -> accepted and sent to review.
+        d.submit(
+            "task",
+            ask_id,
+            {"brief": "bench retry", "role": JOB, "run": r2, "needs": {"command": "bench", "host": BOX, "yield": True}},
+        )
+        tj2 = f"task-{d.state.seq}"
+        rj2 = next(r.id for r in d.state.live(Run) if r.about == tj2)
+        d.submit("run.ended", rj2, {"outcome": "ok", "result": "p99=9ms"})
+        assert d.answer({"kind": "inbox", "subject": r2, "data": {}}) == {
+            "items": [{"kind": "job", "text": f"{tj2} ok: p99=9ms"}]
+        }
+        assert d.answer({"kind": "inbox", "subject": r2, "data": {}}) == {"items": []}
+
+        d.submit("run.ended", r2, {"outcome": "ok", "result": "Real report: p99=9ms"})
+        assert not d.state[work].open and d.state[work].outcome == "ok"
+        assert (last := hosts.latest_run(d.state, work)) and last.id == r2 and last.result == "Real report: p99=9ms"
+        assert any(r.about == review for r in d.state.live(Run))
+        assert dangling(d.state) == [] and stalled(d.state) == []
+    finally:
+        for t in list(d.running):
+            t.cancel()
+        if d.running:
+            await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
