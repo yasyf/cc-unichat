@@ -1152,7 +1152,8 @@ def test_worker_run_shows_task_title_and_outcome_never_raw_result_text() -> None
     worker = next(r for r in view["runs"] if r["id"] == "run-3")
     assert (worker["status"], worker["outcome"], worker["progress"]) == ("done", "ok", None)
     assert (worker["summary"], worker["for_title"]) == ("Rebase the titlecase PR onto main", "Add titlecase to textkit")
-    assert (worker["task_title"], worker["task_brief"]) == ("Rebase the titlecase PR onto main", brief)
+    assert worker["task_title"] == "Rebase the titlecase PR onto main" and "task_brief" not in worker
+    assert view["tasks"]["task-3"]["brief"] == brief
     coord = next(r for r in view["runs"] if r["id"] == "run-2")
     assert (coord["status"], coord["outcome"], coord["summary"]) == ("done", "ok", "Add titlecase to textkit")
     assert (worker["result"], coord["result"]) == (raw_worker, raw_coord)
@@ -1161,9 +1162,9 @@ def test_worker_run_shows_task_title_and_outcome_never_raw_result_text() -> None
         Event(5, 0.0, "run.ended", "run-3", {"outcome": "ok", "dollars": 0.06, "result": raw_worker}),
         Event(6, 0.0, "run.ended", "run-2", {"outcome": "ok", "dollars": 0.20, "result": raw_coord}),
     ]
-    dumped = json.dumps(
-        [{k: v for k, v in r.items() if k not in ("result", "task_brief")} for r in view["runs"]]
-    ) + json.dumps(web.history(events, story.state))
+    dumped = json.dumps([{k: v for k, v in r.items() if k != "result"} for r in view["runs"]]) + json.dumps(
+        web.history(events, story.state)
+    )
     for secret in ("eb620fd", "add-titlecase", "gh pr view", "Waiting for your merge tap"):
         assert secret not in dumped
 
@@ -5218,3 +5219,78 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     assert f'href="#/item/{inc_ask}?drive="' in got["band"] and "Payments outage" in got["band"]
     assert got["kept"] == f"#/item/{t_new}?drive={d_new}"
     assert got["urls"] == [f"/stream?about={t_old}", "/stream?about=page-lane-old", f"/stream?about={dec_old}"]
+
+
+def test_tasks_blocks_and_runs_omit_duplicate_rows_and_briefs_while_preserving_custom_and_detail() -> None:
+    story = Story()
+    story.at = 1_700_000_100.0
+    story("owner.said", "web/1", text="Speed up dashboard")
+    open_ask = f"ask-{story.state.seq}"
+    story("judge.answered", open_ask, question="route", lane="lane-a", channel=None)
+    open_brief = "Dedupe tasks blocks and run briefs\nFull implementation details for the open task."
+    story("task", open_ask, brief=open_brief, role="builder")
+    open_task, open_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.started", open_run, host="local", stream="/tmp/open.jsonl", pid=1)
+    story("run.ended", open_run, outcome="ok", dollars=0.12, result="Done.")
+    story("decide", open_ask, doc=QUESTION)
+    dec_id = f"dec-{story.state.seq}"
+    story(
+        "page",
+        open_ask,
+        title="Custom board",
+        blocks=[
+            {"kind": "tasks", "scope": "lane:lane-a"},
+            {"kind": "custom", "scope": "lane:lane-a", "code": "kit.live(() => {})"},
+            {"kind": "live", "items": [open_task]},
+        ],
+    )
+    custom_page = f"page-{story.state.seq}"
+
+    story("owner.said", "web/2", text="Old fix today")
+    closed_ask = f"ask-{story.state.seq}"
+    story("judge.answered", closed_ask, question="route", lane="lane-a", channel=None)
+    closed_brief = "Earlier fix today\nFull brief only reachable through the run once the ask closes."
+    story("task", closed_ask, brief=closed_brief, role="builder")
+    closed_task, closed_run = f"task-{story.state.seq}", f"run-{story.state.seq}"
+    story("run.ended", closed_run, outcome="ok", dollars=0.05, result="Fixed.")
+    story("say", closed_ask, doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
+    story("post.published", f"post-{story.state.seq}", ref="web/done", drawn="h")
+
+    view = web.project(story.state, story.at)
+    lane_page = view["pages"]["page-lane-a"]
+    lane_tasks_block = next(b for b in lane_page["blocks"] if b["kind"] == "tasks")
+    lane_slice = lane_page["rows"][lane_tasks_block["id"]]
+    assert set(lane_slice) == {"tasks", "asks"}
+    assert {t["id"] for t in lane_slice["tasks"]} == {open_task, closed_task}
+    assert all("brief" not in t for t in lane_slice["tasks"])
+
+    page_rows = view["pages"][custom_page]["rows"]
+    tasks_slice, custom_slice, live_slice = page_rows["b0"], page_rows["b1"], page_rows["b2"]
+    assert set(tasks_slice) == {"tasks", "asks"} and tasks_slice["asks"] == 2
+    assert {t["id"] for t in tasks_slice["tasks"]} == {open_task, closed_task}
+    assert all("brief" not in t for t in tasks_slice["tasks"])
+    open_row = next(t for t in tasks_slice["tasks"] if t["id"] == open_task)
+    assert {"id", "title", "role", "state", "href", "dollars", "started", "finished", "record"} <= set(open_row)
+    assert (open_row["title"], open_row["role"], open_row["state"], open_row["href"]) == (
+        "Dedupe tasks blocks and run briefs",
+        "Builder",
+        "done",
+        f"#/item/{open_task}",
+    )
+
+    assert {"items", "decisions", "prs", "tasks", "asks"} == set(custom_slice)
+    assert [d["id"] for d in custom_slice["decisions"]] == [dec_id]
+    assert next(i for i in custom_slice["items"] if i["id"] == open_task)["brief"] == open_brief
+    assert next(t for t in custom_slice["tasks"] if t["id"] == open_task)["brief"] == open_brief
+    assert live_slice["items"][0]["brief"] == open_brief
+
+    runs = {r["id"]: r for r in view["runs"]}
+    assert open_task in view["tasks"] and view["tasks"][open_task]["brief"] == open_brief
+    assert "task_brief" not in runs[open_run] and runs[open_run]["task_title"] == "Dedupe tasks blocks and run briefs"
+    assert closed_task not in view["tasks"]
+    assert runs[closed_run]["task_brief"] == closed_brief
+
+    run_detail = web.item_row(story.state, open_run, story.at)
+    task_detail = web.item_row(story.state, open_task, story.at)
+    assert run_detail is not None and run_detail["task_brief"] == open_brief
+    assert task_detail is not None and task_detail["brief"] == open_brief
