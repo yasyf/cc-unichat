@@ -709,12 +709,12 @@ def complete_task(
     work = state.subjects.get(task.needs.get("work") or "")
     if outcome in ("ok", "advised") and isinstance(work, Task) and "pending" in work.needs:
         return flush_pending(state, event, work, outcome, wake)
-    state, _ = sync_waits(state)
+    state, blocked = sync_waits(state)
     has_down = outcome in ("ok", "advised") and any(task.id in deps(t) for t in state.live(Task))
     yield_for = state.subjects.get(task.needs.get("for") or "")
     if (caller := state.subjects.get(task.needs.get("follow") or "")) and caller.open:
         return state, []
-    if not (isinstance(yield_for, Task) and yield_for.open and outcome == "ok"):
+    if not (isinstance(yield_for, Task) and yield_for.open and not blocked):
         state = deliver(state, task.lane, event, task.ask, wake=(not has_down) if wake is None else wake)
     return settle(state, task.lane, event)
 

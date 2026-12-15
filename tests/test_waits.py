@@ -140,7 +140,7 @@ def test_stale_held_runs_cannot_start_after_decision_undo_withdrawal_or_rewire()
     assert_sound(story)
 
 
-def test_failed_yield_job_blocks_worker_and_wakes_coordinator_and_distinct_pools_refill() -> None:
+def test_failed_yield_job_resumes_worker_and_retries_while_explicit_after_still_blocks() -> None:
     story, ask = setup_story(caps=2, job_caps=2)
     eff1 = story("task", ask, brief="res 1", role="research")
     t1, r1 = f"task-{story.state.seq}", next(e.data["run"] for e in eff1 if e.kind == "run.start")
@@ -156,28 +156,63 @@ def test_failed_yield_job_blocks_worker_and_wakes_coordinator_and_distinct_pools
     )
     tj1, rj1 = f"task-{story.state.seq}", next(e.data["run"] for e in eff_j1 if e.kind == "run.start")
     eff_j2 = story("task", ask, brief="job 2", role=JOB, needs={"command": "echo 2", "host": BOX})
-    rj2 = next(e.data["run"] for e in eff_j2 if e.kind == "run.start")
+    tj2, rj2 = f"task-{story.state.seq}", next(e.data["run"] for e in eff_j2 if e.kind == "run.start")
     story("task", ask, brief="job 3", role=JOB, needs={"command": "echo 3", "host": BOX})
     tj3 = f"task-{story.state.seq}"
+    story("task", ask, brief="explicit dep", role="builder", after=[tj2])
+    t_exp = f"task-{story.state.seq}"
 
     assert lane_caps(story.state, story.state["lane-a"])["agents"]["in_use"] == 2
     assert lane_caps(story.state, story.state["lane-a"])["jobs"]["in_use"] == 2
 
     # r1 yields -> agent pool refills with t3 while job pool stays at 2/2.
     eff_y = story("run.ended", r1, outcome="ok", result="yielding")
-    assert any(e.kind == "run.start" and e.data["about"] == t3 for e in eff_y)
+    r3 = next(e.data["run"] for e in eff_y if e.kind == "run.start" and e.data["about"] == t3)
     assert not any(e.kind == "run.start" and e.data["about"] == tj3 for e in eff_y)
 
-    # tj1 fails -> job pool refills with tj3, t1 stays blocked (wait=OWNER), coordinator wakes!
+    # tj1 fails -> job pool refills with tj3, t1 is unblocked and queued behind r2/r3 without waking coordinator.
     eff_jf = story("run.ended", rj1, outcome="failed", result="OOM 137")
-    assert any(e.kind == "run.start" and e.data["about"] == tj3 for e in eff_jf)
-    assert any(e.kind == "run.start" and e.data["role"] == "owner" for e in eff_jf)
-    assert story.state[t1].open and story.state[t1].wait == OWNER
-    assert blocked_by(story.state, story.state[t1]) == {tj1: "failed"}
-    assert not any(r.about == t1 for r in story.state.live(Run))
+    rj3 = next(e.data["run"] for e in eff_jf if e.kind == "run.start" and e.data["about"] == tj3)
+    assert not any(e.kind == "run.start" and e.data["role"] == "owner" for e in eff_jf)
+    assert story.state[t1].open and story.state[t1].wait == until(r2, r3)
+    assert blocked_by(story.state, story.state[t1]) == {}
     assert lane_caps(story.state, story.state["lane-a"])["jobs"]["in_use"] == 2
     assert lane_caps(story.state, story.state["lane-a"])["agents"]["in_use"] == 2
-    assert r2 and rj2
+
+    # Agent slot frees -> t1 resumes with tj1's failed output, retries with tj_retry, and completes unblocked by tj1.
+    eff_r2 = story("run.ended", r2, outcome="ok", result="res 2 done")
+    r1_2 = next(e.data["run"] for e in eff_r2 if e.kind == "run.start" and e.data["about"] == t1)
+    ev1 = run.projection(story.state, t1)["evidence"]
+    assert [(row["id"], row["outcome"], row["result"]) for row in ev1] == [(tj1, "failed", "OOM 137")]
+
+    story("run.ended", rj3, outcome="ok", result="job 3 done")
+    eff_retry = story(
+        "task", ask, brief="job retry", role=JOB, run=r1_2, needs={"command": "bench", "host": BOX, "yield": True}
+    )
+    tj_retry, rj_retry = f"task-{story.state.seq}", next(e.data["run"] for e in eff_retry if e.kind == "run.start")
+    story("run.ended", r1_2, outcome="ok", result="yielding to retry")
+    assert story.state[t1].wait == until(tj_retry)
+
+    eff_ok = story("run.ended", rj_retry, outcome="ok", result="p99=9ms")
+    r1_3 = next(e.data["run"] for e in eff_ok if e.kind == "run.start" and e.data["about"] == t1)
+    assert tj1 in story.state[t1].after and tj_retry in story.state[t1].after
+    assert blocked_by(story.state, story.state[t1]) == {}
+    ev2 = run.projection(story.state, t1)["evidence"]
+    assert [(row["id"], row["outcome"], row["result"]) for row in ev2] == [
+        (tj1, "failed", "OOM 137"),
+        (tj_retry, "ok", "p99=9ms"),
+    ]
+    story("run.ended", r1_3, outcome="ok", result="done after retry")
+    assert story.state[t1].outcome == "ok"
+
+    # Explicit after still requires success: failing tj2 blocks t_exp and wakes the coordinator.
+    if story.state["lane-a"].run:
+        story("run.ended", story.state["lane-a"].run, outcome="ok")
+    eff_exp = story("run.ended", rj2, outcome="failed", result="boom")
+    assert any(e.kind == "run.start" and e.data["role"] == "owner" for e in eff_exp)
+    assert story.state[t_exp].open and story.state[t_exp].wait == OWNER
+    assert blocked_by(story.state, story.state[t_exp]) == {tj2: "failed"}
+    assert not any(r.about == t_exp for r in story.state.live(Run))
     assert_sound(story)
 
 

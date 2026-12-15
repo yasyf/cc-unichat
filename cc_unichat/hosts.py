@@ -105,14 +105,15 @@ def gate_result(state: State, task: Task) -> str | None:
     return last.result if (last := latest_run(state, task.id)) and last.result is not None else task.why
 
 
-def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
+def dep_state(state: State, dep_id: str, *, always: bool = False, yield_for: str | None = None) -> str:
     match state.subjects.get(dep_id):
         case Task(role="parent"):
             return "invalid"
         case Task() as t:
             if always:
                 return "ready" if not t.open or failed_ancestor(state, t) else "waiting"
-            return "waiting" if t.open else "ready" if t.outcome in ("ok", "advised") else (t.outcome or "failed")
+            ok = t.outcome in ("ok", "advised") or (yield_for is not None and t.needs.get("for") == yield_for)
+            return "waiting" if t.open else "ready" if ok else (t.outcome or "failed")
         case Decision() as d:
             return "waiting" if d.open else "ready" if d.answer is not None and d.closed is None else "withdrawn"
         case _:
@@ -122,7 +123,7 @@ def dep_state(state: State, dep_id: str, *, always: bool = False) -> str:
 def blockers(state: State, task: Task) -> tuple[list[str], list[str]]:
     w, f, always = [], [], set(task.needs.get("always_after") or ())
     for d in deps(task):
-        if (st := dep_state(state, d, always=d in always)) != "ready":
+        if (st := dep_state(state, d, always=d in always, yield_for=task.id)) != "ready":
             (w if st == "waiting" else f).append(d)
     return w, f
 
