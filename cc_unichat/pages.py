@@ -690,7 +690,7 @@ def deliverable_blocks(state: State, about: Lane) -> list[dict[str, Any]]:
     return [{"kind": "text", "title": "Deliverables" if len(items) > 1 else "Deliverable", "text": "\n\n".join(parts)}]
 
 
-def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any, Any] | None = None) -> dict[str, Any]:
+def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, Any]:
     """A page drawn from live state: its blocks with every bound subject read as it stands now."""
     if id == COST:
         return {
@@ -699,15 +699,24 @@ def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any, Any] | None
             "blocks": [{"id": "b0", "kind": "cost"}],
             "rows": {"b0": rows(state, {"kind": "cost"}, at, {}, {}, {})},
         }
-    if pre is not None:
-        by, s, made, posts = pre
-    else:
-        by, made, posts = runs_by(state), produced(state), posts_by(state)
-        s = ask_summaries(state, by, at, posts)
     page, raw, about = state[id], state[id].blocks, state.subjects.get(state[id].about)
-    match state.subjects.get(id.removeprefix("page-")):
+    target = state.subjects.get(id.removeprefix("page-"))
+    if isinstance(target, Decision):
+        about = target
+    sub = state.subjects.get(about.ask or "") if isinstance(about, Decision | Change | Task) else about
+    out: dict[str, Any] = {"id": id, "title": page_title(state, page), "about": page.about} | (page.head or {})
+    if isinstance(sub, Ask):
+        out["ask"] = {"id": sub.id, "title": ask_heading(state, sub, 96), "words": sub.words}
+        out["ask"] |= {"open": sub.open, "his": sub.parent is None and sub.source not in state.subjects}
+        out["ask"] |= {"deliverable": goal} if (goal := context.deliverable_of(sub)) else {}
+        out["ask"] |= {"your_words": words} if (words := owner_words(state, sub)) else {}
+    if not full:
+        return out | {"edit": page.edit} | ({"has_blocks": True} if page.blocks else {})
+    by, made, posts = runs_by(state), produced(state), posts_by(state)
+    s = ask_summaries(state, by, at, posts)
+    match target:
         case Decision() as dec:
-            about, raw = dec, [{"kind": "cards", "items": [dec.id]}, *raw]
+            raw = [{"kind": "cards", "items": [dec.id]}, *raw]
         case Lane() as lane:
             kept = {b["kind"] for b in raw if b["kind"] in BOUND}
             tail = [
@@ -715,15 +724,9 @@ def view(state: State, id: str, at: float, pre: tuple[Any, Any, Any, Any] | None
             ]
             raw = [*deliverable_blocks(state, lane), *raw, *tail]
     blocks = [{"id": f"b{i}"} | b for i, b in enumerate(raw)]
-    sub = state.subjects.get(about.ask or "") if isinstance(about, Decision | Change | Task) else about
     default = {"scope": f"ask:{sub.id}"} if isinstance(sub, Ask) else {}
-    out = {"id": id, "title": page_title(state, page), "about": page.about, "blocks": blocks} | (page.head or {})
+    out["blocks"] = blocks
     out["rows"] = {b["id"]: rows(state, default | b, at, by, s, made, posts) for b in blocks if b["kind"] in BOUND}
-    if isinstance(sub, Ask):
-        out["ask"] = {"id": sub.id, "title": ask_heading(state, sub, 96), "words": sub.words}
-        out["ask"] |= {"open": sub.open, "his": sub.parent is None and sub.source not in state.subjects}
-        out["ask"] |= {"deliverable": goal} if (goal := context.deliverable_of(sub)) else {}
-        out["ask"] |= {"your_words": words} if (words := owner_words(state, sub)) else {}
     return out
 
 

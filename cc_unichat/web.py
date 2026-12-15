@@ -92,14 +92,16 @@ def run_title(state: State | None, r: Subject | None) -> str | None:
 
 
 def run_row(
-    state: State, r: Run, names: Mapping[str, str], made: Mapping[str, list[dict[str, Any]]], *, brief: bool = True
+    state: State, r: Run, names: Mapping[str, str], made: Mapping[str, list[dict[str, Any]]], *, full: bool = True
 ) -> dict[str, Any]:
     st, h, why_r = pages.run_status(state, r)
     aid, ftitle = about_title(state, r.id, names)
     a, extra = state.subjects.get(r.about), {}
     if isinstance(a, Task):
-        extra = {"task_title": pages.heading(a.title, a.brief)} | ({"task_brief": a.brief} if brief else {})
-    row = {f: getattr(r, f) for f in "id role about host attach outcome dollars result started finished".split()}
+        extra = {"task_title": pages.heading(a.title, a.brief)} | ({"task_brief": a.brief} if full else {})
+    row = {f: getattr(r, f) for f in "id role about host attach outcome dollars started finished".split()}
+    if full or r.open or st == "failed" or not r.result:
+        row["result"] = r.result
     row |= {"produced": made.get(r.id, []), "model": spend.model_of(r), "lane": r.lane or spend.lane_of(state, r.id)}
     row |= {"label": pages.role_name(r.role), "progress": r.progress if r.open else None, "has_steps": bool(r.stream)}
     own = run_title(state, r)
@@ -143,8 +145,12 @@ def ask_row(
     return row | {"tasks": [t.id for t in tasks], "changes": list(cs), "decisions": list(ds)}
 
 
-def task_row(state: State, t: Task, runs: Sequence[Run], prior: Sequence[dict[str, Any]], at: float) -> dict[str, Any]:
-    row = {f: getattr(t, f) for f in ("id", "brief", "ask", "lane", "rank", "open", "outcome", "role")}
+def task_row(
+    state: State, t: Task, runs: Sequence[Run], prior: Sequence[dict[str, Any]], at: float, *, full: bool = True
+) -> dict[str, Any]:
+    row = {f: getattr(t, f) for f in ("id", "ask", "lane", "rank", "open", "outcome", "role")}
+    if full or t.open or not t.brief:
+        row["brief"] = t.brief
     row |= {"title": pages.heading(t.title, t.brief), "runs": [r.id for r in runs]}
     return row | dict(zip(("status", "reason", "progress", "attempts"), pages.task_info(state, t, runs, prior, at)))
 
@@ -362,9 +368,8 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         )
     ]
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
-    task_ids = {t.id for t in tasks}
     keep = today_ids | {r.id for t in tasks for r in runs_by[t.id]}
-    runs = [run_row(state, r, names, made_by, brief=r.about not in task_ids) for r in staff if r.open or r.id in keep]
+    runs = [run_row(state, r, names, made_by, full=False) for r in staff if r.open or r.id in keep]
     inc = [
         {"id": a.id, "title": pages.ask_heading(state, a, 72), "drive": homes[a.id]}
         for a in live_asks
@@ -402,14 +407,13 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         )
         for a in asks
     }
-    out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at) for t in tasks}
+    out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at, full=False) for t in tasks}
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
     out["repos"] = sorted({c.repo for c in state.of(Change)})
     out["decisions"] = {d.id: decision_row(state, d, at, all_posts) for d in decisions}
     out |= {"cost": cost, "listed": pages.listed(state, at, all_posts)}
     out["zone"] = zone
-    pre = (runs_by, sums, made_by, all_posts)
-    out["pages"] = {pages.COST: cost_page} | {p.id: pages.view(state, p.id, at, pre) for p in shown_pages}
+    out["pages"] = {pages.COST: cost_page} | {p.id: pages.view(state, p.id, at, full=False) for p in shown_pages}
     cited = targets | {t for p in all_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
     out["citations"] = {t: citation(state, s) for t in cited if isinstance(s := state.subjects.get(t), Ruling | Record)}
     return out | {"links": {t: href(state, t) for t in targets if t in state.subjects}}

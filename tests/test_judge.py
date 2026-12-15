@@ -482,7 +482,8 @@ def test_a_run_that_did_not_finish_ok_is_never_titled_from_its_reason(outcome: s
     ended = story("run.ended", "run-3", outcome=outcome, result=result)
     assert [e for e in ended if e.kind == "title"] == []
     row = next(r for r in web.project(story.state, 0.0)["runs"] if r["id"] == "run-3")
-    assert (row["summary"], row["result"]) == ("Write regression test for parser edge case", result)
+    full = web.item_row(story.state, "run-3", 0.0)
+    assert full is not None and (row["summary"], full["result"]) == ("Write regression test for parser edge case", result)
 
 
 def test_terse_run_shows_task_heading_without_titling_while_nine_word_result_keeps_own_title() -> None:

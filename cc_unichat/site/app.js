@@ -87,12 +87,22 @@ const scrolls = new Map();
 const fetchedItems = new Map();
 const fetchedOf = (id, kind) => { const got = fetchedItems.get(id); return got && got.kind === kind ? got : null; };
 const askOf = (id) => view.asks[id] ?? fetchedOf(id, 'ask');
-const taskOf = (id) => view.tasks[id] ?? fetchedOf(id, 'task');
+const taskOf = (id) => { const t = view.tasks[id], f = fetchedOf(id, 'task'); return t && f ? { ...f, ...t } : (t ?? f); };
 const changeOf = (id) => view.changes[id] ?? fetchedOf(id, 'change');
 const decisionOf = (id) => view.decisions[id] ?? fetchedOf(id, 'decision');
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
-const runOf = (id) => view.runs.find((r) => r.id === id) ?? fetchedOf(id, 'run');
-const pageOf = (id) => view.pages?.[id] ?? fetchedOf(id, 'page');
+const runOf = (id) => { const r = view.runs.find((x) => x.id === id), f = fetchedOf(id, 'run'); return r && f ? { ...f, ...r } : (r ?? f); };
+const pageOf = (id) => { const p = view.pages?.[id]; return p?.rows ? p : (fetchedOf(id, 'page') ?? p); };
+const hasDecisionStory = (p, rid, did) => Boolean(p && (p.summary || p.glance || p.has_blocks || p.blocks?.some((b) => !(b.kind === 'cards' && (b.items?.includes(rid) || b.items?.includes(did))))));
+const openPageId = () => {
+  if (!view) return null;
+  if (route.page === 'page') return route.id || null;
+  if (route.page === 'lane') return view.pages?.[`page-${route.id}`] ? `page-${route.id}` : null;
+  if (route.page !== 'item') return null;
+  const dec = decisionOf(route.id);
+  if (dec) { const p = pageOf(`page-${route.id}`) ?? pageOf(`page-${dec.id}`); return hasDecisionStory(p, route.id, dec.id) ? p.id : null; }
+  return route.id.startsWith('dec-') ? (pageOf(`page-${route.id}`)?.id ?? null) : (pageOf(route.id) ? route.id : null);
+};
 const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
 const hostedCardData = new WeakMap();
 const ccVisualCache = new WeakMap();
@@ -987,12 +997,16 @@ async function fetchItem(id, force = false) {
   } catch {
     fetchedItems.set(id, false);
   }
+  const pid = openPageId();
+  const openPage = pid ? pageOf(pid) : null;
   const currentItem = route.page === 'item' ? subject(route.id) : null;
   const needsRender =
-    ((route.page === 'item' || route.page === 'page')
+    pid === id
+    || ((route.page === 'item' || route.page === 'page')
       && (route.id === id
         || route.id === `page-${id}`
         || (route.page === 'item' && (askOf(route.id)?.tasks?.includes(id) || currentItem?.data?.ask === id))))
+    || Boolean(openPage?.blocks?.some((b) => b.kind === 'run' && (!b.run || b.run === id)))
     || lastAnswer?.id === id
     || Boolean($(`[data-key="card-${CSS.escape(id)}"]`));
   if (needsRender) render();
@@ -1861,7 +1875,7 @@ function agentsHTML() {
 
 function scopeHTML() {
   const asks = scopeAsks();
-  const status = route.page === 'lane' && view.pages?.[`page-${route.id}`] ? `<section class="lane-status"><cc-page id="cc-page-lane" data-key="cc-page-lane-${esc(route.id)}" data-preserve></cc-page></section>` : '';
+  const status = route.page === 'lane' && pageOf(`page-${route.id}`)?.rows ? `<section class="lane-status"><cc-page id="cc-page-lane" data-key="cc-page-lane-${esc(route.id)}" data-preserve></cc-page></section>` : '';
   const proj = route.page === 'project' ? projectFor(route.id) : null;
   const overview = proj && visibleProjectLanes(proj).length
     ? projectLanesHTML(proj)
@@ -2635,6 +2649,10 @@ function itemHTML() {
     return `<article class="item-page cite-card" data-key="item-${esc(route.id)}">${citationHTML(data)}</article>`;
   }
   if (item.kind === 'Page') {
+    if (!data.rows) {
+      if (fetchedItems.get(data.id) !== false) fetchItem(data.id);
+      return '<div class="empty-state"><h2>Loading…</h2></div>';
+    }
     const decId = pageDecisionId(data);
     const askLine = data.ask ? `<p class="page-ask">${data.ask.title === pageLabel(data) ? link(itemHref(data.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(data.ask.id), esc(headingCase(data.ask.title)))}`}</p>` : '';
     return `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(data.id)}" data-preserve></cc-page>${decId ? thread(decId, item.title) : ''}</div>`;
@@ -2643,14 +2661,17 @@ function itemHTML() {
     if (data.page) {
       if (fetchedItems.get(route.id) !== false) fetchItem(route.id);
       const page = data.page;
+      if (!page.rows) {
+        if (fetchedItems.get(page.id) !== false) fetchItem(page.id);
+        return '<div class="empty-state"><h2>Loading…</h2></div>';
+      }
       const askLine = page.ask ? `<p class="page-ask">${page.ask.title === pageLabel(page) ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(headingCase(page.ask.title)))}`}</p>` : '';
       return `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${thread(route.id, item.title)}</div>`;
     }
     const decId = data.id || route.id;
     const queue = view.queue.find((q) => q.id === decId || q.id === route.id) ?? { ...data, id: decId, kind: data.change ? 'change' : 'decision', options: data.options, rank: 2, why: data.open ? 'waiting on you' : 'done', runs: [], priorities: [] };
     const decPage = pageOf(`page-${route.id}`) ?? pageOf(`page-${decId}`);
-    const hasStory = Boolean(decPage && (decPage.summary || decPage.glance || decPage.blocks?.some((b) => !(b.kind === 'cards' && (b.items?.includes(route.id) || b.items?.includes(decId))))));
-    const story = hasStory ? `<section class="decision-story"><cc-page id="cc-page-dec" headless data-key="cc-dec-${esc(decId)}" data-preserve></cc-page></section>` : '';
+    const story = hasDecisionStory(decPage, route.id, decId) && decPage.rows ? `<section class="decision-story"><cc-page id="cc-page-dec" headless data-key="cc-dec-${esc(decId)}" data-preserve></cc-page></section>` : '';
     return `${focusCard(queue)}${story}`;
   }
   if (item.kind === 'Pull request') {
@@ -2706,12 +2727,14 @@ function itemHTML() {
   if (item.kind === 'Task') {
     const st = data.status ?? (data.open ? 'working' : 'done');
     if (data.ask && !askOf(data.ask) && fetchedItems.get(data.ask) !== false) fetchItem(data.ask);
+    if (!('brief' in data) && fetchedItems.get(data.id) !== false) fetchItem(data.id);
     const attempts = (data.attempts ?? []).map((a, i) => attemptNoteHTML(a, `${route.id}-att-${i}`)).join('');
     const brief = data.brief ? `<details class="brief-disclosure" data-key="task-brief-${esc(route.id)}"><summary>Full brief</summary>${markdown(data.brief, `task-brief-${route.id}`)}</details>` : '';
     return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${errorFold(route.id, data.raw_reason)}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${data.open && data.role !== 'parent' ? `<button class="subtle-button" data-stop="${esc(route.id)}">Stop</button>${actionReceipt(`stop:${route.id}`)}` : ''}${attempts}${brief}${data.runs.map((id) => runOf(id)).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask')}${thread(route.id, headingCase(item.title))}</article>`;
   }
   const task = data.about && taskOf(data.about);
   const taskBrief = task?.brief || data.task_brief;
+  if ((!('result' in data) || (data.task_title && !taskBrief && !('task_brief' in data))) && fetchedItems.get(data.id) !== false) fetchItem(data.id);
   const brief = taskBrief ? `<details class="brief-disclosure run-brief" data-key="run-brief-${esc(route.id)}"><summary>Full brief</summary>${markdown(taskBrief, `run-brief-${route.id}`)}</details>` : '';
   return `<article class="item-page" data-key="item-${esc(route.id)}">${brief}<cc-page id="cc-page-run" headless data-key="cc-run-${esc(route.id)}" data-preserve></cc-page>${thread(route.id, headingCase(item.title))}</article>`;
 }
@@ -2762,7 +2785,7 @@ function renderPage() {
     html = historyHTML();
   } else if (route.page === 'page') {
     const page = pageOf(route.id);
-    if (page) {
+    if (page?.rows) {
       const decId = pageDecisionId(page);
       if (decId && !decisionOf(decId) && fetchedItems.get(decId) !== false) fetchItem(decId);
       title = pageLabel(page); eyebrow = decId ? 'Decision' : 'Page'; subtitle = '';
@@ -2771,7 +2794,7 @@ function renderPage() {
     } else if (fetchedItems.get(route.id) !== false) {
       fetchItem(route.id);
       if (route.id.startsWith('page-dec-') && !decisionOf(route.id.slice(5)) && fetchedItems.get(route.id.slice(5)) !== false) fetchItem(route.id.slice(5));
-      title = route.id; eyebrow = 'Page'; subtitle = '';
+      title = page ? pageLabel(page) : route.id; eyebrow = page && pageDecisionId(page) ? 'Decision' : 'Page'; subtitle = '';
       html = '<div class="empty-state"><h2>Loading…</h2></div>';
     } else {
       title = 'Page not found'; eyebrow = 'Unichat'; subtitle = '';
@@ -2829,10 +2852,15 @@ function renderCcPages() {
   const liveDecision = route.page === 'item' ? decisionOf(route.id) : null;
   const decId = liveDecision?.id || route.id;
   const archivedDecPage = route.page === 'item' && !liveDecision && route.id.startsWith('dec-') ? pageOf(`page-${route.id}`) : null;
-  const decided = liveDecision ? (pageOf(`page-${route.id}`) ?? pageOf(`page-${decId}`)) : null;
+  const rawDecided = liveDecision ? (pageOf(`page-${route.id}`) ?? pageOf(`page-${decId}`)) : null;
+  const decided = hasDecisionStory(rawDecided, route.id, decId) ? rawDecided : null;
   const itemPage = item?.kind === 'Page' ? item.data : null;
-  const page = route.page === 'page' ? pageOf(route.id) : route.page === 'lane' ? view.pages?.[`page-${route.id}`] : (itemPage ?? decided ?? archivedDecPage);
+  const page = route.page === 'page' ? pageOf(route.id) : route.page === 'lane' ? pageOf(`page-${route.id}`) : (itemPage ?? decided ?? archivedDecPage);
   if (page) {
+    if (!page.rows) {
+      if (fetchedItems.get(page.id) !== false) fetchItem(page.id);
+      return;
+    }
     const blocks = (page.blocks ?? [])
       .filter((b) => !(decided && b.kind === 'cards' && (b.items?.includes(route.id) || b.items?.includes(decId))))
       .map((b) => {
@@ -2840,12 +2868,22 @@ function renderCcPages() {
         const text = tasksBlockScope(b, page);
         return text ? { ...b, text } : b;
       });
+    const seenRuns = new Set();
+    const runsAll = view.runs.map((r) => { seenRuns.add(r.id); return toCcRunRow(runOf(r.id)); });
+    for (const b of blocks) {
+      if (b.kind !== 'run' || b.result != null) continue;
+      const rid = b.run || view.runs[0]?.id;
+      if (!rid) continue;
+      const r = runOf(rid);
+      if ((!r || !('result' in r)) && fetchedItems.get(rid) !== false) fetchItem(rid);
+      if (r && !seenRuns.has(r.id)) { seenRuns.add(r.id); runsAll.push(toCcRunRow(r)); }
+    }
     const pageDec = pageDecisionId(page);
     const listed = pageDec ? view.listed?.find((p) => p.id === page.id) : null;
     const settled = listed?.answer ? answeredText(listed.answer, listed.answered_at ?? listed.closed_at, true) : (listed?.closed ?? null);
     const glance = settled && page.glance ? { ...page.glance, status: settled } : page.glance;
     const doc = { title: pageLabel(page), ...(page.summary ? { summary: page.summary } : {}), ...(glance ? { glance } : {}), blocks };
-    const rowsMap = { all: { runs: view.runs.map(toCcRunRow) }, ...headingPageRows(page.rows) };
+    const rowsMap = { all: { runs: runsAll }, ...headingPageRows(page.rows) };
     syncCcPage($(route.page === 'page' || archivedDecPage || itemPage ? '#cc-page-view' : route.page === 'lane' ? '#cc-page-lane' : '#cc-page-dec'), doc, rowsMap);
     return;
   }
@@ -2992,7 +3030,8 @@ async function act(action, value, { receiptId, label = '', answer = false, head,
       if (fetchedItems.has(id)) refresh.add(id);
       if (fetchedItems.has(`page-${id}`)) refresh.add(`page-${id}`);
     }
-    if (route.page === 'page' && route.id && !(route.id in (view?.pages ?? {}))) refresh.add(route.id);
+    const pid = openPageId();
+    if (pid && !view?.pages?.[pid]?.rows) refresh.add(pid);
     for (const rid of refresh) fetchItem(rid, true);
     render();
     return true;
@@ -3115,11 +3154,7 @@ window.addEventListener('hashchange', () => {
   } else {
     syncDriveHash(streamDrive);
   }
-  if (route.page === 'page' && route.id && view && !(route.id in view.pages)) {
-    if (fetchedItems.has(route.id)) fetchItem(route.id, true);
-    const decId = route.id.startsWith('page-dec-') ? route.id.slice(5) : null;
-    if (decId && !(decId in (view.decisions ?? {})) && fetchedItems.has(decId)) fetchItem(decId, true);
-  }
+  refreshOpenPage();
   render();
   window.scrollTo(0, scrolls.get(lastHash) ?? 0);
   reviewOpenItem();
@@ -3362,6 +3397,14 @@ function syncDriveHash(drive) {
   route = readRoute();
 }
 
+function refreshOpenPage() {
+  const pid = openPageId();
+  if (!pid || view?.pages?.[pid]?.rows) return;
+  if (fetchedItems.has(pid) && fetchedItems.get(pid) !== false) fetchItem(pid, true);
+  const decId = pid.startsWith('page-dec-') ? pid.slice(5) : null;
+  if (decId && !(decId in (view.decisions ?? {})) && fetchedItems.has(decId) && fetchedItems.get(decId) !== false) fetchItem(decId, true);
+}
+
 function connectStream(drive = route.params.has('drive') ? route.params.get('drive') : null, about = routeAbout()) {
   stream?.close();
   streamDrive = drive;
@@ -3389,6 +3432,7 @@ function connectStream(drive = route.params.has('drive') ? route.params.get('dri
     for (const [id, receipt] of receipts) {
       if (!receipt.pending && !receipt.error && id in view.decisions && receipt.before !== JSON.stringify(view.decisions[id])) receipts.delete(id);
     }
+    refreshOpenPage();
     render();
     if (!warmed) {
       warmed = true;
@@ -3411,7 +3455,7 @@ window.__ccuReady = async (keep = false) => {
   };
   const settled = () => {
     const s = document.getElementById('screen');
-    if (!s || s.querySelector('.loading-state') || document.fonts.status !== 'loaded') return false;
+    if (!s || s.querySelector('.loading-state') || [...fetchedItems.values()].includes(null) || document.fonts.status !== 'loaded') return false;
     return [...document.querySelectorAll('cc-page')].every((p) => {
       const cs = p.dataset.ccState;
       if (cs === 'drawing') return false;

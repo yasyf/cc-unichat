@@ -1153,10 +1153,15 @@ def test_worker_run_shows_task_title_and_outcome_never_raw_result_text() -> None
     assert (worker["status"], worker["outcome"], worker["progress"]) == ("done", "ok", None)
     assert (worker["summary"], worker["for_title"]) == ("Rebase the titlecase PR onto main", "Add titlecase to textkit")
     assert worker["task_title"] == "Rebase the titlecase PR onto main" and "task_brief" not in worker
-    assert view["tasks"]["task-3"]["brief"] == brief
+    assert "brief" not in view["tasks"]["task-3"]
+    assert web.item_row(story.state, "task-3", 0.0)["brief"] == brief
     coord = next(r for r in view["runs"] if r["id"] == "run-2")
     assert (coord["status"], coord["outcome"], coord["summary"]) == ("done", "ok", "Add titlecase to textkit")
-    assert (worker["result"], coord["result"]) == (raw_worker, raw_coord)
+    assert "result" not in worker and "result" not in coord
+    assert (web.item_row(story.state, "run-3", 0.0)["result"], web.item_row(story.state, "run-2", 0.0)["result"]) == (
+        raw_worker,
+        raw_coord,
+    )
     assert {"started", "finished", "produced"} <= set(worker)
     events = [
         Event(5, 0.0, "run.ended", "run-3", {"outcome": "ok", "dollars": 0.06, "result": raw_worker}),
@@ -1701,7 +1706,7 @@ def test_run_rows_carry_result_timestamps_and_produced_records() -> None:
     story("run.ended", "run-4", outcome="ok", result="Filed CH01.")
     view = web.project(story.state, 10.0)
     row = next(r for r in view["runs"] if r["id"] == "run-4")
-    assert row["result"] == "Filed CH01."
+    assert "result" not in row and web.item_row(story.state, "run-4", 10.0)["result"] == "Filed CH01."
     assert row["started"] is not None and row["finished"] is not None
     assert row["has_steps"] is False
     assert row["produced"] == [
@@ -2169,8 +2174,9 @@ def test_parent_with_only_child_decision_waits_on_owner_and_stays_out_of_in_prog
     assert view["asks"]["ask-1"]["on"] == ["ask-2", "dec-9"]
     assert active_queue_asks({"parent_dec": view}) == {"parent_dec": []}
     assert [(r["id"], r["status"]) for r in run.projection(state, "lane-a")["open"]] == [("ask-1", "waiting on you")]
-    waits = next(b for b in view["pages"]["page-lane-a"]["blocks"] if b["kind"] == "waits")
-    assert [d["id"] for d in view["pages"]["page-lane-a"]["rows"][waits["id"]]["decisions"]] == ["dec-9"]
+    lane_page = pages.view(state, "page-lane-a", 0.0)
+    waits = next(b for b in lane_page["blocks"] if b["kind"] == "waits")
+    assert [d["id"] for d in lane_page["rows"][waits["id"]]["decisions"]] == ["dec-9"]
 
     pr_state = State().put(
         Lane(id="lane-a", wait=OWNER, channel="C1"),
@@ -2623,8 +2629,8 @@ def test_answering_records_answered_at_and_undo_clears_it() -> None:
     assert (d9["answered_at"], d9["closed_at"]) == (1_700_000_123.0, None)
     assert (app["answered_at"], app["closed_at"]) == (1_700_000_456.0, None)
     assert (d12["answered_at"], d12["closed_at"]) == (None, 1_700_000_789.0)
-    dec9_row = view["pages"]["page-dec-9"]["rows"]["b0"]["decisions"][0]
-    dec12_row = view["pages"]["page-dec-12"]["rows"]["b0"]["decisions"][0]
+    dec9_row = pages.view(story.state, "page-dec-9", story.at)["rows"]["b0"]["decisions"][0]
+    dec12_row = pages.view(story.state, "page-dec-12", story.at)["rows"]["b0"]["decisions"][0]
     assert (dec9_row["answered_at"], dec9_row["closed_at"]) == (1_700_000_123.0, None)
     assert (dec12_row["answered_at"], dec12_row["closed_at"]) == (None, 1_700_000_789.0)
     listed = {p["id"]: p for p in view["listed"]}
@@ -2707,7 +2713,7 @@ def test_now_lane_task_counts_match_the_lane_pages_unit_counts() -> None:
 
     view = web.project(story.state, 10.0)
     lane = next(ln for ln in view["lanes"] if ln["id"] == MAIN)
-    page = view["pages"][f"page-{MAIN}"]
+    page = pages.view(story.state, f"page-{MAIN}", 10.0)
     tasks_block = next(b for b in page["blocks"] if b["kind"] == "tasks")
     rows = page["rows"][tasks_block["id"]]["tasks"]
     stopped = sum(1 for r in rows if r["state"] == "stopped")
@@ -2732,7 +2738,7 @@ def test_now_lane_task_counts_match_the_lane_pages_unit_counts() -> None:
 
     view2 = web.project(story.state, 10.0)
     lane2 = next(ln for ln in view2["lanes"] if ln["id"] == "lane-stopped")
-    page2 = view2["pages"]["page-lane-stopped"]
+    page2 = pages.view(story.state, "page-lane-stopped", 10.0)
     tasks_block2 = next(b for b in page2["blocks"] if b["kind"] == "tasks")
     rows2 = page2["rows"][tasks_block2["id"]]["tasks"]
     stopped2 = sum(1 for r in rows2 if r["state"] == "stopped")
@@ -3162,7 +3168,7 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
     view = web.project(daemon.state, now[0])
     assert view["decisions"]["dec-3"]["undo_until"] == 1_700_000_600.0
     assert view["decisions"][lane_dec]["undo_until"] == 1_700_000_600.0
-    assert view["pages"]["page-dec-3"]["rows"]["b0"]["decisions"][0]["undo_until"] == 1_700_000_600.0
+    assert web.item_row(daemon.state, "page-dec-3", now[0])["rows"]["b0"]["decisions"][0]["undo_until"] == 1_700_000_600.0
     assert {p["id"]: p for p in view["listed"]}["page-dec-3"]["undo_until"] == 1_700_000_600.0
 
     status, _ = await channel.act({"action": "undo:dec-3"}, allowed=True)
@@ -3777,7 +3783,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             ),
             fn("fetchItem", async_fn=True),
             "const bareTask = {",
-            "  id: 'task-63748', title: 'Run release check', open: false, status: 'done', ask: null, runs: [],",
+            "  id: 'task-63748', title: 'Run release check', brief: '', open: false, status: 'done', ask: null, runs: [],",
             "  attempts: [",
             "    { id: 'run-1', role: 'Builder', status: 'failed', reason: 'failed' },",
             "    { id: 'run-2', role: 'Builder', status: 'failed', reason: 'failed: ref not found' },",
@@ -3795,7 +3801,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "const taskPageHtml = itemHTML();",
             "const rowHtml = subjectRow(bareTask);",
             "const failedTask = {",
-            "  id: 'task-65400', title: 'Check archive', open: false, status: 'failed', ask: null, runs: [],",
+            "  id: 'task-65400', title: 'Check archive', brief: '', open: false, status: 'failed', ask: null, runs: [],",
             "  reason: 'failed: Testing archive of cd81809d…', attempts: [],",
             "};",
             "humanizeRow(failedTask);",
@@ -3920,7 +3926,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "  };",
             "};",
             "view.tasks['task-23907'] = {",
-            "  id: 'task-23907', title: 'Check headings', open: false, status: 'done',",
+            "  id: 'task-23907', title: 'Check headings', brief: '', open: false, status: 'done',",
             "  ask: 'ask-15557', runs: [], attempts: [],",
             "};",
             "route = { page: 'item', id: 'task-23907', params: new URLSearchParams() };",
@@ -4030,7 +4036,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "});",
             "view.tasks['task-90'] = {",
             "  id: 'task-90', title: 'posted 5:15 pm status update, all 13 spikes still running',",
-            "  open: false, status: 'done', ask: null, runs: [], attempts: [],",
+            "  brief: '', open: false, status: 'done', ask: null, runs: [], attempts: [],",
             "};",
             "route = { page: 'item', id: 'task-90', params: new URLSearchParams() };",
             "location.hash = '#/item/task-90';",
@@ -4038,7 +4044,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "const headingTaskH1 = patched['#page-heading'];",
             "view.runs.push({",
             "  id: 'run-90', role: 'builder', label: 'Builder', summary: 'Captain-hook fixes…',",
-            "  about: null, for_title: 'saved-state safeguard…', live: false, status: 'done',",
+            "  about: null, for_title: 'saved-state safeguard…', live: false, status: 'done', result: null,",
             "});",
             "route = { page: 'item', id: 'run-90', params: new URLSearchParams() };",
             "location.hash = '#/item/run-90';",
@@ -5198,6 +5204,7 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
             "const render = () => {}, reviewOpenItem = () => {};",
             "class EventSource { constructor(u) { urls.push(u); } addEventListener() {} close() {} }",
             "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
             "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
             *(fn(n) for n in ("readRoute", "safeHref", "link", "driveSwitcherHTML", "renderChrome", "renderPage")),
             "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
@@ -5441,10 +5448,218 @@ def test_tasks_slice_omits_duplicate_keys_and_run_keeps_brief_without_task() -> 
     story("post.published", "post-5", ref="web/done", drawn="h")
 
     view = web.project(story.state, story.at)
-    lane_page = view["pages"]["page-lane-a"]
+    lane_page = pages.view(story.state, "page-lane-a", story.at)
     tasks_block = next(b for b in lane_page["blocks"] if b["kind"] == "tasks")
     tasks_slice = lane_page["rows"][tasks_block["id"]]
     assert set(tasks_slice) == {"tasks", "asks"}
     assert [t["id"] for t in tasks_slice["tasks"]] == ["task-3"]
     assert "task-3" not in view["tasks"]
-    assert next(r for r in view["runs"] if r["id"] == "run-3")["task_brief"] == brief
+    run_proj = next(r for r in view["runs"] if r["id"] == "run-3")
+    assert "task_brief" not in run_proj and "result" not in run_proj
+    run_full = web.item_row(story.state, "run-3", story.at)
+    assert run_full is not None and (run_full["task_brief"], run_full["result"]) == (brief, "Fixed.")
+
+
+@pytest.mark.anyio
+async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_pages_and_item_views(tmp_path: Path) -> None:
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/out", {"text": "Triage outside backlog"})
+    out_ask = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", out_ask, {"question": "route", "lane": "lane-out", "channel": None})
+
+    open_brief = "Watch live outside worker\nKeep open brief eager."
+    daemon.submit("task", out_ask, {"brief": open_brief, "role": "builder"})
+    t_open = f"task-{daemon.state.seq}"
+
+    closed_brief = "Measure outside load\nFull closed brief loaded lazily on click."
+    daemon.submit("task", out_ask, {"brief": closed_brief, "role": "builder"})
+    t_closed, r_done = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
+    done_result = "Measured 420ms p99 after lazy details."
+    daemon.submit("run.ended", r_done, {"outcome": "ok", "dollars": 0.12, "result": done_result})
+
+    fail_brief = "Probe flaky host\nClosed failed task brief still loads on run view."
+    daemon.submit("task", out_ask, {"brief": fail_brief, "role": "builder"})
+    t_fail, r_fail = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
+    fail_result = "failed: connection reset by peer\ntraceback line 2"
+    daemon.submit("run.ended", r_fail, {"outcome": "failed", "dollars": 0.04, "result": fail_result})
+
+    daemon.submit(
+        "page",
+        out_ask,
+        {"title": "Run answer report", "blocks": [{"kind": "run", "run": r_done}]},
+    )
+    p_run = f"page-{daemon.state.seq}"
+
+    view1 = web.project(daemon.state, now, "")
+    assert "rows" in view1["pages"][pages.COST]
+    for pid in ("page-lane-out", p_run):
+        assert pid in view1["pages"] and "rows" not in view1["pages"][pid] and "blocks" not in view1["pages"][pid]
+    assert view1["pages"][p_run].get("has_blocks") is True
+    assert view1["tasks"][t_open]["brief"] == open_brief
+    assert "brief" not in view1["tasks"][t_closed] and "brief" not in view1["tasks"][t_fail]
+    runs_by_id = {r["id"]: r for r in view1["runs"]}
+    assert "result" not in runs_by_id[r_done] and "task_brief" not in runs_by_id[r_done]
+    assert runs_by_id[r_fail]["result"] == fail_result and "task_brief" not in runs_by_id[r_fail]
+
+    fp1 = web.fingerprints(view1)
+    stopped_state, _ = reduce.reduce(
+        daemon.state, Event(daemon.state.seq + 1, now + 1, "task.stopped", t_open, {"why": "done", "source": "web"})
+    )
+    view2 = web.project(stopped_state, now + 1, "")
+    delta = web.diff_view(fp1, web.fingerprints(view2), view2)
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    hash_fn = site.split("window.addEventListener('hashchange'", 1)[1].split("\ndocument.addEventListener", 1)[0]
+    script = "\n".join(
+        [
+            f"const port = {port}, token = {json.dumps(channel.token)};",
+            "let view = null, moments = [], older = null, historyRange = null, onHash = null;",
+            "let lastHash = '#/now?drive=', lastAnswer = null, warmed = true;",
+            "let route = { page: 'now', id: '', params: new URLSearchParams('drive=') };",
+            "let routeFromCustom = false, pendingCustomHash = null, focusId = null, focusIndex = 0;",
+            "let mapSelected = null, historyLimit = 60, inflight = 0, watchBlank = false, blanked = false;",
+            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const window = { addEventListener(_k, f) { onHash = f; }, scrollY: 0, scrollTo() {} };",
+            "const CSS = { escape: (s) => String(s) };",
+            "const scrolls = new Map(), lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const receipts = new Map(), docs = new Map(), apiUrls = [], patched = {};",
+            "let lastDrawn = null, esMsg = null;",
+            "const patch = (s, h) => { patched[s] = h;",
+            "  if (watchBlank && s === '#screen' && String(h).includes('Loading…')) blanked = true; };",
+            "const document = { title: '', documentElement: { classList: { contains: () => false } } };",
+            "const stubEl = { querySelectorAll: () => [], classList: { toggle() {} },",
+            "  hidden: false, open: false, close() {} };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: token }",
+            "  : ['#cc-page-view', '#cc-page-lane', '#cc-page-run', '#cc-page-dec'].includes(s) ? { id: s.slice(1) }",
+            "  : s.startsWith('[data-key=') ? null : stubEl);",
+            "const syncCcPage = (el, doc, rows) => { lastDrawn = { el: el?.id, doc, rows }; };",
+            "const renderChrome = () => {}, renderDocs = () => {}, renderMap = () => {}, renderContext = () => {};",
+            "const setConnection = () => {}, notify = () => {}, hideCitation = () => {}, reviewOpenItem = () => {};",
+            "const shouldShowMap = () => false, filteredQueue = () => [], queueHTML = () => '', filters = () => '';",
+            "const scopeAsks = () => [], collectionName = (id) => id, projectFor = () => null;",
+            "const visibleProjectLanes = () => [], projectLanesHTML = () => '', askSummaryHTML = () => '';",
+            "const nowHTML = () => '', agentsHTML = () => '', historyHTML = () => '';",
+            "const historyRangeLabel = () => '', historyHref = () => '', mergeMoments = () => [];",
+            "const humanizeMoments = (m) => m, markdown = (t) => esc(t), inline = (t) => esc(t);",
+            "const errorFold = () => '', attemptNoteHTML = () => '', actionReceipt = () => '', runChip = () => '';",
+            "const relatedItems = () => '', thread = () => '', focusCard = () => '', checks = () => '';",
+            "const choices = () => '', wordsDisclosure = () => '', askLeadPage = () => null;",
+            "const expandedUpdates = new Set(), postPage = () => '';",
+            "class EventSource { constructor() {} addEventListener(k, f) { if (k === 'message') esMsg = f; } close() {} }",
+            "const rawFetch = globalThis.fetch;",
+            "globalThis.fetch = async (u, o = {}) => {",
+            "  const p = String(u); apiUrls.push(p); inflight += 1;",
+            "  let r; try { r = await rawFetch(`http://127.0.0.1:${port}${p}`, o); }",
+            "  catch (e) { setTimeout(() => { inflight -= 1; }, 0); throw e; }",
+            "  if (!r.ok) { setTimeout(() => { inflight -= 1; }, 0); return r; }",
+            "  const j = r.json.bind(r); let done = false;",
+            "  r.json = async () => { try { return await j(); }",
+            "    finally { if (!done) { done = true; setTimeout(() => { inflight -= 1; }, 0); } } };",
+            "  return r;",
+            "};",
+            "const settle = async () => {",
+            "  for (let i = 0; i < 4; i++) {",
+            "    while (inflight > 0) await new Promise((r) => setTimeout(r, 10));",
+            "    await new Promise((r) => setTimeout(r, 10));",
+            "  }",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "readRoute",
+                    "safeHref",
+                    "link",
+                    "formatWhen",
+                    "withdrawnDetail",
+                    "answeredText",
+                    "toCcRunRow",
+                    "pageDecisionId",
+                    "pageCardTitle",
+                    "pageLabel",
+                    "scopeHTML",
+                    "subject",
+                    "guessKind",
+                    "itemHTML",
+                    "taskCounts",
+                    "countScopeText",
+                    "tasksCountText",
+                    "tasksBlockScope",
+                    "headingPageRows",
+                    "renderPage",
+                    "renderCcPages",
+                    "render",
+                )
+            ),
+            fn("fetchItem", async_=True),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            f"window.addEventListener('hashchange'{hash_fn}",
+            "(async () => {",
+            "  connectStream('');",
+            f"  esMsg({{ data: JSON.stringify({{ view: {json.dumps(view1, default=sorted)}, history: [], more: null }}) }});",
+            "  await settle();",
+            "  const open = async (href) => { lastDrawn = null; location.hash = href; onHash(); await settle();",
+            "    return { screen: patched['#screen'], drawn: lastDrawn }; };",
+            f"  const runPage = await open('#/page/{p_run}?drive=');",
+            "  const laneBefore = await open('#/lane/lane-out?drive=');",
+            "  watchBlank = true;",
+            "  await rawFetch(`http://127.0.0.1:${port}/act`, {",
+            "    method: 'POST', headers: { 'X-Ccu-Token': token, Origin: `http://127.0.0.1:${port}` },",
+            f"    body: JSON.stringify({{ action: 'stop:{t_open}', value: 'done' }}),",
+            "  });",
+            f"  esMsg({{ data: JSON.stringify({{ view: {json.dumps(delta, default=sorted)} }}) }});",
+            "  await settle();",
+            "  const laneAfter = { screen: patched['#screen'], drawn: lastDrawn };",
+            "  watchBlank = false;",
+            f"  const closedTask = await open('#/item/{t_closed}?drive=');",
+            f"  const doneRun = await open('#/item/{r_done}?drive=');",
+            f"  const failRun = await open('#/item/{r_fail}?drive=');",
+            "  console.log(JSON.stringify({ runPage, laneBefore, laneAfter, blanked,",
+            "    closedTask, doneRun, failRun, apiUrls }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, stderr.decode()
+    finally:
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(stdout.decode())
+    embedded = next(r for r in got["runPage"]["drawn"]["rows"]["all"]["runs"] if r["id"] == r_done)
+    assert embedded["result"] == done_result
+    assert got["laneBefore"]["drawn"]["el"] == "cc-page-lane"
+    before_tasks = [t for s in got["laneBefore"]["drawn"]["rows"].values() for t in s.get("tasks", ())]
+    assert any(t["id"] == t_open and t["state"] == "working" for t in before_tasks)
+    after_tasks = [t for s in got["laneAfter"]["drawn"]["rows"].values() for t in s.get("tasks", ())]
+    assert any(t["id"] == t_open and t["state"] == "stopped" for t in after_tasks) and got["blanked"] is False
+    assert closed_brief in got["closedTask"]["screen"]
+    assert closed_brief in got["doneRun"]["screen"]
+    assert got["doneRun"]["drawn"]["rows"]["b0"]["runs"][0]["result"] == done_result
+    assert fail_brief in got["failRun"]["screen"]
+    expected_api = {
+        f"/api/item/{p_run}",
+        f"/api/item/{r_done}",
+        "/api/item/page-lane-out",
+        f"/api/item/{t_closed}",
+        f"/api/item/{r_fail}",
+    }
+    assert expected_api <= set(got["apiUrls"])

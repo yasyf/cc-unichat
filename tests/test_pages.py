@@ -210,7 +210,9 @@ def test_the_cost_page_and_the_dashboard_draw_the_same_numbers_as_ccu_spend() ->
     assert {p["id"] for p in pages.listed(story.state)} == {"page-dec-4", "page-lane-a"}
     view = web.project(story.state, 0.0)
     assert view["cost"] == summary(story.state, 0.0)
-    assert view["pages"] == {id: pages.view(story.state, id, 0.0) for id in ("cost", "page-lane-a", "page-dec-4")}
+    assert view["pages"] == {
+        id: pages.view(story.state, id, 0.0, full=id == pages.COST) for id in ("cost", "page-lane-a", "page-dec-4")
+    }
 
 
 def test_the_page_tool_revises_only_a_page_that_exists_or_draws_a_lanes_own_page() -> None:
@@ -483,7 +485,8 @@ def test_a_saved_page_whose_subject_is_gone_still_draws_from_its_blocks() -> Non
         "blocks": [{"id": "b0", **blocks[0]}],
         "rows": {},
     }
-    assert web.project(story.state, 0.0)["pages"][page_id] == drawn
+    assert web.project(story.state, 0.0)["pages"][page_id] == pages.view(story.state, page_id, 0.0, full=False)
+    assert web.item_row(story.state, page_id, 0.0) == {"kind": "page"} | drawn
 
 
 def test_units_groups_tasks_in_one_pass_and_scales_linearly(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -621,7 +624,7 @@ def test_fired_check_back_leaves_work_rows_lane_rows_and_counts_while_open_check
     assert view["asks"]["ask-1"]["tasks"] == [real_task, open_task]
     lane = next(ln for ln in view["lanes"] if ln["id"] == MAIN)
     assert lane["tasks"] == {"done": 1, "failed": 0, "working": 1, "stopped": 0, "total": 2}
-    page = view["pages"][f"page-{MAIN}"]
+    page = pages.view(story.state, f"page-{MAIN}", 0.0)
     tasks_block = next(b for b in page["blocks"] if b["kind"] == "tasks")
     lane_rows = page["rows"][tasks_block["id"]]["tasks"]
     assert [r["id"] for r in lane_rows] == [open_task, real_task]
