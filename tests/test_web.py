@@ -5224,48 +5224,49 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     ]
 
 
-def test_same_scope_sidebar_page_clicks_fetch_instead_of_reconnecting(tmp_path: Path) -> None:
-    now = [1_700_000_100.0]
-    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+def test_same_scope_sidebar_page_clicks_fetch_instead_of_reconnecting() -> None:
+    story = Story()
+    story.at = 1_700_000_100.0
 
     def ask(src: str, text: str, lane: str) -> str:
-        daemon.submit("owner.said", src, {"text": text})
-        aid = f"ask-{daemon.state.seq}"
-        daemon.submit("judge.answered", aid, {"question": "route", "lane": lane, "channel": None})
+        story("owner.said", src, text=text)
+        aid = f"ask-{story.state.seq}"
+        story("judge.answered", aid, question="route", lane=lane, channel=None)
         return aid
 
-    d_old = ask("web/old", "Migrate billing", "lane-old")
-    daemon.submit("task", d_old, {"brief": "Audit invoices", "needs": {"node": "work"}})
-
-    d_new = ask("web/new", "Speed up dashboard", "lane-new")
-    daemon.submit("task", d_new, {"brief": "Trim reconnects", "needs": {"node": "work"}})
-    daemon.submit("lane.asked", "lane-new", {"text": "Measure click path", "parent": d_new})
-    child = f"ask-{daemon.state.seq}"
-    daemon.submit("page", child, {"title": "Click audit", "blocks": [{"kind": "text", "text": "Measured."}]})
-    page_child = f"page-{daemon.state.seq}"
-    daemon.submit("say", child, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
-    daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/p-child", "drawn": "h"})
-
     out_ask = ask("web/out", "Old outside ask", "lane-done")
-    daemon.submit("decide", out_ask, {"doc": QUESTION | {"title": "Retire legacy path?"}})
-    dec_out = f"dec-{daemon.state.seq}"
+    story("decide", out_ask, doc=QUESTION | {"title": "Retire legacy path?"})
+    dec_out = f"dec-{story.state.seq}"
     page_dec = f"page-{dec_out}"
-    daemon.submit("decision.answered", dec_out, {"answer": "Keep", "source": "web"})
-    daemon.submit("say", out_ask, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
-    daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/p-out", "drawn": "h"})
-    now[0] = 1_700_001_000.0
+    story("decision.answered", dec_out, answer="Yes", source="web")
+    story("say", out_ask, doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
+    story("post.published", f"post-{story.state.seq}", ref="web/p-out", drawn="h")
+    while rid := story.state["lane-done"].run:
+        story("inbox.read", rid, read=len(story.state[rid].inbox))
+        story("run.ended", rid, outcome="ok")
 
-    new_view = web.project(daemon.state, now[0], drive=d_new)
-    out_view = web.project(daemon.state, now[0], drive="")
+    story.at = 1_700_200_000.0
+    story("deadline.fired", f"undo-{dec_out}", deadline=story.state[f"undo-{dec_out}"].wait.deadline)
+
+    d_old = ask("web/old", "Migrate billing", "lane-old")
+    story("task", d_old, brief="Audit invoices", needs={"node": "work"})
+    d_new = ask("web/new", "Speed up dashboard", "lane-new")
+    story("task", d_new, brief="Trim reconnects", needs={"node": "work"})
+    story("lane.asked", "lane-new", text="Measure click path", parent=d_new)
+    child = f"ask-{story.state.seq}"
+    story("page", child, title="Click audit", blocks=[{"kind": "text", "text": "Measured."}])
+    page_child = f"page-{story.state.seq}"
+    story("say", child, doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
+    story("post.published", f"post-{story.state.seq}", ref="web/p-child", drawn="h")
+
+    new_view = web.project(story.state, story.at, drive=d_new)
+    out_view = web.project(story.state, story.at, drive="")
     listed = {p["id"]: p["drive"] for p in new_view["listed"]}
     assert listed[page_child] == d_new and page_child not in new_view["pages"]
     assert listed["page-lane-old"] == d_old
     assert listed[page_dec] == "" and listed["page-lane-done"] == ""
     assert {page_dec, "page-lane-done"}.isdisjoint(out_view["pages"])
-    rows = {
-        pid: web.item_row(daemon.state, pid, now[0])
-        for pid in (page_child, page_dec, "page-lane-done", dec_out)
-    }
+    rows = {pid: web.item_row(story.state, pid, story.at) for pid in (page_child, page_dec, "page-lane-done", dec_out)}
     assert all(rows.values())
 
     site = (web.SITE / "app.js").read_text()
