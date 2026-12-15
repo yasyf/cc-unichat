@@ -1413,7 +1413,8 @@ function driveSwitcherHTML() {
   return `<section aria-label="Drives"><h2 class="nav-label">Drives</h2>${view.drives.map((d) => {
     const active = d.id === view.drive;
     const label = d.id ? headingCase(d.title) : d.title;
-    const badge = d.waiting ? `<small class="nav-count">${d.waiting}</small>` : '';
+    const waiting = d.decisions + d.changes;
+    const badge = waiting ? `<small class="nav-count">${waiting}</small>` : '';
     return `<a href="${esc(withDrive(base, d.id))}" class="collection-link drive-link ${active ? 'selected' : ''}"${active ? ' aria-current="true"' : ''} title="${esc(label)}"><span class="project-symbol" aria-hidden="true"></span><span>${esc(label)}</span>${badge}</a>`;
   }).join('')}</section>`;
 }

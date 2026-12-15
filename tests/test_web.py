@@ -5107,11 +5107,11 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/p-closed", "drawn": "h"})
 
     view = web.project(daemon.state, now[0])
-    assert view["drive"] == d_new and all("at" not in r for r in view["drives"])
-    assert [(r["id"], r["waiting"], r["decisions"], r["changes"]) for r in view["drives"]] == [
-        (d_new, 1, 0, 1),
-        (d_old, 1, 1, 0),
-        ("", 2, 2, 0),
+    assert view["drive"] == d_new
+    assert [(r["id"], r["decisions"], r["changes"]) for r in view["drives"]] == [
+        (d_new, 0, 1),
+        (d_old, 1, 0),
+        ("", 2, 0),
     ]
     assert view["band"] == {
         "decisions": 3,
