@@ -5,9 +5,9 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import cli, hosts, pages, run
+from cc_unichat import cli, daemon, hosts, pages, run
 from cc_unichat.hosts import BOX, JOB, blocked_by, dep_evidence, lane_caps
-from cc_unichat.model import OWNER, Run, until
+from cc_unichat.model import OWNER, Event, Run, until
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import Story
@@ -188,6 +188,7 @@ def test_failed_yield_job_unblocks_live_and_yielded_workers_and_distinct_pools_r
     )
     rj_ok = next(e.data["run"] for e in eff_retry if e.kind == "run.start")
     story("run.ended", rj_ok, outcome="ok", result="p99=9ms")
+    story("inbox.read", r1, read=len(story.state[r1].inbox))
     eff_done = story("run.ended", r1, outcome="ok", result="final report")
     assert not any(e.kind == "run.start" and e.data["about"] == t1 for e in eff_done)
     assert not story.state[t1].open and story.state[t1].outcome == "ok"
@@ -236,3 +237,34 @@ def test_cli_job_runs_one_argument_as_a_shell_script_and_quotes_several_as_argv(
     monkeypatch.setattr(cli, "send", lambda k, s, **d: sent.append(d["needs"]))
     assert CliRunner().invoke(cli.main, ["job", "ask-1", "--", *argv]).exit_code == 0
     assert sent == [{"command": command, "host": BOX}]
+
+
+def test_unread_yield_completion_resumes_work_without_grading_wait_and_formats_mail() -> None:
+    story, ask = setup_story(caps=4, job_caps=4)
+    defn = {
+        "deliverable": "Yield unread delivery",
+        "items": [
+            {"id": "cost-B2", "worker": "research", "brief": "Measure cost", "criteria": [{"text": "Cite bench"}]}
+        ],
+    }
+    story("drive.started", ask, drive=defn)
+    work = f"task-{story.state.seq}.cost-B2"
+    review = f"{work}.review"
+    r1 = next(r.id for r in story.state.live(Run) if r.about == work)
+
+    eff_j = story("task", ask, brief="bench", role=JOB, run=r1, needs={"command": "bench", "host": BOX, "yield": True})
+    rj = next(e.data["run"] for e in eff_j if e.kind == "run.start")
+    err = "fatal: couldn't find remote ref dacc8531"
+    story("run.ended", rj, outcome="failed", result=err)
+    end_seq = story.state.seq
+    assert story.state[r1].inbox == (end_seq,) and story.state[r1].read == 0
+    assert daemon.mail(Event(end_seq, 0.0, "run.ended", rj, {"outcome": "failed", "result": err})) == {
+        "kind": "run.ended",
+        "text": err,
+    }
+
+    eff_exit = story("run.ended", r1, outcome="ok", result="Yielded to bench, waiting for results.")
+    assert story.state[work].open and story.state[work].needs.get("reworks", 0) == 0
+    assert not any(r.about == review for r in story.state.of(Run))
+    assert any(e.kind == "run.start" and e.data["about"] == work for e in eff_exit)
+    assert_sound(story)
