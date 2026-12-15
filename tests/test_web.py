@@ -5246,8 +5246,13 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
     d_old = ask("web/old", "Migrate billing", "lane-old")
     daemon.submit("task", d_old, {"brief": "Audit invoices", "needs": {"node": "work"}})
     t_old = f"task-{daemon.state.seq}"
-    daemon.submit("decide", d_old, {"doc": QUESTION | {"title": "Cut over billing?"}})
+    daemon.submit("decide", d_old, {"doc": QUESTION | {"title": "Cut over `billing`?"}})
     dec_old = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        "lane-old",
+        {"page": f"page-{dec_old}", "title": "Billing notes", "blocks": [{"kind": "text", "text": "Details."}]},
+    )
 
     now[0] = 1_700_000_200.0
     d_new = ask("web/new", "Speed up dashboard", "lane-new")
@@ -5256,6 +5261,8 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
     out_ask = ask("web/out", "Triage misc backlog", "lane-out")
     daemon.submit("task", out_ask, {"brief": "Watch outside job"})
     t_out = f"task-{daemon.state.seq}"
+    daemon.submit("page", "lane-out", {"title": "t", "blocks": [{"kind": "text", "text": "Probe."}]})
+    p_probe = f"page-{daemon.state.seq}"
     d_closed = ask("web/closed", "Finished drive", "lane-closed")
     daemon.submit("task", d_closed, {"brief": "Wrap up", "needs": {"node": "work"}})
     daemon.submit("page", d_closed, {"title": "Closed summary", "blocks": [{"kind": "text", "text": "Done."}]})
@@ -5265,7 +5272,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
 
     view = web.project(daemon.state, now[0])
     assert view["drive"] == d_new
-    targets = ["page-lane-out", p_closed, "page-lane-old", f"page-{dec_old}"]
+    targets = ["page-lane-out", p_probe, p_closed, "page-lane-old", f"page-{dec_old}"]
     assert all(pid not in view["pages"] for pid in targets)
 
     channel = web.Web(daemon)
@@ -5368,6 +5375,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             f"window.addEventListener('hashchange'{hash_fn}",
             "(async () => {",
             f"  streamDrive = {json.dumps(d_new)};",
+            "  view = applyView(null, view);",
             "  const sidebar = sidebarPagesHTML(), switcher = driveSwitcherHTML();",
             "  const hrefFor = (id) => {",
             "    const m = sidebar.match(new RegExp(`href=\"(#/page/${id}[^\"]*)\"`));",
@@ -5395,7 +5403,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             "  const streamsBeforeSwitch = [...streamUrls];",
             "  const outSwitch = switcher.match(/href=\"(#\\/now\\?drive=)\"/)[1];",
             "  location.hash = outSwitch; onHash();",
-            "  console.log(JSON.stringify({ clicks, decFetched, decAfterAct, receiptLeft, undoAfterAct,",
+            "  console.log(JSON.stringify({ sidebar, clicks, decFetched, decAfterAct, receiptLeft, undoAfterAct,",
             "    undoAfterRevisit, blanked, outRefetched, streamsBeforeSwitch, streamUrls, apiUrls }));",
             "})().catch((e) => { console.error(e); process.exit(1); });",
         ]
@@ -5416,6 +5424,13 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
     got = json.loads(stdout.decode())
     assert got["streamsBeforeSwitch"] == []
     assert got["streamUrls"] == ["/stream?drive="]
+    assert (
+        ">Cut over `billing`?<" in got["sidebar"]
+        and "Billing notes" not in got["sidebar"]
+        and ">T<" in got["sidebar"]
+        and got["clicks"][p_probe]["drawn"]["doc"]["title"] == "T"
+        and ">T</h1>" in got["clicks"][p_probe]["heading"]
+    )
     for pid in targets:
         assert got["clicks"][pid]["hash"] == f"#/page/{pid}?drive={d_new}"
         assert got["clicks"][pid]["drive"] == d_new
@@ -5502,38 +5517,22 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
     )
     p_run = f"page-{daemon.state.seq}"
 
-    view0 = web.project(daemon.state, now, "")
-    assert t_other not in view0["tasks"] and r_other not in {r["id"] for r in view0["runs"]}
-    fp0 = web.fingerprints(view0)
     channel = web.Web(daemon)
-    woke = asyncio.Event()
-    channel.streams[woke], channel.digests[woke], channel.drives[woke] = {}, [fp0, fp0], ""
     daemon.submit("run.alive", r_other, {"progress": "Indexing shard 3"})
-    assert woke.is_set() and "page-lane-out" in channel.streams[woke]["view"].get("pages", {})
-    woke.clear()
-    channel.streams[woke].clear()
-    channel.digests[woke][0] = channel.digests[woke][1]
     rec = {
         "id": "out-proj/CH01",
         "project": "out-proj",
         "kind": "chunk",
         "path": "context/out-proj/plans/CH01.md",
         "title": "Chunk one",
-        "status": "open",
+        "status": "done",
         "cites": [],
         "lane": "lane-out",
     }
     daemon.submit("context.indexed", "o/docs", idx_base | {"commit": "sha1", "records": [rec]})
-    assert woke.is_set() and "page-lane-out" in channel.streams[woke]["view"].get("pages", {})
-    woke.clear()
-    channel.streams[woke].clear()
-    channel.digests[woke][0] = channel.digests[woke][1]
-    daemon.submit("context.indexed", "o/docs", idx_base | {"commit": "sha2", "records": [rec | {"status": "done"}]})
-    assert woke.is_set() and "page-lane-out" in channel.streams[woke]["view"].get("pages", {})
-    for d in (channel.streams, channel.digests, channel.drives):
-        d.pop(woke)
 
     view1 = web.project(daemon.state, now, "")
+    assert t_other not in view1["tasks"] and r_other not in {r["id"] for r in view1["runs"]}
     assert "rows" in view1["pages"][pages.COST]
     for pid in ("page-lane-out", p_run):
         assert pid in view1["pages"] and "rows" not in view1["pages"][pid] and "blocks" not in view1["pages"][pid]

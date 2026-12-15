@@ -219,7 +219,7 @@ def citation(state: State, s: Ruling | Record) -> dict[str, Any]:
 
 def drive_of(state: State, works: set[str], ask: Subject | None) -> str:
     while isinstance(ask, Ask):
-        if ask.open and ask.id in works:
+        if ask.id in works:
             return ask.id
         ask = state.subjects.get(ask.parent or "")
     return ""
@@ -242,7 +242,7 @@ def drives(
             recent[d] = max(recent.get(d, 0), seq(r.id))
     live_decs = (d for d in state.live(Decision) if not pages.rejected(state, d, posts))
     waits = pages.grouped(live_decs, lambda d: homes.get(d.ask or "", ""))
-    ordered = sorted({*filter(None, homes.values()), ""}, key=lambda d: (not d, -recent.get(d, 0), -seq(d) if d else 0))
+    ordered = sorted({*works, ""}, key=lambda d: (not d, -recent.get(d, 0), -seq(d) if d else 0))
     rows = [
         {
             "id": d,
@@ -279,16 +279,12 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         selected = drive_rows[0]["id"]
     held, asks = holders(state), [a for a in live_asks if homes[a.id] == selected]
     asked = {a.id for a in asks}
-
-    def outside(aid: str | None) -> bool:
-        return not selected and not homes.get(aid or "")
-
-    tasks = [t for t in all_tasks if t.ask in asked or (t.open and outside(t.ask))]
-    live_changes = [c for c in state.live(Change) if c.ask in asked or outside(c.ask)]
+    tasks = [t for t in all_tasks if t.ask in asked or (t.open and not selected and t.ask not in homes)]
+    live_changes = [c for c in state.live(Change) if homes.get(c.ask or "", "") == selected]
     decisions = [
         d
         for d in state.of(Decision)
-        if (d.ask in asked or ((d.open or undo_until(state, d.id) is not None) and outside(d.ask)))
+        if (d.ask in asked or ((d.open or undo_until(state, d.id) is not None) and not selected and d.ask not in homes))
         and not pages.rejected(state, d, all_posts)
     ]
     cost_page = pages.view(state, pages.COST, at)
@@ -301,13 +297,12 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         | {lid for r in today if (lid := r.lane or spend.lane_of(state, r.id))}
         | ({META} if not selected and META in state.subjects else set())
     )
-    lane_tasks = [t for t in all_tasks if t.lane in lane_ids or t.id in ids]
-    kept_all, absorbed = pages.units(state, [t.id for t in lane_tasks])
+    kept_all, absorbed = pages.units(state, [t.id for t in all_tasks if t.lane in lane_ids or t.id in ids])
     kept = set(kept_all)
     by_lane = pages.grouped((state[i] for i in kept_all), lambda t: t.lane)
     lane_counts = {lid: pages.task_counts(state, (t.id for t in ts)) for lid, ts in by_lane.items()}
     posts_by, since_by, docs = defaultdict(list), {}, [d.doc for d in decisions]
-    for i in ids:
+    for i in asked | {d.id for d in decisions if d.open}:
         for p in all_posts.get(i, ()):
             if i in asked:
                 docs.append(p.doc)
@@ -380,15 +375,12 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     decs, chgs = sum(r["decisions"] for r in drive_rows), sum(r["changes"] for r in drive_rows)
     out["band"] = {"decisions": decs, "changes": chgs, "incidents": inc}
     out |= {"queue": queue, "projects": projs, "priorities": [x for x in lanes if x["rank"] < 2], "lanes": lanes}
-    all_pages = [
+    shown_pages = [
         p
         for p in state.of(pages.Page)
-        if p.about in ids
-        or p.id.removeprefix("page-") in ids
-        or p.about in lane_ids
-        or (not selected and p.about not in state.subjects)
+        if (p.about in ids or p.about in lane_ids or p.id.removeprefix("page-") in ids)
+        and not pages.withdrawn(state, p, all_posts)
     ]
-    shown_pages = [p for p in all_pages if not pages.withdrawn(state, p, all_posts)]
     pages_by, sums = pages.grouped(shown_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
@@ -414,7 +406,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     out |= {"cost": cost, "listed": pages.listed(state, at, all_posts)}
     out["zone"] = zone
     out["pages"] = {pages.COST: cost_page} | {p.id: pages.view(state, p.id, at, full=False) for p in shown_pages}
-    cited = targets | {t for p in all_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
+    cited = targets | {t for p in shown_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
     out["citations"] = {t: citation(state, s) for t in cited if isinstance(s := state.subjects.get(t), Ruling | Record)}
     return out | {"links": {t: href(state, t) for t in targets if t in state.subjects}}
 

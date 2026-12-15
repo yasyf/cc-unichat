@@ -399,7 +399,7 @@ function applyView(current, patch) {
     } else if (key === 'priorities') {
       for (const p of val) if (p.name) p.name = plainLabel(p.name);
     } else if (key === 'listed' || key === 'drives') {
-      for (const p of val) if (p.title) p.title = plainLabel(p.title);
+      for (const p of val) if (p.title && !p.id?.startsWith('page-dec-')) p.title = plainLabel(p.title);
     }
     next[key] = val;
   }
@@ -682,7 +682,8 @@ function pageCardTitle(page) {
 function pageLabel(page) {
   const cardTitle = pageCardTitle(page);
   if (cardTitle) return cardTitle;
-  return page.title && view?.lanes?.some((l) => l.id === page.about) ? headingCase(page.title) : page.title;
+  const isLane = Boolean(page.about) && !page.id?.startsWith('page-dec-') && view?.listed?.some((p) => p.lane === page.about);
+  return page.title && isLane ? headingCase(page.title) : page.title;
 }
 
 function renderHostedCard(card) {
