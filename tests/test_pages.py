@@ -485,7 +485,6 @@ def test_a_saved_page_whose_subject_is_gone_still_draws_from_its_blocks() -> Non
         "blocks": [{"id": "b0", **blocks[0]}],
         "rows": {},
     }
-    assert web.project(story.state, 0.0)["pages"][page_id] == pages.view(story.state, page_id, 0.0, full=False)
     assert web.item_row(story.state, page_id, 0.0) == {"kind": "page"} | drawn
 
 

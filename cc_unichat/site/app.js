@@ -92,7 +92,7 @@ const changeOf = (id) => view.changes[id] ?? fetchedOf(id, 'change');
 const decisionOf = (id) => view.decisions[id] ?? fetchedOf(id, 'decision');
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
 const runOf = (id) => { const r = view.runs.find((x) => x.id === id), f = fetchedOf(id, 'run'); return r && f ? { ...f, ...r } : (r ?? f); };
-const pageOf = (id) => { const p = view.pages?.[id]; return p?.rows ? p : (fetchedOf(id, 'page') ?? p); };
+const pageOf = (id) => { const p = view.pages?.[id], f = fetchedOf(id, 'page'); return p && f ? { ...f, ...p } : (p ?? f); };
 const hasDecisionStory = (p, rid, did) => Boolean(p && (p.summary || p.glance || p.has_blocks || p.blocks?.some((b) => !(b.kind === 'cards' && (b.items?.includes(rid) || b.items?.includes(did))))));
 const openPageId = () => {
   if (!view) return null;

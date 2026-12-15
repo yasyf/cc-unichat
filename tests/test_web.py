@@ -5436,7 +5436,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
     assert "/api/item/page-lane-out" in got["apiUrls"] and f"/api/item/{dec_old}" in got["apiUrls"]
 
 
-def test_tasks_slice_omits_duplicate_keys_and_run_keeps_brief_without_task() -> None:
+def test_tasks_slice_omits_duplicate_keys_and_closed_run_defers_brief_to_item_row() -> None:
     story = Story()
     story.at = 1_700_000_100.0
     story("owner.said", "web/1", text="Old fix today")
@@ -5464,9 +5464,18 @@ def test_tasks_slice_omits_duplicate_keys_and_run_keeps_brief_without_task() -> 
 async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_pages_and_item_views(tmp_path: Path) -> None:
     now = 1_700_000_100.0
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("lane.configured", "lane-out", {"context": "o/docs:context/out-proj", "channel": "C1"})
+    idx_base = {"base": "context/out-proj", "project": "out-proj"}
+    daemon.submit("context.indexed", "o/docs", idx_base | {"commit": "sha0", "records": []})
     daemon.submit("owner.said", "web/out", {"text": "Triage outside backlog"})
     out_ask = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", out_ask, {"question": "route", "lane": "lane-out", "channel": None})
+
+    daemon.submit("owner.said", "web/other", {"text": "Separate drive on shared lane"})
+    other_ask = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", other_ask, {"question": "route", "lane": "lane-out", "channel": None})
+    daemon.submit("task", other_ask, {"brief": "Drive shard work", "role": "builder", "needs": {"node": "work"}})
+    t_other, r_other = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
 
     open_brief = "Watch live outside worker\nKeep open brief eager."
     daemon.submit("task", out_ask, {"brief": open_brief, "role": "builder"})
@@ -5484,12 +5493,45 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
     fail_result = "failed: connection reset by peer\ntraceback line 2"
     daemon.submit("run.ended", r_fail, {"outcome": "failed", "dollars": 0.04, "result": fail_result})
 
+    daemon.submit("decide", out_ask, {"doc": QUESTION | {"title": "Pick mode?"}})
+    dec_story = f"dec-{daemon.state.seq}"
     daemon.submit(
         "page",
         out_ask,
         {"title": "Run answer report", "blocks": [{"kind": "run", "run": r_done}]},
     )
     p_run = f"page-{daemon.state.seq}"
+
+    view0 = web.project(daemon.state, now, "")
+    assert t_other not in view0["tasks"] and r_other not in {r["id"] for r in view0["runs"]}
+    fp0 = web.fingerprints(view0)
+    channel = web.Web(daemon)
+    woke = asyncio.Event()
+    channel.streams[woke], channel.digests[woke], channel.drives[woke] = {}, [fp0, fp0], ""
+    daemon.submit("run.alive", r_other, {"progress": "Indexing shard 3"})
+    assert woke.is_set() and "page-lane-out" in channel.streams[woke]["view"].get("pages", {})
+    woke.clear()
+    channel.streams[woke].clear()
+    channel.digests[woke][0] = channel.digests[woke][1]
+    rec = {
+        "id": "out-proj/CH01",
+        "project": "out-proj",
+        "kind": "chunk",
+        "path": "context/out-proj/plans/CH01.md",
+        "title": "Chunk one",
+        "status": "open",
+        "cites": [],
+        "lane": "lane-out",
+    }
+    daemon.submit("context.indexed", "o/docs", idx_base | {"commit": "sha1", "records": [rec]})
+    assert woke.is_set() and "page-lane-out" in channel.streams[woke]["view"].get("pages", {})
+    woke.clear()
+    channel.streams[woke].clear()
+    channel.digests[woke][0] = channel.digests[woke][1]
+    daemon.submit("context.indexed", "o/docs", idx_base | {"commit": "sha2", "records": [rec | {"status": "done"}]})
+    assert woke.is_set() and "page-lane-out" in channel.streams[woke]["view"].get("pages", {})
+    for d in (channel.streams, channel.digests, channel.drives):
+        d.pop(woke)
 
     view1 = web.project(daemon.state, now, "")
     assert "rows" in view1["pages"][pages.COST]
@@ -5507,9 +5549,36 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
         daemon.state, Event(daemon.state.seq + 1, now + 1, "task.stopped", t_open, {"why": "done", "source": "web"})
     )
     view2 = web.project(stopped_state, now + 1, "")
-    delta = web.diff_view(fp1, web.fingerprints(view2), view2)
+    fp2 = web.fingerprints(view2)
+    delta = web.diff_view(fp1, fp2, view2)
+    edited_state, _ = reduce.reduce(
+        stopped_state,
+        Event(
+            stopped_state.seq + 1,
+            now + 2,
+            "page",
+            "lane-out",
+            {"page": "page-lane-out", "title": "out-proj", "summary": "Live lane summary", "blocks": []},
+        ),
+    )
+    edited_state, _ = reduce.reduce(
+        edited_state,
+        Event(
+            edited_state.seq + 1,
+            now + 2,
+            "page",
+            dec_story,
+            {
+                "page": f"page-{dec_story}",
+                "title": "Pick mode?",
+                "summary": "Live decision story",
+                "blocks": [{"kind": "text", "text": "Story detail"}],
+            },
+        ),
+    )
+    view3 = web.project(edited_state, now + 2, "")
+    edit_delta = web.diff_view(fp2, web.fingerprints(view3), view3)
 
-    channel = web.Web(daemon)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     site = (web.SITE / "app.js").read_text()
@@ -5540,7 +5609,7 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
             "  hidden: false, open: false, close() {} };",
             "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: token }",
             "  : ['#cc-page-view', '#cc-page-lane', '#cc-page-run', '#cc-page-dec'].includes(s) ? { id: s.slice(1) }",
-            "  : s.startsWith('[data-key=') ? null : stubEl);",
+            "  : s === '#cc-page-ask-tasks' || s.startsWith('[data-key=') ? null : stubEl);",
             "const syncCcPage = (el, doc, rows) => { lastDrawn = { el: el?.id, doc, rows }; };",
             "const renderChrome = () => {}, renderDocs = () => {}, renderMap = () => {}, renderContext = () => {};",
             "const setConnection = () => {}, notify = () => {}, hideCitation = () => {}, reviewOpenItem = () => {};",
@@ -5552,7 +5621,7 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
             "const humanizeMoments = (m) => m, markdown = (t) => esc(t), inline = (t) => esc(t);",
             "const actionReceipt = () => '', runChip = () => '';",
             "const relatedItems = () => '', thread = () => '', focusCard = () => '', checks = () => '';",
-            "const choices = () => '', wordsDisclosure = () => '', askLeadPage = () => null;",
+            "const choices = () => '', wordsDisclosure = () => '';",
             "const expandedUpdates = new Set(), postPage = () => '';",
             "class EventSource { constructor() {} addEventListener(k, f) { if (k === 'message') esMsg = f; } close() {} }",
             "const rawFetch = globalThis.fetch;",
@@ -5588,6 +5657,7 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
                     "pageDecisionId",
                     "pageCardTitle",
                     "pageLabel",
+                    "askLeadPage",
                     "scopeHTML",
                     "subject",
                     "guessKind",
@@ -5612,6 +5682,7 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
             "  const open = async (href) => { lastDrawn = null; location.hash = href; onHash(); await settle();",
             "    return { screen: patched['#screen'], drawn: lastDrawn }; };",
             f"  const runPage = await open('#/page/{p_run}?drive=');",
+            f"  await open('#/page/page-{dec_story}?drive=');",
             "  const laneBefore = await open('#/lane/lane-out?drive=');",
             "  watchBlank = true;",
             "  await rawFetch(`http://127.0.0.1:${port}/act`, {",
@@ -5622,11 +5693,15 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
             "  await settle();",
             "  const laneAfter = { screen: patched['#screen'], drawn: lastDrawn };",
             "  watchBlank = false;",
+            f"  esMsg({{ data: JSON.stringify({{ view: {json.dumps(edit_delta, default=sorted)} }}) }});",
+            "  await settle();",
+            f"  const askAfterEdit = await open('#/item/{out_ask}?drive=');",
+            f"  const decAfterEdit = await open('#/item/{dec_story}?drive=');",
             f"  const closedTask = await open('#/item/{t_closed}?drive=');",
             f"  const doneRun = await open('#/item/{r_done}?drive=');",
             f"  const failRun = await open('#/item/{r_fail}?drive=');",
             "  console.log(JSON.stringify({ runPage, laneBefore, laneAfter, blanked,",
-            "    closedTask, doneRun, failRun, apiUrls }));",
+            "    askAfterEdit, decAfterEdit, closedTask, doneRun, failRun, apiUrls }));",
             "})().catch((e) => { console.error(e); process.exit(1); });",
         ]
     )
@@ -5649,8 +5724,14 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
     assert got["laneBefore"]["drawn"]["el"] == "cc-page-lane"
     before_tasks = [t for s in got["laneBefore"]["drawn"]["rows"].values() for t in s.get("tasks", ())]
     assert any(t["id"] == t_open and t["state"] == "working" for t in before_tasks)
+    assert any(t["id"] == t_other and t.get("progress") == "Indexing shard 3" for t in before_tasks)
+    before_items = [i for s in got["laneBefore"]["drawn"]["rows"].values() for i in s.get("items", ())]
+    assert any(i["id"] == "out-proj/CH01" and i["status"] == "done" for i in before_items)
     after_tasks = [t for s in got["laneAfter"]["drawn"]["rows"].values() for t in s.get("tasks", ())]
     assert any(t["id"] == t_open and t["state"] == "stopped" for t in after_tasks) and got["blanked"] is False
+    assert "Live lane summary" in got["askAfterEdit"]["screen"]
+    assert got["decAfterEdit"]["drawn"]["el"] == "cc-page-dec"
+    assert got["decAfterEdit"]["drawn"]["doc"]["summary"] == "Live decision story"
     assert closed_brief in got["closedTask"]["screen"]
     assert closed_brief in got["doneRun"]["screen"]
     assert got["doneRun"]["drawn"]["rows"]["b0"]["runs"][0]["result"] == done_result
