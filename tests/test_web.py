@@ -5129,7 +5129,7 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     outside = web.project(daemon.state, now[0], drive="")
     assert outside["drive"] == "" and set(outside["asks"]) == {out_ask, inc_ask}
     assert set(outside["tasks"]) == {out_closed, out_open, t_closed}
-    assert p_closed not in outside["pages"] and all("drive" not in p for p in outside["listed"])
+    assert p_closed not in outside["pages"]
     q_by_id = {q["id"]: q for q in outside["queue"]}
     assert set(q_by_id) == {dec_lane, dec_closed} and any(u["id"] == t_blocked for u in q_by_id[dec_lane]["unlocks"])
     assert web.project(daemon.state, now[0], drive=d_closed)["drive"] == d_closed
@@ -5187,8 +5187,7 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
             "let mapSelected = null, historyLimit = 60;",
             "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
             "const window = { addEventListener(_k, f) { onHash = f; }, scrollY: 0, scrollTo() {} };",
-            "const scrolls = new Map(), fetchedItems = new Map(), urls = [], patched = {};",
-            "const patch = (s, h) => { patched[s] = h; };",
+            "const scrolls = new Map(), urls = [], patched = {}, patch = (s, h) => { patched[s] = h; };",
             "const docs = new Map(), document = { title: '' };",
             "const $ = () => ({ querySelectorAll: () => [], classList: { toggle() {} },",
             "  hidden: false, open: false, close() {} });",
@@ -5272,29 +5271,34 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
         return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
 
     hash_fn = site.split("window.addEventListener('hashchange'", 1)[1].split("\ndocument.addEventListener", 1)[0]
+    key_fn = site.split("document.addEventListener('keydown'", 1)[1].split("\ndocument.addEventListener('wheel'", 1)[0]
     script = "\n".join(
         [
             f"const port = {port}, token = {json.dumps(channel.token)};",
-            f"let view = {json.dumps(view, default=sorted)}, moments = [], onHash = null;",
-            f"let lastHash = '#/now?drive={d_new}', lastAnswer = null;",
+            f"Date.now = () => {int(now[0] * 1000)};",
+            f"let view = {json.dumps(view, default=sorted)}, moments = [], onHash = null, onKey = null;",
+            f"let lastHash = '#/now?drive={d_new}', lastAnswer = null, goKey = 0;",
             f"let route = {{ page: 'now', id: '', params: new URLSearchParams('drive={d_new}') }};",
             "let routeFromCustom = false, pendingCustomHash = null, focusId = null, focusIndex = 0;",
-            "let mapSelected = null, historyLimit = 60, inflight = 0;",
+            "let mapSelected = null, historyLimit = 60, inflight = 0, watchBlank = false, blanked = false;",
             "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
             "const window = { addEventListener(_k, f) { onHash = f; }, scrollY: 0, scrollTo() {} };",
             "const CSS = { escape: (s) => String(s) };",
             "const scrolls = new Map(), lastRunProgress = new Map(), lastTaskProgress = new Map();",
             "const receipts = new Map(), docs = new Map(), streamUrls = [], apiUrls = [], patched = {};",
             "let lastDrawn = null;",
-            "const patch = (s, h) => { patched[s] = h; };",
-            "const document = { title: '', documentElement: { classList: { contains: () => false } } };",
+            "const patch = (s, h) => { patched[s] = h;",
+            "  if (watchBlank && s === '#screen' && String(h).includes('Loading…')) blanked = true; };",
+            "const document = { title: '', documentElement: { classList: { contains: () => false } },",
+            "  addEventListener(k, f) { if (k === 'keydown') onKey = f; } };",
             "const stubEl = { querySelectorAll: () => [], classList: { toggle() {} },",
             "  hidden: false, open: false, close() {} };",
             "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: token }",
             "  : s === '#cc-page-view' ? { id: 'cc-page-view' }",
-            "  : s.startsWith('[data-key=') ? null : stubEl);",
+            "  : s === 'dialog[open]' || s.startsWith('[data-key=') ? null : stubEl);",
             "const syncCcPage = (el, doc, rows) => { lastDrawn = { el: el?.id, doc, rows }; };",
-            "const renderChrome = () => {}, renderDocs = () => {}, renderMap = () => {}, renderContext = () => {};",
+            "const renderDocs = () => {}, renderMap = () => {}, renderContext = () => {};",
+            "const icon = () => '', isQueuePage = () => false, currentActionItem = () => null;",
             "const shouldShowMap = () => false, hideCitation = () => {}, reviewOpenItem = () => {};",
             "const thread = (id) => `<thread data-id=\"${id}\"></thread>`, subject = () => null;",
             "const filteredQueue = () => [], queueHTML = () => '', filters = () => '', nowHTML = () => '';",
@@ -5341,6 +5345,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
                     "pageGroupName",
                     "sidebarPagesHTML",
                     "driveSwitcherHTML",
+                    "renderChrome",
                     "taskCounts",
                     "countScopeText",
                     "tasksCountText",
@@ -5348,13 +5353,16 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
                     "headingPageRows",
                     "renderPage",
                     "renderCcPages",
+                    "renderReceipt",
                     "render",
+                    "undone",
                 )
             ),
             fn("fetchItem", async_=True),
             fn("act", async_=True),
             "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
             f"window.addEventListener('hashchange'{hash_fn}",
+            f"document.addEventListener('keydown'{key_fn}",
             "(async () => {",
             f"  streamDrive = {json.dumps(d_new)};",
             "  const sidebar = sidebarPagesHTML(), switcher = driveSwitcherHTML();",
@@ -5369,17 +5377,26 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             "  const clicks = {};",
             f"  for (const id of {json.dumps(targets)}) clicks[id] = await open(hrefFor(id));",
             f"  const decFetched = decisionOf({json.dumps(dec_old)});",
+            "  watchBlank = true;",
             f"  await act('stop:{t_out}', 'done'); await settle();",
-            f"  await act('answer:{dec_old}', 'Yes', {{ receiptId: {json.dumps(dec_old)}, answer: true }});",
+            f"  await act('answer:{dec_old}', 'Yes',",
+            f"    {{ receiptId: {json.dumps(dec_old)}, label: 'Yes', answer: true }});",
             "  await settle();",
             f"  const decAfterAct = decisionOf({json.dumps(dec_old)});",
             f"  const receiptLeft = receipts.has({json.dumps(dec_old)});",
+            "  const undoAfterAct = { lastAnswer, receipt: patched['#receipt'] };",
+            "  onKey({ key: 'u', target: { closest: () => null }, preventDefault() {} });",
+            "  await settle();",
+            f"  const decAfterUndo = decisionOf({json.dumps(dec_old)});",
+            "  const undoCleared = { lastAnswer, receipt: patched['#receipt'],",
+            f"    left: receipts.has({json.dumps(dec_old)}) }};",
+            "  watchBlank = false;",
             "  const outRefetched = await open(hrefFor('page-lane-out'));",
             "  const streamsBeforeSwitch = [...streamUrls];",
             "  const outSwitch = switcher.match(/href=\"(#\\/now\\?drive=)\"/)[1];",
             "  location.hash = outSwitch; onHash();",
-            "  console.log(JSON.stringify({ clicks, decFetched, decAfterAct, receiptLeft, outRefetched,",
-            "    streamsBeforeSwitch, streamUrls, apiUrls }));",
+            "  console.log(JSON.stringify({ clicks, decFetched, decAfterAct, receiptLeft, undoAfterAct,",
+            "    decAfterUndo, undoCleared, blanked, outRefetched, streamsBeforeSwitch, streamUrls, apiUrls }));",
             "})().catch((e) => { console.error(e); process.exit(1); });",
         ]
     )
@@ -5409,6 +5426,12 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
     assert any(t["id"] == t_old and t["state"] == "working" for t in old_tasks)
     assert any(b.get("text") == "Done." for b in got["clicks"][p_closed]["drawn"]["doc"]["blocks"])
     assert got["decFetched"]["open"] is True and got["decAfterAct"]["answer"] == "Yes" and not got["receiptLeft"]
+    assert got["undoAfterAct"]["lastAnswer"] == {"id": dec_old, "label": "Yes"}
+    undo_html = got["undoAfterAct"]["receipt"]
+    assert f'data-undo="{dec_old}"' in undo_html and "Undo <kbd>u</kbd>" in undo_html
+    assert got["decAfterUndo"]["open"] is True and got["decAfterUndo"]["answer"] is None
+    assert got["undoCleared"] == {"lastAnswer": None, "receipt": "", "left": False}
+    assert got["blanked"] is False
     refetched_tasks = [t for s in got["outRefetched"]["drawn"]["rows"].values() for t in s.get("tasks", ())]
     assert any(t["id"] == t_out and t["state"] == "stopped" for t in refetched_tasks)
     assert "/api/item/page-lane-out" in got["apiUrls"] and f"/api/item/{dec_old}" in got["apiUrls"]

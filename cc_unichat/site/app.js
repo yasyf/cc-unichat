@@ -959,9 +959,9 @@ async function ccLoadSteps(runId, after) {
   return { ...page, steps: (page.steps ?? []).map(humanizeRunStep) };
 }
 
-async function fetchItem(id) {
-  if (fetchedItems.has(id)) return;
-  fetchedItems.set(id, null);
+async function fetchItem(id, force = false) {
+  if (!force && fetchedItems.has(id)) return;
+  if (!fetchedItems.has(id)) fetchedItems.set(id, null);
   try {
     const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
       headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content },
@@ -993,6 +993,7 @@ async function fetchItem(id) {
       && (route.id === id
         || route.id === `page-${id}`
         || (route.page === 'item' && (askOf(route.id)?.tasks?.includes(id) || currentItem?.data?.ask === id))))
+    || lastAnswer?.id === id
     || Boolean($(`[data-key="card-${CSS.escape(id)}"]`));
   if (needsRender) render();
 }
@@ -2986,11 +2987,13 @@ async function act(action, value, { receiptId, label = '', answer = false, head,
     const response = await fetch('/act', { method: 'POST', headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content }, body: JSON.stringify(body) });
     if (response.status !== 200) throw new Error((await response.json()).error);
     receipt.pending = false;
-    if (!(id in (view?.decisions ?? {})) && (fetchedItems.has(id) || fetchedItems.has(`page-${id}`))) {
-      fetchedItems.delete(id);
-      fetchedItems.delete(`page-${id}`);
+    const refresh = new Set();
+    if (!(id in (view?.decisions ?? {}))) {
+      if (fetchedItems.has(id)) refresh.add(id);
+      if (fetchedItems.has(`page-${id}`)) refresh.add(`page-${id}`);
     }
-    if (route.page === 'page' && route.id && !(route.id in (view?.pages ?? {}))) fetchedItems.delete(route.id);
+    if (route.page === 'page' && route.id && !(route.id in (view?.pages ?? {}))) refresh.add(route.id);
+    for (const rid of refresh) fetchItem(rid, true);
     render();
     return true;
   } catch (error) {
