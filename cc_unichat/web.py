@@ -277,7 +277,7 @@ def scoped(state: State, homes: Mapping[str, str], drive: str, today_out: Sequen
             case Ask() | Task() | Decision() | Change():
                 return s.id in ids
             case Lane():
-                return s.id in lanes
+                return s.id in lanes or (not drive and s.id == META)
             case Post():
                 return s.about in ids
             case Run():
