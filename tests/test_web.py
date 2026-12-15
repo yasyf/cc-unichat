@@ -1152,7 +1152,8 @@ def test_worker_run_shows_task_title_and_outcome_never_raw_result_text() -> None
     worker = next(r for r in view["runs"] if r["id"] == "run-3")
     assert (worker["status"], worker["outcome"], worker["progress"]) == ("done", "ok", None)
     assert (worker["summary"], worker["for_title"]) == ("Rebase the titlecase PR onto main", "Add titlecase to textkit")
-    assert (worker["task_title"], worker["task_brief"]) == ("Rebase the titlecase PR onto main", brief)
+    assert worker["task_title"] == "Rebase the titlecase PR onto main" and "task_brief" not in worker
+    assert view["tasks"]["task-3"]["brief"] == brief
     coord = next(r for r in view["runs"] if r["id"] == "run-2")
     assert (coord["status"], coord["outcome"], coord["summary"]) == ("done", "ok", "Add titlecase to textkit")
     assert (worker["result"], coord["result"]) == (raw_worker, raw_coord)
@@ -1161,9 +1162,9 @@ def test_worker_run_shows_task_title_and_outcome_never_raw_result_text() -> None
         Event(5, 0.0, "run.ended", "run-3", {"outcome": "ok", "dollars": 0.06, "result": raw_worker}),
         Event(6, 0.0, "run.ended", "run-2", {"outcome": "ok", "dollars": 0.20, "result": raw_coord}),
     ]
-    dumped = json.dumps(
-        [{k: v for k, v in r.items() if k not in ("result", "task_brief")} for r in view["runs"]]
-    ) + json.dumps(web.history(events, story.state))
+    dumped = json.dumps([{k: v for k, v in r.items() if k != "result"} for r in view["runs"]]) + json.dumps(
+        web.history(events, story.state)
+    )
     for secret in ("eb620fd", "add-titlecase", "gh pr view", "Waiting for your merge tap"):
         assert secret not in dumped
 
@@ -5218,3 +5219,24 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     assert f'href="#/item/{inc_ask}?drive="' in got["band"] and "Payments outage" in got["band"]
     assert got["kept"] == f"#/item/{t_new}?drive={d_new}"
     assert got["urls"] == [f"/stream?about={t_old}", "/stream?about=page-lane-old", f"/stream?about={dec_old}"]
+
+
+def test_tasks_slice_omits_duplicate_keys_and_run_keeps_brief_without_task() -> None:
+    story = Story()
+    story.at = 1_700_000_100.0
+    story("owner.said", "web/1", text="Old fix today")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel=None)
+    brief = "Earlier fix today\nFull brief only reachable through the run once the ask closes."
+    story("task", "ask-1", brief=brief, role="builder")
+    story("run.ended", "run-3", outcome="ok", dollars=0.05, result="Fixed.")
+    story("say", "ask-1", doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
+    story("post.published", "post-5", ref="web/done", drawn="h")
+
+    view = web.project(story.state, story.at)
+    lane_page = view["pages"]["page-lane-a"]
+    tasks_block = next(b for b in lane_page["blocks"] if b["kind"] == "tasks")
+    tasks_slice = lane_page["rows"][tasks_block["id"]]
+    assert set(tasks_slice) == {"tasks", "asks"}
+    assert [t["id"] for t in tasks_slice["tasks"]] == ["task-3"]
+    assert "task-3" not in view["tasks"]
+    assert next(r for r in view["runs"] if r["id"] == "run-3")["task_brief"] == brief

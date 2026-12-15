@@ -454,7 +454,7 @@ def test_titling_emits_once_per_changed_subject_and_surfaces_prefer_the_stored_t
     lane_view = pages.view(story.state, "page-lane-a", 0.0)
     assert lane_view["title"] == "Fix flaky parser test"
     assert lane_view["rows"][lane_view["blocks"][0]["id"]]["items"][0]["title"] == "Ship parser fix today?"
-    assert lane_view["rows"][lane_view["blocks"][1]["id"]]["items"][0]["title"] == "Add parser regression test"
+    assert lane_view["rows"][lane_view["blocks"][1]["id"]]["tasks"][0]["title"] == "Add parser regression test"
     assert pages.view(story.state, "page-dec-4", 0.0)["ask"]["title"] == "Fix flaky parser test"
     assert pages.shown(story.state, "ask-1", {}, pages.ask_summaries(story.state, {}))["title"] == (
         "Fix flaky parser test"
