@@ -5298,7 +5298,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             "const shouldShowMap = () => false, hideCitation = () => {}, reviewOpenItem = () => {};",
             "const thread = (id) => `<thread data-id=\"${id}\"></thread>`, subject = () => null;",
             "const filteredQueue = () => [], queueHTML = () => '', filters = () => '', nowHTML = () => '';",
-            "const scopeAsks = () => [], visibleProjectLanes = () => [], scopeHTML = () => '', agentsHTML = () => '';",
+            "const scopeAsks = () => [], scopeHTML = () => '', agentsHTML = () => '';",
             "const historyHTML = () => '', historyRangeLabel = () => '', historyHref = () => '';",
             "const collectionName = () => '', projectFor = () => null;",
             "class EventSource { constructor(u) { streamUrls.push(u); } addEventListener() {} close() {} }",
