@@ -557,9 +557,11 @@ def rows(
     ids = named or [s.id for s in work if s.ask in asks or kind in ("lane", "priority") and s.lane == of]
     if not named and block["kind"] == "waits":
         ids = list(dict.fromkeys([*ids, *(c for a in asks if a in summaries for c in summaries[a].controls)]))
-    kept, absorbed = units(state, [i for i in ids if i in state.subjects])
+    tasks_only = block["kind"] == "tasks"
+    live_ids = [i for i in ids if i in state.subjects and (not tasks_only or isinstance(state[i], Task))]
+    kept, absorbed = units(state, live_ids)
     items = [shown(state, i, by, summaries, absorbed.get(i, ()), at, posts) for i in kept]
-    out: dict[str, Any] = {"items": items, "decisions": [], "prs": [], "tasks": []}
+    out: dict[str, Any] = {"tasks": []} if tasks_only else {"items": items, "decisions": [], "prs": [], "tasks": []}
     for item, s in ((i, state[i["id"]]) for i in items):
         runs = by.get(s.id, ())
         if isinstance(s, Task):
@@ -567,7 +569,8 @@ def rows(
             spent = {"started": min((r.started for r in runs if r.started), default=None), "finished": ended}
             rec = next((x for r in runs for x in made.get(r.id, ())), None)
             spent |= {"dollars": sum(r.dollars for r in runs), "record": rec, "role": role_name(s.role)}
-            out["tasks"].append(item | spent | {"state": item["status"], "href": f"#/item/{s.id}"})
+            row = {k: v for k, v in item.items() if k != "brief"} if tasks_only else item
+            out["tasks"].append(row | spent | {"state": item["status"], "href": f"#/item/{s.id}"})
         elif isinstance(s, Change) and (s.open or named):
             card = s.approval if s.approval and state[s.approval].open else None
             opts = next((b for b in state[card].doc["blocks"] if b["kind"] == "options"), {}) if card else {}
