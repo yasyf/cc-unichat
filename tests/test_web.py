@@ -5214,7 +5214,7 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     script = "\n".join(
         [
             f"let view = {json.dumps(view, default=sorted)};",
-            "let moments = [], older = null, historyRange = null, headingNameSet = null, warmed = true;",
+            "let moments = [], older = null, historyRange = null, warmed = true;",
             f"let route = {{ page: 'now', id: '', params: new URLSearchParams('drive={d_new}') }};",
             f"const location = {{ hash: '#/now?drive={d_new}' }};",
             "let lastHash = location.hash;",
@@ -5227,7 +5227,7 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
             "const icon = () => '', sidebarPagesHTML = () => '', isQueuePage = () => false;",
             "const filteredQueue = () => [], currentActionItem = () => null, renderReceipt = () => {};",
             "const setConnection = () => {}, render = () => {}, notify = () => {}, reviewOpenItem = () => {};",
-            "const mergeMoments = (a) => a, humanizeMoments = (a) => a, applyView = (_c, p) => p;",
+            "const mergeMoments = (a) => a, humanizeMoments = (a) => a;",
             "class EventSource { constructor(u) { this.url = u; this.h = {}; urls.push(u); }",
             "  addEventListener(k, f) { this.h[k] = f; } close() {} }",
             helpers,
