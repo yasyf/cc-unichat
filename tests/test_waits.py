@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from click.testing import CliRunner
 
 from cc_unichat import cli, hosts, pages, run
@@ -218,3 +219,20 @@ def test_cli_yield_and_decision_after_flags(monkeypatch: Any) -> None:
             },
         )
     ]
+
+
+@pytest.mark.parametrize(
+    ("argv", "command"),
+    [
+        (["bash", "-c", "make | tail -3"], "bash -c 'make | tail -3'"),
+        (["git rev-parse HEAD && git ls-files | xargs wc -l"], "git rev-parse HEAD && git ls-files | xargs wc -l"),
+    ],
+    ids=["argv", "one-argument-script"],
+)
+def test_cli_job_runs_one_argument_as_a_shell_script_and_quotes_several_as_argv(
+    monkeypatch: Any, argv: list[str], command: str
+) -> None:
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(cli, "send", lambda k, s, **d: sent.append(d["needs"]))
+    assert CliRunner().invoke(cli.main, ["job", "ask-1", "--", *argv]).exit_code == 0
+    assert sent == [{"command": command, "host": BOX}]
