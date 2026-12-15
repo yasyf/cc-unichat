@@ -15,7 +15,7 @@ from . import changes, clock, context, curate, doc, drive, hosts, pages, picture
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
-from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
+from .model import Ask, Decision, Effect, Event, Lane, Launch, Run, State, Task
 from .run import CURRENT, PROGRESS, ask_facts
 
 Watcher = Callable[[State, State, Event], None]
@@ -23,9 +23,9 @@ SLEPT, PUT_WAIT = 60.0, 25.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.updated task.stopped lane.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell drive.started drive.revised".split()
+    "lane.asked ask.deliverable curated problem tell drive.started drive.revised launch".split()
 )
-MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
+MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem", "launch"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
 
 
@@ -416,7 +416,8 @@ class Daemon:
         if kind in ("drive.started", "drive.revised"):
             return drive.reply(state, ev_data["plan"]["ask_id"])
         if kind == "lane.stopped":
-            return {"seq": state.seq, "unfinished_teardown": drive.unfinished_teardown(state, subject)}
+            held = {"launches": [r.id for r in state.live(Launch) if r.lane == subject]}
+            return {"seq": state.seq, "unfinished_teardown": drive.unfinished_teardown(state, subject)} | held
         return {"seq": state.seq} | ({"id": f"ask-{state.seq}"} if kind == "lane.asked" else {})
 
     async def respond(self, request: Mapping[str, Any], *, local: bool = True) -> dict[str, Any]:

@@ -28,6 +28,7 @@ from cc_unichat.model import (
     Ask,
     Decision,
     Lane,
+    Launch,
     Post,
     Record,
     Release,
@@ -494,6 +495,15 @@ def test_every_subject_subclass_and_walk_states_round_trip_through_sqlite(tmp_pa
             repo="o/r",
             pr=7,
             run="run-1",
+        ),
+        Launch(
+            id="launch-1",
+            wait=Wait(deadline=3600.0),
+            lane="lane-1",
+            owner="ops",
+            spec={"instance": "i-1"},
+            retained=("vol-1",),
+            proof="",
         ),
         Budget(
             id="budget",

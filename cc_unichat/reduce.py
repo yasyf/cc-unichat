@@ -1387,11 +1387,12 @@ def lane_stop_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[
 RULES["lane.stopped"] = lane_stop_rule
 
 
-def notify_cleanup(state: State, event: Event, lane_id: str) -> Result:
-    owner = cleanup_owner(state.subjects, lane_id, state[lane_id].cleanup_owner)
+def notify_cleanup(state: State, event: Event, lane_id: str, *, wake: bool = True, self_ok: bool = False) -> Result:
+    cand = (lane_id,) if self_ok else ()
+    owner = cleanup_owner(state.subjects, "" if self_ok else lane_id, *cand, state[lane_id].cleanup_owner)
     if owner not in state.subjects:
         state = state.put(Lane(id=owner, wait=OWNER, channel=model.dashboard(owner)))
-    return settle(deliver(state, owner, event), owner, event)
+    return settle(deliver(state, owner, event, wake=wake, live=not wake), owner, event)
 
 
 @on("lane.stopped")
@@ -1451,6 +1452,38 @@ def stop_lane(state: State, event: Event) -> Result:
         effects.append(Effect("operator.tell", {"about": dep.id, "lane": dep.id, "text": msg}))
     state, sched = schedule(state, event)
     return state, [*effects, *sched]
+
+
+def launch_rule(subjects: Mapping[str, Subject], subject: str, data: Mapping[str, Any]) -> str | None:
+    r, lane = subjects.get(subject), data.get("lane")
+    if lane is not None and cleanup_owner(subjects, "", lane) != lane:
+        return f"{lane} is not a live lane to hold {subject}"
+    if r is None:
+        named = subject.startswith("launch-") and lane and str(data.get("owner") or "").strip()
+        return None if named else "a new launch-<token> record names a live lane and an owner before launch"
+    if not (isinstance(r, model.Launch) and r.open):
+        return f"{subject} is not an open launch record"
+    held = data.get("retained", r.retained) if data.get("proof") else ()
+    return f"{subject} still holds {', '.join(held)}" if held else None
+
+
+RULES["launch"] = launch_rule
+
+
+def launch_due(state: State, event: Event, r: model.Launch, *, wake: bool = True) -> Result:
+    state = state.put(replace(r, wait=None if r.proof else Wait(deadline=event.at + 3600.0)))
+    return notify_cleanup(state, event, r.lane, wake=wake, self_ok=True)
+
+
+@on("launch")
+def launch(state: State, event: Event) -> Result:
+    d, r = event.data, state.subjects.get(event.subject)
+    r = r or model.Launch(id=event.subject, wait=None, lane=d["lane"], owner=d["owner"])
+    keep = {k: d[k] for k in ("lane", "owner", "spec", "proof") if k in d}
+    return launch_due(state, event, replace(r, **keep, retained=tuple(d.get("retained", r.retained))), wake=False)
+
+
+WAKE[model.Launch] = launch_due
 
 
 HANDLERS |= dict.fromkeys(
