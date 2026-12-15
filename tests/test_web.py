@@ -3196,8 +3196,8 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
     after = web.project(daemon.state, now[0])
     assert "dec-3" not in after["decisions"] and lane_dec not in after["decisions"]
     assert web.item_row(daemon.state, "dec-3", now[0])["undo_until"] is None
-    assert after["pages"]["page-dec-3"]["rows"]["b0"]["decisions"][0]["undo_until"] is None
-    assert {p["id"]: p for p in after["listed"]}["page-dec-3"]["undo_until"] is None
+    assert "page-dec-3" not in after["pages"]
+    assert web.item_row(daemon.state, "page-dec-3", now[0])["rows"]["b0"]["decisions"][0]["undo_until"] is None
 
     seq_before = daemon.state.seq
     for body in ({"action": "undo:dec-3"}, {"action": "key:dec-3", "value": "u"}):

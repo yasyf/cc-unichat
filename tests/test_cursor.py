@@ -1331,9 +1331,8 @@ async def test_env_create_failure_ends_task_with_clear_reason_in_daemon(
     expected = "Cursor environment create failed for yasyf/cc-ui: HTTP 400 repository_access: Repository not accessible"
     assert runs and all(expected in (r.result or "") for r in runs)
     assert "yasyf/cc-ui" not in hosts.CURSOR_ENVS
-    snap = web.project(daemon.state, daemon.now())
-    row = snap["tasks"][tasks[0].id]
-    assert row["status"] == "failed" and expected in row["reason"]
+    row = web.item_row(daemon.state, tasks[0].id, daemon.now())
+    assert row is not None and row["status"] == "failed" and expected in row["reason"]
 
     def net_fail(req: httpx.Request) -> httpx.Response:
         if req.method == "GET":

@@ -264,7 +264,12 @@ def scoped(state: State, homes: Mapping[str, str], drive: str, today_out: set[st
             case Run():
                 return s.about in ids or bool(s.asks & mine) or (s.about in lanes and not s.asks) or s.id in today_out
             case pages.Page():
-                return s.about in ids or s.id.removeprefix("page-") in ids or s.about in lanes
+                return (
+                    s.about in ids
+                    or s.id.removeprefix("page-") in ids
+                    or s.about in lanes
+                    or (not drive and s.about not in state.subjects)
+                )
         return True
 
     return replace(state, subjects=MappingProxyType({k: s for k, s in state.subjects.items() if kept(s)}))
@@ -321,37 +326,26 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         if a.about and a.wait and a.wait.until:
             busy_decs.add(a.about)
     staff = [r for r in sub.of(Run) if r.role != "judge"]
-    ran = pages.grouped(staff, lambda r: r.lane or spend.lane_of(state, r.id))
-    run_at = {lid: max(r.finished or r.started or 0.0 for r in rs) for lid, rs in ran.items()}
     queue = sorted(
         (item(sub, d, held, d.id in busy_decs, since_by.get(d.id), names) for d in decisions if d.open),
         key=lambda i: (i["answering"], i["rank"], -i["blocks"], i["since"] or 0.0, i["id"]),
     )
-    lanes, lane_at = [], {}
+    lanes = []
     for ln in sub.of(Lane):
         page = p if isinstance(p := sub.subjects.get(f"page-{ln.id}"), pages.Page) else None
         head = (page.head or {}) if page else {}
-        lane_at[ln.id] = at_ln = max(page.at if page else 0.0, run_at.get(ln.id, 0.0))
         headline = page.title if page and page.blocks else None
         fallback = headline if headline and headline != names[ln.id] else ""
         summary = head.get("summary") or (head.get("glance") or {}).get("status") or fallback
-        row = {"id": ln.id, "name": names[ln.id], "rank": ln.rank, "run": ln.run, "at": at_ln}
+        row = {"id": ln.id, "name": names[ln.id], "rank": ln.rank, "run": ln.run}
         row |= {"kind": "priority" if ln.rank < 2 else "project", "asks": asks_by_lane[ln.id]}
         row |= {"title": names[ln.id], "headline": headline, "summary": summary}
         counts = lane_counts.get(ln.id, {"done": 0, "failed": 0, "working": 0, "stopped": 0, "total": 0})
         paid = cost["by"]["lane"].get(ln.id, 0.0)
         lanes.append(row | {"page": page.id if page else None, "tasks": dict(counts), "dollars": paid})
     projs = [
-        {
-            "name": p,
-            "key": p,
-            "lanes": [
-                {"id": i, "asks": a} for i, a in sorted(d.items(), key=lambda x: (-lane_at.get(x[0], 0.0), x[0]))
-            ],
-        }
-        for p, d in sorted(
-            by_proj.items(), key=lambda kv: (-max((lane_at.get(i, 0.0) for i in kv[1]), default=0.0), kv[0])
-        )
+        {"name": p, "key": p, "lanes": [{"id": i, "asks": a} for i, a in sorted(d.items())]}
+        for p, d in sorted(by_proj.items())
     ]
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(sub)
     keep = {r.id for r in spend.spent(sub, at, zone) if r.role != "judge"} | {
