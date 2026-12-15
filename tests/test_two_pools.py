@@ -566,7 +566,7 @@ async def test_abbreviated_ref_refused_before_yielding_while_full_sha_and_named_
     def submit_job(ref: str) -> dict[str, Any]:
         needs = {"command": "pytest", "host": BOX, "ref": ref, "yield": True}
         data = {"run": b_run, "role": JOB, "brief": "j", "needs": needs}
-        return d.answer({"kind": "task", "subject": "ask-2", "data": data})
+        return d.answer({"kind": "task", "subject": "ask-2", "data": data}, local=False)
 
     refused = submit_job("dacc8531")["refused"]
     assert "40-char" in refused and "git rev-parse dacc8531" in refused and "refs/heads/dacc8531" in refused
