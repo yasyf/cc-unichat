@@ -239,7 +239,6 @@ def drives(
         {
             "id": d,
             "title": pages.ask_heading(state, state[d], 72) if d else "Outside drives",
-            "waiting": len(w),
             "decisions": len(w) - chgs,
             "changes": chgs,
         }
@@ -256,11 +255,11 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     live_asked, all_tasks = {a.id for a in live_asks}, list(state.of(Task))
     works = {t.ask for t in all_tasks if t.ask in live_asked and t.needs.get("node") == "work"}
     homes, drive_rows = drives(state, live_asks, works, all_posts)
-    valid, bare = {r["id"] for r in drive_rows}, about.removeprefix("page-") if about else ""
-    if drive in valid or (drive and isinstance(state.subjects.get(drive), Ask)):
+    bare = about.removeprefix("page-") if about else ""
+    if drive == "" or (drive and isinstance(state.subjects.get(drive), Ask)):
         selected = drive
     elif about and (aid := spend.ask_of(state, about) or spend.ask_of(state, bare)):
-        selected = homes.get(aid) or drive_of(state, works, state.subjects.get(aid))
+        selected = drive_of(state, works, state.subjects.get(aid))
     elif about and isinstance(
         ln := state.subjects.get(getattr(state.subjects.get(about), "about", None) or bare), Lane
     ):
@@ -685,7 +684,7 @@ class Web:
             delta = diff_view(sent[0], shown, view)
             p |= {"seq": after.seq, "view": delta, "news": [*p.get("news", []), *told][-PAGE:]}
             p["moments"] = [*p.get("moments", []), *said][-PAGE:]
-            sent[1], self.drives[woke] = shown, view["drive"]
+            sent[1] = shown
             woke.set()
 
     def page(self, after: int = 0, before: int | None = None) -> dict[str, Any]:
@@ -852,9 +851,7 @@ class Web:
             return 409, response(409, json.dumps({"error": STALE}).encode())
         return 200, response(200, json.dumps({"seq": state.seq}).encode())
 
-    async def stream(
-        self, writer: asyncio.StreamWriter, after: int, drive: str | None = None, about: str | None = None
-    ) -> None:
+    async def stream(self, writer: asyncio.StreamWriter, after: int, drive: str | None, about: str | None) -> None:
         woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)
         about = replaced(self.daemon.state, about, self.daemon.log) if about else None
         shown = fingerprints(view := project(self.daemon.state, self.daemon.now(), drive, about))
