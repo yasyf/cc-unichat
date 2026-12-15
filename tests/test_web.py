@@ -5129,7 +5129,7 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     outside = web.project(daemon.state, now[0], drive="")
     assert outside["drive"] == "" and set(outside["asks"]) == {out_ask, inc_ask}
     assert set(outside["tasks"]) == {out_closed, out_open, t_closed}
-    assert p_closed not in outside["pages"] and {p["id"]: p["drive"] for p in outside["listed"]}[p_closed] == ""
+    assert p_closed not in outside["pages"] and all("drive" not in p for p in outside["listed"])
     q_by_id = {q["id"]: q for q in outside["queue"]}
     assert set(q_by_id) == {dec_lane, dec_closed} and any(u["id"] == t_blocked for u in q_by_id[dec_lane]["unlocks"])
     assert web.project(daemon.state, now[0], drive=d_closed)["drive"] == d_closed
@@ -5176,15 +5176,7 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
         return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
 
     hash_fn = site.split("window.addEventListener('hashchange'", 1)[1].split("\ndocument.addEventListener", 1)[0]
-    hops = json.dumps(
-        [
-            f"#/item/{t_old}",
-            f"#/queue/{dec_old}",
-            "#/page/page-lane-old",
-            f"#/page/{p_closed}",
-            "#/page/page-lane-closed",
-        ]
-    )
+    hops = json.dumps([f"#/item/{t_old}", f"#/queue/{dec_old}"])
     script = "\n".join(
         [
             f"let view = {json.dumps(view, default=sorted)}, moments = [], onHash = null;",
@@ -5195,7 +5187,8 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
             "let mapSelected = null, historyLimit = 60;",
             "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
             "const window = { addEventListener(_k, f) { onHash = f; }, scrollY: 0, scrollTo() {} };",
-            "const scrolls = new Map(), urls = [], patched = {}, patch = (s, h) => { patched[s] = h; };",
+            "const scrolls = new Map(), fetchedItems = new Map(), urls = [], patched = {};",
+            "const patch = (s, h) => { patched[s] = h; };",
             "const docs = new Map(), document = { title: '' };",
             "const $ = () => ({ querySelectorAll: () => [], classList: { toggle() {} },",
             "  hidden: false, open: false, close() {} });",
@@ -5212,13 +5205,12 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
             f"window.addEventListener('hashchange'{hash_fn}",
             f"streamDrive = {json.dumps(d_new)}; renderChrome();",
             f"location.hash = '#/item/{t_new}'; onHash(); const kept = location.hash;",
-            f"for (const h of {hops}) {{ location.hash = h; onHash(); }} const quickKept = location.hash;",
+            f"for (const h of {hops}) {{ location.hash = h; onHash(); }}",
             f"route = {{ page: 'queue', id: '', params: new URLSearchParams('drive={d_new}') }}; renderPage();",
             "const qHead = patched['#page-heading'];",
             "view = outside; streamDrive = ''; renderPage(); const outHead = patched['#page-heading'];",
-            f"location.hash = '#/page/{p_closed}'; onHash(); const outKept = location.hash;",
             "const out = { band: patched['#attention-band'], col: patched['#collections'],",
-            "  qHead, outHead, kept, quickKept, outKept, urls };",
+            "  qHead, outHead, kept, urls };",
             "console.log(JSON.stringify(out));",
         ]
     )
@@ -5231,13 +5223,195 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     assert f'href="#/queue?show=changes&amp;drive={d_new}"' in got["band"]
     assert f'href="#/item/{inc_ask}?drive="' in got["band"] and "Payments outage" in got["band"]
     assert got["kept"] == f"#/item/{t_new}?drive={d_new}"
-    assert got["quickKept"] == "#/page/page-lane-closed?drive=" and got["outKept"] == f"#/page/{p_closed}?drive="
-    assert got["urls"] == [
-        f"/stream?about={t_old}",
-        f"/stream?about={dec_old}",
-        f"/stream?drive={d_old}&about=page-lane-old",
-        f"/stream?drive=&about={p_closed}",
-    ]
+    assert got["urls"] == [f"/stream?about={t_old}", f"/stream?about={dec_old}"]
+
+
+@pytest.mark.anyio
+async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconnecting(tmp_path: Path) -> None:
+    now = [1_700_000_100.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+
+    def ask(src: str, text: str, lane: str) -> str:
+        daemon.submit("owner.said", src, {"text": text})
+        aid = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", aid, {"question": "route", "lane": lane, "channel": None})
+        return aid
+
+    d_old = ask("web/old", "Migrate billing", "lane-old")
+    daemon.submit("task", d_old, {"brief": "Audit invoices", "needs": {"node": "work"}})
+    t_old = f"task-{daemon.state.seq}"
+    daemon.submit("decide", d_old, {"doc": QUESTION | {"title": "Cut over billing?"}})
+    dec_old = f"dec-{daemon.state.seq}"
+
+    now[0] = 1_700_000_200.0
+    d_new = ask("web/new", "Speed up dashboard", "lane-new")
+    daemon.submit("task", d_new, {"brief": "Scope SSE stream", "needs": {"node": "work"}})
+
+    out_ask = ask("web/out", "Triage misc backlog", "lane-out")
+    daemon.submit("task", out_ask, {"brief": "Watch outside job"})
+    t_out = f"task-{daemon.state.seq}"
+    d_closed = ask("web/closed", "Finished drive", "lane-closed")
+    daemon.submit("task", d_closed, {"brief": "Wrap up", "needs": {"node": "work"}})
+    daemon.submit("page", d_closed, {"title": "Closed summary", "blocks": [{"kind": "text", "text": "Done."}]})
+    p_closed = f"page-{daemon.state.seq}"
+    daemon.submit("say", d_closed, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
+    daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/p-closed", "drawn": "h"})
+
+    view = web.project(daemon.state, now[0])
+    assert view["drive"] == d_new
+    targets = ["page-lane-out", p_closed, "page-lane-old", f"page-{dec_old}"]
+    assert all(pid not in view["pages"] for pid in targets)
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    hash_fn = site.split("window.addEventListener('hashchange'", 1)[1].split("\ndocument.addEventListener", 1)[0]
+    script = "\n".join(
+        [
+            f"const port = {port}, token = {json.dumps(channel.token)};",
+            f"let view = {json.dumps(view, default=sorted)}, moments = [], onHash = null;",
+            f"let lastHash = '#/now?drive={d_new}', lastAnswer = null;",
+            f"let route = {{ page: 'now', id: '', params: new URLSearchParams('drive={d_new}') }};",
+            "let routeFromCustom = false, pendingCustomHash = null, focusId = null, focusIndex = 0;",
+            "let mapSelected = null, historyLimit = 60, inflight = 0;",
+            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const window = { addEventListener(_k, f) { onHash = f; }, scrollY: 0, scrollTo() {} };",
+            "const CSS = { escape: (s) => String(s) };",
+            "const scrolls = new Map(), lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const receipts = new Map(), docs = new Map(), streamUrls = [], apiUrls = [], patched = {};",
+            "let lastDrawn = null;",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const document = { title: '', documentElement: { classList: { contains: () => false } } };",
+            "const stubEl = { querySelectorAll: () => [], classList: { toggle() {} },",
+            "  hidden: false, open: false, close() {} };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: token }",
+            "  : s === '#cc-page-view' ? { id: 'cc-page-view' }",
+            "  : s.startsWith('[data-key=') ? null : stubEl);",
+            "const syncCcPage = (el, doc, rows) => { lastDrawn = { el: el?.id, doc, rows }; };",
+            "const renderChrome = () => {}, renderDocs = () => {}, renderMap = () => {}, renderContext = () => {};",
+            "const shouldShowMap = () => false, hideCitation = () => {}, reviewOpenItem = () => {};",
+            "const thread = (id) => `<thread data-id=\"${id}\"></thread>`, subject = () => null;",
+            "const filteredQueue = () => [], queueHTML = () => '', filters = () => '', nowHTML = () => '';",
+            "const scopeAsks = () => [], visibleProjectLanes = () => [], scopeHTML = () => '', agentsHTML = () => '';",
+            "const historyHTML = () => '', historyRangeLabel = () => '', historyHref = () => '';",
+            "const collectionName = () => '', projectFor = () => null;",
+            "class EventSource { constructor(u) { streamUrls.push(u); } addEventListener() {} close() {} }",
+            "const rawFetch = globalThis.fetch;",
+            "globalThis.fetch = async (u, o = {}) => {",
+            "  const p = String(u);",
+            "  const hdrs = { ...(o.headers ?? {}), ...(p === '/act' ? { Origin: `http://127.0.0.1:${port}` } : {}) };",
+            "  if (!p.startsWith('/api/')) return rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "  apiUrls.push(p); inflight += 1;",
+            "  let r; try { r = await rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs }); }",
+            "  catch (e) { setTimeout(() => { inflight -= 1; }, 0); throw e; }",
+            "  if (!r.ok) { setTimeout(() => { inflight -= 1; }, 0); return r; }",
+            "  const j = r.json.bind(r); let done = false;",
+            "  r.json = async () => { try { return await j(); }",
+            "    finally { if (!done) { done = true; setTimeout(() => { inflight -= 1; }, 0); } } };",
+            "  return r;",
+            "};",
+            "const settle = async () => {",
+            "  for (let i = 0; i < 4; i++) {",
+            "    while (inflight > 0) await new Promise((r) => setTimeout(r, 10));",
+            "    await new Promise((r) => setTimeout(r, 10));",
+            "  }",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "readRoute",
+                    "safeHref",
+                    "link",
+                    "formatWhen",
+                    "withdrawnDetail",
+                    "answeredText",
+                    "toCcRunRow",
+                    "pageDecisionId",
+                    "pageCardTitle",
+                    "pageLabel",
+                    "pageGroupName",
+                    "sidebarPagesHTML",
+                    "driveSwitcherHTML",
+                    "taskCounts",
+                    "countScopeText",
+                    "tasksCountText",
+                    "tasksBlockScope",
+                    "headingPageRows",
+                    "renderPage",
+                    "renderCcPages",
+                    "render",
+                )
+            ),
+            fn("fetchItem", async_=True),
+            fn("act", async_=True),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            f"window.addEventListener('hashchange'{hash_fn}",
+            "(async () => {",
+            f"  streamDrive = {json.dumps(d_new)};",
+            "  const sidebar = sidebarPagesHTML(), switcher = driveSwitcherHTML();",
+            "  const hrefFor = (id) => {",
+            "    const m = sidebar.match(new RegExp(`href=\"(#/page/${id}[^\"]*)\"`));",
+            "    if (!m) throw new Error(`missing sidebar link for ${id}`);",
+            "    return m[1].replaceAll('&amp;', '&');",
+            "  };",
+            "  const open = async (href) => { lastDrawn = null; location.hash = href; onHash(); await settle();",
+            "    return { hash: location.hash, drive: streamDrive, heading: patched['#page-heading'],",
+            "      drawn: lastDrawn }; };",
+            "  const clicks = {};",
+            f"  for (const id of {json.dumps(targets)}) clicks[id] = await open(hrefFor(id));",
+            f"  const decFetched = decisionOf({json.dumps(dec_old)});",
+            f"  await act('stop:{t_out}', 'done'); await settle();",
+            f"  await act('answer:{dec_old}', 'Yes', {{ receiptId: {json.dumps(dec_old)}, answer: true }});",
+            "  await settle();",
+            f"  const decAfterAct = decisionOf({json.dumps(dec_old)});",
+            f"  const receiptLeft = receipts.has({json.dumps(dec_old)});",
+            "  const outRefetched = await open(hrefFor('page-lane-out'));",
+            "  const streamsBeforeSwitch = [...streamUrls];",
+            "  const outSwitch = switcher.match(/href=\"(#\\/now\\?drive=)\"/)[1];",
+            "  location.hash = outSwitch; onHash();",
+            "  console.log(JSON.stringify({ clicks, decFetched, decAfterAct, receiptLeft, outRefetched,",
+            "    streamsBeforeSwitch, streamUrls, apiUrls }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, stderr.decode()
+    finally:
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(stdout.decode())
+    assert got["streamsBeforeSwitch"] == []
+    assert got["streamUrls"] == ["/stream?drive="]
+    for pid in targets:
+        assert got["clicks"][pid]["hash"] == f"#/page/{pid}?drive={d_new}"
+        assert got["clicks"][pid]["drive"] == d_new
+        assert got["clicks"][pid]["drawn"]["doc"]["blocks"]
+    out_tasks = [t for s in got["clicks"]["page-lane-out"]["drawn"]["rows"].values() for t in s.get("tasks", ())]
+    assert any(t["id"] == t_out and t["state"] == "working" for t in out_tasks)
+    old_tasks = [t for s in got["clicks"]["page-lane-old"]["drawn"]["rows"].values() for t in s.get("tasks", ())]
+    assert any(t["id"] == t_old and t["state"] == "working" for t in old_tasks)
+    assert any(b.get("text") == "Done." for b in got["clicks"][p_closed]["drawn"]["doc"]["blocks"])
+    assert got["decFetched"]["open"] is True and got["decAfterAct"]["answer"] == "Yes" and not got["receiptLeft"]
+    refetched_tasks = [t for s in got["outRefetched"]["drawn"]["rows"].values() for t in s.get("tasks", ())]
+    assert any(t["id"] == t_out and t["state"] == "stopped" for t in refetched_tasks)
+    assert "/api/item/page-lane-out" in got["apiUrls"] and f"/api/item/{dec_old}" in got["apiUrls"]
 
 
 def test_tasks_slice_omits_duplicate_keys_and_run_keeps_brief_without_task() -> None:

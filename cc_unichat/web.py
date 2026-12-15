@@ -257,23 +257,20 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     live_asked, all_tasks = {a.id for a in live_asks}, list(state.of(Task))
     works = {t.ask for t in all_tasks if t.ask in live_asked and t.needs.get("node") == "work"}
     homes, drive_rows = drives(state, live_asks, works, all_posts)
-    lane_drives = {
-        lid: next((r["id"] for r in drive_rows if r["id"] in {homes[a.id] for a in xs}), "")
-        for lid, xs in pages.grouped((a for a in live_asks if homes[a.id]), lambda a: a.lane).items()
-    }
-
-    def home_of(target: str) -> str | None:
-        bare = target.removeprefix("page-")
-        if aid := spend.ask_of(state, target) or spend.ask_of(state, bare):
-            return drive_of(state, works, state.subjects.get(aid))
-        if isinstance(ln := state.subjects.get(getattr(state.subjects.get(target), "about", None) or bare), Lane):
-            return lane_drives.get(ln.id, "")
-        return "" if target in state.subjects or bare in state.subjects else None
-
+    bare = about.removeprefix("page-") if about else ""
     if drive == "" or (drive and isinstance(state.subjects.get(drive), Ask)):
         selected = drive
+    elif about and (aid := spend.ask_of(state, about) or spend.ask_of(state, bare)):
+        selected = drive_of(state, works, state.subjects.get(aid))
+    elif about and isinstance(
+        ln := state.subjects.get(getattr(state.subjects.get(about), "about", None) or bare), Lane
+    ):
+        on_lane = {homes[a.id] for a in live_asks if a.lane == ln.id and homes[a.id]}
+        selected = next((r["id"] for r in drive_rows if r["id"] in on_lane), "")
+    elif about and (about in state.subjects or bare in state.subjects):
+        selected = ""
     else:
-        selected = d if about and (d := home_of(about)) is not None else drive_rows[0]["id"]
+        selected = drive_rows[0]["id"]
     held, asks = holders(state), [a for a in live_asks if homes[a.id] == selected]
     asked = {a.id for a in asks}
 
@@ -409,7 +406,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
     out["repos"] = sorted({c.repo for c in state.of(Change)})
     out["decisions"] = {d.id: decision_row(state, d, at, all_posts) for d in decisions}
-    out |= {"cost": cost, "listed": [p | {"drive": home_of(p["id"])} for p in pages.listed(state, at, all_posts)]}
+    out |= {"cost": cost, "listed": pages.listed(state, at, all_posts)}
     out["zone"] = zone
     pre = (runs_by, sums, made_by, all_posts)
     out["pages"] = {pages.COST: cost_page} | {p.id: pages.view(state, p.id, at, pre) for p in shown_pages}

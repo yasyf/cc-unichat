@@ -974,6 +974,11 @@ async function fetchItem(id) {
       else if (row.kind === 'page') humanizePageRows(row);
       fetchedItems.set(id, row);
       if (row.id && row.id !== id) fetchedItems.set(row.id, row);
+      if (row.kind === 'decision') {
+        const rid = row.id ?? id;
+        const receipt = receipts.get(rid);
+        if (receipt && !receipt.pending && !receipt.error && receipt.before !== JSON.stringify(row)) receipts.delete(rid);
+      }
       if (row.kind === 'ask' && route.page === 'item' && (route.id === id || route.id === row.id)) {
         for (const tid of row.tasks ?? []) if (!taskOf(tid)) fetchItem(tid);
       }
@@ -2764,6 +2769,7 @@ function renderPage() {
       html = `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${decId ? thread(decId, title) : ''}</div>`;
     } else if (fetchedItems.get(route.id) !== false) {
       fetchItem(route.id);
+      if (route.id.startsWith('page-dec-') && !decisionOf(route.id.slice(5)) && fetchedItems.get(route.id.slice(5)) !== false) fetchItem(route.id.slice(5));
       title = route.id; eyebrow = 'Page'; subtitle = '';
       html = '<div class="empty-state"><h2>Loading…</h2></div>';
     } else {
@@ -2971,7 +2977,7 @@ async function act(action, value, { receiptId, label = '', answer = false, head,
   const id = receiptId ?? action;
   const prior = receipts.get(id);
   if (prior?.pending) return false;
-  const receipt = { label, pending: true, before: JSON.stringify(view?.decisions[id] ?? null) };
+  const receipt = { label, pending: true, before: JSON.stringify(decisionOf(id) ?? null) };
   receipts.set(id, receipt);
   if (answer) lastAnswer = { id, label: label || 'Answer sent' };
   render();
@@ -2980,6 +2986,11 @@ async function act(action, value, { receiptId, label = '', answer = false, head,
     const response = await fetch('/act', { method: 'POST', headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content }, body: JSON.stringify(body) });
     if (response.status !== 200) throw new Error((await response.json()).error);
     receipt.pending = false;
+    if (!(id in (view?.decisions ?? {})) && (fetchedItems.has(id) || fetchedItems.has(`page-${id}`))) {
+      fetchedItems.delete(id);
+      fetchedItems.delete(`page-${id}`);
+    }
+    if (route.page === 'page' && route.id && !(route.id in (view?.pages ?? {}))) fetchedItems.delete(route.id);
     render();
     return true;
   } catch (error) {
@@ -3097,9 +3108,13 @@ window.addEventListener('hashchange', () => {
   if (route.params.has('drive')) {
     if (route.params.get('drive') !== streamDrive) return connectStream(route.params.get('drive'), routeAbout());
   } else if (route.id && view && !inView(route.page, route.id)) {
-    return connectStream(route.page === 'page' ? listedPage(route.id)?.drive ?? null : null, route.id);
+    return connectStream(null, route.id);
   } else {
     syncDriveHash(streamDrive);
+  }
+  if (route.page === 'page' && route.id && view && !(route.id in view.pages)) {
+    fetchedItems.delete(route.id);
+    if (route.id.startsWith('page-dec-')) fetchedItems.delete(route.id.slice(5));
   }
   render();
   window.scrollTo(0, scrolls.get(lastHash) ?? 0);
@@ -3330,11 +3345,9 @@ async function earlier() {
 let stream = null;
 let streamDrive = null;
 const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes(route.page) ? route.id || '' : '');
-const listedPage = (id) => view?.listed?.find((p) => p.id === id);
 
 function inView(page, id) {
   if (page === 'queue') return view.queue.some((q) => q.id === id);
-  if (page === 'page') return id === 'cost' || (view.drive === streamDrive && id in view.pages) || listedPage(id)?.drive === streamDrive;
   if (page === 'item') return Boolean(view.asks[id] || view.tasks[id] || view.changes[id] || view.decisions[id] || view.pages[id] || view.citations?.[id] || view.runs.some((r) => r.id === id));
   return true;
 }
