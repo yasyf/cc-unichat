@@ -23,18 +23,17 @@ function plainLabel(text) {
     .trim();
 }
 const money = (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n ?? 0);
-const withDrive = (href, drive = view?.drive, force = false) => {
-  if (drive == null || !href.startsWith('#/')) return href;
+const withDrive = (href, drive) => {
   const [path, query = ''] = href.slice(1).split('?');
   const params = new URLSearchParams(query);
-  if (force || !params.has('drive')) params.set('drive', drive);
+  params.set('drive', drive);
   return `#${path}?${params}`;
 };
-const itemHref = (id) => withDrive(`#/item/${encodeURIComponent(id)}`);
-const laneHref = (id) => withDrive(`#/lane/${encodeURIComponent(id)}`);
-const lanePageHref = (id) => (id && view?.pages?.[`page-${id}`] ? withDrive(`#/page/${encodeURIComponent(`page-${id}`)}`) : laneHref(id));
-const priorityHref = (id) => withDrive(`#/priority/${encodeURIComponent(id)}`);
-const projectHref = (key) => withDrive(`#/project/${encodeURIComponent(key ?? '')}`);
+const itemHref = (id) => `#/item/${encodeURIComponent(id)}`;
+const laneHref = (id) => `#/lane/${encodeURIComponent(id)}`;
+const lanePageHref = (id) => (id && view?.pages?.[`page-${id}`] ? `#/page/${encodeURIComponent(`page-${id}`)}` : laneHref(id));
+const priorityHref = (id) => `#/priority/${encodeURIComponent(id)}`;
+const projectHref = (key) => `#/project/${encodeURIComponent(key ?? '')}`;
 const entries = (value) => Object.entries(value ?? {});
 const zone = () => view?.zone;
 const zoneLabel = () => zone() ?? 'local';
@@ -449,11 +448,8 @@ function relative(at) {
 }
 
 function safeHref(target) {
-  const mapped = view?.links?.[target];
-  const raw = mapped ?? target;
-  if (typeof raw !== 'string') return null;
-  const href = mapped == null && raw.startsWith('#/') && !/^#\/queue\/[^?]/.test(raw) ? withDrive(raw) : raw;
-  if (href === location.hash) return null;
+  const href = view?.links?.[target] ?? target;
+  if (typeof href !== 'string' || href === location.hash) return null;
   if (href.startsWith('#/')) return href;
   try {
     const url = new URL(href);
@@ -1322,9 +1318,9 @@ function focused() {
 
 function focusHref(id) {
   const params = new URLSearchParams(route.params);
-  if (route.page === 'queue') return withDrive(`#/queue/${encodeURIComponent(id)}${params.size ? `?${params}` : ''}`);
+  if (route.page === 'queue') return `#/queue/${encodeURIComponent(id)}${params.size ? `?${params}` : ''}`;
   params.set('focus', id);
-  return withDrive(`#/${route.page}/${encodeURIComponent(route.id)}?${params}`);
+  return `#/${route.page}/${encodeURIComponent(route.id)}?${params}`;
 }
 
 function queueHref(updates = {}) {
@@ -1332,7 +1328,7 @@ function queueHref(updates = {}) {
   params.delete('focus');
   for (const [key, value] of entries(updates)) value == null || value === '' || (key === 'show' && value === 'all') ? params.delete(key) : params.set(key, value);
   const base = ['project', 'priority', 'lane'].includes(route.page) ? `#/${route.page}/${encodeURIComponent(route.id)}` : '#/queue';
-  return withDrive(base + (params.size ? `?${params}` : ''));
+  return base + (params.size ? `?${params}` : '');
 }
 
 function pageGroupName(p) {
@@ -1412,12 +1408,12 @@ function setConnection(html) {
 }
 
 function driveSwitcherHTML() {
-  if (view.drives.length < 2) return '';
+  if (view.drives.length < 2 && !view.drive) return '';
   const base = ['queue', 'now', 'agents', 'history'].includes(route.page) ? `#/${route.page}` : '#/now';
   return `<section aria-label="Drives"><h2 class="nav-label">Drives</h2>${view.drives.map((d) => {
     const active = d.id === view.drive;
     const label = d.id ? headingCase(d.title) : d.title;
-    const badge = d.waiting ? `<span class="nav-count">${d.waiting}</span>` : '';
+    const badge = d.waiting ? `<small class="nav-count">${d.waiting}</small>` : '';
     return `<a href="${esc(withDrive(base, d.id))}" class="collection-link drive-link ${active ? 'selected' : ''}"${active ? ' aria-current="true"' : ''} title="${esc(label)}"><span class="project-symbol" aria-hidden="true"></span><span>${esc(label)}</span>${badge}</a>`;
   }).join('')}</section>`;
 }
@@ -2469,7 +2465,7 @@ function historyHref(day, hour) {
   const params = new URLSearchParams();
   if (day) params.set('day', day);
   if (hour != null) params.set('hour', hour);
-  return withDrive(`#/history${params.size ? `?${params}` : ''}`);
+  return `#/history${params.size ? `?${params}` : ''}`;
 }
 
 function historyRangeLabel() {
@@ -3094,14 +3090,9 @@ window.addEventListener('hashchange', () => {
   mapSelected = null;
   historyLimit = 60;
   if (route.params.has('drive')) {
-    const nextDrive = route.params.get('drive');
-    if (nextDrive !== streamDrive) {
-      connectStream(nextDrive, routeAbout());
-      return;
-    }
-  } else if (route.page === 'queue' && route.id && view && !view.queue.some((q) => q.id === route.id)) {
-    connectStream(null, route.id);
-    return;
+    if (route.params.get('drive') !== streamDrive) return connectStream(route.params.get('drive'), routeAbout());
+  } else if (route.id && view && !inView(route.page, route.id)) {
+    return connectStream(null, route.id);
   } else {
     syncDriveHash(streamDrive);
   }
@@ -3247,7 +3238,7 @@ document.addEventListener('keydown', (event) => {
   if (goKey && Date.now() - goKey < 1500) {
     goKey = 0;
     const page = { q: 'queue', n: 'now', a: 'agents', h: 'history' }[event.key];
-    if (page) { event.preventDefault(); location.hash = withDrive(`#/${page}`); return; }
+    if (page) { event.preventDefault(); location.hash = `#/${page}`; return; }
   }
   if (event.key === 'g') { goKey = Date.now(); return; }
   if (!view) return;
@@ -3335,9 +3326,16 @@ let stream = null;
 let streamDrive = null;
 const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes(route.page) ? route.id || '' : '');
 
+function inView(page, id) {
+  if (page === 'queue') return view.queue.some((q) => q.id === id);
+  if (page === 'page') return id in view.pages;
+  if (page === 'item') return Boolean(view.asks[id] || view.tasks[id] || view.changes[id] || view.decisions[id] || view.pages[id] || view.citations?.[id] || view.runs.some((r) => r.id === id));
+  return true;
+}
+
 function syncDriveHash(drive) {
   if (drive == null || route.params.get('drive') === drive) return;
-  history.replaceState(null, '', lastHash = withDrive(location.hash || '#/queue', drive, true));
+  history.replaceState(null, '', lastHash = withDrive(location.hash || '#/queue', drive));
   route = readRoute();
 }
 
@@ -3347,16 +3345,10 @@ function connectStream(drive = route.params.has('drive') ? route.params.get('dri
   const qs = new URLSearchParams();
   if (drive !== null) qs.set('drive', drive);
   if (about) qs.set('about', about);
-  const next = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
-  stream = next;
-  next.addEventListener('open', () => { if (stream === next) setConnection('<span class="connection-dot connected"></span>Connected'); });
-  next.addEventListener('error', () => {
-    if (stream !== next) return;
-    setConnection('<span class="connection-dot reconnecting"></span>Reconnecting');
-    if (streamDrive != null && !qs.has('drive')) connectStream(streamDrive, routeAbout());
-  });
-  next.addEventListener('message', (event) => {
-    if (stream !== next) return;
+  stream = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
+  stream.addEventListener('open', () => { setConnection('<span class="connection-dot connected"></span>Connected'); });
+  stream.addEventListener('error', () => { setConnection('<span class="connection-dot reconnecting"></span>Reconnecting'); });
+  stream.addEventListener('message', (event) => {
     const message = JSON.parse(event.data);
     view = applyView('history' in message ? null : view, message.view);
     streamDrive = view.drive;
@@ -3384,9 +3376,7 @@ function connectStream(drive = route.params.has('drive') ? route.params.get('dri
   });
 }
 
-if (!location.hash || location.hash === '#main') history.replaceState(null, '', '#/queue');
-route = readRoute();
-lastHash = location.hash;
+if (!location.hash || location.hash === '#main') { history.replaceState(null, '', '#/queue'); route = readRoute(); }
 connectStream();
 let resizeSeq = 0;
 let readyDeadline = 0;
