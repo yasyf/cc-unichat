@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from cc_unichat import judge, run
-from cc_unichat.hosts import LOCAL, META, local, queued
+from cc_unichat.hosts import JOB, LOCAL, META, local, queued
 from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task, until
 from cc_unichat.spend import (
     BUDGET,
@@ -24,6 +24,7 @@ from cc_unichat.spend import (
     lane_of,
     live,
     model_of,
+    stopped,
     summary,
     today,
 )
@@ -1652,3 +1653,42 @@ def test_gate_mixed_pass_preserves_holds_midpass_releases_and_raises() -> None:
     assert "$1.00" in raises["ask-2"].doc["blocks"][0]["happened"]
     assert "$0.20" in raises["meta"].doc["blocks"][0]["happened"]
     assert not after.defects
+
+
+def test_model_free_drive_check_jobs_bypass_spend_gating_without_exempting_other_jobs() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY, caps=10, job_caps=2)
+    story("lane.configured", "lane-a", channel="C1")
+    drive = {
+        "deliverable": "Alpha check",
+        "items": [
+            {
+                "id": "w1",
+                "worker": "builder",
+                "brief": "produce result",
+                "checks": [{"id": "c1", "command": "true"}],
+            },
+            {"id": "j1", "worker": "job", "brief": "work job", "command": "true", "after": ["w1"]},
+            {"id": "v1", "worker": "review", "brief": "review result", "after": ["w1"]},
+        ],
+    }
+    story("drive.started", "lane-a", drive=drive)
+    seq_a = story.state.seq
+    ask_a, t_w1, t_chk = f"ask-{seq_a}", f"task-{seq_a}.w1", f"task-{seq_a}.w1.check.c1"
+    r_w1 = next(r.id for r in story.state.live(Run) if r.about == t_w1)
+
+    eff_chk = story("run.ended", r_w1, outcome="ok", dollars=1.0)
+    assert any(e.kind == "run.start" and e.data["about"] == t_chk for e in eff_chk)
+    r_chk = next(r for r in story.state.live(Run) if r.about == t_chk)
+    assert r_chk.held is None and stopped(story.state, r_chk, story.at) is None
+    assert list(story.state.live(Raise)) == []
+
+    eff_next = story("run.ended", r_chk.id, outcome="ok")
+    assert not [e for e in eff_next if e.kind == "run.start"]
+    story("task", ask_a, brief="standalone job", role=JOB, needs={"command": "true", "host": "box"})
+    t_job = f"task-{story.state.seq}"
+    for tid in (f"task-{seq_a}.j1", f"task-{seq_a}.v1", t_job):
+        held = next(r for r in story.state.live(Run) if r.about == tid)
+        assert held.held is not None and held.wait == until(BUDGET)
+    raises = list(story.state.live(Raise))
+    assert len(raises) == 1 and raises[0].key == ask_a and raises[0].amount == 1.0
