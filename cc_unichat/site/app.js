@@ -470,7 +470,7 @@ function applyView(current, patch) {
     } else if (key === 'listed' || key === 'drives') {
       for (const p of val) if (p.title && !p.id?.startsWith('page-dec-')) p.title = plainLabel(p.title);
     }
-    next[key] = val;
+    next[key] = key === 'drive_title' && val ? plainLabel(val) : val;
   }
   return next;
 }
@@ -1834,7 +1834,7 @@ function driveSwitcherHTML(drives = view.drives, activeDrive = view.drive) {
   const cur = activeDrive == null ? null : drives.find((d) => d.id === activeDrive);
   const current = activeDrive == null
     ? 'Loading…'
-    : cur ? (cur.id ? headingCase(cur.title) : cur.title) : headingCase(view?.asks?.[activeDrive]?.title || activeDrive || 'Outside drives');
+    : cur ? (cur.id ? headingCase(cur.title) : cur.title) : headingCase((activeDrive === view?.drive && view.drive_title) || view?.asks?.[activeDrive]?.title || activeDrive || 'Outside drives');
   const options = drives.map((d) => {
     const active = activeDrive != null && d.id === activeDrive;
     const label = d.id ? headingCase(d.title) : d.title;
@@ -3176,7 +3176,8 @@ function renderPage() {
   if (route.page === 'queue') {
     const n = filteredQueue().length;
     const cur = (view.drives.length > 1 || view.drive) && view.drives.find((d) => d.id === view.drive);
-    title = cur ? (cur.id ? headingCase(cur.title) : cur.title) : 'Your queue';
+    const label = cur ? cur.title : view.drive && view.drive_title;
+    title = label ? (view.drive ? headingCase(label) : label) : 'Your queue';
     eyebrow = 'Queue'; subtitle = n ? `${n} ${n === 1 ? 'item needs' : 'items need'} your call` : '';
     html = queueHTML();
   } else if (['project', 'lane', 'priority'].includes(route.page)) {
