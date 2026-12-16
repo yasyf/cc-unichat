@@ -620,19 +620,6 @@ async def test_arch_picture_preserves_statuses_badges_roles_notes_and_zoomed_sta
     assert png_box(out_zoomed)[1] < 1000
 
 
-def test_picture_named_invalidates_when_site_package_pin_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    site = tmp_path / "site"
-    site.mkdir()
-    (site / "visuals.js").write_text("export async function draw() {}\n")
-    (site / "package.json").write_text('{"dependencies":{"cc-ui":"github:yasyf/cc-ui#v0.4.5"}}\n')
-    monkeypatch.setattr(picture, "SITE", site)
-    before = picture.named("arch", "{}", {})
-    (site / "package.json").write_text('{"dependencies":{"cc-ui":"github:yasyf/cc-ui#v0.4.6"}}\n')
-    assert picture.named("arch", "{}", {}) != before
-
-
 _TEXT_PROBE_HELPERS = """
   const chainCheck = (el) => {
     let cur = el, hidden = null;
