@@ -423,11 +423,7 @@ def holders(state: State) -> dict[str, set[str]]:
 
 
 def blocking(held: Mapping[str, set[str]], id: str) -> set[str]:
-    seen, todo = set(), [id]
-    while todo:
-        todo.extend(fresh := held.get(todo.pop(), set()) - seen)
-        seen |= fresh
-    return seen
+    return hosts.reachable(held.get(id, ()), lambda u: held.get(u, ()))
 
 
 def rank(state: State, ask: Ask | None) -> int:
