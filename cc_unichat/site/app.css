@@ -256,7 +256,7 @@ h1:focus { outline: none; }
 .subtle-button:hover { border-color: #bdcdb6; }
 .text-button { padding: 0; color: var(--accent); font-size: 11px; }
 .answered { margin: 12px 0; color: var(--muted); font-size: 11px; }
-.answered button { margin-left: 7px; }
+.answered button, .item-receipt button { margin-left: 7px; }
 .empty-state { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 90px 24px; min-height: 370px; text-align: center; }
 .empty-state h2 { font-size: 23px; font-weight: 500; letter-spacing: -.6px; }
 .empty-state p { max-width: 370px; color: var(--muted); font-size: 12px; }
@@ -521,7 +521,7 @@ noscript { display: block; padding: 30px; text-align: center; }
   #visual-expanded svg { max-width: none; }
 }
 @media (pointer: coarse) {
-  #key-hints, .ask-details kbd, .choice kbd, .rail-step kbd, .composer-bottom > span, .answered kbd, .quiet-receipt kbd { display: none; }
+  #key-hints, .ask-details kbd, .choice kbd, .rail-step kbd, .composer-bottom > span, .answered kbd, .item-receipt kbd, .quiet-receipt kbd { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
