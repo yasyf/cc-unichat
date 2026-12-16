@@ -2528,14 +2528,13 @@ async def test_dashboard_queue_renders_without_delayed_grammar_and_code_still_hi
       document.documentElement.dataset.probe = JSON.stringify({ q, code });
     })()"""
 
-    async with await asyncio.start_server(gated_handle, "127.0.0.1", 0) as server:
-        base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
-        try:
-            dom, _ = await picture.capture(
-                f"{base}#/queue", tmp_path / "delayed-grammar", size=(1280, 720), wait=wait_js
-            )
-        finally:
-            grammar_gate.set()
+    server = await asyncio.start_server(gated_handle, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    try:
+        dom, _ = await picture.capture(f"{base}#/queue", tmp_path / "delayed-grammar", size=(1280, 720), wait=wait_js)
+    finally:
+        grammar_gate.set()
+        server.close()
 
     match = re.search(r'data-probe="([^"]*)"', dom)
     assert match is not None
