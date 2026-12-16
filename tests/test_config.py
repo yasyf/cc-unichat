@@ -955,7 +955,6 @@ DESKTOP_SIDEBAR_SCROLL_PROBE = _scroll_probe(
     1500,
     """
   Object.assign(out, {
-    brand: info(document.querySelector(".brand")),
     newAsk: info(document.querySelector(".new-ask")),
     notifications: info(document.getElementById("notifications")),
     navLinks: [...document.querySelectorAll("#navigation .nav-link")].map(info),
@@ -1479,7 +1478,6 @@ async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_n
     assert sb["scrollY"] >= 1450, f"expected desktop scroll >= 1450px, got {sb}"
     for key in (
         "sidebar",
-        "brand",
         "nav",
         "newAsk",
         "notifications",
@@ -2207,8 +2205,6 @@ async def test_dashboard_actual_print_media_and_pdf_suppress_nav_and_preserve_sc
     probe = _ChromeProbe(monkeypatch)
     forbidden_pdf = (
         "Skip to content",
-        "unichat",
-        "Owner’s workspace",
         "New ask",
         "Notifications",
         "Connected",

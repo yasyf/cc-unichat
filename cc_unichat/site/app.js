@@ -1320,7 +1320,7 @@ function projectFor(value) {
 }
 
 function filteredQueue(show = route.params.get('show') ?? 'all') {
-  const project = route.page === 'project' ? route.id : route.params.get('project');
+  const project = route.page === 'project' ? route.id : null;
   const priority = route.page === 'priority' ? route.id : route.params.get('priority');
   const lane = route.page === 'lane' ? route.id : null;
   return view.queue.filter((q) => (show === 'all' || q.kind === (show === 'changes' ? 'change' : 'decision')) && (project == null || q.project === (projectFor(project)?.name ?? project)) && (!priority || q.priorities.includes(priority) || q.lane === priority) && (!lane || q.lane === lane));
@@ -1351,15 +1351,6 @@ function queueHref(updates = {}) {
   return base + (params.size ? `?${params}` : '');
 }
 
-function pageGroupName(p) {
-  if (!p.lane) return 'Other';
-  const proj = view.projects.find((pr) => pr.lanes.some((l) => l.id === p.lane));
-  if (proj) return proj.name;
-  const lane = view.lanes.find((l) => l.id === p.lane);
-  const name = lane?.title || lane?.name;
-  return name ? headingCase(name) : p.lane;
-}
-
 function sidebarPagesHTML() {
   const pageLink = (p) => {
     const label = pageLabel(p);
@@ -1375,35 +1366,17 @@ function sidebarPagesHTML() {
     const sub = withdrawnDetail(p.closed, p.closed_at);
     return link(`#/page/${encodeURIComponent(p.id)}`, `<span class="nav-answered-title">${esc(label)}</span>${sub ? `<small class="nav-answered-pick">${esc(sub)}</small>` : ''}`, `collection-link answered-link ${route.page === 'page' && route.id === p.id ? 'selected' : ''}`, sub ? `${label} — ${sub}` : label);
   };
-  const groupByProject = (list, keyPrefix, renderItem, { foldHeadingPage = false } = {}) => {
-    const groups = new Map();
-    for (const p of list) {
-      const name = pageGroupName(p);
-      if (!groups.has(name)) groups.set(name, []);
-      groups.get(name).push(p);
-    }
-    return [...groups.entries()].map(([name, items]) => {
-      const headingPage = foldHeadingPage
-        ? items.find((p) => (p.id === `page-${p.lane}` || p.about === p.lane) && plainLabel(pageLabel(p)) === plainLabel(name))
-        : null;
-      const rows = headingPage ? items.filter((p) => p !== headingPage) : items;
-      const head = headingPage
-        ? link(`#/page/${encodeURIComponent(headingPage.id)}`, esc(name), `nav-page-group-label nav-page-group-link ${route.page === 'page' && route.id === headingPage.id ? 'selected' : ''}`, name)
-        : `<div class="nav-page-group-label">${esc(name)}</div>`;
-      return `<div class="nav-page-group" data-key="${keyPrefix}-${esc(name)}">${head}${rows.map(renderItem).join('')}</div>`;
-    }).join('');
-  };
   const active = view.listed.filter((p) => p.open || (!p.answer && !p.closed)).sort((a, b) => Number(Boolean(b.open)) - Number(Boolean(a.open)));
   const answered = view.listed.filter((p) => !p.open && (p.answer || p.closed));
   const replied = answered.filter((p) => p.answer);
   const withdrawn = answered.filter((p) => !p.answer && p.closed);
-  const grouped = groupByProject(active, 'pg', pageLink, { foldHeadingPage: true });
+  const activeHTML = active.map(pageLink).join('');
   const withdrawnHTML = withdrawn.length
     ? `<details class="nav-withdrawn" data-key="nav-withdrawn"><summary>${withdrawn.length} withdrawn</summary>${withdrawn.map(withdrawnLink).join('')}</details>`
     : '';
-  const folded = answered.length ? `<details class="nav-answered" data-key="nav-answered"><summary>Answered <span>${answered.length}</span></summary>${groupByProject(replied, 'apg', answeredLink)}${withdrawnHTML}</details>` : '';
+  const folded = answered.length ? `<details class="nav-answered" data-key="nav-answered"><summary>Answered <span>${answered.length}</span></summary>${replied.map(answeredLink).join('')}${withdrawnHTML}</details>` : '';
   const costLink = view.pages?.cost ? pageLink(view.pages.cost) : '';
-  return costLink || grouped || folded ? `<section><h2 class="nav-label">Pages</h2>${costLink}${grouped}${folded}</section>` : '';
+  return costLink || activeHTML || folded ? `<section><h2 class="nav-label">Pages</h2>${costLink}${activeHTML}${folded}</section>` : '';
 }
 
 function initMobileSheet() {
@@ -1412,7 +1385,7 @@ function initMobileSheet() {
   button.type = 'button';
   button.className = 'mobile-menu-btn';
   button.dataset.command = 'menu';
-  button.setAttribute('aria-label', 'Pages, projects, and new ask');
+  button.setAttribute('aria-label', 'Pages and new ask');
   button.innerHTML = icon('menu');
   $('.sidebar').appendChild(button);
   const dialog = document.createElement('dialog');
@@ -1444,7 +1417,7 @@ function driveSwitcherHTML() {
 function renderChrome() {
   patch('#navigation', view.nav.map((nav) => link(nav.href, `${icon(nav.id)}<span>${esc(nav.label)}</span>${nav.id === 'queue' && view.queue.length ? `<span class="nav-count">${view.queue.length}</span>` : ''}`, `nav-link ${route.page === nav.id ? 'active' : ''}`)).join(''));
   for (const a of $('#navigation').querySelectorAll('a')) if (a.classList.contains('active')) a.setAttribute('aria-current', 'page');
-  const collectionsHTML = `${driveSwitcherHTML()}${view.priorities.length ? `<section><h2 class="nav-label">Priorities</h2>${view.priorities.map((p) => { const name = headingCase(p.name); return link(priorityHref(p.id), `<span class="priority-symbol" aria-hidden="true">${p.rank === 0 ? '!' : '↗'}</span><span>${esc(name)}</span>`, `collection-link priority-link ${route.page === 'priority' && route.id === p.id ? 'selected' : ''}`, name); }).join('')}</section>` : ''}${view.projects.length ? `<section><h2 class="nav-label">Projects</h2>${view.projects.map((p) => link(projectHref(p.key), `<span class="project-symbol" aria-hidden="true"></span><span>${esc(p.name)}</span>`, `collection-link ${route.page === 'project' && route.id === p.key ? 'selected' : ''}`, p.name)).join('')}</section>` : ''}${sidebarPagesHTML()}`;
+  const collectionsHTML = `${driveSwitcherHTML()}${view.priorities.length ? `<section><h2 class="nav-label">Priorities</h2>${view.priorities.map((p) => { const name = headingCase(p.name); return link(priorityHref(p.id), `<span class="priority-symbol" aria-hidden="true">${p.rank === 0 ? '!' : '↗'}</span><span>${esc(name)}</span>`, `collection-link priority-link ${route.page === 'priority' && route.id === p.id ? 'selected' : ''}`, name); }).join('')}</section>` : ''}${sidebarPagesHTML()}`;
   patch('#collections', collectionsHTML);
   patch('#mobile-collections', collectionsHTML);
   const band = view.band;
@@ -1465,7 +1438,7 @@ function isQueuePage() {
 
 function filters() {
   const show = route.params.get('show') ?? 'all';
-  return `<div class="queue-filters"><nav class="segmented" aria-label="Queue filter">${[['all', 'All'], ['changes', 'PRs'], ['decisions', 'Decisions']].map(([id, label]) => `<a href="${esc(queueHref({ show: id }))}" class="${id === show ? 'selected' : ''}"${id === show ? ' aria-current="page"' : ''}>${label}<span class="tab-count">${filteredQueue(id).length}</span></a>`).join('')}</nav>${route.page === 'queue' ? `<div class="scope-filters"><label class="select-wrap"><span class="sr-only">Project</span><select data-filter="project"><option value="">All projects</option>${view.projects.map((p) => `<option value="${esc(p.key)}"${route.params.get('project') === String(p.key) ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>${view.priorities.length ? `<label class="select-wrap"><span class="sr-only">Priority</span><select data-filter="priority"><option value="">All priorities</option>${view.priorities.map((p) => `<option value="${esc(p.id)}"${route.params.get('priority') === p.id ? ' selected' : ''}>${esc(headingCase(p.name))}</option>`).join('')}</select></label>` : ''}</div>` : ''}</div>`;
+  return `<div class="queue-filters"><nav class="segmented" aria-label="Queue filter">${[['all', 'All'], ['changes', 'PRs'], ['decisions', 'Decisions']].map(([id, label]) => `<a href="${esc(queueHref({ show: id }))}" class="${id === show ? 'selected' : ''}"${id === show ? ' aria-current="page"' : ''}>${label}<span class="tab-count">${filteredQueue(id).length}</span></a>`).join('')}</nav>${route.page === 'queue' && view.priorities.length ? `<div class="scope-filters"><label class="select-wrap"><span class="sr-only">Priority</span><select data-filter="priority"><option value="">All priorities</option>${view.priorities.map((p) => `<option value="${esc(p.id)}"${route.params.get('priority') === p.id ? ' selected' : ''}>${esc(headingCase(p.name))}</option>`).join('')}</select></label></div>` : ''}</div>`;
 }
 
 function checks(change, id) {
@@ -1537,12 +1510,10 @@ function activeQueueAsks() {
   if (route.page !== 'queue') return [];
   const show = route.params.get('show') ?? 'all';
   if (show === 'decisions') return [];
-  const project = route.params.get('project');
   const priority = route.params.get('priority');
   return entries(view.asks)
     .filter(([, a]) => !a.about && a.has_work
       && (show !== 'changes' || a.changes.some((cid) => view.changes[cid]))
-      && (project == null || a.project === (projectFor(project)?.name ?? project))
       && (!priority || a.priorities.includes(priority) || a.lane === priority))
     .sort(([a], [b]) => Number(b.replace(/\D+/g, '')) - Number(a.replace(/\D+/g, '')));
 }
@@ -2816,7 +2787,7 @@ function renderPage() {
     html = '<div class="empty-state"><a href="#/queue">Back to your queue →</a></div>';
   }
   const hasMap = (route.page === 'agents' && shouldShowMap('agents')) || (route.page === 'now' && shouldShowMap('now'));
-  document.title = `${route.page === 'item' ? title : title || eyebrow} · Unichat`;
+  document.title = route.page === 'item' ? title : title || eyebrow;
   $('.workspace').classList.toggle('priority-page', route.page === 'priority');
   $('.workspace').classList.toggle('canvas-page', hasMap);
   patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1"${titleTip ? ` title="${esc(titleTip)}"` : ''}>${esc(title || 'Workstream')}</h1>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>${route.page === 'item' ? '<a class="subtle-button" href="#/queue">← Queue</a>' : route.page === 'agents' && shouldShowMap('agents') ? `<button class="subtle-button" data-command="motion" aria-pressed="${document.documentElement.classList.contains('motion-paused')}">${document.documentElement.classList.contains('motion-paused') ? 'Resume motion' : 'Pause motion'}</button>` : ''}`);

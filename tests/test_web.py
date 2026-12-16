@@ -1211,7 +1211,7 @@ def active_queue_asks(views: dict[str, dict]) -> dict[str, list[str]]:
             "const entries = (value) => Object.entries(value ?? {});",
             "const route = { page: 'queue', id: '', params: new URLSearchParams() };",
             "let view;",
-            *(fn(name) for name in ("projectFor", "activeQueueAsks")),
+            fn("activeQueueAsks"),
             "const cases = JSON.parse(await Bun.stdin.text());",
             "const out = Object.fromEntries(Object.entries(cases).map(([k, v]) => {",
             "  view = v;",
@@ -4320,7 +4320,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
     assert (
         '<h1 tabindex="-1" title="ci: weekly macOS legs on demand + monthly">Weekly macOS legs on demand + monthly</h1>'
     ) in got["prItemHeading"]
-    assert got["prItemDocTitle"] == "Weekly macOS legs on demand + monthly · Unichat"
+    assert got["prItemDocTitle"] == "Weekly macOS legs on demand + monthly"
     assert (
         '<a href="https://github.com/yasyf/daemonkit/pull/76" class="subtle-button" '
         'target="_blank" rel="noopener noreferrer">View on GitHub ↗</a>'
@@ -5013,7 +5013,6 @@ def test_site_decision_labels_reuse_server_fields_and_preserve_older_inputs() ->
                     "pageCardTitle",
                     "pageLabel",
                     "renderHostedCard",
-                    "pageGroupName",
                     "sidebarPagesHTML",
                     "actionReceipt",
                     "choices",
@@ -5217,14 +5216,15 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
             "  hidden: false, open: false, close() {} });",
             "const icon = () => '', sidebarPagesHTML = () => '', isQueuePage = () => false, hideCitation = () => {};",
             "const filteredQueue = () => [], currentActionItem = () => null, renderReceipt = () => {};",
-            "const queueHTML = () => '', filters = () => '', renderDocs = () => {}, renderCcPages = () => {};",
+            "const queueHTML = () => '', renderDocs = () => {}, renderCcPages = () => {};",
             "const renderMap = () => {}, renderContext = () => {};",
             "const render = () => {}, reviewOpenItem = () => {};",
             "class EventSource { constructor(u) { urls.push(u); } addEventListener() {} close() {} }",
             "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
             "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
             "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
-            *(fn(n) for n in ("readRoute", "safeHref", "link", "driveSwitcherHTML", "renderChrome", "renderPage")),
+            *(fn(n) for n in ("readRoute", "safeHref", "link", "queueHref", "filters", "driveSwitcherHTML")),
+            *(fn(n) for n in ("renderChrome", "renderPage")),
             "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
             f"window.addEventListener('hashchange'{hash_fn}",
             f"streamDrive = {json.dumps(d_new)}; renderChrome();",
@@ -5234,9 +5234,11 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
             "const switcherOpen = switcher.open;",
             f"route = {{ page: 'queue', id: '', params: new URLSearchParams('drive={d_new}') }}; renderPage();",
             "const qHead = patched['#page-heading'], band = patched['#attention-band'], col = patched['#collections'];",
+            "const qTools = patched['#page-tools'], qTitle = document.title;",
             "view = outside; streamDrive = ''; renderChrome(); renderPage();",
             "const outHead = patched['#page-heading'], outBand = patched['#attention-band'];",
-            "const out = { band, outBand, col, qHead, outHead, kept, urls, switcherOpen };",
+            "const out = { band, outBand, col, qHead, outHead, qTools, outTools: patched['#page-tools'],",
+            "  qTitle, outTitle: document.title, kept, urls, switcherOpen };",
             "console.log(JSON.stringify(out));",
         ]
     )
@@ -5251,6 +5253,11 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     assert 'href="#/queue?show=changes"' in got["band"] and "<strong>1</strong> PR to approve" in got["band"]
     assert f'href="#/item/{inc_ask}?drive="' in got["band"] and "Payments outage" in got["band"]
     assert ">Speed up dashboard</h1>" in got["qHead"] and ">Outside drives</h1>" in got["outHead"]
+    assert got["qTitle"] == "Speed up dashboard" and got["outTitle"] == "Outside drives"
+    assert ">Projects<" not in got["col"] and "All projects" not in got["qTools"] + got["outTools"]
+    assert "All priorities" in got["outTools"] and "scope-filters" not in got["qTools"]
+    index = (web.SITE / "index.html").read_text()
+    assert 'class="brand"' not in index and "· Unichat" not in index
     assert "Across drives" not in got["outBand"] and "<strong>2</strong> decisions" in got["outBand"]
     assert f'href="#/item/{inc_ask}?drive="' in got["outBand"] and "Payments outage" in got["outBand"]
     assert got["kept"] == f"#/item/{t_new}?drive={d_new}"
@@ -5379,7 +5386,6 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
                     "pageDecisionId",
                     "pageCardTitle",
                     "pageLabel",
-                    "pageGroupName",
                     "sidebarPagesHTML",
                     "driveSwitcherHTML",
                     "renderChrome",
@@ -5439,7 +5445,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
     got = json.loads(stdout.decode())
     assert got["streamsBeforeSwitch"] == []
     assert got["streamUrls"] == ["/stream?drive="]
-    assert "Where the money goes" not in got["sidebar"]
+    assert "Where the money goes" not in got["sidebar"] and "nav-page-group" not in got["sidebar"]
     assert all(pid not in got["sidebar"] for pid in other_pages)
     for pid in targets:
         assert got["clicks"][pid]["hash"] == f"#/page/{pid}?drive={d_new}"
