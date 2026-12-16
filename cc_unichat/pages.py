@@ -706,6 +706,7 @@ def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, An
             "rows": {"b0": rows(state, {"kind": "cost"}, at, {}, {}, {})},
         }
     page, raw, about = state[id], state[id].blocks, state.subjects.get(state[id].about)
+    target = state.subjects.get(id.removeprefix("page-"))
     sub = state.subjects.get(about.ask or "") if isinstance(about, Decision | Change | Task) else about
     out: dict[str, Any] = {"id": id, "title": page_title(state, page), "about": page.about} | (page.head or {})
     if isinstance(sub, Ask):
