@@ -678,6 +678,14 @@ def record_entry(project: str, path: str, content: str) -> dict[str, Any] | None
     return entry
 
 
+async def merged_pr(url: str) -> bool:
+    for delay in (0.0, *FETCH_BACKOFF):
+        await fetch_wait(delay)
+        if (await gh("pr", "view", url, "--json", "state", "--jq", ".state")).strip() == "MERGED":
+            return True
+    return False
+
+
 @executor("context.write")
 async def write(id: str, effect: Effect, state: State) -> Outcome:
     data, repo_name, rel_path, record_id = effect.data, effect.data["repo"], effect.data["path"], effect.data["id"]
@@ -729,9 +737,10 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                 try:
                     await gh("pr", "merge", url, "--rebase", "--auto")
                 except RuntimeError as error:
-                    if "is in clean status" not in str(error):
+                    if "is in clean status" in str(error):
+                        await gh("pr", "merge", url, "--rebase")
+                    elif not await merged_pr(url):
                         raise
-                    await gh("pr", "merge", url, "--rebase")
                 return "context.written", record_id, out | {"pr": url}
             finally:
                 await spawned("git", "-C", str(target.clone), "worktree", "remove", "--force", str(wt))
