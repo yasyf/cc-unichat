@@ -419,6 +419,13 @@ def test_a_pr_card_title_fits_cc_slacks_limit_without_cutting_a_word() -> None:
     assert prcard.titled("  claim  hosts ") == "claim hosts"
 
 
+def test_a_pr_card_keeps_indented_fenced_code_in_show_me() -> None:
+    block = "```yaml\nproviders:\n  boat:\n    ttl: 8h\n    sha: 4f9e2a1c\n```"
+    body = f"## Show me\nConfig for the boat provider (see 4f9e2a1c).\n\n{block}\n\nReady. Tracked in cci #42."
+    drawn = prcard.row({"url": "https://github.com/acme/queue/pull/1", "title": "boat ttl", "body": body})
+    assert drawn["show_me"] == f"Config for the boat provider.\n\n{block}\n\nReady."
+
+
 def test_a_resurfaced_pr_card_says_it_still_waits_until_he_answers() -> None:
     raw = {
         "blocks": [
