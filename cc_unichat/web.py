@@ -762,9 +762,7 @@ class Web:
                 code, out = (403, {"refused": STARTING}) if path == "/ccu" else (503, {"error": STARTING})
                 reply = response(code, json.dumps(out).encode())
             elif method == "GET" and path == "/stream":
-                qs = parse_qs(query, keep_blank_values=True)
-                drive, about = (qs[k][0] if k in qs else None for k in ("drive", "about"))
-                return await self.stream(writer, int(headers.get("last-event-id") or 0), drive, about)
+                return await self.stream(reader, writer, int(headers.get("last-event-id") or 0), query)
             elif method == "GET" and path == "/history":
                 before = int(b) if (b := target.partition("before=")[2].split("&")[0]) else None
                 reply = response(200, json.dumps(self.page(before=before)).encode())
@@ -862,7 +860,9 @@ class Web:
             return 409, response(409, json.dumps({"error": STALE}).encode())
         return 200, response(200, json.dumps({"seq": state.seq}).encode())
 
-    async def stream(self, writer: asyncio.StreamWriter, after: int, drive: str | None, about: str | None) -> None:
+    async def stream(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str) -> None:
+        qs = parse_qs(query, keep_blank_values=True)
+        drive, about = (qs[k][0] if k in qs else None for k in ("drive", "about"))
         woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)
         about = replaced(self.daemon.state, about, self.daemon.log) if about else None
         shown = fingerprints(view := project(self.daemon.state, self.daemon.now(), drive, about))
@@ -874,10 +874,14 @@ class Web:
             + gz.flush(zlib.Z_SYNC_FLUSH)
         )
         self.streams[woke], self.digests[woke], self.drives[woke] = pending, digests, view["drive"]
+        eof = asyncio.create_task(reader.read(1))
+        eof.add_done_callback(lambda _: woke.set())
         try:
             await writer.drain()
             while True:
                 await woke.wait()
+                if eof.done():
+                    return
                 woke.clear()
                 raw = f"id: {pending['seq']}\ndata: {json.dumps(pending, default=sorted)}\n\n".encode()
                 pending.clear()
@@ -885,6 +889,9 @@ class Web:
                 writer.write(gz.compress(raw) + gz.flush(zlib.Z_SYNC_FLUSH))
                 await writer.drain()
         finally:
+            eof.cancel()
+            if eof.done() and not eof.cancelled():
+                eof.exception()
             for d in (self.streams, self.digests, self.drives):
                 d.pop(woke)
 

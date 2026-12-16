@@ -5230,13 +5230,13 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
             "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
             f"window.addEventListener('hashchange'{hash_fn}",
             f"streamDrive = {json.dumps(d_new)}; renderChrome();",
+            f"route = {{ page: 'queue', id: '', params: new URLSearchParams('drive={d_new}') }}; renderPage();",
+            "const qHead = patched['#page-heading'], band = patched['#attention-band'], col = patched['#collections'];",
+            "const qTools = patched['#page-tools'], qTitle = document.title;",
             f"location.hash = '#/item/{t_new}'; onHash(); const kept = location.hash;",
             "switcher.open = true;",
             f"for (const h of {hops}) {{ location.hash = h; onHash(); }}",
             "const switcherOpen = switcher.open;",
-            f"route = {{ page: 'queue', id: '', params: new URLSearchParams('drive={d_new}') }}; renderPage();",
-            "const qHead = patched['#page-heading'], band = patched['#attention-band'], col = patched['#collections'];",
-            "const qTools = patched['#page-tools'], qTitle = document.title;",
             "view = outside; streamDrive = ''; renderChrome(); renderPage();",
             "const outHead = patched['#page-heading'], outBand = patched['#attention-band'];",
             "const out = { band, outBand, col, qHead, outHead, qTools, outTools: patched['#page-tools'],",
@@ -6148,3 +6148,128 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
     ]
     assert settled["receipt"] == "" and "Answered" in settled["answered"] and "Yes" in settled["answered"]
     assert settled["footerUndo"] is True and settled["btns"] == imm["btns"]
+
+
+@pytest.mark.anyio
+async def test_drive_switch_shows_destination_loading_and_retires_old_stream(tmp_path: Path) -> None:
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+
+    def make_drive(src: str, text: str, lane: str) -> str:
+        daemon.submit("owner.said", src, {"text": text})
+        aid = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", aid, {"question": "route", "lane": lane, "channel": None})
+        daemon.submit("task", aid, {"brief": f"Work for {lane}", "needs": {"node": "work"}})
+        return aid
+
+    d1 = make_drive("web/d1", "First drive", "lane-one")
+    d2 = make_drive("web/d2", "Second drive", "lane-two")
+    v1, v2 = web.project(daemon.state, now, drive=d1), web.project(daemon.state, now, drive=d2)
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    r1, w1 = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        w1.write(f"GET /stream?drive={d1} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        first = await frames(r1)
+        assert first["view"]["drive"] == d1 and list(channel.drives.values()) == [d1]
+        w1.close()
+        await w1.wait_closed()
+        for _ in range(50):
+            if not channel.streams:
+                break
+            await asyncio.sleep(0.01)
+        assert not channel.streams and not channel.digests and not channel.drives
+    finally:
+        w1.close()
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    hash_fn = site.split("window.addEventListener('hashchange'", 1)[1].split("\ndocument.addEventListener", 1)[0]
+    script = "\n".join(
+        [
+            f"const d1 = {json.dumps(d1)}, d2 = {json.dumps(d2)};",
+            f"const v1 = {json.dumps(v1, default=sorted)}, v2 = {json.dumps(v2, default=sorted)};",
+            "let view = null, moments = [], older = null, historyRange = null, onHash = null;",
+            "let lastHash = `#/queue?drive=${d1}`, warmed = true;",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams(`drive=${d1}`) };",
+            "let routeFromCustom = false, pendingCustomHash = null, focusId = null, focusIndex = 0;",
+            "let mapSelected = null, historyLimit = 60;",
+            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const window = { addEventListener(_k, f) { onHash = f; }, scrollY: 0, scrollTo() {} };",
+            "const scrolls = new Map(), receipts = new Map(), docs = new Map(), patched = {}, sources = [];",
+            "const lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const document = { title: '', querySelectorAll: () => [] };",
+            "const bandEl = { hidden: false }, ctxEl = { hidden: false };",
+            "const stubEl = { querySelectorAll: () => [], classList: { toggle() {} },"
+            " hidden: false, open: false, close() {} };",
+            "const $ = (s) => (s === '#attention-band' ? bandEl : s === '#context' ? ctxEl : stubEl);",
+            "const icon = () => '', sidebarPagesHTML = () => '', isQueuePage = () => false, hideCitation = () => {};",
+            "const filteredQueue = () => [], currentActionItem = () => null, renderReceipt = () => {};",
+            "const queueHTML = () => `<div class='q'>${view.drive}</div>`, renderDocs = () => {};",
+            "const renderCcPages = () => {}, renderMap = () => {};",
+            "const renderContext = () => { patched['#context'] = view.drive; ctxEl.hidden = false; };",
+            "const notify = () => {}, reviewOpenItem = () => {}, mergeMoments = () => [], humanizeMoments = (m) => m;",
+            "function setConnection(h) { patch('#connection', h); patch('#mobile-connection', h); }",
+            "class EventSource {",
+            "  constructor(u) { this.url = u; this.closed = false; this.h = {}; sources.push(this); }",
+            "  addEventListener(k, f) { (this.h[k] ??= []).push(f); }",
+            "  emit(k, e) { for (const f of this.h[k] ?? []) f(e); }",
+            "  close() { this.closed = true; }",
+            "}",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(fn(n) for n in ("readRoute", "safeHref", "link", "queueHref", "filters", "driveSwitcherHTML")),
+            *(fn(n) for n in ("renderChrome", "renderPage", "render")),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            f"window.addEventListener('hashchange'{hash_fn}",
+            "connectStream(d1, '');",
+            "sources[0].emit('open');",
+            "sources[0].emit('message', { data: JSON.stringify({ view: v1, history: [], more: null }) });",
+            "location.hash = `#/queue?drive=${d2}`; onHash();",
+            "const loading = { closed0: sources[0].closed, urls: sources.map((s) => s.url), viewNull: view === null,",
+            "  title: document.title, head: patched['#page-heading'], screen: patched['#screen'],",
+            "  col: patched['#collections'], band: patched['#attention-band'], bandHidden: bandEl.hidden,",
+            "  ctx: patched['#context'], ctxHidden: ctxEl.hidden, conn: patched['#connection'] };",
+            "sources[0].emit('message', { data: JSON.stringify({ view: v1, history: [], more: null }) });",
+            "sources[0].emit('open'); sources[0].emit('error');",
+            "const afterStale = { viewNull: view === null, hash: location.hash, screen: patched['#screen'],",
+            "  conn: patched['#connection'] };",
+            "sources[1].emit('open');",
+            "sources[1].emit('message', { data: JSON.stringify({ view: v2, history: [], more: null }) });",
+            "const loaded = { drive: view?.drive, head: patched['#page-heading'], screen: patched['#screen'],",
+            "  conn: patched['#connection'] };",
+            "console.log(JSON.stringify({ loading, afterStale, loaded }));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert got["loading"]["closed0"] is True and got["loading"]["viewNull"] is True
+    assert got["loading"]["urls"] == [f"/stream?drive={d1}", f"/stream?drive={d2}"]
+    assert "First drive" not in got["loading"]["head"] + got["loading"]["screen"] + got["loading"]["title"]
+    assert "Second drive" in got["loading"]["head"] and "Second drive" in got["loading"]["screen"]
+    assert "Loading…" in got["loading"]["screen"] and "Connecting" in got["loading"]["conn"]
+    summary = got["loading"]["col"].split("<summary", 1)[1].split("</summary>", 1)[0]
+    assert "Second drive" in summary and "First drive" not in summary
+    assert got["loading"]["band"] == "" and got["loading"]["bandHidden"] is True
+    assert got["loading"]["ctx"] == "" and got["loading"]["ctxHidden"] is True
+    assert got["afterStale"] == {
+        "viewNull": True,
+        "hash": f"#/queue?drive={d2}",
+        "screen": got["loading"]["screen"],
+        "conn": got["loading"]["conn"],
+    }
+    assert got["loaded"]["drive"] == d2 and "Second drive" in got["loaded"]["head"]
+    assert d2 in got["loaded"]["screen"] and "Loading…" not in got["loaded"]["screen"]
+    assert "Connected" in got["loaded"]["conn"]
