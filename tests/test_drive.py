@@ -14,7 +14,7 @@ from cc_unichat import changes, cli, drive, hosts, pages, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Run, State, Task, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Run, State, Task, until
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_reduce import ASKED, Story, refusal
 
@@ -8143,6 +8143,151 @@ async def test_card_check_ask_requires_passed_item_json_and_blocks_bypasses(
             )
             assert replaced.exit_code == 0, replaced.output
             assert json.loads(replaced.output)["decision"] == dec_id and daemon.state[dec_id].doc == card_v2
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*daemon.running, return_exceptions=True)
+        if daemon.timer is not None:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and_reviews(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1797462000.0]
+    frees_at, frees_at2 = 1797465600.0, 1797469200.0
+    frees_iso, frees_iso2 = "2026-12-17T00:00:00Z", "2026-12-17T01:00:00Z"
+    quota_err = (
+        "cc-remote: boat api HTTP 429 (start_window_exhausted): day start window exhausted "
+        "(limit 924, cause plan, freesAt {frees}); the provider returned no machine ID for ccu-1"
+    )
+    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "REPOS", {})
+    monkeypatch.setitem(hosts.PROFILES["role"], "review", {**hosts.PROFILES["role"]["review"], "host": "remote"})
+    monkeypatch.setattr(run, "detach", lambda *_, **__: 42)
+    monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
+    monkeypatch.setattr(run, "refresh_remote_config", lambda *_, **__: asyncio.sleep(0))
+    monkeypatch.setattr(run, "identities", lambda: ("true", {}))
+    claims: list[str] = []
+    hold_until, hold_iso = [frees_at], [frees_iso]
+
+    async def fake_spawned(*argv: str, **_: Any) -> tuple[int, str]:
+        if argv[:3] == ("cc-remote", "pool", "claim"):
+            claims.append(argv[3])
+            if now[0] < hold_until[0]:
+                return 1, quota_err.format(frees=hold_iso[0])
+            return 0, json.dumps({"workspace": f"ws-{len(claims)}", "machine": f"bx_{len(claims)}"})
+        return 0, ""
+
+    monkeypatch.setattr(run, "spawned", fake_spawned)
+    started_other: list[tuple[str, str]] = []
+
+    async def start_exec(effect_id: str, effect: Effect, state: State) -> Outcome:
+        task = state.subjects.get(effect.data["about"])
+        if isinstance(task, Task) and hosts.boxed(task):
+            return await run.start(effect_id, effect, state)
+        started_other.append((effect.data["role"], effect.data["about"]))
+        host = "cursor:bc-1" if effect.data["role"] == "implement" else "local"
+        started = {"stream": str(tmp_path / f"{effect_id}.jsonl"), "pid": None, "host": host}
+        return "run.started", effect.data["run"], started
+
+    async def noop(*_: Any) -> Outcome:
+        return None
+
+    async def settle_running(d: Daemon) -> None:
+        while d.running:
+            await asyncio.gather(*list(d.running))
+
+    execs = {"run.start": start_exec, "run.follow": noop, "host.release": noop, "judge": noop, "title": noop}
+    daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: now[0])
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        defn = {
+            "deliverable": "Recover box jobs and remote reviews after Boat start quota frees",
+            "items": [
+                {
+                    "id": "w1",
+                    "worker": "research",
+                    "brief": "Produce report for box check and remote review",
+                    "checks": [{"id": "boxchk", "command": "pytest -q"}],
+                    "criteria": [{"text": "Box check passes", "check": "boxchk"}, {"text": "Remote review passes"}],
+                },
+                {"id": "jbox", "worker": "job", "command": "echo box", "brief": "Run standalone box job"},
+                {"id": "jloc", "worker": "job", "host": "local", "command": "echo local", "brief": "Run local job"},
+                {"id": "impl", "worker": "implement", "repo": "yasyf/cc-unichat", "brief": "Run Cursor implement"},
+            ],
+        }
+        st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        ask_id = st["ask"]
+        w1, jbox, jloc, impl = (st["tasks"][k] for k in ("w1", "jbox", "jloc", "impl"))
+        chk, rev = f"{w1}.check.boxchk", f"{w1}.review"
+        await settle_running(daemon)
+
+        # First box job hits Boat 429, sets named hold-box until freesAt, does not retry, keeps local/Cursor eligible.
+        hold = daemon.state[hosts.HOLD_BOX]
+        assert isinstance(hold, Hold) and hold.open and hold.wait.deadline == frees_at
+        assert "day" in hold.why and "limit 924" in hold.why
+        assert len(claims) == 1
+        assert daemon.state[jbox].open and daemon.state[jbox].wait == until(hosts.HOLD_BOX)
+        jbox_runs = [r for r in daemon.state.of(Run) if r.about == jbox]
+        assert [r.outcome for r in jbox_runs] == ["held"]
+        assert {about for _, about in started_other} >= {w1, jloc, impl}
+        assert not daemon.state.defects and not dangling(daemon.state) and not stalled(daemon.state)
+
+        # Completing w1 queues box check onto hold-box with zero claim attempts; passing RUN_LEASE causes no lease loss.
+        daemon.submit("run.ended", live_run(daemon.state, w1), {"outcome": "ok", "result": "report ready"})
+        await settle_running(daemon)
+        assert len(claims) == 1 and daemon.state[chk].open and daemon.state[chk].wait == until(hosts.HOLD_BOX)
+        now[0] += 900.0
+        daemon.drain()
+        await settle_running(daemon)
+        assert len(claims) == 1 and not daemon.state.defects and daemon.state[w1].needs.get("reworks", 0) == 0
+
+        # Named wait, limit, and freesAt surface on task_info, spend.live, projection, and ask_summaries.
+        t_st, t_why, _, t_att = pages.task_info(daemon.state, daemon.state[jbox], jbox_runs, at=now[0])
+        assert t_st == "held" and t_why and "limit 924" in t_why and "frees" in t_why and not t_att
+        live_text = spend.live(daemon.state, now[0])
+        assert hosts.HOLD_BOX in live_text and "limit 924" in live_text and "frees" in live_text
+        proj = run.projection(daemon.state, "lane-a")
+        assert proj["holds"] and proj["holds"][0]["id"] == hosts.HOLD_BOX and "limit 924" in proj["holds"][0]["why"]
+        daemon.submit("run.ended", live_run(daemon.state, jloc), {"outcome": "ok", "result": "local ok"})
+        daemon.submit("run.ended", live_run(daemon.state, impl), {"outcome": "ok", "result": "cursor ok"})
+        await settle_running(daemon)
+        summaries = pages.ask_summaries(daemon.state, pages.runs_by(daemon.state), now[0])
+        ask_st, ask_why = pages.ask_status(daemon.state[ask_id], summaries)
+        assert ask_st == "held" and ask_why and "limit 924" in ask_why and "frees" in ask_why
+
+        # At freesAt, hold-box fires and both box jobs start automatically without rework or defects.
+        now[0] = frees_at
+        daemon.drain()
+        await settle_running(daemon)
+        assert not daemon.state[hosts.HOLD_BOX].open and len(claims) == 3
+        daemon.submit("run.ended", live_run(daemon.state, jbox), {"outcome": "ok", "result": "box ok"})
+        hold_until[0], hold_iso[0] = frees_at2, frees_iso2
+        daemon.submit("run.ended", live_run(daemon.state, chk), {"outcome": "ok", "result": "check ok"})
+        await settle_running(daemon)
+
+        # Remote review hitting Boat 429 also holds until freesAt2 with zero rework, then recovers automatically.
+        hold2 = daemon.state[hosts.HOLD_BOX]
+        assert hold2.open and hold2.wait.deadline == frees_at2 and len(claims) == 4
+        assert daemon.state[rev].open and daemon.state[rev].wait == until(hosts.HOLD_BOX)
+        assert daemon.state[w1].needs.get("reworks", 0) == 0 and not daemon.state.defects
+        assert not dangling(daemon.state) and not stalled(daemon.state)
+
+        now[0] = frees_at2
+        daemon.drain()
+        await settle_running(daemon)
+        assert not daemon.state[hosts.HOLD_BOX].open and len(claims) == 5
+        daemon.submit("run.ended", live_run(daemon.state, rev), {"outcome": "ok", "result": _verdict(True)})
+        await settle_running(daemon)
+        done = (w1, chk, rev, jbox, jloc, impl)
+        assert all(not daemon.state[tid].open and daemon.state[tid].outcome == "ok" for tid in done)
+        assert daemon.state[w1].needs.get("reworks", 0) == 0 and not daemon.state.defects
+        assert not dangling(daemon.state) and not stalled(daemon.state)
     finally:
         for t in list(daemon.running):
             t.cancel()

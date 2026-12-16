@@ -23,7 +23,7 @@ from .changes import APPROVE, HOLD, Approval, Change
 from .doc import CTRL, MANUAL, REF, clean_title, usable_title
 from .effects import HOME
 from .hosts import JOB, META, PROFILES, blocked_by, blockers, capped, failed_ancestor, local, reachable, running, seq
-from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task, Wait
+from .model import Ask, Decision, Effect, Event, Hold, Lane, Post, Record, Run, State, Subject, Task, Wait
 from .picture import MODULES, SITE
 from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, undo_until, unheard
 from .spend import BUDGET, Raise, answered_card, clock, lane_of, summary
@@ -162,6 +162,15 @@ def failure(outcome: str | None, result: str | None = None) -> str:
     return text if outcome == "stopped" else f"{outcome}: {text}" if text else outcome or "failed"
 
 
+def held_on(state: State, ids: Iterable[str], at: float = 0.0) -> str | None:
+    if not (h := next((s for i in ids if isinstance(s := state.subjects.get(i), Hold) and s.open), None)):
+        return None
+    if (due := h.wait.deadline) is None:
+        return h.why
+    same = not at or clock(state, due, "%Y-%m-%d") == clock(state, at, "%Y-%m-%d")
+    return f"{h.why}, frees {clock(state, due, '%-I:%M %p %Z' if same else '%b %-d %-I:%M %p %Z')}"
+
+
 def run_status(state: State, run: Run) -> tuple[str, str | None, str | None]:
     held, ids = None, (run.wait.until if run.open and run.held is not None and run.wait else frozenset())
     if run.open and run.held is not None:
@@ -173,8 +182,8 @@ def run_status(state: State, run: Run) -> tuple[str, str | None, str | None]:
             and (len(on) >= PROFILES["hosts"]["local"] or not capped(run.role))
         )
         slot = "a local" if loc else "a job" if run.role == JOB else "an agent"
-        held = "Spend ceiling reached" if BUDGET in ids else f"Waiting for {slot} slot"
-    end = "done" if run.outcome in OK else "stopped" if run.outcome == "stopped" else "failed"
+        held = held_on(state, ids) or ("Spend ceiling reached" if BUDGET in ids else f"Waiting for {slot} slot")
+    end = "done" if run.outcome in OK else "stopped" if run.outcome in ("stopped", "held") else "failed"
     st = "held" if held else "working" if run.open else end
     return st, held, held or (failure(run.outcome, run.result) or None if st in ("failed", "stopped") else None)
 
@@ -255,7 +264,8 @@ def ask_summaries(
         non_tm = bool(work) or ask.wait.deadline is not None or any(m[1] for _, m in sub)
         rs = [r for s in work for r in ([s] if isinstance(s, Run) else by.get(s.id, ())) if r.open]
         dh = [run_status(state, r)[1] or "" for r in rs]
-        hs = [h for h in (*(m[2] for _, m in sub), *dh) if h is not None]
+        th = [h for s in work if isinstance(s, Task) and (h := held_on(state, s.wait.until, at))]
+        hs = [h for h in (*(m[2] for _, m in sub), *dh, *th) if h is not None]
         held = (hs[-1] if all(hs) else "") if hs else None
         ps = [(r.wait.deadline or r.started or 0, seq(r.id), p) for r, h in zip(rs, dh) if not h and (p := r.progress)]
         prog, has_work = max([*(m[3] for _, m in sub if m[3]), *ps], default=None), non_tm or tm is not None
@@ -296,7 +306,7 @@ def task_counts(state: State, kept: Iterable[str]) -> dict[str, int]:
 def task_info(
     state: State, task: Task, runs: Sequence[Run], prior: Sequence[dict[str, Any]] = (), at: float = 0.0
 ) -> tuple[Any, ...]:
-    live, attempts, fine = [r for r in runs if r.open], list(prior), (*OK, "stopped")
+    live, attempts, fine = [r for r in runs if r.open], list(prior), (*OK, "stopped", "held")
     if task.open or task.outcome in fine:
         attempts += [
             {"id": r.id, "role": role_name(r.role), "status": "failed", "reason": failure(r.outcome, r.result)}
@@ -313,6 +323,7 @@ def task_info(
     if due := due_at(state, task, at):
         return due, None, None, attempts
     held = run_status(state, live[-1])[1] if live and all(r.held is not None for r in live) else None
+    held = held_on(state, task.wait.until, at) or held
     if others := slotless(state, task):
         held = f"Waiting for {'a job' if task.role == JOB else 'an agent'} slot, all {len(others)} in use"
     if not live and (blk := blocked_by(state, task)):

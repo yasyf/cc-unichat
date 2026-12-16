@@ -9,7 +9,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from . import hosts as host
-from . import reduce
+from . import model, reduce
 from .changes import Approval, Change, PastQueue, read, setting
 from .hosts import CURSOR, JOB, META, PROFILES, capped, local, seq
 from .meta import Defect
@@ -176,6 +176,8 @@ def stopped(state: State, run: Run, at: float, book: Book | None = None) -> tupl
         held, cap = host.running(state, task, occ=host.occupancy(state, active, exclude=run.id))
         if len(held) >= cap:
             return "host", until(*held)
+    if host.boxed(run) and isinstance(h := state.subjects.get(host.HOLD_BOX), model.Hold) and h.open:
+        return host.HOLD_BOX, until(host.HOLD_BOX)
     return None
 
 
@@ -463,13 +465,21 @@ def live(state: State, at: float) -> str:
         tail = f"  {box}" if box else ""
         runs.append(f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}{tail}")
     gens = host.generations(state)
+    def why_held(r: Run) -> str:
+        ids = r.wait.until if r.wait else ()
+        return "spend" if BUDGET in ids else "quota" if host.HOLD_BOX in ids else "slot"
+
     queue = [
         f"  {t.id}  {t.role}  {t.lane}  {(t.title or t.brief.strip().split('\n', 1)[0] or t.id)[:60]}"
         for t in host.queued(state)
     ] + [
-        f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  "
-        f"held ({'spend' if r.wait and BUDGET in r.wait.until else 'slot'}, {r.about})"
+        f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  held ({why_held(r)}, {r.about})"
         for r in sorted((r for r in state.live(Run) if r.held is not None), key=lambda r: run_order(state, gens, r))
+    ]
+    holds = [
+        f"  {h.id}  {h.why}, frees {clock(state, h.wait.deadline)}"
+        for h in sorted(state.live(model.Hold), key=lambda h: h.id)
+        if h.wait and h.wait.deadline is not None
     ]
     blocked = [
         f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
@@ -482,8 +492,8 @@ def live(state: State, at: float) -> str:
         cid, ch = (d.change, state.subjects.get(d.change)) if pr else (d.id, None)
         title = (ch.title if isinstance(ch, Change) and ch.title else d.title or d.doc.get("title") or cid)[:60]
         cards.append(f"  {cid}  {'pr' if pr else 'decision'}  {d.lane}  {title}")
-    parts = (("Lanes", lanes), ("Running", runs), ("Queued", queue), *(("Blocked", blocked),) * bool(blocked))
-    parts = (*parts, ("Open cards", cards))
+    parts = (("Lanes", lanes), ("Running", runs), ("Queued", queue), *(("Holds", holds),) * bool(holds))
+    parts = (*parts, *(("Blocked", blocked),) * bool(blocked), ("Open cards", cards))
     return "\n".join(f"{name} ({len(rows)}):\n" + "\n".join(rows) if rows else f"{name}: none" for name, rows in parts)
 
 
