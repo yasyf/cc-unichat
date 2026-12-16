@@ -618,15 +618,15 @@ def finish_task_run(state: State, event: Event, task: Task, run: Run, outcome: s
     from . import drive
 
     node, clean = task.needs.get("node"), (text or "").strip()
-    unstarted = node == "check" and outcome == "unstarted"
-    if outcome != "stopped":
-        if unstarted:
-            work = state.subjects.get(task.needs.get("work") or "")
-            if isinstance(work, Task) and (sp := work.needs.get("pending")) is not None:
-                want = {f"{work.id}.check.{c['id']}": c["fp"] for c in sp.get("checks", ())}
-                if task.needs.get("fp") != want.get(task.id):
-                    return flush_pending(state, event, work)
-        elif node == "check" and outcome != "ok":
+    unstarted = node in ("check", "review") and outcome == "unstarted"
+    if unstarted:
+        work = state.subjects.get(task.needs.get("work") or "")
+        if isinstance(work, Task) and (sp := work.needs.get("pending")) is not None:
+            want = {f"{work.id}.check.{c['id']}": c["fp"] for c in sp.get("checks", ())}
+            if task.needs.get("fp") != ((sp.get("review") or {}).get("fp") if node == "review" else want.get(task.id)):
+                return flush_pending(state, event, work)
+    elif outcome != "stopped":
+        if node == "check" and outcome != "ok":
             cid = task.needs.get("check_id", task.id)
             fail = [{"id": cid, "kind": "check", "status": outcome, "detail": clean or outcome}]
             return rework_or_fail(state, event, task, clean or f"check {cid} {outcome}", fail)

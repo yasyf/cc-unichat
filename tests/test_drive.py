@@ -3328,7 +3328,7 @@ def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
     eff_r1_u1 = s_lost("run.ended", live_run(s_lost.state, ar), outcome="unstarted", result="unstarted: spawn error")
     assert [e.data["about"] for e in eff_r1_u1 if e.kind == "run.start" and e.data["lane"] == "lane-a"] == [ar]
     eff_r1_u2 = s_lost("run.ended", live_run(s_lost.state, ar), outcome="unstarted", result="unstarted: spawn error")
-    assert s_lost.state[ar].outcome == "rejected" and "review unstarted: spawn error" in (s_lost.state[ar].why or "")
+    assert s_lost.state[ar].outcome == "unstarted" and s_lost.state[ar].why == "unstarted: spawn error"
     assert not any(e.data["about"] == aw for e in eff_r1_u2 if e.kind == "run.start")
     # Explicitly stopped review never reworks worker.
     s_lost("run.ended", live_run(s_lost.state, bw), outcome="ok", result="b0")
@@ -7748,6 +7748,70 @@ async def test_unstarted_check_neither_passes_nor_reworks_and_revise_recovers(
         if d.timer:
             d.timer.cancel()
         d.log.db.close()
+
+
+def test_unstarted_review_neither_passes_nor_reworks_and_revise_recovers() -> None:
+    story = setup_lane_story()
+    story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Unstarted review semantics",
+            "items": [
+                {
+                    "id": "w1",
+                    "worker": "builder",
+                    "brief": "Main work",
+                    "criteria": [{"text": "R1"}],
+                    "teardown": "td",
+                    "max_rework": 2,
+                },
+                {"id": "succ", "worker": "builder", "brief": "After w1", "after": ["w1"]},
+                {"id": "td", "worker": "operator", "brief": "Cleanup w1", "after": ["w1"]},
+                {"id": "w2", "worker": "builder", "brief": "Pending revise target", "criteria": [{"text": "Old"}]},
+            ],
+        },
+    )
+    s = story.state.seq
+    ask_id = f"ask-{s}"
+    w1, rev, succ, td, w2, w2r = (
+        f"task-{s}.w1",
+        f"task-{s}.w1.review",
+        f"task-{s}.succ",
+        f"task-{s}.td",
+        f"task-{s}.w2",
+        f"task-{s}.w2.review",
+    )
+
+    story("run.ended", live_run(story.state, w1), outcome="ok", result="deliverable")
+    assert story.state["lane-a"].run is None
+    r1 = live_run(story.state, rev)
+    story("run.ended", r1, outcome="unstarted", result="unstarted: spawn error")
+    r2 = live_run(story.state, rev)
+    assert r2 != r1 and story.state[rev].open and story.state[w1].needs["reworks"] == 0 and not story.state[w1].open
+
+    eff = story("run.ended", r2, outcome="unstarted", result="unstarted: spawn error")
+    assert not any(e.data["about"] == w1 for e in eff if e.kind == "run.start")
+    assert not story.state[w1].open and story.state[w1].outcome == "ok"
+    assert story.state[w1].needs["reworks"] == 0 and "failures" not in story.state[w1].needs
+    assert story.state[rev].outcome == "unstarted" and story.state[rev].why == "unstarted: spawn error"
+    assert story.state[succ].open and hosts.blocked_by(story.state, story.state[succ]) == {rev: "unstarted"}
+    assert any(r.about == td for r in story.state.live(Run)) and story.state["lane-a"].run is not None
+
+    story("run.ended", live_run(story.state, td), outcome="ok", result="cleaned")
+    story("drive.revised", ask_id, revise={"items": [{"id": "w1", "criteria": [{"text": "R1 revised"}]}]})
+    assert not story.state[w1].open and story.state[w1].needs["reworks"] == 0 and story.state[rev].open
+    story("run.ended", live_run(story.state, rev), outcome="ok", result=_verdict(True))
+    assert any(r.about == succ for r in story.state.live(Run))
+
+    story("run.ended", live_run(story.state, w2), outcome="ok", result="w2 done")
+    story("run.ended", live_run(story.state, w2r), outcome="unstarted", result="first miss")
+    w2_r2 = live_run(story.state, w2r)
+    story("drive.revised", ask_id, revise={"items": [{"id": "w2", "criteria": [{"text": "New"}]}]})
+    assert "pending" in story.state[w2].needs
+    story("run.ended", w2_r2, outcome="unstarted", result="second miss")
+    assert story.state[w2r].open and "New" in story.state[w2r].brief and "pending" not in story.state[w2].needs
+    assert dangling(story.state) == [] and stalled(story.state) == []
 
 
 def test_structured_failed_reasons_exclude_passing_reasons_and_fail_closed() -> None:
