@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
+import re
 import subprocess
 import time
 import weakref
@@ -6030,9 +6032,10 @@ async def test_uncertain_answer_receipt_reconciles_from_stream_without_resubmitt
     assert "Sending…" in got["frames"][0]["receipt"] and "Sending…" in got["frames"][0]["footer"]
     assert got["commitUncertain"]["ok"] is False and got["commitUncertain"]["dupOk"] is False
     for text in (got["commitUncertain"]["receipt"], got["commitUncertain"]["footer"]):
-        assert "Not recorded" not in text and "action-error" not in text and "✓ Sent" not in text
+        assert "Not recorded" not in text and "action-error" not in text and "✓ Sent" not in text and "Saved" not in text
     assert "Undo" not in got["commitUncertain"]["footer"] and ">Yes<" not in got["commitUncertain"]["footer"]
     assert got["commitUncertain"]["choices"].count(" disabled") == 2
+    assert "chosen" not in got["commitUncertain"]["choices"]
     assert not got["commitReconciled"]["receiptLeft"]
     assert got["commitReconciled"]["decision"]["open"] is False
     assert got["commitReconciled"]["decision"]["answer"] == "Yes"
@@ -6040,3 +6043,83 @@ async def test_uncertain_answer_receipt_reconciles_from_stream_without_resubmitt
     assert f'data-undo="{d_commit}"' in got["commitReconciled"]["footer"]
     assert got["askDropOk"] is False and got["askRetryOk"] is True
     assert "muted" in got["askForm"] and "action-error" not in got["askForm"] and " disabled" not in got["askForm"]
+
+
+@pytest.mark.anyio
+async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Ship fix?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    dec_id = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const decId = {json.dumps(dec_id)};
+      const snap = () => ({{
+        btns: [...document.querySelectorAll(`[data-answer="${{decId}}"]`)].map((b) => ({{
+          value: b.dataset.value,
+          chosen: b.classList.contains("chosen"),
+          disabled: b.disabled,
+          opacity: getComputedStyle(b).opacity,
+        }})),
+        receipt: document.querySelector(`[data-key="receipt-${{decId}}"]`)?.textContent?.trim() ?? "",
+        answered: document.querySelector(".answered")?.textContent?.trim() ?? "",
+        footer: document.getElementById("receipt")?.textContent?.trim() ?? "",
+        footerUndo: Boolean(document.querySelector(`#receipt [data-undo="${{decId}}"]`)),
+      }});
+      await window.__ccuReady();
+      let actDone;
+      const actReady = new Promise((r) => {{ actDone = r; }});
+      const origFetch = window.fetch;
+      window.fetch = async (...args) => {{
+        const res = await origFetch(...args);
+        if (String(args[0]) === "/act") actDone(res.status);
+        return res;
+      }};
+      document.querySelector(`[data-answer="${{decId}}"][data-value="Yes"]`).click();
+      const status = await actReady;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const immediate = snap();
+      if (!document.querySelector(".answered")) {{
+        await new Promise((r) => {{
+          const mo = new MutationObserver(() => {{
+            if (document.querySelector(".answered")) {{ mo.disconnect(); r(); }}
+          }});
+          mo.observe(document.getElementById("screen"), {{ childList: true, subtree: true }});
+        }});
+      }}
+      const settled = snap();
+      document.documentElement.dataset.probe = JSON.stringify({{ status, immediate, settled }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(f"{base}#/item/{dec_id}", tmp_path / "saved-tap", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    probed = json.loads(html.unescape(match[1]))
+    assert probed["status"] == 200 and daemon.state[dec_id].answer == "Yes"
+    imm, settled = probed["immediate"], probed["settled"]
+    assert imm["answered"] == ""
+    assert imm["receipt"] == "✓ Saved · Yes" and imm["footer"] == "✓ Saved · Yes"
+    assert imm["btns"] == [
+        {"value": "Yes", "chosen": True, "disabled": True, "opacity": "1"},
+        {"value": "No", "chosen": False, "disabled": True, "opacity": "0.45"},
+    ]
+    assert settled["receipt"] == "" and "Answered" in settled["answered"] and "Yes" in settled["answered"]
+    assert settled["footerUndo"] is True and settled["btns"] == imm["btns"]
