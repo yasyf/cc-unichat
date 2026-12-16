@@ -92,12 +92,48 @@ const askOf = (id) => view?.asks?.[id] ?? fetchedOf(id, 'ask');
 const taskOf = (id) => { const t = view?.tasks?.[id], f = fetchedOf(id, 'task'); return t && f ? { ...f, ...t } : (t ?? f); };
 const changeOf = (id) => view?.changes?.[id] ?? fetchedOf(id, 'change');
 const answeredSlots = new Map();
+let undoTimer = null;
 const decisionOf = (id) => view?.decisions?.[id] ?? fetchedOf(id, 'decision');
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
+const slotKept = (id) => {
+  const r = receipts.get(id);
+  return Boolean(canUndo(decisionOf(id)) || r?.saved || r?.undone || r?.pending || r?.uncertain);
+};
 const slotActive = (id) => {
   const s = answeredSlots.get(id);
-  const r = receipts.get(id);
-  return Boolean(s && s.drive === view?.drive && (canUndo(decisionOf(id)) || r?.saved || r?.undone || r?.pending || r?.uncertain));
+  return Boolean(s && s.drive === view?.drive && slotKept(id));
+};
+const pruneAnsweredSlots = () => {
+  if (!view) return;
+  const requested = route.page === 'queue' ? route.id : route.params.get('focus');
+  for (const [id, s] of [...answeredSlots]) {
+    if ((s.drive === view.drive && (id === focusId || id === requested)) || slotKept(id)) continue;
+    answeredSlots.delete(id);
+    const viewing = (route.page === 'item' && route.id === id) || (route.page === 'page' && route.id === `page-${id}`);
+    if (!viewing && fetchedOf(id, 'decision')) fetchedItems.delete(id);
+  }
+};
+const scheduleUndoExpiry = () => {
+  clearTimeout(undoTimer);
+  undoTimer = null;
+  if (!view) return;
+  const nowMs = Date.now();
+  const now = nowMs / 1000;
+  let next = Infinity;
+  const seen = new Set();
+  for (const [id, d] of Object.entries(view.decisions ?? {})) {
+    seen.add(id);
+    if (d?.undo_until != null && d.undo_until > now && d.undo_until < next) next = d.undo_until;
+  }
+  for (const [id, d] of fetchedItems) {
+    if (d && d.kind === 'decision' && !seen.has(id) && d.undo_until != null && d.undo_until > now && d.undo_until < next) next = d.undo_until;
+  }
+  if (next === Infinity) return;
+  undoTimer = setTimeout(() => {
+    undoTimer = null;
+    if (view) render();
+  }, Math.max(1, Math.ceil(next * 1000) - nowMs));
+  undoTimer?.unref?.();
 };
 const runOf = (id) => { const r = view?.runs?.find((x) => x.id === id), f = fetchedOf(id, 'run'); return r && f ? { ...f, ...r } : (r ?? f); };
 const pageOf = (id) => { const p = view?.pages?.[id], f = fetchedOf(id, 'page'); return p && f ? { ...f, ...p } : (p ?? f); };
@@ -111,9 +147,12 @@ const openPageId = () => {
   if (dec) { const p = pageOf(`page-${route.id}`) ?? pageOf(`page-${dec.id}`); return hasDecisionStory(p, route.id, dec.id) ? p.id : null; }
   return route.id.startsWith('dec-') ? (pageOf(`page-${route.id}`)?.id ?? null) : (pageOf(route.id) ? route.id : null);
 };
+const decisionState = (d) => (d ? JSON.stringify([Boolean(d.open), d.answer ?? null, d.answered_at ?? null, d.closed ?? null, d.closed_at ?? null]) : null);
 const reconcileReceipt = (id, d) => {
   const receipt = receipts.get(id);
-  if (!receipt || receipt.pending || receipt.error || !d || (receipt.before === JSON.stringify(d) && !(receipt.undone && d.open))) return false;
+  if (!receipt || receipt.pending || receipt.error || !d) return false;
+  const transitioned = receipt.undo ? Boolean(d.open) : !d.open;
+  if (!transitioned || (d === receipt.stale && !receipt.undone) || receipt.before === decisionState(d)) return false;
   receipts.delete(id);
   return true;
 };
@@ -1329,7 +1368,8 @@ async function ccLoadSteps(runId, after) {
 
 async function fetchItem(id, force = false) {
   if (!force && fetchedItems.has(id)) return;
-  if (!fetchedItems.has(id)) fetchedItems.set(id, null);
+  if (!fetchedItems.get(id)) fetchedItems.set(id, null);
+  let reconciled = false;
   try {
     const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
       headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content },
@@ -1342,7 +1382,9 @@ async function fetchItem(id, force = false) {
       else if (row.kind === 'page') humanizePageRows(row);
       fetchedItems.set(id, row);
       if (row.id && row.id !== id) fetchedItems.set(row.id, row);
-      if (row.kind === 'decision') reconcileReceipt(row.id ?? id, row);
+      if (row.kind === 'decision') {
+        reconciled = reconcileReceipt(row.id ?? id, row) || (Boolean(row.id && row.id !== id) && reconcileReceipt(id, row));
+      }
       if (row.kind === 'ask' && route.page === 'item' && (route.id === id || route.id === row.id)) {
         for (const tid of row.tasks ?? []) if (!taskOf(tid)) fetchItem(tid);
       }
@@ -1362,6 +1404,8 @@ async function fetchItem(id, force = false) {
         || route.id === `page-${id}`
         || (route.page === 'item' && (askOf(route.id)?.tasks?.includes(id) || currentItem?.data?.ask === id))))
     || Boolean(openPage?.blocks?.some((b) => b.kind === 'run' && (!b.run || b.run === id)))
+    || reconciled
+    || answeredSlots.has(id)
     || lastAnswer?.id === id
     || Boolean($(`[data-key="card-${CSS.escape(id)}"]`));
   if (needsRender) render();
@@ -3368,7 +3412,7 @@ function renderContext() {
 function renderReceipt() {
   const current = lastAnswer && receipts.get(lastAnswer.id);
   const decision = lastAnswer && decisionOf(lastAnswer.id);
-  if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && (!decision || (!decision.open && !canUndo(decision)))) lastAnswer = null;
+  if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && fetchedItems.get(lastAnswer.id) !== null && (!decision || (!current?.saved && !canUndo(decision)))) lastAnswer = null;
   const html = !lastAnswer ? ''
     : current?.error ? `<span class="action-error">${esc(current.error)}</span>`
       : current?.uncertain ? `<span class="muted">${esc(current.uncertain)}</span>`
@@ -3380,8 +3424,10 @@ function renderReceipt() {
 
 function render() {
   if (!view) return;
+  pruneAnsweredSlots();
   renderChrome();
   renderPage();
+  scheduleUndoExpiry();
 }
 
 async function act(action, value, { receiptId, label = '', answer = false, undo = false, head, fromCustom = false } = {}) {
@@ -3393,14 +3439,23 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
   const existingSlot = answer ? answeredSlots.get(id) : null;
   const queued = answer ? (view?.queue?.find((q) => q.id === id) ?? existingSlot?.item ?? null) : null;
   const slotIndex = existingSlot ? existingSlot.index : (queued ? queueSlots().findIndex((q) => q.id === id) : -1);
-  const receipt = { label, pending: true, decision, undo: isUndo, before: JSON.stringify(decisionOf(id) ?? null) };
+  const current = decisionOf(id);
+  const staleOpen = isUndo && Boolean(prior?.saved && current?.open);
+  const receipt = {
+    label,
+    pending: true,
+    decision,
+    undo: isUndo,
+    before: staleOpen ? decisionState({ open: false, answer: prior.label }) : decisionState(current),
+    ...(staleOpen ? { stale: current } : {}),
+  };
   receipts.set(id, receipt);
   if (answer) lastAnswer = { id, label: label || 'Answer sent' };
   if (queued && slotIndex >= 0) answeredSlots.set(id, { item: queued, index: slotIndex, drive: view.drive });
   const refresh = () => {
     const ids = new Set();
     if (!(id in (view?.decisions ?? {}))) {
-      if (fetchedItems.has(id)) ids.add(id);
+      if (decision || fetchedItems.has(id)) ids.add(id);
       if (fetchedItems.has(`page-${id}`)) ids.add(`page-${id}`);
     }
     const pid = openPageId();
@@ -3441,6 +3496,7 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
       ? 'Connection dropped before confirmation — waiting for daemon status.'
       : 'Connection dropped before confirmation — could not confirm whether the daemon recorded this.';
     receipts.set(id, receipt);
+    if (decision && (!(id in (view?.decisions ?? {})) || view.decisions[id] === receipt.stale)) fetchItem(id, true);
     render();
     return false;
   }
@@ -3881,6 +3937,7 @@ function connectStream(drive, about = routeAbout()) {
   streamDrive = drive;
   if (prev || hadView) {
     view = null;
+    scheduleUndoExpiry();
     headingNameSet = null;
     switching = true;
     renderLoading(drive);
@@ -3920,8 +3977,9 @@ function connectStream(drive, about = routeAbout()) {
       if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
     }
     headingNameSet = null;
-    for (const [id] of receipts) {
-      if (id in view.decisions) reconcileReceipt(id, view.decisions[id]);
+    for (const [id, r] of receipts) {
+      if (id in view.decisions && view.decisions[id] !== r.stale) reconcileReceipt(id, view.decisions[id]);
+      else if (r.decision && !r.pending && !r.error) fetchItem(id, true);
     }
     if (maybeReload()) return;
     for (const q of view.queue) {
