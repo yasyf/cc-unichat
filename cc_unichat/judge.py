@@ -411,7 +411,8 @@ def titling(before: State, after: State, event: Event, effects: list[Effect]) ->
                 after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in fresh))
             changed += batch
     elif event.kind == "titled" and (prev := was.get(event.subject)) is not None and prev.title_digest == TITLE_DIGEST:
-        if more := max((s for s in subs if stale_title(s, after)), key=title_order, default=None):
+        cands = (s for s in subs if isinstance(s, Ask | Task | Run) and s.title_digest != TITLE_DIGEST)
+        if more := next((s for s in sorted(cands, key=title_order, reverse=True) if stale_title(s, after)), None):
             after = after.put(replace(more, title_digest=TITLE_DIGEST))
             changed.append(more)
     return after, [*effects, *(Effect("title", {"about": s.id, "text": raw(s, after)}) for s in changed)]
