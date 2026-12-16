@@ -343,6 +343,38 @@ def test_static_files_never_leave_the_site() -> None:
     assert status == 200 and b'name="ccu-token" content="s3cret"' in page
 
 
+@pytest.mark.anyio
+async def test_dashboard_static_responses_gzip_when_accepted(tmp_path: Path) -> None:
+    channel = web.Web(Daemon(Log(tmp_path / "log.db"), {}))
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def get(path: str, accept: str = "") -> tuple[bytes, bytes]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        extra = f"Accept-Encoding: {accept}\r\n" if accept else ""
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: x\r\n{extra}\r\n".encode())
+        await writer.drain()
+        raw = await reader.read()
+        writer.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        return head, body
+
+    try:
+        js = (picture.SITE / "app.js").read_bytes()
+        head, body = await get("/app.js", "gzip, deflate, br")
+        assert b"Content-Encoding: gzip\r\n" in head and b"Vary: Accept-Encoding\r\n" in head
+        assert f"Content-Length: {len(body)}\r\n".encode() in head
+        assert len(body) < len(js) // 2 and zlib.decompress(body, 31) == js
+        for accept in ("", "gzip;q=0", "deflate, br"):
+            head, body = await get("/app.js", accept)
+            assert b"Content-Encoding:" not in head and b"Vary: Accept-Encoding\r\n" in head and body == js
+        head, body = await get("/bun.lock", "gzip")
+        assert b"Content-Type: application/octet-stream\r\n" in head and b"Content-Encoding:" not in head
+        assert body == (picture.SITE / "bun.lock").read_bytes()
+    finally:
+        server.close()
+
+
 _STREAMS: weakref.WeakKeyDictionary[asyncio.StreamReader, tuple[Any, bytearray]] = weakref.WeakKeyDictionary()
 
 
@@ -6338,7 +6370,7 @@ async def test_dashboard_reloads_on_asset_mismatch_after_inflight_answer_and_edi
         f"</body></html>"
     ).encode()
 
-    def wrapped_served(path: str, token: str) -> tuple[int, bytes]:
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
         if path == "/probe.html":
             return 200, picture.response(200, probe_html, "text/html")
         if path == "/test/upgrade":
@@ -6350,7 +6382,7 @@ async def test_dashboard_reloads_on_asset_mismatch_after_inflight_answer_and_edi
             release_act.set()
             return 200, picture.response(200, b"ok", "text/plain")
         served_paths.append(path)
-        return orig_served(path, token)
+        return orig_served(path, token, accept)
 
     async def wrapped_act(body: dict[str, str], allowed: bool) -> tuple[int, bytes]:
         act_posts.append(body["action"])

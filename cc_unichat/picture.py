@@ -11,6 +11,7 @@ import re
 import shutil
 import sys
 import tempfile
+import zlib
 from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from pathlib import Path
@@ -79,6 +80,7 @@ try {
 DRAWN = re.compile(r'<html[^>]*\bdata-drawn="([^"]*)"')
 SIZE = re.compile(r"(\d+)x(\d+)")
 FAILED, LOCAL = re.compile(r'<html[^>]*\bdata-grammars="([^"]+)"'), "/local/grammars/"
+GZIP = re.compile(r"(?:^|,)\s*(?:x-)?gzip(?:\s*;\s*q\s*=\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+))?\s*(?:,|$)", re.I)
 WAIT_DRAWN = "Promise.resolve(window.__done)"
 SETTLE = (
     "typeof window.__ccuReady==='function'?window.__ccuReady(true):"
@@ -168,11 +170,12 @@ def named(kind: str, source: str, grammars: dict[str, str]) -> str:
     return hashlib.sha256("\n".join((*parts, json.dumps(grammars, sort_keys=True))).encode()).hexdigest()[:16]
 
 
-def grammar(name: str, grammars: dict[str, str]) -> tuple[int, bytes]:
+def grammar(name: str, grammars: dict[str, str], accept: str | None = None) -> tuple[int, bytes]:
     if not name:
-        return 200, response(200, json.dumps(sorted(grammars)).encode())
-    found = name in grammars
-    return (200, response(200, grammars[name].encode(), TYPES[".js"])) if found else (404, response(404, b""))
+        return 200, response(200, json.dumps(sorted(grammars)).encode(), accept=accept)
+    if name not in grammars:
+        return 404, response(404, b"")
+    return 200, response(200, grammars[name].encode(), TYPES[".js"], accept=accept)
 
 
 async def draw(kind: str, source: str, folder: Path) -> Path:
@@ -208,9 +211,14 @@ async def draw(kind: str, source: str, folder: Path) -> Path:
     return out
 
 
-def response(status: int, body: bytes, kind: str = "application/json") -> bytes:
+def response(status: int, body: bytes, kind: str = "application/json", accept: str | None = None) -> bytes:
+    extra = ""
+    if accept is not None and body and (kind.startswith("text/") or kind in ("application/json", "application/wasm")):
+        extra = "Vary: Accept-Encoding\r\n"
+        if (m := GZIP.search(accept)) and (m[1] is None or float(m[1]) > 0):
+            body, extra = zlib.compress(body, 4, wbits=31), f"Content-Encoding: gzip\r\n{extra}"
     head = f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\nContent-Type: {kind}\r\nContent-Length: {len(body)}\r\n"
-    return f"{head}Cache-Control: no-cache\r\nConnection: close\r\n\r\n".encode() + body
+    return f"{head}{extra}Cache-Control: no-cache\r\nConnection: close\r\n\r\n".encode() + body
 
 
 def served(root: Path, grammars: dict[str, str] | None = None) -> Handler:
