@@ -135,15 +135,7 @@ def lineage_set(edges: Sequence[tuple[str, str]], *seeds: str) -> set[str]:
     for parent, child in edges:
         up[child].add(parent)
         down[parent].add(child)
-
-    def walk(adj: Mapping[str, set[str]]) -> set[str]:
-        found, todo = set(seeds), list(set(seeds))
-        while todo:
-            todo.extend(fresh := adj[todo.pop()] - found)
-            found |= fresh
-        return found
-
-    return walk(up) | walk(down)
+    return hosts.reachable(seeds, up.__getitem__) | hosts.reachable(seeds, down.__getitem__)
 
 
 def ruling_scopes(state: State, subject: Subject, seen: set[str], lane: str | None) -> set[str]:
