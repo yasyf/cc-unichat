@@ -614,3 +614,11 @@ def test_stopped_lanes_closing_ask_legacy_upgrade_and_nonnumeric_ask_id(tmp_path
         assert "idle-ask-custom" in stranded_targets(state)
     finally:
         log.db.close()
+
+
+def test_ordinary_run_alive_heartbeat_skips_idle_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    story, _, run_id = open_deliverable_story(with_context=False)
+    monkeypatch.setattr(pages, "stranded_targets", lambda _: pytest.fail("idle scan ran"))
+    story.at += 30.0
+    story("run.alive", run_id, progress="working", dollars=0.25, tokens={"input": 100})
+    assert story.state[run_id].progress == "working" and story.state[run_id].dollars == 0.25
