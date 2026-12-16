@@ -10,7 +10,7 @@ import pytest
 
 from cc_unichat import judge, run
 from cc_unichat.hosts import LOCAL, META, local, queued
-from cc_unichat.model import OWNER, Ask, Effect, Lane, Run, State, Task, until
+from cc_unichat.model import OWNER, Ask, Effect, Event, Lane, Run, State, Task, until
 from cc_unichat.spend import (
     BUDGET,
     DEFAULT,
@@ -19,6 +19,7 @@ from cc_unichat.spend import (
     Raise,
     age,
     bounds,
+    gate,
     hosts,
     lane_of,
     live,
@@ -1539,3 +1540,115 @@ def test_drives_isolate_other_spend_holds_raises_and_names_each_drive() -> None:
     story("decision.answered", raise_b.id, answer=KEEP)
     assert story.state[r_b3.id].held is not None
     assert not story.state.defects and dangling(story.state) == [] and stalled(story.state) == []
+
+
+def test_gate_run_scans_stay_flat_as_held_runs_grow(monkeypatch: pytest.MonkeyPatch) -> None:
+    def run_gate(meta_held: int, extra_slot_held: bool = False) -> tuple[int, int]:
+        story = Story()
+        story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY, caps=1)
+        lane(story, 1)
+        ask_p = f"ask-{story.state.seq - 1}"
+        ask_m = Ask(id="ask-meta", wait=OWNER, lane=META, words="meta work", source="C1/m.0")
+        spent_m = Run(
+            id="run-90", wait=None, role="builder", about="ask-meta", lane=META, dollars=0.2, finished=story.at
+        )
+        raise_m = Raise(
+            id="dec-90",
+            wait=OWNER,
+            ask="ask-meta",
+            lane=META,
+            doc={},
+            key="meta",
+            day=today(story.at, NY),
+            amount=0.15,
+            label="Raise $0 today",
+        )
+        state = story.state.put(ask_m, spent_m, raise_m)
+        for n in range(meta_held):
+            tid, rid = f"task-{100 + n}", f"run-{100 + n}"
+            held_data = {"run": rid, "role": "builder", "about": tid, "lane": META}
+            state = state.put(
+                Task(id=tid, wait=until(rid), ask="ask-meta", lane=META, brief=f"meta {n}"),
+                Run(id=rid, wait=until(BUDGET), role="builder", about=tid, lane=META, held=held_data),
+            )
+        if extra_slot_held:
+            t_run = Task(id="task-200", wait=until("run-200"), ask=ask_p, lane="lane-1", brief="running")
+            r_run = Run(id="run-200", wait=until("run-200"), role="builder", about="task-200", lane="lane-1")
+            t_wait = Task(id="task-201", wait=until("run-201"), ask=ask_p, lane="lane-1", brief="waiting")
+            held_p = {"run": "run-201", "role": "builder", "about": "task-201", "lane": "lane-1"}
+            r_wait = Run(
+                id="run-201", wait=until("run-200"), role="builder", about="task-201", lane="lane-1", held=held_p
+            )
+            state = state.put(t_run, r_run, t_wait, r_wait)
+        counts: dict[type, int] = defaultdict(int)
+        real_of = State.of
+
+        def counted(self: State, cls: type) -> object:
+            counts[cls] += 1
+            return real_of(self, cls)
+
+        monkeypatch.setattr(State, "of", counted)
+        ev = Event(state.seq + 1, story.at, "run.alive", "run-3", {})
+        after, _ = gate(state, state, ev, [])
+        monkeypatch.undo()
+        assert len([r for r in after.live(Run) if r.held is not None]) == meta_held + int(extra_slot_held)
+        assert "$0.20" in after["dec-90"].doc["blocks"][0]["happened"]
+        assert after["run-100"].wait == until(BUDGET)
+        if extra_slot_held:
+            assert after["run-201"].wait == until("run-200")
+        return counts[Run], counts[Raise]
+
+    one = run_gate(1)
+    sixteen = run_gate(15, extra_slot_held=True)
+    assert sixteen == one == (2, 1)
+
+
+def test_gate_mixed_pass_preserves_holds_midpass_releases_and_raises() -> None:
+    story = Story()
+    story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY, caps=1)
+    lanes = (
+        Lane(id="lane-0", wait=OWNER, channel="C0", rank=0),
+        Lane(id="lane-1", wait=OWNER, channel="C1", rank=1),
+        Lane(id="lane-2", wait=OWNER, channel="C2", rank=2),
+        Lane(id="lane-3", wait=OWNER, channel="C3", rank=2),
+    )
+    asks = (
+        Ask(id="ask-0", wait=OWNER, lane="lane-0", words="inc", source="C0/1.0"),
+        Ask(id="ask-1", wait=OWNER, lane="lane-1", words="pri", source="C1/1.0"),
+        Ask(id="ask-2", wait=OWNER, lane="lane-2", words="alpha", source="C2/1.0"),
+        Ask(id="ask-m", wait=OWNER, lane=META, words="meta", source="CM/1.0"),
+    )
+    prior = (
+        Run(id="run-1", wait=None, role="builder", about="ask-1", lane="lane-1", dollars=2.0, finished=story.at),
+        Run(id="run-2", wait=None, role="builder", about="ask-m", lane=META, dollars=0.2, finished=story.at),
+    )
+    specs = (
+        ("task-10", "run-10", "ask-0", "lane-0", 0, 0.0, {}),
+        ("task-11", "run-11", "ask-0", "lane-0", 0, 0.0, {}),
+        ("task-20", "run-20", "ask-1", "lane-1", 1, 0.0, {}),
+        ("task-30", "run-30", "ask-2", "lane-2", 2, 1.0, {"node": "work"}),
+        ("task-31", "run-31", "ask-2", "lane-3", 2, 0.0, {}),
+        ("task-40", "run-40", "ask-m", META, 2, 0.0, {}),
+    )
+    state = story.state.put(*lanes, *asks, *prior)
+    for tid, rid, aid, lid, rnk, usd, needs in specs:
+        held_data = {"run": rid, "role": "builder", "about": tid, "lane": lid}
+        state = state.put(
+            Task(id=tid, wait=until(rid), ask=aid, lane=lid, brief=tid, rank=rnk, needs=needs),
+            Run(id=rid, wait=until(BUDGET), role="builder", about=tid, lane=lid, dollars=usd, held=held_data),
+        )
+    ev = Event(state.seq + 1, story.at, "run.alive", "run-1", {})
+    after, effects = gate(state, state, ev, [])
+
+    assert {e.data["run"] for e in effects if e.kind == "run.start"} == {"run-10", "run-30"}
+    assert after["run-10"].held is None and after["run-30"].held is None
+    assert after["run-11"].held is not None and after["run-11"].wait == until("run-10")
+    assert after["run-20"].held is not None and after["run-20"].wait == until(BUDGET)
+    assert after["run-31"].held is not None and after["run-31"].wait == until(BUDGET)
+    assert after["run-40"].held is not None and after["run-40"].wait == until(BUDGET)
+    raises = {r.key: r for r in after.live(Raise)}
+    assert set(raises) == {"1", "ask-2", "meta"}
+    assert "$2.00" in raises["1"].doc["blocks"][0]["happened"]
+    assert "$1.00" in raises["ask-2"].doc["blocks"][0]["happened"]
+    assert "$0.20" in raises["meta"].doc["blocks"][0]["happened"]
+    assert not after.defects

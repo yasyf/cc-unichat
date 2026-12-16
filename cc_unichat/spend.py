@@ -2,22 +2,25 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from . import reduce
+from . import hosts as host
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import CURSOR, META, PROFILES, capped, generations, holds, local, queued, runnable, running, seq, task_order
+from .hosts import CURSOR, META, PROFILES, capped, local, seq
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, HANDLERS, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
 
 BUDGET, DEFAULT, RAISE, KEEP = "budget", PROFILES["budget"], "Raise", "Keep the stop"
+RAISED = re.compile(rf"{RAISE} \$([\d,]+) today")
 RANKS = {"0": "incident", "1": "priority", "2": "other", "meta": "meta"}
 KINDS = {"cache_creation_input": "cache_write", "cache_read_input": "cache_read"}
+Book = tuple[set[str], dict[str, float], Mapping[str, float], list[Run]]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -125,42 +128,50 @@ def drive_name(state: State, key: str) -> str:
 
 def spent(state: State, at: float, zone: str) -> list[Run]:
     start, end = bounds(at, zone)
-    done = [r for r in state.of(Run) if r.finished is not None and start <= r.finished < end]
-    return [*done, *(r for r in state.live(Run) if r.held is None)]
+    runs = (r for r in state.of(Run) if (r.open and r.held is None) or r.finished is not None)
+    return [r for r in runs if r.finished is None or start <= r.finished < end]
 
 
-def ceiling(state: State, key: str, at: float) -> float:
-    day, typed = today(at, budget(state).zone), re.compile(rf"{RAISE} \$([\d,]+) today")
-    raises = [(r, typed.fullmatch(r.answer or "")) for r in state.of(Raise) if r.key == key and r.day == day]
-    raised = [r.amount if r.answer == r.label else float(m[1].replace(",", "")) for r, m in raises if m]
-    return allowance(state, key, at) + sum(raised)
+def raised(raises: Iterable[Raise], day: str) -> dict[str, float]:
+    adds: dict[str, float] = defaultdict(float)
+    for r in raises:
+        if r.day == day and (m := RAISED.fullmatch(r.answer or "")):
+            adds[r.key] += r.amount if r.answer == r.label else float(m[1].replace(",", ""))
+    return adds
 
 
-def allowance(state: State, key: str, at: float) -> float:
-    plan, meta_rank = budget(state), str(getattr(state.subjects.get(META), "rank", 2))
-    return plan.meta * ceiling(state, meta_rank, at) if key == "meta" else plan.ceilings.get(key, plan.ceilings["2"])
+def ceiling(state: State, key: str, at: float, adds: Mapping[str, float] | None = None) -> float:
+    rs = raised(state.of(Raise), today(at, budget(state).zone)) if adds is None else adds
+    return allowance(state, key, at, rs) + rs.get(key, 0.0)
 
 
-def used(state: State, key: str, at: float, works: set[str]) -> float:
-    runs = spent(state, at, budget(state).zone)
-    if key == "meta":
-        return sum(r.dollars for r in runs if lane_of(state, r.id) == META)
-    if key in ("0", "1"):
-        return sum(r.dollars for r in runs if r.dollars and rank(state, r) == key)
-    return sum(r.dollars for r in runs if r.dollars and key_of(state, r, works) == key)
+def allowance(state: State, key: str, at: float, adds: Mapping[str, float] | None = None) -> float:
+    plan, mr = budget(state), str(getattr(state.subjects.get(META), "rank", 2))
+    return plan.meta * ceiling(state, mr, at, adds) if key == "meta" else plan.ceilings.get(key, plan.ceilings["2"])
 
 
-def stopped(state: State, run: Run, at: float, works: set[str] | None = None) -> tuple[str, Wait] | None:
-    ws = (drives(state) if works is None else works) if rank(state, run) == "2" else set()
-    for key in (key_of(state, run, ws), *(("meta",) if lane_of(state, run.id) == META else ())):
-        if used(state, key, at, ws) >= ceiling(state, key, at):
+def tally(state: State, runs: Iterable[Run], works: set[str], out: dict[str, float] | None = None) -> dict[str, float]:
+    by_key = defaultdict(float) if out is None else out
+    for r in (r for r in runs if r.dollars):
+        for k in (key_of(state, r, works), *(("meta",) if lane_of(state, r.id) == META else ())):
+            by_key[k] += r.dollars
+    return by_key
+
+
+def stopped(state: State, run: Run, at: float, book: Book | None = None) -> tuple[str, Wait] | None:
+    if book is None:
+        ws, runs = drives(state) if rank(state, run) == "2" else set(), spent(state, at, z := budget(state).zone)
+        book = (ws, tally(state, runs, ws), raised(state.of(Raise), today(at, z)), [r for r in runs if r.open])
+    works, by_key, adds, active = book
+    for key in (key_of(state, run, works), *(("meta",) if lane_of(state, run.id) == META else ())):
+        if by_key.get(key, 0.0) >= ceiling(state, key, at, adds):
             return key, until(BUDGET)
-    live = (r for r in state.live(Run) if r.held is None and r.id != run.id and local(r))
+    live = (r for r in active if r.id != run.id and local(r))
     locals = [r.id for r in live if run.role not in ("owner", "side") or r.role in ("owner", "side")]
     if local(run) and len(locals) >= PROFILES["hosts"]["local"] and not answers_owner(state, run):
         return "local", until(*locals)
     if capped(run.role) and isinstance(task := state.subjects.get(run.about), Task):
-        held, cap = running(state, task, exclude=run.id)
+        held, cap = host.running(state, task, occ=host.occupancy(state, active, exclude=run.id))
         if len(held) >= cap:
             return "host", until(*held)
     return None
@@ -258,71 +269,75 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
 
 def run_order(state: State, gens: Mapping[str, int], r: Run) -> tuple[str, bool, int, int, int, int, str]:
     t = state.subjects.get(r.about)
-    order = task_order(gens, t) if isinstance(t, Task) else (0, 0, seq(r.id), 0)
+    order = host.task_order(gens, t) if isinstance(t, Task) else (0, 0, seq(r.id), 0)
     return (rank(state, r), lane_of(state, r.id) == META, *order, r.id)
 
 
 def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
     fresh = {e.data["run"]: e.data for e in effects if e.kind == "run.start" and e.data["run"] in state.subjects}
     state = state.put(*(replace(state[id], held=dict(data)) for id, data in fresh.items())) if fresh else state
-    works: set[str] | None = None
-    for n, effect in enumerate([e for e in effects if e.kind == "judge"]):
-        if (about := state.subjects.get(effect.data.get("about") or "")) is None:
-            continue
+    js = enumerate(e for e in effects if e.kind == "judge")
+    judges = [(n, e) for n, e in js if (e.data.get("about") or "") in state.subjects]
+    held, all_raises = [r for r in state.live(Run) if r.held is not None], list(state.of(Raise))
+    raises = [r for r in all_raises if r.open]
+    if not (judges or held or raises):
+        return state, effects
+    day, works, runs = today(event.at, z := budget(state).zone), drives(state), spent(state, event.at, z)
+    by_key, adds, active = tally(state, runs, works), raised(all_raises, day), [r for r in runs if r.open]
+    book: Book = (works, by_key, adds, active)
+    for n, effect in judges:
+        about = state[effect.data["about"]]
         run = Run(id=f"run-{event.seq}.judge{n}", wait=until(BUDGET), role="judge", about=about.id, held=effect.data)
         run = replace(run, lane=lane_of(state, about.id))
-        if rank(state, run) == "2" and works is None:
-            works = drives(state)
-        if stopped(state.put(run), run, event.at, works):
+        if stopped(state.put(run), run, event.at, book):
             binds = about.open and not isinstance(about, Task) and effect.data["question"] not in ("advice", "picks")
             wait_run = [replace(about, wait=until(run.id))] if binds else []
-            state, fresh[run.id] = state.put(run, *wait_run), run.held
+            state, fresh[run.id], held = state.put(run, *wait_run), run.held, [*held, run]
             effects = [e for e in effects if e is not effect]
-    held, raises = [r for r in state.live(Run) if r.held is not None], list(state.live(Raise))
-    if not (held or raises):
-        return state, effects
-    day, works = today(event.at, budget(state).zone), drives(state) if works is None else works
-    blocked = {r.key for r in state.of(Raise) if r.day == day and (r.open or r.answer is not None)} if held else set()
-    stopping, released, gens = set(), [], generations(state)
+    blocked = {r.key for r in all_raises if r.day == day and (r.open or r.answer is not None)} if held else set()
+    stopping, released, gens = set(), [], host.generations(state) if held else {}
     for run in sorted(held, key=lambda r: run_order(state, gens, r)):
         if reduce.lane_stopped(state, lid := reduce.lane_of_run(state, run)) and reduce.task_stopped(state, run):
             done = replace(run, wait=None, held=None, outcome="stopped", result=f"stopped: {state[lid].stopped}")
-            state, stopping = state.put(replace(done, finished=event.at)), stopping | {run.id}
+            state, stopping = state.put(done := replace(done, finished=event.at)), stopping | {run.id}
+            tally(state, (done,), works, by_key)
             continue
-        if isinstance(t := state.subjects.get(run.about), Task) and not runnable(state, t):
+        if isinstance(t := state.subjects.get(run.about), Task) and not host.runnable(state, t):
             state, stopping = reduce.sync_waits(state.drop(run.id))[0], stopping | {run.id}
             continue
-        if (why := stopped(state, run, event.at, works)) is None:
+        if (why := stopped(state, run, event.at, book)) is None:
             if run.role == "judge":
                 about, state = state.subjects.get(run.about), state.drop(run.id)
                 if about is not None and about.wait == until(run.id):
                     state = state.put(replace(about, wait=Wait(deadline=event.at + JUDGE_LEASE)))
                 released.append(Effect("judge", run.held))
             else:
-                state = state.put(replace(run, held=None, started=event.at, wait=Wait(deadline=event.at + RUN_LEASE)))
+                launched = replace(run, held=None, started=event.at, wait=Wait(deadline=event.at + RUN_LEASE))
+                state = state.put(launched)
+                active.append(launched)
+                tally(state, (launched,), works, by_key)
                 released += [] if run.id in fresh else [Effect("run.start", run.held)]
             continue
         key, wait = why
         if wait.until == {BUDGET} and BUDGET not in state.subjects:
-            state = state.put(replace(budget(state), wait=Wait(deadline=bounds(event.at, budget(state).zone)[1])))
+            state = state.put(replace(budget(state), wait=Wait(deadline=bounds(event.at, z)[1])))
         state, stopping = state.put(replace(run, wait=wait)), stopping | {run.id}
         if wait.until == {BUDGET} and key not in blocked:
-            state, told = tell(state, event, run, key, day, works)
+            state, told = tell(state, event, run, key, day, book)
             released, blocked = released + told, blocked | ({key} if told else set())
     effects = [*(e for e in effects if e.kind != "run.start" or e.data["run"] not in stopping), *released]
     for r in raises:
-        if r.day == day and used(state, r.key, event.at, works) >= ceiling(state, r.key, event.at):
-            if (doc := raise_doc(state, r.key, event.at, r.amount, r.label, works)) != r.doc:
+        if r.day == day and (usd := by_key.get(r.key, 0.0)) >= (cap := ceiling(state, r.key, event.at, adds)):
+            if (doc := raise_doc(state, r.key, cap, usd, r.amount, r.label)) != r.doc:
                 state, more = reduce.redraw(state.put(replace(r, doc=doc)), event, r.id, doc)
                 effects = [*(e for e in effects if e not in more), *more]
     return state, effects
 
 
-def raise_doc(state: State, key: str, at: float, amount: float, label: str, works: set[str]) -> dict[str, Any]:
-    cap, usd, zone = ceiling(state, key, at), used(state, key, at, works), budget(state).zone
+def raise_doc(state: State, key: str, cap: float, usd: float, amount: float, label: str) -> dict[str, Any]:
     who = f"{RANKS[key].title()} work" if key in RANKS else f"Drive {drive_name(state, key)}"
     happened = f"{who} spent ${usd:,.2f} today against its ${cap:,.2f} ceiling, so its new runs wait."
-    matters = f"They start at midnight ({zone}) unless you raise it for today."
+    matters = f"They start at midnight ({budget(state).zone}) unless you raise it for today."
     detail = "Waiting runs start now." if cap + amount > usd else f"Raises to ${cap + amount:,.2f}; runs still wait."
     opts = [
         {"label": label, "detail": detail, "cost": f"up to ${amount:,.0f} more today"},
@@ -332,7 +347,7 @@ def raise_doc(state: State, key: str, at: float, amount: float, label: str, work
     return {"title": f"{who} reached its spend ceiling", "blocks": blocks}
 
 
-def tell(state: State, event: Event, run: Run, key: str, day: str, works: set[str]) -> Result:
+def tell(state: State, event: Event, run: Run, key: str, day: str, book: Book) -> Result:
     ask = (
         ask_of(state, run.id)
         or (key if key not in RANKS else None)
@@ -340,11 +355,11 @@ def tell(state: State, event: Event, run: Run, key: str, day: str, works: set[st
     )
     if not run.lane or run.lane not in state.subjects or not isinstance(state.subjects.get(ask or ""), Ask):
         return state, []
-    amount = allowance(state, key, event.at)
-    doc = raise_doc(state, key, event.at, amount, label := f"{RAISE} ${amount:,.0f} today", works)
+    amount, cap = allowance(state, key, event.at, book[2]), ceiling(state, key, event.at, book[2])
+    doc = raise_doc(state, key, cap, book[1].get(key, 0.0), amount, label := f"{RAISE} ${amount:,.0f} today")
     rid = f"dec-{event.seq}.{key}"
-    raised = Raise(id=rid, wait=OWNER, ask=ask, lane=run.lane, doc=doc, key=key, day=day, amount=amount, label=label)
-    return publish(s := state.put(raised), event, addressed(s, event, f"post-{event.seq}.{rid}", rid, doc))
+    card = Raise(id=rid, wait=OWNER, ask=ask, lane=run.lane, doc=doc, key=key, day=day, amount=amount, label=label)
+    return publish(s := state.put(card), event, addressed(s, event, f"post-{event.seq}.{rid}", rid, doc))
 
 
 @on("budget.configured")
@@ -419,7 +434,7 @@ def hosts(state: State, at: float) -> dict[str, Any]:
         for r in state.of(Run)
         if local(r) and r.started is not None and r.started < end and (r.finished or end) >= start
     ]
-    rel = sum(1 for r in runs if r.finished is not None and r.stream and holds(r))
+    rel = sum(1 for r in runs if r.finished is not None and r.stream and host.holds(r))
     return {"released": rel, "held": sorted(r.id for r in state.live(Run) if r.held is not None), "local": loc}
 
 
@@ -431,8 +446,6 @@ def age(started: float | None, at: float) -> str:
 
 
 def live(state: State, at: float) -> str:
-    from . import hosts
-
     def ref(id: str) -> str:
         return s.change if isinstance(s := state.subjects.get(id), Approval | PastQueue) else id
 
@@ -450,10 +463,10 @@ def live(state: State, at: float) -> str:
         box = f"{r.host} ({r.workspace})" if r.host and r.workspace and r.workspace != r.host else r.host or r.workspace
         tail = f"  {box}" if box else ""
         runs.append(f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}{tail}")
-    gens = generations(state)
+    gens = host.generations(state)
     queue = [
         f"  {t.id}  {t.role}  {t.lane}  {(t.title or t.brief.strip().split('\n', 1)[0] or t.id)[:60]}"
-        for t in queued(state)
+        for t in host.queued(state)
     ] + [
         f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  "
         f"held ({'spend' if r.wait and BUDGET in r.wait.until else 'slot'}, {r.about})"
@@ -462,7 +475,7 @@ def live(state: State, at: float) -> str:
     blocked = [
         f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
         for t in sorted(state.live(Task), key=lambda t: seq(t.id))
-        if (blk := hosts.blocked_by(state, t))
+        if (blk := host.blocked_by(state, t))
     ]
     cards = []
     for d in sorted(state.live(Decision), key=lambda d: (d.lane, d.id)):
