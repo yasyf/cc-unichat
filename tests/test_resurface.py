@@ -4,12 +4,12 @@ import asyncio
 from dataclasses import replace
 from pathlib import Path
 
-from cc_unichat import daemon, slack
+from cc_unichat import slack
 from cc_unichat.changes import Approval
 from cc_unichat.doc import Doc, Status
 from cc_unichat.model import OWNER, Effect, Post
 from cc_unichat.resurface import AGAIN
-from tests.test_reduce import ASKED, Story, routed
+from tests.test_reduce import ASKED, Story, refusal, routed
 
 
 async def unused(*_: str) -> dict[str, str]:
@@ -191,7 +191,7 @@ def test_folded_cards_redraw_without_controls_resurface_restores_in_place_and_re
 
     note = {"blocks": [{"kind": "text", "text": "Drop."}]}
     bad_say = {"kind": "say", "subject": "ask-1", "data": {"doc": note, "withdraws": "post-3"}}
-    assert "dec-3" in (daemon.refusal(story.state, bad_say) or "")
+    assert "dec-3" in (refusal(story.state, bad_say) or "")
     assert story("say", "ask-1", doc=note, withdraws="post-3") == []
     assert story.state["dec-3"].open and not story.state["post-3"].folded
 
@@ -199,7 +199,7 @@ def test_folded_cards_redraw_without_controls_resurface_restores_in_place_and_re
     app_card = Post(id="post-app", wait=None, about="app-1", channel="C1", doc=ASKED, at=1.0, ref="C1/9.0")
     pr_state = story.state.put(approval, app_card)
     bad_pr = {"kind": "say", "subject": "ask-1", "data": {"doc": note, "withdraws": "post-app"}}
-    assert "holding its change" in (daemon.refusal(pr_state, bad_pr) or "")
+    assert "holding its change" in (refusal(pr_state, bad_pr) or "")
 
     # Simulate a legacy folded card whose replacement never published; folded card has no live controls.
     story.state = story.state.put(replace(story.state["post-3"], folded=True, cover="post-missing"))
