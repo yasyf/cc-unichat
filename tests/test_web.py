@@ -5187,8 +5187,9 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(frames(r2), 0.2)
         daemon.submit("run.ended", r_new, {"outcome": "ok", "dollars": 0.0, "result": "Done."})
-        assert (await frames(r2))["moments"][-1]["subject"] == r_new
-        await frames(r1)
+        assert (await frames(r1))["moments"][-1]["subject"] == r_new
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(frames(r2), 0.2)
         daemon.submit("say", d_new, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
         daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/p-done", "drawn": "h"})
         f1_done = await frames(r1)
@@ -5993,7 +5994,8 @@ async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_
         daemon.submit("run.alive", r1_id, {"progress": "Edit: b.py"})
         daemon.submit("run.alive", r2_id, {"progress": "Read: c.py"})
         daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Ship coalescing?"}})
-        daemon.submit("owner.said", "web/burst", {"text": "Follow-up during burst"})
+        dec_burst = f"dec-{daemon.state.seq}"
+        daemon.submit("owner.said", "web/burst", {"text": "Follow-up during burst", "about": dec_burst})
         daemon.submit("run.alive", r1_id, {"progress": "Bash: final"})
         daemon.submit("run.alive", r2_id, {"progress": "Bash: d2 final"})
 
@@ -8784,3 +8786,136 @@ def test_project_slims_only_older_completed_non_held_runs_and_keeps_item_detail(
     for rid in (today_done, live_run, held_run):
         assert {"for_title", "summary", "tokens", "host", "has_steps", "task_title"} <= set(by_id[rid])
     assert by_id[held_run]["status"] == "held" and by_id[held_run]["held"]
+
+
+@pytest.mark.anyio
+async def test_selected_drive_scopes_history_spend_now_counts_and_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1_700_000_100.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+
+    def ask(src: str, text: str, lane: str) -> str:
+        daemon.submit("owner.said", src, {"text": text})
+        aid = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", aid, {"question": "route", "lane": lane, "channel": None})
+        return aid
+
+    d1 = ask("web/d1", "Build query engine", "lane-shared")
+    daemon.submit("task", d1, {"brief": "Work on d1", "needs": {"node": "work"}})
+    r1 = f"run-{daemon.state.seq}"
+    daemon.submit("run.ended", r1, {"outcome": "ok", "dollars": 1451.0, "result": "Done."})
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Ship d1?"}})
+    dec1 = f"dec-{daemon.state.seq}"
+
+    d2 = ask("web/d2", "Other drive on same lane", "lane-shared")
+    daemon.submit("task", d2, {"brief": "Work on d2", "needs": {"node": "work"}})
+    r2 = f"run-{daemon.state.seq}"
+    daemon.submit("run.ended", r2, {"outcome": "ok", "dollars": 223.0, "result": "Done."})
+    daemon.submit("task", d2, {"brief": "Second d2 task"})
+    daemon.submit("run.ended", f"run-{daemon.state.seq}", {"outcome": "ok", "dollars": 0.0, "result": "Done."})
+
+    view = web.project(daemon.state, now[0], drive=d1)
+    assert view["cost"]["dollars"] == pytest.approx(1451.0)
+    lane = next(ln for ln in view["lanes"] if ln["id"] == "lane-shared")
+    assert lane["tasks"] == {"done": 1, "failed": 0, "working": 0, "stopped": 0, "total": 1}
+
+    channel = web.Web(daemon)
+    d1_hist = channel.page(drive=d1)["history"]
+    assert d1_hist and all(m.get("ask") == d1 for m in d1_hist)
+    assert r1 in {m["subject"] for m in d1_hist} and r2 not in {m["subject"] for m in d1_hist}
+
+    for i in range(2):
+        daemon.submit("task", d2, {"brief": f"Extra d2 task {i}"})
+        daemon.submit("run.ended", f"run-{daemon.state.seq}", {"outcome": "ok", "dollars": 0.0, "result": "Done."})
+    monkeypatch.setattr(web, "PAGE", 2)
+    monkeypatch.setattr(web, "SCAN", 2)
+    bounded = channel.page(drive=d1)
+    assert bounded["history"] == [] and bounded["more"] is not None
+    assert not bounded["range"]["complete"]
+    found = channel.page(before=bounded["more"], drive=d1)
+    assert [m["seq"] for m in found["history"]] == [m["seq"] for m in d1_hist[-2:]]
+    calls, real_moment = 0, web.moment
+
+    def counted(*args: Any, **kwargs: Any) -> dict[str, Any] | None:
+        nonlocal calls
+        calls += 1
+        return real_moment(*args, **kwargs)
+
+    monkeypatch.setattr(web, "moment", counted)
+    older_d2 = channel.page(before=bounded["more"], drive=d2)
+    assert calls == 1 and [m["seq"] for m in older_d2["history"]] == [web.seq(d2)] and older_d2["more"] is None
+    if daemon.timer:
+        daemon.timer.cancel()
+
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    script = "\n".join(
+        [
+            f"let view = {json.dumps(view, default=sorted)}, moments = [];",
+            f"let focusId = {json.dumps(dec1)}, focusIndex = 0;",
+            f"let route = {{ page: 'queue', id: '', params: new URLSearchParams('drive={d1}') }};",
+            "let mapSelected = null;",
+            "const location = { hash: '#/queue?drive=" + d1 + "' }, mapData = new Map(), patched = {};",
+            "const expandedWords = new Set(), expandedHeadings = new Set();",
+            "const drafts = new Map(), receipts = new Map();",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const $ = () => ({ hidden: false });",
+            "const renderMapFold = () => {}, shouldShowMap = () => false, mapHTML = () => '';",
+            "const isQueuePage = () => route.page === 'queue';",
+            "const subject = () => null, runChip = () => '', subjectRow = () => '';",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            "const agentRuns = () => view.runs.filter((r) => r.live || r.status === 'held'"
+            " || (r.finished != null && dayOf(r.finished) === view.cost.day));",
+            *(
+                fn(n)
+                for n in (
+                    "relative",
+                    "safeHref",
+                    "link",
+                    "decodeSlack",
+                    "shortUrl",
+                    "slackLink",
+                    "plainSlack",
+                    "inline",
+                    "pageDecisionId",
+                    "pageCardTitle",
+                    "pageLabel",
+                    "collectionName",
+                    "projectFor",
+                    "queueMatches",
+                    "filteredQueue",
+                    "queueSlots",
+                    "focused",
+                    "wordsFold",
+                    "wordsDisclosure",
+                    "taskCounts",
+                    "countScopeText",
+                    "progressRing",
+                    "askSummaryHTML",
+                    "laneDisplayTitle",
+                    "laneCardHTML",
+                    "projectLanesHTML",
+                    "nowHTML",
+                    "runRowHTML",
+                    "groupRuns",
+                    "agentsHTML",
+                    "renderContext",
+                )
+            ),
+            "renderContext();",
+            "const ctx = patched['#context'], now = nowHTML(), agents = agentsHTML();",
+            "console.log(JSON.stringify({ ctx, now, agents }));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert "#/page/page-lane-shared" not in got["ctx"] and "#/lane/lane-shared" in got["ctx"]
+    assert "this drive" in got["now"] and "this lane, all asks" not in got["now"]
+    assert "#/lane/lane-shared" in got["now"] and "#/page/page-lane-shared" not in got["now"]
+    assert "#/lane/lane-shared" in got["agents"] and "#/page/page-lane-shared" not in got["agents"]

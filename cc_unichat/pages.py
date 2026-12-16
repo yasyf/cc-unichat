@@ -408,12 +408,13 @@ def link(state: State, event: Event, page: Page, id: str | None = None) -> Post:
 
 @on("page")
 def made(state: State, event: Event) -> Result:
-    data, id, about = event.data, event.data.get("page") or f"page-{event.seq}", state[event.subject].id
+    data, about = event.data, state[event.subject].id
+    id = data.get("page") or (f"page-{about}" if isinstance(state[about], Decision) else f"page-{event.seq}")
     old, head = state.subjects.get(id), {k: data[k] for k in ("summary", "glance") if data.get(k)} or None
     page = Page(id=id, wait=None, about=about, lane=lane_of(state, about), title=data["title"], at=event.at, head=head)
     page = replace(page, blocks=tuple(data["blocks"]), post=old.post if isinstance(old, Page) else None, edit=event.seq)
-    state = state.put(page)
-    state, effects = publish(state, event, link(state, event, page)) if old is None else redraw(state, event, id)
+    state, fresh = state.put(page), not isinstance(old, Page) or not (data.get("page") or old.blocks)
+    state, effects = publish(state, event, link(state, event, page)) if fresh else redraw(state, event, id)
     return state, [*effects, Effect("judge", {"question": "advice", "about": id})]
 
 
@@ -778,9 +779,13 @@ def listed(
     state: State, shown: Iterable[Page], at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None
 ) -> list[dict[str, Any]]:
     """The given pages, newest first, for the dashboard's Pages section and its filters."""
+    picked: dict[str, tuple[Page, Subject | None]] = {}
+    for p in sorted(shown, key=lambda p: (bool(p.blocks or p.head), p.id.startswith("page-dec-"), p.at, seq(p.id))):
+        if not withdrawn(state, p, posts):
+            s = state.subjects.get(p.id[5:] if p.id.startswith("page-dec-") else p.about)
+            picked[s.id if isinstance(s, Decision) else p.id] = (p, s)
     out = []
-    for p in sorted((p for p in shown if not withdrawn(state, p, posts)), key=lambda p: -p.at):
-        s = state.subjects.get(p.id.removeprefix("page-") if p.id.startswith("page-dec-") else p.about)
+    for p, s in sorted(picked.values(), key=lambda x: -x[0].at):
         row = {"id": p.id, "title": page_title(state, p), "about": p.about, "lane": p.lane, "at": p.at}
         d = s if isinstance(s, Decision) else None
         cl = closed_line(state, d, at, posts) if d else None
