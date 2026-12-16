@@ -6260,7 +6260,7 @@ def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
     helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]
     lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
     receipt_fn = "function renderReceipt(" + site.split("function renderReceipt(", 1)[1].split("\n}\n", 1)[0] + "\n}"
-    key_fn = site.split("document.addEventListener('keydown', ", 1)[1].split("\n});\n", 1)[0]
+    key_fn = site.rsplit("document.addEventListener('keydown', ", 1)[1].split("\n});\n", 1)[0] + "\n}"
     script = "\n".join(
         [
             "let view = { drive: 'd1', decisions: {}, changes: { 'o/r#1': { head: 'h1' } }, pages: {} };",
