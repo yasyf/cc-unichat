@@ -236,6 +236,13 @@ def test_the_page_tool_revises_only_a_page_that_exists_or_draws_a_lanes_own_page
     assert (story.state["page-lane-b"].about, story.state["page-lane-b"].title) == ("lane-b", "Mine")
 
 
+def test_revising_a_page_with_its_own_id_as_subject_keeps_its_prior_subject() -> None:
+    story = asked()
+    story("page", "page-dec-4", page="page-dec-4", title="Updated", blocks=[{"kind": "text", "text": "hi"}])
+    assert (story.state["page-dec-4"].about, story.state["page-dec-4"].lane) == ("dec-4", "lane-a")
+    assert web.project(story.state, 0.0, about="page-dec-4")["pages"]["page-dec-4"]["about"] == "dec-4"
+
+
 def test_replaying_a_pre_pr_lane_link_post_records_no_defect_and_keeps_it_resolvable(tmp_path: Path) -> None:
     log = Log(tmp_path / "log.db")
     ask_url = "https://acme.slack.com/archives/C1/p1000000"
