@@ -5898,7 +5898,7 @@ async def test_uncertain_answer_receipt_reconciles_from_stream_without_resubmitt
 
     script = "\n".join(
         [
-            f"const port = {port}, token = {json.dumps(channel.token)};",
+            f"const port = {port}, ccuToken = {json.dumps(channel.token)};",
             f"Date.now = () => {int((now + 1) * 1000)};",
             f"const dCommit = {json.dumps(d_commit)}, pr = {json.dumps(PR)};",
             "let view = null, moments = [], older = null, historyRange = null;",
@@ -5911,7 +5911,7 @@ async def test_uncertain_answer_receipt_reconciles_from_stream_without_resubmitt
             "const patched = {}, posts = [], frames = [];",
             "let esMsg = null, dropAsk = true, dropReview = true;",
             "const patch = (s, h) => { patched[s] = h; };",
-            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: token } : null);",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
             "const setConnection = () => {}, notify = () => {}, reviewOpenItem = () => {}, inline = (t) => esc(t);",
             "const mergeMoments = () => [], humanizeMoments = (m) => m;",
             "class EventSource { constructor() {} close() {}",
