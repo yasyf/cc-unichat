@@ -5744,3 +5744,167 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
         f"/api/item/{r_fail}",
     }
     assert expected_api <= set(got["apiUrls"])
+
+
+@pytest.mark.anyio
+async def test_uncertain_answer_receipt_reconciles_from_authoritative_state_without_resubmitting(
+    tmp_path: Path,
+) -> None:
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/1", {"text": "Ship fix?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    d_commit = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    d_wait = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    d_refuse = f"dec-{daemon.state.seq}"
+
+    view0 = web.project(daemon.state, now)
+    fp0 = web.fingerprints(view0)
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    delta_state, _ = reduce.reduce(
+        daemon.state,
+        Event(daemon.state.seq + 1, now + 1, "decision.answered", d_wait, {"answer": "No", "source": "web"}),
+    )
+    view_after_wait = web.project(delta_state, now + 1)
+    wait_delta = web.diff_view(fp0, web.fingerprints(view_after_wait), view_after_wait)
+
+    script = "\n".join(
+        [
+            f"const port = {port}, token = {json.dumps(channel.token)};",
+            f"Date.now = () => {int((now + 1) * 1000)};",
+            f"const dCommit = {json.dumps(d_commit)}, dWait = {json.dumps(d_wait)}, dRefuse = {json.dumps(d_refuse)};",
+            "let view = null, moments = [], older = null, historyRange = null, headingNameSet = null;",
+            "let lastHash = '#/queue', lastAnswer = null, warmed = true, badToken = false;",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const CSS = { escape: (s) => String(s) };",
+            "const lastRunProgress = new Map(), lastTaskProgress = new Map(), receipts = new Map();",
+            "const patched = {}, posts = [], frames = [];",
+            "let esMsg = null;",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: badToken ? 'wrong' : token } : null);",
+            "const setConnection = () => {}, notify = () => {}, reviewOpenItem = () => {}, inline = (t) => esc(t);",
+            "const mergeMoments = () => [], humanizeMoments = (m) => m;",
+            "class EventSource { constructor() {} addEventListener(k, f) { if (k === 'message') esMsg = f; } close() {} }",
+            "const rawFetch = globalThis.fetch;",
+            "globalThis.fetch = async (u, o = {}) => {",
+            "  const p = String(u);",
+            "  const hdrs = { ...(o.headers ?? {}), ...(p === '/act' ? { Origin: `http://127.0.0.1:${port}` } : {}) };",
+            "  if (p === '/act') {",
+            "    const body = JSON.parse(o.body);",
+            "    posts.push(body.action);",
+            "    if (body.action === `answer:${dCommit}`) {",
+            "      await rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "      throw new TypeError('Failed to fetch');",
+            "    }",
+            "    if (body.action === `answer:${dWait}`) throw new TypeError('Failed to fetch');",
+            "  }",
+            "  if (p === `/api/item/${encodeURIComponent(dWait)}`) throw new TypeError('Failed to fetch');",
+            "  return rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(fn(n) for n in ("readRoute", "formatWhen", "answeredText", "actionReceipt", "choices", "renderReceipt")),
+            "let activeId = null;",
+            "function render() {",
+            "  renderReceipt();",
+            "  if (activeId) {",
+            "    frames.push({ id: activeId, receipt: actionReceipt(activeId), footer: patched['#receipt'] ?? '' });",
+            "  }",
+            "}",
+            fn("fetchItem", async_=True),
+            fn("act", async_=True),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            "(async () => {",
+            "  connectStream();",
+            f"  esMsg({{ data: JSON.stringify({{ view: {json.dumps(view0, default=sorted)}, history: [], more: null }}) }});",
+            "  activeId = dCommit;",
+            "  const commitOk = await act(`answer:${dCommit}`, 'Yes',",
+            "    { receiptId: dCommit, label: 'Yes', answer: true });",
+            "  const commitState = {",
+            "    ok: commitOk,",
+            "    decision: decisionOf(dCommit),",
+            "    receiptLeft: receipts.has(dCommit),",
+            "    choices: choices({ id: dCommit, kind: 'decision', options: ['Yes', 'No'] }),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  activeId = dWait;",
+            "  const waitOk = await act(`answer:${dWait}`, 'No', { receiptId: dWait, label: 'No', answer: true });",
+            "  const dupOk = await act(`answer:${dWait}`, 'No', { receiptId: dWait, label: 'No', answer: true });",
+            "  const waitUncertain = {",
+            "    ok: waitOk,",
+            "    dupOk,",
+            "    receipt: actionReceipt(dWait),",
+            "    choices: choices({ id: dWait, kind: 'decision', options: ['Yes', 'No'] }),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            f"  esMsg({{ data: JSON.stringify({{ view: {json.dumps(wait_delta, default=sorted)} }}) }});",
+            "  const waitReconciled = {",
+            "    decision: decisionOf(dWait),",
+            "    receiptLeft: receipts.has(dWait),",
+            "    choices: choices({ id: dWait, kind: 'decision', options: ['Yes', 'No'] }),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  activeId = dRefuse; badToken = true;",
+            "  const refuseOk = await act(`answer:${dRefuse}`, 'Yes',",
+            "    { receiptId: dRefuse, label: 'Yes', answer: true });",
+            "  const refuseState = {",
+            "    ok: refuseOk,",
+            "    receipt: actionReceipt(dRefuse),",
+            "    choices: choices({ id: dRefuse, kind: 'decision', options: ['Yes', 'No'] }),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  console.log(JSON.stringify({ posts, frames, commitState, waitUncertain, waitReconciled, refuseState }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, stderr.decode()
+    finally:
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(stdout.decode())
+    assert daemon.state[d_commit].answer == "Yes"
+    assert got["posts"] == [f"answer:{d_commit}", f"answer:{d_wait}", f"answer:{d_refuse}"]
+    for f in (x for x in got["frames"] if x["id"] == d_commit):
+        assert "Not recorded" not in f["receipt"] and "action-error" not in f["receipt"]
+        assert "Not recorded" not in f["footer"] and "action-error" not in f["footer"]
+        assert "✓ Sent" not in f["receipt"]
+    assert got["commitState"]["ok"] is True and not got["commitState"]["receiptLeft"]
+    assert got["commitState"]["decision"]["open"] is False and got["commitState"]["decision"]["answer"] == "Yes"
+    assert "Answered" in got["commitState"]["choices"] and "Yes" in got["commitState"]["choices"]
+    assert f'data-undo="{d_commit}"' in got["commitState"]["footer"]
+
+    assert got["waitUncertain"]["ok"] is False and got["waitUncertain"]["dupOk"] is False
+    for text in (got["waitUncertain"]["receipt"], got["waitUncertain"]["footer"]):
+        assert "Not recorded" not in text and "action-error" not in text and "✓ Sent" not in text
+    assert "Undo" not in got["waitUncertain"]["footer"] and ">No<" not in got["waitUncertain"]["footer"]
+    assert got["waitUncertain"]["choices"].count(" disabled") == 2
+    assert not got["waitReconciled"]["receiptLeft"] and got["waitReconciled"]["decision"]["answer"] == "No"
+    assert "Answered" in got["waitReconciled"]["choices"] and "No" in got["waitReconciled"]["choices"]
+    assert f'data-undo="{d_wait}"' in got["waitReconciled"]["footer"]
+
+    assert got["refuseState"]["ok"] is False
+    assert "Not recorded:" in got["refuseState"]["receipt"] and "action-error" in got["refuseState"]["receipt"]
+    assert "Not recorded:" in got["refuseState"]["footer"] and " disabled" not in got["refuseState"]["choices"]
+
