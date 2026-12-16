@@ -1468,7 +1468,7 @@ HANDLERS |= dict.fromkeys(
 @on("effect.failed")
 def effect_failed(state: State, event: Event) -> Result:
     kind, refused = event.data["kind"], event.data.get("refused")
-    state = state if kind == "host.release" else state.defect(f"effect.failed:{kind}")
+    state = state if kind in ("host.release", "run.check") else state.defect(f"effect.failed:{kind}")
     if kind == "publish" and refused is not None and state[refused["post"]].open:
         why = f"it could not be delivered, and sending it again would fail the same way: {event.data['error']}"
         return returned(state, event, state[refused["post"]], [why])
