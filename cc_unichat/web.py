@@ -26,7 +26,7 @@ from .reduce import HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, digest, lane_of,
 from .run import box_lines, steps
 from .threads import placed
 
-PORT, TOKEN, ASSET, PAGE = 41330, b"{{token}}", b"{{assets}}", 200
+PORT, TOKEN, ASSET, PAGE, SCAN = 41330, b"{{token}}", b"{{assets}}", 200, 5
 ASSETS = digest([(SITE / f).read_text() for f in "index.html app.js app.css kinds.js visuals.js package.json".split()])
 COALESCE = 2.0
 RANKS = ("Incident", "Priority", "")
@@ -220,26 +220,26 @@ def citation(state: State, s: Ruling | Record) -> dict[str, Any]:
     return base | {"kind": s.kind, "title": s.title or s.id, "words": words, "status": s.status, "path": s.path}
 
 
-def drive_of(state: State, works: set[str], ask: Subject | None) -> str:
-    while works and isinstance(ask, Ask):
-        if ask.id in works:
-            return ask.id
-        ask = state.subjects.get(ask.parent or "")
-    return ""
+def live_drives(state: State) -> set[str]:
+    return spend.drives(state) & {a.id for a in state.live(Ask)}
 
 
-def run_home(state: State, homes: Mapping[str, str], r: Run) -> str:
-    s = state.subjects.get(r.about)
-    if aid := r.about if isinstance(s, Ask) else getattr(s, "ask", None):
-        return homes.get(aid, "")
-    return max((homes.get(a, "") for a in r.asks), key=lambda d: seq(d) if d else 0, default="")
+def run_home(state: State, works: set[str], r: Run) -> str:
+    ids = r.asks if isinstance(state.subjects.get(r.about), Lane) else (spend.ask_of(state, r.about),)
+    return max((spend.ask_drive(state, works, a) or "" for a in ids), key=lambda d: seq(d) if d else 0, default="")
+
+
+def moment_drive(state: State, works: set[str], m: Mapping[str, Any]) -> str:
+    if aid := m.get("ask"):
+        return spend.ask_drive(state, works, aid) or ""
+    return run_home(state, works, sub) if isinstance(sub := state.subjects.get(m["subject"]), Run) else ""
 
 
 def drives(state: State, live_asks: Sequence[Ask], works: set[str]) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    homes = {a.id: drive_of(state, works, a) for a in live_asks}
+    homes = {a.id: spend.ask_drive(state, works, a.id) or "" for a in live_asks}
     recent: dict[str, int] = {}
     for r in state.live(Run):
-        if r.role != "judge" and (d := run_home(state, homes, r)):
+        if r.role != "judge" and (d := run_home(state, works, r)):
             recent[d] = max(recent.get(d, 0), seq(r.id))
     ordered = sorted({*works, ""}, key=lambda d: (not d, -recent.get(d, 0), -seq(d) if d else 0))
     rows = [{"id": d, "title": pages.ask_heading(state, state[d], 72) if d else "Outside drives"} for d in ordered]
@@ -249,14 +249,13 @@ def drives(state: State, live_asks: Sequence[Ask], works: set[str]) -> tuple[dic
 def project(state: State, at: float, drive: str | None = None, about: str | None = None) -> dict[str, Any]:
     """Everything the dashboard draws for one drive at time `at`, as one JSON value: a pure function of state."""
     all_posts, live_asks = pages.posts_by(state), list(state.live(Ask))
-    live_asked, all_tasks = {a.id for a in live_asks}, list(state.of(Task))
-    works = {t.ask for t in all_tasks if t.ask in live_asked and t.needs.get("node") == "work"}
+    all_tasks, works = list(state.of(Task)), live_drives(state)
     homes, drive_rows = drives(state, live_asks, works)
     bare = about.removeprefix("page-") if about else ""
     if drive == "" or (drive and isinstance(state.subjects.get(drive), Ask)):
         selected = drive
     elif about and (aid := spend.ask_of(state, about) or spend.ask_of(state, bare)):
-        selected = drive_of(state, works, state.subjects.get(aid))
+        selected = spend.ask_drive(state, works, aid) or ""
     elif about and isinstance(
         ln := state.subjects.get(getattr(state.subjects.get(about), "about", None) or bare), Lane
     ):
@@ -277,8 +276,9 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         if (d.ask in asked or ((d.open or undo_until(state, d.id) is not None) and not selected and d.ask not in homes))
         and not pages.rejected(state, d, all_posts)
     ]
-    cost, zone = spend.summary(state, at), spend.budget(state).zone
-    today = [r for r in spend.spent(state, at, zone) if r.role != "judge" and run_home(state, homes, r) == selected]
+    zone = spend.budget(state).zone
+    today_all = [r for r in spend.spent(state, at, zone) if run_home(state, works, r) == selected]
+    cost, today = spend.summary(state, at, today_all), [r for r in today_all if r.role != "judge"]
     ids, today_ids = asked | {s.id for s in (*tasks, *decisions, *live_changes)}, {r.id for r in today}
     lane_ids = (
         {s.lane for s in (*asks, *tasks, *decisions, *live_changes) if s.lane}
@@ -286,7 +286,8 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         | {lid for r in today if (lid := r.lane or spend.lane_of(state, r.id))}
         | ({META} if not selected and META in state.subjects else set())
     )
-    kept_all, absorbed = pages.units(state, [t.id for t in all_tasks if t.lane in lane_ids or t.id in ids])
+    scope = tasks if selected else [t for t in all_tasks if t.lane in lane_ids or t.id in ids]
+    kept_all, absorbed = pages.units(state, [t.id for t in scope])
     kept = set(kept_all)
     by_lane = pages.grouped((state[i] for i in kept_all), lambda t: t.lane)
     lane_counts = {lid: pages.task_counts(state, (t.id for t in ts)) for lid, ts in by_lane.items()}
@@ -682,10 +683,11 @@ class Web:
         m = moment(event, after, lane_names(after))
         was = before.subjects.get(m["subject"]) if m and m["kind"] in ("merged", "run.ended") else None
         told, said = news(before, after), [m] if m and not (isinstance(was, Change | Run) and not was.open) else []
-        for p in self.streams.values():
+        m_drive = moment_drive(after, live_drives(after), said[0]) if said else None
+        for woke, p in self.streams.items():
             if told:
                 p["news"] = [*p.get("news", []), *told][-PAGE:]
-            if said:
+            if said and self.drives[woke] == m_drive:
                 p["moments"] = [*p.get("moments", []), *said][-PAGE:]
         if self.timer is None:
             self.timer = asyncio.get_running_loop().call_later(COALESCE, self.flush)
@@ -706,22 +708,25 @@ class Web:
             sent[1] = shown
             woke.set()
 
-    def page(self, after: int = 0, before: int | None = None) -> dict[str, Any]:
+    def page(self, after: int = 0, before: int | None = None, drive: str | None = None) -> dict[str, Any]:
         state, cursor = self.daemon.state, before or self.daemon.state.seq + 1
-        names, full = lane_names(state), False
+        names, works, full = lane_names(state), live_drives(state), False
+        floor = max(after, seq(drive) - 1) if drive else after
         rows: dict[str | int, dict[str, Any]] = {}
-        while len(rows) < PAGE and (chunk := self.daemon.log.page(MOMENTS, after, cursor, PAGE)):
+        for _ in range(SCAN):
+            if len(rows) >= PAGE or not (chunk := self.daemon.log.page(MOMENTS, floor, cursor, PAGE)):
+                break
             cursor, full = chunk[0].seq, len(chunk) == PAGE
             for e in reversed(chunk):
-                if (m := moment(e, state, names)) is not None:
+                if (m := moment(e, state, names)) and (drive is None or moment_drive(state, works, m) == drive):
                     rows[m["subject"] if m["kind"] in ("merged", "run.ended") else m["seq"]] = m
             if not full:
                 break
         hist = sorted(rows.values(), key=lambda m: m["seq"])
         extra = len(hist) > PAGE
         hist = hist[-PAGE:]
-        has_older = extra or (full and bool(self.daemon.log.page(MOMENTS, after, cursor, 1)))
-        more = (hist[0]["seq"] if extra else cursor) if hist and has_older else None
+        has_older = extra or (full and bool(self.daemon.log.page(MOMENTS, floor, cursor, 1)))
+        more = (hist[0]["seq"] if extra else cursor) if has_older else None
         span = {
             "from": hist[0]["at"] if hist else None,
             "to": hist[-1]["at"] if hist else None,
@@ -730,7 +735,7 @@ class Web:
         return {"history": hist, "more": more, "since": 0 if more is not None else after, "range": span}
 
     def snapshot(self, view: Mapping[str, Any], after: int = 0) -> bytes:
-        payload = json.dumps({"view": view, "assets": ASSETS, **self.page(after)}, default=sorted)
+        payload = json.dumps({"view": view, "assets": ASSETS, **self.page(after, drive=view["drive"])}, default=sorted)
         return f"id: {self.daemon.state.seq}\ndata: {payload}\n\n".encode()
 
     async def listen(self, port: int = PORT, home: Path | None = None) -> list[str]:
@@ -772,8 +777,9 @@ class Web:
             elif method == "GET" and path == "/stream":
                 return await self.stream(reader, writer, int(headers.get("last-event-id") or 0), query)
             elif method == "GET" and path == "/history":
-                before = int(b) if (b := target.partition("before=")[2].split("&")[0]) else None
-                reply = response(200, json.dumps(self.page(before=before)).encode())
+                qs = parse_qs(query, keep_blank_values=True)
+                b, drive = (qs[k][0] if k in qs else None for k in ("before", "drive"))
+                reply = response(200, json.dumps(self.page(before=int(b) if b else None, drive=drive)).encode())
             elif method == "GET" and api:
                 s, out = self.daemon.state, {"error": FORBIDDEN}
                 if signed and path.startswith("/api/run/"):

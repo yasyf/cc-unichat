@@ -33,7 +33,7 @@ const withDrive = (href, drive) => {
 };
 const itemHref = (id) => `#/item/${encodeURIComponent(id)}`;
 const laneHref = (id) => `#/lane/${encodeURIComponent(id)}`;
-const lanePageHref = (id) => (id && view?.pages?.[`page-${id}`] ? `#/page/${encodeURIComponent(`page-${id}`)}` : laneHref(id));
+const lanePageHref = (id) => (id && !view?.drive && view?.pages?.[`page-${id}`] ? `#/page/${encodeURIComponent(`page-${id}`)}` : laneHref(id));
 const priorityHref = (id) => `#/priority/${encodeURIComponent(id)}`;
 const projectHref = (key) => `#/project/${encodeURIComponent(key ?? '')}`;
 const entries = (value) => Object.entries(value ?? {});
@@ -141,7 +141,7 @@ const hasDecisionStory = (p, rid, did) => Boolean(p && (p.summary || p.glance ||
 const openPageId = () => {
   if (!view) return null;
   if (route.page === 'page') return route.id || null;
-  if (route.page === 'lane') return view.pages?.[`page-${route.id}`] ? `page-${route.id}` : null;
+  if (route.page === 'lane') return !view.drive && view.pages?.[`page-${route.id}`] ? `page-${route.id}` : null;
   if (route.page !== 'item') return null;
   const dec = decisionOf(route.id);
   if (dec) { const p = pageOf(`page-${route.id}`) ?? pageOf(`page-${dec.id}`); return hasDecisionStory(p, route.id, dec.id) ? p.id : null; }
@@ -2067,7 +2067,7 @@ function tasksBlockScope(block, page) {
     const lane = view.lanes.find((l) => l.id === laneId);
     const n = page.rows?.[block.id]?.asks;
     const label = n ? `this lane, across ${n} ${n === 1 ? 'ask' : 'asks'}` : 'this lane';
-    if (lane?.tasks?.total) return `${lane.tasks.done}/${lane.tasks.total} ${countScopeText(label, lane.tasks)}`;
+    if (!view.drive && lane?.tasks?.total) return `${lane.tasks.done}/${lane.tasks.total} ${countScopeText(label, lane.tasks)}`;
     return tasks.length ? tasksCountText(tasks, label) : '';
   }
   if (!tasks.length) return '';
@@ -2127,7 +2127,7 @@ function laneCardHTML(entry, projectName, { flat = false } = {}) {
   const title = lane?.title || lane?.name || projectName || entry.id;
   const rawHeadline = plainLabel(lane?.headline);
   const headline = rawHeadline && rawHeadline !== plainLabel(lane?.name || title) ? rawHeadline : '';
-  const href = lane?.page ? `#/page/${encodeURIComponent(lane.page)}` : lanePageHref(entry.id);
+  const href = !view.drive && lane?.page ? `#/page/${encodeURIComponent(lane.page)}` : lanePageHref(entry.id);
   const summary = lane?.summary && plainLabel(lane.summary) !== headline ? lane.summary : '';
   const singleAsk = askIds.length === 1 && plainLabel(view.asks[askIds[0]].title) === plainLabel(title) ? view.asks[askIds[0]] : null;
   const dot = liveRuns.length ? 'live' : askIds.length ? (counts.failed && !counts.working ? 'failed' : 'working') : (counts.failed && !counts.done ? 'failed' : 'done');
@@ -2137,7 +2137,7 @@ function laneCardHTML(entry, projectName, { flat = false } = {}) {
       ? `${askIds.length} open ${askIds.length === 1 ? 'ask' : 'asks'}${liveRuns.length ? ` · ${liveRuns.length} running` : ''}`
       : liveRuns.length ? `${liveRuns.length} running` : 'Done';
   const asksHTML = askIds.length ? `<div class="workstream-body">${askIds.map((id) => askSummaryHTML(id, view.asks[id], { hideHead: Boolean(singleAsk) })).join('')}</div>` : '';
-  const laneScope = countScopeText(lane?.tasks ? 'this lane, all asks' : `this lane, ${askIds.length} open ${askIds.length === 1 ? 'ask' : 'asks'}`, counts);
+  const laneScope = countScopeText(view.drive ? 'this drive' : lane?.tasks ? 'this lane, all asks' : `this lane, ${askIds.length} open ${askIds.length === 1 ? 'ask' : 'asks'}`, counts);
   return `<article class="workstream-card lane-card" data-key="lane-card-${esc(entry.id)}"><div class="workstream-head"><h3>${link(href, `<span class="status-dot ${dot}"></span><span>${esc(headingCase(title))}</span>`)}</h3><span class="lane-head-meta">${progressRing(counts.done, counts.total, laneScope)}<span class="work-status ${dot}">${esc(badge)}</span></span></div>${headline ? `<p class="lane-glance lane-headline" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(headline)}">${esc(headline)}</p>` : ''}${summary ? `<p class="lane-glance">${inline(summary)}</p>` : ''}${asksHTML}</article>`;
 }
 
@@ -2295,7 +2295,7 @@ function agentsHTML() {
 
 function scopeHTML() {
   const asks = scopeAsks();
-  const status = route.page === 'lane' && pageOf(`page-${route.id}`)?.rows ? `<section class="lane-status"><cc-page id="cc-page-lane" data-key="cc-page-lane-${esc(route.id)}" data-preserve></cc-page></section>` : '';
+  const status = route.page === 'lane' && !view.drive && pageOf(`page-${route.id}`)?.rows ? `<section class="lane-status"><cc-page id="cc-page-lane" data-key="cc-page-lane-${esc(route.id)}" data-preserve></cc-page></section>` : '';
   const proj = route.page === 'project' ? projectFor(route.id) : null;
   const overview = proj && visibleProjectLanes(proj).length
     ? projectLanesHTML(proj)
@@ -2483,9 +2483,9 @@ function mapDocument(type) {
       const status = asks.length
         ? [`${asks.length} ${asks.length === 1 ? 'ask' : 'asks'}`, live.length ? `${live.length} running` : '', held.length ? `${held.length} held` : ''].filter(Boolean).join(' · ')
         : lane?.summary || (live.length ? `${live.length} running` : counts.total ? `${counts.done}/${counts.total} done` : 'Done');
-      const href = lane?.page ? `#/page/${encodeURIComponent(lane.page)}` : laneHref(entry.id);
+      const href = !view.drive && lane?.page ? `#/page/${encodeURIComponent(lane.page)}` : laneHref(entry.id);
       laneCounts.push(counts);
-      const scope = lane?.tasks ? 'this lane, all asks' : `this lane, ${asks.length} open ${asks.length === 1 ? 'ask' : 'asks'}`;
+      const scope = view.drive ? 'this drive' : lane?.tasks ? 'this lane, all asks' : `this lane, ${asks.length} open ${asks.length === 1 ? 'ask' : 'asks'}`;
       const laneName = lane?.title || lane?.name || project.name;
       const laneHeading = headingCase(laneName);
       const soleSameAsk = asks.length === 1 && plainLabel(asks[0][1].title) === plainLabel(laneName);
@@ -3014,7 +3014,7 @@ function historyHTML() {
     const total = countFor(field, filtered);
     const max = Math.max(1, ...rows.map((r) => r[field]));
     return `<section class="chart-card"><div class="chart-card-heading"><span>${label}</span><strong>${total}</strong></div><div class="bar-chart" role="group" aria-label="${label} per ${hourly ? 'hour' : 'day'}">${rows.map((row) => `<a class="chart-bar ${hourly && hour != null && row.day === day && row.hour === hour ? 'selected' : ''}" href="${esc(historyHref(row.day, row.hour))}" style="--bar:${Math.max(3, row[field] / max * 100)}%" aria-label="${esc(`${dayLabel(row.day)}${row.hour != null ? ` ${hourClock(row.hour)}` : ''}: ${row[field]} ${label}`)}" title="${esc(`${rowLabel(row)} · ${row[field]} ${label}`)}"><span class="bar-fill ${row[field] ? '' : 'zero'}"></span></a>`).join('')}</div><div class="chart-axis"><span>${esc(axisStart)}</span><span>${esc(axisEnd)}</span></div></section>`;
-  }).join('')}</div><section class="timeline-panel" id="timeline-zoom" aria-label="Zoomable history"><div class="timeline-heading"><div><span class="eyebrow">${hour != null ? 'One hour' : day ? 'One day' : hourly ? (days.length === 1 ? dayLabel(days[0].day) : 'By hour') : esc(historyRangeLabel())}</span><h2>${day ? `${dayLabel(day, true)}${hour != null ? ` · ${hourClock(hour)}` : ''}` : 'Activity'}</h2></div><div class="timeline-zoom">${day ? link(historyHref(hour != null && !shortSpan ? day : null), '− Zoom out', 'subtle-button') : ''}${hour == null && zoomRow ? link(historyHref(zoomRow.day, hourly ? zoomRow.hour : undefined), '+ Zoom in', 'subtle-button') : ''}</div></div><div class="timeline-scale">${(hourly ? rows.filter((row) => row.moments) : days).map((row) => `<a href="${esc(historyHref(row.day, row.hour))}" class="timeline-day"><span>${esc(rowLabel(row))}</span><span class="timeline-tick" style="--activity:${Math.min(24, 4 + row.moments * 2)}px"></span><small>${row.moments}</small></a>`).join('')}</div><p class="timeline-hint">${hourly ? 'Click an hour to zoom in.' : 'Click a day to zoom in.'} Scroll up to go deeper, down to step back. ${esc(zoneLabel())} time.</p><ol class="timeline">${grouped.slice(0, historyLimit).map((group) => momentGroupHTML(group, day)).join('') || '<li class="timeline-empty">No events in this window.</li>'}</ol>${grouped.length > historyLimit || older != null ? `<button class="subtle-button more-history" data-command="more-history">Show earlier events${grouped.length > historyLimit ? ` <span>${grouped.length - historyLimit}</span>` : ''}</button>` : ''}</section>` : '<div class="empty-state"><h2>No history yet.</h2><p>Asks, decisions, PRs, and finished work will appear here.</p></div>'}`;
+  }).join('')}</div><section class="timeline-panel" id="timeline-zoom" aria-label="Zoomable history"><div class="timeline-heading"><div><span class="eyebrow">${hour != null ? 'One hour' : day ? 'One day' : hourly ? (days.length === 1 ? dayLabel(days[0].day) : 'By hour') : esc(historyRangeLabel())}</span><h2>${day ? `${dayLabel(day, true)}${hour != null ? ` · ${hourClock(hour)}` : ''}` : 'Activity'}</h2></div><div class="timeline-zoom">${day ? link(historyHref(hour != null && !shortSpan ? day : null), '− Zoom out', 'subtle-button') : ''}${hour == null && zoomRow ? link(historyHref(zoomRow.day, hourly ? zoomRow.hour : undefined), '+ Zoom in', 'subtle-button') : ''}</div></div><div class="timeline-scale">${(hourly ? rows.filter((row) => row.moments) : days).map((row) => `<a href="${esc(historyHref(row.day, row.hour))}" class="timeline-day"><span>${esc(rowLabel(row))}</span><span class="timeline-tick" style="--activity:${Math.min(24, 4 + row.moments * 2)}px"></span><small>${row.moments}</small></a>`).join('')}</div><p class="timeline-hint">${hourly ? 'Click an hour to zoom in.' : 'Click a day to zoom in.'} Scroll up to go deeper, down to step back. ${esc(zoneLabel())} time.</p><ol class="timeline">${grouped.slice(0, historyLimit).map((group) => momentGroupHTML(group, day)).join('') || '<li class="timeline-empty">No events in this window.</li>'}</ol>${grouped.length > historyLimit || older != null ? `<button class="subtle-button more-history" data-command="more-history">Show earlier events${grouped.length > historyLimit ? ` <span>${grouped.length - historyLimit}</span>` : ''}</button>` : ''}</section>` : `<div class="empty-state"><h2>No history yet.</h2><p>Asks, decisions, PRs, and finished work will appear here.</p>${older != null ? '<button class="subtle-button more-history" data-command="more-history">Show earlier events</button>' : ''}</div>`}`;
 }
 
 function subject(id) {
@@ -3277,7 +3277,7 @@ function renderCcPages() {
   const rawDecided = liveDecision ? (pageOf(`page-${route.id}`) ?? pageOf(`page-${decId}`)) : null;
   const decided = hasDecisionStory(rawDecided, route.id, decId) ? rawDecided : null;
   const itemPage = item?.kind === 'Page' ? item.data : null;
-  const page = route.page === 'page' ? pageOf(route.id) : route.page === 'lane' ? pageOf(`page-${route.id}`) : (itemPage ?? decided ?? archivedDecPage);
+  const page = route.page === 'page' ? pageOf(route.id) : route.page === 'lane' ? (!view.drive ? pageOf(`page-${route.id}`) : null) : (itemPage ?? decided ?? archivedDecPage);
   if (page) {
     if (!page.rows) {
       if (fetchedItems.get(page.id) !== false) fetchItem(page.id);
@@ -3859,7 +3859,7 @@ function mergeMoments(base, incoming) {
 
 async function earlier() {
   const current = stream;
-  const page = await (await fetch(`/history?before=${older}`)).json();
+  const page = await (await fetch(`/history?${new URLSearchParams({ before: older, drive: streamDrive })}`)).json();
   if (stream !== current || !view) return;
   [moments, older] = [mergeMoments(humanizeMoments(page.history), moments), page.more];
   headingNameSet = null;

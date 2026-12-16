@@ -398,9 +398,9 @@ def model_of(run: Run) -> str | None:
     return run.model or (max(by, key=by.__getitem__) if by else None)
 
 
-def summary(state: State, at: float) -> dict[str, Any]:
+def summary(state: State, at: float, runs: list[Run] | None = None) -> dict[str, Any]:
     plan, (start, end) = budget(state), bounds(at, budget(state).zone)
-    runs, works = spent(state, at, plan.zone), drives(state)
+    runs, works = spent(state, at, plan.zone) if runs is None else runs, drives(state)
     total, kinds, by_key = sum(r.dollars for r in runs), defaultdict(int), tally(state, runs, works)
     by: dict[str, dict[str, float]] = {k: defaultdict(float) for k in ("lane", "role", "model", "class", "ask")}
     for r in runs:

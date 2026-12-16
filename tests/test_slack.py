@@ -1510,7 +1510,7 @@ async def test_markers_derive_from_structured_state_and_open_refs_not_phrasing_o
     story("post.published", inline_id, ref=f"{ROOT[:-1]}2")
 
     story("page", "dec-3", title="Release analysis", blocks=[{"kind": "text", "text": "Details."}])
-    page_post = next(p for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
+    page_post = next(p for p in story.state.of(Post) if p.about == "page-dec-3")
     story("post.published", page_post.id, ref=f"{ROOT[:-1]}3")
     page_open = await channel.draw(story.state[page_post.id], story.state)
     assert page_open.text == "🙋 Release analysis"
