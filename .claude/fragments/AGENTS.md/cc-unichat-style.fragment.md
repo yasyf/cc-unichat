@@ -30,6 +30,8 @@ Target Python 3.13+. Run `uv sync --extra dev` and `uv build`; CI runs `uv run p
 
 **Say what you observed.** Report something as working, fixed, blocked or impossible from what you saw, and say where you saw it: CI's result on the head you pushed, a log line, a row. For a code change in this repo that observation is CI on its pull request (ground rule 11), not a run of your own.
 
+**Demos.** A change someone can watch work gets a demo video linked from its PR, recorded once the PR is open and never a reason to hold it open or unmerged, and each project keeps one live cc-ui demo page; the `demo` skill says when and how.
+
 **Reproduce before fixing.** When something breaks, isolate the smallest failing case before editing or re-running. Re-running the whole command while changing code between runs hides the root cause; narrow to the one failing call, payload, or test first.
 
 **Research after repeated failure.** After ~2 failed approaches, stop guessing and gather evidence — search the web, read the docs and source — before a third attempt.
@@ -43,4 +45,3 @@ Target Python 3.13+. Run `uv sync --extra dev` and `uv build`; CI runs `uv run p
 **Testing.** The suite lives in `tests/` and CI grades it (ground rule 11). A change carries the test that fails without it and passes with it, written as the sequence the run showed. A test per case a brief or reviewer listed, a repeat of the same test, or coverage of behaviour the change did not alter costs lines, slows CI and has to be rewritten the next time that function changes. The first head of the checkout change (#223) arrived with three tests whose names repeated its brief's list; the head that merged had a single test covering the two behaviours the change added. When you touch a test file, cut the tests that no longer fail without the code they name. Assert specific values on decisions and state transitions, not wiring. The log is tested against a real SQLite file, never a mock.
 
 **Writing docs.** When writing or revising docs, a README, a tutorial, a how-to, or reference, use the `writing-docs` skill (Diataxis modes, voice rules, and runnable code-sample rules) and run `slop-cop check <file> --lang=markdown` before you finish.
-
