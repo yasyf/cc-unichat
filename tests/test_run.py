@@ -2388,6 +2388,7 @@ def test_every_worker_role_gets_shared_secret_hygiene_guidance_without_altering_
         "curl -v",
         "single non-sensitive setting",
         "Never attach, sample, signal or debug the live daemon PID; profile offline copies only.",
+        "Search only a named directory, never `/`, home or the scratch root; locate packages with `ccx repo locate`.",
     ):
         assert term in shared
     for role in cli.TASK_ROLES:
