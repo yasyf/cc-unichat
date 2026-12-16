@@ -80,11 +80,8 @@ def warm_run(state: State, about: str, now: float, *, cursor: bool = False, sinc
 def task_row(state: State, t: Task) -> dict[str, Any]:
     r = next((r for r in reversed(list(state.live(Run))) if r.about == t.id and r.role != "judge"), None)
     blk = hosts.blocked_by(state, t) if r is None else {}
-    st = (
-        ("held" if r.held is not None else "running")
-        if r
-        else ("blocked" if blk else "held" if hosts.HOLD_BOX in t.wait.until else "queued")
-    )
+    idle = "blocked" if blk else "held" if hosts.HOLD_BOX in t.wait.until else "queued"
+    st = ("held" if r.held is not None else "running") if r else idle
     row: dict[str, Any] = {"task": t.id, "role": t.role, "title": t.title or t.brief[:160], "status": st}
     row |= {"blocked_by": blk} if blk else {}
     if r is not None:
@@ -195,7 +192,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     holds = [
         {"id": h.id, "why": h.why, "frees": spend.clock(state, h.wait.deadline)}
         for h in state.live(Hold)
-        if h.wait and h.wait.deadline is not None
+        if h.wait.deadline is not None
     ]
     out |= {"open": rows, "tasks": told, "runs": slim} | ({"holds": holds} if holds else {})
     out |= {"caps": lane_caps(state, subject)} if is_lane else {}

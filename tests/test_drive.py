@@ -8257,6 +8257,9 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         daemon.submit("run.ended", live_run(daemon.state, jloc), {"outcome": "ok", "result": "local ok"})
         daemon.submit("run.ended", live_run(daemon.state, impl), {"outcome": "ok", "result": "cursor ok"})
         await settle_running(daemon)
+        if owner_run := daemon.state["lane-a"].run:
+            daemon.submit("run.ended", owner_run, {"outcome": "ok", "result": "noted"})
+            await settle_running(daemon)
         summaries = pages.ask_summaries(daemon.state, pages.runs_by(daemon.state), now[0])
         ask_st, ask_why = pages.ask_status(daemon.state[ask_id], summaries)
         assert ask_st == "held" and ask_why and "limit 924" in ask_why and "frees" in ask_why
