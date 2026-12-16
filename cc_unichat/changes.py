@@ -207,18 +207,15 @@ class Repo:
 
     async def land(self, change: Change, admin: bool = False) -> str | None:
         """Merge the green change at its head, by admin, or by auto-merge if it is not clean and the repo allows it."""
-        owner, _, name = (change.home or change.repo).partition("/")
-        fields = "autoMergeAllowed squashMergeAllowed rebaseMergeAllowed mergeCommitAllowed"
-        pr_q = f"pullRequest(number: {change.number}) {{ mergeable mergeStateStatus }}"
-        query = f'{{ repository(owner: "{owner}", name: "{name}") {{ {fields} {pr_q} }} }}'
-        r = json.loads(await gh("api", "graphql", "-f", f"query={query}"))["data"]["repository"]
-        pr = r["pullRequest"]
+        opts = "auto: autoMergeAllowed squash: squashMergeAllowed rebase: rebaseMergeAllowed merge: mergeCommitAllowed"
+        query = f'{{node(id:"{change.node}"){{... on PullRequest{{mergeable mergeStateStatus repository{{{opts}}}}}}}}}'
+        pr = json.loads(await gh("api", "graphql", "-f", f"query={query}"))["data"]["node"]
         status = "DIRTY" if pr["mergeable"] == "CONFLICTING" else pr["mergeStateStatus"]
-        auto = status != "CLEAN" and not admin and bool(r["autoMergeAllowed"])
+        auto = status != "CLEAN" and not admin and pr["repository"]["auto"]
         if status == "DIRTY" or status == "BEHIND" and not auto:
             return f"It {'conflicts with' if status == 'DIRTY' else 'is behind'} {change.base} and needs a rebase."
-        allowed = (("squash", "squashMergeAllowed"), ("rebase", "rebaseMergeAllowed"), ("merge", "mergeCommitAllowed"))
-        method = self.config.get("merge") or MERGES.get(change.repo) or next((m for m, k in allowed if r[k]), "squash")
+        allowed = (m for m in ("squash", "rebase", "merge") if pr["repository"][m])
+        method = self.config.get("merge") or MERGES.get(change.repo) or next(allowed)
         how = ["--admin"] if admin else ["--auto"] * auto
         await gh("pr", "merge", change.url, *how, f"--{method}", "--match-head-commit", change.head)
         return None

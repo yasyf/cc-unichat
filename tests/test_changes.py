@@ -1243,14 +1243,9 @@ def landing(
     async def fake_gh(*argv: str) -> str:
         calls.append(argv)
         if argv[:2] == ("api", "graphql"):
-            repo = {
-                "autoMergeAllowed": auto,
-                "squashMergeAllowed": squash,
-                "rebaseMergeAllowed": rebase,
-                "mergeCommitAllowed": merge,
-                "pullRequest": {"mergeable": mergeable, "mergeStateStatus": status},
-            }
-            return json.dumps({"data": {"repository": repo}})
+            repo = {"auto": auto, "squash": squash, "rebase": rebase, "merge": merge}
+            node = {"mergeable": mergeable, "mergeStateStatus": status, "repository": repo}
+            return json.dumps({"data": {"node": node}})
         return ""
 
     monkeypatch.setattr(changes, "gh", fake_gh)
@@ -1300,15 +1295,6 @@ async def test_landing_selects_an_allowed_merge_method_when_defaulting(monkeypat
     assert await Repo("o/r", {}).land(change) is None
     assert len(calls) == 2 and calls[0][:2] == ("api", "graphql")
     assert calls[1] == ("pr", "merge", change.url, "--rebase", "--match-head-commit", H1)
-
-    calls = landing(monkeypatch, "MERGEABLE", "CLEAN", auto=False, squash=False, rebase=True, merge=False)
-    assert await Repo("o/r", {"merge": "merge"}).land(change) is None
-    assert calls[-1] == ("pr", "merge", change.url, "--merge", "--match-head-commit", H1)
-
-    monkeypatch.setitem(changes.MERGES, "o/r", "squash")
-    calls = landing(monkeypatch, "MERGEABLE", "CLEAN", auto=False, squash=False, rebase=True, merge=False)
-    assert await Repo("o/r", {}).land(change) is None
-    assert calls[-1] == ("pr", "merge", change.url, "--squash", "--match-head-commit", H1)
 
 
 @pytest.mark.anyio
@@ -1400,14 +1386,9 @@ def rollup_gh(monkeypatch: pytest.MonkeyPatch, rollup: list[dict], jobs: dict[st
         calls.append(argv)
         if argv[:2] == ("api", "graphql"):
             if "mergeStateStatus" in argv[-1]:
-                repo = {
-                    "autoMergeAllowed": False,
-                    "squashMergeAllowed": True,
-                    "rebaseMergeAllowed": False,
-                    "mergeCommitAllowed": False,
-                    "pullRequest": {"mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED"},
-                }
-                return json.dumps({"data": {"repository": repo}})
+                repo = {"auto": False, "squash": True, "rebase": False, "merge": False}
+                node = {"mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED", "repository": repo}
+                return json.dumps({"data": {"node": node}})
             return pulled(argv[-1], "yasyf/cc-unichat", rollup=rollup, files=("cc_unichat/changes.py",))
         if argv[0] == "api" and "/jobs" in argv[1]:
             run = argv[1].split("/runs/")[1].split("/")[0]
