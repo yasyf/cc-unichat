@@ -7561,3 +7561,102 @@ async def test_explicit_kind_and_item_effort_applies_to_every_agent_role_and_omi
         assert argv[argv.index("--effort") + 1] == want, (item, argv)
     assert "model_reasoning_effort=xhigh" in codex_overrides(by_item["c_xhigh"])
     assert "model_reasoning_effort=medium" in codex_overrides(by_item["c_default"])
+
+
+async def test_live_daemon_follower_reads_appended_lines_without_rereading_growing_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "ALIVE", 0.05)
+    monkeypatch.setattr(run, "STEP", 0.02)
+    real_parse, real_follow = run.parse_json, run.follow
+    parses = follows = 0
+
+    def count_parse(raw: bytes | str) -> dict[str, Any]:
+        nonlocal parses
+        parses += 1
+        return real_parse(raw)
+
+    async def count_follow(effect_id: str, effect: Effect, state: State) -> Outcome | None:
+        nonlocal follows
+        follows += 1
+        return await real_follow(effect_id, effect, state)
+
+    def msg_line(i: int, tool: str, file: str) -> bytes:
+        ev = {
+            "type": "assistant",
+            "message": {
+                "id": f"m{i}",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "tool_use", "name": tool, "input": {"file_path": file}}],
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+            },
+        }
+        return (json.dumps(ev) + "\n").encode()
+
+    line5, line6 = msg_line(5, "Read", "partial.py"), msg_line(6, "Edit", "g.py")
+    path = spool(
+        tmp_path,
+        {"type": "ccu.start", "host": "local"},
+        b"".join(msg_line(i, "Read", f"f{i}.py") for i in range(5)) + line5[:17],
+    )
+    run_id = ""
+
+    async def fake_start(effect_id: str, effect: Effect, state: State) -> Outcome:
+        nonlocal run_id
+        run_id = effect.data["run"]
+        return "run.started", run_id, {"stream": str(path), "host": "local"}
+
+    monkeypatch.setattr(run, "parse_json", count_parse)
+    execs = {**EXECUTORS, "run.start": fake_start, "run.follow": count_follow, "title": title}
+    server = Daemon(Log(tmp_path / "log.db"), execs)
+    try:
+        server.submit("lane.configured", "lane-a", {"channel": "C1"})
+        server.submit("lane.asked", "lane-a", {"text": "stream test"})
+        await until_true(lambda: run_id and len(kinds(server, "run.alive", run_id)) == 1)
+        unit = (100 * 2.0 + 10 * 10.0) / 1_000_000
+        a1 = kinds(server, "run.alive", run_id)[0].data
+        assert (follows, parses, a1["progress"], a1["context"]) == (1, 7, "Read f4.py", 100)
+        assert a1["dollars"] == pytest.approx(5 * unit) and "offset" not in a1
+
+        parses = 0
+        user_line = b'{"type":"user","message":{"role":"user","content":[]}}\n'
+        with path.open("ab") as out:
+            out.write(line5[17:] + line6 + user_line)
+        await until_true(lambda: len(kinds(server, "run.alive", run_id)) == 2)
+        a2 = kinds(server, "run.alive", run_id)[1].data
+        assert (follows, parses, a2["progress"], a2["context"]) == (1, 3, "Edit g.py", 100)
+        assert a2["dollars"] == pytest.approx(7 * unit) and "offset" not in a2
+
+        parses = 0
+        end_lines = (
+            b'{"type":"ccu.head","head":"deadbeef"}\n'
+            + json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "result": "done",
+                    "session_id": "s-1",
+                    "modelUsage": {"claude-sonnet-5-5": {"inputTokens": 700, "outputTokens": 70, "costUSD": 0.42}},
+                }
+            ).encode()
+            + b"\n"
+            + (run.EXIT + "0}\n").encode()
+        )
+        with path.open("ab") as out:
+            out.write(end_lines)
+        await settle(server)
+        [ended] = kinds(server, "run.ended", run_id)
+        assert (follows, parses) == (1, 3)
+        assert (
+            ended.data["outcome"],
+            ended.data["head"],
+            ended.data["result"],
+            ended.data["dollars"],
+            ended.data["context"],
+            ended.data["offset"],
+        ) == ("ok", "deadbeef", "done", 0.42, 100, path.stat().st_size)
+    finally:
+        if server.timer:
+            server.timer.cancel()
+        server.log.db.close()
