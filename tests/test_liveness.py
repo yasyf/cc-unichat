@@ -81,6 +81,7 @@ def test_silent_living_run_is_never_reaped_across_many_leases_and_missing_heartb
     # A single failed check does not reap if the second check gets a heartbeat.
     assert fire() == [Effect("run.check", {"run": "run-3"})]
     story("effect.failed", "check-1", kind="run.check", error="TimeoutError()")
+    assert "effect.failed:run.check" not in story.state.defects
     assert fire() == [Effect("run.check", {"run": "run-3"})]
     assert story.state["run-3"].lapses == 2
     assert story("run.alive", "run-3", progress="still alive") == []
