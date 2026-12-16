@@ -52,14 +52,14 @@ html,body{margin:0;background:#fff}
 <body><div id="visual"></div><script type="application/json" id="source">SOURCE</script>
 <script>window.__done = new Promise((r) => { window.__finish = r; });
 addEventListener("error", () => { if (!window.__started) window.__finish(); });</script>
-<script type="module" onerror="window.__finish()">import { draw, LOCAL } from "./visuals.js";
+<script type="module" onerror="window.__finish()">import { draw, localGrammars } from "./visuals.js";
 window.__started = true;
 const host = document.getElementById("visual");
 const shown = JSON.parse(document.getElementById("source").textContent);
 try {
   await draw(host, shown.kind, shown.source);
   await document.fonts.ready;
-  document.documentElement.dataset.grammars = (await LOCAL).join(" ");
+  document.documentElement.dataset.grammars = (await localGrammars()).join(" ");
   const box = host.getBoundingClientRect(), pad = getComputedStyle(host);
   const shape = ":is(path,rect,circle,ellipse,line,polyline,polygon):not(.background):not([aria-hidden=true])";
   const hasMark = (el) => !el.closest("defs") && !el.matches("g.graph > polygon")

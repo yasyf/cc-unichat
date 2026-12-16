@@ -1,7 +1,9 @@
-import { draw, warm } from './visuals.js';
 import { mount, validate } from './node_modules/cc-ui/dist/arch-map.js';
 import './node_modules/cc-ui/dist/cc-page.js';
 import { diagram, hosted, isDrive } from './kinds.js';
+
+let visualsLoaded;
+const loadVisuals = () => (visualsLoaded ??= import('./visuals.js').catch((error) => { visualsLoaded = undefined; throw error; }));
 
 const $ = (selector, host = document) => host.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -805,7 +807,7 @@ async function ccVisualRenderer(fig, kind, source) {
     frame.className = 'cc-visual-frame';
     body.appendChild(frame);
     const next = { sig, body, done: false, state: 'loading', pending: null };
-    next.pending = draw(frame, kind, source).then(() => {
+    next.pending = loadVisuals().then(({ draw }) => draw(frame, kind, source)).then(() => {
       sizeDiagramSvg(frame, kind);
       const bar = document.createElement('div');
       bar.className = 'cc-visual-bar';
@@ -1393,8 +1395,8 @@ function initMobileSheet() {
   const dialog = document.createElement('dialog');
   dialog.id = 'mobile-sheet';
   dialog.className = 'mobile-sheet';
-  dialog.setAttribute('aria-label', 'Workspace menu');
-  dialog.innerHTML = '<header><div><span class="eyebrow">Workspace</span><h2>Menu</h2></div><button type="button" data-command="close-dialog" class="icon-button" aria-label="Close menu">×</button></header><div class="mobile-sheet-body"><button type="button" class="new-ask" data-command="general">＋ <span>New ask</span></button><div id="mobile-collections" class="mobile-collections"></div><div class="mobile-sheet-footer"><button type="button" id="mobile-notifications" data-command="notifications">Notifications</button><p id="mobile-connection" class="connection" role="status"><span class="connection-dot"></span>Connecting</p></div></div>';
+  dialog.setAttribute('aria-label', 'Navigation menu');
+  dialog.innerHTML = '<header><div><span class="eyebrow">Navigation</span><h2>Menu</h2></div><button type="button" data-command="close-dialog" class="icon-button" aria-label="Close menu">×</button></header><div class="mobile-sheet-body"><button type="button" class="new-ask" data-command="general">＋ <span>New ask</span></button><div id="mobile-collections" class="mobile-collections"></div><div class="mobile-sheet-footer"><button type="button" id="mobile-notifications" data-command="notifications">Notifications</button><p id="mobile-connection" class="connection" role="status"><span class="connection-dot"></span>Connecting</p></div></div>';
   document.body.appendChild(dialog);
 }
 
@@ -3121,7 +3123,7 @@ async function openFullVisual(kind, source, caption) {
   host.replaceChildren();
   dialog.showModal();
   try {
-    await draw(host, kind, source);
+    await (await loadVisuals()).draw(host, kind, source);
     const svg = ['mermaid', 'dot', 'chart'].includes(kind) ? host.querySelector('svg') : null;
     if (svg) {
       const vbW = svg.viewBox?.baseVal?.width || Number(svg.getAttribute('width')) || 0;
@@ -3448,7 +3450,8 @@ function connectStream(drive = route.params.has('drive') ? route.params.get('dri
     render();
     if (!warmed) {
       warmed = true;
-      if ('requestIdleCallback' in window) requestIdleCallback(warm); else setTimeout(warm, 0);
+      const doWarm = () => loadVisuals().then(({ warm }) => warm()).catch(() => {});
+      if ('requestIdleCallback' in window) requestIdleCallback(doWarm); else setTimeout(doWarm, 0);
     }
     notify(message.news ?? []);
     reviewOpenItem();
@@ -3467,7 +3470,7 @@ window.__ccuReady = async (keep = false) => {
   };
   const settled = () => {
     const s = document.getElementById('screen');
-    if (!s || s.querySelector('.loading-state') || [...fetchedItems.values()].includes(null) || document.fonts.status !== 'loaded') return false;
+    if (!view || !s || [...fetchedItems.values()].includes(null) || document.fonts.status !== 'loaded') return false;
     return [...document.querySelectorAll('cc-page')].every((p) => {
       const cs = p.dataset.ccState;
       if (cs === 'drawing') return false;
