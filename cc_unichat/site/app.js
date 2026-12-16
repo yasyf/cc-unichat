@@ -91,8 +91,14 @@ const fetchedOf = (id, kind) => { const got = fetchedItems.get(id); return got &
 const askOf = (id) => view.asks[id] ?? fetchedOf(id, 'ask');
 const taskOf = (id) => { const t = view.tasks[id], f = fetchedOf(id, 'task'); return t && f ? { ...f, ...t } : (t ?? f); };
 const changeOf = (id) => view.changes[id] ?? fetchedOf(id, 'change');
+const answeredSlots = new Map();
 const decisionOf = (id) => view.decisions[id] ?? fetchedOf(id, 'decision');
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
+const slotActive = (id) => {
+  const s = answeredSlots.get(id);
+  const r = receipts.get(id);
+  return Boolean(s && s.drive === view?.drive && (canUndo(decisionOf(id)) || r?.saved || r?.undone || r?.pending || r?.uncertain));
+};
 const runOf = (id) => { const r = view.runs.find((x) => x.id === id), f = fetchedOf(id, 'run'); return r && f ? { ...f, ...r } : (r ?? f); };
 const pageOf = (id) => { const p = view.pages?.[id], f = fetchedOf(id, 'page'); return p && f ? { ...f, ...p } : (p ?? f); };
 const hasDecisionStory = (p, rid, did) => Boolean(p && (p.summary || p.glance || p.has_blocks || p.blocks?.some((b) => !(b.kind === 'cards' && (b.items?.includes(rid) || b.items?.includes(did))))));
@@ -107,7 +113,7 @@ const openPageId = () => {
 };
 const reconcileReceipt = (id, d) => {
   const receipt = receipts.get(id);
-  if (!receipt || receipt.pending || receipt.error || !d || receipt.before === JSON.stringify(d)) return false;
+  if (!receipt || receipt.pending || receipt.error || !d || (receipt.before === JSON.stringify(d) && !(receipt.undone && d.open))) return false;
   receipts.delete(id);
   return true;
 };
@@ -1341,18 +1347,35 @@ function projectFor(value) {
   return view.projects.find((p) => p.key === value || p.name === value);
 }
 
-function filteredQueue(show = route.params.get('show') ?? 'all') {
+function queueMatches(q, show = route.params.get('show') ?? 'all') {
   const project = route.page === 'project' ? route.id : null;
   const priority = route.page === 'priority' ? route.id : route.params.get('priority');
   const lane = route.page === 'lane' ? route.id : null;
-  return view.queue.filter((q) => (show === 'all' || q.kind === (show === 'changes' ? 'change' : 'decision')) && (project == null || q.project === (projectFor(project)?.name ?? project)) && (!priority || q.priorities.includes(priority) || q.lane === priority) && (!lane || q.lane === lane));
+  return (show === 'all' || q.kind === (show === 'changes' ? 'change' : 'decision')) && (project == null || q.project === (projectFor(project)?.name ?? project)) && (!priority || q.priorities.includes(priority) || q.lane === priority) && (!lane || q.lane === lane);
+}
+
+function filteredQueue(show = route.params.get('show') ?? 'all') {
+  return view.queue.filter((q) => queueMatches(q, show));
+}
+
+function queueSlots(show = route.params.get('show') ?? 'all') {
+  const open = filteredQueue(show);
+  const openIds = new Set(open.map((q) => q.id));
+  const merged = [...open];
+  const requested = route.page === 'queue' ? route.id : route.params.get('focus');
+  const kept = [...answeredSlots.entries()]
+    .filter(([id, s]) => !openIds.has(id) && s.drive === view.drive && queueMatches(s.item, show) && (id === focusId || id === requested || slotActive(id)))
+    .sort(([, a], [, b]) => a.index - b.index);
+  for (const [, s] of kept) merged.splice(Math.min(s.index, merged.length), 0, s.item);
+  return merged;
 }
 
 function focused() {
-  const list = filteredQueue();
+  const list = queueSlots();
+  const open = filteredQueue();
   const requested = route.page === 'queue' ? route.id : route.params.get('focus');
   let item = list.find((q) => q.id === requested) ?? list.find((q) => q.id === focusId);
-  if (!item) item = list[Math.min(focusIndex, list.length - 1)];
+  if (!item) item = open[Math.min(focusIndex, open.length - 1)] ?? list[Math.min(focusIndex, list.length - 1)];
   focusId = item?.id ?? null;
   focusIndex = Math.max(0, list.findIndex((q) => q.id === focusId));
   return item;
@@ -1448,8 +1471,8 @@ function renderChrome() {
   $('#attention-band').hidden = !hasBand;
   if ($('#ask-dialog')?.open) patch('#general-composer', composer('', true));
   patch('#keys-content', `<dl class="shortcut-list">${entries(view.keys).map(([key, description]) => `<div><dt><kbd>${esc(key)}</kbd></dt><dd>${esc(description)}</dd></div>`).join('')}<div><dt><kbd>?</kbd></dt><dd>Show keyboard shortcuts</dd></div><div><dt><kbd>Esc</kbd></dt><dd>Close this sheet</dd></div></dl>`);
-  const hasQueueItems = isQueuePage() && filteredQueue().length > 0;
-  const hasItemChoices = route.page === 'item' && Boolean(currentActionItem()?.options?.length && (!decisionOf(route.id) || decisionOf(route.id).open));
+  const hasQueueItems = isQueuePage() && queueSlots().length > 0;
+  const hasItemChoices = route.page === 'item' && Boolean(currentActionItem()?.options?.length && (!decisionOf(route.id) || decisionOf(route.id).open || receipts.get(route.id)?.undone));
   patch('#key-hints', hasQueueItems ? '<span><kbd>j</kbd><kbd>k</kbd> move</span><span><kbd>1–9</kbd> choose</span><span><kbd>/</kbd> ask</span><button data-command="keys"><kbd>?</kbd> all keys</button>' : hasItemChoices ? '<span><kbd>1–9</kbd> choose</span><span><kbd>/</kbd> ask</span><button data-command="keys"><kbd>?</kbd> all keys</button>' : isQueuePage() || route.page === 'item' ? '<span><kbd>/</kbd> ask</span><button data-command="keys"><kbd>?</kbd> all keys</button>' : '<span><kbd>g</kbd> then <kbd>q</kbd> queue</span><button data-command="keys"><kbd>?</kbd> all keys</button>');
   renderReceipt();
 }
@@ -1484,11 +1507,13 @@ function runChip(run) {
 function actionReceipt(id) {
   const receipt = receipts.get(id);
   const cls = receipt?.error ? 'action-error' : receipt?.uncertain || receipt?.pending ? 'muted' : '';
+  const undoBtn = receipt?.saved ? ` <button class="text-button" data-undo="${esc(id)}">Undo <kbd>u</kbd></button>` : '';
   const text = !receipt ? ''
     : receipt.error ? esc(receipt.error)
       : receipt.uncertain ? esc(receipt.uncertain)
-        : receipt.pending ? `Sending…${receipt.label ? ` · ${esc(receipt.label)}` : ''}`
-          : `✓ ${receipt.saved ? 'Saved' : 'Sent'}${receipt.label ? ` · ${esc(receipt.label)}` : ''}`;
+        : receipt.pending ? (receipt.undo ? 'Undoing…' : `Sending…${receipt.label ? ` · ${esc(receipt.label)}` : ''}`)
+          : receipt.undone ? '✓ Undone'
+            : `✓ ${receipt.saved ? 'Saved' : 'Sent'}${receipt.label ? ` · ${esc(receipt.label)}` : ''}${undoBtn}`;
   return `<div class="item-receipt ${cls}" data-key="receipt-${esc(id)}" role="status">${text}</div>`;
 }
 
@@ -1497,9 +1522,10 @@ function choices(item) {
   const block = decision?.doc?.blocks?.find((b) => b.kind === 'options');
   const options = item.options ?? decision?.options ?? [];
   const receipt = receipts.get(item.id);
-  const pending = Boolean(receipt && !receipt.error);
-  const closed = decision && !decision.open;
-  const undoButton = canUndo(decision) ? ` <button class="text-button" data-undo="${esc(item.id)}">Undo <kbd>u</kbd></button>` : '';
+  const reopened = Boolean(receipt?.undone);
+  const pending = Boolean(receipt && !receipt.error && !reopened);
+  const closed = !reopened && decision && !decision.open;
+  const undoButton = canUndo(decision) ? ` <button class="text-button" data-undo="${esc(item.id)}"${pending ? ' disabled' : ''}>Undo <kbd>u</kbd></button>` : '';
   const outcome = closed && decision.answer
     ? `<p class="answered">${esc(answeredText(decision.answer, decision.answered_at ?? decision.closed_at, true))}${undoButton}</p>`
     : closed && decision.closed
@@ -1535,7 +1561,7 @@ function focusCard(item, embedded = false) {
   const full = (!embedded && route.page === 'item') || isPrimaryDecision(item.id);
   const doc = decision?.doc && full ? { ...decision.doc, blocks: decision.doc.blocks.filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${item.id}|`))) } : decision?.doc;
   const cardHeading = full ? (decision?.doc?.title || (item.kind === 'change' ? formatPrTitle(item.title) : item.title)) : '';
-  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}${item.kind === 'change' ? 'Pull request' : 'Decision'}</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${filteredQueue().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.change || item.id), esc(item.kind === 'change' ? formatPrTitle(item.title) : item.title), '', item.kind === 'change' ? item.title : '')}</${heading}><div class="card-reason"${full && decision && !decision.open ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div><div class="card-story" data-key="story-${esc(item.id)}">${change ? `${change.lead?.why ? `<section class="story-beat"><span class="eyebrow">Why this exists</span><p>${inline(change.lead.why)}</p></section>` : ''}${change.lead?.what ? `<section class="story-beat"><span class="eyebrow">What changes</span><p>${inline(change.lead.what)}</p></section>` : ''}${change.lead?.downstream ? `<section class="story-beat matters"><span class="eyebrow">What happens next</span><p>${inline(change.lead.downstream)}</p></section>` : ''}${riskPreview(change.body) ? `<section class="risk-preview"><span class="eyebrow">The tradeoff</span><div class="clamp-two">${markdown(riskPreview(change.body), `risk-${item.id}`)}</div></section>` : ''}${checks(change, item.change)}${change.refused ? `<p class="action-error">${esc(change.refused)}</p>` : ''}` : docPage(doc, `story-${item.id}`, { choices: false })}</div>${choices(item)}<div class="card-bottom">${full ? '' : link(itemHref(item.change || item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id, cardHeading) : ''}</article>`;
+  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}${item.kind === 'change' ? 'Pull request' : 'Decision'}</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${queueSlots().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.change || item.id), esc(item.kind === 'change' ? formatPrTitle(item.title) : item.title), '', item.kind === 'change' ? item.title : '')}</${heading}><div class="card-reason"${full && decision && !decision.open && !receipts.get(item.id)?.undone ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div><div class="card-story" data-key="story-${esc(item.id)}">${change ? `${change.lead?.why ? `<section class="story-beat"><span class="eyebrow">Why this exists</span><p>${inline(change.lead.why)}</p></section>` : ''}${change.lead?.what ? `<section class="story-beat"><span class="eyebrow">What changes</span><p>${inline(change.lead.what)}</p></section>` : ''}${change.lead?.downstream ? `<section class="story-beat matters"><span class="eyebrow">What happens next</span><p>${inline(change.lead.downstream)}</p></section>` : ''}${riskPreview(change.body) ? `<section class="risk-preview"><span class="eyebrow">The tradeoff</span><div class="clamp-two">${markdown(riskPreview(change.body), `risk-${item.id}`)}</div></section>` : ''}${checks(change, item.change)}${change.refused ? `<p class="action-error">${esc(change.refused)}</p>` : ''}` : docPage(doc, `story-${item.id}`, { choices: false })}</div>${choices(item)}<div class="card-bottom">${full ? '' : link(itemHref(item.change || item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id, cardHeading) : ''}</article>`;
 }
 
 function activeQueueAsks() {
@@ -1551,11 +1577,15 @@ function activeQueueAsks() {
 }
 
 function queueHTML() {
-  const list = filteredQueue();
+  const list = queueSlots();
   const item = focused();
   const moving = activeQueueAsks();
+  const rowWhy = (q) => {
+    const r = receipts.get(q.id), d = decisionOf(q.id);
+    return r?.undone ? 'Undone' : r?.saved ? `Saved · ${r.label}` : d && !d.open && d.answer ? `Answered · ${d.answer}` : (q.answering ? 'Reply in progress' : q.why);
+  };
   const top = item
-    ? `<div class="queue-layout">${focusCard(item)}${list.length > 1 ? `<aside class="queue-rail" aria-label="Ranked queue"><div class="rail-heading"><span class="eyebrow">In this queue</span><span>${list.length}</span></div><ol>${list.map((q, i) => `<li data-key="rail-${esc(q.id)}"><a href="${esc(focusHref(q.id))}" class="queue-row ${q.id === item.id ? 'selected' : ''}"${q.id === item.id ? ' aria-current="true"' : ''}><span class="row-number">${String(i + 1).padStart(2, '0')}</span><span class="row-content"><span class="row-meta">${q.rank === 0 ? '<span class="incident-dot"></span>' : ''}${esc(q.project ?? '')} · ${q.kind === 'change' ? 'PR' : 'Decision'}</span><span class="row-title"${q.kind === 'change' ? ` title="${esc(q.title)}"` : ''}>${esc(q.kind === 'change' ? formatPrTitle(q.title) : q.title)}</span><span class="row-why">${esc(q.answering ? 'Reply in progress' : q.why)}</span></span></a></li>`).join('')}</ol><div class="rail-step"><button data-step="-1" aria-label="Previous item"${focusIndex === 0 ? ' disabled' : ''}>↑ <kbd>k</kbd></button><button data-step="1" aria-label="Next item"${focusIndex === list.length - 1 ? ' disabled' : ''}>↓ <kbd>j</kbd></button></div></aside>` : ''}</div>`
+    ? `<div class="queue-layout">${focusCard(item)}${list.length > 1 ? `<aside class="queue-rail" aria-label="Ranked queue"><div class="rail-heading"><span class="eyebrow">In this queue</span><span>${list.length}</span></div><ol>${list.map((q, i) => `<li data-key="rail-${esc(q.id)}"><a href="${esc(focusHref(q.id))}" class="queue-row ${q.id === item.id ? 'selected' : ''}"${q.id === item.id ? ' aria-current="true"' : ''}><span class="row-number">${String(i + 1).padStart(2, '0')}</span><span class="row-content"><span class="row-meta">${q.rank === 0 ? '<span class="incident-dot"></span>' : ''}${esc(q.project ?? '')} · ${q.kind === 'change' ? 'PR' : 'Decision'}</span><span class="row-title"${q.kind === 'change' ? ` title="${esc(q.title)}"` : ''}>${esc(q.kind === 'change' ? formatPrTitle(q.title) : q.title)}</span><span class="row-why">${esc(rowWhy(q))}</span></span></a></li>`).join('')}</ol><div class="rail-step"><button data-step="-1" aria-label="Previous item"${focusIndex === 0 ? ' disabled' : ''}>↑ <kbd>k</kbd></button><button data-step="1" aria-label="Next item"${focusIndex === list.length - 1 ? ' disabled' : ''}>↓ <kbd>j</kbd></button></div></aside>` : ''}</div>`
     : moving.length
       ? `<div class="queue-clear"><span><span class="empty-symbol">✓</span>${view.queue.length ? 'Nothing in this view needs you.' : 'Nothing waits on you.'}</span>${view.queue.length ? link('#/queue', 'See your full queue →') : link('#/now', 'Open Now →')}</div>`
       : `<div class="empty-state"><span class="empty-symbol">✓</span><h2>${view.queue.length ? 'Nothing in this view needs you.' : 'Nothing waits on you.'}</h2><p>${view.queue.length ? link('#/queue', 'See your full queue →') : link('#/now', 'See what’s moving →')}</p></div>`;
@@ -1883,7 +1913,7 @@ function scopeHTML() {
   const overview = proj && visibleProjectLanes(proj).length
     ? projectLanesHTML(proj)
     : `<div class="scope-overview"><div class="eyebrow">${route.page === 'priority' ? 'Across projects' : 'Open asks'}</div><div class="workstream-body">${asks.map(([id, ask]) => askSummaryHTML(id, ask, { showProject: route.page === 'priority' })).join('') || '<p class="muted empty-inline">No open work here.</p>'}</div></div>`;
-  return `<div class="scope-page">${status}${overview}${filteredQueue('all').length ? `<div class="section-heading"><h2>Needs your call <span class="count-pill">${filteredQueue().length}</span></h2></div>${filters()}${queueHTML()}` : ''}${shouldShowMap('now') ? `<div class="section-heading"><h2>Work map</h2><span class="muted">Scroll to zoom</span></div>${mapHTML('now')}` : ''}</div>`;
+  return `<div class="scope-page">${status}${overview}${filteredQueue('all').length || [...answeredSlots.keys()].some((id) => slotActive(id)) ? `<div class="section-heading"><h2>Needs your call <span class="count-pill">${filteredQueue().length}</span></h2></div>${filters()}${queueHTML()}` : ''}${shouldShowMap('now') ? `<div class="section-heading"><h2>Work map</h2><span class="muted">Scroll to zoom</span></div>${mapHTML('now')}` : ''}</div>`;
 }
 
 function shouldShowMap(type) {
@@ -3006,12 +3036,12 @@ function renderContext() {
 function renderReceipt() {
   const current = lastAnswer && receipts.get(lastAnswer.id);
   const decision = lastAnswer && decisionOf(lastAnswer.id);
-  if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && !current?.saved && (!decision || (!decision.open && !canUndo(decision)))) lastAnswer = null;
+  if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && (!decision || (!decision.open && !canUndo(decision)))) lastAnswer = null;
   const html = !lastAnswer ? ''
     : current?.error ? `<span class="action-error">${esc(current.error)}</span>`
       : current?.uncertain ? `<span class="muted">${esc(current.uncertain)}</span>`
-        : current?.pending ? '<span class="muted">Sending…</span>'
-          : current?.saved ? `<span>✓ Saved · ${esc(lastAnswer.label)}</span>`
+        : current?.pending ? `<span class="muted">${current.undo ? 'Undoing…' : 'Sending…'}</span>`
+          : current?.saved ? `<span>✓ Saved · ${esc(lastAnswer.label)}</span><button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>`
             : `<span>${esc(lastAnswer.label)}</span>${canUndo(decision) ? `<button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>` : ''}`;
   patch('#receipt', html);
 }
@@ -3022,14 +3052,19 @@ function render() {
   renderPage();
 }
 
-async function act(action, value, { receiptId, label = '', answer = false, head, fromCustom = false } = {}) {
+async function act(action, value, { receiptId, label = '', answer = false, undo = false, head, fromCustom = false } = {}) {
   const id = receiptId ?? action;
+  const isUndo = Boolean(undo || action.startsWith('undo:') || (action.startsWith('key:') && value === 'u'));
   const prior = receipts.get(id);
-  if (prior?.pending || (prior?.decision && !prior.error)) return false;
-  const decision = Boolean(answer || action.startsWith('undo:') || (action.startsWith('key:') && value === 'u'));
-  const receipt = { label, pending: true, decision, before: JSON.stringify(decisionOf(id) ?? null) };
+  if (prior?.pending || (prior?.decision && !prior.error && !prior.undone && !(isUndo && prior.saved)) || (answer && !prior?.undone && decisionOf(id)?.open === false)) return false;
+  const decision = Boolean(answer || isUndo);
+  const existingSlot = answer ? answeredSlots.get(id) : null;
+  const queued = answer ? (view?.queue?.find((q) => q.id === id) ?? existingSlot?.item ?? null) : null;
+  const slotIndex = existingSlot ? existingSlot.index : (queued ? queueSlots().findIndex((q) => q.id === id) : -1);
+  const receipt = { label, pending: true, decision, undo: isUndo, before: JSON.stringify(decisionOf(id) ?? null) };
   receipts.set(id, receipt);
   if (answer) lastAnswer = { id, label: label || 'Answer sent' };
+  if (queued && slotIndex >= 0) answeredSlots.set(id, { item: queued, index: slotIndex, drive: view.drive });
   const refresh = () => {
     const ids = new Set();
     if (!(id in (view?.decisions ?? {}))) {
@@ -3047,11 +3082,16 @@ async function act(action, value, { receiptId, label = '', answer = false, head,
     if (response.status !== 200) {
       receipt.error = (await response.json()).error;
       receipt.pending = false;
+      if (answer && !existingSlot) answeredSlots.delete(id);
       render();
       return false;
     }
     receipt.pending = false;
     if (answer) receipt.saved = true;
+    if (isUndo) {
+      receipt.undone = true;
+      lastAnswer = null;
+    }
     if (decision) reconcileReceipt(id, decisionOf(id));
     refresh();
     render();
@@ -3077,12 +3117,12 @@ async function act(action, value, { receiptId, label = '', answer = false, head,
 function undone(id) {
   lastAnswer = null;
   renderReceipt();
-  if (isQueuePage()) location.hash = focusHref(id);
+  if (isQueuePage() && focusId !== id) location.hash = focusHref(id);
 }
 
 function step(delta) {
   if (!isQueuePage()) return;
-  const list = filteredQueue();
+  const list = queueSlots();
   focused();
   const next = list[focusIndex + delta];
   if (next) location.hash = focusHref(next.id);
@@ -3227,7 +3267,7 @@ document.addEventListener('click', (event) => {
   const answer = event.target.closest('[data-answer]');
   if (answer) { act(`answer:${answer.dataset.answer}`, answer.dataset.value, { receiptId: answer.dataset.answer, label: answer.dataset.value, answer: true, head: answer.dataset.head }); return; }
   const undo = event.target.closest('[data-undo]');
-  if (undo) { act(`undo:${undo.dataset.undo}`, '', { receiptId: undo.dataset.undo, label: 'Undo' }).then((ok) => { if (ok) undone(undo.dataset.undo); }); return; }
+  if (undo) { act(`undo:${undo.dataset.undo}`, '', { receiptId: undo.dataset.undo, label: 'Undo', undo: true }).then((ok) => { if (ok) undone(undo.dataset.undo); }); return; }
   const stop = event.target.closest('[data-stop]');
   if (stop) { const why = prompt('Stop this task? Why?', 'You stopped this on the dashboard.'); if (why) act(`stop:${stop.dataset.stop}`, why, { label: 'Stopped' }); return; }
   const next = event.target.closest('[data-step]');
@@ -3345,15 +3385,17 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'j' || event.key === 'k') { if (isQueuePage()) event.preventDefault(); step(event.key === 'j' ? 1 : -1); return; }
   if (event.key === 'o' && item) { event.preventDefault(); location.hash = itemHref(item.change || item.id); return; }
   if (event.key === 'u') {
-    const picked = [lastAnswer?.id, item && view.decisions[item.id]?.answer ? item.id : null];
-    const id = picked.find((x) => x && canUndo(decisionOf(x)));
-    if (id) { event.preventDefault(); act(`key:${id}`, 'u', { receiptId: id, label: 'Undo' }).then((ok) => { if (ok) undone(id); }); }
+    const picked = [item?.id, lastAnswer?.id];
+    const id = picked.find((x) => x && (canUndo(decisionOf(x)) || receipts.get(x)?.saved));
+    if (id) { event.preventDefault(); act(`key:${id}`, 'u', { receiptId: id, label: 'Undo', undo: true }).then((ok) => { if (ok) undone(id); }); }
     return;
   }
-  if (!item || receipts.get(item.id) && !receipts.get(item.id).error) return;
+  const curReceipt = item && receipts.get(item.id);
+  const curDecision = item && decisionOf(item.id);
+  if (!item || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;
   if (event.key === 'a' && item.kind === 'change' || /^[1-9]$/.test(event.key) && item.options?.[Number(event.key) - 1]) {
     event.preventDefault();
-    act(`key:${item.id}`, event.key, { receiptId: item.id, label: event.key === 'a' ? (item.options?.[0] ?? 'Merge') : item.options[Number(event.key) - 1], answer: true, head: view.changes[item.change]?.head });
+    act(`key:${item.id}`, event.key, { receiptId: item.id, label: event.key === 'a' ? 'Merge' : item.options[Number(event.key) - 1], answer: true, head: view.changes[item.change]?.head });
   }
 });
 
@@ -3425,7 +3467,7 @@ const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes(route.page) ? route.id || '' : '');
 
 function inView(page, id) {
-  if (page === 'queue') return view.queue.some((q) => q.id === id);
+  if (page === 'queue') return view.queue.some((q) => q.id === id) || answeredSlots.has(id);
   if (page === 'page') return Boolean(view.pages?.[id] || view.listed?.some((p) => p.id === id));
   if (page === 'item') return Boolean(view.asks[id] || view.tasks[id] || view.changes[id] || view.decisions[id] || view.pages[id] || view.citations?.[id] || view.runs.some((r) => r.id === id));
   return true;
@@ -3474,6 +3516,7 @@ function connectStream(drive = route.params.has('drive') ? route.params.get('dri
       if (id in view.decisions) reconcileReceipt(id, view.decisions[id]);
     }
     if (maybeReload()) return;
+    for (const q of view.queue) if (!receipts.get(q.id)?.saved) answeredSlots.delete(q.id);
     refreshOpenPage();
     render();
     if (!warmed) {
