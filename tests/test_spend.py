@@ -1494,8 +1494,9 @@ def test_drives_isolate_other_spend_holds_raises_and_names_each_drive() -> None:
     assert len(raises) == 1
     raise_a = raises[0]
     assert raise_a.key == ask_a and raise_a.ask == ask_a and raise_a.lane == "lane-a"
-    assert "Alpha storage" in raise_a.doc["title"]
-    assert f"Alpha storage ({ask_a})" in raise_a.doc["blocks"][0]["happened"]
+    assert raise_a.doc["title"] == "Drive Alpha storage reached its spend ceiling"
+    assert "Drive Alpha storage spent $1.00" in raise_a.doc["blocks"][0]["happened"]
+    assert ask_a not in raise_a.doc["title"] and ask_a not in raise_a.doc["blocks"][0]["happened"]
 
     eff_b = story("drive.started", "lane-b", drive=d_b)
     seq_b = story.state.seq
@@ -1521,8 +1522,9 @@ def test_drives_isolate_other_spend_holds_raises_and_names_each_drive() -> None:
     r_b3 = next(r for r in story.state.live(Run) if r.about == t_b3)
     assert r_b3.held is not None and r_b3.wait == until(BUDGET)
     raise_b = next(r for r in story.state.live(Raise) if r.key == ask_b)
-    assert "Beta ranking" in raise_b.doc["title"]
-    assert f"Beta ranking ({ask_b})" in raise_b.doc["blocks"][0]["happened"]
+    assert raise_b.doc["title"] == "Drive Beta ranking reached its spend ceiling"
+    assert "Drive Beta ranking spent $1.00" in raise_b.doc["blocks"][0]["happened"]
+    assert ask_b not in raise_b.doc["title"] and ask_b not in raise_b.doc["blocks"][0]["happened"]
 
     released = story("decision.answered", raise_a.id, answer=raise_a.label)
     started_about = {e.data["about"] for e in released if e.kind == "run.start"}
@@ -1537,3 +1539,85 @@ def test_drives_isolate_other_spend_holds_raises_and_names_each_drive() -> None:
     story("decision.answered", raise_b.id, answer=KEEP)
     assert story.state[r_b3.id].held is not None
     assert not story.state.defects and dangling(story.state) == [] and stalled(story.state) == []
+
+
+def test_spend_gate_and_summary_compute_drives_once_and_omit_zero_spend_drives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cc_unichat import spend
+
+    story = Story()
+    story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY, caps=10)
+    for name, ch in (("lane-a", "C1"), ("lane-b", "C2"), ("lane-c", "C3")):
+        story("lane.configured", name, channel=ch)
+
+    d_a = {
+        "deliverable": "Alpha storage",
+        "items": [
+            {"id": "a1", "worker": "builder", "brief": "part 1"},
+            {"id": "a2", "worker": "builder", "brief": "part 2", "after": ["a1"]},
+            {"id": "a3", "worker": "builder", "brief": "part 3", "after": ["a1"]},
+        ],
+    }
+    d_b = {
+        "deliverable": "Beta ranking",
+        "items": [
+            {"id": "b1", "worker": "builder", "brief": "part 1"},
+            {"id": "b2", "worker": "builder", "brief": "part 2", "after": ["b1"]},
+        ],
+    }
+    d_c = {
+        "deliverable": "Gamma idle",
+        "items": [{"id": "c1", "worker": "builder", "brief": "part 1"}],
+    }
+
+    story("drive.started", "lane-a", drive=d_a)
+    ask_a, t_a1 = f"ask-{story.state.seq}", f"task-{story.state.seq}.a1"
+    story("drive.started", "lane-b", drive=d_b)
+    ask_b, t_b1 = f"ask-{story.state.seq}", f"task-{story.state.seq}.b1"
+    story("drive.started", "lane-c", drive=d_c)
+    ask_c, t_c1 = f"ask-{story.state.seq}", f"task-{story.state.seq}.c1"
+
+    r_a1 = next(r.id for r in story.state.live(Run) if r.about == t_a1)
+    r_b1 = next(r.id for r in story.state.live(Run) if r.about == t_b1)
+    r_c1 = next(r.id for r in story.state.live(Run) if r.about == t_c1)
+
+    story("run.ended", r_a1, outcome="ok", dollars=1.0)
+    story("run.ended", r_b1, outcome="ok", dollars=1.0)
+    assert len([r for r in story.state.live(Run) if r.held is not None]) == 3
+    assert len(list(story.state.live(Raise))) == 2
+
+    drive_scans, real_drives = 0, spend.drives
+    used_calls, real_used = 0, spend.used
+
+    def count_drives(state: State) -> set[str]:
+        nonlocal drive_scans
+        drive_scans += 1
+        return real_drives(state)
+
+    def count_used(state: State, key: str, at: float, works: set[str]) -> float:
+        nonlocal used_calls
+        used_calls += 1
+        return real_used(state, key, at, works)
+
+    monkeypatch.setattr(spend, "drives", count_drives)
+    monkeypatch.setattr(spend, "used", count_used)
+
+    story("run.alive", r_c1, offset=1, progress="working")
+    assert drive_scans == 1
+
+    drive_scans = used_calls = 0
+    shown = summary(story.state, story.at)
+    assert drive_scans == 1 and used_calls == 0
+    assert shown["ceilings"][f"drive Alpha storage ({ask_a})"] == pytest.approx([1.0, 1.0])
+    assert shown["ceilings"][f"drive Beta ranking ({ask_b})"] == pytest.approx([1.0, 1.0])
+    assert f"drive Gamma idle ({ask_c})" not in shown["ceilings"]
+
+    idle = Story()
+    idle("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY, caps=10)
+    idle("lane.configured", "lane-i", channel="C9")
+    idle("drive.started", "lane-i", drive=d_c)
+    r_i1 = next(r.id for r in idle.state.live(Run) if r.role == "builder")
+    drive_scans = 0
+    idle("run.alive", r_i1, offset=1, progress="working")
+    assert drive_scans == 0
