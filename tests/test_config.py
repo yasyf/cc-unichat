@@ -432,7 +432,7 @@ def drawn(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     return doms
 
 
-async def test_a_code_picture_highlights_sand_with_the_target_repos_grammar_and_redraws_when_it_changes(
+async def test_a_code_picture_highlights_sand_with_the_target_repos_grammar_and_keeps_it_when_the_grammar_changes(
     tmp_path: Path, layers: tuple[Path, Path], drawn: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     state, _ = layers
@@ -447,9 +447,8 @@ async def test_a_code_picture_highlights_sand_with_the_target_repos_grammar_and_
     assert len(drawn) == 1
     (layers[1] / "grammars").mkdir()
     (layers[1] / "grammars/sand.js").write_text(SAND.replace("pebble dune", "orders"))
-    redrawn = await picture.draw("code:sand", "pebble orders dune paid", tmp_path / "pictures")
-    assert redrawn != out and len(drawn) == 2 and png_box(redrawn) == drawn_box(drawn[1])
-    assert 'pebble <span class="hljs-keyword">orders</span> dune' in drawn[1]
+    assert await picture.draw("code:sand", "pebble orders dune paid", tmp_path / "pictures") == out
+    assert len(drawn) == 1
 
 
 async def test_a_grammar_that_fails_to_load_is_logged_and_the_picture_still_draws(

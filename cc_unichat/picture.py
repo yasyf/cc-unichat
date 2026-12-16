@@ -163,11 +163,6 @@ class DevTools(asyncio.Protocol):
         return reply["result"].get("value")
 
 
-def named(kind: str, source: str, grammars: dict[str, str]) -> str:
-    parts = (kind, source, PAGE, (SITE / "visuals.js").read_text(), (SITE / "package.json").read_text())
-    return hashlib.sha256("\n".join((*parts, json.dumps(grammars, sort_keys=True))).encode()).hexdigest()[:16]
-
-
 def grammar(name: str, grammars: dict[str, str]) -> tuple[int, bytes]:
     if not name:
         return 200, response(200, json.dumps(sorted(grammars)).encode())
@@ -176,7 +171,7 @@ def grammar(name: str, grammars: dict[str, str]) -> tuple[int, bytes]:
 
 
 async def draw(kind: str, source: str, folder: Path) -> Path:
-    if (out := folder / f"{named(kind, source, grammars := config.grammars())}.png").is_file():
+    if (out := folder / f"{hashlib.sha256(f'{kind}/{source}'.encode()).hexdigest()[:16]}.png").is_file():
         return out
     if not (MODULES / "cc-ui/package.json").is_file():
         raise PictureError("cc-ui is not installed yet")
@@ -201,7 +196,7 @@ async def draw(kind: str, source: str, folder: Path) -> Path:
         for name in ("visuals.js", "vendor"):
             (root / name).symlink_to(SITE / name)
         (root / "node_modules").symlink_to(MODULES)
-        async with await asyncio.start_server(served(root, grammars), "127.0.0.1", 0) as server:
+        async with await asyncio.start_server(served(root, config.grammars()), "127.0.0.1", 0) as server:
             page = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/visual.html"
             _, png = await capture(page, Path(scratch) / "profile", scale=SCALE, wait=WAIT_DRAWN, clip=verdict)
             out.write_bytes(png)
