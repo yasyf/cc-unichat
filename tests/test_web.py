@@ -5509,8 +5509,8 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             "const icon = () => '', isQueuePage = () => false;",
             "const shouldShowMap = () => false, hideCitation = () => {}, reviewOpenItem = () => {};",
             "const thread = (id) => `<thread data-id=\"${id}\"></thread>`, subject = () => null;",
-            "const filteredQueue = () => [], queueHTML = () => '', filters = () => '', nowHTML = () => '';",
-            "const scopeAsks = () => [], scopeHTML = () => '', agentsHTML = () => '';",
+            "const filteredQueue = () => [], currentActionItem = () => null, queueHTML = () => '', filters = () => '';",
+            "const nowHTML = () => '', scopeAsks = () => [], scopeHTML = () => '', agentsHTML = () => '';",
             "const historyHTML = () => '', historyRangeLabel = () => '', historyHref = () => '';",
             "const collectionName = () => '', projectFor = () => null;",
             "class EventSource { constructor(u) { streamUrls.push(u); } addEventListener() {} close() {} }",
@@ -7183,6 +7183,123 @@ def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
     got = json.loads(out.stdout)
     assert got["afterSaved"] == {"footer": "", "lastAnswer": None}
     assert got["acts"] == [{"action": "key:dec-pr", "value": "a", "label": "Merge", "head": "h1"}]
+
+
+def digit_key_probe(options: list[str], keys: list[str]) -> dict[str, Any]:
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]
+    lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
+    key_fn = site.rsplit("document.addEventListener('keydown', ", 1)[1].split("\n});\n", 1)[0] + "\n}"
+    doc = {"blocks": [{"kind": "options", "options": [{"label": o} for o in options]}]}
+    script = "\n".join(
+        [
+            f"const options = {json.dumps(options)};",
+            "const item = { id: 'dec-many', kind: 'decision', options };",
+            "let view = {",
+            "  drive: 'd1', nav: [], priorities: [], keys: {},",
+            "  band: { decisions: 0, changes: 0, incidents: [] },",
+            "  queue: [item], changes: {}, pages: {},",
+            f"  decisions: {{ 'dec-many': {{ id: 'dec-many', open: true, options, doc: {json.dumps(doc)} }} }},",
+            "};",
+            "let lastAnswer = null, goKey = 0;",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "const receipts = new Map();",
+            "const patched = {}, acts = [], prevented = [];",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const stub = { querySelectorAll: () => [], hidden: false, open: false };",
+            "const $ = (s) => (s === 'dialog[open]' ? null : stub);",
+            "const Element = Object;",
+            "const inline = (s) => esc(s), answeredText = () => '', isPrimaryDecision = () => false;",
+            "const fetchItem = () => {}, link = () => '', icon = () => '';",
+            "const driveSwitcherHTML = () => '', sidebarPagesHTML = () => '', renderReceipt = () => {};",
+            "const queueSlots = () => view.queue, currentActionItem = () => item;",
+            "const pageDecisionId = () => null, openComposer = () => {}, step = () => {}, undone = () => {};",
+            "const act = (action, value, opts) => {",
+            "  acts.push({ action, value, label: opts.label, head: opts.head ?? null });",
+            "  return Promise.resolve(true);",
+            "};",
+            helpers,
+            lookups,
+            *(fn(n) for n in ("isQueuePage", "actionReceipt", "choices", "renderHostedCard", "renderChrome")),
+            "renderChrome();",
+            "const queueHints = patched['#key-hints'];",
+            "route = { page: 'item', id: 'dec-many', params: new URLSearchParams() };",
+            "renderChrome();",
+            "const itemHints = patched['#key-hints'];",
+            "route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "const choicesHtml = choices(item);",
+            "const hostedHtml = renderHostedCard({",
+            "  id: 'dec-hosted', kind: 'decision', title: 'Hosted',",
+            "  options: options.map((label) => ({ label })),",
+            "});",
+            f"for (const key of {json.dumps(keys)}) {{",
+            f"  ({key_fn})({{",
+            "    key, target: { closest: () => null },",
+            "    preventDefault() { prevented.push(key); },",
+            "  });",
+            "}",
+            "console.log(JSON.stringify({ choicesHtml, hostedHtml, queueHints, itemHints, acts, prevented }));",
+        ]
+    )
+    out = subprocess.run(["bun", "-e", script], capture_output=True, text=True, check=True)
+    return json.loads(out.stdout)
+
+
+def test_over_nine_options_disables_digit_keys_and_hints() -> None:
+    options = [f"Option {i}" for i in range(1, 12)]
+    got = digit_key_probe(options, ["1", "0", "9"])
+    assert got["acts"] == []
+    assert got["prevented"] == []
+    assert "<kbd>" not in got["choicesHtml"]
+    assert "<kbd>" not in got["hostedHtml"]
+    assert all(f'data-value="{label}"' in got["choicesHtml"] for label in options)
+    assert "1–9" not in got["queueHints"]
+    assert "1–9" not in got["itemHints"]
+
+    story = board()
+    doc = {"title": "Pick one?", "blocks": [{"kind": "options", "options": [{"label": o} for o in options]}]}
+    story("decide", "ask-1", doc=doc)
+    dec = story.state[f"dec-{story.state.seq}"]
+    for key in ("1", "0", "9", "10"):
+        with pytest.raises(web.WebError):
+            web.pressed(dec, key, None)
+    story("decision.answered", dec.id, answer="Option 10", source="web")
+    assert web.pressed(story.state[dec.id], "u", None) == ("decision.undone", dec.id, {"source": "web"})
+
+
+def test_nine_options_keeps_digit_keys_and_hints() -> None:
+    options = [f"Option {i}" for i in range(1, 10)]
+    got = digit_key_probe(options, ["1", "9"])
+    assert got["prevented"] == ["1", "9"]
+    assert got["acts"] == [
+        {"action": "key:dec-many", "value": "1", "label": "Option 1", "head": None},
+        {"action": "key:dec-many", "value": "9", "label": "Option 9", "head": None},
+    ]
+    for i in range(1, 10):
+        assert f"<kbd>{i}</kbd>" in got["choicesHtml"]
+        assert f"<kbd>{i}</kbd>" in got["hostedHtml"]
+    assert "<span><kbd>1–9</kbd> choose</span>" in got["queueHints"]
+    assert "<span><kbd>1–9</kbd> choose</span>" in got["itemHints"]
+
+    story = board()
+    doc = {"title": "Pick one?", "blocks": [{"kind": "options", "options": [{"label": o} for o in options]}]}
+    story("decide", "ask-1", doc=doc)
+    dec = story.state[f"dec-{story.state.seq}"]
+    assert web.pressed(dec, "1", None) == (
+        "decision.answered",
+        dec.id,
+        {"answer": "Option 1", "source": "web", "head": None},
+    )
+    assert web.pressed(dec, "9", None) == (
+        "decision.answered",
+        dec.id,
+        {"answer": "Option 9", "source": "web", "head": None},
+    )
 
 
 @pytest.mark.anyio

@@ -1056,7 +1056,7 @@ function renderHostedCard(card) {
       const label = typeof o === 'string' ? o : o.label;
       const rec = label === card.recommended;
       const chosen = picks.includes(label);
-      return `<button class="choice ${rec ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" disabled><span class="choice-top"><span class="choice-label">${esc(label)}</span><kbd>${i + 1}</kbd></span>${rec ? `<span class="recommendation">Recommended${card.reason ? ` — ${inline(card.reason)}` : ''}</span>` : ''}${o.detail ? `<span class="choice-detail">${inline(o.detail)}</span>` : ''}${o.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(o.cost)}</span>` : ''}</button>`;
+      return `<button class="choice ${rec ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" disabled><span class="choice-top"><span class="choice-label">${esc(label)}</span>${card.options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span>${rec ? `<span class="recommendation">Recommended${card.reason ? ` — ${inline(card.reason)}` : ''}</span>` : ''}${o.detail ? `<span class="choice-detail">${inline(o.detail)}</span>` : ''}${o.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(o.cost)}</span>` : ''}</button>`;
     }).join('');
     const outcome = card.answered
       ? `<p class="answered">${esc(answeredText(card.answered.label, card.answered_at ?? card.answered.at ?? card.closed_at, true))}</p>`
@@ -1799,8 +1799,10 @@ function renderChrome() {
   if ($('#ask-dialog')?.open) patch('#general-composer', composer('', true));
   patch('#keys-content', `<dl class="shortcut-list">${entries(view.keys).map(([key, description]) => `<div><dt><kbd>${esc(key)}</kbd></dt><dd>${esc(description)}</dd></div>`).join('')}<div><dt><kbd>?</kbd></dt><dd>Show keyboard shortcuts</dd></div><div><dt><kbd>Esc</kbd></dt><dd>Close this sheet</dd></div></dl>`);
   const hasQueueItems = isQueuePage() && queueSlots().length > 0;
-  const hasItemChoices = route.page === 'item' && Boolean(currentActionItem()?.options?.length && (!decisionOf(route.id) || decisionOf(route.id).open || receipts.get(route.id)?.undone));
-  patch('#key-hints', hasQueueItems ? '<span><kbd>j</kbd><kbd>k</kbd> move</span><span><kbd>1–9</kbd> choose</span><span><kbd>/</kbd> ask</span><button data-command="keys"><kbd>?</kbd> all keys</button>' : hasItemChoices ? '<span><kbd>1–9</kbd> choose</span><span><kbd>/</kbd> ask</span><button data-command="keys"><kbd>?</kbd> all keys</button>' : isQueuePage() || route.page === 'item' ? '<span><kbd>/</kbd> ask</span><button data-command="keys"><kbd>?</kbd> all keys</button>' : '<span><kbd>g</kbd> then <kbd>q</kbd> queue</span><button data-command="keys"><kbd>?</kbd> all keys</button>');
+  const choiceCount = currentActionItem()?.options?.length ?? 0;
+  const canDigitChoose = choiceCount > 0 && choiceCount <= 9;
+  const hasItemChoices = route.page === 'item' && canDigitChoose && (!decisionOf(route.id) || decisionOf(route.id).open || receipts.get(route.id)?.undone);
+  patch('#key-hints', hasQueueItems ? `<span><kbd>j</kbd><kbd>k</kbd> move</span>${canDigitChoose ? '<span><kbd>1–9</kbd> choose</span>' : ''}<span><kbd>/</kbd> ask</span><button data-command="keys"><kbd>?</kbd> all keys</button>` : hasItemChoices ? '<span><kbd>1–9</kbd> choose</span><span><kbd>/</kbd> ask</span><button data-command="keys"><kbd>?</kbd> all keys</button>' : isQueuePage() || route.page === 'item' ? '<span><kbd>/</kbd> ask</span><button data-command="keys"><kbd>?</kbd> all keys</button>' : '<span><kbd>g</kbd> then <kbd>q</kbd> queue</span><button data-command="keys"><kbd>?</kbd> all keys</button>');
   renderReceipt();
 }
 
@@ -1852,7 +1854,7 @@ function choices(item) {
     const detail = block?.options.find((o) => o.label === label);
     const recommended = label === block?.recommended;
     const chosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);
-    return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span><kbd>${i + 1}</kbd></span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
+    return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
   }).join('')}</div>${actionReceipt(item.id)}${outcome}</section>`;
 }
 
@@ -3732,7 +3734,7 @@ document.addEventListener('keydown', (event) => {
   const curReceipt = item && receipts.get(item.id);
   const curDecision = item && decisionOf(item.id);
   if (!item || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;
-  if (event.key === 'a' && item.kind === 'change' || /^[1-9]$/.test(event.key) && item.options?.[Number(event.key) - 1]) {
+  if (event.key === 'a' && item.kind === 'change' || /^[1-9]$/.test(event.key) && item.options?.length <= 9 && item.options[Number(event.key) - 1]) {
     event.preventDefault();
     act(`key:${item.id}`, event.key, { receiptId: item.id, label: event.key === 'a' ? 'Merge' : item.options[Number(event.key) - 1], answer: true, head: view.changes[item.change]?.head });
   }
