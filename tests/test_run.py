@@ -7660,3 +7660,80 @@ async def test_live_daemon_follower_reads_appended_lines_without_rereading_growi
         if server.timer:
             server.timer.cancel()
         server.log.db.close()
+
+
+async def test_failed_claim_and_pre_host_stop_create_no_checkout(
+    clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(run, "HOME", home)
+    calls: list[str] = []
+    real_checkout, real_checkouts = run.checkout, run.checkouts
+
+    async def spy_checkout(*args: Any, **kwargs: Any) -> Path:
+        calls.append("checkout")
+        return await real_checkout(*args, **kwargs)
+
+    async def spy_checkouts(*args: Any, **kwargs: Any) -> list[Path]:
+        calls.append("checkouts")
+        return await real_checkouts(*args, **kwargs)
+
+    async def fail_claim(step: str, **extra: Any) -> dict[str, Any]:
+        raise RuntimeError("boat start limit 924/924")
+
+    monkeypatch.setattr(run, "checkout", spy_checkout)
+    monkeypatch.setattr(run, "checkouts", spy_checkouts)
+    monkeypatch.setattr(run, "claim_box", fail_claim)
+    remote_review = {**PROFILES["role"]["review"], "host": "remote"}
+    monkeypatch.setitem(PROFILES["role"], "review", remote_review)
+
+    events, state = Log(home / "log.db"), State()
+    try:
+        for kind, subject, data in (
+            ("budget.configured", BUDGET, DEFAULT | {"caps": 10}),
+            ("lane.configured", "lane-a", {"channel": "C1"}),
+            ("lane.asked", "lane-a", {"text": "check checkout ordering"}),
+        ):
+            state, _ = events.append(state, time.time(), kind, subject, data)
+        ask_id = next(a.id for a in state.live(Ask) if a.lane == "lane-a")
+        state, _ = events.append(state, time.time(), "run.ended", state["lane-a"].run, {"outcome": "ok"})
+        state, rev_out = events.append(
+            state, time.time(), "task", ask_id, {"brief": "remote review", "role": "review", "repo": "o/mono"}
+        )
+        [rev_start] = [e for _, e in rev_out if e.kind == "run.start"]
+        state, job_out = events.append(
+            state,
+            time.time(),
+            "task",
+            ask_id,
+            {"brief": "box job", "role": run.JOB, "repo": "o/mono", "needs": {"command": "true", "host": "box"}},
+        )
+        [job_start] = [e for _, e in job_out if e.kind == "run.start"]
+
+        for eid, eff in (("rem-rev", rev_start), ("rem-job", job_start)):
+            kind, _, ended = await run.start(eid, eff, state)
+            assert kind == "run.ended" and ended["outcome"] == "unstarted" and "boat start limit" in ended["result"]
+
+        monkeypatch.setitem(PROFILES["role"], "review", {**remote_review, "host": "local"})
+        state, loc_out = events.append(
+            state, time.time(), "task", ask_id, {"brief": "local review", "role": "review", "repo": "o/mono"}
+        )
+        [loc_start] = [e for _, e in loc_out if e.kind == "run.start"]
+        live = state
+
+        async def stop_during_env(*args: Any, **kwargs: Any) -> dict[str, str]:
+            nonlocal live
+            live, _ = events.append(live, time.time(), "lane.stopped", "lane-a", {"why": "halt"})
+            return {}
+
+        monkeypatch.setattr(run, "environment", stop_during_env)
+        tok = run.CURRENT.set(lambda: live)
+        try:
+            kind, _, ended = await run.start("loc-rev", loc_start, state)
+        finally:
+            run.CURRENT.reset(tok)
+        assert kind == "run.ended" and ended["outcome"] == "unstarted" and "lane-a is stopped" in ended["result"]
+        assert calls == [] and not (home / "checkouts").exists() and worktrees(clone) == 1
+    finally:
+        events.db.close()
