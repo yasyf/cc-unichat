@@ -7346,9 +7346,7 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
 
 
 @pytest.mark.anyio
-async def test_only_box_drive_work_items_record_and_push_head(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_only_box_drive_work_items_record_and_push_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import shutil
     import subprocess
     import sys
@@ -7954,3 +7952,131 @@ def test_unstarted_gate_refuses_priority_revise() -> None:
         assert err and f"cannot edit closed item {iid!r} (unstarted)" in err
     err_crit = refuse_revise(story.state, ask_id, {"items": [{"id": "work", "criteria": [{"text": "Shorter spec"}]}]})
     assert err_crit and "cannot edit closed item 'work' (unstarted)" in err_crit
+
+
+@pytest.mark.anyio
+async def test_card_check_ask_requires_passed_item_json_and_blocks_bypasses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    monkeypatch.delenv("CCU_RUN", raising=False)
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    execs = dict.fromkeys("run.start run.stop title judge publish operator.tell".split(), noop)
+    daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: 100.0)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        defn = {
+            "deliverable": "Aligned card and look checks bind decide --item",
+            "kinds": {
+                "aligned-card": {
+                    "worker": "research",
+                    "checks": [{"id": "card", "command": "ccu check decide -"}],
+                    "criteria": [{"text": "Card matches evidence"}],
+                },
+                "look": {
+                    "worker": "research",
+                    "checks": [{"id": "card", "command": "ccu check decide -"}],
+                },
+            },
+            "items": [
+                {"id": "r1", "worker": "research", "brief": "Research only"},
+                {"id": "c1", "kind": "aligned-card", "brief": "Draft aligned card"},
+                {"id": "c2", "kind": "look", "brief": "Draft look card"},
+            ],
+        }
+        st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        ask_id = st["ask"]
+        r1, c1, c2 = st["tasks"]["r1"], st["tasks"]["c1"], st["tasks"]["c2"]
+        card_v0 = _decision_doc() | {"title": "Round 0 stale card?"}
+        card_v1 = _decision_doc() | {"title": "Aligned card v1?"}
+        card_v2 = _decision_doc() | {"title": "Look replacement v2?"}
+        rewrite = _decision_doc() | {"title": "Caller rewrite?"}
+        expect_routes = (
+            f"ccu decide {ask_id} --item ITEM [--replace DEC]",
+            "ccu ask lane-a WORDS then ccu decide NEW_ASK DOC",
+        )
+
+        def check_two_line_refusal(msg: str) -> None:
+            lines = msg.strip().splitlines()
+            assert len(lines) == 2 and expect_routes[0] in lines[0] and expect_routes[1] in lines[1], msg
+
+        # Before any item passes: freehand, lane bypass, and local operator calls are all refused.
+        for target, extra in (
+            (ask_id, {"run": "run-coord"}),
+            (ask_id, {}),
+            ("lane-a", {"run": "run-coord"}),
+            ("lane-a", {}),
+        ):
+            reply = daemon.answer(
+                {"kind": "decide", "subject": target, "data": {"doc": rewrite, **extra}}, local=not extra
+            )
+            check_two_line_refusal(reply["refused"])
+
+        # Separate non-card ask on the same lane allows freehand decide.
+        sep_ask = daemon.answer({"kind": "lane.asked", "subject": "lane-a", "data": {"text": "Unrelated question"}})[
+            "id"
+        ]
+        sep_res = daemon.answer({"kind": "decide", "subject": sep_ask, "data": {"doc": rewrite}})
+        assert "refused" not in sep_res and daemon.state[f"dec-{sep_res['seq']}"].doc == rewrite
+
+        # Non-card item (even after passing with card JSON) and unpassed card item are both refused.
+        daemon.submit("run.ended", live_run(daemon.state, r1), {"outcome": "ok", "result": json.dumps(card_v1)})
+        assert (
+            "not a card-producing item"
+            in daemon.answer({"kind": "decide", "subject": ask_id, "data": {"item": "r1"}})["refused"]
+        )
+        assert (
+            "has not passed" in daemon.answer({"kind": "decide", "subject": ask_id, "data": {"item": "c1"}})["refused"]
+        )
+
+        # c1 fails round 0 check, reworks round 1, stays blocked until review also passes.
+        daemon.submit("run.ended", live_run(daemon.state, c1), {"outcome": "ok", "result": json.dumps(card_v0)})
+        daemon.submit("run.ended", live_run(daemon.state, f"{c1}.check.card"), {"outcome": "failed", "result": "bad"})
+        daemon.submit("run.ended", live_run(daemon.state, c1), {"outcome": "ok", "result": json.dumps(card_v1)})
+        daemon.submit("run.ended", live_run(daemon.state, f"{c1}.check.card"), {"outcome": "ok", "result": "ok"})
+        assert (
+            "has not passed" in daemon.answer({"kind": "decide", "subject": ask_id, "data": {"item": "c1"}})["refused"]
+        )
+        daemon.submit("run.ended", live_run(daemon.state, f"{c1}.review"), {"outcome": "ok", "result": _verdict(True)})
+
+        # c2 (kind look, check-only) passes with card_v2.
+        daemon.submit("run.ended", live_run(daemon.state, c2), {"outcome": "ok", "result": json.dumps(card_v2)})
+        daemon.submit("run.ended", live_run(daemon.state, f"{c2}.check.card"), {"outcome": "ok", "result": "ok"})
+
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            runner = CliRunner()
+            # CLI rejects neither or both DOC and --item.
+            assert runner.invoke(cli.main, ["decide", ask_id]).exit_code == 2
+            assert runner.invoke(cli.main, ["decide", ask_id, json.dumps(rewrite), "--item", "c1"]).exit_code == 2
+
+            # CLI posts c1's exact passed round-1 JSON card directly.
+            posted = await asyncio.to_thread(runner.invoke, cli.main, ["decide", ask_id, "--item", "c1"])
+            assert posted.exit_code == 0, posted.output
+            dec_id = json.loads(posted.output)["decision"]
+            assert daemon.state[dec_id].doc == card_v1
+
+            # Freehand replace rewrite is refused even after pass; --item --replace updates in place with c2's JSON.
+            bad_rep = await asyncio.to_thread(
+                runner.invoke, cli.main, ["decide", ask_id, json.dumps(rewrite), "--replace", dec_id]
+            )
+            assert bad_rep.exit_code != 0
+            check_two_line_refusal(bad_rep.output.removeprefix("Error: "))
+
+            replaced = await asyncio.to_thread(
+                runner.invoke, cli.main, ["decide", ask_id, "--item", "c2", "--replace", dec_id]
+            )
+            assert replaced.exit_code == 0, replaced.output
+            assert json.loads(replaced.output)["decision"] == dec_id and daemon.state[dec_id].doc == card_v2
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*daemon.running, return_exceptions=True)
+        if daemon.timer is not None:
+            daemon.timer.cancel()
+        daemon.log.db.close()

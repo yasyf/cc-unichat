@@ -92,9 +92,13 @@ def prepare(
             )
             if errs := hosts.valid_work(role, opts, local=local):
                 return errs[0]
-    if kind == "decide" and isinstance(data.get("doc"), dict):
+    if kind == "decide":
+        if isinstance(data := drive.decide_data(state, subject, data), str):
+            return data
         try:
-            doc.check_options(doc.Doc.of(data["doc"]) and data["doc"], reasons=True)
+            if not doc.Doc.of(raw := data.get("doc")).options:
+                return "a decision carries one options block: the buttons the owner taps"
+            doc.check_options(raw, reasons=True)
         except doc.DocError as error:
             return str(error)
     if kind == "change.reported":
@@ -425,9 +429,9 @@ class Daemon:
             subject, data = request["subject"], request.get("data") or {}
             if (found := reduce.named(self.state, subject)) is None:
                 return {"refused": NAMELESS.format(subject)}
-            if (why := refusal(self.state, {**request, "subject": found, "data": data}, local=local)) is not None:
-                return {"refused": why}
-            if isinstance(raw := data.get("doc"), Mapping) and (bad := await draw_visuals(raw)):
+            if isinstance(prepared := prepare(self.state, request["kind"], found, data, local=local), str):
+                return {"refused": prepared}
+            if isinstance(raw := prepared.get("doc"), Mapping) and (bad := await draw_visuals(raw)):
                 return {"refused": "\n".join(bad)}
         reply = self.answer(request, local=local)
         if request["kind"] == "context.put" and (op := f"ctx-op-{reply.get('seq')}") in self.state.subjects:
