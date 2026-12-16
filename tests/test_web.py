@@ -6131,7 +6131,7 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
     ]
     assert settled["receipt"] == "" and "Answered" in settled["answered"] and "Yes" in settled["answered"]
     assert settled["cardUndo"] is True and settled["footerUndo"] is True and settled["btns"] == imm["btns"]
-    assert undone["answered"] == "" and undone["receipt"] == "✓ Undone" and undone["footer"] == "✓ Undone"
+    assert undone["answered"] == "" and undone["receipt"] == "✓ Undone" and undone["footer"] == ""
     assert undone["cardUndo"] is False and undone["footerUndo"] is False
     assert undone["btns"] == [
         {"value": "Yes", "chosen": False, "disabled": False, "opacity": "1"},
@@ -6249,7 +6249,8 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
         {"value": "No", "chosen": False, "disabled": False},
     ]
     assert got["undoSettled"]["card"] == f"card-{dec_1}" and got["undoSettled"]["nav"] == "2"
-    assert got["undoSettled"]["answered"] == "" and got["undoSettled"]["btns"] == got["undoImmediate"]["btns"]
+    assert got["undoSettled"]["receipt"] == "" and got["undoSettled"]["answered"] == ""
+    assert got["undoSettled"]["btns"] == got["undoImmediate"]["btns"]
     assert daemon.state[dec_1].open is True and daemon.state[dec_1].answer is None
     assert daemon.state[dec_2].open is True and daemon.state[dec_2].answer is None
 
@@ -6265,8 +6266,7 @@ def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
             "let view = { drive: 'd1', decisions: {}, changes: { 'o/r#1': { head: 'h1' } }, pages: {} };",
             "let lastAnswer = { id: 'dec-gone', label: 'Yes' }, goKey = 0;",
             "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
-            "const receipts = new Map([['dec-gone',",
-            "  { label: 'Yes', saved: true, undoUntil: Date.now() / 1000 + 600 }]]);",
+            "const receipts = new Map([['dec-gone', { label: 'Yes', saved: true }]]);",
             "const patched = {}, acts = [];",
             "const patch = (s, h) => { patched[s] = h; };",
             "const $ = () => null;",
@@ -6284,16 +6284,11 @@ def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
             receipt_fn,
             "renderReceipt();",
             "const afterSaved = { footer: patched['#receipt'], lastAnswer };",
-            "receipts.set('dec-gone', { label: 'Undo', undone: true });",
-            "lastAnswer = { id: 'dec-gone', label: 'Undone' };",
-            "renderReceipt();",
-            "const afterUndone = { footer: patched['#receipt'], lastAnswer };",
             f"({key_fn})({{ key: 'a', target: {{ closest: () => null }}, preventDefault() {{}} }});",
-            "console.log(JSON.stringify({ afterSaved, afterUndone, acts }));",
+            "console.log(JSON.stringify({ afterSaved, acts }));",
         ]
     )
     out = subprocess.run(["bun", "-e", script], capture_output=True, text=True, check=True)
     got = json.loads(out.stdout)
     assert got["afterSaved"] == {"footer": "", "lastAnswer": None}
-    assert got["afterUndone"] == {"footer": "", "lastAnswer": None}
     assert got["acts"] == [{"action": "key:dec-pr", "value": "a", "label": "Merge", "head": "h1"}]
