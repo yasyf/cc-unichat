@@ -103,6 +103,12 @@ const openPageId = () => {
   if (dec) { const p = pageOf(`page-${route.id}`) ?? pageOf(`page-${dec.id}`); return hasDecisionStory(p, route.id, dec.id) ? p.id : null; }
   return route.id.startsWith('dec-') ? (pageOf(`page-${route.id}`)?.id ?? null) : (pageOf(route.id) ? route.id : null);
 };
+const reconcileReceipt = (id, d) => {
+  const receipt = receipts.get(id);
+  if (!receipt || receipt.pending || receipt.error || !d || receipt.before === JSON.stringify(d)) return false;
+  receipts.delete(id);
+  return true;
+};
 const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
 const hostedCardData = new WeakMap();
 const ccVisualCache = new WeakMap();
@@ -984,11 +990,7 @@ async function fetchItem(id, force = false) {
       else if (row.kind === 'page') humanizePageRows(row);
       fetchedItems.set(id, row);
       if (row.id && row.id !== id) fetchedItems.set(row.id, row);
-      if (row.kind === 'decision') {
-        const rid = row.id ?? id;
-        const receipt = receipts.get(rid);
-        if (receipt && !receipt.pending && !receipt.error && receipt.before !== JSON.stringify(row)) receipts.delete(rid);
-      }
+      if (row.kind === 'decision') reconcileReceipt(row.id ?? id, row);
       if (row.kind === 'ask' && route.page === 'item' && (route.id === id || route.id === row.id)) {
         for (const tid of row.tasks ?? []) if (!taskOf(tid)) fetchItem(tid);
       }
@@ -1461,7 +1463,13 @@ function runChip(run) {
 
 function actionReceipt(id) {
   const receipt = receipts.get(id);
-  return `<div class="item-receipt ${receipt?.error ? 'action-error' : ''}" data-key="receipt-${esc(id)}" role="status">${receipt ? receipt.error ? esc(receipt.error) : `✓ Sent${receipt.label ? ` · ${esc(receipt.label)}` : ''}` : ''}</div>`;
+  const cls = receipt?.error ? 'action-error' : receipt?.uncertain || receipt?.pending ? 'muted' : '';
+  const text = !receipt ? ''
+    : receipt.error ? esc(receipt.error)
+      : receipt.uncertain ? esc(receipt.uncertain)
+        : receipt.pending ? `Sending…${receipt.label ? ` · ${esc(receipt.label)}` : ''}`
+          : `✓ Sent${receipt.label ? ` · ${esc(receipt.label)}` : ''}`;
+  return `<div class="item-receipt ${cls}" data-key="receipt-${esc(id)}" role="status">${text}</div>`;
 }
 
 function choices(item) {
@@ -1486,7 +1494,9 @@ function choices(item) {
 function composer(id, general = false) {
   const key = id || 'general';
   const receipt = receipts.get(`ask:${key}`);
-  return `<form class="ask-form" data-ask="${esc(id)}" data-key="form-${esc(key)}"><label class="sr-only" for="ask-${token(key)}">${general ? 'Ask your agents' : 'Ask about this item'}</label><textarea id="ask-${token(key)}" name="question" rows="${general ? '4' : '2'}" placeholder="${general ? 'What should we work on?' : 'What would help you decide?'}" required>${esc(drafts.get(key) ?? '')}</textarea><div class="composer-bottom"><span><kbd>⌘ ↵</kbd> send</span><button type="submit" class="send-button"${receipt?.pending ? ' disabled' : ''}>${receipt?.pending ? 'Sending…' : 'Send ↗'}</button></div><div class="form-receipt ${receipt?.error ? 'action-error' : ''}" role="status">${receipt?.error ? esc(receipt.error) : ''}</div></form>`;
+  const cls = receipt?.error ? 'action-error' : receipt?.uncertain ? 'muted' : '';
+  const msg = receipt?.error ? esc(receipt.error) : receipt?.uncertain ? esc(receipt.uncertain) : '';
+  return `<form class="ask-form" data-ask="${esc(id)}" data-key="form-${esc(key)}"><label class="sr-only" for="ask-${token(key)}">${general ? 'Ask your agents' : 'Ask about this item'}</label><textarea id="ask-${token(key)}" name="question" rows="${general ? '4' : '2'}" placeholder="${general ? 'What should we work on?' : 'What would help you decide?'}" required>${esc(drafts.get(key) ?? '')}</textarea><div class="composer-bottom"><span><kbd>⌘ ↵</kbd> send</span><button type="submit" class="send-button"${receipt?.pending ? ' disabled' : ''}>${receipt?.pending ? 'Sending…' : 'Send ↗'}</button></div><div class="form-receipt ${cls}" role="status">${msg}</div></form>`;
 }
 
 function thread(id, pageTitle = '') {
@@ -2974,8 +2984,13 @@ function renderContext() {
 function renderReceipt() {
   const current = lastAnswer && receipts.get(lastAnswer.id);
   const decision = lastAnswer && decisionOf(lastAnswer.id);
-  if (lastAnswer && !current?.pending && !current?.error && (!decision || (!decision.open && !canUndo(decision)))) lastAnswer = null;
-  patch('#receipt', lastAnswer ? `${current?.error ? `<span class="action-error">${esc(current.error)}</span>` : `<span>${esc(lastAnswer.label)}</span>${canUndo(decision) ? `<button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>` : ''}`}` : '');
+  if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && (!decision || (!decision.open && !canUndo(decision)))) lastAnswer = null;
+  const html = !lastAnswer ? ''
+    : current?.error ? `<span class="action-error">${esc(current.error)}</span>`
+      : current?.uncertain ? `<span class="muted">${esc(current.uncertain)}</span>`
+        : current?.pending ? '<span class="muted">Sending…</span>'
+          : `<span>${esc(lastAnswer.label)}</span>${canUndo(decision) ? `<button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>` : ''}`;
+  patch('#receipt', html);
 }
 
 function render() {
@@ -2987,29 +3002,46 @@ function render() {
 async function act(action, value, { receiptId, label = '', answer = false, head, fromCustom = false } = {}) {
   const id = receiptId ?? action;
   const prior = receipts.get(id);
-  if (prior?.pending) return false;
-  const receipt = { label, pending: true, before: JSON.stringify(decisionOf(id) ?? null) };
+  if (prior?.pending || (prior?.decision && !prior.error)) return false;
+  const decision = Boolean(answer || action.startsWith('undo:') || (action.startsWith('key:') && value === 'u'));
+  const receipt = { label, pending: true, decision, before: JSON.stringify(decisionOf(id) ?? null) };
   receipts.set(id, receipt);
   if (answer) lastAnswer = { id, label: label || 'Answer sent' };
+  const refresh = () => {
+    const ids = new Set();
+    if (!(id in (view?.decisions ?? {}))) {
+      if (fetchedItems.has(id)) ids.add(id);
+      if (fetchedItems.has(`page-${id}`)) ids.add(`page-${id}`);
+    }
+    const pid = openPageId();
+    if (pid && !view?.pages?.[pid]?.rows) ids.add(pid);
+    for (const rid of ids) fetchItem(rid, true);
+  };
   render();
   try {
     const body = fromCustom ? { action, value, head, fromCustom: true } : { action, value, head };
     const response = await fetch('/act', { method: 'POST', headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content }, body: JSON.stringify(body) });
-    if (response.status !== 200) throw new Error((await response.json()).error);
-    receipt.pending = false;
-    const refresh = new Set();
-    if (!(id in (view?.decisions ?? {}))) {
-      if (fetchedItems.has(id)) refresh.add(id);
-      if (fetchedItems.has(`page-${id}`)) refresh.add(`page-${id}`);
+    if (response.status !== 200) {
+      receipt.error = (await response.json()).error;
+      receipt.pending = false;
+      render();
+      return false;
     }
-    const pid = openPageId();
-    if (pid && !view?.pages?.[pid]?.rows) refresh.add(pid);
-    for (const rid of refresh) fetchItem(rid, true);
+    receipt.pending = false;
+    if (decision) reconcileReceipt(id, decisionOf(id));
+    refresh();
     render();
     return true;
-  } catch (error) {
+  } catch {
     receipt.pending = false;
-    receipt.error = error instanceof TypeError ? 'Not recorded: could not reach the daemon. Try again in a moment.' : error.message;
+    if (decision && reconcileReceipt(id, decisionOf(id))) {
+      refresh();
+      render();
+      return true;
+    }
+    receipt.uncertain = decision
+      ? 'Connection dropped before confirmation — waiting for daemon status.'
+      : 'Connection dropped before confirmation — could not confirm whether the daemon recorded this.';
     receipts.set(id, receipt);
     render();
     return false;
@@ -3409,8 +3441,8 @@ function connectStream(drive = route.params.has('drive') ? route.params.get('dri
       if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
     }
     headingNameSet = null;
-    for (const [id, receipt] of receipts) {
-      if (!receipt.pending && !receipt.error && id in view.decisions && receipt.before !== JSON.stringify(view.decisions[id])) receipts.delete(id);
+    for (const [id] of receipts) {
+      if (id in view.decisions) reconcileReceipt(id, view.decisions[id]);
     }
     refreshOpenPage();
     render();
