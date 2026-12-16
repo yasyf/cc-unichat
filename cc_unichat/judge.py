@@ -20,7 +20,7 @@ from spawnllm.backends.openai_endpoint import OpenAiEndpointBackend
 
 from . import config, context, spend
 from .changes import Approval, Change
-from .doc import Doc, clean_title, title_rules, usable_title
+from .doc import MANUAL, Doc, clean_title, title_rules, usable_title
 from .effects import Outcome, executor, wait
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Run, State, Subject, Task, dashboard, until
 from .pages import Page, answered_card, option_labels, page_title, run_titled
@@ -372,7 +372,7 @@ async def judge(id: str, effect: Effect, state: State) -> Outcome | None:
 
 
 def raw(s: Subject | None, state: State) -> str | None:
-    if isinstance(s, Ask) and answered_card(state, s) is not None:
+    if isinstance(s, Ask) and (s.title_digest == MANUAL or answered_card(state, s) is not None):
         return None
     attr = {Ask: "words", Task: "brief"}.get(type(s), "result" if isinstance(s, Run) and run_titled(s) else "_")
     return getattr(s, attr, None)
@@ -501,7 +501,9 @@ on("judge.held")(lambda state, event: (state, [Effect("judge", dict(event.data))
 
 @on("titled")
 def titled(state: State, event: Event) -> Result:
-    if (s := state.subjects.get(event.subject)) and event.data.get("text") in (None, src := raw(s, state)):
+    if not (s := state.subjects.get(event.subject)) or s.title_digest == MANUAL:
+        return state, []
+    if event.data.get("text") in (None, src := raw(s, state)):
         if isinstance(s, Ask) and answered_card(state, s) is not None or isinstance(s, Run) and not run_titled(s):
             return (state.put(replace(s, title=None)), []) if s.title is not None else (state, [])
         got, digest = clean_title(event.data.get("title")), event.data.get("digest") or s.title_digest
@@ -509,3 +511,9 @@ def titled(state: State, event: Event) -> Result:
         if keep != s.title or digest != s.title_digest:
             return state.put(replace(s, title=keep, title_digest=digest)), []
     return state, []
+
+
+@on("ask.title")
+def manual_title(state: State, event: Event) -> Result:
+    text = " ".join(clean_title(event.data.get("title")).split())
+    return state.put(replace(state[event.subject], title=text or None, title_digest=MANUAL if text else None)), []
