@@ -197,6 +197,7 @@ async def install_ui(daemon: Daemon) -> None:
 
 
 async def serve() -> None:
+    os.environ.pop("CCU_RUN", None)
     await changes.load(HOME / "config.toml")
     config = tomllib.loads((HOME / "config.toml").read_text())
     table = dict(EXECUTORS)

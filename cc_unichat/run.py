@@ -1613,6 +1613,15 @@ async def stop(id: str, effect: Effect, state: State) -> Outcome:
     return kind, subject, {**data, **extra}
 
 
+@executor("run.reap")
+async def reap(id: str, effect: Effect, state: State) -> None:
+    _, shown = await spawned("ps", "e" if sys.platform == "linux" else "-E", "-A", "-ww", "-o", "pid=,command=")
+    for pid, _, rest in (line.strip().partition(" ") for line in shown.splitlines()):
+        if f"CCU_RUN={effect.data['run']}" in rest.split() and int(pid) != os.getpid():
+            with suppress(ProcessLookupError):
+                os.kill(int(pid), signal.SIGTERM)
+
+
 async def ours(pid: int | None, stream: Path) -> bool:
     gates = [g for g in stream.parent.glob(f"{stream.stem}*.pid") if read_pid(g) == pid] if living(pid) else []
     if not gates:

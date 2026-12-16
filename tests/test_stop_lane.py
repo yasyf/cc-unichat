@@ -512,7 +512,7 @@ async def test_late_launch_after_check_lease_and_restart_and_cli_drive_stop(
         await _close(d2)
 
 
-def test_late_local_unconfirmed_stop_and_release_exhaustion_wake_cleanup_owner() -> None:
+def test_late_local_unconfirmed_stop_reaps_its_processes_and_release_exhaustion_wakes_cleanup_owner() -> None:
     story = Story()
     story("budget.configured", BUDGET, **DEFAULT)
     story("lane.configured", "lane-a", channel="C1")
@@ -531,13 +531,12 @@ def test_late_local_unconfirmed_stop_and_release_exhaustion_wake_cleanup_owner()
     assert story.state["lane-ops"].run is None
     assert "task-cleanup-lane-a.lane-ops" not in story.state.subjects
 
-    # 1. Local run never confirms stop across HEARTBEAT_LIMIT -> wakes lane-ops.
+    # 1. Local run never confirms stop across HEARTBEAT_LIMIT -> its processes are reaped, lane-ops sleeps.
     while story.state[loc_rid].open:
-        story("deadline.fired", loc_rid, deadline=story.state[loc_rid].wait.deadline)
+        effects = story("deadline.fired", loc_rid, deadline=story.state[loc_rid].wait.deadline)
     assert story.state[loc_rid].outcome == "lost" and "stop did not finish" in (story.state[loc_rid].result or "")
-    assert story.state["lane-ops"].run is not None
-    while story.state["lane-ops"].run:
-        story("run.ended", story.state["lane-ops"].run, outcome="ok")
+    assert Effect("run.reap", {"run": loc_rid}) in effects
+    assert story.state["lane-ops"].run is None
 
     # 2. Remote run ends -> host.release exhausts RELEASE_TRIES -> tallies host.unreleased & wakes lane-ops.
     story("run.ended", box_rid, outcome="stopped", result="stopped: halt")

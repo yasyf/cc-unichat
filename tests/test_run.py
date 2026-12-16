@@ -9,6 +9,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -7559,3 +7560,16 @@ async def test_explicit_kind_and_item_effort_applies_to_every_agent_role_and_omi
         assert argv[argv.index("--effort") + 1] == want, (item, argv)
     assert "model_reasoning_effort=xhigh" in codex_overrides(by_item["c_xhigh"])
     assert "model_reasoning_effort=medium" in codex_overrides(by_item["c_default"])
+
+
+async def test_reap_ends_every_process_the_ended_run_started_even_outside_its_session() -> None:
+    mine, other = (
+        subprocess.Popen(["sleep", "30"], env=os.environ | {"CCU_RUN": rid}, start_new_session=True)
+        for rid in ("run-7", "run-70")
+    )
+    try:
+        assert await EXECUTORS["run.reap"]("reap-1", Effect("run.reap", {"run": "run-7"}), State()) is None
+        assert mine.wait(timeout=1) == -signal.SIGTERM and other.poll() is None
+    finally:
+        other.kill()
+        other.wait()

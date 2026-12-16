@@ -792,9 +792,6 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             state, more = schedule(state, event)
             lid = lane_of_run(state, run)
             ls = lane_stopped(state, lid)
-            if ls and outcome == "lost" and host(run) == "local" and "stop did not finish" in (text or ""):
-                state, told = notify_cleanup(state, event, lid)
-                effects += told
             if (keep_ws := kept and not ls) or (run.stream is None and holds(run) and (run.workspace or run.host)):
                 state = state.put(replace(state[run.id], released=False))
             state, released = (state, []) if keep_ws else release_runs(state, event, run, fence, not (retry or yielded))
@@ -1551,4 +1548,11 @@ def undo_rule(s: Mapping[str, Subject], id: str, _: Mapping[str, Any]) -> str | 
 
 RULES["decision.undone"] = undo_rule
 
-AFTER.append(closed_child)
+
+def reaped(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
+    if isinstance(run := before.subjects.get(event.subject), Run) and run.open and run.stream and host(run) == "local":
+        effects = effects if state[run.id].open else [*effects, Effect("run.reap", {"run": run.id})]
+    return state, effects
+
+
+AFTER.extend((closed_child, reaped))
