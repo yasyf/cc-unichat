@@ -1449,7 +1449,7 @@ function renderChrome() {
   patch('#mobile-collections', collectionsHTML);
   const band = view.band;
   const hasBand = band.decisions || band.changes || band.incidents.length;
-  patch('#attention-band', `${band.decisions ? link('#/queue?show=decisions', `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link('#/queue?show=changes', `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((id) => link(itemHref(id), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(headingCase(view.asks[id]?.title ?? ''))}</span>`, 'band-incident')).join('')}`);
+  patch('#attention-band', `${band.decisions ? link('#/queue?show=decisions', `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link('#/queue?show=changes', `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((inc) => link(withDrive(`#/item/${encodeURIComponent(inc.id)}`, inc.drive), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(headingCase(plainLabel(inc.title)))}</span>`, 'band-incident')).join('')}`);
   $('#attention-band').hidden = !hasBand;
   if ($('#ask-dialog')?.open) patch('#general-composer', composer('', true));
   patch('#keys-content', `<dl class="shortcut-list">${entries(view.keys).map(([key, description]) => `<div><dt><kbd>${esc(key)}</kbd></dt><dd>${esc(description)}</dd></div>`).join('')}<div><dt><kbd>?</kbd></dt><dd>Show keyboard shortcuts</dd></div><div><dt><kbd>Esc</kbd></dt><dd>Close this sheet</dd></div></dl>`);
@@ -3139,7 +3139,7 @@ async function openFullVisual(kind, source, caption) {
 window.addEventListener('hashchange', () => {
   hideCitation(true);
   $('#mobile-sheet').close();
-  for (const el of document.querySelectorAll?.('.drive-switcher[open]') ?? []) el.open = false;
+  for (const el of document.querySelectorAll('.drive-switcher[open]')) el.open = false;
   scrolls.set(lastHash, window.scrollY);
   route = readRoute();
   lastHash = location.hash;
@@ -3183,13 +3183,13 @@ document.addEventListener('focusout', (event) => {
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
     if (citeState.id) hideCitation(true);
-    for (const el of document.querySelectorAll?.('.drive-switcher[open]') ?? []) el.open = false;
+    for (const el of document.querySelectorAll('.drive-switcher[open]')) el.open = false;
   }
 });
 
 document.addEventListener('click', (event) => {
   if (!event.target.closest('.drive-switcher') || event.target.closest('.drive-link')) {
-    for (const el of document.querySelectorAll?.('.drive-switcher[open]') ?? []) el.open = false;
+    for (const el of document.querySelectorAll('.drive-switcher[open]')) el.open = false;
   }
   const cite = event.target.closest('.cite-link[data-cite-id]');
   if (cite) { event.preventDefault(); toggleCitation(cite, cite.dataset.citeId); return; }
@@ -3396,9 +3396,6 @@ const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes
 function inView(page, id) {
   if (page === 'queue') return view.queue.some((q) => q.id === id);
   if (page === 'page') return Boolean(view.pages?.[id] || view.listed?.some((p) => p.id === id));
-  if (page === 'project') return view.projects.some((p) => p.key === id || p.name === id);
-  if (page === 'lane') return view.lanes.some((l) => l.id === id);
-  if (page === 'priority') return view.priorities.some((p) => p.id === id);
   if (page === 'item') return Boolean(view.asks[id] || view.tasks[id] || view.changes[id] || view.decisions[id] || view.pages[id] || view.citations?.[id] || view.runs.some((r) => r.id === id));
   return true;
 }

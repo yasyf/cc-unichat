@@ -278,9 +278,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         if (d.ask in asked or ((d.open or undo_until(state, d.id) is not None) and outside(d.ask)))
         and not pages.rejected(state, d, all_posts)
     ]
-    cost_page = None if selected else pages.view(state, pages.COST, at)
-    cost = cost_page["rows"]["b0"]["cost"] if cost_page else spend.summary(state, at)
-    zone = spend.budget(state).zone
+    cost, zone = spend.summary(state, at), spend.budget(state).zone
     today = [r for r in spend.spent(state, at, zone) if r.role != "judge" and run_home(state, homes, r) == selected]
     ids, today_ids = asked | {s.id for s in (*tasks, *decisions, *live_changes)}, {r.id for r in today}
     lane_ids = (
@@ -358,10 +356,15 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
     keep = today_ids | {r.id for t in tasks for r in runs_by[t.id]}
     runs = [run_row(state, r, names, made_by, full=False) for r in staff if r.open or r.id in keep]
+    inc = [
+        {"id": a.id, "title": pages.ask_heading(state, a, 72), "drive": homes[a.id]}
+        for a in live_asks
+        if rank(state, a) == 0
+    ]
     out: dict[str, Any] = {"nav": [{"id": id, "label": label, "href": f"#/{id}"} for id, label in NAV], "keys": KEYS}
     out |= {"drive": selected, "drives": drive_rows}
     decs, chgs = sum(i["kind"] == "decision" for i in queue), sum(i["kind"] == "change" for i in queue)
-    out["band"] = {"decisions": decs, "changes": chgs, "incidents": [a.id for a in asks if rank(state, a) == 0]}
+    out["band"] = {"decisions": decs, "changes": chgs, "incidents": inc}
     out |= {"queue": queue, "projects": projs, "priorities": [x for x in lanes if x["rank"] < 2], "lanes": lanes}
     all_pages = [
         p
@@ -397,15 +400,18 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     drive_lanes = {a.lane for a in live_asks if homes[a.id] and a.lane} - lane_ids
 
     def in_drive(p: pages.Page) -> bool:
-        s = state.subjects.get(p.id[5:] if p.id.startswith("page-dec-") else p.about)
-        if isinstance(s, Lane):
-            return s.id in drive_lanes
-        return bool(homes.get(s.id if isinstance(s, Ask) else getattr(s, "ask", None) or ""))
+        match state.subjects.get(p.id[5:] if p.id.startswith("page-dec-") else p.about):
+            case Lane(id=lid):
+                return lid in drive_lanes
+            case Ask(id=aid) | Task(ask=aid) | Decision(ask=aid) | Change(ask=aid):
+                return bool(homes.get(aid or ""))
+            case _:
+                return False
 
     listed_pages = shown_pages if selected else [p for p in state.of(pages.Page) if not in_drive(p)]
-    out |= {"cost": cost, "listed": pages.listed(state, at, all_posts, listed_pages)}
+    out |= {"cost": cost, "listed": pages.listed(state, listed_pages, at, all_posts)}
     out["zone"] = zone
-    cost_pages = {pages.COST: cost_page} if cost_page else {}
+    cost_pages = {} if selected else {pages.COST: pages.view(state, pages.COST, at)}
     out["pages"] = cost_pages | {p.id: pages.view(state, p.id, at, full=False) for p in shown_pages}
     cited = targets | {t for p in all_pages for t, _ in REF.findall(json.dumps((p.blocks, p.head)))}
     out["citations"] = {t: citation(state, s) for t in cited if isinstance(s := state.subjects.get(t), Ruling | Record)}

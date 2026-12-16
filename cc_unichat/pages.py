@@ -787,15 +787,11 @@ def withdrawn(state: State, page: Page, posts: Mapping[str, Sequence[Post]] | No
 
 
 def listed(
-    state: State,
-    at: float = 0.0,
-    posts: Mapping[str, Sequence[Post]] | None = None,
-    shown: Iterable[Page] | None = None,
+    state: State, shown: Iterable[Page], at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None
 ) -> list[dict[str, Any]]:
-    """Every page, newest first, for the dashboard's Pages section and its filters."""
+    """The given pages, newest first, for the dashboard's Pages section and its filters."""
     out = []
-    src = state.of(Page) if shown is None else shown
-    for p in sorted((p for p in src if not withdrawn(state, p, posts)), key=lambda p: -p.at):
+    for p in sorted((p for p in shown if not withdrawn(state, p, posts)), key=lambda p: -p.at):
         s = state.subjects.get(p.id.removeprefix("page-") if p.id.startswith("page-dec-") else p.about)
         row = {"id": p.id, "title": page_title(state, p), "about": p.about, "lane": p.lane, "at": p.at}
         d = s if isinstance(s, Decision) else None
