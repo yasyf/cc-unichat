@@ -403,14 +403,11 @@ def titling(before: State, after: State, event: Event, effects: list[Effect]) ->
     if event.kind == "daemon.started":
         seen = set(event.data.get("titling", ()))
         stale = sorted((s for s in subs if stale_title(s, after)), key=title_order, reverse=True)
-        if already := [s for s in stale if s.id in seen]:
-            after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in already))
         inflight = event.data.get("retitling", 0)
         retry = sorted((s for s in subs if s.id not in seen and unfinished(s, after)), key=title_order, reverse=True)
-        if batch := ([s for s in stale if s.id not in seen] + retry)[: max(0, RETITLE_INFLIGHT - inflight)]:
-            if fresh := [s for s in batch if s.title_digest != TITLE_DIGEST]:
-                after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in fresh))
-            stale_out = batch
+        stale_out = ([s for s in stale if s.id not in seen] + retry)[: max(0, RETITLE_INFLIGHT - inflight)]
+        if mark := [s for s in stale if s.id in seen] + [s for s in stale_out if s.title_digest != TITLE_DIGEST]:
+            after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in mark))
     elif event.kind == "titled" and event.data.get("stale"):
         seen = set(event.data.get("titling", ()))
         cands = (
