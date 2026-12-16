@@ -7,7 +7,7 @@ import secrets
 import ssl
 import zlib
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote
@@ -593,16 +593,6 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
     kind = "merged" if event.kind in ("github", "change.read") else event.kind
     extra = {k: v for k, v in (("ask", ask_id), ("for_title", for_title)) if v}
     return {"seq": event.seq, "at": event.at, "kind": kind, "subject": subject} | extra | said
-
-
-def history(events: Iterable[Event], state: State | None = None) -> list[dict[str, Any]]:
-    """The timeline the history screen draws, read from the event log."""
-    names, seen, out = lane_names(state) if state else {}, set(), []
-    for m in (m for e in events if (m := moment(e, state, names))):
-        if m["kind"] not in ("merged", "run.ended") or m["subject"] not in seen:
-            out.append(m)
-            seen.update((m["subject"],) if m["kind"] in ("merged", "run.ended") else ())
-    return out
 
 
 MAPS = frozenset(("pages", "tasks", "asks", "decisions", "changes", "citations", "links"))
