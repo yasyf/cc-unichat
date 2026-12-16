@@ -3395,7 +3395,7 @@ const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes
 
 function inView(page, id) {
   if (page === 'queue') return view.queue.some((q) => q.id === id);
-  if (page === 'page') return Boolean(view.pages?.[id]);
+  if (page === 'page') return Boolean(view.pages?.[id] || view.listed?.some((p) => p.id === id));
   if (page === 'project') return view.projects.some((p) => p.key === id || p.name === id);
   if (page === 'lane') return view.lanes.some((l) => l.id === id);
   if (page === 'priority') return view.priorities.some((p) => p.id === id);
