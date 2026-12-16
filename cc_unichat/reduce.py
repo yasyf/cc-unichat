@@ -660,7 +660,9 @@ def sync_waits(state: State) -> tuple[State, list[Task]]:
             if not any(r.held is None for r in live) and t.wait != (want := OWNER if failed else until(*waiting)):
                 updates.append(nt := replace(t, wait=want))
                 blocked.extend([nt] if failed else ())
-        elif not live and any(not isinstance(s := state.subjects.get(i), Run | Hold) or not s.open for i in t.wait.until):
+        elif not live and any(
+            not isinstance(s := state.subjects.get(i), Run | Hold) or not s.open for i in t.wait.until
+        ):
             updates.append(replace(t, wait=OWNER))
     return (state.put(*updates) if updates else state), blocked
 
@@ -765,7 +767,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
     if holding:
         prev, cap = state.subjects.get(hosts.HOLD_BOX), min(until_at, event.at + HOLD_MAX)
         due = max(cap, prev.wait.deadline) if isinstance(prev, Hold) and prev.open and prev.wait.deadline else cap
-        state = state.put(Hold(id=hosts.HOLD_BOX, wait=Wait(deadline=due), why=str(hold.get("why") or "Box start limit")))
+        why = str(hold.get("why") or "Box start limit")
+        state = state.put(Hold(id=hosts.HOLD_BOX, wait=Wait(deadline=due), why=why))
     match run.role:
         case "side":
             ask = state[run.about]
