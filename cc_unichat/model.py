@@ -230,26 +230,85 @@ class Effect:
     data: Mapping[str, Any]
 
 
+type TypeMap = dict[type[Subject], dict[str, Any]]
+type StateIndex = tuple[Mapping[str, Subject], TypeMap, TypeMap]
+
+
+def build_index(subjects: Mapping[str, Subject]) -> StateIndex:
+    by: TypeMap = {}
+    live: TypeMap = {}
+    for s in subjects.values():
+        for cls in (mro := type(s).__mro__)[: mro.index(Subject)]:
+            by.setdefault(cls, {})[s.id] = s
+            if s.open:
+                live.setdefault(cls, {})[s.id] = s
+    return subjects, by, live
+
+
+def put_index(
+    before: Mapping[str, Subject], after: Mapping[str, Subject], index: StateIndex, added: Mapping[str, Subject]
+) -> StateIndex | None:
+    _, old_by, old_live = index
+    by, live = dict(old_by), dict(old_live)
+    for k, s in added.items():
+        old = before.get(k)
+        if old is not None and (type(old) is not type(s) or (not old.open and s.open)):
+            return None
+        for cls in (mro := type(s).__mro__)[: mro.index(Subject)]:
+            if by.get(cls) is old_by.get(cls):
+                by[cls] = dict(old_by.get(cls, ()))
+            by[cls][k] = s
+            if s.open or (old is not None and old.open):
+                if live.get(cls) is old_live.get(cls):
+                    live[cls] = dict(old_live.get(cls, ()))
+                if s.open:
+                    live[cls][k] = s
+                else:
+                    live[cls].pop(k, None)
+    return after, by, live
+
+
 @dataclass(frozen=True)
 class State:
     subjects: Mapping[str, Subject] = MappingProxyType({})
     seq: int = 0
     defects: Mapping[str, int] = MappingProxyType({})
+    _index: StateIndex | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._index is not None and self._index[0] is not self.subjects:
+            object.__setattr__(self, "_index", None)
 
     def __getitem__(self, id: str) -> Any:
         return self.subjects[id]
 
     def put(self, *subjects: Subject) -> State:
-        return replace(self, subjects=MappingProxyType({**self.subjects, **{s.id: s for s in subjects}}))
+        if not subjects:
+            return self
+        added = {s.id: s for s in subjects}
+        after = MappingProxyType({**self.subjects, **added})
+        idx = put_index(self.subjects, after, self._index, added) if self._index is not None else None
+        return replace(self, subjects=after, _index=idx)
 
     def drop(self, *ids: str) -> State:
-        return replace(self, subjects=MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids}))
+        if not (dead := set(ids) & self.subjects.keys()):
+            return self
+        return replace(self, subjects=MappingProxyType({k: v for k, v in self.subjects.items() if k not in dead}))
+
+    def indexed(self) -> tuple[TypeMap, TypeMap]:
+        if (idx := self._index) is None:
+            object.__setattr__(self, "_index", idx := build_index(self.subjects))
+        return idx[1], idx[2]
 
     def of[S: Subject](self, cls: type[S]) -> Iterator[S]:
-        return (s for s in self.subjects.values() if isinstance(s, cls))
+        if cls is Subject:
+            return iter(self.subjects.values())
+        return iter(bucket.values()) if (bucket := self.indexed()[0].get(cls)) else iter(())
 
     def live[S: Subject](self, cls: type[S]) -> Iterator[S]:
-        return (s for s in self.of(cls) if s.open)
+        if cls is Subject:
+            return (s for s in self.subjects.values() if s.open)
+        return iter(bucket.values()) if (bucket := self.indexed()[1].get(cls)) else iter(())
 
     def defect(self, signature: str) -> State:
         return replace(self, defects=MappingProxyType({**self.defects, signature: self.defects.get(signature, 0) + 1}))
