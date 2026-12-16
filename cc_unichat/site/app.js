@@ -1402,7 +1402,8 @@ function sidebarPagesHTML() {
     ? `<details class="nav-withdrawn" data-key="nav-withdrawn"><summary>${withdrawn.length} withdrawn</summary>${withdrawn.map(withdrawnLink).join('')}</details>`
     : '';
   const folded = answered.length ? `<details class="nav-answered" data-key="nav-answered"><summary>Answered <span>${answered.length}</span></summary>${groupByProject(replied, 'apg', answeredLink)}${withdrawnHTML}</details>` : '';
-  return `<section><h2 class="nav-label">Pages</h2>${pageLink(view.pages.cost)}${grouped}${folded}</section>`;
+  const costLink = view.pages?.cost ? pageLink(view.pages.cost) : '';
+  return costLink || grouped || folded ? `<section><h2 class="nav-label">Pages</h2>${costLink}${grouped}${folded}</section>` : '';
 }
 
 function initMobileSheet() {
@@ -1430,13 +1431,14 @@ function setConnection(html) {
 function driveSwitcherHTML() {
   if (view.drives.length < 2 && !view.drive) return '';
   const base = ['queue', 'now', 'agents', 'history'].includes(route.page) ? `#/${route.page}` : '#/now';
-  return `<section aria-label="Drives"><h2 class="nav-label">Drives</h2>${view.drives.map((d) => {
+  const cur = view.drives.find((d) => d.id === view.drive);
+  const current = cur ? (cur.id ? headingCase(cur.title) : cur.title) : headingCase(view.asks[view.drive]?.title || view.drive || 'Outside drives');
+  const options = view.drives.map((d) => {
     const active = d.id === view.drive;
     const label = d.id ? headingCase(d.title) : d.title;
-    const waiting = d.decisions + d.changes;
-    const badge = waiting ? `<small class="nav-count">${waiting}</small>` : '';
-    return `<a href="${esc(withDrive(base, d.id))}" class="collection-link drive-link ${active ? 'selected' : ''}"${active ? ' aria-current="true"' : ''} title="${esc(label)}"><span class="project-symbol" aria-hidden="true"></span><span>${esc(label)}</span>${badge}</a>`;
-  }).join('')}</section>`;
+    return `<a href="${esc(withDrive(base, d.id))}" class="collection-link drive-link ${active ? 'selected' : ''}"${active ? ' aria-current="true"' : ''} title="${esc(label)}"><span class="project-symbol" aria-hidden="true"></span><span>${esc(label)}</span></a>`;
+  }).join('');
+  return `<section aria-label="Drive"><h2 class="nav-label">Drive</h2><details class="drive-switcher" data-key="drive-switcher"><summary class="drive-trigger" title="${esc(current)}"><span class="project-symbol" aria-hidden="true"></span><span class="drive-current">${esc(current)}</span><span class="drive-caret" aria-hidden="true">▾</span></summary><div class="drive-menu">${options}</div></details></section>`;
 }
 
 function renderChrome() {
@@ -1447,9 +1449,7 @@ function renderChrome() {
   patch('#mobile-collections', collectionsHTML);
   const band = view.band;
   const hasBand = band.decisions || band.changes || band.incidents.length;
-  const bandDrive = (kind) => (view.queue.some((q) => q.kind === kind) ? view.drive : view.drives.find((d) => (kind === 'change' ? d.changes : d.decisions)).id);
-  const bandScope = hasBand && (view.drives.length > 1 || view.drive) ? '<span class="eyebrow">Across drives</span>' : '';
-  patch('#attention-band', `${bandScope}${band.decisions ? link(withDrive('#/queue?show=decisions', bandDrive('decision')), `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link(withDrive('#/queue?show=changes', bandDrive('change')), `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((inc) => link(withDrive(`#/item/${encodeURIComponent(inc.id)}`, inc.drive), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(headingCase(plainLabel(inc.title)))}</span>`, 'band-incident')).join('')}`);
+  patch('#attention-band', `${band.decisions ? link('#/queue?show=decisions', `<strong>${band.decisions}</strong> ${band.decisions === 1 ? 'decision' : 'decisions'}`, 'band-count') : ''}${band.changes ? link('#/queue?show=changes', `<strong>${band.changes}</strong> ${band.changes === 1 ? 'PR to approve' : 'PRs to approve'}`, 'band-count') : ''}${band.incidents.map((id) => link(itemHref(id), `<span class="incident-dot"></span><span>Incident</span><span class="band-incident-title">${esc(headingCase(view.asks[id]?.title ?? ''))}</span>`, 'band-incident')).join('')}`);
   $('#attention-band').hidden = !hasBand;
   if ($('#ask-dialog')?.open) patch('#general-composer', composer('', true));
   patch('#keys-content', `<dl class="shortcut-list">${entries(view.keys).map(([key, description]) => `<div><dt><kbd>${esc(key)}</kbd></dt><dd>${esc(description)}</dd></div>`).join('')}<div><dt><kbd>?</kbd></dt><dd>Show keyboard shortcuts</dd></div><div><dt><kbd>Esc</kbd></dt><dd>Close this sheet</dd></div></dl>`);
@@ -2989,7 +2989,8 @@ function renderContext() {
       }
       html += `<section class="context-section"><h2 class="eyebrow">Held</h2>${[...grouped.values()].map(({ run: r, count }) => `<div class="context-run" data-key="context-held-${esc(r.id)}"><div class="held-head">${runChip(r)}${count > 1 ? `<span class="held-count">×${count}</span>` : ''}</div><p>${esc(r.progress || workstreamLabel(r.lane))}</p><p class="context-held">${esc(r.held)}</p>${r.lane ? `<p class="muted">${esc(workstreamLabel(r.lane))}</p>` : ''}</div>`).join('')}</section>`;
     }
-    if (view.cost.dollars) html += `<section class="context-section"><h2 class="eyebrow">Spend by workstream · today</h2>${entries(view.cost.by.lane).filter(([, dollars]) => dollars).map(([id, dollars]) => `<div class="cost-row">${id === 'unknown' ? `<span>${esc(workstreamLabel(id))}</span>` : link(laneHref(id), esc(workstreamLabel(id)))}<strong>${money(dollars)}</strong></div>`).join('')}</section>`;
+    const laneSpend = entries(view.cost.by.lane).filter(([id, dollars]) => dollars && (id === 'unknown' ? !view.drive : view.lanes.some((l) => l.id === id)));
+    if (laneSpend.length) html += `<section class="context-section"><h2 class="eyebrow">Spend by workstream · today</h2>${laneSpend.map(([id, dollars]) => `<div class="cost-row">${id === 'unknown' ? `<span>${esc(workstreamLabel(id))}</span>` : link(laneHref(id), esc(workstreamLabel(id)))}<strong>${money(dollars)}</strong></div>`).join('')}</section>`;
     const blocked = view.queue.filter((q) => q.blocks);
     if (blocked.length) html += `<section class="context-section"><h2 class="eyebrow">Waiting on you</h2>${blocked.map((q) => `<a class="blocker-link" href="${esc(`#/queue/${encodeURIComponent(q.id)}`)}"${q.kind === 'change' ? ` title="${esc(q.title)}"` : ''}><strong>${esc(q.kind === 'change' ? formatPrTitle(q.title) : q.title)}</strong><span>${esc(q.why)}${q.since != null ? ` · ${relative(q.since)}` : ''}</span></a>`).join('')}</section>`;
   }
@@ -3138,6 +3139,7 @@ async function openFullVisual(kind, source, caption) {
 window.addEventListener('hashchange', () => {
   hideCitation(true);
   $('#mobile-sheet').close();
+  for (const el of document.querySelectorAll?.('.drive-switcher[open]') ?? []) el.open = false;
   scrolls.set(lastHash, window.scrollY);
   route = readRoute();
   lastHash = location.hash;
@@ -3179,10 +3181,16 @@ document.addEventListener('focusout', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && citeState.id) hideCitation(true);
+  if (event.key === 'Escape') {
+    if (citeState.id) hideCitation(true);
+    for (const el of document.querySelectorAll?.('.drive-switcher[open]') ?? []) el.open = false;
+  }
 });
 
 document.addEventListener('click', (event) => {
+  if (!event.target.closest('.drive-switcher') || event.target.closest('.drive-link')) {
+    for (const el of document.querySelectorAll?.('.drive-switcher[open]') ?? []) el.open = false;
+  }
   const cite = event.target.closest('.cite-link[data-cite-id]');
   if (cite) { event.preventDefault(); toggleCitation(cite, cite.dataset.citeId); return; }
   if (citeState.id && !event.target.closest('#cite-popover')) hideCitation(true);
@@ -3387,6 +3395,10 @@ const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes
 
 function inView(page, id) {
   if (page === 'queue') return view.queue.some((q) => q.id === id);
+  if (page === 'page') return Boolean(view.pages?.[id]);
+  if (page === 'project') return view.projects.some((p) => p.key === id || p.name === id);
+  if (page === 'lane') return view.lanes.some((l) => l.id === id);
+  if (page === 'priority') return view.priorities.some((p) => p.id === id);
   if (page === 'item') return Boolean(view.asks[id] || view.tasks[id] || view.changes[id] || view.decisions[id] || view.pages[id] || view.citations?.[id] || view.runs.some((r) => r.id === id));
   return true;
 }

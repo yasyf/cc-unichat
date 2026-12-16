@@ -786,10 +786,16 @@ def withdrawn(state: State, page: Page, posts: Mapping[str, Sequence[Post]] | No
     return rejected(state, s, posts) if isinstance(s, Decision) else dec
 
 
-def listed(state: State, at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None) -> list[dict[str, Any]]:
+def listed(
+    state: State,
+    at: float = 0.0,
+    posts: Mapping[str, Sequence[Post]] | None = None,
+    shown: Iterable[Page] | None = None,
+) -> list[dict[str, Any]]:
     """Every page, newest first, for the dashboard's Pages section and its filters."""
     out = []
-    for p in sorted((p for p in state.of(Page) if not withdrawn(state, p, posts)), key=lambda p: -p.at):
+    items = (p for p in state.of(Page) if not withdrawn(state, p, posts)) if shown is None else shown
+    for p in sorted(items, key=lambda p: -p.at):
         s = state.subjects.get(p.id.removeprefix("page-") if p.id.startswith("page-dec-") else p.about)
         row = {"id": p.id, "title": page_title(state, p), "about": p.about, "lane": p.lane, "at": p.at}
         d = s if isinstance(s, Decision) else None
