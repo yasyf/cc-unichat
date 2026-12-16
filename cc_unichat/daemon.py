@@ -195,6 +195,7 @@ class Daemon:
         self.timer: asyncio.TimerHandle | None = None
         self.running: set[asyncio.Task[None]] = set()
         self.follows: dict[str, asyncio.Task[None]] = {}
+        self.publishing: dict[str, str] = {}
         self.watchers: list[Watcher] = []
         self.drift = now() - time.monotonic()
 
@@ -250,9 +251,11 @@ class Daemon:
     def spawn(self, id: str, effect: Effect) -> None:
         if any(task.get_name() == id for task in self.running):
             return
+        if effect.kind == "publish":
+            self.publishing[id] = effect.data["post"]
         task = asyncio.create_task(self.execute(id, effect), name=id)
         self.running.add(task)
-        task.add_done_callback(self.running.discard)
+        task.add_done_callback(lambda t: (self.running.discard(t), self.publishing.pop(id, None)))
 
     def live_run(self, run_id: str) -> bool:
         r = self.state.subjects.get(run_id)
@@ -283,6 +286,7 @@ class Daemon:
             outcome = ("effect.failed", id, {"kind": effect.kind, "error": repr(error)} | extra)
         finally:
             self.follows.pop(id, None)
+            self.publishing.pop(id, None)
             if tok is not None:
                 PROGRESS.reset(tok)
             if cur is not None:
@@ -307,12 +311,13 @@ class Daemon:
     def arm(self) -> None:
         if self.timer:
             self.timer.cancel()
-        at = clock.upcoming(self.state)
+        at = next((d for d, id in clock.deadlines(self.state) if id not in self.publishing.values()), None)
         self.timer = None if at is None else asyncio.get_running_loop().call_later(max(0.0, at - self.now()), self.fire)
 
     def drain(self) -> None:
-        for deadline, id in clock.due(self.state, self.now()):
-            self.submit("deadline.fired", id, {"deadline": deadline})
+        for deadline, id in clock.deadlines(self.state):
+            if deadline <= self.now() and id not in self.publishing.values():
+                self.submit("deadline.fired", id, {"deadline": deadline})
 
     def fire(self) -> None:
         self.drain()
