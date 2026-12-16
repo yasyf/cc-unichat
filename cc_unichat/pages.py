@@ -132,7 +132,7 @@ def ask_heading(state: State, ask: Ask, limit: int = 96) -> str:
         if isinstance(parent := state.subjects.get(card.ask or ask.parent or ""), Ask) and parent.id != ask.id:
             return ask_heading(state, parent, limit)
         return card.id
-    return ask.title if ask.title_digest == MANUAL and ask.title else heading(ask.title, ask.words, limit)
+    return ask.title if ask.title_digest == MANUAL else heading(ask.title, ask.words, limit)
 
 
 def lane_name(state: State, lane_id: str, one_ask: bool = False) -> str:
