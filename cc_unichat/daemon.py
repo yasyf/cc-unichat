@@ -301,6 +301,10 @@ class Daemon:
             if self.live_run(subject) and (stream := self.state[subject].stream):
                 if not any(e.data["run"] == subject for _, e in self.log.pending("run.follow")):
                     data = {**data, "offset": p.stat().st_size if (p := Path(stream)).is_file() else 0}
+        elif kind == "titled" and effect.data.get("stale"):
+            pending = self.log.pending("title")
+            queued = sorted({e.data["about"] for eid, e in pending if eid != id and not e.data.get("stale")})
+            data = {**data, "stale": True} | ({"titling": queued} if queued else {})
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 
     def arm(self) -> None:
@@ -332,9 +336,11 @@ class Daemon:
         following = sorted({e.data["run"] for _, e in pending if e.kind == "run.follow"})
         stopping = sorted({e.data["run"] for _, e in pending if e.kind == "run.stop"})
         titling = sorted({e.data["about"] for _, e in pending if e.kind == "title"})
+        retitling = sum(1 for _, e in pending if e.kind == "title" and e.data.get("stale"))
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
         answered_at = self.log.last_at("decision.answered", missing)
-        extra = {k: v for k, v in (("titling", titling), ("answered_at", answered_at), ("stopping", stopping)) if v}
+        pairs = (("titling", titling), ("retitling", retitling), ("answered_at", answered_at), ("stopping", stopping))
+        extra = {k: v for k, v in pairs if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
         runs = {r.id for r in state.live(Run) if not r.lapses and not reduce.task_stopped(state, r)}
         self.drop({id for id, e in pending if e.kind == "run.stop" and e.data["run"] in runs})
