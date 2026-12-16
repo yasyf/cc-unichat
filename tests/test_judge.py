@@ -1608,3 +1608,57 @@ async def test_title_executor_paces_concurrent_bursts_and_shares_rate_limit_cool
     assert calls == 5
     # Request #1 waited 5.0s, and queued requests #3/#4 observed the shared cooldown (~5s) before sending.
     assert len(waited) >= 2 and waited[0] == 5.0 and all(4.0 <= w <= 5.0 for w in waited)
+
+
+async def test_active_drive_ask_retitles_on_daemon_start_with_work_naming_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deliverable = "Every architecture decision for Acme v2 has reached the owner as a card"
+    story = Story()
+    story.state = story.state.put(Lane(id="lane-a", wait=OWNER, channel="web/lane-a"))
+    story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": deliverable,
+            "items": [{"id": "d1", "worker": "research", "brief": "Compare storage engine trade-offs"}],
+        },
+    )
+    drive_ask = next(a for a in story.state.live(Ask) if a.lane == "lane-a")
+    work_task = next(t for t in story.state.live(Task) if t.ask == drive_ask.id)
+    story("titled", drive_ask.id, title=deliverable, text=deliverable, digest="87a1edf52d9baec7")
+    story(
+        "titled",
+        work_task.id,
+        title="Compare storage engine trade-offs",
+        text=work_task.brief,
+        digest=judge.TITLE_DIGEST,
+    )
+
+    effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
+    assert effects == [Effect("title", {"about": drive_ask.id, "text": deliverable})]
+
+    seen: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content)["messages"][-1]["content"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Acme v2 architecture decisions"}}]})
+
+    real = judge.OpenAiEndpointBackend
+    mocked = httpx.MockTransport(handle)
+    monkeypatch.setattr(judge, "OpenAiEndpointBackend", lambda *a, **kw: real(*a, transport=mocked, **kw))
+    monkeypatch.setattr(config, "secret", lambda name, fresh=False: _async("csk-live"))
+
+    kind, subject, data = await judge.title("1.0", effects[0], story.state)
+    assert (kind, subject) == ("titled", drive_ask.id)
+    assert data == {"title": "Acme v2 architecture decisions", "text": deliverable, "digest": judge.TITLE_DIGEST}
+    assert "naming the work itself" in seen[0] and f"\nKind: ask\nRecord:\n{deliverable}" in seen[0]
+
+    story(kind, subject, **data)
+    updated = story.state[drive_ask.id]
+    assert (updated.title, updated.title_digest) == ("Acme v2 architecture decisions", judge.TITLE_DIGEST)
+    assert (updated.words, updated.deliverable, updated.open) == (deliverable, deliverable, True)
+    assert story.state[work_task.id].open
+    switcher = web.project(story.state, 0.0, drive=drive_ask.id)["drives"]
+    assert next(d["title"] for d in switcher if d["id"] == drive_ask.id) == "Acme v2 architecture decisions"
+    assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
