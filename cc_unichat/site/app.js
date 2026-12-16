@@ -88,13 +88,13 @@ const reviewed = new Set();
 const scrolls = new Map();
 const fetchedItems = new Map();
 const fetchedOf = (id, kind) => { const got = fetchedItems.get(id); return got && got.kind === kind ? got : null; };
-const askOf = (id) => view.asks[id] ?? fetchedOf(id, 'ask');
-const taskOf = (id) => { const t = view.tasks[id], f = fetchedOf(id, 'task'); return t && f ? { ...f, ...t } : (t ?? f); };
-const changeOf = (id) => view.changes[id] ?? fetchedOf(id, 'change');
-const decisionOf = (id) => view.decisions[id] ?? fetchedOf(id, 'decision');
+const askOf = (id) => view?.asks?.[id] ?? fetchedOf(id, 'ask');
+const taskOf = (id) => { const t = view?.tasks?.[id], f = fetchedOf(id, 'task'); return t && f ? { ...f, ...t } : (t ?? f); };
+const changeOf = (id) => view?.changes?.[id] ?? fetchedOf(id, 'change');
+const decisionOf = (id) => view?.decisions?.[id] ?? fetchedOf(id, 'decision');
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
-const runOf = (id) => { const r = view.runs.find((x) => x.id === id), f = fetchedOf(id, 'run'); return r && f ? { ...f, ...r } : (r ?? f); };
-const pageOf = (id) => { const p = view.pages?.[id], f = fetchedOf(id, 'page'); return p && f ? { ...f, ...p } : (p ?? f); };
+const runOf = (id) => { const r = view?.runs?.find((x) => x.id === id), f = fetchedOf(id, 'run'); return r && f ? { ...f, ...r } : (r ?? f); };
+const pageOf = (id) => { const p = view?.pages?.[id], f = fetchedOf(id, 'page'); return p && f ? { ...f, ...p } : (p ?? f); };
 const hasDecisionStory = (p, rid, did) => Boolean(p && (p.summary || p.glance || p.has_blocks || p.blocks?.some((b) => !(b.kind === 'cards' && (b.items?.includes(rid) || b.items?.includes(did))))));
 const openPageId = () => {
   if (!view) return null;
@@ -1342,6 +1342,7 @@ async function fetchItem(id, force = false) {
   } catch {
     fetchedItems.set(id, false);
   }
+  if (!view) return;
   const pid = openPageId();
   const openPage = pid ? pageOf(pid) : null;
   const currentItem = route.page === 'item' ? subject(route.id) : null;
@@ -1744,13 +1745,15 @@ function setConnection(html) {
   patch('#mobile-connection', html);
 }
 
-function driveSwitcherHTML() {
-  if (view.drives.length < 2 && !view.drive) return '';
+function driveSwitcherHTML(drives = view.drives, activeDrive = view.drive) {
+  if (drives.length < 2 && !activeDrive) return '';
   const base = ['queue', 'now', 'agents', 'history'].includes(route.page) ? `#/${route.page}` : '#/now';
-  const cur = view.drives.find((d) => d.id === view.drive);
-  const current = cur ? (cur.id ? headingCase(cur.title) : cur.title) : headingCase(view.asks[view.drive]?.title || view.drive || 'Outside drives');
-  const options = view.drives.map((d) => {
-    const active = d.id === view.drive;
+  const cur = activeDrive == null ? null : drives.find((d) => d.id === activeDrive);
+  const current = activeDrive == null
+    ? 'Loading…'
+    : cur ? (cur.id ? headingCase(cur.title) : cur.title) : headingCase(view?.asks?.[activeDrive]?.title || activeDrive || 'Outside drives');
+  const options = drives.map((d) => {
+    const active = activeDrive != null && d.id === activeDrive;
     const label = d.id ? headingCase(d.title) : d.title;
     return `<a href="${esc(withDrive(base, d.id))}" class="collection-link drive-link ${active ? 'selected' : ''}" data-drive="${esc(d.id)}"${active ? ' aria-current="true"' : ''} title="${esc(label)}"><span class="project-symbol" aria-hidden="true"></span><span>${esc(label)}</span></a>`;
   }).join('');
@@ -3507,11 +3510,12 @@ window.addEventListener('hashchange', () => {
   historyLimit = 60;
   if (route.params.has('drive')) {
     if (route.params.get('drive') !== streamDrive) return connectStream(route.params.get('drive'), routeAbout());
-  } else if (route.id && view && !inView(route.page, route.id)) {
+  } else if (route.id && (!view ? streamDrive === null : !inView(route.page, route.id))) {
     return connectStream(null, route.id);
   } else {
     syncDriveHash(streamDrive);
   }
+  if (!view) return switching && renderLoading(streamDrive);
   refreshOpenPage();
   render();
   window.scrollTo(0, scrolls.get(lastHash) ?? 0);
@@ -3736,7 +3740,9 @@ function mergeMoments(base, incoming) {
 }
 
 async function earlier() {
+  const current = stream;
   const page = await (await fetch(`/history?before=${older}`)).json();
+  if (stream !== current || !view) return;
   [moments, older] = [mergeMoments(humanizeMoments(page.history), moments), page.more];
   headingNameSet = null;
   if (page.range) {
@@ -3751,6 +3757,9 @@ async function earlier() {
 
 let stream = null;
 let streamDrive = null;
+let knownDrives = [];
+let knownNav = [];
+let switching = false;
 const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const DRIVE_KEY = 'ccu:drive';
 const savedDrive = () => { try { return localStorage.getItem(DRIVE_KEY); } catch { return null; } };
@@ -3778,21 +3787,77 @@ function refreshOpenPage() {
   if (decId && !(decId in (view.decisions ?? {})) && fetchedItems.has(decId) && fetchedItems.get(decId) !== false) fetchItem(decId, true);
 }
 
+function renderLoading(drive) {
+  const found = drive == null ? null : knownDrives.find((d) => d.id === drive);
+  const dest = drive == null ? '' : (found ? (found.id ? headingCase(found.title) : found.title) : (drive ? headingCase(drive) : 'Outside drives'));
+  const names = { queue: 'Queue', now: 'Now', agents: 'Agents', history: 'History', page: 'Page', item: 'Item', lane: 'Workstream', priority: '↗ Priority', project: 'Project' };
+  const eyebrow = names[route.page] ?? 'Loading';
+  const title = route.page === 'queue' ? (dest || 'Queue') : (['now', 'agents', 'history'].includes(route.page) ? names[route.page] : (dest || route.id || 'Loading…'));
+  const subtitle = dest && title !== dest ? `Loading ${dest}…` : 'Loading…';
+  docs.clear();
+  if (knownNav.length) {
+    patch('#navigation', knownNav.map((nav) => link(nav.href, `${icon(nav.id)}<span>${esc(nav.label)}</span>`, `nav-link ${route.page === nav.id ? 'active' : ''}`)).join(''));
+    for (const a of $('#navigation')?.querySelectorAll?.('a') ?? []) if (a.classList.contains('active')) a.setAttribute('aria-current', 'page');
+  }
+  const switcherHTML = knownDrives.length ? driveSwitcherHTML(knownDrives, drive) : '';
+  patch('#collections', switcherHTML);
+  patch('#mobile-collections', switcherHTML);
+  patch('#attention-band', '');
+  const band = $('#attention-band');
+  if (band) band.hidden = true;
+  document.title = title;
+  $('.workspace')?.classList.toggle('priority-page', false);
+  $('.workspace')?.classList.toggle('canvas-page', false);
+  patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1">${esc(title)}</h1><p>${esc(subtitle)}</p></div>`);
+  patch('#page-tools', '');
+  patch('#screen', `<div class="empty-state"><h2>Loading…</h2>${dest ? `<p>${esc(dest)}</p>` : ''}</div>`);
+  patch('#context', '');
+  const ctx = $('#context');
+  if (ctx) ctx.hidden = true;
+  patch('#connection', '<span class="connection-dot"></span>Connecting');
+  patch('#mobile-connection', '<span class="connection-dot"></span>Connecting');
+  renderMap();
+  window.scrollTo(0, 0);
+}
+
 function connectStream(drive, about = routeAbout()) {
   let remember = drive === undefined && !route.params.has('drive') && !about;
   if (drive === undefined) drive = route.params.has('drive') ? route.params.get('drive') : about ? null : savedDrive();
-  stream?.close();
+  const prev = stream;
+  const hadView = Boolean(view);
+  if (view?.drives) knownDrives = view.drives;
+  if (view?.nav) knownNav = view.nav;
+  stream = null;
+  prev?.close();
   streamDrive = drive;
+  if (prev || hadView) {
+    view = null;
+    headingNameSet = null;
+    switching = true;
+    renderLoading(drive);
+  }
   const qs = new URLSearchParams();
   if (drive !== null) qs.set('drive', drive);
   if (about) qs.set('about', about);
-  stream = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
-  stream.addEventListener('open', () => { setConnection('<span class="connection-dot connected"></span>Connected'); });
-  stream.addEventListener('error', () => { setConnection('<span class="connection-dot reconnecting"></span>Reconnecting'); });
-  stream.addEventListener('message', (event) => {
+  const source = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
+  stream = source;
+  source.addEventListener('open', () => {
+    if (stream !== source) return;
+    setConnection('<span class="connection-dot connected"></span>Connected');
+  });
+  source.addEventListener('error', () => {
+    if (stream !== source) return;
+    setConnection('<span class="connection-dot reconnecting"></span>Reconnecting');
+  });
+  source.addEventListener('message', (event) => {
+    if (stream !== source) return;
     const message = JSON.parse(event.data);
+    if (!('history' in message) && !view) return;
     if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
+    switching = false;
     view = applyView('history' in message ? null : view, message.view);
+    if (view.drives) knownDrives = view.drives;
+    if (view.nav) knownNav = view.nav;
     streamDrive = view.drive;
     if (remember) { remember = false; rememberDrive(view.drive); }
     syncDriveHash(view.drive);
