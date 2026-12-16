@@ -242,7 +242,7 @@ def compile_drive(
     kmap = kinds if kinds is not None else merge_kinds({}, raw.get("kinds") or {}, chk, local=local)[0]
     entries, own_prefix = parse_items(raw["items"], chk), f"task-{base_seq}." if base_seq else ""
     subs, ex_map = subjects or {}, existing or {}
-    gates = {i: work_gate(w) for i, w in ex_map.items() if w.outcome in DEAD}
+    gates = {i: work_gate(w) for i, w in ex_map.items() if subs.get(work_gate(w), w).outcome in DEAD}
     dead_ids = set(gates)
 
     def is_dropped(ref: str) -> bool:
@@ -544,7 +544,8 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
             by_dep.setdefault(d, []).append(t.id)
 
     base_seq, by_item = seq(works[0].id), {w.needs["item"]: w for w in works}
-    live = {i: w for i, w in by_item.items() if not w.needs.get("dropped") and w.outcome not in DEAD}
+    dead = {i: out for i, w in by_item.items() if (out := subjects[work_gate(w)].outcome) in DEAD}
+    live = {i: w for i, w in by_item.items() if not w.needs.get("dropped") and i not in dead}
     started = {i for i, w in live.items() if not w.open or bool({w.id, *work_kids(w)} & started_about)}
 
     drop_ids: list[str] = []
@@ -552,8 +553,8 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
     for iid in dict.fromkeys(x.strip() for x in raw.get("drop") or ()):
         if (w := by_item.get(iid)) is None:
             chk(False, iid, f"unknown item {iid!r}", "unknown_endpoint")
-        elif w.needs.get("dropped") or w.outcome in DEAD or iid in started:
-            why = "dropped" if w.needs.get("dropped") else "closed" if w.outcome in DEAD else "started"
+        elif w.needs.get("dropped") or iid in dead or iid in started:
+            why = "dropped" if w.needs.get("dropped") else "closed" if iid in dead else "started"
             chk(False, iid, f"cannot drop {why} item {iid!r}", "started")
         else:
             drop_ids.append(iid)
@@ -568,8 +569,8 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
             added.append(p)
         elif w.needs.get("dropped"):
             chk(False, iid, f"cannot edit dropped item {iid!r}", "started")
-        elif w.outcome in DEAD:
-            chk(False, iid, f"cannot edit closed item {iid!r} ({w.outcome})", "started")
+        elif iid in dead:
+            chk(False, iid, f"cannot edit closed item {iid!r} ({dead[iid]})", "started")
         else:
             patches[iid] = p
 
