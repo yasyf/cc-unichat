@@ -505,9 +505,8 @@ def test_terse_run_shows_task_heading_without_titling_while_nine_word_result_kee
     terse_row = next(r for r in web.project(story.state, 0.0)["runs"] if r["id"] == "run-3")
     assert terse_row["summary"] == "Add parser regression test"
     assert (item := web.item_row(story.state, "run-3", 0.0)) and item["summary"] == "Add parser regression test"
-    assert [m["text"] for m in web.history([terse_ev], story.state) if m["subject"] == "run-3"] == [
-        "Add parser regression test"
-    ]
+    terse_m = web.moment(terse_ev, story.state, web.lane_names(story.state))
+    assert terse_m and terse_m["subject"] == "run-3" and terse_m["text"] == "Add parser regression test"
 
     five_words = "Handled. No owner action needed."
     owner_ended = story("run.ended", "run-2", outcome="ok", result=five_words)
@@ -532,9 +531,10 @@ def test_terse_run_shows_task_heading_without_titling_while_nine_word_result_kee
     assert (item := web.item_row(story.state, long_run, 0.0)) and item["summary"] == (
         "Git checkout failed: directory already exists"
     )
-    assert [m["text"] for m in web.history([long_ev], story.state) if m["subject"] == long_run] == [
-        "Git checkout failed: directory already exists"
-    ]
+    long_m = web.moment(long_ev, story.state, web.lane_names(story.state))
+    assert (
+        long_m and long_m["subject"] == long_run and long_m["text"] == "Git checkout failed: directory already exists"
+    )
 
 
 async def test_the_title_executor_reads_its_key_from_its_secret_command_never_the_env_and_rereads_it_once_rotated(

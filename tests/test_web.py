@@ -320,7 +320,7 @@ def test_history_reads_the_moments_from_the_log() -> None:
         Event(2, 11.0, "reacted", "C1/1.0", {"emoji": "eyes"}),
         Event(3, 12.0, "github", "o/r", {"state": "merged", "title": "fix: flake"}),
     ]
-    assert web.history(events) == [
+    assert [m for e in events if (m := web.moment(e, None, {}))] == [
         {
             "seq": 1,
             "at": 10.0,
@@ -1206,8 +1206,9 @@ def test_worker_run_shows_task_title_and_outcome_never_raw_result_text() -> None
         Event(5, 0.0, "run.ended", "run-3", {"outcome": "ok", "dollars": 0.06, "result": raw_worker}),
         Event(6, 0.0, "run.ended", "run-2", {"outcome": "ok", "dollars": 0.20, "result": raw_coord}),
     ]
+    names = web.lane_names(story.state)
     dumped = json.dumps([{k: v for k, v in r.items() if k != "result"} for r in view["runs"]]) + json.dumps(
-        web.history(events, story.state)
+        [m for e in events if (m := web.moment(e, story.state, names))]
     )
     for secret in ("eb620fd", "add-titlecase", "gh pr view", "Waiting for your merge tap"):
         assert secret not in dumped
@@ -2646,8 +2647,8 @@ def test_your_words_closed_decisions_rejected_duplicates_and_run_title() -> None
     assert f"page-{first_dec}" not in {p["id"] for p in view["listed"]}
     assert f"page-{second_dec}" in {p["id"] for p in view["listed"]}
     run_row = next(r for r in view["runs"] if r["id"] == run_id)
-    end = [m for m in web.history([end_ev], story.state) if m["subject"] == run_id]
-    assert end and end[0]["text"] == run_row["summary"] == "Workflow Audit"
+    end = web.moment(end_ev, story.state, web.lane_names(story.state))
+    assert end and end["subject"] == run_id and end["text"] == run_row["summary"] == "Workflow Audit"
 
 
 def test_answering_records_answered_at_and_undo_clears_it() -> None:
@@ -2921,20 +2922,19 @@ def test_free_text_answers_never_surface_as_titles_lane_names_cost_labels_or_for
     )
 
     view = web.project(state, story.at)
-    hist = web.history(
-        [
-            Event(
-                10,
-                story.at,
-                "owner.said",
-                reply_link,
-                {"text": secret, "channel": "C1", "thread": "1800000000.000500"},
-            ),
-            Event(11, story.at, "decision.answered", dec_id, {"answer": secret}),
-            Event(12, story.at, "run.ended", "run-bare", {"outcome": "ok", "dollars": 0.75}),
-        ],
-        state,
-    )
+    names = web.lane_names(state)
+    events = [
+        Event(
+            10,
+            story.at,
+            "owner.said",
+            reply_link,
+            {"text": secret, "channel": "C1", "thread": "1800000000.000500"},
+        ),
+        Event(11, story.at, "decision.answered", dec_id, {"answer": secret}),
+        Event(12, story.at, "run.ended", "run-bare", {"outcome": "ok", "dollars": 0.75}),
+    ]
+    hist = [m for e in events if (m := web.moment(e, state, names))]
 
     assert pages.ask_heading(state, state[ans_ask]) == "Provide webhook secret"
     assert pages.ask_heading(state, state["ask-bare"]) == "Configure billing webhook"
@@ -2999,7 +2999,8 @@ def test_a_run_on_an_answer_only_ask_never_shows_its_own_title_over_the_safe_hea
     assert by_id[task_run]["summary"] == "Rotate webhook secret"
     assert by_id["run-ans"]["summary"] == "Choose credentials"
 
-    hist = {m["subject"]: m for m in web.history([task_end, ans_end], state)}
+    names = web.lane_names(state)
+    hist = {m["subject"]: m for e in (task_end, ans_end) if (m := web.moment(e, state, names))}
     assert hist[task_run]["text"] == "Rotate webhook secret"
     assert hist["run-ans"]["text"] == "Choose credentials"
     assert "zebra-private-473" not in json.dumps({"runs": view["runs"], "hist": hist})
@@ -3036,7 +3037,8 @@ def test_history_does_not_borrow_later_picks_for_earlier_answers() -> None:
         Event(11, 2.0, "decision.answered", dec_id, {"answer": "Rotate with retention=30"}),
         Event(12, 3.0, "decision.answered", dec_id, {"answer": "Skip for now"}),
     ]
-    hist = web.history(events, story.state)
+    names = web.lane_names(story.state)
+    hist = [m for e in events if (m := web.moment(e, story.state, names))]
     assert [m["text"] for m in hist] == [
         "Choose credentials: answered",
         "Choose credentials: answered",

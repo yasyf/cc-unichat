@@ -1762,7 +1762,7 @@ async def test_late_cursor_stop_records_paid_usage_once_across_repeated_callback
     assert summary["by"]["model"]["gemini-4-neon"] == pytest.approx(5.7886)
     snap = web.project(daemon.state, now[0])
     assert snap["cost"]["dollars"] == pytest.approx(5.7886)
-    hist = [m for m in web.history(daemon.log.events(), daemon.state) if m["subject"] == run_id]
+    hist = [m for m in web.Web(daemon).page()["history"] if m["subject"] == run_id]
     assert len(hist) == 1 and hist[0]["dollars"] == pytest.approx(5.7886)
 
     release = daemon.state[f"release-{run_id}"]
