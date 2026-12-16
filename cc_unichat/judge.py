@@ -399,23 +399,29 @@ def unfinished(s: Subject, state: State) -> bool:
 def titling(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
     was, subs = before.subjects, after.subjects.values()
     changed = [s for s in subs if s is not (p := was.get(s.id)) and (t := raw(s, after)) and t != raw(p, before)]
+    stale_out: list[Subject] = []
     if event.kind == "daemon.started":
         seen = set(event.data.get("titling", ()))
         stale = sorted((s for s in subs if stale_title(s, after)), key=title_order, reverse=True)
         if already := [s for s in stale if s.id in seen]:
             after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in already))
-        inflight = sum(1 for id in seen if (s := after.subjects.get(id)) and s.title_digest == TITLE_DIGEST)
+        inflight = event.data.get("retitling", 0)
         retry = sorted((s for s in subs if s.id not in seen and unfinished(s, after)), key=title_order, reverse=True)
         if batch := ([s for s in stale if s.id not in seen] + retry)[: max(0, RETITLE_INFLIGHT - inflight)]:
             if fresh := [s for s in batch if s.title_digest != TITLE_DIGEST]:
                 after = after.put(*(replace(s, title_digest=TITLE_DIGEST) for s in fresh))
-            changed += batch
-    elif event.kind == "titled" and (prev := was.get(event.subject)) is not None and prev.title_digest == TITLE_DIGEST:
-        cands = (s for s in subs if isinstance(s, Ask | Task | Run) and s.title_digest != TITLE_DIGEST)
+            stale_out = batch
+    elif event.kind == "titled" and event.data.get("stale"):
+        seen = set(event.data.get("titling", ()))
+        cands = (
+            s for s in subs if isinstance(s, Ask | Task | Run) and s.title_digest != TITLE_DIGEST and s.id not in seen
+        )
         if more := next((s for s in sorted(cands, key=title_order, reverse=True) if stale_title(s, after)), None):
             after = after.put(replace(more, title_digest=TITLE_DIGEST))
-            changed.append(more)
-    return after, [*effects, *(Effect("title", {"about": s.id, "text": raw(s, after)}) for s in changed)]
+            stale_out = [more]
+    made = [Effect("title", {"about": s.id, "text": raw(s, after)}) for s in changed]
+    made += [Effect("title", {"about": s.id, "text": raw(s, after), "stale": True}) for s in stale_out]
+    return after, [*effects, *made]
 
 
 AFTER.append(titling)

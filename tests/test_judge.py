@@ -644,12 +644,12 @@ def test_daemon_started_retitles_open_asks_and_tasks_once_when_prompt_digest_cha
 
     fresh = judge.TITLE_DIGEST
     effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
-    assert effects == [Effect("title", {"about": "ask-1", "text": "Fix parser crash"})]
+    assert effects == [Effect("title", {"about": "ask-1", "text": "Fix parser crash", "stale": True})]
 
     story("task", "ask-1", brief="Check edge cases", role="builder")
     story("titled", "task-14", title="Old edge title", text="Check edge cases", digest="stale")
     effects = [e for e in story("daemon.started", "daemon") if e.kind == "title"]
-    assert effects == [Effect("title", {"about": "task-14", "text": "Check edge cases"})]
+    assert effects == [Effect("title", {"about": "task-14", "text": "Check edge cases", "stale": True})]
 
     story("titled", "ask-1", title="Fix parser crash", text="Fix parser crash", digest=fresh)
     story("titled", "task-14", title="Check edge cases", text="Check edge cases", digest=fresh)
@@ -658,8 +658,8 @@ def test_daemon_started_retitles_open_asks_and_tasks_once_when_prompt_digest_cha
 
     monkeypatch.setattr(judge, "TITLE_DIGEST", "new-digest")
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == [
-        Effect("title", {"about": "task-14", "text": "Check edge cases"}),
-        Effect("title", {"about": "ask-1", "text": "Fix parser crash"}),
+        Effect("title", {"about": "task-14", "text": "Check edge cases", "stale": True}),
+        Effect("title", {"about": "ask-1", "text": "Fix parser crash", "stale": True}),
     ]
     assert [e for e in story("daemon.started", "daemon") if e.kind == "title"] == []
 
@@ -773,7 +773,7 @@ async def test_daemon_started_reuses_pending_title_effect_without_duplicating_ou
     restarted.started()
     assert [e for _, e in restarted.log.pending() if e.kind == "title"] == [
         Effect("title", {"about": "ask-1", "text": "Check tail latency"}),
-        Effect("title", {"about": ask2, "text": "Audit metrics"}),
+        Effect("title", {"about": ask2, "text": "Audit metrics", "stale": True}),
     ]
     assert restarted.state["ask-1"].title_digest == judge.TITLE_DIGEST
     assert restarted.state[ask2].title_digest == judge.TITLE_DIGEST
@@ -1147,7 +1147,7 @@ def test_daemon_started_retitles_stale_subjects_bounded_newest_first_and_advance
 
     emitted: list[str] = []
     for n in range(20, 15, -1):
-        more = retitled(story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST))
+        more = retitled(story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST, stale=True))
         assert len(more) == 1
         emitted.append(more[0])
     assert emitted == [sid(n) for n in range(12, 7, -1)]
@@ -1162,24 +1162,33 @@ def test_daemon_started_retitles_stale_subjects_bounded_newest_first_and_advance
 
     rest: list[str] = []
     for n in range(12, 7, -1):
-        more = retitled(story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST))
+        more = retitled(story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST, stale=True))
         assert len(more) == 1
         rest.append(more[0])
     assert rest == [sid(n) for n in range(7, 2, -1)]
     assert all(story.state[sid(n)].title_digest == judge.TITLE_DIGEST for n in range(3, 21))
     assert all(story.state[sid(n)].title_digest == "old" for n in range(1, 3))
 
-    resumed = retitled(story("daemon.started", "daemon", titling=[sid(n) for n in range(7, 2, -1)]))
+    resumed = retitled(story("daemon.started", "daemon", titling=[sid(n) for n in range(7, 2, -1)], retitling=5))
     assert resumed == [sid(2), sid(1), sid(15)]
     assert all(story.state[sid(n)].title_digest == judge.TITLE_DIGEST for n in range(1, 21))
 
     for n in (7, 6, 5, 4, 3, 2, 1, 15):
-        assert retitled(story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST)) == []
+        assert retitled(story("titled", sid(n), title=f"Retitled item {n}", digest=judge.TITLE_DIGEST, stale=True)) == []
 
     assert retitled(story("daemon.started", "daemon")) == [sid(14), sid(13)]
-    assert retitled(story("titled", sid(14), title="Retitled item 14", digest=judge.TITLE_DIGEST)) == []
+    assert retitled(story("titled", sid(14), title="Retitled item 14", digest=judge.TITLE_DIGEST, stale=True)) == []
     assert (
-        retitled(story("titled", sid(13), title="Brief Title Summarizing the Request", digest=judge.TITLE_DIGEST)) == []
+        retitled(
+            story(
+                "titled",
+                sid(13),
+                title="Brief Title Summarizing the Request",
+                digest=judge.TITLE_DIGEST,
+                stale=True,
+            )
+        )
+        == []
     )
     assert story.state[sid(13)].title is None
     assert retitled(story("daemon.started", "daemon")) == []
@@ -1216,9 +1225,98 @@ def test_titled_handoff_selects_in_title_order_and_stops_at_first_stale(monkeypa
     real = judge.stale_title
     monkeypatch.setattr(judge, "stale_title", lambda s, state: checked.append(s.id) or real(s, state))
 
-    ev = story("titled", "task-4", title="In-flight stale task", text="In-flight stale task", digest=judge.TITLE_DIGEST)
+    ev = story(
+        "titled",
+        "task-4",
+        title="In-flight stale task",
+        text="In-flight stale task",
+        digest=judge.TITLE_DIGEST,
+        stale=True,
+    )
     assert [e.data["about"] for e in ev if e.kind == "title"] == ["task-2"]
     assert checked == ["task-3", "task-2"]
+
+
+async def test_only_stale_refreshes_hand_off_and_new_text_is_never_duplicated_in_outbox(tmp_path: Path) -> None:
+    import asyncio
+    from collections import defaultdict
+
+    path = tmp_path / "log.db"
+    seed_log = Log(path)
+    seeded_subs: list[Any] = [
+        Lane(id=MAIN, wait=OWNER, channel="C1"),
+        *(
+            Ask(
+                id=f"ask-{n}",
+                wait=None,
+                words=f"Stale item {n}",
+                source=f"web/{n}",
+                lane=MAIN,
+                title=f"Title Case Item {n}",
+                title_digest="old",
+            )
+            for n in range(1, 12)
+        ),
+    ]
+    seed_log.db.execute("insert into events values(20, 0.0, 'title.off', 'seed', '{}')")
+    seed_log.persist(State(), replace(State().put(*seeded_subs), seq=20), {}, full=True)
+    seed_log.db.close()
+
+    def make_daemon() -> tuple[Daemon, dict[str, asyncio.Event]]:
+        gates: dict[str, asyncio.Event] = {}
+
+        async def fake_title(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+            await gates.setdefault(id, asyncio.Event()).wait()
+            data = {
+                "title": f"Retitled item {effect.data['about'].split('-')[1]}",
+                "text": effect.data["text"],
+                "digest": judge.TITLE_DIGEST,
+            }
+            return "titled", effect.data["about"], data
+
+        async def noop(*_: Any) -> None:
+            return None
+
+        return Daemon(Log(path), defaultdict(lambda: noop, title=fake_title)), gates
+
+    async def finish(d: Daemon, gates: dict[str, asyncio.Event], about: str) -> None:
+        [eid] = [i for i, e in d.log.pending("title") if e.data["about"] == about]
+        gates.setdefault(eid, asyncio.Event()).set()
+        await next(t for t in list(d.running) if t.get_name() == eid)
+
+    async def stop(d: Daemon) -> None:
+        for task in list(d.running):
+            task.cancel()
+        await asyncio.gather(*list(d.running), return_exceptions=True)
+        if d.timer:
+            d.timer.cancel()
+        d.log.db.close()
+
+    def pending_titles(d: Daemon) -> list[tuple[str, bool]]:
+        return sorted((e.data["about"], bool(e.data.get("stale"))) for _, e in d.log.pending("title"))
+
+    daemon, gates = make_daemon()
+    daemon.started()
+    daemon.submit("owner.said", "C1/22", {"text": "Brand new request", "channel": "C1"})
+    new_ask = f"ask-{daemon.state.seq}"
+
+    await finish(daemon, gates, "ask-11")
+    expected = sorted([(f"ask-{n}", True) for n in range(3, 11)] + [(new_ask, False)])
+    assert pending_titles(daemon) == expected
+    await stop(daemon)
+
+    restarted, rgates = make_daemon()
+    restarted.started()
+    restarted.resume()
+    assert pending_titles(restarted) == expected
+
+    await finish(restarted, rgates, new_ask)
+    assert restarted.state["ask-2"].title_digest == "old"
+    assert pending_titles(restarted) == sorted((f"ask-{n}", True) for n in range(3, 11))
+
+    await finish(restarted, rgates, "ask-10")
+    assert pending_titles(restarted) == sorted((f"ask-{n}", True) for n in range(2, 10))
+    await stop(restarted)
 
 
 async def _async(value: str) -> str:
