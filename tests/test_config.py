@@ -2609,10 +2609,12 @@ async def test_dashboard_queue_and_decision_page_lead_with_controls_then_authore
 
         # 2) Queue view: authored story, on-demand card fold, unauthored dec_b, and live answer.
         queue_flow = f"""(async () => {{
-          await window.__ccuReady();
           const tick = () => new Promise((r) => setTimeout(r, 30));
           const snap = () => ({inspect_js});
           const initial = snap();
+          const sr = document.querySelector("#cc-page-dec")?.shadowRoot;
+          const kitState = sr?.querySelector("iframe[data-cc-frame]")?.dataset.kitState ?? null;
+          const chartState = sr?.querySelector("[data-cc-visual-key]")?.dataset.ccVisualState ?? null;
           document.querySelector("details.card-fold > summary").click();
           await tick();
           await window.__ccuReady();
@@ -2631,20 +2633,22 @@ async def test_dashboard_queue_and_decision_page_lead_with_controls_then_authore
             await new Promise((r) => setTimeout(r, 50));
           }}
           await window.__ccuReady();
-          window.__flow = {{
+          return {{
             initial,
+            kitState,
+            chartState,
             foldShadowText,
             unauthored,
             unauthoredStory,
             afterAnswerH1: document.querySelector("#page-heading h1")?.textContent.trim() ?? "",
           }};
         }})()"""
-        probe.pre_js = "window.__flow"
+        probe.pre_js = queue_flow
         await picture.capture(
             f"{base}#/queue?drive={ask_id}",
             tmp_path / "queue-focused-decision",
             size=(1280, 720),
-            wait=queue_flow,
+            wait=live.READY,
             clip=_full_box,
         )
         flow = probe.pre[-1]
@@ -2661,6 +2665,7 @@ async def test_dashboard_queue_and_decision_page_lead_with_controls_then_authore
             assert noise not in q0["bodyText"], (noise, q0["bodyText"])
         assert "Segment files" in q0["recText"] and "Zero extra services and linear recovery." in q0["recText"]
         assert q0["ccPageId"] == "cc-page-dec" and q0["actionsBottom"] <= q0["ccPageTop"] + 4
+        assert flow["kitState"] == "ready" and flow["chartState"] == "ready"
         assert q0["hasFold"] and not q0["foldOpen"]
         assert "Slack card summary text only." in flow["foldShadowText"]
         assert any("Benchmark notes" in f["summary"] and not f["open"] for f in q0["ccFolds"])
