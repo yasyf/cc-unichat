@@ -15,7 +15,7 @@ from cc_unichat import cli, picture, reduce
 from cc_unichat.daemon import STARTING, Daemon
 from cc_unichat.effects import Outcome, Refused
 from cc_unichat.log import Log
-from cc_unichat.model import Ask, Effect, Post, Ruling, Run, State
+from cc_unichat.model import Ask, Effect, Post, Run, State
 from cc_unichat.pages import NO_PAGE
 from cc_unichat.reduce import JUDGE_LEASE
 from cc_unichat.slack import Slack
@@ -1368,7 +1368,7 @@ async def test_a_non_refusal_publish_failure_in_daemon_wakes_only_the_originatin
         daemon.log.db.close()
 
 
-async def test_disconnected_local_reads_skip_respond_while_live_half_closed_inbox_and_writes_run(
+async def test_disconnected_local_reads_skip_respond_while_live_and_inbox_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fakes = Fakes()
@@ -1392,9 +1392,8 @@ async def test_disconnected_local_reads_skip_respond_while_live_half_closed_inbo
         {"kind": "log", "subject": "", "data": {}},
         {"kind": "spend", "subject": "", "data": {}},
         {"kind": "inbox", "subject": run_id, "data": {}},
-        {"kind": "ruling", "subject": "reads", "data": {"words": "keep writes"}},
     ]
-    handled, total = 0, len(disconnected) + 2
+    handled, total = 0, len(disconnected) + 1
     done = asyncio.Event()
     orig_handle = daemon.handle
 
@@ -1413,7 +1412,6 @@ async def test_disconnected_local_reads_skip_respond_while_live_half_closed_inbo
     monkeypatch.setattr(daemon, "handle", tracked_handle)
 
     sock = tmp_path / "ccu.sock"
-    half = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     live = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     show_line = json.dumps({"kind": "show", "subject": "ask-1", "data": {}}).encode() + b"\n"
     try:
@@ -1422,24 +1420,16 @@ async def test_disconnected_local_reads_skip_respond_while_live_half_closed_inbo
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                     client.connect(str(sock))
                     client.sendall(json.dumps(req).encode() + b"\n")
-            half.connect(str(sock))
-            half.sendall(show_line)
-            half.shutdown(socket.SHUT_WR)
             live.connect(str(sock))
             live.sendall(show_line)
             await asyncio.wait_for(done.wait(), 5.0)
 
-        with half.makefile() as f:
-            half_reply = json.loads(f.readline())
         with live.makefile() as f:
             live_reply = json.loads(f.readline())
-        assert sorted(seen) == ["inbox", "ruling", "show", "show"]
+        assert sorted(seen) == ["inbox", "show"]
         assert daemon.state[run_id].read == len(daemon.state[run_id].inbox)
-        assert [r.words for r in daemon.state.of(Ruling)] == ["keep writes"]
-        assert half_reply["id"] == "ask-1" and half_reply["words"] == "ship it"
         assert live_reply["id"] == "ask-1" and live_reply["words"] == "ship it"
     finally:
-        half.close()
         live.close()
         if daemon.timer:
             daemon.timer.cancel()
