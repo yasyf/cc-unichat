@@ -127,11 +127,17 @@ def sections(body: str) -> dict[str, str]:
 
 
 def without_records(text: str) -> str:
-    text = PARENTHETICAL.sub(lambda match: "" if RECORD_ID.search(match[0]) else match[0], text)
-    return "\n".join(
-        " ".join(part for part in SENTENCES.split(line) if not RECORD_ID.search(part)).strip() if line.strip() else ""
-        for line in text.splitlines()
-    )
+    out, fenced = [], False
+    for line in text.splitlines():
+        if FENCE_LINE.match(line):
+            fenced = not fenced
+        elif not fenced and line.strip():
+            clean = PARENTHETICAL.sub(lambda m: "" if RECORD_ID.search(m[0]) else m[0], line)
+            line = " ".join(p for p in SENTENCES.split(clean) if not RECORD_ID.search(p)).strip()
+        elif not fenced:
+            line = ""
+        out.append(line)
+    return "\n".join(out)
 
 
 def without_html(text: str) -> str:
