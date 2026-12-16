@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from . import hosts as host
 from . import reduce
 from .changes import Approval, Change, PastQueue, read, setting
-from .hosts import CURSOR, META, PROFILES, capped, local, seq
+from .hosts import CURSOR, JOB, META, PROFILES, capped, local, seq
 from .meta import Defect
 from .model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, dashboard, until
 from .reduce import AFTER, HANDLERS, JUDGE_LEASE, RUN_LEASE, WAKE, Result, addressed, on, publish
@@ -163,14 +163,16 @@ def stopped(state: State, run: Run, at: float, book: Book | None = None) -> tupl
         ws, runs = drives(state) if rank(state, run) == "2" else set(), spent(state, at, z := budget(state).zone)
         book = (ws, tally(state, runs, ws), raised(state.of(Raise), today(at, z)), [r for r in runs if r.open])
     works, by_key, adds, active = book
-    for key in (key_of(state, run, works), *(("meta",) if lane_of(state, run.id) == META else ())):
-        if by_key.get(key, 0.0) >= ceiling(state, key, at, adds):
-            return key, until(BUDGET)
+    task = state.subjects.get(run.about)
+    if not (isinstance(task, Task) and (run.role, task.role, task.needs.get("node")) == (JOB, JOB, "check")):
+        for key in (key_of(state, run, works), *(("meta",) if lane_of(state, run.id) == META else ())):
+            if by_key.get(key, 0.0) >= ceiling(state, key, at, adds):
+                return key, until(BUDGET)
     live = (r for r in active if r.id != run.id and local(r))
     locals = [r.id for r in live if run.role not in ("owner", "side") or r.role in ("owner", "side")]
     if local(run) and len(locals) >= PROFILES["hosts"]["local"] and not answers_owner(state, run):
         return "local", until(*locals)
-    if capped(run.role) and isinstance(task := state.subjects.get(run.about), Task):
+    if capped(run.role) and isinstance(task, Task):
         held, cap = host.running(state, task, occ=host.occupancy(state, active, exclude=run.id))
         if len(held) >= cap:
             return "host", until(*held)
