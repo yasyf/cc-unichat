@@ -177,7 +177,7 @@ def test_an_unexpected_field_error_names_the_fields_the_block_takes() -> None:
         pages.check(raw)
     expected = (
         "page['blocks'][0]: unexpected field 'cards'; "
-        "takes ['fold', 'group', 'id', 'items', 'kind', 'scope', 'text', 'title']"
+        "takes ['fold', 'group', 'id', 'items', 'kind', 'scope', 'tab', 'text', 'title']"
     )
     assert str(raised.value) == expected
 
@@ -845,7 +845,7 @@ def test_options_block_with_reason_validates_and_missing_cc_ui_fails_cleanly(
 def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_cc_ui() -> None:
     installed_pkg = json.loads((pages.MODULES / "cc-ui/package.json").read_text())
     pinned = json.loads((pages.SITE / "package.json").read_text())["dependencies"]["cc-ui"].rpartition("#v")[2]
-    assert installed_pkg["version"] == pinned == "0.5.0"
+    assert installed_pkg["version"] == pinned == "0.6.0"
     arch_doc = {
         "arch": 1,
         "name": "handover",
@@ -945,6 +945,60 @@ def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_c
             {"id": "b-video", "kind": "video", "src": "https://example.com/demo.mp4", "caption": "Demo"},
             {"id": "b-image", "kind": "image", "src": "https://example.com/shot.png", "alt": "Screenshot"},
             {"id": "b-status", "kind": "status", "state": "working", "text": "Two tasks running."},
+            {
+                "id": "b-status-list",
+                "kind": "status",
+                "items": [
+                    {"label": "WAL core", "state": "done", "text": "Proofs pass."},
+                    {"label": "Canary", "state": "working", "text": "Replaying traffic."},
+                ],
+            },
+            {
+                "id": "b-table-toned",
+                "kind": "table",
+                "columns": ["Service", "State"],
+                "rows": [
+                    ["api", {"text": "Healthy", "tone": "good"}],
+                    {"cells": ["indexer", {"text": "Held", "tone": "bad"}], "tone": "bad"},
+                ],
+            },
+            {
+                "id": "b-tasks-inline",
+                "kind": "tasks",
+                "tasks": [
+                    {"title": "Split pure state", "state": "done", "role": "Builder"},
+                    {"title": "Enable canary flag", "state": "working", "detail": "Watching p99"},
+                ],
+            },
+            {
+                "id": "b-progress-inline",
+                "kind": "progress",
+                "steps": [
+                    {"label": "Schema", "state": "done", "done": 3, "total": 3},
+                    {"label": "Backfill", "state": "working", "done": 2, "total": 4},
+                ],
+            },
+            {
+                "id": "b-path-inline",
+                "kind": "path",
+                "steps": [
+                    {"label": "Run proofs", "state": "done", "text": "Run the proof suite."},
+                    {
+                        "label": "Check canary",
+                        "state": "working",
+                        "text": "Inspect the replay metrics.",
+                        "image": {"src": "https://example.com/metrics.png", "alt": "Canary metrics"},
+                    },
+                ],
+            },
+            {
+                "id": "b-timeline-inline",
+                "kind": "timeline",
+                "events": [
+                    {"at": "2026-12-16", "kind": "live", "tone": "good", "text": "Canary healthy"},
+                    {"at": "2026-12-14", "kind": "merged", "tone": "good", "text": "Core split landed"},
+                ],
+            },
             {"id": "b-staging", "kind": "staging", "scope": "lane:lane-a"},
             {"id": "b-stack", "kind": "stack", "prs": ["acme/queue#42"]},
             {"id": "b-approve", "kind": "approve", "scope": "all"},
@@ -961,6 +1015,22 @@ def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_c
         ],
     }
     pages.check(fixture)
+
+    story = routed()
+    story("task", "ask-1", brief="Live task", role="builder")
+    story(
+        "page",
+        "ask-1",
+        title="Inline blocks",
+        blocks=[
+            {"id": "t-in", "kind": "tasks", "tasks": [{"title": "Local step", "state": "done"}]},
+            {"id": "t-live", "kind": "tasks", "scope": "ask:ask-1"},
+            {"id": "p-in", "kind": "progress", "steps": [{"label": "Stage 1", "state": "done", "done": 1, "total": 1}]},
+            {"id": "w-in", "kind": "path", "steps": [{"label": "Step 1", "text": "Run it."}]},
+        ],
+    )
+    rendered = pages.view(story.state, f"page-{story.state.seq}", 1.0)
+    assert set(rendered["rows"]) == {"t-live"}
 
 
 @pytest.mark.anyio

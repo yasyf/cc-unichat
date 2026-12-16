@@ -1124,7 +1124,11 @@ const CC_PAGE_STYLE = `
   .cc-table-scroll thead{display:none}
   .cc-table-scroll tbody{display:grid;gap:10px}
   .cc-table-scroll tr{display:grid;gap:6px;padding:12px 14px;border:1px solid var(--cc-line,#e5e9e5);border-radius:10px;background:#fff}
+  .cc-table-scroll tr.cc-row-tone.tone-good{background:var(--cc-good-soft)}
+  .cc-table-scroll tr.cc-row-tone.tone-warn{background:var(--cc-warn-soft)}
+  .cc-table-scroll tr.cc-row-tone.tone-bad{background:var(--cc-bad-soft)}
   .cc-table-scroll td{display:block;padding:0;border:0;text-align:left;overflow-wrap:anywhere}
+  .cc-table-scroll td.cc-cell-tone{padding:4px 8px;border-radius:6px}
   .cc-table-scroll td[data-label]::before{content:attr(data-label);display:block;margin-bottom:2px;font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--cc-muted,#747e79)}
   .cc-table-scroll td .cc-link{display:inline}
   .smap-hint,.smap-readout:not(:has(> :not(.smap-hint))){display:none!important}
@@ -1185,8 +1189,10 @@ async function ccVisualRenderer(fig, kind, source) {
     const body = document.createElement('div');
     body.className = 'cc-hosted-visual';
     body.dataset.key = 'cc-hosted-visual';
+    body.dataset.ccScrollBox = '';
     const frame = document.createElement('div');
     frame.className = 'cc-visual-frame';
+    frame.dataset.ccScrollTrack = '';
     body.appendChild(frame);
     const loading = document.createElement('p');
     loading.className = 'cc-visual-loading';
@@ -1560,7 +1566,6 @@ function wireCcPage(el) {
   if (!el.hasAttribute('data-pr-card')) {
     el.cardRenderer = (card, host) => {
       hostedCardData.set(host, card);
-      delete host._html;
       patch(host, renderHostedCard(optionReason(el, card)));
       renderDocs(host);
     };
@@ -1699,7 +1704,7 @@ function reconcile(parent, template) {
 
 function patch(selector, html) {
   const host = typeof selector === 'string' ? $(selector) : selector;
-  if (host._html === html) return;
+  if (host._html === html && (!html || host.childNodes.length > 0)) return;
   const template = document.createElement('template');
   template.innerHTML = html;
   reconcile(host, template.content);

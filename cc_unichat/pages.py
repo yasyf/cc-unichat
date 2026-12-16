@@ -41,6 +41,20 @@ OPEN_REC, DONE_REC = ("question", "deviation", "edge", "chunk", "decision"), ("d
 AskSummary = namedtuple("AskSummary", "status reason has_work controls on progress")
 
 
+def bound(block: Mapping[str, Any]) -> bool:
+    if not (isinstance(kind := block.get("kind"), str) and kind in BOUND):
+        return False
+    if kind == "tasks":
+        return not block.get("tasks") or bool(block.get("scope") or block.get("items"))
+    if kind in ("progress", "path") and isinstance(steps := block.get("steps"), list | tuple):
+        return bool(
+            block.get("scope")
+            or block.get("items")
+            or any(isinstance(s, Mapping) and (s.get("items") or s.get("orders")) for s in steps)
+        )
+    return kind != "change" or bool(block.get("change") or block.get("scope"))
+
+
 @dataclass(frozen=True, kw_only=True)
 class Idle(Subject):
     target: str
@@ -428,8 +442,8 @@ def rewritten(state: State, event: Event) -> Result:
         return state, []
     if p.doc != w or not (isinstance(n, Mapping) and set(n) == set(w) and isinstance(bs := n["blocks"], list | tuple)):
         return state, []
-    kept = [b for b in p.blocks if b["kind"] in BOUND]
-    kinds = [k if isinstance(b, Mapping) and isinstance(k := b.get("kind"), str) and k in BOUND else None for b in bs]
+    kept = [b for b in p.blocks if bound(b)]
+    kinds = [b["kind"] if isinstance(b, Mapping) and bound(b) else None for b in bs]
     if [k for k in kinds if k] != [b["kind"] for b in kept]:
         return state, []
     it = iter(kept)
@@ -711,15 +725,15 @@ def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, An
         case Decision() as dec:
             raw = [{"kind": "cards", "items": [dec.id]}, *raw]
         case Lane() as lane:
-            kept = {b["kind"] for b in raw if b["kind"] in BOUND}
+            kept = {b["kind"] for b in raw if bound(b)}
             tail = [
-                b for b in derived(state, lane, s, posts) if b["kind"] not in kept and (not raw or b["kind"] in BOUND)
+                b for b in derived(state, lane, s, posts) if b["kind"] not in kept and (not raw or bound(b))
             ]
             raw = [*deliverable_blocks(state, lane), *raw, *tail]
     blocks = [{"id": f"b{i}"} | b for i, b in enumerate(raw)]
     default = {"scope": f"ask:{sub.id}"} if isinstance(sub, Ask) else {}
     out["blocks"] = blocks
-    out["rows"] = {b["id"]: rows(state, default | b, at, by, s, made, posts) for b in blocks if b["kind"] in BOUND}
+    out["rows"] = {b["id"]: rows(state, default | b, at, by, s, made, posts) for b in blocks if bound(b)}
     return out
 
 
