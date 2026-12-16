@@ -339,7 +339,7 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
 @click.option("--host", "host_kind", default="box", type=click.Choice(["box", "local"]), help="Host: box or local.")
 @click.option("--title", "brief", help="Short label shown on the dashboard; defaults to the command.")
 @click.option("--after", multiple=True, metavar="ID", help="Prerequisite task or decision id (repeatable).")
-@click.option("--priority", type=int, help="Priority within its generation (default 0; higher runs first).")
+@click.option("--priority", type=int, help="Priority among ready peers (default 0; higher first, depth breaks ties).")
 @click.option("--yield", "yields", is_flag=True, help="Yield your current task until this job finishes with evidence.")
 @click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
 def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
@@ -360,7 +360,7 @@ def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
 @click.option("--repo", help="The repository an implement task changes, such as acme/app.")
 @click.option("--effort", type=click.Choice(["high", "xhigh"]), help="Effort for an agent task.")
 @click.option("--after", multiple=True, metavar="ID", help="Prerequisite task or decision id (repeatable).")
-@click.option("--priority", type=int, help="Priority within its generation (default 0; higher runs first).")
+@click.option("--priority", type=int, help="Priority among ready peers (default 0; higher first, depth breaks ties).")
 @click.option("--advances", help="Which part of the ask's deliverable this task advances.")
 @click.option("--pick", help="Which decision or choice this task's result can change.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
@@ -384,7 +384,7 @@ def task(ask: str, brief: str, **kw: Any) -> None:
 
 @main.command()
 @click.argument("task")
-@click.option("--priority", type=int, help="Scheduling priority within its generation (default 0; higher runs first).")
+@click.option("--priority", type=int, help="Priority among ready peers (default 0; higher first, depth breaks ties).")
 @click.option("--after", multiple=True, metavar="TASK", help="Replace prerequisite task ids (repeatable).")
 @click.option("--clear-after", is_flag=True, help="Clear all prerequisite task ids.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
