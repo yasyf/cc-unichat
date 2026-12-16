@@ -367,7 +367,8 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         if rank(state, a) == 0
     ]
     out: dict[str, Any] = {"nav": [{"id": id, "label": label, "href": f"#/{id}"} for id, label in NAV], "keys": KEYS}
-    out |= {"drive": selected, "drives": drive_rows}
+    drive_title = pages.ask_heading(state, state[selected], 72) if selected else "Outside drives"
+    out |= {"drive": selected, "drive_title": drive_title, "drives": drive_rows}
     decs, chgs = sum(i["kind"] == "decision" for i in queue), sum(i["kind"] == "change" for i in queue)
     out["band"] = {"decisions": decs, "changes": chgs, "incidents": inc}
     out |= {"queue": queue, "projects": projs, "priorities": [x for x in lanes if x["rank"] < 2], "lanes": lanes}
