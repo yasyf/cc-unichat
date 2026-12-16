@@ -98,6 +98,36 @@ def rank(state: State, run: Run) -> str:
     return str(found.rank) if isinstance(found, Lane) else "0" if lane is None and run.role == "judge" else "2"
 
 
+def drives(state: State) -> set[str]:
+    return {t.ask for t in state.of(Task) if t.needs.get("node") == "work"}
+
+
+def ask_drive(state: State, works: set[str], aid: str | None) -> str | None:
+    while isinstance(ask := state.subjects.get(aid or ""), Ask):
+        if ask.id in works:
+            return ask.id
+        aid = ask.parent or (getattr(state.subjects.get(ask.about), "ask", None) if ask.about else None)
+    return None
+
+
+def key_of(state: State, run: Run, works: set[str]) -> str:
+    if (r := rank(state, run)) != "2" or not works:
+        return r
+    ids = run.asks if isinstance(state.subjects.get(run.about), Lane) else (ask_of(state, run.about),)
+    found = {d for aid in ids if (d := ask_drive(state, works, aid))}
+    return next(iter(found)) if len(found) == 1 else r
+
+
+def key_name(state: State, key: str) -> str:
+    if key in RANKS:
+        return RANKS[key]
+    ask = state.subjects.get(key)
+    raw = (ask.title or ask.deliverable or ask.words or key) if isinstance(ask, Ask) else key
+    line = raw.strip().split("\n", 1)[0]
+    name = f"{line[:59]}…" if len(line) > 60 else line
+    return f"drive {name} ({key})" if name != key else f"drive {key}"
+
+
 def spent(state: State, at: float, zone: str) -> list[Run]:
     start, end = bounds(at, zone)
     done = [r for r in state.of(Run) if r.finished is not None and start <= r.finished < end]
@@ -112,18 +142,22 @@ def ceiling(state: State, key: str, at: float) -> float:
 
 
 def allowance(state: State, key: str, at: float) -> float:
-    plan, rank = budget(state), str(getattr(state.subjects.get(META), "rank", 2))
-    return plan.meta * ceiling(state, rank, at) if key == "meta" else plan.ceilings[key]
+    plan, meta_rank = budget(state), str(getattr(state.subjects.get(META), "rank", 2))
+    return plan.meta * ceiling(state, meta_rank, at) if key == "meta" else plan.ceilings.get(key, plan.ceilings["2"])
 
 
-def used(state: State, key: str, at: float) -> float:
+def used(state: State, key: str, at: float, works: set[str] | None = None) -> float:
     runs = spent(state, at, budget(state).zone)
-    return sum(r.dollars for r in runs if (lane_of(state, r.id) == META if key == "meta" else rank(state, r) == key))
+    if key == "meta":
+        return sum(r.dollars for r in runs if lane_of(state, r.id) == META)
+    ws = (drives(state) if works is None else works) if key not in ("0", "1") else None
+    return sum(r.dollars for r in runs if r.dollars and (rank(state, r) if ws is None else key_of(state, r, ws)) == key)
 
 
 def stopped(state: State, run: Run, at: float) -> tuple[str, Wait] | None:
-    for key in (rank(state, run), *(("meta",) if lane_of(state, run.id) == META else ())):
-        if used(state, key, at) >= ceiling(state, key, at):
+    ws = drives(state) if rank(state, run) == "2" else set()
+    for key in (key_of(state, run, ws), *(("meta",) if lane_of(state, run.id) == META else ())):
+        if used(state, key, at, ws) >= ceiling(state, key, at):
             return key, until(BUDGET)
     live = (r for r in state.live(Run) if r.held is None and r.id != run.id and local(r))
     locals = [r.id for r in live if run.role not in ("owner", "side") or r.role in ("owner", "side")]
@@ -286,8 +320,11 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
 
 
 def raise_doc(state: State, key: str, at: float, amount: float, label: str) -> dict[str, Any]:
-    kind, cap, usd, zone = RANKS[key], ceiling(state, key, at), used(state, key, at), budget(state).zone
-    happened = f"{kind.title()} work spent ${usd:,.2f} today against its ${cap:,.2f} ceiling, so its new runs wait."
+    cap, usd, zone = ceiling(state, key, at), used(state, key, at), budget(state).zone
+    name = key_name(state, key)
+    who = f"{name.title()} work" if key in RANKS else f"D{name[1:]}"
+    title = f"Today's {name} work reached its spend ceiling" if key in RANKS else f"{who} reached its spend ceiling"
+    happened = f"{who} spent ${usd:,.2f} today against its ${cap:,.2f} ceiling, so its new runs wait."
     matters = f"They start at midnight ({zone}) unless you raise it for today."
     detail = "Waiting runs start now." if cap + amount > usd else f"Raises to ${cap + amount:,.2f}; runs still wait."
     opts = [
@@ -295,11 +332,15 @@ def raise_doc(state: State, key: str, at: float, amount: float, label: str) -> d
         {"label": KEEP, "detail": "Waiting runs start at midnight."},
     ]
     blocks = [{"kind": "story", "happened": happened, "matters": matters}, {"kind": "options", "options": opts}]
-    return {"title": f"Today's {kind} work reached its spend ceiling", "blocks": blocks}
+    return {"title": title, "blocks": blocks}
 
 
 def tell(state: State, event: Event, run: Run, key: str, day: str) -> Result:
-    ask = ask_of(state, run.id) or max((a.id for a in state.of(Ask) if a.lane == run.lane), key=seq, default=None)
+    ask = (
+        ask_of(state, run.id)
+        or (key if key not in RANKS else None)
+        or max((a.id for a in state.of(Ask) if a.lane == run.lane), key=seq, default=None)
+    )
     if not run.lane or run.lane not in state.subjects or not isinstance(state.subjects.get(ask or ""), Ask):
         return state, []
     amount = allowance(state, key, event.at)
@@ -360,9 +401,25 @@ def summary(state: State, at: float) -> dict[str, Any]:
             kinds[key.rpartition("/")[2]] += count
     merged = [c for c in state.of(Change) if c.status == "merged" and start <= c.active < end]
     answered = {p.about for p in state.of(Post) if p.done and start <= p.at < end}
-    product = by["class"].get("product", 0.0)
-    caps = {RANKS[key]: [used(state, key, at), ceiling(state, key, at)] for key in [*plan.ceilings, "meta"]}
-    out = {"day": today(at, plan.zone), "dollars": total, "by": {k: dict(v) for k, v in by.items()}}
+    product, works, day = by["class"].get("product", 0.0), drives(state), today(at, plan.zone)
+    open_drives = {
+        d
+        for d in works
+        if isinstance(a := state.subjects.get(d), Ask)
+        and a.open
+        and getattr(state.subjects.get(a.lane or ""), "rank", 2) == 2
+    }
+    drive_keys = sorted(
+        open_drives
+        | {k for r in runs if (k := key_of(state, r, works)) not in RANKS}
+        | {r.key for r in state.of(Raise) if r.day == day and r.key not in RANKS},
+        key=seq,
+    )
+    caps = {
+        key_name(state, key): [used(state, key, at, works), ceiling(state, key, at)]
+        for key in (*plan.ceilings, *drive_keys, "meta")
+    }
+    out = {"day": day, "dollars": total, "by": {k: dict(v) for k, v in by.items()}}
     out |= {"tokens": dict(kinds), "ceilings": caps, "per_merged_change": product / len(merged) if merged else None}
     out |= {"per_answered_ask": product / len(answered) if answered else None}
     return out | {"meta_share": by["class"].get("meta", 0.0) / total if total else 0.0, **hosts(state, at)}

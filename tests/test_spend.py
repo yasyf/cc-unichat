@@ -1455,3 +1455,85 @@ def test_explicit_owner_answers_undo_and_replay_are_preserved(tmp_path: Path) ->
     assert saved == rebuilt == st
     assert not st.defects and dangling(st) == [] and stalled(st) == []
     assert len(list(st.live(Raise))) == 1 and not st["dec-6.2"].open
+
+
+def test_drives_isolate_other_spend_holds_raises_and_names_each_drive() -> None:
+    from cc_unichat.sim.grade import dangling, stalled
+    from cc_unichat.spend import brief
+
+    story = Story()
+    story("budget.configured", BUDGET, ceilings=CAPPED, meta=0.15, zone=NY, caps=10)
+    story("lane.configured", "lane-a", channel="C1")
+    story("lane.configured", "lane-b", channel="C2")
+
+    d_a = {
+        "deliverable": "Alpha storage",
+        "items": [
+            {"id": "a1", "worker": "builder", "brief": "part 1"},
+            {"id": "a2", "worker": "builder", "brief": "part 2", "after": ["a1"]},
+        ],
+    }
+    d_b = {
+        "deliverable": "Beta ranking",
+        "items": [
+            {"id": "b1", "worker": "builder", "brief": "part 1"},
+            {"id": "b2", "worker": "builder", "brief": "part 2", "after": ["b1"]},
+            {"id": "b3", "worker": "builder", "brief": "part 3", "after": ["b2"]},
+        ],
+    }
+
+    story("drive.started", "lane-a", drive=d_a)
+    seq_a = story.state.seq
+    ask_a, t_a1, t_a2 = f"ask-{seq_a}", f"task-{seq_a}.a1", f"task-{seq_a}.a2"
+    r_a1 = next(r.id for r in story.state.live(Run) if r.about == t_a1)
+
+    story("run.ended", r_a1, outcome="ok", dollars=1.0)
+    r_a2 = next(r for r in story.state.live(Run) if r.about == t_a2)
+    assert r_a2.held is not None and r_a2.wait == until(BUDGET)
+    raises = list(story.state.live(Raise))
+    assert len(raises) == 1
+    raise_a = raises[0]
+    assert raise_a.key == ask_a and raise_a.ask == ask_a and raise_a.lane == "lane-a"
+    assert "Alpha storage" in raise_a.doc["title"]
+    assert f"Alpha storage ({ask_a})" in raise_a.doc["blocks"][0]["happened"]
+
+    eff_b = story("drive.started", "lane-b", drive=d_b)
+    seq_b = story.state.seq
+    ask_b, t_b1, t_b2, t_b3 = f"ask-{seq_b}", f"task-{seq_b}.b1", f"task-{seq_b}.b2", f"task-{seq_b}.b3"
+    assert any(e.kind == "run.start" and e.data["about"] == t_b1 for e in eff_b)
+    r_b1 = next(r.id for r in story.state.live(Run) if r.about == t_b1)
+    eff_b1 = story("run.ended", r_b1, outcome="ok", dollars=0.5)
+    assert any(e.kind == "run.start" and e.data["about"] == t_b2 for e in eff_b1)
+    assert "$1.00" in story.state[raise_a.id].doc["blocks"][0]["happened"]
+
+    shown = summary(story.state, story.at)
+    key_a, key_b = f"drive Alpha storage ({ask_a})", f"drive Beta ranking ({ask_b})"
+    assert shown["ceilings"]["other"] == pytest.approx([0.0, 1.0])
+    assert shown["ceilings"][key_a] == pytest.approx([1.0, 1.0])
+    assert shown["ceilings"][key_b] == pytest.approx([0.5, 1.0])
+    assert sum(u for k, (u, _) in shown["ceilings"].items() if k != "meta") == pytest.approx(1.5)
+    text = brief(shown)
+    assert f"  {key_a}  $1.00 / $1.00  AT CEILING" in text
+    assert f"  {key_b}  $0.50 / $1.00" in text and f"{key_b}  $0.50 / $1.00  AT CEILING" not in text
+
+    r_b2 = next(r.id for r in story.state.live(Run) if r.about == t_b2)
+    story("run.ended", r_b2, outcome="ok", dollars=0.5)
+    r_b3 = next(r for r in story.state.live(Run) if r.about == t_b3)
+    assert r_b3.held is not None and r_b3.wait == until(BUDGET)
+    raise_b = next(r for r in story.state.live(Raise) if r.key == ask_b)
+    assert "Beta ranking" in raise_b.doc["title"]
+    assert f"Beta ranking ({ask_b})" in raise_b.doc["blocks"][0]["happened"]
+
+    released = story("decision.answered", raise_a.id, answer=raise_a.label)
+    started_about = {e.data["about"] for e in released if e.kind == "run.start"}
+    assert t_a2 in started_about and t_b3 not in started_about
+    assert story.state[r_a2.id].held is None and story.state[r_b3.id].held is not None
+    after = summary(story.state, story.at)["ceilings"]
+    assert after[key_a] == pytest.approx([1.0, 2.0])
+    assert after[key_b] == pytest.approx([1.0, 1.0])
+    assert after["other"] == pytest.approx([0.0, 1.0])
+    assert after["meta"] == pytest.approx([0.0, 0.15])
+
+    story("decision.answered", raise_b.id, answer=KEEP)
+    assert story.state[r_b3.id].held is not None
+    assert not story.state.defects and dangling(story.state) == [] and stalled(story.state) == []
