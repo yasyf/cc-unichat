@@ -207,7 +207,7 @@ def test_the_cost_page_and_the_dashboard_draw_the_same_numbers_as_ccu_spend() ->
             "roles": {"owner": "Coordinator"},
         }
     }
-    assert {p["id"] for p in pages.listed(story.state)} == {"page-dec-4", "page-lane-a"}
+    assert {p["id"] for p in pages.listed(story.state, story.state.of(pages.Page))} == {"page-dec-4", "page-lane-a"}
     view = web.project(story.state, 0.0)
     assert view["cost"] == summary(story.state, 0.0)
     assert view["pages"] == {
@@ -341,7 +341,7 @@ def test_lane_and_page_titles_name_the_work_never_internal_ids() -> None:
     assert pages.lane_name(story.state, MAIN) == "Your asks"
     assert pages.lane_name(story.state, META) == "System improvements"
     assert pages.view(story.state, f"page-{MAIN}", 0.0)["title"] == "Add a slugify function to textkit"
-    assert pages.listed(story.state)[0]["title"] == "Add a slugify function to textkit"
+    assert pages.listed(story.state, story.state.of(pages.Page))[0]["title"] == "Add a slugify function to textkit"
     story("owner.said", "web/2", text="Trim stale logs")
     story("judge.answered", "ask-3", question="route", lane=MAIN, channel=None)
     assert pages.view(story.state, f"page-{MAIN}", 0.0)["title"] == "Your asks"
@@ -653,7 +653,7 @@ def test_withdrawn_decisions_stay_listed_with_closed_line_while_answered_and_ope
     assert not story.state["dec-3"].open and story.state["dec-3"].answer is None
     assert not story.state["dec-4"].open and story.state["dec-4"].answer == "Wait for Friday"
     assert story.state["dec-5"].open
-    by_id = {p["id"]: p for p in pages.listed(story.state, story.at)}
+    by_id = {p["id"]: p for p in pages.listed(story.state, story.state.of(pages.Page), story.at)}
     assert set(by_id) == {"page-lane-a", "page-dec-3", "page-dec-4", "page-dec-5"}
     assert not by_id["page-dec-3"]["open"] and by_id["page-dec-3"]["answer"] is None
     assert by_id["page-dec-3"]["closed"] == "Closed: Withdrawn."
@@ -673,7 +673,7 @@ def test_lane_page_updates_never_emit_canvas_effects_and_historical_canvas_event
     # Original dashboard page, index, Slack card, and decision stay intact.
     view = pages.view(story.state, "page-lane-a", 0.0)
     assert view["title"] == "Ship it"
-    assert any(p["id"] == "page-lane-a" for p in pages.listed(story.state))
+    assert any(p["id"] == "page-lane-a" for p in pages.listed(story.state, story.state.of(pages.Page)))
     assert story.state[card].ref == ref
 
     # Historical canvas.drawn events (digest, refused, or unknown lane) replay as no-ops with zero defects.
@@ -1053,7 +1053,11 @@ def test_listed_judges_decision_pages_by_their_id_even_when_redrawn_or_orphaned(
     assert pages.withdrawn(story.state, story.state[f"page-{rejected_dec}"]) is True
     assert pages.withdrawn(story.state, orphan) is True
     assert pages.withdrawn(story.state, story.state[f"page-{second}"]) is False
-    assert {p["id"] for p in pages.listed(story.state, story.at)} == {"page-lane-a", f"page-{first}", f"page-{second}"}
+    assert {p["id"] for p in pages.listed(story.state, story.state.of(pages.Page), story.at)} == {
+        "page-lane-a",
+        f"page-{first}",
+        f"page-{second}",
+    }
 
 
 def test_listed_carries_open_and_answer_for_open_answered_and_lane_pages() -> None:
@@ -1065,7 +1069,7 @@ def test_listed_carries_open_and_answer_for_open_answered_and_lane_pages() -> No
     story("page", "lane-a", page=f"page-{done_dec}", title="Story", blocks=[{"kind": "text", "text": "Why."}])
     story("decision.answered", done_dec, answer="Wait for Friday")
 
-    by_id = {p["id"]: (p["open"], p["answer"]) for p in pages.listed(story.state)}
+    by_id = {p["id"]: (p["open"], p["answer"]) for p in pages.listed(story.state, story.state.of(pages.Page))}
     assert by_id == {
         "page-lane-a": (True, None),
         f"page-{open_dec}": (True, None),

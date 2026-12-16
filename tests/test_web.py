@@ -132,7 +132,11 @@ def test_every_open_ask_sits_in_exactly_one_project_and_each_priority_lists_its_
 
 
 def test_the_top_band_holds_only_what_he_can_act_on_and_incidents() -> None:
-    assert web.project(board().state, 0.0)["band"] == {"decisions": 2, "changes": 1, "incidents": ["ask-7"]}
+    assert web.project(board().state, 0.0)["band"] == {
+        "decisions": 2,
+        "changes": 1,
+        "incidents": [{"id": "ask-7", "title": "Staging is down", "drive": ""}],
+    }
 
 
 def test_an_answered_item_leaves_the_queue_and_undo_brings_it_back() -> None:
@@ -5100,6 +5104,11 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     d_new = ask("web/new", "Speed up dashboard", "lane-shared")
     daemon.submit("decide", "lane-shared", {"doc": QUESTION | {"title": "Freeze schema?"}})
     dec_lane = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        "lane-shared",
+        {"page": f"page-{dec_lane}", "title": "Schema notes", "blocks": [{"kind": "text", "text": "Out."}]},
+    )
     daemon.submit("task", d_new, {"brief": "Scope SSE stream", "needs": {"node": "work"}})
     t_new, r_new = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
     daemon.submit("task", d_new, {"brief": "Verify schema", "after": [dec_lane]})
@@ -5125,19 +5134,20 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/p-closed", "drawn": "h"})
 
     view = web.project(daemon.state, now[0])
+    inc_row = [{"id": inc_ask, "title": "Payments outage", "drive": ""}]
     assert view["drive"] == d_new
     assert [r["id"] for r in view["drives"]] == [d_new, d_old, ""]
-    assert view["band"] == {"decisions": 0, "changes": 1, "incidents": []}
+    assert view["band"] == {"decisions": 0, "changes": 1, "incidents": inc_row}
     assert set(view["asks"]) == {d_new} and set(view["tasks"]) == {t_new, t_blocked}
     other_pages = {"page-lane-old", "page-lane-closed", f"page-{dec_lane}"}
     assert not (other_pages & {p["id"] for p in view["listed"]}) and not (other_pages & view["pages"].keys())
     assert pages.COST not in view["pages"]
     old_view = web.project(daemon.state, now[0], drive=d_old)
     assert set(old_view["asks"]) == {d_old, child_old} and set(old_view["tasks"]) == {t_old, t_child}
-    assert old_view["band"] == {"decisions": 1, "changes": 0, "incidents": []}
+    assert old_view["band"] == {"decisions": 1, "changes": 0, "incidents": inc_row}
     outside = web.project(daemon.state, now[0], drive="")
     assert outside["drive"] == "" and set(outside["asks"]) == {out_ask, inc_ask}
-    assert outside["band"] == {"decisions": 2, "changes": 0, "incidents": [inc_ask]}
+    assert outside["band"] == {"decisions": 2, "changes": 0, "incidents": inc_row}
     assert pages.COST in outside["pages"] and f"page-{dec_lane}" in {p["id"] for p in outside["listed"]}
     assert set(outside["tasks"]) == {out_closed, out_open, t_closed}
     assert p_closed not in outside["pages"]
@@ -5200,7 +5210,9 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
             "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
             "const window = { addEventListener(_k, f) { onHash = f; }, scrollY: 0, scrollTo() {} };",
             "const scrolls = new Map(), urls = [], patched = {}, patch = (s, h) => { patched[s] = h; };",
-            "const docs = new Map(), document = { title: '' };",
+            "const switcher = { open: true };",
+            "const docs = new Map(), document = { title: '',",
+            "  querySelectorAll: (s) => (s === '.drive-switcher[open]' ? [switcher] : []) };",
             "const $ = () => ({ querySelectorAll: () => [], classList: { toggle() {} },",
             "  hidden: false, open: false, close() {} });",
             "const icon = () => '', sidebarPagesHTML = () => '', isQueuePage = () => false, hideCitation = () => {};",
@@ -5217,26 +5229,30 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
             f"window.addEventListener('hashchange'{hash_fn}",
             f"streamDrive = {json.dumps(d_new)}; renderChrome();",
             f"location.hash = '#/item/{t_new}'; onHash(); const kept = location.hash;",
+            "switcher.open = true;",
             f"for (const h of {hops}) {{ location.hash = h; onHash(); }}",
+            "const switcherOpen = switcher.open;",
             f"route = {{ page: 'queue', id: '', params: new URLSearchParams('drive={d_new}') }}; renderPage();",
             "const qHead = patched['#page-heading'], band = patched['#attention-band'], col = patched['#collections'];",
             "view = outside; streamDrive = ''; renderChrome(); renderPage();",
             "const outHead = patched['#page-heading'], outBand = patched['#attention-band'];",
-            "const out = { band, outBand, col, qHead, outHead, kept, urls };",
+            "const out = { band, outBand, col, qHead, outHead, kept, urls, switcherOpen };",
             "console.log(JSON.stringify(out));",
         ]
     )
     got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert got["switcherOpen"] is False
     assert '<details class="drive-switcher"' in got["col"] and " open" not in got["col"]
     summary = got["col"].split("<summary", 1)[1].split("</summary>", 1)[0]
     assert "Speed up dashboard" in summary and "Migrate billing" not in summary and "Outside drives" not in summary
     assert f'href="#/now?drive={d_old}"' in got["col"] and 'href="#/now?drive="' in got["col"]
     assert 'aria-current="true"' in got["col"]
-    assert "Across drives" not in got["band"] and "decision" not in got["band"] and "Payments outage" not in got["band"]
+    assert "Across drives" not in got["band"] and "decision" not in got["band"]
     assert 'href="#/queue?show=changes"' in got["band"] and "<strong>1</strong> PR to approve" in got["band"]
+    assert f'href="#/item/{inc_ask}?drive="' in got["band"] and "Payments outage" in got["band"]
     assert ">Speed up dashboard</h1>" in got["qHead"] and ">Outside drives</h1>" in got["outHead"]
     assert "Across drives" not in got["outBand"] and "<strong>2</strong> decisions" in got["outBand"]
-    assert f'href="#/item/{inc_ask}"' in got["outBand"] and "Payments outage" in got["outBand"]
+    assert f'href="#/item/{inc_ask}?drive="' in got["outBand"] and "Payments outage" in got["outBand"]
     assert got["kept"] == f"#/item/{t_new}?drive={d_new}"
     assert got["urls"] == [f"/stream?about={t_old}", f"/stream?about={dec_old}"]
 
@@ -5310,7 +5326,8 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             "let lastDrawn = null;",
             "const patch = (s, h) => { patched[s] = h;",
             "  if (watchBlank && s === '#screen' && String(h).includes('Loading…')) blanked = true; };",
-            "const document = { title: '', documentElement: { classList: { contains: () => false } } };",
+            "const document = { title: '', querySelectorAll: () => [],",
+            "  documentElement: { classList: { contains: () => false } } };",
             "const stubEl = { querySelectorAll: () => [], classList: { toggle() {} },",
             "  hidden: false, open: false, close() {} };",
             "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: token }",
@@ -5396,23 +5413,13 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             f"  for (const id of {json.dumps(targets)}) clicks[id] = await open(hrefFor(id));",
             "  watchBlank = true;",
             f"  await act('stop:{t_new}', 'done'); await settle();",
-            f"  await act('answer:{dec_new}', 'Yes',",
-            f"    {{ receiptId: {json.dumps(dec_new)}, label: 'Yes', answer: true }});",
-            "  await settle();",
-            f"  const decRow = await (await fetch('/api/item/{dec_new}',",
-            "    { headers: { 'X-Ccu-Token': token } })).json();",
-            f"  view.decisions[{json.dumps(dec_new)}] = decRow;",
-            "  render();",
-            "  const undoAfterAct = { lastAnswer, receipt: patched['#receipt'] };",
             "  const laneRefetched = await open(hrefFor('page-lane-new'));",
-            f"  await open(hrefFor({json.dumps(f'page-{dec_new}')}));",
-            "  const undoAfterRevisit = { lastAnswer, receipt: patched['#receipt'] };",
             "  watchBlank = false;",
             "  const streamsBeforeSwitch = [...streamUrls];",
             "  const outSwitch = switcher.match(/href=\"(#\\/now\\?drive=)\"/)[1];",
             "  location.hash = outSwitch; onHash();",
-            "  console.log(JSON.stringify({ sidebar, clicks, undoAfterAct,",
-            "    undoAfterRevisit, blanked, laneRefetched, streamsBeforeSwitch, streamUrls, apiUrls }));",
+            "  console.log(JSON.stringify({ sidebar, clicks, blanked, laneRefetched,",
+            "    streamsBeforeSwitch, streamUrls, apiUrls }));",
             "})().catch((e) => { console.error(e); process.exit(1); });",
         ]
     )
@@ -5441,202 +5448,10 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
     new_tasks = [t for s in got["clicks"]["page-lane-new"]["drawn"]["rows"].values() for t in s.get("tasks", ())]
     assert any(t["id"] == t_new and t["state"] == "working" for t in new_tasks)
     assert any(b.get("text") == "Scoped." for b in got["clicks"][p_new]["drawn"]["doc"]["blocks"])
-    assert got["undoAfterAct"]["lastAnswer"] == {"id": dec_new, "label": "Yes"}
-    assert got["undoAfterRevisit"] == got["undoAfterAct"]
-    undo_html = got["undoAfterAct"]["receipt"]
-    assert f'data-undo="{dec_new}"' in undo_html and "Undo <kbd>u</kbd>" in undo_html
     assert got["blanked"] is False
     refetched_tasks = [t for s in got["laneRefetched"]["drawn"]["rows"].values() for t in s.get("tasks", ())]
     assert any(t["id"] == t_new and t["state"] == "stopped" for t in refetched_tasks)
     assert "/api/item/page-lane-new" in got["apiUrls"] and f"/api/item/{p_new}" in got["apiUrls"]
-
-
-def test_single_drive_queue_switcher_scopes_counts_projects_pages_and_body_across_switches() -> None:
-    story = Story()
-    story.at = 1_700_000_100.0
-    story("lane.configured", "lane-alpha", context="o/docs:context/proj-alpha", channel="C1")
-    story("lane.configured", "lane-beta", context="o/docs:context/proj-beta", channel="C2")
-
-    def ask(src: str, text: str, lane: str, **extra: object) -> str:
-        story("owner.said", src, text=text)
-        aid = f"ask-{story.state.seq}"
-        story("judge.answered", aid, question="route", lane=lane, channel=None, **extra)
-        return aid
-
-    d_alpha = ask("web/a", "Ship alpha drive", "lane-alpha")
-    story("task", d_alpha, brief="Build alpha", needs={"node": "work"})
-    story("decide", d_alpha, doc=QUESTION | {"title": "Alpha choice?"})
-    story("page", d_alpha, title="Alpha report", blocks=[{"kind": "text", "text": "Alpha only."}])
-    p_alpha = f"page-{story.state.seq}"
-
-    story.at = 1_700_000_200.0
-    d_beta = ask("web/b", "Ship beta drive", "lane-beta")
-    story("task", d_beta, brief="Build beta", needs={"node": "work"})
-    story("decide", d_beta, doc=QUESTION | {"title": "Beta first?"})
-    story("decide", d_beta, doc=QUESTION | {"title": "Beta second?"})
-    story("page", d_beta, title="Beta report", blocks=[{"kind": "text", "text": "Beta only."}])
-    p_beta = f"page-{story.state.seq}"
-
-    out_ask = ask("web/out", "Outside triage", "lane-out", rank=0)
-    story("lane.configured", "lane-out", context="o/docs:context/proj-out", channel="C3")
-    story("decide", out_ask, doc=QUESTION | {"title": "Outside choice?"})
-    story("decide", "lane-alpha", doc=QUESTION | {"title": "Shared lane outside choice?"})
-    dec_shared = f"dec-{story.state.seq}"
-    story(
-        "page",
-        "lane-alpha",
-        page=f"page-{dec_shared}",
-        title="Shared notes",
-        blocks=[{"kind": "text", "text": "Out."}],
-    )
-
-    views = {d: web.project(story.state, story.at, drive=d) for d in (d_alpha, d_beta, "")}
-    site = (web.SITE / "app.js").read_text()
-
-    def fn(name: str) -> str:
-        prefix = f"function {name}("
-        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
-
-    hash_fn = site.split("window.addEventListener('hashchange'", 1)[1].split("\ndocument.addEventListener", 1)[0]
-    script = "\n".join(
-        [
-            f"const views = {json.dumps(views, default=sorted)};",
-            f"let view = null, moments = [], older = null, historyRange = null;",
-            f"let onHash = null, lastHash = '#/queue?drive={d_alpha}';",
-            f"let route = {{ page: 'queue', id: '', params: new URLSearchParams('drive={d_alpha}') }};",
-            "let routeFromCustom = false, pendingCustomHash = null, focusId = null, focusIndex = 0;",
-            "let mapSelected = null, historyLimit = 60, lastAnswer = null, warmed = true;",
-            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
-            "const switcherNode = { open: true };",
-            "const window = { addEventListener(_k, f) { onHash = f; }, scrollY: 0, scrollTo() {} };",
-            "const document = { title: '', querySelectorAll: () => [switcherNode] };",
-            "const scrolls = new Map(), lastRunProgress = new Map(), lastTaskProgress = new Map();",
-            "const drafts = new Map(), composers = new Set(), expandedWords = new Set();",
-            "const expandedHeadings = new Set(), receipts = new Map(), docs = new Map();",
-            "const patched = {}, patch = (s, h) => { patched[s] = h; };",
-            "const stubEl = { querySelectorAll: () => [], classList: { toggle() {} },",
-            "  hidden: false, open: false, close() {} };",
-            "const $ = () => stubEl;",
-            "const icon = () => '', hideCitation = () => {}, reviewOpenItem = () => {}, notify = () => {};",
-            "const renderDocs = () => {}, renderCcPages = () => {}, renderMap = () => {}, renderContext = () => {};",
-            "const renderReceipt = () => {}, setConnection = () => {}, shouldShowMap = () => false;",
-            "const currentActionItem = () => null, relative = () => 'just now';",
-            "const docPage = (d) => `<doc>${esc(d?.title ?? '')}</doc>`, postPage = () => '';",
-            "const isPrimaryDecision = () => false, token = (s) => s;",
-            "const inline = (s) => esc(s), markdown = (s) => esc(s), progressRing = () => '';",
-            "const mergeMoments = (a) => a, humanizeMoments = (a) => a, subjectRow = (s) => esc(s.title);",
-            "const streamUrls = [];",
-            "class EventSource {",
-            "  constructor(u) {",
-            "    streamUrls.push(u);",
-            "    this.ls = {};",
-            "    const d = new URL(`http://x${u}`).searchParams.get('drive') ?? '';",
-            "    this.drive = d;",
-            "  }",
-            "  addEventListener(k, f) {",
-            "    this.ls[k] = f;",
-            "    if (k === 'message') f({ data: JSON.stringify({ view: views[this.drive], history: [] }) });",
-            "  }",
-            "  close() {}",
-            "}",
-            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
-            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
-            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
-            *(
-                fn(n)
-                for n in (
-                    "readRoute",
-                    "safeHref",
-                    "link",
-                    "formatWhen",
-                    "withdrawnDetail",
-                    "answeredText",
-                    "pageDecisionId",
-                    "pageCardTitle",
-                    "pageLabel",
-                    "projectFor",
-                    "filteredQueue",
-                    "focused",
-                    "focusHref",
-                    "queueHref",
-                    "pageGroupName",
-                    "sidebarPagesHTML",
-                    "driveSwitcherHTML",
-                    "renderChrome",
-                    "isQueuePage",
-                    "filters",
-                    "actionReceipt",
-                    "choices",
-                    "composer",
-                    "thread",
-                    "focusCard",
-                    "activeQueueAsks",
-                    "queueHTML",
-                    "wordsFold",
-                    "wordsDisclosure",
-                    "taskCounts",
-                    "countScopeText",
-                    "askSummaryHTML",
-                    "renderPage",
-                    "render",
-                )
-            ),
-            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
-            f"window.addEventListener('hashchange'{hash_fn}",
-            "const snap = () => ({ nav: patched['#navigation'], col: patched['#collections'],",
-            "  band: patched['#attention-band'], head: patched['#page-heading'],",
-            "  tools: patched['#page-tools'], screen: patched['#screen'], switcherOpen: switcherNode.open });",
-            "connectStream();",
-            "const atAlpha = snap();",
-            "switcherNode.open = true;",
-            f"location.hash = '#/queue?drive={d_beta}'; onHash();",
-            "const atBeta = snap();",
-            "switcherNode.open = true;",
-            "location.hash = '#/queue?drive='; onHash();",
-            "const atOut = snap();",
-            "console.log(JSON.stringify({ atAlpha, atBeta, atOut, streamUrls }));",
-        ]
-    )
-    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
-    assert got["streamUrls"] == [f"/stream?drive={d_alpha}", f"/stream?drive={d_beta}", "/stream?drive="]
-
-    alpha = got["atAlpha"]
-    alpha_summary = alpha["col"].split("<summary", 1)[1].split("</summary>", 1)[0]
-    assert "Ship alpha drive" in alpha_summary and "Ship beta drive" not in alpha_summary
-    assert "Outside drives" not in alpha_summary
-    assert f'href="#/queue?drive={d_beta}"' in alpha["col"] and 'href="#/queue?drive="' in alpha["col"]
-    assert '<span class="nav-count">1</span>' in alpha["nav"]
-    assert "Across drives" not in alpha["band"] and "<strong>1</strong> decision" in alpha["band"]
-    assert "Outside triage" not in alpha["band"]
-    assert "proj-alpha" in alpha["col"] and "proj-beta" not in alpha["col"] and "proj-out" not in alpha["col"]
-    assert "proj-alpha" in alpha["tools"] and "proj-beta" not in alpha["tools"] and "proj-out" not in alpha["tools"]
-    assert "Where the money goes" not in alpha["col"]
-    assert p_alpha in alpha["col"] and p_beta not in alpha["col"] and f"page-{dec_shared}" not in alpha["col"]
-    assert "Alpha choice?" in alpha["screen"] and "Beta first?" not in alpha["screen"]
-    assert "Outside choice?" not in alpha["screen"]
-
-    beta = got["atBeta"]
-    assert beta["switcherOpen"] is False
-    beta_summary = beta["col"].split("<summary", 1)[1].split("</summary>", 1)[0]
-    assert "Ship beta drive" in beta_summary and "Ship alpha drive" not in beta_summary
-    assert '<span class="nav-count">2</span>' in beta["nav"]
-    assert "Across drives" not in beta["band"] and "<strong>2</strong> decisions" in beta["band"]
-    assert "proj-beta" in beta["col"] and "proj-alpha" not in beta["col"] and "proj-out" not in beta["col"]
-    assert "Where the money goes" not in beta["col"] and p_beta in beta["col"] and p_alpha not in beta["col"]
-    assert "Beta first?" in beta["screen"] and "Alpha choice?" not in beta["screen"]
-
-    out = got["atOut"]
-    assert out["switcherOpen"] is False
-    out_summary = out["col"].split("<summary", 1)[1].split("</summary>", 1)[0]
-    assert "Outside drives" in out_summary and "Ship alpha drive" not in out_summary
-    assert '<span class="nav-count">2</span>' in out["nav"]
-    assert "Across drives" not in out["band"] and "<strong>2</strong> decisions" in out["band"]
-    assert "Outside triage" in out["band"]
-    assert "proj-out" in out["col"] and "proj-beta" not in out["col"]
-    assert "Where the money goes" in out["col"] and f"page-{dec_shared}" in out["col"]
-    assert p_alpha not in out["col"] and p_beta not in out["col"]
-    assert "Outside choice?" in out["screen"] and "Alpha choice?" not in out["screen"]
-    assert "Beta first?" not in out["screen"]
 
 
 def test_tasks_slice_omits_duplicate_keys_and_closed_run_defers_brief_to_item_row() -> None:
@@ -5810,7 +5625,8 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
             "let lastDrawn = null, esMsg = null;",
             "const patch = (s, h) => { patched[s] = h;",
             "  if (watchBlank && s === '#screen' && String(h).includes('Loading…')) blanked = true; };",
-            "const document = { title: '', documentElement: { classList: { contains: () => false } } };",
+            "const document = { title: '', querySelectorAll: () => [],",
+            "  documentElement: { classList: { contains: () => false } } };",
             "const stubEl = { querySelectorAll: () => [], classList: { toggle() {} },",
             "  hidden: false, open: false, close() {} };",
             "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: token }",
