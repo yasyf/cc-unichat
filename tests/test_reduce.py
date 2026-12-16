@@ -2262,7 +2262,10 @@ def test_last_retry_release_preserves_foreign_live_owner_protection() -> None:
 
     story.at = story.state[r_a2].wait.deadline
     assert releases(story("deadline.fired", r_a2, deadline=story.at)) == []
-    assert story.state[t_a].outcome == "lost" and story.state[r_a1].released is False
+    [r_a3] = [r.id for r in story.state.live(Run) if r.about == t_a]
+    story.at = story.state[r_a3].wait.deadline
+    assert releases(story("deadline.fired", r_a3, deadline=story.at)) == []
+    assert story.state[t_a].outcome == "unstarted" and story.state[r_a1].released is False
     assert f"release-{r_a1}" not in story.state.subjects
 
     # Once the foreign live owner finishes, it releases w-1 cleanly.
@@ -2295,6 +2298,9 @@ def test_last_retry_release_preserves_foreign_live_owner_protection() -> None:
 
     # When the retrying foreign task terminates (retry never started), it releases w-2 once.
     story.at = story.state[r_f2].wait.deadline
-    f_end = story("deadline.fired", r_f2, deadline=story.at)
+    story("deadline.fired", r_f2, deadline=story.at)
+    [r_f3] = [r.id for r in story.state.live(Run) if r.about == t_f]
+    story.at = story.state[r_f3].wait.deadline
+    f_end = story("deadline.fired", r_f3, deadline=story.at)
     assert releases(f_end) == [Effect("host.release", {"release": f"release-{r_f1}", "stream": "/s/f1.jsonl"})]
     assert not workspace_held(story.state, "w-2")

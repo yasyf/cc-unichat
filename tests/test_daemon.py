@@ -765,7 +765,7 @@ async def test_execute_records_late_usage_once_for_closed_run_without_duplicatin
     daemon.submit("deadline.fired", run_id, {"deadline": deadline})
     await settle(daemon)
     assert (
-        not daemon.state[run_id].open and daemon.state[run_id].outcome == "lost" and daemon.state[run_id].dollars == 0.0
+        not daemon.state[run_id].open and daemon.state[run_id].outcome == "unstarted" and daemon.state[run_id].dollars == 0.0
     )
 
     await daemon.execute("late.0", Effect("run.stop", {"run": run_id}))
@@ -774,7 +774,7 @@ async def test_execute_records_late_usage_once_for_closed_run_without_duplicatin
 
     await daemon.execute("late.1", Effect("run.stop", {"run": run_id}))
     assert [e.kind for e in daemon.log.events() if e.subject == run_id] == ["deadline.fired", "run.usage"]
-    assert not daemon.state[run_id].open and daemon.state[run_id].outcome == "lost"
+    assert not daemon.state[run_id].open and daemon.state[run_id].outcome == "unstarted"
     assert daemon.state[run_id].dollars == pytest.approx(0.45) and daemon.state[run_id].tokens == {"opus/input": 500}
 
     await daemon.execute("late.2", Effect("run.stop", {"run": run_id}))

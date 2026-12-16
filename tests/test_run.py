@@ -2747,12 +2747,12 @@ def test_a_late_start_of_a_remote_run_whose_lease_already_lapsed_stops_it_and_re
     story("task", "ask-1", brief="build it")
     story.at = RUN_LEASE
     story("deadline.fired", "run-3", deadline=RUN_LEASE)
-    assert story.state["run-3"].outcome == "lost"
+    assert story.state["run-3"].outcome == "unstarted"
     effects = story("run.started", "run-3", stream="/s/3.jsonl", pid=7, host="m-1", workspace="w-1")
     release = Effect("host.release", {"release": "release-run-3", "stream": "/s/3.jsonl"})
     assert effects == [Effect("run.stop", {"run": "run-3"}), release]
     assert story.state["release-run-3"].open
-    assert not story.state["run-3"].open and story.state["run-3"].outcome == "lost"
+    assert not story.state["run-3"].open and story.state["run-3"].outcome == "unstarted"
     assert (story.state["run-3"].stream, story.state["run-3"].pid, story.state["run-3"].workspace) == (
         "/s/3.jsonl",
         7,
@@ -2902,7 +2902,7 @@ async def test_kept_returns_a_lost_run_and_skips_a_late_started_workspace_on_ret
     found = await run.kept(State().put(run_x, run_y, run_z), "task-3")
     assert found == {"host": "m-1", "workspace": "w-1", "step": "ccu-3-0", "session": None}
 
-    # Full reducer + fake-provider interleaving: loss X -> late start X -> Y unstarted -> Z claims fresh w-2.
+    # Full reducer + fake-provider interleaving: X never starts -> late start X -> retry Y claims fresh w-2.
     wrap_cc_remote(
         fakes,
         """  "pool claim") echo '{"workspace": "w-2", "machine": "m-2", "allocation": "warm"}' ;;""",
@@ -2910,19 +2910,16 @@ async def test_kept_returns_a_lost_run_and_skips_a_late_started_workspace_on_ret
     story = routed()
     story("task", "ask-1", brief="build it", role="builder")
     story.at = RUN_LEASE
-    story("deadline.fired", "run-3", deadline=RUN_LEASE)
-    [run_y_id] = [r.id for r in story.state.live(Run) if r.about == "task-3"]
+    fired = story("deadline.fired", "run-3", deadline=RUN_LEASE)
+    start_y = next(e for e in fired if e.kind == "run.start" and e.data["about"] == "task-3")
     late_effects = story("run.started", "run-3", host="m-1", workspace="w-1", stream=str(stream_x), pid=7)
     assert Effect("host.release", {"release": "release-run-3", "stream": str(stream_x)}) in late_effects
     assert story.state["run-3"].workspace is None and story.state["release-run-3"].open
-    # Suppose release-run-3 has not finished yet (w-1 still listed by fake provider), Y ends unstarted, Z retries.
-    story.at += 5.0
-    retry_effects = story("run.ended", run_y_id, outcome="unstarted", result="unstarted: transient")
-    start_z = next(e for e in retry_effects if e.kind == "run.start" and e.data["about"] == "task-3")
+    # Suppose release-run-3 has not finished yet (w-1 still listed by fake provider) when Y starts.
     assert await run.kept(story.state, "task-3") is None
     (fakes / "cc-remote").write_text("")
-    kind, subject, data = await run.start("9.0", start_z, story.state)
-    assert (kind, subject, data["host"], data["workspace"]) == ("run.started", start_z.data["run"], "m-2", "w-2")
+    kind, subject, data = await run.start("9.0", start_y, story.state)
+    assert (kind, subject, data["host"], data["workspace"]) == ("run.started", start_y.data["run"], "m-2", "w-2")
     calls = (fakes / "cc-remote").read_text().splitlines()
     assert any(c.startswith("pool claim ") for c in calls)
     assert not any("ccu-3-0" in c for c in calls)
@@ -6713,7 +6710,11 @@ async def test_last_retry_workspace_release_handles_unstarted_foreign_owner_and_
     await settle(srv)
     [rb] = [r.id for r in srv.state.live(Run) if r.about == t2]
     clock[0] = srv.state[rb].wait.deadline
-    srv.log.append(srv.state, clock[0], "deadline.fired", rb, {"deadline": clock[0]})
+    srv.submit("deadline.fired", rb, {"deadline": clock[0]})
+    await settle(srv)
+    [rc] = [r.id for r in srv.state.live(Run) if r.about == t2]
+    clock[0] = srv.state[rc].wait.deadline
+    srv.log.append(srv.state, clock[0], "deadline.fired", rc, {"deadline": clock[0]})
     assert any(e.kind == "host.release" and e.data["release"] == f"release-{ra}" for _, e in srv.log.pending())
     assert (fakes / "cc-remote").read_text().splitlines() == []
     srv.log.db.close()

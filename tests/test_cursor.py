@@ -536,7 +536,7 @@ def test_a_late_start_of_a_cursor_run_cancels_it_and_releases_it_for_archiving()
     story("task", "ask-1", brief="fix it", role="implement", repo="o/r")
     story.at = RUN_LEASE
     story("deadline.fired", "run-3", deadline=RUN_LEASE)
-    assert story.state["run-3"].outcome == "lost"
+    assert story.state["run-3"].outcome == "unstarted"
     effects = story("run.started", "run-3", stream="/s/3.jsonl", pid=None, host=f"{CURSOR}:bc-late")
     assert effects == [Effect("run.stop", {"run": "run-3"})]
     assert story.state["release-run-3"].wait.deadline == story.at + RELEASE_LEASE
