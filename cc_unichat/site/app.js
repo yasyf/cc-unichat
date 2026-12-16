@@ -1471,7 +1471,7 @@ function actionReceipt(id) {
     : receipt.error ? esc(receipt.error)
       : receipt.uncertain ? esc(receipt.uncertain)
         : receipt.pending ? `Sending…${receipt.label ? ` · ${esc(receipt.label)}` : ''}`
-          : `✓ Sent${receipt.label ? ` · ${esc(receipt.label)}` : ''}`;
+          : `✓ ${receipt.saved ? 'Saved' : 'Sent'}${receipt.label ? ` · ${esc(receipt.label)}` : ''}`;
   return `<div class="item-receipt ${cls}" data-key="receipt-${esc(id)}" role="status">${text}</div>`;
 }
 
@@ -1479,7 +1479,8 @@ function choices(item) {
   const decision = decisionOf(item.id);
   const block = decision?.doc?.blocks?.find((b) => b.kind === 'options');
   const options = item.options ?? decision?.options ?? [];
-  const pending = receipts.has(item.id) && !receipts.get(item.id).error;
+  const receipt = receipts.get(item.id);
+  const pending = Boolean(receipt && !receipt.error);
   const closed = decision && !decision.open;
   const undoButton = canUndo(decision) ? ` <button class="text-button" data-undo="${esc(item.id)}">Undo <kbd>u</kbd></button>` : '';
   const outcome = closed && decision.answer
@@ -1490,7 +1491,8 @@ function choices(item) {
   return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices ${item.kind === 'change' ? 'change-choices' : ''}">${options.map((label, i) => {
     const detail = block?.options.find((o) => o.label === label);
     const recommended = label === block?.recommended;
-    return `<button class="choice ${recommended ? 'recommended' : ''} ${closed && (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) ? 'chosen' : ''} ${item.kind === 'change' && i === 0 ? 'primary-choice' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}" data-head="${esc(changeOf(item.change)?.head ?? '')}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span><kbd>${i + 1}</kbd></span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}${item.kind === 'change' && i === 0 ? '<span class="choice-shortcut"><kbd>a</kbd> approve</span>' : ''}</button>`;
+    const chosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);
+    return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''} ${item.kind === 'change' && i === 0 ? 'primary-choice' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}" data-head="${esc(changeOf(item.change)?.head ?? '')}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span><kbd>${i + 1}</kbd></span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}${item.kind === 'change' && i === 0 ? '<span class="choice-shortcut"><kbd>a</kbd> approve</span>' : ''}</button>`;
   }).join('')}</div>${actionReceipt(item.id)}${outcome}</section>`;
 }
 
@@ -2987,12 +2989,13 @@ function renderContext() {
 function renderReceipt() {
   const current = lastAnswer && receipts.get(lastAnswer.id);
   const decision = lastAnswer && decisionOf(lastAnswer.id);
-  if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && (!decision || (!decision.open && !canUndo(decision)))) lastAnswer = null;
+  if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && !current?.saved && (!decision || (!decision.open && !canUndo(decision)))) lastAnswer = null;
   const html = !lastAnswer ? ''
     : current?.error ? `<span class="action-error">${esc(current.error)}</span>`
       : current?.uncertain ? `<span class="muted">${esc(current.uncertain)}</span>`
         : current?.pending ? '<span class="muted">Sending…</span>'
-          : `<span>${esc(lastAnswer.label)}</span>${canUndo(decision) ? `<button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>` : ''}`;
+          : current?.saved ? `<span>✓ Saved · ${esc(lastAnswer.label)}</span>`
+            : `<span>${esc(lastAnswer.label)}</span>${canUndo(decision) ? `<button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>` : ''}`;
   patch('#receipt', html);
 }
 
@@ -3031,6 +3034,7 @@ async function act(action, value, { receiptId, label = '', answer = false, head,
       return false;
     }
     receipt.pending = false;
+    if (answer) receipt.saved = true;
     if (decision) reconcileReceipt(id, decisionOf(id));
     refresh();
     render();
@@ -3329,7 +3333,7 @@ document.addEventListener('keydown', (event) => {
   if (!item || receipts.get(item.id) && !receipts.get(item.id).error) return;
   if (event.key === 'a' && item.kind === 'change' || /^[1-9]$/.test(event.key) && item.options?.[Number(event.key) - 1]) {
     event.preventDefault();
-    act(`key:${item.id}`, event.key, { receiptId: item.id, label: event.key === 'a' ? 'Approve' : item.options[Number(event.key) - 1], answer: true, head: view.changes[item.change]?.head });
+    act(`key:${item.id}`, event.key, { receiptId: item.id, label: event.key === 'a' ? (item.options?.[0] ?? 'Merge') : item.options[Number(event.key) - 1], answer: true, head: view.changes[item.change]?.head });
   }
 });
 
