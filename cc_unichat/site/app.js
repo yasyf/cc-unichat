@@ -727,7 +727,7 @@ function renderHostedCard(card) {
 }
 
 const CC_PAGE_STYLE = `
-.cc-visual-failed{margin:0;padding:12px 14px;border:1px solid var(--cc-line,#e5e9e5);border-radius:8px;background:#fafbf9;color:var(--cc-muted,#747e79);font-size:12px}
+.cc-visual-failed,.cc-visual-loading{margin:0;padding:12px 14px;border:1px solid var(--cc-line,#e5e9e5);border-radius:8px;background:#fafbf9;color:var(--cc-muted,#747e79);font-size:12px}
 .cc-hosted-visual{display:grid;gap:8px;max-width:100%;min-width:0}
 .cc-visual-frame{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%;border:1px solid var(--cc-line,#e5e9e5);border-radius:10px;background:#fcfdfb;padding:10px}
 .cc-visual-frame svg.cc-diagram-svg{display:block;width:var(--cc-diagram-w,auto);max-width:100%;height:auto}
@@ -807,7 +807,10 @@ async function ccVisualRenderer(fig, kind, source) {
     const frame = document.createElement('div');
     frame.className = 'cc-visual-frame';
     body.appendChild(frame);
-    const next = { sig, body, done: false, state: 'loading', pending: null };
+    const loading = document.createElement('p');
+    loading.className = 'cc-visual-loading';
+    loading.textContent = 'Drawing…';
+    const next = { sig, body, loading, done: false, state: 'loading', pending: null };
     next.pending = loadVisuals().then(({ draw }) => draw(frame, kind, source)).then(() => {
       sizeDiagramSvg(frame, kind);
       const bar = document.createElement('div');
@@ -838,14 +841,18 @@ async function ccVisualRenderer(fig, kind, source) {
     entry = next;
     ccVisualCache.set(fig, entry);
   }
+  const mount = (node) => {
+    const cap = fig.querySelector('figcaption');
+    for (const child of [...fig.childNodes]) if (child !== cap && child !== node) child.remove();
+    if (node.parentNode !== fig) fig.insertBefore(node, cap);
+  };
   if (!entry.done) {
+    mount(entry.loading);
     fig.dataset.ccVisualState = 'loading';
     await entry.pending;
   }
   if (ccVisualCache.get(fig) !== entry) return;
-  const cap = fig.querySelector('figcaption');
-  for (const child of [...fig.childNodes]) if (child !== cap && child !== entry.body) child.remove();
-  if (entry.body.parentNode !== fig) fig.insertBefore(entry.body, cap);
+  mount(entry.body);
   fig.dataset.ccVisualState = entry.state;
 }
 

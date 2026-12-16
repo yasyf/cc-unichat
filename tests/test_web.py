@@ -6148,3 +6148,105 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
     ]
     assert settled["receipt"] == "" and "Answered" in settled["answered"] and "Yes" in settled["answered"]
     assert settled["footerUndo"] is True and settled["btns"] == imm["btns"]
+
+
+@pytest.mark.anyio
+async def test_mermaid_hides_raw_source_while_rendering(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Show flow"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit(
+        "page",
+        "ask-1",
+        {
+            "title": "Flow",
+            "blocks": [{"kind": "visual", "visual": "mermaid", "source": "flowchart LR\n  A[Start] --> B[Done]"}],
+        },
+    )
+    page_id = f"page-{daemon.state.seq}"
+
+    channel, release = web.Web(daemon), asyncio.Event()
+
+    async def serve(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        try:
+            raw = await r.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            w.close()
+            return
+        if raw.startswith(b"GET /visuals.js "):
+            await release.wait()
+        elif raw.startswith(b"GET /release-visuals "):
+            release.set()
+            w.write(web.response(200, b"ok"))
+            await w.drain()
+            w.close()
+            return
+        buf = asyncio.StreamReader()
+        buf.feed_data(raw)
+        buf.feed_eof()
+        await channel.handle(buf, w, True)
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = """(async () => {
+      const figOf = () =>
+        document.querySelector("#cc-page-view")?.shadowRoot?.querySelector('[data-cc-visual="mermaid"]');
+      await new Promise((r) => {
+        const tick = () => (figOf()?.dataset.ccVisualState === "loading" ? r() : requestAnimationFrame(tick));
+        tick();
+      });
+      await new Promise((r) => requestAnimationFrame(r));
+      const snap = (f) => ({
+        state: f.dataset.ccVisualState ?? null,
+        hasCode: Boolean(f.querySelector(".cc-code-wrap")),
+        hasLoading: Boolean(f.querySelector(".cc-visual-loading")),
+        hasSvg: Boolean(f.querySelector("svg")),
+        raw: f.textContent.includes("flowchart LR"),
+        height: Math.round(f.getBoundingClientRect().height),
+      });
+      const loading = snap(figOf());
+      await fetch("/release-visuals");
+      await window.__ccuReady();
+      const ready = snap(figOf());
+      document.documentElement.dataset.probe = JSON.stringify({ loading, ready });
+    })()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{base}#/page/{page_id}", tmp_path / "mermaid-loading", size=(1280, 720), wait=wait_js
+        )
+    finally:
+        release.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    probed = json.loads(html.unescape(match[1]))
+    assert probed["loading"] == {
+        "state": "loading",
+        "hasCode": False,
+        "hasLoading": True,
+        "hasSvg": False,
+        "raw": False,
+        "height": probed["loading"]["height"],
+    }
+    assert probed["loading"]["height"] > 0
+    assert probed["ready"] == {
+        "state": "ready",
+        "hasCode": False,
+        "hasLoading": False,
+        "hasSvg": True,
+        "raw": False,
+        "height": probed["ready"]["height"],
+    }
+
