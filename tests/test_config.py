@@ -2453,6 +2453,7 @@ async def test_dashboard_queue_renders_without_delayed_grammar_and_code_still_hi
     state_cfg, _ = layers
     files = {"config.toml": '[site]\ngrammars = ["grammars/sand.js"]\n', "grammars/sand.js": SAND}
     state_cfg.write_text(f'[repos]\n"acme/app" = "{published(tmp_path, "app", files)}"\n')
+    config.settings()
 
     index = (picture.SITE / "index.html").read_text()
     for stale in ("Connecting to your workspace", "Your work will appear here", "loading-mark", "loading-state"):
