@@ -411,6 +411,7 @@ def made(state: State, event: Event) -> Result:
     data, about = event.data, state[event.subject].id
     id = data.get("page") or (f"page-{about}" if isinstance(state[about], Decision) else f"page-{event.seq}")
     old, head = state.subjects.get(id), {k: data[k] for k in ("summary", "glance") if data.get(k)} or None
+    about = old.about if isinstance(old, Page) else about
     page = Page(id=id, wait=None, about=about, lane=lane_of(state, about), title=data["title"], at=event.at, head=head)
     page = replace(page, blocks=tuple(data["blocks"]), post=old.post if isinstance(old, Page) else None, edit=event.seq)
     state, fresh = state.put(page), not isinstance(old, Page) or not (data.get("page") or old.blocks)
@@ -705,9 +706,6 @@ def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, An
             "rows": {"b0": rows(state, {"kind": "cost"}, at, {}, {}, {})},
         }
     page, raw, about = state[id], state[id].blocks, state.subjects.get(state[id].about)
-    target = state.subjects.get(id.removeprefix("page-"))
-    if isinstance(target, Decision):
-        about = target
     sub = state.subjects.get(about.ask or "") if isinstance(about, Decision | Change | Task) else about
     out: dict[str, Any] = {"id": id, "title": page_title(state, page), "about": page.about} | (page.head or {})
     if isinstance(sub, Ask):
@@ -770,9 +768,8 @@ def closed_line(
 
 
 def withdrawn(state: State, page: Page, posts: Mapping[str, Sequence[Post]] | None = None) -> bool:
-    dec = page.id.startswith("page-dec-")
-    s = state.subjects.get(page.id.removeprefix("page-") if dec else page.about)
-    return rejected(state, s, posts) if isinstance(s, Decision) else dec
+    s = state.subjects.get(page.about)
+    return rejected(state, s, posts) if isinstance(s, Decision) else page.id.startswith("page-dec-")
 
 
 def listed(
@@ -782,7 +779,7 @@ def listed(
     picked: dict[str, tuple[Page, Subject | None]] = {}
     for p in sorted(shown, key=lambda p: (bool(p.blocks or p.head), p.id.startswith("page-dec-"), p.at, seq(p.id))):
         if not withdrawn(state, p, posts):
-            s = state.subjects.get(p.id[5:] if p.id.startswith("page-dec-") else p.about)
+            s = state.subjects.get(p.about)
             picked[s.id if isinstance(s, Decision) else p.id] = (p, s)
     out = []
     for p, s in sorted(picked.values(), key=lambda x: -x[0].at):

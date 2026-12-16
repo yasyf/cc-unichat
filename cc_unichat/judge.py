@@ -219,8 +219,7 @@ def advised(state: State, data: Mapping[str, Any], answers: Answers) -> dict[str
 def advice(state: State, data: Mapping[str, Any]) -> tuple[dict[str, Any], Questions]:
     about = state[data["about"]]
     if isinstance(about, Page | Task):
-        ids = () if isinstance(about, Task) else (about.id.removeprefix("page-"), about.about)
-        card = next((s for k in ids if isinstance(s := state.subjects.get(k), Decision)), None)
+        card = d if isinstance(about, Page) and isinstance(d := state.subjects.get(about.about), Decision) else None
         ask = owning(state, about.ask if isinstance(about, Task) else (card.ask if card and card.ask else about.about))
         drawn = about.brief if isinstance(about, Task) else about.doc
         told = {"post": drawn, "wrote": [ask.words] if ask else [], "owner": data.get("owner", [])}

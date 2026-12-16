@@ -375,8 +375,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         p
         for p in state.of(pages.Page)
         if p.about in ids
-        or p.id.removeprefix("page-") in ids
-        or (not p.id.startswith("page-dec-") and p.about in lane_ids)
+        or p.about in lane_ids
         or (not selected and p.about not in state.subjects)
     ]
     shown_pages = [p for p in all_pages if not pages.withdrawn(state, p, all_posts)]
@@ -405,7 +404,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     drive_lanes = {a.lane for a in live_asks if homes[a.id] and a.lane} - lane_ids
 
     def in_drive(p: pages.Page) -> bool:
-        match state.subjects.get(p.id[5:] if p.id.startswith("page-dec-") else p.about):
+        match state.subjects.get(p.about):
             case Lane(id=lid):
                 return lid in drive_lanes
             case Ask(id=aid) | Task(ask=aid) | Decision(ask=aid) | Change(ask=aid):
