@@ -1185,6 +1185,42 @@ def test_daemon_started_retitles_stale_subjects_bounded_newest_first_and_advance
     assert retitled(story("daemon.started", "daemon")) == []
 
 
+def test_titled_handoff_selects_in_title_order_and_stops_at_first_stale(monkeypatch: pytest.MonkeyPatch) -> None:
+    story = Story()
+    story.state = story.state.put(
+        Lane(id="lane-a", wait=OWNER, channel="web/lane-a"),
+        Task(id="task-1", wait=None, brief="Old stale", ask="ask-1", lane="lane-a", outcome="ok", title_digest="old"),
+        Task(id="task-2", wait=None, brief="Top stale", ask="ask-1", lane="lane-a", outcome="ok", title_digest="old"),
+        Task(
+            id="task-3",
+            wait=None,
+            brief="Usable closed task",
+            ask="ask-1",
+            lane="lane-a",
+            outcome="ok",
+            title="Usable closed task",
+            title_digest="old",
+        ),
+        Task(
+            id="task-4",
+            wait=None,
+            brief="In-flight stale task",
+            ask="ask-1",
+            lane="lane-a",
+            outcome="ok",
+            title="Title Case Heading",
+            title_digest=judge.TITLE_DIGEST,
+        ),
+    )
+    checked: list[str] = []
+    real = judge.stale_title
+    monkeypatch.setattr(judge, "stale_title", lambda s, state: checked.append(s.id) or real(s, state))
+
+    ev = story("titled", "task-4", title="In-flight stale task", text="In-flight stale task", digest=judge.TITLE_DIGEST)
+    assert [e.data["about"] for e in ev if e.kind == "title"] == ["task-2"]
+    assert checked == ["task-3", "task-2"]
+
+
 async def _async(value: str) -> str:
     return value
 

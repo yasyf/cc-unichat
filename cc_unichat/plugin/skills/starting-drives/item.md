@@ -29,7 +29,7 @@ A definition is one JSON file. Unknown fields are refused at every level.
 | `brief` | Required. What this one worker is to do, written for a reader with no other context; put shared instructions in the kind's `work` |
 | `kind` | A name from `kinds`; the item takes every field of the kind |
 | `after` | Ids of items this one cannot be correct without; a decision in the same lane can be named by its `dec-N` id, and an earlier task there by the id of its last check or review, such as `task-7.ra.review`. It waits until each has passed its checks and review |
-| `priority` | An integer, default 0; higher runs first among ready work at the same depth of the graph |
+| `priority` | An integer, default 0; higher runs first among ready peers, with graph depth breaking ties; cannot replace an edge |
 | `advances` | Which part of the deliverable the item advances. Shown to the coordinator and as the item's dashboard heading |
 | `pick` | Which decision the item's result can change. Shown beside `advances` |
 | `group` | A label. The dashboard treats a later task with the same group as the replacement for a failed one |
@@ -62,7 +62,7 @@ A failed check or a reviewer's objection sends the item back to its worker with 
 
 The reviewer's brief lists only the criteria that have no check. It sees the item's complete brief, its applicable shared `work`, the result and the check outcomes, works in the item's `repo` at the worker's commit, can search the web, and ends with a pass or fail verdict and its reasons. It is not given the results the item was built from; `ccu show task-N.<item>` prints them.
 
-Ready work runs deepest in the graph first: a finished item's check or review, or an item whose dependencies just passed, starts ahead of an untouched first-generation item whatever its priority. `priority` orders work at the same depth.
+Among ready peers, explicit `priority` wins and graph depth breaks ties: at the same priority, a finished item's check or review, or an item whose dependencies just passed, starts ahead of an untouched first-generation item. `priority` cannot replace an `after` edge.
 
 ## How a check runs
 

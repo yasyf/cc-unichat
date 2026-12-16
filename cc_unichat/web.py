@@ -219,7 +219,7 @@ def citation(state: State, s: Ruling | Record) -> dict[str, Any]:
 
 
 def drive_of(state: State, works: set[str], ask: Subject | None) -> str:
-    while isinstance(ask, Ask):
+    while works and isinstance(ask, Ask):
         if ask.id in works:
             return ask.id
         ask = state.subjects.get(ask.parent or "")
