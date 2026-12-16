@@ -5284,13 +5284,21 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
     d_new = ask("web/new", "Speed up dashboard", "lane-new")
     daemon.submit("task", d_new, {"brief": "Scope SSE stream", "needs": {"node": "work"}})
     t_new = f"task-{daemon.state.seq}"
-    daemon.submit("decide", d_new, {"doc": QUESTION | {"title": "Ship switcher?"}})
+    daemon.submit("decide", d_new, {"doc": QUESTION | {"title": "Ship `switcher`?"}})
     dec_new = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        "lane-new",
+        {"page": f"page-{dec_new}", "title": "Switcher notes", "blocks": [{"kind": "text", "text": "Details."}]},
+    )
     daemon.submit("page", d_new, {"title": "Drive summary", "blocks": [{"kind": "text", "text": "Scoped."}]})
     p_new = f"page-{daemon.state.seq}"
 
     out_ask = ask("web/out", "Triage misc backlog", "lane-out")
     daemon.submit("task", out_ask, {"brief": "Watch outside job"})
+    daemon.submit("lane.configured", "lane-probe", {})
+    daemon.submit("page", "lane-probe", {"title": "t", "blocks": [{"kind": "text", "text": "Probe."}]})
+    p_probe = f"page-{daemon.state.seq}"
     d_closed = ask("web/closed", "Finished drive", "lane-closed")
     daemon.submit("task", d_closed, {"brief": "Wrap up", "needs": {"node": "work"}})
     daemon.submit("page", d_closed, {"title": "Closed summary", "blocks": [{"kind": "text", "text": "Done."}]})
@@ -5299,10 +5307,13 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
     daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/p-closed", "drawn": "h"})
 
     view = web.project(daemon.state, now[0])
+    outside = web.project(daemon.state, now[0], drive="")
     assert view["drive"] == d_new
-    other_pages = ["page-lane-out", p_closed, "page-lane-old", f"page-{dec_old}", pages.COST]
+    other_pages = ["page-lane-out", p_probe, p_closed, "page-lane-old", f"page-{dec_old}", pages.COST]
     assert all(pid not in view["pages"] for pid in other_pages)
     assert all(pid not in {p["id"] for p in view["listed"]} for pid in other_pages)
+    assert "lane-probe" not in {ln["id"] for ln in outside["lanes"]}
+    assert p_probe in {p["id"] for p in outside["listed"]} and p_probe not in outside["pages"]
     targets = ["page-lane-new", p_new, f"page-{dec_new}"]
     assert all(pid in view["pages"] and "rows" not in view["pages"][pid] for pid in targets)
 
@@ -5320,7 +5331,8 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
         [
             f"const port = {port}, token = {json.dumps(channel.token)};",
             f"Date.now = () => {int(now[0] * 1000)};",
-            f"let view = {json.dumps(view, default=sorted)}, moments = [], onHash = null;",
+            f"let view = {json.dumps(view, default=sorted)}, outside = {json.dumps(outside, default=sorted)};",
+            "let moments = [], onHash = null;",
             f"let lastHash = '#/now?drive={d_new}', lastAnswer = null;",
             f"let route = {{ page: 'now', id: '', params: new URLSearchParams('drive={d_new}') }};",
             "let routeFromCustom = false, pendingCustomHash = null, focusId = null, focusIndex = 0;",
@@ -5406,9 +5418,11 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             f"window.addEventListener('hashchange'{hash_fn}",
             "(async () => {",
             f"  streamDrive = {json.dumps(d_new)};",
+            "  view = applyView(null, view);",
+            f"  const decListed = view.listed.find((p) => p.id === {json.dumps(f'page-{dec_new}')})?.title;",
             "  const sidebar = sidebarPagesHTML(), switcher = driveSwitcherHTML();",
-            "  const hrefFor = (id) => {",
-            "    const m = sidebar.match(new RegExp(`href=\"(#/page/${id}[^\"]*)\"`));",
+            "  const hrefFor = (id, html = sidebar) => {",
+            "    const m = html.match(new RegExp(`href=\"(#/page/${id}[^\"]*)\"`));",
             "    if (!m) throw new Error(`missing sidebar link for ${id}`);",
             "    return m[1].replaceAll('&amp;', '&');",
             "  };",
@@ -5424,7 +5438,10 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             "  const streamsBeforeSwitch = [...streamUrls];",
             "  const outSwitch = switcher.match(/href=\"(#\\/now\\?drive=)\"/)[1];",
             "  location.hash = outSwitch; onHash();",
-            "  console.log(JSON.stringify({ sidebar, clicks, blanked, laneRefetched,",
+            "  view = applyView(null, outside);",
+            "  const outSidebar = sidebarPagesHTML();",
+            f"  const probe = await open(hrefFor({json.dumps(p_probe)}, outSidebar));",
+            "  console.log(JSON.stringify({ sidebar, outSidebar, decListed, clicks, probe, blanked, laneRefetched,",
             "    streamsBeforeSwitch, streamUrls, apiUrls }));",
             "})().catch((e) => { console.error(e); process.exit(1); });",
         ]
@@ -5447,6 +5464,16 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
     assert got["streamUrls"] == ["/stream?drive="]
     assert "Where the money goes" not in got["sidebar"] and "nav-page-group" not in got["sidebar"]
     assert all(pid not in got["sidebar"] for pid in other_pages)
+    assert (
+        got["decListed"] == "Ship `switcher`?"
+        and ">Ship `switcher`?<" in got["sidebar"]
+        and "Switcher notes" not in got["sidebar"]
+        and got["clicks"][f"page-{dec_new}"]["drawn"]["doc"]["title"] == "Ship `switcher`?"
+        and ">Ship `switcher`?</h1>" in got["clicks"][f"page-{dec_new}"]["heading"]
+        and ">T<" in got["outSidebar"]
+        and got["probe"]["drawn"]["doc"]["title"] == "T"
+        and ">T</h1>" in got["probe"]["heading"]
+    )
     for pid in targets:
         assert got["clicks"][pid]["hash"] == f"#/page/{pid}?drive={d_new}"
         assert got["clicks"][pid]["drive"] == d_new
@@ -5526,41 +5553,22 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
     )
     p_run = f"page-{daemon.state.seq}"
 
-    view0 = web.project(daemon.state, now, "")
-    assert t_other not in view0["tasks"] and r_other not in {r["id"] for r in view0["runs"]}
-    fp0 = web.fingerprints(view0)
     channel = web.Web(daemon)
-    woke = asyncio.Event()
-    channel.streams[woke], channel.digests[woke], channel.drives[woke] = {}, [fp0, fp0], ""
     daemon.submit("run.alive", r_other, {"progress": "Indexing shard 3"})
-    channel.flush()
-    assert woke.is_set() and "page-lane-out" in channel.streams[woke]["view"].get("pages", {})
-    woke.clear()
-    channel.streams[woke].clear()
-    channel.digests[woke][0] = channel.digests[woke][1]
     rec = {
         "id": "out-proj/CH01",
         "project": "out-proj",
         "kind": "chunk",
         "path": "context/out-proj/plans/CH01.md",
         "title": "Chunk one",
-        "status": "open",
+        "status": "done",
         "cites": [],
         "lane": "lane-out",
     }
     daemon.submit("context.indexed", "o/docs", idx_base | {"commit": "sha1", "records": [rec]})
-    channel.flush()
-    assert woke.is_set() and "page-lane-out" in channel.streams[woke]["view"].get("pages", {})
-    woke.clear()
-    channel.streams[woke].clear()
-    channel.digests[woke][0] = channel.digests[woke][1]
-    daemon.submit("context.indexed", "o/docs", idx_base | {"commit": "sha2", "records": [rec | {"status": "done"}]})
-    channel.flush()
-    assert woke.is_set() and "page-lane-out" in channel.streams[woke]["view"].get("pages", {})
-    for d in (channel.streams, channel.digests, channel.drives):
-        d.pop(woke)
 
     view1 = web.project(daemon.state, now, "")
+    assert t_other not in view1["tasks"] and r_other not in {r["id"] for r in view1["runs"]}
     assert "rows" in view1["pages"][pages.COST]
     for pid in ("page-lane-out", p_run):
         assert pid in view1["pages"] and "rows" not in view1["pages"][pid] and "blocks" not in view1["pages"][pid]
@@ -5877,3 +5885,158 @@ async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_
             daemon.timer.cancel()
         for task in daemon.running:
             task.cancel()
+
+
+@pytest.mark.anyio
+async def test_uncertain_answer_receipt_reconciles_from_stream_without_resubmitting(tmp_path: Path) -> None:
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/1", {"text": "Ship fix?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    d_commit = f"dec-{daemon.state.seq}"
+
+    view0 = web.project(daemon.state, now)
+    fp0 = web.fingerprints(view0)
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    delta_state, _ = reduce.reduce(
+        daemon.state,
+        Event(daemon.state.seq + 1, now + 1, "decision.answered", d_commit, {"answer": "Yes", "source": "web"}),
+    )
+    view_after_commit = web.project(delta_state, now + 1)
+    commit_delta = web.diff_view(fp0, web.fingerprints(view_after_commit), view_after_commit)
+
+    script = "\n".join(
+        [
+            f"const port = {port}, ccuToken = {json.dumps(channel.token)};",
+            f"Date.now = () => {int((now + 1) * 1000)};",
+            f"const dCommit = {json.dumps(d_commit)};",
+            "let view = null, moments = [], older = null, historyRange = null;",
+            "let lastHash = '#/queue', lastAnswer = null, warmed = true;",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const CSS = { escape: (s) => String(s) };",
+            "const lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const drafts = new Map(), receipts = new Map();",
+            "const patched = {}, posts = [], frames = [];",
+            "let esMsg = null, dropAsk = true;",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
+            "const setConnection = () => {}, notify = () => {}, reviewOpenItem = () => {}, inline = (t) => esc(t);",
+            "const mergeMoments = () => [], humanizeMoments = (m) => m;",
+            "class EventSource { constructor() {} close() {}",
+            "  addEventListener(k, f) { if (k === 'message') esMsg = f; } }",
+            "const rawFetch = globalThis.fetch;",
+            "globalThis.fetch = async (u, o = {}) => {",
+            "  const p = String(u);",
+            "  const hdrs = { ...(o.headers ?? {}), ...(p === '/act' ? { Origin: `http://127.0.0.1:${port}` } : {}) };",
+            "  if (p === '/act') {",
+            "    const body = JSON.parse(o.body);",
+            "    posts.push(body.action);",
+            "    if (body.action === `answer:${dCommit}`) {",
+            "      await rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "      throw new TypeError('Failed to fetch');",
+            "    }",
+            "    if (body.action.startsWith('ask:') && dropAsk) {",
+            "      dropAsk = false; throw new TypeError('Failed to fetch');",
+            "    }",
+            "  }",
+            "  return rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "token",
+                    "readRoute",
+                    "formatWhen",
+                    "answeredText",
+                    "actionReceipt",
+                    "choices",
+                    "composer",
+                    "renderReceipt",
+                )
+            ),
+            "let activeId = null;",
+            "function render() {",
+            "  renderReceipt();",
+            "  if (activeId) {",
+            "    frames.push({ id: activeId, receipt: actionReceipt(activeId), footer: patched['#receipt'] ?? '' });",
+            "  }",
+            "}",
+            fn("fetchItem", async_=True),
+            fn("act", async_=True),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            "(async () => {",
+            "  connectStream();",
+            "  esMsg({ data: JSON.stringify({",
+            f"    view: {json.dumps(view0, default=sorted)}, history: [], more: null,",
+            "  }) });",
+            "  activeId = dCommit;",
+            "  const commitOk = await act(`answer:${dCommit}`, 'Yes',",
+            "    { receiptId: dCommit, label: 'Yes', answer: true });",
+            "  const dupOk = await act(`answer:${dCommit}`, 'Yes',",
+            "    { receiptId: dCommit, label: 'Yes', answer: true });",
+            "  const commitUncertain = {",
+            "    ok: commitOk,",
+            "    dupOk,",
+            "    receipt: actionReceipt(dCommit),",
+            "    choices: choices({ id: dCommit, kind: 'decision', options: ['Yes', 'No'] }),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            f"  esMsg({{ data: JSON.stringify({{ view: {json.dumps(commit_delta, default=sorted)} }}) }});",
+            "  const commitReconciled = {",
+            "    decision: decisionOf(dCommit),",
+            "    receiptLeft: receipts.has(dCommit),",
+            "    choices: choices({ id: dCommit, kind: 'decision', options: ['Yes', 'No'] }),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  activeId = null;",
+            "  const askDropOk = await act('ask:q1', 'Why?', { receiptId: 'ask:general', label: 'Question sent' });",
+            "  const askForm = composer('', true);",
+            "  const askRetryOk = await act('ask:q2', 'Why?', { receiptId: 'ask:general', label: 'Question sent' });",
+            "  console.log(JSON.stringify({",
+            "    posts, frames, commitUncertain, commitReconciled, askDropOk, askForm, askRetryOk,",
+            "  }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, stderr.decode()
+    finally:
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(stdout.decode())
+    assert daemon.state[d_commit].answer == "Yes"
+    assert got["posts"] == [f"answer:{d_commit}", "ask:q1", "ask:q2"]
+    assert "Sending…" in got["frames"][0]["receipt"] and "Sending…" in got["frames"][0]["footer"]
+    assert got["commitUncertain"]["ok"] is False and got["commitUncertain"]["dupOk"] is False
+    for text in (got["commitUncertain"]["receipt"], got["commitUncertain"]["footer"]):
+        assert "Not recorded" not in text and "action-error" not in text and "✓ Sent" not in text
+    assert "Undo" not in got["commitUncertain"]["footer"] and ">Yes<" not in got["commitUncertain"]["footer"]
+    assert got["commitUncertain"]["choices"].count(" disabled") == 2
+    assert not got["commitReconciled"]["receiptLeft"]
+    assert got["commitReconciled"]["decision"]["open"] is False
+    assert got["commitReconciled"]["decision"]["answer"] == "Yes"
+    assert "Answered" in got["commitReconciled"]["choices"] and "Yes" in got["commitReconciled"]["choices"]
+    assert f'data-undo="{d_commit}"' in got["commitReconciled"]["footer"]
+    assert got["askDropOk"] is False and got["askRetryOk"] is True
+    assert "muted" in got["askForm"] and "action-error" not in got["askForm"] and " disabled" not in got["askForm"]

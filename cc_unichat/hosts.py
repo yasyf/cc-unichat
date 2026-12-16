@@ -134,7 +134,6 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
     w, f = blockers(state, task)
     if not (w or f):
         return {}
-    live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}
     out: dict[str, str] = {}
     for d in deps(task):
         if d in f:
@@ -143,7 +142,7 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
             if isinstance(s := state.subjects[d], Decision):
                 out[d] = "open"
             else:
-                out[d] = "running" if d in live else "blocked" if any(blockers(state, s)) else "queued"
+                out[d] = "running" if d in state.running_about else "blocked" if any(blockers(state, s)) else "queued"
     return out
 
 
@@ -160,7 +159,7 @@ def runnable(state: State, task: Task) -> bool:
 
 
 def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]:
-    return (-gens.get(task.id, 0), -task.priority, seq(task.id), task.needs.get("order", 0))
+    return (-task.priority, -gens.get(task.id, 0), seq(task.id), task.needs.get("order", 0))
 
 
 def teardowns(state: State, lane_id: str) -> set[tuple[str, str]]:

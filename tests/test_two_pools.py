@@ -1310,17 +1310,18 @@ def test_schedule_computes_live_occupancy_once_across_capped_mixed_lanes_and_mul
     assert [
         (e.data["role"], e.data["about"], e.data["lane"], e.data["run"]) for e in effs if e.kind == "run.start"
     ] == [
-        ("builder", "task-105", "lane-a", "run-200-task-105"),
         ("builder", "task-200", "lane-b", "run-200"),
         (JOB, "task-140", "lane-tight", "run-200-task-140"),
         (JOB, "task-142", "lane-a", "run-200-task-142"),
         (JOB, "task-143", "lane-b", "run-200-task-143"),
         ("builder", "task-62.w1", "lane-b", "run-200-task-62.w1"),
         ("builder", "task-111", "lane-b", "run-200-task-111"),
+        ("builder", "task-60.w1", "lane-a", "run-200-task-60.w1"),
         ("builder", "task-120", "lane-tight", "run-200-task-120"),
         ("builder", "task-130", META, "run-200-task-130"),
     ]
-    assert ns["task-60.w1"].wait == until("run-50", "run-60", "run-200-task-105")
+    assert ns["task-60.w2"].wait == until("run-60", "run-200-task-60.w1")
+    assert ns["task-105"].wait == until("run-50", "run-60", "run-200-task-60.w1")
     assert ns["task-62.w2"].wait == until("run-200-task-62.w1")
     assert ns["task-110"].wait == until("run-200", "run-200-task-62.w1")
     assert ns["task-112"].wait == until("run-200", "run-200-task-62.w1", "run-200-task-111")
@@ -1345,5 +1346,5 @@ def test_schedule_computes_live_occupancy_once_across_capped_mixed_lanes_and_mul
 
     monkeypatch.setattr(State, "of", tracked_of)
     held, cap = hosts.running(ns, ns["task-101"])
-    assert (held, cap) == (["run-50", "run-60", "run-200-task-105"], 3)
+    assert (held, cap) == (["run-50", "run-60", "run-200-task-60.w1"], 3)
     assert Task not in of_calls

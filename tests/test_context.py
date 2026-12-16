@@ -3465,8 +3465,19 @@ async def test_context_read_cancellation_releases_mirror_lock_for_waiters(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "error",
+    [
+        "git fetch: fatal: unable to access '...': Recv failure: Operation timed out",
+        (
+            "git fetch: fatal: Unable to create '.../.git/objects/info/commit-graphs/commit-graph-chain.lock': "
+            "File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale"
+        ),
+    ],
+    ids=["timeout", "commit-graph-chain-lock"],
+)
 async def test_context_read_rides_out_a_github_timeout_on_its_fetch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: str
 ) -> None:
     _, clone = init_docs_repo(tmp_path)
     (clone / "context/store-v2/plans").mkdir(parents=True)
@@ -3482,7 +3493,7 @@ async def test_context_read_rides_out_a_github_timeout_on_its_fetch(
 
     async def time_out_once(path: Path, *args: str) -> str:
         if args[0] == "fetch" and not waited:
-            raise RuntimeError("git fetch: fatal: unable to access '...': Recv failure: Operation timed out")
+            raise RuntimeError(error)
         return await real_git(path, *args)
 
     async def record_wait(seconds: float) -> None:

@@ -4,7 +4,7 @@ Each fault below is a gap in the definition. Change the definition with `ccu dri
 
 | You see | The cause | Change |
 |---|---|---|
-| One worker running, many items waiting | An edge records reading order | Remove the edge from the unstarted items. Priority orders work at the same depth of the graph and cannot replace an edge |
+| One worker running, many items waiting | An edge records reading order | Remove the edge from the unstarted items. Among ready peers, explicit priority wins and depth breaks ties; priority cannot replace an edge |
 | Nothing running while a card is open | Research and card are one item | Add the research as its own item with no edge and leave only the draft behind the card |
 | The coordinator writing the drafts | No kind names who produces the artifact | Define the kind and its worker, and add the drafts as items |
 | Work that is thin and hard to fault | The kind's criteria describe form | Add criteria for what a finished item's conclusion must rest on |

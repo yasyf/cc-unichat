@@ -1544,6 +1544,15 @@ def test_deterministic_generation_priority_order_preserved_in_spend_admission() 
     story("run.ended", live_run(story.state, seed_task), outcome="ok", dollars=10.0)
     if story.state["lane-a"].run:
         story("run.ended", story.state["lane-a"].run, outcome="ok")
+    story(
+        "budget.configured",
+        spend.BUDGET,
+        ceilings={"0": 100.0, "1": 100.0, "2": 0.0},
+        meta=0.15,
+        zone="America/New_York",
+        caps=10,
+        job_caps=10,
+    )
 
     defn = {
         "deliverable": "Deterministic spend admission order",
@@ -1582,8 +1591,8 @@ def test_deterministic_generation_priority_order_preserved_in_spend_admission() 
     r2_deep = next(r for r in story.state.live(Run) if r.about == t2_deep)
     assert all(r.held is not None for r in (r_hi, r2_z, r2_a, r2_deep))
     assert (
-        spend.run_order(story.state, gens, r2_deep)
-        < spend.run_order(story.state, gens, r_hi)
+        spend.run_order(story.state, gens, r_hi)
+        < spend.run_order(story.state, gens, r2_deep)
         < spend.run_order(story.state, gens, r2_z)
         < spend.run_order(story.state, gens, r2_a)
     )
@@ -1598,8 +1607,8 @@ def test_deterministic_generation_priority_order_preserved_in_spend_admission() 
         job_caps=10,
     )
     assert [e.data["about"] for e in eff_raise if e.kind == "run.start" and e.data["role"] != "owner"] == [
-        t2_deep,
         t_hi,
+        t2_deep,
         t2_z,
     ]
     assert story.state[r2_a.id].held is not None

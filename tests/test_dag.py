@@ -125,7 +125,7 @@ def test_reprioritization_changes_next_admission_without_interrupting_running_wo
         tasks[2]
     ]
 
-    # Local pool (held runs in spend.gate) also respects generation + priority + lowered configured LOCAL cap.
+    # Local pool (held runs in spend.gate) also respects priority + generation + lowered configured LOCAL cap.
     monkeypatch.setitem(hosts.PROFILES["hosts"], "local", 2)
     local_story = dag_story(caps=6, job_caps=2)
     loc: list[str] = []
@@ -144,13 +144,13 @@ def test_reprioritization_changes_next_admission_without_interrupting_running_wo
     local_story("task.updated", loc[3], priority=7)
     assert all(local_story.state[r.id].open and local_story.state[r.id].held is None for r in running_loc)
 
-    # Ending loc[0] unblocks loc_child (gen 1) which beats held roots loc[3] (prio 7) and loc[2] (prio 0).
+    # Ending loc[0] unblocks loc_child (gen 1, prio 0); held root loc[3] (prio 7) starts ahead of it.
     effs_1 = local_story("run.ended", live_run(local_story.state, loc[0]), outcome="ok")
-    assert started_about(effs_1, role="research") == [loc_child]
+    assert started_about(effs_1, role="research") == [loc[3]]
 
-    # Ending loc[1] next releases held loc[3] (prio 7) ahead of loc[2] (prio 0).
+    # Ending loc[1] next starts deeper loc_child (gen 1, prio 0) ahead of held root loc[2] (gen 0, prio 0).
     effs_2 = local_story("run.ended", live_run(local_story.state, loc[1]), outcome="ok")
-    assert started_about(effs_2, role="research") == [loc[3]]
+    assert started_about(effs_2, role="research") == [loc_child]
     assert dangling(local_story.state) == [] and stalled(local_story.state) == []
 
 
@@ -429,7 +429,7 @@ async def test_restart_and_full_replay_preserve_exact_deterministic_admission_or
     assert restarted.state[child_r0].after == (roots[0],)
     assert restarted.state[after_spike].after == (spike,)
 
-    # Finish spike and root 0 after restart -> deterministic refill picks gen-1 children ahead of roots[3], roots[2].
+    # Finish spike and root 0 after restart -> refill picks priority roots[3], then gen-1 children, then roots[2].
     def submit(kind: str, subject: str, data: dict[str, Any]) -> None:
         before_out = {id for id, _ in restarted.log.pending()}
         restarted.submit(kind, subject, data)
@@ -464,9 +464,9 @@ async def test_restart_and_full_replay_preserve_exact_deterministic_admission_or
     assert [about for _, role, about in replay_admissions if role == "builder"] == [
         roots[0],
         roots[1],
+        roots[3],
         child_r0,
         after_spike,
-        roots[3],
         roots[2],
     ]
     assert folded == live_state

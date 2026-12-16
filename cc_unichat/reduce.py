@@ -652,8 +652,9 @@ def finish_task_run(state: State, event: Event, task: Task, run: Run, outcome: s
 
 def sync_waits(state: State) -> tuple[State, list[Task]]:
     updates, blocked = [], []
+    runs = [r for r in state.live(Run) if r.role != "judge" and not run_fenced(state, r)]
     for t in (t for t in state.live(Task) if deps(t) and t.wait.deadline is None and t.role != "parent"):
-        live = [r for r in state.live(Run) if r.about == t.id and r.role != "judge" and not run_fenced(state, r)]
+        live = [r for r in runs if r.about == t.id]
         waiting, failed = blockers(state, t)
         if waiting or failed:
             if not any(r.held is None for r in live) and t.wait != (want := OWNER if failed else until(*waiting)):

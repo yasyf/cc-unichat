@@ -413,7 +413,10 @@ def titling(before: State, after: State, event: Event, effects: list[Effect]) ->
             stale_out = batch
     elif event.kind == "titled" and event.data.get("stale"):
         seen = set(event.data.get("titling", ()))
-        if more := max((s for s in subs if s.id not in seen and stale_title(s, after)), key=title_order, default=None):
+        cands = (
+            s for s in subs if isinstance(s, Ask | Task | Run) and s.title_digest != TITLE_DIGEST and s.id not in seen
+        )
+        if more := next((s for s in sorted(cands, key=title_order, reverse=True) if stale_title(s, after)), None):
             after = after.put(replace(more, title_digest=TITLE_DIGEST))
             stale_out = [more]
     made = [Effect("title", {"about": s.id, "text": raw(s, after)}) for s in changed]

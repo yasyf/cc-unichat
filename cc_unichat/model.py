@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from types import MappingProxyType
 from typing import Any
 
@@ -253,3 +254,7 @@ class State:
 
     def defect(self, signature: str) -> State:
         return replace(self, defects=MappingProxyType({**self.defects, signature: self.defects.get(signature, 0) + 1}))
+
+    @cached_property
+    def running_about(self) -> frozenset[str]:
+        return frozenset(r.about for r in self.live(Run) if r.held is None and r.role != "judge")

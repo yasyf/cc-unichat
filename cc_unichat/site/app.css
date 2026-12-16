@@ -264,11 +264,10 @@ h1:focus { outline: none; }
 .text-button { padding: 0; color: var(--accent); font-size: 11px; }
 .answered { margin: 12px 0; color: var(--muted); font-size: 11px; }
 .answered button { margin-left: 7px; }
-.empty-state, .loading-state { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 90px 24px; min-height: 370px; text-align: center; }
-.empty-state h2, .loading-state h2 { font-size: 23px; font-weight: 500; letter-spacing: -.6px; }
-.empty-state p, .loading-state p { max-width: 370px; color: var(--muted); font-size: 12px; }
-.empty-symbol, .loading-mark { display: grid; place-items: center; width: 42px; height: 42px; margin-bottom: 8px; border: 1px solid #dce6d6; border-radius: 50%; color: var(--accent); font-size: 20px; background: #f1f6ec; }
-.loading-state { margin-top: 80px; }
+.empty-state { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 90px 24px; min-height: 370px; text-align: center; }
+.empty-state h2 { font-size: 23px; font-weight: 500; letter-spacing: -.6px; }
+.empty-state p { max-width: 370px; color: var(--muted); font-size: 12px; }
+.empty-symbol { display: grid; place-items: center; width: 42px; height: 42px; margin-bottom: 8px; border: 1px solid #dce6d6; border-radius: 50%; color: var(--accent); font-size: 20px; background: #f1f6ec; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 15px; margin: 32px 0 18px; }
 .section-heading h2 { font-size: 15px; font-weight: 550; letter-spacing: -.2px; }
 .section-heading > span { font-size: 10px; }

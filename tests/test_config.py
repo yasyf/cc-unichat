@@ -2438,3 +2438,112 @@ async def test_dashboard_stalled_or_flapping_frames_yield_image_within_single_de
         )
     else:
         assert len(probe.resizes) == 5 and probed["imgSize"][1] > 2000
+
+
+async def test_dashboard_queue_renders_without_delayed_grammar_and_code_still_highlights(
+    tmp_path: Path, layers: tuple[Path, Path], drawn: list[str]
+) -> None:
+    import html
+
+    from cc_unichat.daemon import Daemon
+    from cc_unichat.log import Log
+    from cc_unichat.model import Event, State
+    from cc_unichat.reduce import reduce
+
+    state_cfg, _ = layers
+    files = {"config.toml": '[site]\ngrammars = ["grammars/sand.js"]\n', "grammars/sand.js": SAND}
+    state_cfg.write_text(f'[repos]\n"acme/app" = "{published(tmp_path, "app", files)}"\n')
+    config.settings()
+
+    index = (picture.SITE / "index.html").read_text()
+    for stale in ("Connecting to your workspace", "Your work will appear here", "loading-mark", "loading-state"):
+        assert stale not in index
+    assert 'aria-label="Workspace"' not in index and 'aria-label="Sidebar"' in index
+
+    events: list[tuple[str, str, dict[str, object]]] = [
+        ("owner.said", "sim/1", {"text": "Ship queue fix", "channel": "C1"}),
+        ("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (
+            "decide",
+            "ask-1",
+            {
+                "doc": {
+                    "title": "Ship the queue fix?",
+                    "blocks": [
+                        {"kind": "text", "text": "Queue should draw without waiting for syntax grammars."},
+                        {"kind": "options", "options": [{"label": "Ship"}, {"label": "Hold"}]},
+                    ],
+                }
+            },
+        ),
+        (
+            "page",
+            "ask-1",
+            {
+                "title": "Sand snippet",
+                "blocks": [{"kind": "visual", "visual": "code:sand", "source": "pebble orders dune paid"}],
+            },
+        ),
+    ]
+    state, at = State(), 1797030000.0
+    for seq, (kind, subject, data) in enumerate(events, 1):
+        state, _ = reduce(state, Event(seq, at, kind, subject, data))
+    daemon = Daemon(Log(tmp_path / "delayed-grammar.db"), {})
+    daemon.state = state
+    channel = web.Web(daemon)
+    grammar_gate, grammar_hits, hits_at_queue = asyncio.Event(), [], []
+
+    async def gated_handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        real_readuntil = reader.readuntil
+
+        async def intercept(sep: bytes = b"\n") -> bytes:
+            raw = await real_readuntil(sep)
+            path = raw.split(b" ", 2)[1].decode("latin-1").split("?", 1)[0]
+            if path.startswith(picture.LOCAL):
+                grammar_hits.append(path)
+                await grammar_gate.wait()
+            elif path == "/api/item/page-4":
+                hits_at_queue.extend(grammar_hits)
+                grammar_gate.set()
+            return raw
+
+        reader.readuntil = intercept  # type: ignore[method-assign]
+        await channel.handle(reader, writer, True)
+
+    wait_js = """(async () => {
+      await window.__ccuReady();
+      const q = {
+        title: document.querySelector("#screen .card-title")?.textContent?.trim() ?? "",
+        screenText: document.querySelector("#screen")?.textContent ?? "",
+        sidebarLabel: document.querySelector("aside.sidebar")?.getAttribute("aria-label") ?? "",
+        menuLabel: document.getElementById("mobile-sheet")?.getAttribute("aria-label") ?? "",
+        menuText: document.getElementById("mobile-sheet")?.textContent ?? "",
+      };
+      await new Promise((r) => {
+        window.addEventListener("hashchange", r, { once: true });
+        location.hash = "#/page/page-4";
+      });
+      await window.__ccuReady();
+      const code = document.querySelector("#cc-page-view")?.shadowRoot?.querySelector("code.hljs")?.innerHTML ?? "";
+      document.documentElement.dataset.probe = JSON.stringify({ q, code });
+    })()"""
+
+    server = await asyncio.start_server(gated_handle, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    try:
+        dom, _ = await picture.capture(f"{base}#/queue", tmp_path / "delayed-grammar", size=(1280, 720), wait=wait_js)
+    finally:
+        grammar_gate.set()
+        server.close()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    probed = json.loads(html.unescape(match[1]))
+    assert hits_at_queue == []
+    assert probed["q"]["title"] == "Ship the queue fix?"
+    assert "Connecting to your workspace" not in probed["q"]["screenText"]
+    assert "Your work will appear here" not in probed["q"]["screenText"]
+    assert probed["q"]["sidebarLabel"] == "Sidebar"
+    assert probed["q"]["menuLabel"] == "Navigation menu" and "Workspace" not in probed["q"]["menuText"]
+    assert '<span class="hljs-keyword">pebble</span> orders <span class="hljs-keyword">dune</span> paid' in probed["code"]
+    assert grammar_hits == ["/local/grammars/", "/local/grammars/sand.js"]

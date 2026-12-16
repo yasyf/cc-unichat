@@ -608,6 +608,8 @@ def rows(
 
 
 def page_title(state: State, page: Page) -> str:
+    if isinstance(d := state.subjects.get(page.id.removeprefix("page-")), Decision):
+        return d.doc.get("title") or d.title or page.title
     is_lane = not page.blocks and isinstance(state.subjects.get(page.about), Lane)
     return lane_name(state, page.about, True) if is_lane else page.title
 
@@ -690,19 +692,6 @@ def deliverable_blocks(state: State, about: Lane) -> list[dict[str, Any]]:
     return [{"kind": "text", "title": "Deliverables" if len(items) > 1 else "Deliverable", "text": "\n\n".join(parts)}]
 
 
-def lane_rev(state: State, lane: Lane) -> str:
-    lid, prefix = lane.id, f"{context.project_of(lane.context)}/" if lane.context else None
-    bits: dict[str, Any] = {}
-    for s in state.subjects.values():
-        if prefix and isinstance(s, Record) and s.id.startswith(prefix):
-            bits[s.id] = (s.kind, s.status, s.title, s.path, s.commit, s.run, s.open)
-        elif s.wait is None:
-            continue
-        elif isinstance(s, Run) and s.role != "judge" and (s.lane or lane_of(state, s.id)) == lid:
-            bits[s.id] = (s.progress, s.started, s.host, s.held, bool(s.wait.until))
-    return reduce.digest(bits)[:16]
-
-
 def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, Any]:
     """A page drawn from live state: its blocks with every bound subject read as it stands now."""
     if id == COST:
@@ -724,8 +713,7 @@ def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, An
         out["ask"] |= {"deliverable": goal} if (goal := context.deliverable_of(sub)) else {}
         out["ask"] |= {"your_words": words} if (words := owner_words(state, sub)) else {}
     if not full:
-        rev = {"rev": lane_rev(state, target)} if isinstance(target, Lane) else {}
-        return out | {"edit": page.edit} | ({"has_blocks": True} if page.blocks else {}) | rev
+        return out | {"edit": page.edit} | ({"has_blocks": True} if page.blocks else {})
     by, made, posts = runs_by(state), produced(state), posts_by(state)
     s = ask_summaries(state, by, at, posts)
     match target:
