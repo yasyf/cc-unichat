@@ -239,12 +239,16 @@ def option(raw: Mapping[str, str]) -> Option:
     raise DocError(f'an option is {{"label": ..., "detail": ..., "cost": ...}}: {raw!r}')
 
 
-def check_options(raw: Mapping[str, Any], reasons: bool = False) -> None:
+def check_options(raw: Mapping[str, Any], reasons: bool = False, *, decide: bool | None = None) -> None:
     """Refuse unknown option fields, and with `reasons` a recommended option that does not say why."""
-    for b in bs if isinstance(bs := raw.get("blocks"), list | tuple) else ():
-        if isinstance(b, Mapping) and b.get("kind") == "options":
-            for o in b["options"] if isinstance(b.get("options"), list | tuple) else ():
-                if isinstance(o, Mapping) and (bad := sorted(o.keys() - {"label", "detail", "cost", "quiet"})):
-                    raise DocError(f"an option takes only label, detail, cost and quiet, not {bad}: {o!r}")
-            if reasons and b.get("recommended") is not None and not str(b.get("reason") or "").strip():
-                raise DocError("a recommended option needs a reason explaining why")
+    bs = raw.get("blocks") if isinstance(raw.get("blocks"), list | tuple) else ()
+    opts = [b for b in bs if isinstance(b, Mapping) and b.get("kind") == "options"]
+    for b in opts:
+        for o in b["options"] if isinstance(b.get("options"), list | tuple) else ():
+            if isinstance(o, Mapping) and (bad := sorted(o.keys() - {"label", "detail", "cost", "quiet"})):
+                raise DocError(f"an option takes only label, detail, cost and quiet, not {bad}: {o!r}")
+        if reasons and b.get("recommended") is not None and not str(b.get("reason") or "").strip():
+            raise DocError("a recommended option needs a reason explaining why")
+    if decide is not None and decide != bool(opts):
+        msg = "a decision carries one options block: the buttons the owner taps"
+        raise DocError(msg if decide else "options go through ccu decide, which binds their buttons to a Decision")

@@ -96,9 +96,7 @@ def prepare(
         if isinstance(data := drive.decide_data(state, subject, data), str):
             return data
         try:
-            if not doc.Doc.of(raw := data.get("doc")).options:
-                return "a decision carries one options block: the buttons the owner taps"
-            doc.check_options(raw, reasons=True)
+            doc.check_options(doc.Doc.of(raw := data.get("doc")) and raw, reasons=True, decide=True)
         except doc.DocError as error:
             return str(error)
     if kind == "change.reported":

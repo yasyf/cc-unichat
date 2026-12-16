@@ -7996,6 +7996,11 @@ async def test_card_check_ask_requires_passed_item_json_and_blocks_bypasses(
         card_v1 = _decision_doc() | {"title": "Aligned card v1?"}
         card_v2 = _decision_doc() | {"title": "Look replacement v2?"}
         rewrite = _decision_doc() | {"title": "Caller rewrite?"}
+
+        def wrap(card: dict[str, Any]) -> str:
+            page = {"title": card["title"], "blocks": [{"kind": "text", "text": "Evidence"}]}
+            return json.dumps({"card": card, "page": page})
+
         expect_routes = (
             f"ccu decide {ask_id} --item ITEM [--replace DEC]",
             "ccu ask lane-a WORDS then ccu decide NEW_ASK DOC",
@@ -8024,8 +8029,8 @@ async def test_card_check_ask_requires_passed_item_json_and_blocks_bypasses(
         sep_res = daemon.answer({"kind": "decide", "subject": sep_ask, "data": {"doc": rewrite}})
         assert "refused" not in sep_res and daemon.state[f"dec-{sep_res['seq']}"].doc == rewrite
 
-        # Non-card item (even after passing with card JSON) and unpassed card item are both refused.
-        daemon.submit("run.ended", live_run(daemon.state, r1), {"outcome": "ok", "result": json.dumps(card_v1)})
+        # Non-card item (even after passing with wrapped card JSON) and unpassed card item are both refused.
+        daemon.submit("run.ended", live_run(daemon.state, r1), {"outcome": "ok", "result": wrap(card_v1)})
         assert (
             "not a card-producing item"
             in daemon.answer({"kind": "decide", "subject": ask_id, "data": {"item": "r1"}})["refused"]
@@ -8035,17 +8040,17 @@ async def test_card_check_ask_requires_passed_item_json_and_blocks_bypasses(
         )
 
         # c1 fails round 0 check, reworks round 1, stays blocked until review also passes.
-        daemon.submit("run.ended", live_run(daemon.state, c1), {"outcome": "ok", "result": json.dumps(card_v0)})
+        daemon.submit("run.ended", live_run(daemon.state, c1), {"outcome": "ok", "result": wrap(card_v0)})
         daemon.submit("run.ended", live_run(daemon.state, f"{c1}.check.card"), {"outcome": "failed", "result": "bad"})
-        daemon.submit("run.ended", live_run(daemon.state, c1), {"outcome": "ok", "result": json.dumps(card_v1)})
+        daemon.submit("run.ended", live_run(daemon.state, c1), {"outcome": "ok", "result": wrap(card_v1)})
         daemon.submit("run.ended", live_run(daemon.state, f"{c1}.check.card"), {"outcome": "ok", "result": "ok"})
         assert (
             "has not passed" in daemon.answer({"kind": "decide", "subject": ask_id, "data": {"item": "c1"}})["refused"]
         )
         daemon.submit("run.ended", live_run(daemon.state, f"{c1}.review"), {"outcome": "ok", "result": _verdict(True)})
 
-        # c2 (kind look, check-only) passes with card_v2.
-        daemon.submit("run.ended", live_run(daemon.state, c2), {"outcome": "ok", "result": json.dumps(card_v2)})
+        # c2 (kind look, check-only) passes with wrapped card_v2.
+        daemon.submit("run.ended", live_run(daemon.state, c2), {"outcome": "ok", "result": wrap(card_v2)})
         daemon.submit("run.ended", live_run(daemon.state, f"{c2}.check.card"), {"outcome": "ok", "result": "ok"})
 
         async with await daemon.listen(tmp_path / "ccu.sock"):

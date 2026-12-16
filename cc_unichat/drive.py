@@ -758,7 +758,7 @@ def decide_data(state: State, subject: str, data: Mapping[str, Any]) -> str | Ma
         return f"item {item!r} on {t.id} is not a card-producing item"
     if "pending" in work.needs or any(state[n].open or state[n].outcome != "ok" for n in (work.id, *work_kids(work))):
         return f"item {item!r} on {t.id} has not passed"
-    wrun = hosts.latest_run(state, work.id)
-    if not (wrun and wrun.outcome == "ok" and (raw := parse_json(wrun.result or ""))):
+    raw = parse_json(wrun.result or "") if (wrun := hosts.latest_run(state, work.id)) and wrun.outcome == "ok" else {}
+    if not isinstance(card := raw.get("card", raw), dict) or not card:
         return f"item {item!r} on {t.id} has no valid JSON card result"
-    return {**data, "doc": raw}
+    return {**data, "doc": card}
