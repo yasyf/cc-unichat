@@ -744,11 +744,22 @@ def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, An
     return out
 
 
-def owner_words(state: State, ask: Ask) -> str | None:
-    while isinstance(ask := state.subjects.get(ask.parent or ""), Ask):
-        if ask.parent is None and ask.source not in state.subjects:
-            return ask.words
-    return None
+def owner_words(state: State, ask: Ask, seen: dict[str, str | None] | None = None) -> str | None:
+    if seen is not None and ask.id in seen:
+        return seen[ask.id]
+    path, found, parent = [ask.id], None, ask.parent
+    while parent and isinstance(cur := state.subjects.get(parent), Ask):
+        if cur.parent is None:
+            found = cur.words if cur.source not in state.subjects else None
+            break
+        if seen is not None and cur.id in seen:
+            found = seen[cur.id]
+            break
+        path.append(cur.id)
+        parent = cur.parent
+    if seen is not None:
+        seen.update(dict.fromkeys(path, found))
+    return found
 
 
 def posts_by(state: State) -> dict[str, list[Post]]:

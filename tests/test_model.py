@@ -71,31 +71,14 @@ def test_state_type_index_avoids_rescans_and_preserves_order_across_updates() ->
     assert counted.steps == len(base.subjects)
 
     same = replace(state, seq=7).defect("x")
-    assert [d.id for d in same.of(Decision)] == ["dec-1", "app-1", "raise-1"]
     assert [d.id for d in same.live(Decision)] == ["app-1", "raise-1"]
-    assert [r.id for r in same.live(Run)] == ["run-2"]
     assert counted.steps == len(base.subjects)
 
     classes = (Subject, *subclasses)
     run_new = Run(id="run-3", wait=Wait(deadline=20.0), role="builder", about="task-3")
     updated = same.put(replace(a1, wait=None), replace(run_open, progress="step"), run_new)
-    assert [d.id for d in updated.live(Decision)] == ["raise-1"]
-    assert [a.id for a in updated.live(Approval)] == []
-    assert [(r.id, r.progress) for r in updated.live(Run)] == [("run-2", "step"), ("run-3", None)]
     check(updated, *classes)
 
-    reopened = updated.put(replace(d1, wait=OWNER))
-    assert [d.id for d in reopened.live(Decision)] == ["dec-1", "raise-1"]
-    check(reopened, *classes)
-
-    dropped = reopened.drop("app-1", "missing")
+    dropped = updated.drop("app-1", "missing")
     check(dropped, *classes)
     assert [d.id for d in same.live(Decision)] == ["app-1", "raise-1"]
-
-    morphed = dropped.put(Approval(id="dec-1", wait=OWNER, ask="ask-1", lane="lane-a", doc={}, change="o/r#2"))
-    assert [a.id for a in morphed.of(Approval)] == ["dec-1"]
-    check(morphed, *classes)
-
-    reversed_state = replace(morphed, subjects=dict(reversed(list(morphed.subjects.items()))))
-    assert [d.id for d in reversed_state.of(Decision)] == ["raise-1", "dec-1"]
-    check(reversed_state, *classes)

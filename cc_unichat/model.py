@@ -230,7 +230,7 @@ class Effect:
     data: Mapping[str, Any]
 
 
-type TypeMap = dict[type[Subject], dict[str, Any]]
+type TypeMap = dict[type[Subject], dict[str, Subject]]
 type StateIndex = tuple[Mapping[str, Subject], TypeMap, TypeMap]
 
 
@@ -283,8 +283,6 @@ class State:
         return self.subjects[id]
 
     def put(self, *subjects: Subject) -> State:
-        if not subjects:
-            return self
         added = {s.id: s for s in subjects}
         after = MappingProxyType({**self.subjects, **added})
         idx = put_index(self.subjects, after, self._index, added) if self._index is not None else None

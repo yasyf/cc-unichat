@@ -129,11 +129,14 @@ def ask_row(
     tasks: Sequence[Task],
     changes: Sequence[Change],
     decs: Sequence[Decision],
+    words: dict[str, str | None] | None = None,
 ) -> dict[str, Any]:
     s = summary or pages.AskSummary("stopped" if a.stopped is not None else "done", a.stopped, False, (), (), None)
     made = [{"id": p.id, "title": pages.page_title(state, p)} for p in ask_pages]
     extra = {
-        k: v for k, v in (("your_words", pages.owner_words(state, a)), ("deliverable", context.deliverable_of(a))) if v
+        k: v
+        for k, v in (("your_words", pages.owner_words(state, a, words)), ("deliverable", context.deliverable_of(a)))
+        if v
     }
     row = {f: getattr(a, f) for f in ("id", "lane", "about", "words", "open")} | {"progress": s.progress, "pages": made}
     row |= {"has_work": s.has_work, "his": a.parent is None and a.source not in state.subjects} | extra
@@ -217,12 +220,21 @@ def citation(state: State, s: Ruling | Record) -> dict[str, Any]:
     return base | {"kind": s.kind, "title": s.title or s.id, "words": words, "status": s.status, "path": s.path}
 
 
-def drive_of(state: State, works: set[str], ask: Subject | None) -> str:
+def drive_of(state: State, works: set[str], ask: Subject | None, seen: dict[str, str] | None = None) -> str:
+    path: list[str] = []
+    found = ""
     while isinstance(ask, Ask):
+        if seen is not None and ask.id in seen:
+            found = seen[ask.id]
+            break
+        path.append(ask.id)
         if ask.open and ask.id in works:
-            return ask.id
-        ask = state.subjects.get(ask.parent or "")
-    return ""
+            found = ask.id
+            break
+        ask = state.subjects.get(ask.parent) if ask.parent else None
+    if seen is not None:
+        seen.update(dict.fromkeys(path, found))
+    return found
 
 
 def run_home(state: State, homes: Mapping[str, str], r: Run) -> str:
@@ -235,7 +247,8 @@ def run_home(state: State, homes: Mapping[str, str], r: Run) -> str:
 def drives(
     state: State, live_asks: Sequence[Ask], works: set[str], posts: Mapping[str, Sequence[Post]]
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    homes = {a.id: drive_of(state, works, a) for a in live_asks}
+    seen: dict[str, str] = {}
+    homes = {a.id: drive_of(state, works, a, seen) for a in live_asks}
     recent: dict[str, int] = {}
     for r in state.live(Run):
         if r.role != "judge" and (d := run_home(state, homes, r)):
@@ -267,7 +280,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     if drive == "" or (drive and isinstance(state.subjects.get(drive), Ask)):
         selected = drive
     elif about and (aid := spend.ask_of(state, about) or spend.ask_of(state, bare)):
-        selected = drive_of(state, works, state.subjects.get(aid))
+        selected = homes[aid] if aid in homes else drive_of(state, works, state.subjects.get(aid))
     elif about and isinstance(
         ln := state.subjects.get(getattr(state.subjects.get(about), "about", None) or bare), Lane
     ):
@@ -392,6 +405,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     pages_by, sums = pages.grouped(shown_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
     tasks_by = pages.grouped((t for t in tasks if t.id in kept), lambda t: t.ask)
     chgs_by, decs_by = pages.grouped(live_changes, lambda c: c.ask), pages.grouped(decisions, lambda d: d.ask)
+    words_by: dict[str, str | None] = {}
     out["asks"] = {
         a.id: ask_row(
             state,
@@ -404,6 +418,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
             tasks_by[a.id],
             chgs_by[a.id],
             decs_by[a.id],
+            words_by,
         )
         for a in asks
     }
