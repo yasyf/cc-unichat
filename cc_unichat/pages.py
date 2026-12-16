@@ -409,7 +409,8 @@ def link(state: State, event: Event, page: Page, id: str | None = None) -> Post:
 @on("page")
 def made(state: State, event: Event) -> Result:
     data, about = event.data, state[event.subject].id
-    id = data.get("page") or (f"page-{about}" if isinstance(state[about], Decision) else f"page-{event.seq}")
+    canon = isinstance(state[about], Decision) and f"page-{about}" in state.subjects
+    id = data.get("page") or (f"page-{about}" if canon else f"page-{event.seq}")
     old, head = state.subjects.get(id), {k: data[k] for k in ("summary", "glance") if data.get(k)} or None
     page = Page(id=id, wait=None, about=about, lane=lane_of(state, about), title=data["title"], at=event.at, head=head)
     page = replace(page, blocks=tuple(data["blocks"]), post=old.post if isinstance(old, Page) else None, edit=event.seq)

@@ -2187,3 +2187,9 @@ def test_decision_page_defaults_to_canonical_and_listed_dedupes_by_decision_iden
     assert old_a is not None and old_a["blocks"][0]["text"] == "Row counter is a separate pick."
     assert old_b is not None and old_b["blocks"][0]["text"] == "Authored alt over empty canonical."
     assert empty_b is not None and empty_b["id"] == f"page-{dec_b}"
+
+    story.state = story.state.put(Decision(id="dec-bare", wait=OWNER, ask="ask-1", lane="lane-a", doc=QUESTION))
+    for text in ("First note.", "Second note."):
+        story("page", "dec-bare", title="Note", blocks=[{"kind": "text", "text": text}])
+        assert story.state[f"page-{story.state.seq}"].blocks[0]["text"] == text
+    assert "page-dec-bare" not in story.state.subjects
