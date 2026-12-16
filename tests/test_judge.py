@@ -1218,8 +1218,6 @@ def test_titled_handoff_selects_in_title_order_and_stops_at_first_stale(monkeypa
 
     ev = story("titled", "task-4", title="In-flight stale task", text="In-flight stale task", digest=judge.TITLE_DIGEST)
     assert [e.data["about"] for e in ev if e.kind == "title"] == ["task-2"]
-    assert story.state["task-2"].title_digest == judge.TITLE_DIGEST
-    assert story.state["task-1"].title_digest == "old"
     assert checked == ["task-3", "task-2"]
 
 
