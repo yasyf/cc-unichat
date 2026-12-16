@@ -806,7 +806,7 @@ class Web:
                     owns = local or (who is not None and who["UserProfile"]["LoginName"] == self.owner)
                     _, reply = await self.act(body, same and signed and owns)
             else:
-                _, reply = served(path, self.token)
+                _, reply = served(path, self.token, headers.get("accept-encoding", ""))
             writer.write(reply)
             await writer.drain()
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -917,9 +917,9 @@ def pressed(decision: Decision, key: str, head: str | None) -> Outcome:
     raise WebError(f"{key} does nothing on {decision.id}")
 
 
-def served(path: str, token: str) -> tuple[int, bytes]:
+def served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
     if path.startswith(LOCAL):
-        return grammar(path.removeprefix(LOCAL), config.grammars())
+        return grammar(path.removeprefix(LOCAL), config.grammars(), accept)
     name = path.lstrip("/") or "index.html"
     root = (MODULES if name.startswith("node_modules/") else SITE).resolve()
     file = (root / name.removeprefix("node_modules/")).resolve()
@@ -927,7 +927,7 @@ def served(path: str, token: str) -> tuple[int, bytes]:
         return 404, response(404, b"")
     raw = file.read_bytes()
     body = raw.replace(TOKEN, token.encode()).replace(ASSET, ASSETS.encode()) if file.name == "index.html" else raw
-    return 200, response(200, body, TYPES.get(file.suffix, "application/octet-stream"))
+    return 200, response(200, body, TYPES.get(file.suffix, "application/octet-stream"), accept)
 
 
 async def run(*args: str) -> str | None:
