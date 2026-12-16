@@ -18,6 +18,7 @@ PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
 LOCAL, BOXES = PROFILES["hosts"]["local"], PROFILES["hosts"]["boxes"]
 META, CURSOR, CURSOR_API, JOB, BOX = "lane-meta", "cursor", "https://api.cursor.com", "job", "box"
+EVIDENCE_CHARS = 200_000
 TERMINAL = frozenset({"FINISHED", "ERROR", "CANCELLED", "EXPIRED", "ARCHIVED"})
 CURSOR_OWNERS = frozenset(o.lower() for o in PROFILES["hosts"].get("cursor_owners", ()))
 CURSOR_ENVS: dict[str, dict[str, str]] = {}
@@ -182,7 +183,7 @@ def work_ref(task: Task, head: str | None, remote: bool) -> str | None:
     return head if head and (task.repo or (remote and PROFILES["hosts"].get("box_checkout"))) else task.needs.get("ref")
 
 
-def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
+def dep_evidence(state: State, task: Task, *, inline: bool = True) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for d in deps(task):
         match state.subjects.get(d):
@@ -197,12 +198,17 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
                 extra: dict[str, Any] = {
                     "outcome": src.outcome,
                     "run": last.id if last else None,
-                    "result": last.result if last else src.why,
+                    **({"result": last.result if last else src.why} if inline else {}),
                 }
                 ref = work_ref(src, head, bool(last and host(last) != "local"))
                 extra |= ({"repo": src.repo} if src.repo else {}) | ({"ref": ref} if ref else {})
                 if chks := [
-                    {"id": c.needs.get("check_id", c.id), "outcome": c.outcome, "result": gate_result(state, c)}
+                    {"id": c.needs.get("check_id", c.id), "outcome": c.outcome}
+                    | (
+                        {"result": gate_result(state, c)}
+                        if inline
+                        else {"task": c.id, "run": cr.id if (cr := latest_run(state, c.id)) else None}
+                    )
                     | ({"repo": c.repo} if c.repo else {})
                     | ({"ref": r} if (r := work_ref(c, head, c.needs.get("host", BOX) != "local")) else {})
                     for cid in src.needs.get("children") or ()
@@ -210,11 +216,15 @@ def dep_evidence(state: State, task: Task) -> list[dict[str, Any]]:
                 ]:
                     extra["checks"] = chks
                 if src.id != dep.id:
-                    extra |= {"gate": dep.id, "gate_outcome": dep.outcome, "gate_result": gate_result(state, dep)}
+                    gr = latest_run(state, dep.id)
+                    gate = {"gate_result": gate_result(state, dep)} if inline else {"gate_run": gr.id if gr else None}
+                    extra |= {"gate": dep.id, "gate_outcome": dep.outcome} | gate
                 rows.append(row | extra)
             case Decision(wait=None, answer=str() as ans, closed=None) as dec:
                 row = {"id": dec.id, "kind": "decision", "title": dec.title or dec.doc.get("title")}
                 rows.append(row | {"answer": ans, "picked": list(dec.picked)})
+    if inline and len(json.dumps(rows, default=sorted)) > EVIDENCE_CHARS:
+        return dep_evidence(state, task, inline=False)
     return rows
 
 

@@ -202,6 +202,12 @@ def projection(state: State, about: str) -> dict[str, Any]:
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     ev = hosts.dep_evidence(state, subject) if is_task else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
+    if any(e.get("kind") == "task" and "result" not in e for e in ev):
+        out["evidence_read"] = (
+            "Dependency results were omitted to stay within the prompt limit; "
+            "read any run's full result (`run`, `gate_run`, or check `run`) with "
+            "`ccu show <run> --json` (or `ccu show <id> --json` when a run is null)."
+        )
     if n.get("node") == "work":
         out["result"] = (
             "Your final message is the item result: include the deliverable itself,"
@@ -300,7 +306,7 @@ def command(
     session, profile = PROFILES["session"], PROFILES["role"][role]
     lead = system(role) if role in ROLES else f"{prefix()}\n\n{told(role)}"
     lead = f"{lead}\n\n{config.text('roles/running.md')}" if role == "owner" else lead
-    verbs = profile.get("verbs", ["problem", "tell"])
+    verbs = profile.get("verbs", ["show", "problem", "tell"])
     lead = f"{lead}\n\n<usage>\n{usage() if role == 'owner' else usage(*verbs)}\n</usage>"
     rules = "\n\n".join([lead, *filter(None, (*(r.rules() for r in REPOS.values()), project_rules))])
     effort = effort or profile["effort"]
