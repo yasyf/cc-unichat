@@ -20,7 +20,7 @@ from jsonschema.exceptions import best_match
 
 from . import context, doc, prcard, reduce
 from .changes import APPROVE, HOLD, Approval, Change
-from .doc import CTRL, REF, clean_title, usable_title
+from .doc import CTRL, MANUAL, REF, clean_title, usable_title
 from .effects import HOME
 from .hosts import JOB, META, PROFILES, blocked_by, blockers, capped, failed_ancestor, local, reachable, running, seq
 from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Subject, Task, Wait
@@ -121,7 +121,7 @@ def ask_heading(state: State, ask: Ask, limit: int = 96) -> str:
         if isinstance(parent := state.subjects.get(card.ask or ask.parent or ""), Ask) and parent.id != ask.id:
             return ask_heading(state, parent, limit)
         return card.id
-    return heading(ask.title, ask.words, limit)
+    return ask.title if ask.title_digest == MANUAL and ask.title else heading(ask.title, ask.words, limit)
 
 
 def lane_name(state: State, lane_id: str, one_ask: bool = False) -> str:

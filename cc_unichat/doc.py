@@ -25,6 +25,7 @@ CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 DOUBLED = re.compile(r"(.{4,}?)(?:\s*\1)+")
 LABEL_CHARS = 30
 TITLE_CHARS = 150
+MANUAL = "manual"
 
 
 def clean_title(text: str | None) -> str:

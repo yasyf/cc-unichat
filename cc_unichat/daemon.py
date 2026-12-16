@@ -24,7 +24,7 @@ SLEPT, PUT_WAIT = 60.0, 25.0
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.updated task.stopped lane.stopped ruling change.reported lane.configured context.put "
-    "lane.asked ask.deliverable curated problem tell drive.started drive.revised".split()
+    "lane.asked ask.deliverable ask.title curated problem tell drive.started drive.revised".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
@@ -75,7 +75,7 @@ def prepare(
                 return f"{parent} is not a live ask in this run's lane"
             if target is not None and not (isinstance(target, Lane) and target.parent == lane):
                 return f"{subject} is not a child of this run's lane"
-    if kind in ("ask.deliverable", "task"):
+    if kind in ("ask.deliverable", "ask.title", "task"):
         if not isinstance(ask := subjects.get(subject), Ask):
             hint = f": open one with ccu ask {subject} WORDS and queue under the id it returns"
             return f"{subject} is not an ask{hint if kind == 'task' and isinstance(ask, Lane) else ''}"

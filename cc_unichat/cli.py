@@ -39,7 +39,7 @@ TASK_ROLES = sorted((r for r in PROFILES["role"] if r not in ROLES), key=lambda 
 ROLE_HELP = "; ".join(f"{role}: {PROFILES['role'][role].get('help', '')}" for role in TASK_ROLES) + "."
 DEFAULT_VERBS = (
     *"say curate decide task job schedule stop stop-lane lane ask deliverable ask-parent forward-to-parent".split(),
-    *"reply change show log ruling page check spend problem tell".split(),
+    *"reply change show log ruling page check spend problem tell title".split(),
     *"context put|drive check|drive start|drive revise|drive stop".split("|"),
 )
 
@@ -416,6 +416,14 @@ def ask(lane: str, words: str, **kw: Any) -> None:
 def deliverable(ask: str, text: str) -> None:
     """Set what done means for an ask, in the owner's words."""
     send("ask.deliverable", ask, deliverable=text)
+
+
+@main.command()
+@click.argument("ask")
+@click.argument("text")
+def title(ask: str, text: str) -> None:
+    """Set a persistent manual title for an ask or drive."""
+    send("ask.title", ask, title=text)
 
 
 @main.command()
