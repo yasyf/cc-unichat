@@ -263,7 +263,12 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     elif about and (about in state.subjects or bare in state.subjects or about == pages.COST):
         selected = ""
     else:
-        selected = drive_rows[0]["id"]
+        waiting = {
+            d
+            for dec in state.live(Decision)
+            if (d := homes.get(dec.ask or "")) and not pages.rejected(state, dec, all_posts)
+        }
+        selected = next((r["id"] for r in drive_rows if r["id"] in waiting), drive_rows[0]["id"])
     held, asks = holders(state), [a for a in live_asks if homes[a.id] == selected]
     asked = {a.id for a in asks}
     tasks = [t for t in all_tasks if t.ask in asked or (t.open and not selected and t.ask not in homes)]

@@ -5264,6 +5264,32 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     assert got["urls"] == [f"/stream?about={t_old}", f"/stream?about={dec_old}"]
 
 
+def test_unscoped_landing_prefers_drive_with_pending_owner_decisions(tmp_path: Path) -> None:
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+
+    def ask(src: str, text: str, lane: str) -> str:
+        daemon.submit("owner.said", src, {"text": text})
+        aid = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", aid, {"question": "route", "lane": lane, "channel": None})
+        return aid
+
+    d_waiting = ask("web/waiting", "Older drive with decisions", "lane-waiting")
+    daemon.submit("task", d_waiting, {"brief": "Work item", "needs": {"node": "work"}})
+    daemon.submit("decide", d_waiting, {"doc": QUESTION | {"title": "Pick rollout?"}})
+    dec_open = f"dec-{daemon.state.seq}"
+
+    d_empty = ask("web/empty", "Newer active drive", "lane-empty")
+    daemon.submit("task", d_empty, {"brief": "Active work item", "needs": {"node": "work"}})
+
+    view = web.project(daemon.state, now)
+    assert view["drive"] == d_waiting
+    assert [q["id"] for q in view["queue"]] == [dec_open]
+    assert [r["id"] for r in view["drives"]] == [d_empty, d_waiting, ""]
+    explicit = web.project(daemon.state, now, drive=d_empty)
+    assert explicit["drive"] == d_empty and explicit["queue"] == []
+
+
 @pytest.mark.anyio
 async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconnecting(tmp_path: Path) -> None:
     now = [1_700_000_100.0]
