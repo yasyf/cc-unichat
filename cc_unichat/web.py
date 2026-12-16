@@ -696,8 +696,6 @@ class Web:
         if self.timer is not None:
             self.timer.cancel()
             self.timer = None
-        if not self.streams:
-            return
         after, now = self.daemon.state, self.daemon.now()
         views = {d: (v := project(after, now, d), fingerprints(v)) for d in set(self.drives.values())}
         for woke, p in self.streams.items():
@@ -899,9 +897,6 @@ class Web:
         finally:
             for d in (self.streams, self.digests, self.drives):
                 d.pop(woke)
-            if not self.streams and self.timer is not None:
-                self.timer.cancel()
-                self.timer = None
 
 
 def pressed(decision: Decision, key: str, head: str | None) -> Outcome:
