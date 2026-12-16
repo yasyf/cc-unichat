@@ -501,9 +501,7 @@ on("judge.held")(lambda state, event: (state, [Effect("judge", dict(event.data))
 
 @on("titled")
 def titled(state: State, event: Event) -> Result:
-    if not (s := state.subjects.get(event.subject)) or s.title_digest == MANUAL:
-        return state, []
-    if event.data.get("text") in (None, src := raw(s, state)):
+    if (s := state.subjects.get(event.subject)) and event.data.get("text") in (None, src := raw(s, state)):
         if isinstance(s, Ask) and answered_card(state, s) is not None or isinstance(s, Run) and not run_titled(s):
             return (state.put(replace(s, title=None)), []) if s.title is not None else (state, [])
         got, digest = clean_title(event.data.get("title")), event.data.get("digest") or s.title_digest
@@ -516,4 +514,4 @@ def titled(state: State, event: Event) -> Result:
 @on("ask.title")
 def manual_title(state: State, event: Event) -> Result:
     text = " ".join(clean_title(event.data.get("title")).split())
-    return state.put(replace(state[event.subject], title=text or None, title_digest=MANUAL if text else None)), []
+    return state.put(replace(state[event.subject], title=text, title_digest=MANUAL)), []
