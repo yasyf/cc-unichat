@@ -1544,6 +1544,15 @@ def test_deterministic_generation_priority_order_preserved_in_spend_admission() 
     story("run.ended", live_run(story.state, seed_task), outcome="ok", dollars=10.0)
     if story.state["lane-a"].run:
         story("run.ended", story.state["lane-a"].run, outcome="ok")
+    story(
+        "budget.configured",
+        spend.BUDGET,
+        ceilings={"0": 100.0, "1": 100.0, "2": 0.0},
+        meta=0.15,
+        zone="America/New_York",
+        caps=10,
+        job_caps=10,
+    )
 
     defn = {
         "deliverable": "Deterministic spend admission order",
