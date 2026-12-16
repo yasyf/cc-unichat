@@ -365,11 +365,10 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     all_pages = [
         p
         for p in state.of(pages.Page)
-        if (
-            p.id[5:] in ids
-            if p.id.startswith("page-dec-")
-            else p.about in ids or p.about in lane_ids or (not selected and p.about not in state.subjects)
-        )
+        if p.about in ids
+        or p.id.removeprefix("page-") in ids
+        or (not p.id.startswith("page-dec-") and p.about in lane_ids)
+        or (not selected and p.about not in state.subjects)
     ]
     shown_pages = [p for p in all_pages if not pages.withdrawn(state, p, all_posts)]
     pages_by, sums = pages.grouped(shown_pages, lambda p: p.about), pages.ask_summaries(state, runs_by, at, all_posts)
@@ -394,7 +393,16 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
     out["repos"] = sorted({c.repo for c in state.of(Change)})
     out["decisions"] = {d.id: decision_row(state, d, at, all_posts) for d in decisions}
-    out |= {"cost": cost, "listed": pages.listed(state, at, all_posts, shown_pages)}
+    drive_lanes = {a.lane for a in live_asks if homes[a.id] and a.lane} - lane_ids
+
+    def in_drive(p: pages.Page) -> bool:
+        s = state.subjects.get(p.id[5:] if p.id.startswith("page-dec-") else p.about)
+        if isinstance(s, Lane):
+            return s.id in drive_lanes
+        return bool(homes.get(s.id if isinstance(s, Ask) else getattr(s, "ask", None) or ""))
+
+    listed_pages = shown_pages if selected else [p for p in state.of(pages.Page) if not in_drive(p)]
+    out |= {"cost": cost, "listed": pages.listed(state, at, all_posts, listed_pages)}
     out["zone"] = zone
     cost_pages = {pages.COST: cost_page} if cost_page else {}
     out["pages"] = cost_pages | {p.id: pages.view(state, p.id, at, full=False) for p in shown_pages}

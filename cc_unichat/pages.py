@@ -794,8 +794,8 @@ def listed(
 ) -> list[dict[str, Any]]:
     """Every page, newest first, for the dashboard's Pages section and its filters."""
     out = []
-    items = (p for p in state.of(Page) if not withdrawn(state, p, posts)) if shown is None else shown
-    for p in sorted(items, key=lambda p: -p.at):
+    src = state.of(Page) if shown is None else shown
+    for p in sorted((p for p in src if not withdrawn(state, p, posts)), key=lambda p: -p.at):
         s = state.subjects.get(p.id.removeprefix("page-") if p.id.startswith("page-dec-") else p.about)
         row = {"id": p.id, "title": page_title(state, p), "about": p.about, "lane": p.lane, "at": p.at}
         d = s if isinstance(s, Decision) else None
