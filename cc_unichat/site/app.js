@@ -3061,10 +3061,10 @@ async function act(action, value, { receiptId, label = '', answer = false, head,
     const body = fromCustom ? { action, value, head, fromCustom: true } : { action, value, head };
     const response = await fetch('/act', { method: 'POST', headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content }, body: JSON.stringify(body) });
     if (response.status !== 200) {
-      const payload = await response.json().catch(() => null);
-      if (typeof payload?.error === 'string' && payload.error) {
+      const message = (await response.json()).error;
+      if (typeof message === 'string' && message) {
         receipt.pending = false;
-        receipt.error = payload.error;
+        receipt.error = message;
         reconcileReceipt(id, decisionOf(id));
         render();
         return false;

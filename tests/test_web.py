@@ -5784,7 +5784,7 @@ async def test_uncertain_answer_receipt_reconciles_from_authoritative_state_with
             f"const port = {port}, token = {json.dumps(channel.token)};",
             f"Date.now = () => {int((now + 1) * 1000)};",
             f"const dCommit = {json.dumps(d_commit)}, dWait = {json.dumps(d_wait)}, dRefuse = {json.dumps(d_refuse)};",
-            "let view = null, moments = [], older = null, historyRange = null, headingNameSet = null;",
+            "let view = null, moments = [], older = null, historyRange = null;",
             "let lastHash = '#/queue', lastAnswer = null, warmed = true, badToken = false;",
             "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
             "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
