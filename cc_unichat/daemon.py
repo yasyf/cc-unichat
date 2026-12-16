@@ -302,8 +302,7 @@ class Daemon:
                 if not any(e.data["run"] == subject for _, e in self.log.pending("run.follow")):
                     data = {**data, "offset": p.stat().st_size if (p := Path(stream)).is_file() else 0}
         elif kind == "titled" and effect.data.get("stale"):
-            pending = self.log.pending("title")
-            queued = sorted({e.data["about"] for eid, e in pending if eid != id and not e.data.get("stale")})
+            queued = sorted({e.data["about"] for _, e in self.log.pending("title") if not e.data.get("stale")})
             data = {**data, "stale": True} | ({"titling": queued} if queued else {})
         self.submit(kind, subject, data, done=None if kind == "effect.failed" and effect.kind == "title" else id)
 

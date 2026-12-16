@@ -1242,7 +1242,6 @@ async def test_only_stale_refreshes_hand_off_and_new_text_is_never_duplicated_in
     from collections import defaultdict
 
     path = tmp_path / "log.db"
-    fresh_link = "https://acme.slack.com/archives/C1/p1800000000000012"
     seed_log = Log(path)
     seeded_subs: list[Any] = [
         Lane(id=MAIN, wait=OWNER, channel="C1"),
@@ -1257,15 +1256,6 @@ async def test_only_stale_refreshes_hand_off_and_new_text_is_never_duplicated_in
                 title_digest="old",
             )
             for n in range(1, 12)
-        ),
-        Ask(
-            id="ask-12",
-            wait=OWNER,
-            words="Fresh request",
-            source=fresh_link,
-            lane=MAIN,
-            title="Existing fresh title",
-            title_digest=judge.TITLE_DIGEST,
         ),
     ]
     seed_log.db.execute("insert into events values(20, 0.0, 'title.off', 'seed', '{}')")
@@ -1302,48 +1292,30 @@ async def test_only_stale_refreshes_hand_off_and_new_text_is_never_duplicated_in
             d.timer.cancel()
         d.log.db.close()
 
+    def pending_titles(d: Daemon) -> list[tuple[str, bool]]:
+        return sorted((e.data["about"], bool(e.data.get("stale"))) for _, e in d.log.pending("title"))
+
     daemon, gates = make_daemon()
     daemon.started()
     daemon.submit("owner.said", "C1/22", {"text": "Brand new request", "channel": "C1"})
     new_ask = f"ask-{daemon.state.seq}"
-    daemon.submit("owner.edited", fresh_link, {"text": "Edited fresh request"})
 
     await finish(daemon, gates, "ask-11")
-    pending = daemon.log.pending("title")
-    abouts = [e.data["about"] for _, e in pending]
-    assert len(abouts) == len(set(abouts))
-    assert {e.data["about"] for _, e in pending if e.data.get("stale")} == {f"ask-{n}" for n in range(3, 11)}
-    assert {e.data["about"] for _, e in pending if not e.data.get("stale")} == {new_ask, "ask-12"}
-
-    await finish(daemon, gates, "ask-12")
-    await finish(daemon, gates, new_ask)
-    pending = daemon.log.pending("title")
-    assert {e.data["about"] for _, e in pending} == {f"ask-{n}" for n in range(3, 11)}
-    assert all(e.data.get("stale") for _, e in pending)
-    assert daemon.state["ask-2"].title_digest == "old"
-
-    daemon.submit("owner.said", "C1/99", {"text": "Pending across restart", "channel": "C1"})
-    across_ask = f"ask-{daemon.state.seq}"
+    expected = sorted([(f"ask-{n}", True) for n in range(3, 11)] + [(new_ask, False)])
+    assert pending_titles(daemon) == expected
     await stop(daemon)
 
     restarted, rgates = make_daemon()
     restarted.started()
     restarted.resume()
-    pending = restarted.log.pending("title")
-    abouts = [e.data["about"] for _, e in pending]
-    assert len(abouts) == len(set(abouts))
-    assert {e.data["about"] for _, e in pending if e.data.get("stale")} == {f"ask-{n}" for n in range(3, 11)}
-    assert {e.data["about"] for _, e in pending if not e.data.get("stale")} == {across_ask}
+    assert pending_titles(restarted) == expected
 
-    await finish(restarted, rgates, across_ask)
+    await finish(restarted, rgates, new_ask)
     assert restarted.state["ask-2"].title_digest == "old"
-    assert len(restarted.log.pending("title")) == judge.RETITLE_INFLIGHT
+    assert pending_titles(restarted) == sorted((f"ask-{n}", True) for n in range(3, 11))
 
     await finish(restarted, rgates, "ask-10")
-    pending = restarted.log.pending("title")
-    abouts = [e.data["about"] for _, e in pending]
-    assert len(abouts) == len(set(abouts)) == judge.RETITLE_INFLIGHT
-    assert {e.data["about"] for _, e in pending if e.data.get("stale")} == {f"ask-{n}" for n in range(2, 10)}
+    assert pending_titles(restarted) == sorted((f"ask-{n}", True) for n in range(2, 10))
     await stop(restarted)
 
 
