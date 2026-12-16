@@ -231,7 +231,7 @@ def drive_of(state: State, works: set[str], ask: Subject | None, seen: dict[str,
         if ask.open and ask.id in works:
             found = ask.id
             break
-        ask = state.subjects.get(ask.parent) if ask.parent else None
+        ask = state.subjects.get(ask.parent or "")
     if seen is not None:
         seen.update(dict.fromkeys(path, found))
     return found
@@ -280,7 +280,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     if drive == "" or (drive and isinstance(state.subjects.get(drive), Ask)):
         selected = drive
     elif about and (aid := spend.ask_of(state, about) or spend.ask_of(state, bare)):
-        selected = homes[aid] if aid in homes else drive_of(state, works, state.subjects.get(aid))
+        selected = drive_of(state, works, state.subjects.get(aid))
     elif about and isinstance(
         ln := state.subjects.get(getattr(state.subjects.get(about), "about", None) or bare), Lane
     ):
