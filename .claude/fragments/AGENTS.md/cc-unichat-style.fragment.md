@@ -30,7 +30,7 @@ Target Python 3.13+. Run `uv sync --extra dev` and `uv build`; CI runs `uv run p
 
 **Say what you observed.** Report something as working, fixed, blocked or impossible from what you saw, and say where you saw it: CI's result on the head you pushed, a log line, a row. For a code change in this repo that observation is CI on its pull request (ground rule 11), not a run of your own.
 
-**Demos.** A change someone can watch work gets a demo video linked from its PR, recorded once the PR is open and never a reason to hold it open or unmerged, and each project keeps one live cc-ui demo page; the `demo` skill says when and how.
+**Demos.** When watching a change work would show its reviewer something the diff and its example cannot, record a demo once the PR is open, never holding the PR for it, and keep the project's live cc-ui demo page current; the `demo` skill says when a video earns its place and where it goes.
 
 **Reproduce before fixing.** When something breaks, isolate the smallest failing case before editing or re-running. Re-running the whole command while changing code between runs hides the root cause; narrow to the one failing call, payload, or test first.
 
