@@ -412,6 +412,7 @@ def made(state: State, event: Event) -> Result:
     canon = isinstance(state[about], Decision) and f"page-{about}" in state.subjects
     id = data.get("page") or (f"page-{about}" if canon else f"page-{event.seq}")
     old, head = state.subjects.get(id), {k: data[k] for k in ("summary", "glance") if data.get(k)} or None
+    about = old.about if about == id and isinstance(old, Page) else about
     page = Page(id=id, wait=None, about=about, lane=lane_of(state, about), title=data["title"], at=event.at, head=head)
     page = replace(page, blocks=tuple(data["blocks"]), post=old.post if isinstance(old, Page) else None, edit=event.seq)
     state, fresh = state.put(page), not isinstance(old, Page) or not (data.get("page") or old.blocks)
