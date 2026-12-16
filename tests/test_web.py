@@ -6731,6 +6731,12 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
                 '<picture><img alt="Open in Web" src="https://example.com/badge.png"></picture>\' });'
             ),
             "const singleDiag = parsePrBody('## Flow\\n```mermaid\\nflowchart LR\\n  A --> B\\n```');",
+            "const pendingReview = prReview({ head: 'h1', reviewed: [{ login: 'carol', state: 'PENDING' }] });",
+            (
+                "renderHostedCard({ kind: 'pr', id: 'b-inline', key: 'queue#44', title: 'Inline PR',"
+                " status: 'review pending', tone: 'info', review: 'pending', blockKind: 'change' });"
+            ),
+            "const inlineChangeDoc = docs.get('pr-inline-b-inline');",
             "const pageEl = { _wired: false, shadowRoot: null, hasAttribute: () => false, addEventListener: () => {} };",
             "wireCcPage(pageEl);",
             (
@@ -6744,7 +6750,7 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
             "const rerendered = { html: cardHost.childrenHtml, synced: cardHost.synced };",
             (
                 "console.log(JSON.stringify({ queueHtml, queueDoc, pageHtml, pageDoc, hostedHtml, hostedDoc, "
-                "rawBadge, singleDiag, rerendered }));"
+                "rawBadge, singleDiag, pendingReview, inlineChangeDoc, rerendered }));"
             ),
         ]
     )
@@ -6762,8 +6768,14 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
     assert got["rerendered"]["synced"] is True
     assert '<cc-page headless class="doc-page pr-card-page"' in got["rerendered"]["html"]
 
-    for key in ("queueDoc", "pageDoc", "hostedDoc"):
+    for key in ("queueDoc", "pageDoc", "hostedDoc", "inlineChangeDoc"):
         pages.check(got[key])
+    inline_block = got["inlineChangeDoc"]["blocks"][0]
+    assert (inline_block["status"], inline_block["tone"], inline_block["review"]) == (
+        "review pending",
+        "info",
+        "pending",
+    )
 
     block = got["pageDoc"]["blocks"][0]
     assert block["kind"] == "change"
@@ -6792,6 +6804,10 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
     assert block["review"] == {
         "decision": "approved",
         "reviewers": [{"author": "alice", "state": "approved"}, {"author": "bob", "state": "stale"}],
+    }
+    assert got["pendingReview"] == {
+        "decision": "pending",
+        "reviewers": [{"author": "carol", "state": "pending"}],
     }
     assert block["stack"]["position"] == 2 and block["stack"]["total"] == 2
     assert [i["key"] for i in block["stack"]["items"]] == ["queue#41", "queue#42"]

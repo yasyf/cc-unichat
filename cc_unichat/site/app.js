@@ -1072,6 +1072,12 @@ function renderHostedCard(card) {
   const liveChange = changeOf(card.id);
   if (liveChange || card.kind === 'pr') {
     const prId = card.id ?? id;
+    if (!liveChange && !('ready' in card) && !('verdict' in card) && !('reviewed' in card) && !/^[^/\s]+\/[^#\s]+#\d+$/.test(prId ?? '')) {
+      const { blockKind: _, ...rest } = card;
+      const key = `pr-inline-${prId}`;
+      docs.set(key, { title: (rest.headline || rest.title || rest.key || 'PR').slice(0, 150), blocks: [{ ...rest, kind: 'change' }] });
+      return `<div class="pr-card-host" data-key="card-${esc(prId)}"><cc-page headless class="doc-page pr-card-page" data-doc="${esc(key)}" data-pr-card="${esc(rest.card ?? prId)}" data-key="pr-${esc(key)}" data-preserve></cc-page></div>`;
+    }
     if (!liveChange && prId && fetchedItems.get(prId) !== false) fetchItem(prId);
     const change = liveChange ? { ...card, ...liveChange } : card;
     const dec = card.card ? decisionOf(card.card) : (change.approval ? decisionOf(change.approval) : null);
@@ -1124,6 +1130,8 @@ const CC_PAGE_STYLE = `
   .cc-table-scroll thead{display:none}
   .cc-table-scroll tbody{display:grid;gap:10px}
   .cc-table-scroll tr{display:grid;gap:6px;padding:12px 14px;border:1px solid var(--cc-line,#e5e9e5);border-radius:10px;background:#fff}
+  .cc-table-scroll tr.cc-row-tone.tone-plain{background:var(--cc-panel)}
+  .cc-table-scroll tr.cc-row-tone.tone-info{background:var(--cc-info-soft)}
   .cc-table-scroll tr.cc-row-tone.tone-good{background:var(--cc-good-soft)}
   .cc-table-scroll tr.cc-row-tone.tone-warn{background:var(--cc-warn-soft)}
   .cc-table-scroll tr.cc-row-tone.tone-bad{background:var(--cc-bad-soft)}
@@ -3278,7 +3286,7 @@ function renderCcPages() {
     const blocks = (page.blocks ?? [])
       .filter((b) => !(decided && b.kind === 'cards' && (b.items?.includes(route.id) || b.items?.includes(decId))))
       .map((b) => {
-        if (b.kind !== 'tasks' || b.text) return b;
+        if (b.kind !== 'tasks' || b.text || b.tasks?.length) return b;
         const text = tasksBlockScope(b, page);
         return text ? { ...b, text } : b;
       });

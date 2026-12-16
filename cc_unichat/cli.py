@@ -531,8 +531,8 @@ def ruling(scope: str, words: str, **kw: Any) -> None:
 @click.argument("doc", type=lambda v: check_doc("page", v))
 @click.option("--page", help="A page that exists to revise in place, or page-<lane> for a lane's page.")
 def page(about: str, doc: Any, page: str | None) -> None:
-    """Draw page DOC {"title", "summary", "glance": {"tone": plain|good|warn|bad, "status", "next"}, "blocks"}; a tasks
-    or cards block takes "items" or "scope" ask:<ask id>|lane:<lane>|priority:<name>|all.
+    """Draw DOC {"title", "summary", "glance": {"tone": plain|info|good|warn|bad, "status", "next"}, "blocks"};
+    tasks/cards take "items" or "scope" ask:<ask id>|lane:<lane>|priority:<name>|all.
 
     Blocks are compare, before_after, diagram, chart, risk, custom (sandboxed html, css and code), {"kind": "cost"} and
     live ones (tasks, cards, progress, steps); "fold": true folds one. `ccu check page DOC` validates, unpublished.
