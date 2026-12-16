@@ -882,8 +882,16 @@ def stranded_targets(state: State) -> dict[str, tuple[Ask, str, list[str], bool]
 
 
 def watch_idle(before: State, after: State, event: Event, effects: list[Effect]) -> Result:
-    if before.subjects is after.subjects and event.kind != "daemon.started":
+    was_s, now_s, sid = before.subjects, after.subjects, event.subject
+    if was_s is now_s and event.kind != "daemon.started":
         return after, effects
+    if event.kind == "run.alive" and len(was_s) == len(now_s):
+        was, now = was_s.get(sid), now_s.get(sid)
+        if isinstance(was, Run) and isinstance(now, Run) and was.open and now.open:
+            same = was.held is None and now.held is None
+            same = same and (was.role, was.about, was.lane, was.asks) == (now.role, now.about, now.lane, now.asks)
+            if same and all(k == sid or was_s.get(k) is v for k, v in now_s.items()):
+                return after, effects
     existing, by_id = list(after.of(Idle)), stranded_targets(after)
     due = Wait(deadline=event.at + IDLE_GRACE)
     drops = {
