@@ -8734,3 +8734,53 @@ async def test_optimistic_undo_with_dropped_response_reconciles_against_confirme
     assert "Connection dropped" not in coalesced["receipt"]
     assert btns(coalesced["choices"]) == open_btns
     assert daemon.state[dec_1].open is True and daemon.state[dec_1].answer is None
+
+
+def test_project_slims_only_older_completed_non_held_runs_and_keeps_item_detail() -> None:
+    day1, day2 = 1_700_000_100.0, 1_700_000_100.0 + 86_400.0
+    story = Story()
+    story.at = day1
+    story("owner.said", "web/1", text="Speed up cold load")
+    story("judge.answered", "ask-1", question="route", lane="lane-speed", channel=None)
+
+    story("task", "ask-1", brief="Old ok brief\nFull brief for detail fetch.", role="builder")
+    old_ok = f"run-{story.state.seq}"
+    story("run.started", old_ok, host="local", attach=("tmux", "a"), stream="/s/ok.jsonl", pid=1)
+    story("run.ended", old_ok, outcome="ok", dollars=1.5, tokens={"opus/input": 100}, result="Old ok result.")
+
+    story("task", "ask-1", brief="Old failed brief\nFailed detail fetch.", role="builder")
+    old_fail = f"run-{story.state.seq}"
+    story("run.started", old_fail, host="local", attach=("tmux", "b"), stream="/s/fail.jsonl", pid=2)
+    story("run.ended", old_fail, outcome="failed", dollars=0.5, result="failed: boom\ntraceback")
+
+    story.at = day2
+    story("task", "ask-1", brief="Today done brief", role="builder")
+    today_done = f"run-{story.state.seq}"
+    story("run.started", today_done, host="local", stream="/s/today.jsonl", pid=3)
+    story("run.ended", today_done, outcome="ok", dollars=0.25, result="Today result.")
+
+    story("task", "ask-1", brief="Live brief", role="builder")
+    live_run = f"run-{story.state.seq}"
+    story("run.started", live_run, host="local", stream="/s/live.jsonl", pid=4)
+
+    story("task", "ask-1", brief="Held brief", role="builder")
+    held_run = f"run-{story.state.seq}"
+    rec = Record(id="speed/N1", wait=None, kind="note", path="n1.md", title="Cold load", status="open", run=old_ok)
+    story.state = story.state.put(replace(story.state[held_run], held={"run": held_run}, wait=until(BUDGET)), rec)
+
+    view = web.project(story.state, day2)
+    by_id = {r["id"]: r for r in view["runs"]}
+    assert {old_ok, old_fail, today_done, live_run, held_run} <= set(by_id)
+
+    assert not web.SLIM_RUN_DROPS & set(by_id[old_ok]) and by_id[old_ok]["tokens"] == {"opus/input": 100}
+    assert by_id[old_fail]["result"] == "failed: boom\ntraceback"
+    for rid in (old_ok, old_fail):
+        detail = web.item_row(story.state, rid, day2)
+        assert detail is not None and "result" in detail and "task_brief" in detail and "for_title" in detail
+    assert (by_id[old_ok]["dollars"], by_id[old_ok]["finished"], by_id[old_ok]["status"]) == (1.5, day1, "done")
+    assert [p["title"] for p in by_id[old_ok]["produced"]] == ["Cold load"]
+    assert by_id[old_fail]["status"] == "failed" and by_id[old_fail]["reason"]
+
+    for rid in (today_done, live_run, held_run):
+        assert {"for_title", "summary", "tokens", "host", "has_steps", "task_title"} <= set(by_id[rid])
+    assert by_id[held_run]["status"] == "held" and by_id[held_run]["held"]

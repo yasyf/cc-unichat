@@ -43,6 +43,7 @@ MOMENTS = (
 STALE = "Not recorded: this card changed since it was drawn. Read it again, then answer."
 FORBIDDEN = "Not recorded: the daemon did not recognize this tab. Reload the page, then answer."
 CUSTOM = "Not recorded: custom frames may not send write actions."
+SLIM_RUN_DROPS = frozenset("attach outcome result progress has_steps summary task_title held ask".split())
 SECRET = re.compile(
     r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=)[^&\s\"'\\]+)"
     r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
@@ -350,9 +351,15 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
             by_proj.items(), key=lambda kv: (-max((lane_at.get(i, 0.0) for i in kv[1]), default=0.0), kv[0])
         )
     ]
+    start = spend.bounds(at, zone)[0]
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
     keep = today_ids | {r.id for t in tasks for r in runs_by[t.id]}
-    runs = [run_row(state, r, names, made_by, full=False) for r in staff if r.open or r.id in keep]
+    runs = []
+    for r in (r for r in staff if r.open or r.id in keep):
+        row = run_row(state, r, names, made_by, full=False)
+        if row["status"] in ("done", "stopped") and r.id not in today_ids and (r.finished or at) < start:
+            row = {k: v for k, v in row.items() if k not in SLIM_RUN_DROPS}
+        runs.append(row)
     inc = [
         {"id": a.id, "title": pages.ask_heading(state, a, 72), "drive": homes[a.id]}
         for a in live_asks
