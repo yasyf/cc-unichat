@@ -7618,3 +7618,1097 @@ async def test_retained_answered_slot_keeps_confirmed_state_when_omitted_from_pr
     assert got["afterWindow"]["tapAfterWindow"] is False
     assert got["posts"] == [{"action": f"answer:{dec_1}", "value": "Yes"}]
     assert daemon.state[dec_1].open is False and daemon.state[dec_1].answer == "Yes"
+
+
+@pytest.mark.anyio
+async def test_omitted_confirmation_fetches_authoritative_decision_and_settles_receipt(tmp_path: Path) -> None:
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/1", {"text": "Ship fixes"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", drive, {"brief": "Work item", "needs": {"node": "work"}})
+    daemon.submit("lane.asked", MAIN, {"text": "Check first rollout", "parent": drive})
+    child_1 = f"ask-{daemon.state.seq}"
+    daemon.submit("decide", child_1, {"doc": QUESTION | {"title": "Ship first?"}})
+    dec_1 = f"dec-{daemon.state.seq}"
+    daemon.submit("lane.asked", MAIN, {"text": "Check second rollout", "parent": drive})
+    child_2 = f"ask-{daemon.state.seq}"
+    daemon.submit("decide", child_2, {"doc": QUESTION | {"title": "Ship second?"}})
+    dec_2 = f"dec-{daemon.state.seq}"
+
+    view0 = web.project(daemon.state, now, drive)
+    assert view0["drive"] == drive and ids(view0["queue"]) == [dec_1, dec_2]
+    fp0 = web.fingerprints(view0)
+
+    state1, _ = reduce.reduce(
+        daemon.state,
+        Event(daemon.state.seq + 1, now, "decision.answered", dec_1, {"answer": "Yes", "source": "web"}),
+    )
+    state1, _ = reduce.reduce(
+        state1,
+        Event(
+            state1.seq + 1,
+            now + 1,
+            "say",
+            child_1,
+            {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True},
+        ),
+    )
+    state1, _ = reduce.reduce(
+        state1,
+        Event(state1.seq + 1, now + 1, "post.published", f"post-{state1.seq}", {"ref": "web/done-1", "drawn": "h"}),
+    )
+    view1 = web.project(state1, now + 1, drive)
+    assert dec_1 not in view1["decisions"] and ids(view1["queue"]) == [dec_2]
+    fp1 = web.fingerprints(view1)
+    delta1 = web.diff_view(fp0, fp1, view1)
+    assert delta1["decisions"][dec_1] is None
+
+    state2, _ = reduce.reduce(
+        state1,
+        Event(state1.seq + 1, now, "decision.answered", dec_2, {"answer": "Yes", "source": "web"}),
+    )
+    state2, _ = reduce.reduce(
+        state2,
+        Event(
+            state2.seq + 1,
+            now + 2,
+            "say",
+            child_2,
+            {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True},
+        ),
+    )
+    state2, _ = reduce.reduce(
+        state2,
+        Event(state2.seq + 1, now + 2, "post.published", f"post-{state2.seq}", {"ref": "web/done-2", "drawn": "h"}),
+    )
+    view2 = web.project(state2, now + 2, drive)
+    assert dec_2 not in view2["decisions"] and view2["queue"] == []
+    delta2 = web.diff_view(fp1, web.fingerprints(view2), view2)
+    assert delta2["decisions"][dec_2] is None
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    script = "\n".join(
+        [
+            f"const port = {port}, ccuToken = {json.dumps(channel.token)};",
+            f"let nowMs = {int((now + 2) * 1000)};",
+            "Date.now = () => nowMs;",
+            "const timers = new Map(); let nextTimerId = 1;",
+            "const setTimeout = (cb, ms) => {",
+            "  const id = nextTimerId++; timers.set(id, { cb, at: nowMs + ms, delay: ms }); return id;",
+            "};",
+            "const clearTimeout = (id) => { timers.delete(id); };",
+            f"const drive = {json.dumps(drive)}, dec1 = {json.dumps(dec_1)}, dec2 = {json.dumps(dec_2)};",
+            f"const view0 = {json.dumps(view0, default=sorted)};",
+            f"const delta1 = {json.dumps(delta1, default=sorted)}, delta2 = {json.dumps(delta2, default=sorted)};",
+            "let view = null, moments = [], older = null, historyRange = null;",
+            "let lastHash = '#/queue', lastAnswer = null, warmed = true, rendered = '';",
+            "let focusId = null, focusIndex = 0, esMsg = null;",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const CSS = { escape: (s) => String(s) };",
+            "const lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const drafts = new Map(), receipts = new Map();",
+            "const patched = {}, fetches = [];",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
+            "const setConnection = () => {}, notify = () => {}, reviewOpenItem = () => {}, inline = (t) => esc(t);",
+            "const mergeMoments = () => [], humanizeMoments = (m) => m;",
+            "class EventSource { constructor() {} close() {}",
+            "  addEventListener(k, f) { if (k === 'message') esMsg = f; } }",
+            "let releasePending, markPending;",
+            "const gatePending = new Promise((r) => { releasePending = r; });",
+            "const pendingReached = new Promise((r) => { markPending = r; });",
+            "const rawFetch = globalThis.fetch;",
+            "globalThis.fetch = async (u, o = {}) => {",
+            "  const p = String(u);",
+            "  fetches.push(p);",
+            "  const hdrs = { ...(o.headers ?? {}), ...(p === '/act' ? { Origin: `http://127.0.0.1:${port}` } : {}) };",
+            "  const res = await rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "  if (p === '/act' && JSON.parse(o.body).action === `answer:${dec2}`) {",
+            "    markPending(); await gatePending;",
+            "  }",
+            "  return res;",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "readRoute",
+                    "projectFor",
+                    "queueMatches",
+                    "filteredQueue",
+                    "queueSlots",
+                    "focused",
+                    "formatWhen",
+                    "answeredText",
+                    "actionReceipt",
+                    "choices",
+                    "renderReceipt",
+                    "render",
+                )
+            ),
+            "const renderChrome = () => { renderReceipt(); };",
+            "const renderPage = () => { const cur = focused(); rendered = cur ? choices(cur) : ''; };",
+            fn("fetchItem", async_=True),
+            "const pendingFetches = [], rawFetchItem = fetchItem;",
+            "fetchItem = (...args) => { const p = rawFetchItem(...args); pendingFetches.push(p); return p; };",
+            fn("act", async_=True),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            "(async () => {",
+            "  connectStream(drive);",
+            "  esMsg({ data: JSON.stringify({ view: view0, history: [], more: null }) });",
+            "  const answered1 = await act(`answer:${dec1}`, 'Yes',",
+            "    { receiptId: dec1, label: 'Yes', answer: true });",
+            "  esMsg({ data: JSON.stringify({ view: delta1 }) });",
+            "  await Promise.all(pendingFetches.splice(0));",
+            "  const afterOmit1 = {",
+            "    answered: answered1,",
+            "    inDecisions: dec1 in view.decisions,",
+            "    receiptLeft: receipts.has(dec1),",
+            "    unresolved: hasUnresolved(),",
+            "    fetched: fetches.includes(`/api/item/${encodeURIComponent(dec1)}`),",
+            "    choices: rendered,",
+            "    footer: patched['#receipt'] ?? '',",
+            "    timers: [...timers.values()].map(({ at }) => at),",
+            "  };",
+            "  focusId = dec2; render();",
+            "  const pending2 = act(`answer:${dec2}`, 'Yes',",
+            "    { receiptId: dec2, label: 'Yes', answer: true });",
+            "  await pendingReached;",
+            "  esMsg({ data: JSON.stringify({ view: delta2 }) });",
+            "  releasePending();",
+            "  const answered2 = await pending2;",
+            "  await Promise.all(pendingFetches.splice(0));",
+            "  const afterOmit2 = {",
+            "    answered: answered2,",
+            "    inDecisions: dec2 in view.decisions,",
+            "    receiptLeft: receipts.has(dec2),",
+            "    unresolved: hasUnresolved(),",
+            "    fetched: fetches.includes(`/api/item/${encodeURIComponent(dec2)}`),",
+            "    slots: queueSlots().map((q) => q.id),",
+            "    choices: rendered,",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  const [tid, t] = [...timers][0] ?? [];",
+            "  if (t) { timers.delete(tid); nowMs = t.at; t.cb(); }",
+            "  const afterExpiry = {",
+            "    fired: Boolean(t),",
+            "    choices: rendered,",
+            "    footer: patched['#receipt'] ?? '',",
+            "    timersLeft: timers.size,",
+            "  };",
+            "  console.log(JSON.stringify({ afterOmit1, afterOmit2, afterExpiry }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, stderr.decode()
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(stdout.decode())
+    pattern = r'<button class="([^"]*)" data-answer="[^"]*" data-value="([^"]*)"([^>]*)>'
+    o1 = got["afterOmit1"]
+    assert o1["answered"] is True and o1["inDecisions"] is False
+    assert o1["receiptLeft"] is False and o1["unresolved"] is False and o1["fetched"] is True
+    assert '<p class="answered">' in o1["choices"] and "✓ Saved" not in o1["choices"]
+    assert f'data-undo="{dec_1}"' in o1["choices"]
+    assert f'data-undo="{dec_1}"' in o1["footer"] and "✓ Saved" not in o1["footer"]
+    assert o1["timers"] == [int((now + 600) * 1000)]
+
+    o2 = got["afterOmit2"]
+    assert o2["answered"] is True and o2["inDecisions"] is False
+    assert o2["receiptLeft"] is False and o2["unresolved"] is False and o2["fetched"] is True
+    assert o2["slots"] == [dec_1, dec_2]
+    assert '<p class="answered">' in o2["choices"] and "✓ Saved" not in o2["choices"]
+    assert f'data-undo="{dec_2}"' in o2["choices"] and f'data-undo="{dec_2}"' in o2["footer"]
+
+    exp = got["afterExpiry"]
+    assert exp["fired"] is True and exp["timersLeft"] == 0 and exp["footer"] == ""
+    assert f'data-undo="{dec_2}"' not in exp["choices"]
+    btns = re.findall(pattern, exp["choices"])
+    assert [(val, "chosen" in cls.split(), " disabled" in attrs) for cls, val, attrs in btns] == [
+        ("Yes", True, True),
+        ("No", False, True),
+    ]
+
+
+@pytest.mark.anyio
+async def test_cached_undo_expires_on_schedule_without_user_interaction(tmp_path: Path) -> None:
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/1", {"text": "Ship fixes"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", drive, {"brief": "Work item", "needs": {"node": "work"}})
+    daemon.submit("lane.asked", MAIN, {"text": "Check rollout", "parent": drive})
+    child = f"ask-{daemon.state.seq}"
+    daemon.submit("decide", child, {"doc": QUESTION | {"title": "Ship now?"}})
+    dec_1 = f"dec-{daemon.state.seq}"
+
+    view0 = web.project(daemon.state, now, drive)
+    fp0 = web.fingerprints(view0)
+    state1, _ = reduce.reduce(
+        daemon.state,
+        Event(daemon.state.seq + 1, now + 1, "decision.answered", dec_1, {"answer": "Yes", "source": "web"}),
+    )
+    view1 = web.project(state1, now + 1, drive)
+    delta1 = web.diff_view(fp0, web.fingerprints(view1), view1)
+    state2, _ = reduce.reduce(
+        state1,
+        Event(
+            state1.seq + 1,
+            now + 2,
+            "say",
+            child,
+            {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True},
+        ),
+    )
+    state2, _ = reduce.reduce(
+        state2,
+        Event(state2.seq + 1, now + 2, "post.published", f"post-{state2.seq}", {"ref": "web/done", "drawn": "h"}),
+    )
+    view2 = web.project(state2, now + 2, drive)
+    assert dec_1 not in view2["decisions"] and view2["queue"] == []
+    assert web.project(state2, now + 602, drive) == view2
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    script = "\n".join(
+        [
+            f"const port = {port}, ccuToken = {json.dumps(channel.token)};",
+            f"let nowMs = {int((now + 2) * 1000)};",
+            "Date.now = () => nowMs;",
+            "const timers = new Map(); let nextTimerId = 1;",
+            "const setTimeout = (cb, ms) => {",
+            "  const id = nextTimerId++; timers.set(id, { cb, at: nowMs + ms, delay: ms }); return id;",
+            "};",
+            "const clearTimeout = (id) => { timers.delete(id); };",
+            f"const drive = {json.dumps(drive)}, dec1 = {json.dumps(dec_1)};",
+            f"const view0 = {json.dumps(view0, default=sorted)}, view2 = {json.dumps(view2, default=sorted)};",
+            f"const delta1 = {json.dumps(delta1, default=sorted)};",
+            "let view = null, moments = [], older = null, historyRange = null;",
+            "let lastHash = '#/queue', lastAnswer = null, warmed = true, renders = 0, rendered = '';",
+            "let focusId = null, focusIndex = 0, esMsg = null;",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const CSS = { escape: (s) => String(s) };",
+            "const lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const drafts = new Map(), receipts = new Map();",
+            "const patched = {};",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
+            "const setConnection = () => {}, notify = () => {}, reviewOpenItem = () => {}, inline = (t) => esc(t);",
+            "const mergeMoments = () => [], humanizeMoments = (m) => m;",
+            "class EventSource { constructor() {} close() {}",
+            "  addEventListener(k, f) { if (k === 'message') esMsg = f; } }",
+            "const rawFetch = globalThis.fetch;",
+            "globalThis.fetch = async (u, o = {}) => {",
+            "  const p = String(u);",
+            "  const hdrs = { ...(o.headers ?? {}), ...(p === '/act' ? { Origin: `http://127.0.0.1:${port}` } : {}) };",
+            "  return rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "readRoute",
+                    "projectFor",
+                    "queueMatches",
+                    "filteredQueue",
+                    "queueSlots",
+                    "focused",
+                    "formatWhen",
+                    "answeredText",
+                    "actionReceipt",
+                    "choices",
+                    "renderReceipt",
+                    "render",
+                )
+            ),
+            "const renderChrome = () => { renders += 1; renderReceipt(); };",
+            "const renderPage = () => { const cur = focused(); rendered = cur ? choices(cur) : ''; };",
+            fn("fetchItem", async_=True),
+            fn("act", async_=True),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            "(async () => {",
+            "  connectStream(drive);",
+            "  esMsg({ data: JSON.stringify({ view: view0, history: [], more: null }) });",
+            "  await act(`answer:${dec1}`, 'Yes', { receiptId: dec1, label: 'Yes', answer: true });",
+            "  esMsg({ data: JSON.stringify({ view: delta1 }) });",
+            "  esMsg({ data: JSON.stringify({ view: view2, history: [], more: null }) });",
+            "  const before = {",
+            "    inDecisions: dec1 in view.decisions,",
+            "    renders,",
+            "    choices: rendered,",
+            "    footer: patched['#receipt'] ?? '',",
+            "    timers: [...timers.values()].map(({ at, delay }) => ({ at, delay })),",
+            "  };",
+            "  let fired = false;",
+            "  if (timers.size === 1) {",
+            "    const [tid, t] = [...timers][0];",
+            "    timers.delete(tid);",
+            "    nowMs = t.at;",
+            "    t.cb();",
+            "    fired = true;",
+            "  }",
+            "  const after = {",
+            "    fired,",
+            "    renders,",
+            "    choices: rendered,",
+            "    footer: patched['#receipt'] ?? '',",
+            "    timersLeft: timers.size,",
+            "    slotKept: answeredSlots.has(dec1),",
+            "    focusId,",
+            "  };",
+            "  console.log(JSON.stringify({ before, after }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, stderr.decode()
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(stdout.decode())
+    before, after = got["before"], got["after"]
+    assert before["inDecisions"] is False
+    assert f'data-undo="{dec_1}"' in before["choices"] and f'data-undo="{dec_1}"' in before["footer"]
+    assert before["timers"] == [{"at": int((now + 601) * 1000), "delay": 599_000}]
+    assert after["fired"] is True and after["renders"] == before["renders"] + 1
+    assert after["timersLeft"] == 0 and after["slotKept"] is True and after["focusId"] == dec_1
+    assert f'data-undo="{dec_1}"' not in after["choices"] and after["footer"] == ""
+    pattern = r'<button class="([^"]*)" data-answer="[^"]*" data-value="([^"]*)"([^>]*)>'
+    btns = re.findall(pattern, after["choices"])
+    assert [(val, "chosen" in cls.split(), " disabled" in attrs) for cls, val, attrs in btns] == [
+        ("Yes", True, True),
+        ("No", False, True),
+    ]
+
+
+@pytest.mark.anyio
+async def test_expired_unfocused_answered_slot_releases_slot_and_cache(tmp_path: Path) -> None:
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/1", {"text": "Ship fixes"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", drive, {"brief": "Work item", "needs": {"node": "work"}})
+    daemon.submit("lane.asked", MAIN, {"text": "Check first rollout", "parent": drive})
+    child_1 = f"ask-{daemon.state.seq}"
+    daemon.submit("decide", child_1, {"doc": QUESTION | {"title": "First call?"}})
+    dec_1 = f"dec-{daemon.state.seq}"
+    daemon.submit("lane.asked", MAIN, {"text": "Check second rollout", "parent": drive})
+    child_2 = f"ask-{daemon.state.seq}"
+    daemon.submit("decide", child_2, {"doc": QUESTION | {"title": "Second call?"}})
+    dec_2 = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", drive, {"doc": QUESTION | {"title": "Third call?"}})
+    dec_3 = f"dec-{daemon.state.seq}"
+
+    view0 = web.project(daemon.state, now, drive)
+    assert view0["drive"] == drive and ids(view0["queue"]) == [dec_1, dec_2, dec_3]
+    fp0 = web.fingerprints(view0)
+
+    state1, _ = reduce.reduce(
+        daemon.state,
+        Event(daemon.state.seq + 1, now + 1, "decision.answered", dec_1, {"answer": "Yes", "source": "web"}),
+    )
+    view1 = web.project(state1, now + 1, drive)
+    fp1 = web.fingerprints(view1)
+    delta1 = web.diff_view(fp0, fp1, view1)
+
+    state2, _ = reduce.reduce(
+        state1,
+        Event(state1.seq + 1, now + 11, "decision.answered", dec_2, {"answer": "Yes", "source": "web"}),
+    )
+    view2 = web.project(state2, now + 11, drive)
+    delta2 = web.diff_view(fp1, web.fingerprints(view2), view2)
+
+    state3 = state2
+    for idx, child in enumerate((child_1, child_2), start=1):
+        state3, _ = reduce.reduce(
+            state3,
+            Event(
+                state3.seq + 1,
+                now + 12,
+                "say",
+                child,
+                {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True},
+            ),
+        )
+        state3, _ = reduce.reduce(
+            state3,
+            Event(
+                state3.seq + 1,
+                now + 12,
+                "post.published",
+                f"post-{state3.seq}",
+                {"ref": f"web/done-{idx}", "drawn": "h"},
+            ),
+        )
+    view3 = web.project(state3, now + 12, drive)
+    assert dec_1 not in view3["decisions"] and dec_2 not in view3["decisions"]
+    assert ids(view3["queue"]) == [dec_3]
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    script = "\n".join(
+        [
+            f"const port = {port}, ccuToken = {json.dumps(channel.token)};",
+            f"let nowMs = {int((now + 12) * 1000)};",
+            "Date.now = () => nowMs;",
+            "const timers = new Map(); let nextTimerId = 1;",
+            "const setTimeout = (cb, ms) => {",
+            "  const id = nextTimerId++; timers.set(id, { cb, at: nowMs + ms, delay: ms }); return id;",
+            "};",
+            "const clearTimeout = (id) => { timers.delete(id); };",
+            f"const drive = {json.dumps(drive)};",
+            f"const dec1 = {json.dumps(dec_1)}, dec2 = {json.dumps(dec_2)}, dec3 = {json.dumps(dec_3)};",
+            f"const view0 = {json.dumps(view0, default=sorted)}, view3 = {json.dumps(view3, default=sorted)};",
+            f"const delta1 = {json.dumps(delta1, default=sorted)}, delta2 = {json.dumps(delta2, default=sorted)};",
+            "let view = null, moments = [], older = null, historyRange = null;",
+            "let lastHash = '#/queue', lastAnswer = null, warmed = true, rendered = '';",
+            "let focusId = null, focusIndex = 0, esMsg = null;",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const CSS = { escape: (s) => String(s) };",
+            "const lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const drafts = new Map(), receipts = new Map();",
+            "const patched = {};",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
+            "const setConnection = () => {}, notify = () => {}, reviewOpenItem = () => {}, inline = (t) => esc(t);",
+            "const mergeMoments = () => [], humanizeMoments = (m) => m;",
+            "class EventSource { constructor() {} close() {}",
+            "  addEventListener(k, f) { if (k === 'message') esMsg = f; } }",
+            "const rawFetch = globalThis.fetch;",
+            "globalThis.fetch = async (u, o = {}) => {",
+            "  const p = String(u);",
+            "  const hdrs = { ...(o.headers ?? {}), ...(p === '/act' ? { Origin: `http://127.0.0.1:${port}` } : {}) };",
+            "  return rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "readRoute",
+                    "projectFor",
+                    "queueMatches",
+                    "filteredQueue",
+                    "queueSlots",
+                    "focused",
+                    "formatWhen",
+                    "answeredText",
+                    "actionReceipt",
+                    "choices",
+                    "renderReceipt",
+                    "render",
+                )
+            ),
+            "const renderChrome = () => { renderReceipt(); };",
+            "const renderPage = () => { const cur = focused(); rendered = cur ? choices(cur) : ''; };",
+            fn("fetchItem", async_=True),
+            fn("act", async_=True),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            "const fireNext = () => {",
+            "  if (timers.size !== 1) return false;",
+            "  const [tid, t] = [...timers][0];",
+            "  timers.delete(tid);",
+            "  nowMs = t.at;",
+            "  t.cb();",
+            "  return true;",
+            "};",
+            "(async () => {",
+            "  connectStream(drive);",
+            "  esMsg({ data: JSON.stringify({ view: view0, history: [], more: null }) });",
+            "  await act(`answer:${dec1}`, 'Yes', { receiptId: dec1, label: 'Yes', answer: true });",
+            "  esMsg({ data: JSON.stringify({ view: delta1 }) });",
+            "  focusId = dec2; render();",
+            "  await act(`answer:${dec2}`, 'Yes', { receiptId: dec2, label: 'Yes', answer: true });",
+            "  esMsg({ data: JSON.stringify({ view: delta2 }) });",
+            "  esMsg({ data: JSON.stringify({ view: view3, history: [], more: null }) });",
+            "  const bothActive = {",
+            "    slots: queueSlots().map((q) => q.id),",
+            "    focusId,",
+            "    has1: answeredSlots.has(dec1), cached1: fetchedItems.has(dec1),",
+            "    has2: answeredSlots.has(dec2), cached2: fetchedItems.has(dec2),",
+            "    nextAt: timers.size === 1 ? [...timers.values()][0].at : null,",
+            "  };",
+            "  const fired1 = fireNext();",
+            "  const afterFirstExpiry = {",
+            "    fired: fired1,",
+            "    slots: queueSlots().map((q) => q.id),",
+            "    focusId,",
+            "    has1: answeredSlots.has(dec1), cached1: fetchedItems.has(dec1),",
+            "    has2: answeredSlots.has(dec2), cached2: fetchedItems.has(dec2),",
+            "    dec2HasUndo: rendered.includes(`data-undo=\"${dec2}\"`),",
+            "    nextAt: timers.size === 1 ? [...timers.values()][0].at : null,",
+            "  };",
+            "  const fired2 = fireNext();",
+            "  const afterSecondExpiry = {",
+            "    fired: fired2,",
+            "    slots: queueSlots().map((q) => q.id),",
+            "    focusId,",
+            "    has2: answeredSlots.has(dec2), cached2: fetchedItems.has(dec2),",
+            "    dec2HasUndo: rendered.includes(`data-undo=\"${dec2}\"`),",
+            "    footer: patched['#receipt'] ?? '',",
+            "    timersLeft: timers.size,",
+            "  };",
+            "  focusId = dec3; render();",
+            "  const afterMoveFocus = {",
+            "    slots: queueSlots().map((q) => q.id),",
+            "    focusId,",
+            "    has2: answeredSlots.has(dec2), cached2: fetchedItems.has(dec2),",
+            "  };",
+            "  console.log(JSON.stringify({ bothActive, afterFirstExpiry, afterSecondExpiry, afterMoveFocus }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, stderr.decode()
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(stdout.decode())
+    assert got["bothActive"] == {
+        "slots": [dec_1, dec_2, dec_3],
+        "focusId": dec_2,
+        "has1": True,
+        "cached1": True,
+        "has2": True,
+        "cached2": True,
+        "nextAt": int((now + 601) * 1000),
+    }
+    assert got["afterFirstExpiry"] == {
+        "fired": True,
+        "slots": [dec_3, dec_2],
+        "focusId": dec_2,
+        "has1": False,
+        "cached1": False,
+        "has2": True,
+        "cached2": True,
+        "dec2HasUndo": True,
+        "nextAt": int((now + 611) * 1000),
+    }
+    assert got["afterSecondExpiry"] == {
+        "fired": True,
+        "slots": [dec_3, dec_2],
+        "focusId": dec_2,
+        "has2": True,
+        "cached2": True,
+        "dec2HasUndo": False,
+        "footer": "",
+        "timersLeft": 0,
+    }
+    assert got["afterMoveFocus"] == {
+        "slots": [dec_3],
+        "focusId": dec_3,
+        "has2": False,
+        "cached2": False,
+    }
+
+
+@pytest.mark.anyio
+async def test_uncertain_answer_stays_uncertain_when_recovery_fetch_returns_open_decision(tmp_path: Path) -> None:
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/1", {"text": "First drive"})
+    drive_1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive_1, {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", drive_1, {"brief": "Work one", "needs": {"node": "work"}})
+    daemon.submit("decide", drive_1, {"doc": QUESTION | {"title": "Ship now?"}})
+    dec_1 = f"dec-{daemon.state.seq}"
+    daemon.submit("owner.said", "web/2", {"text": "Second drive"})
+    drive_2 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive_2, {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", drive_2, {"brief": "Work two", "needs": {"node": "work"}})
+
+    view1 = web.project(daemon.state, now, drive_1)
+    view2 = web.project(daemon.state, now, drive_2)
+    assert view1["drive"] == drive_1 and dec_1 in view1["decisions"] and ids(view1["queue"]) == [dec_1]
+    assert view2["drive"] == drive_2 and dec_1 not in view2["decisions"] and view2["queue"] == []
+    assert web.item_row(daemon.state, dec_1, now)["kind"] == "decision"
+    assert "kind" not in view1["decisions"][dec_1]
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    script = "\n".join(
+        [
+            f"const port = {port}, ccuToken = {json.dumps(channel.token)};",
+            f"Date.now = () => {int((now + 2) * 1000)};",
+            f"const drive1 = {json.dumps(drive_1)}, drive2 = {json.dumps(drive_2)}, dec1 = {json.dumps(dec_1)};",
+            f"const view1 = {json.dumps(view1, default=sorted)}, view2 = {json.dumps(view2, default=sorted)};",
+            "let view = null, moments = [], older = null, historyRange = null;",
+            "let lastHash = '#/queue', lastAnswer = null, warmed = true;",
+            "let focusId = null, focusIndex = 0, esMsg = null;",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const CSS = { escape: (s) => String(s) };",
+            "const lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const drafts = new Map(), receipts = new Map();",
+            "const patched = {};",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
+            "const setConnection = () => {}, notify = () => {}, reviewOpenItem = () => {}, inline = (t) => esc(t);",
+            "const mergeMoments = () => [], humanizeMoments = (m) => m;",
+            "class EventSource { constructor() {} close() {}",
+            "  addEventListener(k, f) { if (k === 'message') esMsg = f; } }",
+            "let releaseDrop, markDrop, gateItem = null, releaseItem = null;",
+            "const gateDrop = new Promise((r) => { releaseDrop = r; });",
+            "const dropReached = new Promise((r) => { markDrop = r; });",
+            "let itemFetches = 0;",
+            "const rawFetch = globalThis.fetch;",
+            "globalThis.fetch = async (u, o = {}) => {",
+            "  const p = String(u);",
+            "  const hdrs = { ...(o.headers ?? {}), ...(p === '/act' ? { Origin: `http://127.0.0.1:${port}` } : {}) };",
+            "  if (p === '/act') {",
+            "    markDrop();",
+            "    await gateDrop;",
+            "    throw new TypeError('Failed to fetch');",
+            "  }",
+            "  if (p === `/api/item/${encodeURIComponent(dec1)}`) {",
+            "    itemFetches += 1;",
+            "    if (gateItem) await gateItem;",
+            "  }",
+            "  return rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "readRoute",
+                    "projectFor",
+                    "queueMatches",
+                    "filteredQueue",
+                    "queueSlots",
+                    "focused",
+                    "formatWhen",
+                    "answeredText",
+                    "actionReceipt",
+                    "choices",
+                    "renderReceipt",
+                    "render",
+                )
+            ),
+            "const renderChrome = () => { renderReceipt(); };",
+            "const renderPage = () => { focused(); };",
+            fn("fetchItem", async_=True),
+            "const pendingFetches = [], rawFetchItem = fetchItem;",
+            "fetchItem = (...args) => { const p = rawFetchItem(...args); pendingFetches.push(p); return p; };",
+            fn("act", async_=True),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            "renderLoading = () => {};",
+            "(async () => {",
+            "  const decItem = { id: dec1, kind: 'decision', options: ['Yes', 'No'] };",
+            "  connectStream(drive1);",
+            "  esMsg({ data: JSON.stringify({ view: view1, history: [], more: null }) });",
+            "  const pending = act(`answer:${dec1}`, 'Yes', { receiptId: dec1, label: 'Yes', answer: true });",
+            "  await dropReached;",
+            "  connectStream(drive2);",
+            "  esMsg({ data: JSON.stringify({ view: view2, history: [], more: null }) });",
+            "  releaseDrop();",
+            "  const ok = await pending;",
+            "  await Promise.all(pendingFetches.splice(0));",
+            "  const afterOpenFetch = {",
+            "    ok,",
+            "    itemFetches,",
+            "    fetchedKind: fetchedItems.get(dec1)?.kind ?? null,",
+            "    fetchedOpen: fetchedItems.get(dec1)?.open ?? null,",
+            "    receiptLeft: receipts.has(dec1),",
+            "    uncertain: receipts.get(dec1)?.uncertain ?? '',",
+            "    unresolved: hasUnresolved(),",
+            "    receipt: actionReceipt(dec1),",
+            "    choices: choices(decItem),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  gateItem = new Promise((r) => { releaseItem = r; });",
+            "  esMsg({ data: JSON.stringify({ view: view2, history: [], more: null }) });",
+            "  connectStream(drive1);",
+            "  releaseItem(); gateItem = null;",
+            "  await Promise.all(pendingFetches.splice(0));",
+            "  const afterStaleSwitch = {",
+            "    receiptLeft: receipts.has(dec1),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  esMsg({ data: JSON.stringify({ view: view1, history: [], more: null }) });",
+            "  const backOnDrive1 = {",
+            "    receiptLeft: receipts.has(dec1),",
+            "    receipt: actionReceipt(dec1),",
+            "    choices: choices(decItem),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  const res = await rawFetch(`http://127.0.0.1:${port}/act`, {",
+            "    method: 'POST',",
+            "    headers: { 'X-Ccu-Token': ccuToken, Origin: `http://127.0.0.1:${port}` },",
+            "    body: JSON.stringify({ action: `answer:${dec1}`, value: 'Yes' }),",
+            "  });",
+            "  if (res.status !== 200) throw new Error(`expected 200, got ${res.status}`);",
+            "  connectStream(drive2);",
+            "  esMsg({ data: JSON.stringify({ view: view2, history: [], more: null }) });",
+            "  await Promise.all(pendingFetches.splice(0));",
+            "  const afterRealAnswer = {",
+            "    receiptLeft: receipts.has(dec1),",
+            "    unresolved: hasUnresolved(),",
+            "    decisionOpen: decisionOf(dec1)?.open ?? null,",
+            "    decisionAnswer: decisionOf(dec1)?.answer ?? null,",
+            "    receipt: actionReceipt(dec1),",
+            "    choices: choices(decItem),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  console.log(JSON.stringify({",
+            "    afterOpenFetch, afterStaleSwitch, backOnDrive1, afterRealAnswer,",
+            "  }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, stderr.decode()
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(stdout.decode())
+    pattern = r'<button class="([^"]*)" data-answer="[^"]*" data-value="([^"]*)"([^>]*)>'
+    open_fetch = got["afterOpenFetch"]
+    assert open_fetch["ok"] is False
+    assert open_fetch["itemFetches"] == 1
+    assert open_fetch["fetchedKind"] == "decision" and open_fetch["fetchedOpen"] is True
+    assert open_fetch["receiptLeft"] is True and open_fetch["unresolved"] is True
+    assert "Connection dropped before confirmation" in open_fetch["uncertain"]
+    assert "Connection dropped before confirmation" in open_fetch["receipt"]
+    assert "Connection dropped before confirmation" in open_fetch["footer"]
+    for text in (open_fetch["receipt"], open_fetch["footer"]):
+        assert "Saved" not in text and "✓ Sent" not in text and ">Yes<" not in text and "data-undo=" not in text
+    open_btns = re.findall(pattern, open_fetch["choices"])
+    assert [(val, "chosen" in cls.split(), " disabled" in attrs) for cls, val, attrs in open_btns] == [
+        ("Yes", False, True),
+        ("No", False, True),
+    ]
+
+    assert got["afterStaleSwitch"]["receiptLeft"] is True
+    assert "Connection dropped before confirmation" in got["afterStaleSwitch"]["footer"]
+
+    back = got["backOnDrive1"]
+    assert back["receiptLeft"] is True
+    assert "Connection dropped before confirmation" in back["receipt"]
+    assert "Connection dropped before confirmation" in back["footer"]
+    back_btns = re.findall(pattern, back["choices"])
+    assert [(val, "chosen" in cls.split(), " disabled" in attrs) for cls, val, attrs in back_btns] == [
+        ("Yes", False, True),
+        ("No", False, True),
+    ]
+
+    settled = got["afterRealAnswer"]
+    assert settled["receiptLeft"] is False and settled["unresolved"] is False
+    assert settled["decisionOpen"] is False and settled["decisionAnswer"] == "Yes"
+    assert "Connection dropped" not in settled["receipt"]
+    assert '<p class="answered">' in settled["choices"] and f'data-undo="{dec_1}"' in settled["choices"]
+    assert f'data-undo="{dec_1}"' in settled["footer"]
+    settled_btns = re.findall(pattern, settled["choices"])
+    assert [(val, "chosen" in cls.split(), " disabled" in attrs) for cls, val, attrs in settled_btns] == [
+        ("Yes", True, True),
+        ("No", False, True),
+    ]
+    assert daemon.state[dec_1].open is False and daemon.state[dec_1].answer == "Yes"
+
+
+@pytest.mark.anyio
+async def test_optimistic_undo_with_dropped_response_reconciles_against_confirmed_answer(tmp_path: Path) -> None:
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/1", {"text": "First drive"})
+    drive_1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive_1, {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", drive_1, {"brief": "Work one", "needs": {"node": "work"}})
+    daemon.submit("decide", drive_1, {"doc": QUESTION | {"title": "Ship now?"}})
+    dec_1 = f"dec-{daemon.state.seq}"
+    daemon.submit("owner.said", "web/2", {"text": "Second drive"})
+    drive_2 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive_2, {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", drive_2, {"brief": "Work two", "needs": {"node": "work"}})
+
+    view1 = web.project(daemon.state, now, drive_1)
+    view2 = web.project(daemon.state, now, drive_2)
+    assert view1["drive"] == drive_1 and dec_1 in view1["decisions"]
+    assert view2["drive"] == drive_2 and dec_1 not in view2["decisions"]
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    script = "\n".join(
+        [
+            f"const port = {port}, ccuToken = {json.dumps(channel.token)};",
+            f"Date.now = () => {int((now + 2) * 1000)};",
+            f"const drive1 = {json.dumps(drive_1)}, drive2 = {json.dumps(drive_2)}, dec1 = {json.dumps(dec_1)};",
+            f"const view1 = {json.dumps(view1, default=sorted)}, view2 = {json.dumps(view2, default=sorted)};",
+            "let view = null, moments = [], older = null, historyRange = null;",
+            "let lastHash = '#/queue', lastAnswer = null, warmed = true;",
+            "let focusId = null, focusIndex = 0, esMsg = null;",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const CSS = { escape: (s) => String(s) };",
+            "const lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const drafts = new Map(), receipts = new Map();",
+            "const patched = {};",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
+            "const setConnection = () => {}, notify = () => {}, reviewOpenItem = () => {}, inline = (t) => esc(t);",
+            "const mergeMoments = () => [], humanizeMoments = (m) => m;",
+            "class EventSource { constructor() {} close() {}",
+            "  addEventListener(k, f) { if (k === 'message') esMsg = f; } }",
+            "let undoMode = 'succeed-then-drop', releaseDrop, markDrop, gateItem = null, releaseItem = null;",
+            "const gateDrop = new Promise((r) => { releaseDrop = r; });",
+            "const dropReached = new Promise((r) => { markDrop = r; });",
+            "const rawFetch = globalThis.fetch;",
+            "globalThis.fetch = async (u, o = {}) => {",
+            "  const p = String(u);",
+            "  const hdrs = { ...(o.headers ?? {}), ...(p === '/act' ? { Origin: `http://127.0.0.1:${port}` } : {}) };",
+            "  if (p === '/act' && JSON.parse(o.body).action === `undo:${dec1}`) {",
+            "    if (undoMode === 'succeed-then-drop') {",
+            "      const res = await rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "      if (res.status !== 200) throw new Error(`expected 200, got ${res.status}`);",
+            "      markDrop();",
+            "      await gateDrop;",
+            "      throw new TypeError('Failed to fetch');",
+            "    }",
+            "    if (undoMode === 'drop-before-server') throw new TypeError('Failed to fetch');",
+            "  }",
+            "  if (p === `/api/item/${encodeURIComponent(dec1)}` && gateItem) await gateItem;",
+            "  return rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "readRoute",
+                    "projectFor",
+                    "queueMatches",
+                    "filteredQueue",
+                    "queueSlots",
+                    "focused",
+                    "formatWhen",
+                    "answeredText",
+                    "actionReceipt",
+                    "choices",
+                    "renderReceipt",
+                    "render",
+                )
+            ),
+            "const renderChrome = () => { renderReceipt(); };",
+            "const renderPage = () => { focused(); };",
+            fn("fetchItem", async_=True),
+            "const pendingFetches = [], rawFetchItem = fetchItem;",
+            "fetchItem = (...args) => { const p = rawFetchItem(...args); pendingFetches.push(p); return p; };",
+            fn("act", async_=True),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            "renderLoading = () => {};",
+            "(async () => {",
+            "  const decItem = { id: dec1, kind: 'decision', options: ['Yes', 'No'] };",
+            "  connectStream(drive1);",
+            "  esMsg({ data: JSON.stringify({ view: view1, history: [], more: null }) });",
+            "  const answered1 = await act(`answer:${dec1}`, 'Yes', { receiptId: dec1, label: 'Yes', answer: true });",
+            "  const pendingUndo = act(`undo:${dec1}`, '', { receiptId: dec1, label: 'Undo', undo: true });",
+            "  await dropReached;",
+            "  connectStream(drive2);",
+            "  esMsg({ data: JSON.stringify({ view: view2, history: [], more: null }) });",
+            "  releaseDrop();",
+            "  const undo1Ok = await pendingUndo;",
+            "  await Promise.all(pendingFetches.splice(0));",
+            "  const afterSwitchUndo = {",
+            "    answered1,",
+            "    undo1Ok,",
+            "    receiptLeft: receipts.has(dec1),",
+            "    unresolved: hasUnresolved(),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  connectStream(drive1);",
+            "  esMsg({ data: JSON.stringify({ view: view1, history: [], more: null }) });",
+            "  const backOnDrive1 = {",
+            "    receiptLeft: receipts.has(dec1),",
+            "    receipt: actionReceipt(dec1),",
+            "    choices: choices(decItem),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  const answered2 = await act(`answer:${dec1}`, 'No', { receiptId: dec1, label: 'No', answer: true });",
+            "  undoMode = 'drop-before-server';",
+            "  gateItem = new Promise((r) => { releaseItem = r; });",
+            "  const undo2Ok = await act(`undo:${dec1}`, '', { receiptId: dec1, label: 'Undo', undo: true });",
+            "  esMsg({ data: JSON.stringify({ view: {} }) });",
+            "  const duringFailedUndo = {",
+            "    answered2,",
+            "    undo2Ok,",
+            "    receiptLeft: receipts.has(dec1),",
+            "    unresolved: hasUnresolved(),",
+            "    receipt: actionReceipt(dec1),",
+            "    choices: choices(decItem),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  releaseItem(); gateItem = null;",
+            "  await Promise.all(pendingFetches.splice(0));",
+            "  const afterClosedFetch = {",
+            "    receiptLeft: receipts.has(dec1),",
+            "    unresolved: hasUnresolved(),",
+            "    receipt: actionReceipt(dec1),",
+            "    choices: choices(decItem),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  const res = await rawFetch(`http://127.0.0.1:${port}/act`, {",
+            "    method: 'POST',",
+            "    headers: { 'X-Ccu-Token': ccuToken, Origin: `http://127.0.0.1:${port}` },",
+            "    body: JSON.stringify({ action: `undo:${dec1}`, value: '' }),",
+            "  });",
+            "  if (res.status !== 200) throw new Error(`expected 200, got ${res.status}`);",
+            "  esMsg({ data: JSON.stringify({ view: {} }) });",
+            "  await Promise.all(pendingFetches.splice(0));",
+            "  const afterCoalescedStay = {",
+            "    receiptLeft: receipts.has(dec1),",
+            "    unresolved: hasUnresolved(),",
+            "    receipt: actionReceipt(dec1),",
+            "    choices: choices(decItem),",
+            "    footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  console.log(JSON.stringify({",
+            "    afterSwitchUndo, backOnDrive1, duringFailedUndo, afterClosedFetch, afterCoalescedStay,",
+            "  }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, stderr.decode()
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(stdout.decode())
+    pattern = r'<button class="([^"]*)" data-answer="[^"]*" data-value="([^"]*)"([^>]*)>'
+    open_btns = [("Yes", False, False), ("No", False, False)]
+    disabled_btns = [("Yes", False, True), ("No", False, True)]
+
+    def btns(html_text: str) -> list[tuple[str, bool, bool]]:
+        return [
+            (val, "chosen" in cls.split(), " disabled" in attrs)
+            for cls, val, attrs in re.findall(pattern, html_text)
+        ]
+
+    switched = got["afterSwitchUndo"]
+    assert switched == {"answered1": True, "undo1Ok": False, "receiptLeft": False, "unresolved": False, "footer": ""}
+
+    back = got["backOnDrive1"]
+    assert back["receiptLeft"] is False and back["footer"] == ""
+    assert "Connection dropped" not in back["receipt"]
+    assert '<p class="answered">' not in back["choices"] and "data-undo=" not in back["choices"]
+    assert btns(back["choices"]) == open_btns
+
+    during = got["duringFailedUndo"]
+    assert during["answered2"] is True and during["undo2Ok"] is False
+    assert during["receiptLeft"] is True and during["unresolved"] is True
+    assert "Connection dropped before confirmation" in during["receipt"]
+    assert "Connection dropped before confirmation" in during["footer"]
+    assert btns(during["choices"]) == disabled_btns
+
+    closed = got["afterClosedFetch"]
+    assert closed["receiptLeft"] is True and closed["unresolved"] is True
+    assert "Connection dropped before confirmation" in closed["receipt"]
+    assert "Connection dropped before confirmation" in closed["footer"]
+    assert btns(closed["choices"]) == disabled_btns
+
+    coalesced = got["afterCoalescedStay"]
+    assert coalesced["receiptLeft"] is False and coalesced["unresolved"] is False and coalesced["footer"] == ""
+    assert "Connection dropped" not in coalesced["receipt"]
+    assert btns(coalesced["choices"]) == open_btns
+    assert daemon.state[dec_1].open is True and daemon.state[dec_1].answer is None
