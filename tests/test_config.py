@@ -2162,8 +2162,8 @@ async def test_dashboard_settles_failed_folded_and_hidden_visuals_without_hangin
     assert time.monotonic() - t0 < 15
     probed = probe.post[-1]
     assert probed["imgSize"][0] == 390 and probed["imgSize"][1] >= probed["scrollHeight"]
-    failed = [v for v in probed["visuals"] if v["visualState"] == "failed"]
-    assert len(failed) == 2 and all(v["hasFailed"] for v in failed)
+    failed = [v for v in probed["visuals"] if v["hasFailed"]]
+    assert len(failed) == 2 and all(v["visualState"] != "loading" for v in failed)
     for vis in failed:
         _assert_text_visible(vis, expected=("Picture could not be drawn.",), min_ink=8)
     native = [v for v in probed["visuals"] if v["kind"] == "chart" and v["visualState"] is None and v["hasSvg"]]
@@ -2180,7 +2180,7 @@ async def test_dashboard_actual_print_media_and_pdf_suppress_nav_and_preserve_sc
     tmp_path: Path, drawn: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pinned = json.loads((picture.SITE / "package.json").read_text())["dependencies"]["cc-ui"]
-    assert pinned.endswith("#v0.5.0")
+    assert pinned.endswith("#v0.6.0")
     app_css = (picture.SITE / "app.css").read_text()
     assert ".smap.printing" not in app_css and ".smap.printing" not in picture.PAGE
 

@@ -6674,7 +6674,10 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
             "const ccLoadSteps = () => {};",
             "const optionReason = (_el, card) => card;",
             "const document = { createElement: () => ({ content: '', set innerHTML(v) { this.content = v; } }) };",
-            "const reconcile = (parent, content) => { parent.childrenHtml = content; };",
+            (
+                "const reconcile = (parent, content) => {"
+                " parent.childrenHtml = content; parent.childNodes = content ? [content] : []; };"
+            ),
             "const renderDocs = (host) => { host.synced = Boolean(host.childrenHtml); };",
             helpers,
             lookups,
@@ -6730,7 +6733,10 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
             "const singleDiag = parsePrBody('## Flow\\n```mermaid\\nflowchart LR\\n  A --> B\\n```');",
             "const pageEl = { _wired: false, shadowRoot: null, hasAttribute: () => false, addEventListener: () => {} };",
             "wireCcPage(pageEl);",
-            "const cardHost = { childrenHtml: '', synced: false, replaceChildren() { this.childrenHtml = ''; } };",
+            (
+                "const cardHost = { childrenHtml: '', childNodes: [], synced: false,"
+                " replaceChildren() { this.childrenHtml = ''; this.childNodes = []; } };"
+            ),
             "pageEl.cardRenderer(hostedCard, cardHost);",
             "cardHost.replaceChildren();",
             "cardHost.synced = false;",
