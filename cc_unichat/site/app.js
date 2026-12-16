@@ -710,11 +710,319 @@ function pageLabel(page) {
   return page.title && isLane ? headingCase(page.title) : page.title;
 }
 
+const PR_VIDEO_LINE = /^[ \t]*(?:[-*][ \t]+)?<?(https?:\/\/[^\s<>]+?\.(?:webm|mp4|mov|m4v)(?:[?#][^\s<>]*)?)>?[ \t]*$/i;
+const PR_IMAGE_LINE = /^[ \t]*(?:[-*][ \t]+)?!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)[ \t]*$/;
+const PR_DIAGRAM_FENCE = /^[ \t]*```(arch|mermaid|dot)[ \t]*$/i;
+const PR_FENCE_LINE = /^[ \t]*```/;
+const PR_HEADING_LINE = /^#{1,3}[ \t]+(.+?)[ \t#]*$/;
+const PR_CODE_SPAN = /(^[ \t]*```[\s\S]*?^[ \t]*```|`[^`\n]*`|https?:\/\/\S+)/gm;
+const PR_HTML_TAG = /<\/?(?:a|b|br|code|del|details|div|em|h[1-6]|hr|i|img|ins|kbd|li|ol|p|picture|pre|source|span|strong|sub|summary|sup|table|tbody|td|th|thead|tr|ul)(?:\s[^<>]*)?\/?>/gi;
+const PR_RISK_HEADING = /\b(?:risks?|caveats?|trade[- ]?offs?|breaking)\b/i;
+const PR_STORED_HEADING = /migrat|\bhow (?:the )?old\b|data[- ]location|stored data/i;
+const PR_KNOWN_HEADINGS = new Set([
+  'summary', 'refresher', 'eli5', 'in plain words', 'context', 'biggest surprise',
+  "what you'll hate most", 'what you will hate most', "what you'll hate the most",
+  'show me', 'against the plan', 'differs from the plan', 'plan deviations', 'port', 'the stack',
+]);
+const PR_SECTION_KEYS = ['summary', 'refresher', 'stored_data', 'surprise', 'hate_most', 'show_me', 'plan', 'port', 'staging'];
+
+function stripPrHtml(text) {
+  return String(text ?? '').split(PR_CODE_SPAN).map((part, i) => (i % 2 ? part : part.replace(PR_HTML_TAG, ''))).join('');
+}
+
+function stripPrExtracted(text) {
+  const out = [];
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!inFence && PR_DIAGRAM_FENCE.test(line)) {
+      let j = i + 1;
+      while (j < lines.length && !PR_FENCE_LINE.test(lines[j])) j++;
+      if (j < lines.length) { i = j; continue; }
+    }
+    if (PR_FENCE_LINE.test(line)) inFence = !inFence;
+    else if (!inFence && (PR_VIDEO_LINE.test(line) || PR_IMAGE_LINE.test(line))) continue;
+    out.push(line);
+  }
+  return out.join('\n').trim();
+}
+
+function parsePrBody(raw, parsed = null, staging = '') {
+  const source = String(parsed?.description ?? raw ?? '').replace(/\r\n?/g, '\n');
+  const lines = source.split('\n');
+  const showMeMedia = [];
+  const otherMedia = [];
+  const diagrams = [];
+  const secLines = new Map([[null, []]]);
+  const ordered = [{ norm: null, headingLine: '', lines: secLines.get(null) }];
+  let heading = '';
+  let norm = null;
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!inFence) {
+      const diagMatch = line.match(PR_DIAGRAM_FENCE);
+      if (diagMatch) {
+        let j = i + 1;
+        while (j < lines.length && !PR_FENCE_LINE.test(lines[j])) j++;
+        if (j < lines.length) {
+          const lang = diagMatch[1].toLowerCase();
+          const code = lines.slice(i + 1, j).join('\n').trim();
+          if (lang === 'arch') {
+            try {
+              const obj = JSON.parse(code);
+              if (obj && typeof obj === 'object' && obj.arch === 1 && typeof obj.name === 'string' && typeof obj.title === 'string' && Array.isArray(obj.nodes) && obj.nodes.length) {
+                diagrams.push({ ...(heading && heading !== obj.title ? { title: heading } : {}), arch: obj });
+                i = j;
+                continue;
+              }
+            } catch {}
+          } else if (code) {
+            diagrams.push({ ...(heading ? { title: heading } : {}), format: lang, source: code });
+            i = j;
+            continue;
+          }
+        }
+      }
+      if (PR_FENCE_LINE.test(line)) {
+        inFence = true;
+      } else {
+        const hMatch = line.match(PR_HEADING_LINE);
+        if (hMatch) {
+          heading = hMatch[1].trim().replace(/:$/, '');
+          norm = heading.toLowerCase().replace(/’/g, "'");
+          if (!secLines.has(norm)) secLines.set(norm, []);
+          ordered.push({ norm, headingLine: line, lines: secLines.get(norm) });
+          continue;
+        }
+        const vMatch = line.match(PR_VIDEO_LINE);
+        if (vMatch) {
+          (norm === 'show me' ? showMeMedia : otherMedia).push({ kind: 'video', src: vMatch[1] });
+          continue;
+        }
+        const imgMatch = line.match(PR_IMAGE_LINE);
+        if (imgMatch) {
+          (norm === 'show me' ? showMeMedia : otherMedia).push({ kind: 'image', src: imgMatch[2], alt: imgMatch[1].trim() || 'Screenshot' });
+          continue;
+        }
+      }
+    } else if (PR_FENCE_LINE.test(line)) {
+      inFence = false;
+    }
+    secLines.get(norm).push(line);
+  }
+  const seenSrc = new Set();
+  const media = [...showMeMedia, ...otherMedia].filter((m) => !seenSrc.has(m.src) && seenSrc.add(m.src));
+  const sections = {};
+  for (const key of PR_SECTION_KEYS) {
+    const val = stripPrExtracted(parsed?.[key] ?? (key === 'staging' ? staging : ''));
+    if (val) sections[key] = val;
+  }
+  if (!sections.staging && staging) sections.staging = staging;
+  let risk = '';
+  for (const [h, block] of secLines) {
+    if (!h || PR_KNOWN_HEADINGS.has(h) || PR_STORED_HEADING.test(h) || !PR_RISK_HEADING.test(h)) continue;
+    const text = stripPrHtml(block.join('\n')).trim();
+    if (text) { risk = text; break; }
+  }
+  const keptChunks = [];
+  let hasExtra = false;
+  for (const part of ordered) {
+    const bodyText = stripPrHtml(part.lines.join('\n')).trim();
+    if (!bodyText) continue;
+    if (part.norm === null || (!PR_KNOWN_HEADINGS.has(part.norm) && !PR_STORED_HEADING.test(part.norm) && !PR_RISK_HEADING.test(part.norm))) hasExtra = true;
+    keptChunks.push(part.headingLine ? `${part.headingLine}\n${bodyText}` : bodyText);
+  }
+  const cleanedBody = keptChunks.join('\n\n').trim();
+  if (cleanedBody && (!Object.keys(sections).length || hasExtra)) sections.body = cleanedBody;
+  return { media, diagrams, sections, risk };
+}
+
+function prKey(change) {
+  if (change?.repo && change?.number != null) return `${change.repo.split('/').pop()}#${change.number}`;
+  return change?.key || change?.id || 'PR';
+}
+
+function prStatus(change, decision = null) {
+  if (change.status === 'merged') return { status: 'merged', tone: 'good' };
+  if (change.status === 'closed') return { status: 'closed', tone: 'plain' };
+  if (decision?.open && !decision.answer) return { status: 'waiting on you', tone: 'warn' };
+  if (change.tap) return { status: change.tap === 'Hold' ? 'held' : 'approved', tone: change.tap === 'Hold' ? 'warn' : 'good' };
+  if (change.verdict === 'red') return { status: 'checks failed', tone: 'bad' };
+  if (change.ready) return { status: 'ready', tone: 'good' };
+  return { status: 'working', tone: 'plain' };
+}
+
+function prChecks(change) {
+  const raw = change?.checks;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const list = entries(raw);
+    if (list.length) {
+      const items = list.filter(([name]) => name).map(([name, state]) => ({ name, state: String(state || 'pending') }));
+      const passed = items.filter((i) => ['success', 'pass', 'passed', 'green', 'ok', 'skipped', 'neutral'].includes(i.state.toLowerCase())).length;
+      const failing = items.filter((i) => ['failure', 'fail', 'failed', 'error', 'timed_out', 'action_required', 'cancelled', 'bad'].includes(i.state.toLowerCase())).map((i) => i.name);
+      const pending = items.filter((i) => ['pending', 'queued', 'in_progress', 'running', 'working', 'waiting', 'expected'].includes(i.state.toLowerCase())).length;
+      const skipped = items.filter((i) => ['skipped', 'neutral'].includes(i.state.toLowerCase())).length;
+      const state = failing.length ? 'fail' : pending ? 'pending' : passed === items.length ? 'pass' : 'pending';
+      return { state, total: items.length, passed, failed: failing.length, pending, skipped, ...(failing.length ? { failing } : {}), items };
+    }
+  }
+  if (change?.verdict === 'green') return 'pass';
+  if (change?.verdict === 'red') return 'fail';
+  if (change?.verdict === 'pending') return 'pending';
+  return undefined;
+}
+
+function prReview(change) {
+  const list = change?.reviewed;
+  if (!Array.isArray(list) || !list.length) return undefined;
+  const latest = new Map();
+  for (const r of list) {
+    const author = r?.login || r?.author;
+    if (author) latest.set(author, r);
+  }
+  const reviewers = [];
+  for (const [author, r] of latest) {
+    const raw = String(r.state ?? '').toUpperCase();
+    if (raw === 'APPROVED') reviewers.push({ author, state: !r.head || !change.head || r.head === change.head ? 'approved' : 'stale' });
+    else if (raw === 'CHANGES_REQUESTED') reviewers.push({ author, state: 'changes' });
+    else if (raw === 'PENDING') reviewers.push({ author, state: 'pending' });
+  }
+  if (!reviewers.length) return undefined;
+  const states = new Set(reviewers.map((r) => r.state));
+  const decision = states.has('changes') ? 'changes' : states.has('approved') ? 'approved' : states.has('stale') ? 'stale' : 'pending';
+  return { decision, reviewers };
+}
+
+function prStack(change) {
+  if (!change?.repo || !change?.branch) return undefined;
+  const peers = Object.values(view?.changes ?? {}).filter((c) => c.repo === change.repo && c.branch);
+  const byBranch = new Map(peers.map((c) => [c.branch, c]));
+  const byBase = new Map();
+  for (const c of peers) {
+    if (!c.base) continue;
+    const list = byBase.get(c.base) ?? [];
+    list.push(c);
+    byBase.set(c.base, list);
+  }
+  let root = change;
+  const visited = new Set([root.id]);
+  while (root.base && byBranch.has(root.base) && !visited.has(byBranch.get(root.base).id)) {
+    root = byBranch.get(root.base);
+    visited.add(root.id);
+  }
+  const chain = [];
+  const walk = (node) => {
+    if (!node || chain.some((x) => x.id === node.id)) return;
+    chain.push(node);
+    for (const child of byBase.get(node.branch) ?? []) walk(child);
+  };
+  walk(root);
+  if (chain.length < 2) return undefined;
+  const position = chain.findIndex((c) => c.id === change.id) + 1;
+  return {
+    position,
+    total: chain.length,
+    items: chain.map((c) => ({
+      key: prKey(c),
+      ...(c.number != null ? { number: c.number } : {}),
+      title: c.sections?.title || formatPrTitle(c.title || c.id),
+      ...(c.head ? { head: c.head } : {}),
+      status: prStatus(c).status,
+      href: itemHref(c.id),
+      current: c.id === change.id,
+    })),
+  };
+}
+
+function prCardBlock(change, decision = null, item = null) {
+  const id = change.id ?? item?.change ?? decision?.change ?? item?.id ?? 'pr';
+  const cardId = decision?.id ?? change.approval ?? change.card ?? item?.id ?? id;
+  const closed = ['merged', 'closed'].includes(change.status);
+  const receipt = receipts.get(cardId);
+  const { status, tone } = prStatus(change, decision);
+  const { media, diagrams, sections, risk } = parsePrBody(change.body, change.sections, change.staging);
+  const lead = change.lead ? Object.fromEntries(['why', 'what', 'downstream'].filter((k) => change.lead[k]).map((k) => [k, change.lead[k]])) : {};
+  const title = change.sections?.title || formatPrTitle(change.title || id);
+  const headline = change.lead?.headline && change.lead.headline !== title ? change.lead.headline : undefined;
+  const optsBlock = decision?.doc?.blocks?.find((b) => b.kind === 'options');
+  const options = !closed && (decision ? (decision.open || decision.answer) : Boolean(change.waiting && change.card))
+    ? (item?.options ?? decision?.options ?? change.options ?? [])
+    : [];
+  const askedHead = decision?.id?.includes('@') && change.head && !change.head.startsWith(decision.id.split('@').pop())
+    ? decision.id.split('@').pop()
+    : undefined;
+  let answered;
+  if (receipt?.error) answered = { label: receipt.label || 'Answer', error: receipt.error };
+  else if (receipt) answered = { label: receipt.uncertain || receipt.label || 'Sending', ...(change.head ? { head: change.head } : {}) };
+  else if (!closed && decision && !decision.open && decision.answer) {
+    answered = {
+      label: decision.answer,
+      ...(decision.answered_at != null ? { at: decision.answered_at } : {}),
+      ...(change.head ? { head: change.head } : {}),
+    };
+  } else if (!closed && change.tap && !decision?.open) {
+    answered = { label: change.tap, ...(change.head ? { head: change.head } : {}) };
+  }
+  const holdReason = optsBlock?.recommended === 'Hold' ? optsBlock.reason : (change.recommended === 'Hold' ? change.reason : '');
+  const blocker = [change.changed || '', holdReason || ''].filter(Boolean).join('\n\n') || undefined;
+  const checks = prChecks(change);
+  const review = prReview(change);
+  const stack = prStack(change);
+  const block = {
+    id: `pr-${token(id)}`,
+    kind: 'change',
+    key: prKey(change),
+    card: cardId,
+    title,
+    status,
+    tone,
+    href: itemHref(id),
+  };
+  if (change.repo) block.repo = change.repo;
+  if (change.number > 0) block.number = change.number;
+  if (headline) block.headline = headline;
+  if (change.url) block.url = change.url;
+  if (change.base) block.base = change.base;
+  if (change.branch) block.branch = change.branch;
+  if (change.head) block.head = change.head;
+  if (askedHead) block.askedHead = askedHead;
+  if (checks) block.checks = checks;
+  if (review) block.review = review;
+  if (options.length) block.options = options;
+  if (answered) block.answered = answered;
+  if (Object.keys(lead).length) block.lead = lead;
+  if (risk) block.risk = risk;
+  if (blocker) block.blocker = blocker;
+  if (Object.keys(sections).length) block.sections = sections;
+  if (media.length) block.media = media;
+  if (diagrams.length) block.diagrams = diagrams;
+  if (stack) block.stack = stack;
+  if (change.files?.length) block.files = change.files;
+  if (!closed && change.refused && change.refused !== blocker) block.refused = change.refused;
+  return block;
+}
+
+function prCardPage(change, key, decision = null, item = null) {
+  const block = prCardBlock(change, decision, item);
+  docs.set(key, { title: (block.headline || block.title || block.key).slice(0, 150), blocks: [block] });
+  return `<cc-page headless class="doc-page pr-card-page" data-doc="${esc(key)}" data-pr-card="${esc(block.card)}" data-key="pr-${esc(key)}" data-preserve></cc-page>`;
+}
+
 function renderHostedCard(card) {
   const id = card.card ?? card.id;
   const queued = view.queue.find((q) => q.id === id || q.change === id);
   if (queued) return focusCard(queued, true);
-  if (view.changes[card.id]) return embeddedChange(card.id);
+  const liveChange = changeOf(card.id);
+  if (liveChange || card.kind === 'pr') {
+    const prId = card.id ?? id;
+    if (!liveChange && prId && fetchedItems.get(prId) !== false) fetchItem(prId);
+    const change = liveChange ? { ...card, ...liveChange } : card;
+    const dec = card.card ? decisionOf(card.card) : (change.approval ? decisionOf(change.approval) : null);
+    const undo = canUndo(dec) ? `<div class="pr-card-undo"><button class="text-button" data-undo="${esc(dec.id)}">Undo <kbd>u</kbd></button></div>` : '';
+    return `<div class="pr-card-host" data-key="card-${esc(prId)}">${prCardPage(change, `pr-host-${prId}`, dec)}${undo}</div>`;
+  }
   const dec = decisionOf(id);
   if (dec) {
     const synthetic = { ...dec, id, kind: dec.change ? 'change' : 'decision', options: dec.options, rank: 2, why: dec.open ? 'waiting on you' : 'done', runs: [], priorities: [] };
@@ -834,7 +1142,7 @@ async function ccVisualRenderer(fig, kind, source) {
       openLink.textContent = 'Open full size ↗';
       openLink.addEventListener('click', (event) => {
         event.preventDefault();
-        openFullVisual(kind, source, fig.querySelector('figcaption')?.textContent || 'Expanded visual');
+        openFullVisual(kind, source, fig.querySelector('figcaption')?.textContent || fig.previousElementSibling?.textContent || 'Expanded visual');
       });
       bar.appendChild(openLink);
       body.appendChild(bar);
@@ -1179,11 +1487,13 @@ function wireCcPage(el) {
     syncShadowPageStyles(el.shadowRoot);
     new MutationObserver(() => labelTables(el.shadowRoot)).observe(el.shadowRoot, { childList: true, subtree: true });
   }
-  el.cardRenderer = (card, host) => {
-    hostedCardData.set(host, card);
-    patch(host, renderHostedCard(optionReason(el, card)));
-    renderDocs(host);
-  };
+  if (!el.hasAttribute('data-pr-card')) {
+    el.cardRenderer = (card, host) => {
+      hostedCardData.set(host, card);
+      patch(host, renderHostedCard(optionReason(el, card)));
+      renderDocs(host);
+    };
+  }
   el.visualRenderer = ccVisualRenderer;
   el.loadSteps = ccLoadSteps;
   const root = el.shadowRoot;
@@ -1211,7 +1521,7 @@ function wireCcPage(el) {
     }, true);
   }
   el.addEventListener('cc-open', (e) => {
-    if (citedItemId(e.detail?.route)) return;
+    if (e.target !== el || citedItemId(e.detail?.route)) return;
     const href = safeHref(e.detail?.route);
     if (!href) return;
     if (href.startsWith('#/')) {
@@ -1221,10 +1531,10 @@ function wireCcPage(el) {
     } else window.open(href, '_blank', 'noopener,noreferrer');
   });
   el.addEventListener('cc-answer', (e) => {
-    if (!e.detail?.fromCustom) answer(e.detail?.card, e.detail?.label, e.detail?.head);
+    if (e.target === el && !e.detail?.fromCustom) answer(e.detail?.card, e.detail?.label, e.detail?.head);
   });
   el.addEventListener('cc-answers', async (e) => {
-    if (e.detail?.fromCustom) return;
+    if (e.target !== el || e.detail?.fromCustom) return;
     for (const pick of e.detail?.picks ?? []) {
       const card = pick?.card;
       if (!card) continue;
@@ -1234,7 +1544,7 @@ function wireCcPage(el) {
     }
   });
   el.addEventListener('cc-ask', (e) => {
-    if (e.detail?.fromCustom) return;
+    if (e.target !== el || e.detail?.fromCustom) return;
     const text = String(e.detail?.text ?? '').trim();
     if (!text) return;
     const about = e.detail?.about || '';
@@ -1271,9 +1581,11 @@ function syncCcPage(el, given, rowsMap) {
   if (!el) return;
   wireCcPage(el);
   const doc = { ...given, blocks: (given.blocks ?? []).flatMap(drawn) };
-  el.now = Date.now();
   const docKey = JSON.stringify(doc);
-  if (el._docKey !== docKey) {
+  const changed = el._docKey !== docKey;
+  if (el.hasAttribute('data-pr-card') && !changed) return;
+  el.now = Date.now();
+  if (changed) {
     el._docKey = docKey;
     el.doc = doc;
   }
@@ -1285,14 +1597,6 @@ function syncCcPage(el, given, rowsMap) {
     if (card) patch(host, renderHostedCard(optionReason(el, card)));
     renderDocs(host);
   }
-}
-
-function embeddedChange(id) {
-  const change = view.changes[id];
-  const queued = view.queue.find((q) => q.change === id);
-  if (queued) return focusCard(queued, true);
-  if (!change) return '';
-  return `<article class="embedded-change">${link(itemHref(id), `<strong>${esc(formatPrTitle(change.title))}</strong>`, '', change.title)}${change.lead?.what ? `<p>${inline(change.lead.what)}</p>` : ''}${checks(change, id)}</article>`;
 }
 
 function reconcile(parent, template) {
@@ -1463,16 +1767,6 @@ function filters() {
   return `<div class="queue-filters"><nav class="segmented" aria-label="Queue filter">${[['all', 'All'], ['changes', 'PRs'], ['decisions', 'Decisions']].map(([id, label]) => `<a href="${esc(queueHref({ show: id }))}" class="${id === show ? 'selected' : ''}"${id === show ? ' aria-current="page"' : ''}>${label}<span class="tab-count">${filteredQueue(id).length}</span></a>`).join('')}</nav>${route.page === 'queue' && view.priorities.length ? `<div class="scope-filters"><label class="select-wrap"><span class="sr-only">Priority</span><select data-filter="priority"><option value="">All priorities</option>${view.priorities.map((p) => `<option value="${esc(p.id)}"${route.params.get('priority') === p.id ? ' selected' : ''}>${esc(headingCase(p.name))}</option>`).join('')}</select></label></div>` : ''}</div>`;
 }
 
-function checks(change, id) {
-  const rows = entries(change.checks);
-  return `<div class="change-signals">${change.tap ? `<span class="ready-signal">✓ You answered ${esc(change.tap)}</span>` : change.ready ? '<span class="ready-signal">✓ Ready for your approval</span>' : '<span class="muted">Not ready for approval</span>'}${rows.length ? `<details class="checks"><summary>${rows.filter(([, state]) => ['success', 'passed', 'green', 'skipped', 'neutral'].includes(state)).length}/${rows.length} checks passed</summary><ul>${rows.map(([name, state]) => `<li><span>${esc(name)}</span><span class="check-state ${esc(state)}">${esc(state)}</span></li>`).join('')}</ul></details>` : ''}${change.files?.length ? link(itemHref(id), `${change.files.length} ${change.files.length === 1 ? 'file' : 'files'}`, 'file-count') : ''}</div>`;
-}
-
-function riskPreview(body) {
-  const match = String(body ?? '').match(/^#{1,6}\s+.*(?:risk|hate|caveat|trade.?off|watch|breaking).*\n([\s\S]*?)(?=\n#{1,6}\s|$)/im);
-  return match?.[1]?.trim();
-}
-
 function runChip(run) {
   const label = run.label || roleLabel(run.role);
   const status = run.status ?? (run.live ? 'working' : 'done');
@@ -1505,11 +1799,11 @@ function choices(item) {
     : closed && decision.closed
       ? `<p class="answered">${esc(decision.closed)}</p>`
       : '';
-  return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices ${item.kind === 'change' ? 'change-choices' : ''}">${options.map((label, i) => {
+  return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices">${options.map((label, i) => {
     const detail = block?.options.find((o) => o.label === label);
     const recommended = label === block?.recommended;
     const chosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);
-    return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''} ${item.kind === 'change' && i === 0 ? 'primary-choice' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}" data-head="${esc(changeOf(item.change)?.head ?? '')}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span><kbd>${i + 1}</kbd></span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}${item.kind === 'change' && i === 0 ? '<span class="choice-shortcut"><kbd>a</kbd> approve</span>' : ''}</button>`;
+    return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span><kbd>${i + 1}</kbd></span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
   }).join('')}</div>${actionReceipt(item.id)}${outcome}</section>`;
 }
 
@@ -1521,10 +1815,11 @@ function composer(id, general = false) {
   return `<form class="ask-form" data-ask="${esc(id)}" data-key="form-${esc(key)}"><label class="sr-only" for="ask-${token(key)}">${general ? 'Ask your agents' : 'Ask about this item'}</label><textarea id="ask-${token(key)}" name="question" rows="${general ? '4' : '2'}" placeholder="${general ? 'What should we work on?' : 'What would help you decide?'}" required>${esc(drafts.get(key) ?? '')}</textarea><div class="composer-bottom"><span><kbd>⌘ ↵</kbd> send</span><button type="submit" class="send-button"${receipt?.pending ? ' disabled' : ''}>${receipt?.pending ? 'Sending…' : 'Send ↗'}</button></div><div class="form-receipt ${cls}" role="status">${msg}</div></form>`;
 }
 
-function thread(id, pageTitle = '') {
+function thread(id, pageTitle = '', { composer: showComposer = true } = {}) {
   const targets = [id, decisionOf(id)?.change, changeOf(id)?.approval].filter(Boolean);
   const threads = entries(view.asks).filter(([, ask]) => targets.includes(ask.about));
-  return `<section class="item-thread" data-key="thread-${esc(id)}" aria-label="Questions about this item">${threads.length ? `<div class="thread-posts">${threads.map(([key, ask]) => `<article data-key="${esc(key)}"><div class="thread-question"><span class="avatar">Y</span><p>${inline(ask.words)}</p></div>${ask.posts.map((post) => `<div class="thread-reply" data-key="${esc(post.id)}">${postPage(post.doc, `thread-${post.id}`, pageTitle)}</div>`).join('')}${(ask.pages ?? []).map((p) => `<div class="thread-reply" data-key="page-${esc(p.id)}">${link(`#/page/${encodeURIComponent(p.id)}`, `${esc(pageLabel(p))} ↗`)}</div>`).join('')}${!ask.posts.length && !(ask.pages?.length) ? `<p class="thread-wait"><span class="status-dot ${statusDot(ask.status)}"></span>${esc(ask.progress || (ask.status === 'working' ? 'working on it' : ask.status))}</p>` : ''}</article>`).join('')}</div>` : ''}<details class="ask-details" data-key="composer-${esc(id)}" data-composer="${esc(id)}"${composers.has(id) ? ' open' : ''}><summary><span>Ask about this <span aria-hidden="true">↗</span></span><kbd>/</kbd></summary>${composer(id)}</details></section>`;
+  if (!threads.length && !showComposer) return '';
+  return `<section class="item-thread" data-key="thread-${esc(id)}" aria-label="Questions about this item">${threads.length ? `<div class="thread-posts">${threads.map(([key, ask]) => `<article data-key="${esc(key)}"><div class="thread-question"><span class="avatar">Y</span><p>${inline(ask.words)}</p></div>${ask.posts.map((post) => `<div class="thread-reply" data-key="${esc(post.id)}">${postPage(post.doc, `thread-${post.id}`, pageTitle)}</div>`).join('')}${(ask.pages ?? []).map((p) => `<div class="thread-reply" data-key="page-${esc(p.id)}">${link(`#/page/${encodeURIComponent(p.id)}`, `${esc(pageLabel(p))} ↗`)}</div>`).join('')}${!ask.posts.length && !(ask.pages?.length) ? `<p class="thread-wait"><span class="status-dot ${statusDot(ask.status)}"></span>${esc(ask.progress || (ask.status === 'working' ? 'working on it' : ask.status))}</p>` : ''}</article>`).join('')}</div>` : ''}${showComposer ? `<details class="ask-details" data-key="composer-${esc(id)}" data-composer="${esc(id)}"${composers.has(id) ? ' open' : ''}><summary><span>Ask about this <span aria-hidden="true">↗</span></span><kbd>/</kbd></summary>${composer(id)}</details>` : ''}</section>`;
 }
 
 function focusCard(item, embedded = false) {
@@ -1533,11 +1828,18 @@ function focusCard(item, embedded = false) {
   const runs = item.runs.map((id) => view.runs.find((r) => r.id === id)).filter(Boolean);
   const heading = embedded ? 'h3' : 'h2';
   const full = (!embedded && route.page === 'item') || isPrimaryDecision(item.id);
+  if (change) {
+    const cardId = item.id || decision?.id || change.approval || change.id;
+    const cardHeading = formatPrTitle(change.title || item.title);
+    const undo = canUndo(decision) ? `<div class="pr-card-undo"><button class="text-button" data-undo="${esc(decision.id)}">Undo <kbd>u</kbd></button></div>` : '';
+    if (embedded) return `<div class="pr-card-host" data-key="card-${esc(cardId)}">${prCardPage(change, `pr-embed-${cardId}`, decision, item)}${undo}</div>`;
+    const head = full ? '' : `<div class="pr-focus-head"><div class="card-top"><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}Pull request</span><span class="card-position">${focusIndex + 1} <span>/ ${filteredQueue().length}</span></span></div><div class="card-reason"><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div></div>`;
+    const foot = !full || runs.length ? `<div class="pr-focus-foot">${full ? '' : link(itemHref(item.change || item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div>` : '';
+    return `<div class="pr-focus ${item.rank === 0 ? 'incident-card' : ''}" data-key="card-${esc(cardId)}">${head}${prCardPage(change, `pr-focus-${cardId}`, decision, item)}${undo}${actionReceipt(`ask:${cardId}`)}${foot}${thread(item.id, cardHeading, { composer: false })}</div>`;
+  }
   const doc = decision?.doc && full ? { ...decision.doc, blocks: decision.doc.blocks.filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${item.id}|`))) } : decision?.doc;
-  const cardHeading = full ? (decision?.doc?.title || (item.kind === 'change' ? formatPrTitle(item.title) : item.title)) : '';
-  const story = `<div class="card-story" data-key="story-${esc(item.id)}">${change ? `${change.lead?.why ? `<section class="story-beat"><span class="eyebrow">Why this exists</span><p>${inline(change.lead.why)}</p></section>` : ''}${change.lead?.what ? `<section class="story-beat"><span class="eyebrow">What changes</span><p>${inline(change.lead.what)}</p></section>` : ''}${change.lead?.downstream ? `<section class="story-beat matters"><span class="eyebrow">What happens next</span><p>${inline(change.lead.downstream)}</p></section>` : ''}${riskPreview(change.body) ? `<section class="risk-preview"><span class="eyebrow">The tradeoff</span><div class="clamp-two">${markdown(riskPreview(change.body), `risk-${item.id}`)}</div></section>` : ''}${checks(change, item.change)}${change.refused ? `<p class="action-error">${esc(change.refused)}</p>` : ''}` : docPage(doc, `story-${item.id}`, { choices: false })}</div>`;
-  const body = item.kind === 'change' ? `${story}${choices(item)}` : `${choices(item)}${story}`;
-  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}${item.kind === 'change' ? 'Pull request' : 'Decision'}</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${filteredQueue().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.change || item.id), esc(item.kind === 'change' ? formatPrTitle(item.title) : item.title), '', item.kind === 'change' ? item.title : '')}</${heading}><div class="card-reason"${full && decision && !decision.open ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div>${body}<div class="card-bottom">${full ? '' : link(itemHref(item.change || item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id, cardHeading) : ''}</article>`;
+  const cardHeading = full ? (decision?.doc?.title || item.title) : '';
+  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}Decision</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${filteredQueue().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.id), esc(item.title))}</${heading}><div class="card-reason"${full && decision && !decision.open ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div>${choices(item)}<div class="card-story" data-key="story-${esc(item.id)}">${docPage(doc, `story-${item.id}`, { choices: false })}</div><div class="card-bottom">${full ? '' : link(itemHref(item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id, cardHeading) : ''}</article>`;
 }
 
 function activeQueueAsks() {
@@ -2682,16 +2984,17 @@ function itemHTML() {
   if (item.kind === 'Pull request') {
     const closed = ['merged', 'closed'].includes(data.status);
     const queued = closed ? null : view.queue.find((q) => q.change === route.id);
+    const decision = queued ? decisionOf(queued.id) : (data.approval ? decisionOf(data.approval) : null);
+    const cardId = decision?.id ?? data.approval ?? route.id;
     const questions = closed ? [] : entries(view.asks).filter(([, ask]) => [route.id, data.approval].includes(ask.about));
     const reviewSubjects = new Set([route.id, ...questions.flatMap(([id, ask]) => [id, ...ask.tasks])]);
-    const topStatus = closed
-      ? `<span class="status-label ${data.status === 'merged' ? 'done' : 'stopped'}">${esc(data.status)}</span>`
-      : checks(data, route.id);
+    const reviewRuns = closed ? [] : view.runs.filter((r) => reviewSubjects.has(r.about));
+    const undo = canUndo(decision) ? `<div class="pr-card-undo"><button class="text-button" data-undo="${esc(decision.id)}">Undo <kbd>u</kbd></button></div>` : '';
     if (closed && data.ask && !askOf(data.ask) && fetchedItems.get(data.ask) !== false) fetchItem(data.ask);
-    const reviewSection = closed
+    const tail = closed
       ? relatedItems(data.ask ? [data.ask] : [], 'The original ask')
-      : `<section class="inline-review"><div class="section-heading"><h2>Review & questions</h2><span class="eyebrow">Inline</span></div>${actionReceipt(`review:${route.id}`)}${view.runs.filter((r) => reviewSubjects.has(r.about)).map((r) => `<div class="run-progress">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${thread(route.id, formatPrTitle(data.title))}</section>`;
-    return `<article class="item-page change-page" data-key="item-${esc(route.id)}"><div class="item-page-top">${topStatus}${data.url ? link(data.url, 'View on GitHub ↗', 'subtle-button') : ''}</div>${data.lead ? `<div class="change-lead">${[['why', 'Why this exists'], ['what', 'What changes'], ['downstream', 'What happens next']].filter(([key]) => data.lead[key]).map(([key, label]) => `<section><span class="eyebrow">${label}</span><p>${inline(data.lead[key])}</p></section>`).join('')}</div>` : ''}<div class="pr-body">${markdown(data.body, `pr-${route.id}`)}</div>${data.files?.length ? `<details class="file-list"><summary>${data.files.length} changed ${data.files.length === 1 ? 'file' : 'files'}</summary><ul>${data.files.map((file) => `<li><code>${esc(file)}</code></li>`).join('')}</ul></details>` : ''}${data.head ? `<p class="head-label">Head <code>${esc(data.head.slice(0, 8))}</code></p>` : ''}${queued ? choices(queued) : ''}${reviewSection}</article>`;
+      : `${actionReceipt(`review:${route.id}`)}${actionReceipt(`ask:${cardId}`)}${reviewRuns.length ? `<section class="inline-review">${reviewRuns.map((r) => `<div class="run-progress">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}</section>` : ''}${thread(route.id, formatPrTitle(data.title), { composer: false })}`;
+    return `<article class="item-page pr-item-page" data-key="item-${esc(route.id)}">${prCardPage(data, `pr-item-${route.id}`, decision, queued)}${undo}${tail}</article>`;
   }
   if (item.kind === 'Ask') {
     const tasks = data.tasks.map((id) => taskOf(id)).filter(Boolean);
@@ -3100,7 +3403,12 @@ function openComposer(id) {
   }
   composers.add(id);
   const details = [...document.querySelectorAll('[data-composer]')].find((el) => el.dataset.composer === id);
-  if (details) { details.open = true; $('textarea', details)?.focus(); }
+  if (details) { details.open = true; $('textarea', details)?.focus(); return; }
+  const ids = [id, changeOf(id)?.approval, decisionOf(id)?.change].filter(Boolean);
+  for (const page of document.querySelectorAll('cc-page')) {
+    const fold = ids.map((k) => page.shadowRoot?.querySelector(`details[data-key="ask-${CSS.escape(k)}"]`)).find(Boolean);
+    if (fold) { fold.open = true; fold.querySelector('textarea')?.focus(); return; }
+  }
 }
 
 function currentActionItem() {
@@ -3328,9 +3636,10 @@ document.addEventListener('submit', async (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
-  const editable = event.target.closest('input, textarea, select, [contenteditable="true"]');
+  const origin = event.composedPath?.()[0] ?? event.target;
+  const editable = origin instanceof Element && origin.closest('input, textarea, select, [contenteditable="true"]');
   if (editable) {
-    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { const form = event.target.closest('form'); if (form) { event.preventDefault(); form.requestSubmit(); } }
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { const form = editable.closest('form'); if (form) { event.preventDefault(); form.requestSubmit(); } }
     return;
   }
   if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;

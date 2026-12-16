@@ -3707,6 +3707,10 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
     history_labels = (
         "const HISTORY_LABELS" + site.split("const HISTORY_LABELS", 1)[1].split("\n\nfunction momentDisplay", 1)[0]
     )
+    pr_cards = (
+        "const PR_VIDEO_LINE"
+        + site.split("const PR_VIDEO_LINE", 1)[1].split("\nfunction renderHostedCard", 1)[0]
+    )
     script = "\n".join(
         [
             "let view = {",
@@ -3721,6 +3725,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "const location = { hash: '#/history' };",
             "const lastRunProgress = new Map();",
             "const lastTaskProgress = new Map();",
+            "const receipts = new Map();",
             "let mapSelected = null;",
             "let mapData = new Map();",
             "const CSS = { escape: (s) => s };",
@@ -3755,6 +3760,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             lookups,
             humanizers,
             history_labels,
+            pr_cards,
             *(
                 fn(name)
                 for name in (
@@ -3959,6 +3965,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "renderPage();",
             "const prItemHeading = patched['#page-heading'];",
             "const prItemScreen = patched['#screen'];",
+            "const prItemDoc = docs.get('pr-item-yasyf/daemonkit#76');",
             "const prItemDocTitle = document.title;",
             "view.changes['yasyf/cc-unichat#243'] = {",
             "  id: 'yasyf/cc-unichat#243',",
@@ -4167,7 +4174,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
             "  slackAskHtml, slackAskInline, slackAskPlain, slackEntitiesOnce,",
             "  ranges: { crossDay, sameDayToday, sameDayPrior },",
             "  fetchedUrls, renders, beforeAskFetch, afterAskFetch,",
-            "  prItemHeading, prItemScreen, prItemDocTitle, urlPrItemHeading,",
+            "  prItemHeading, prItemScreen, prItemDoc, prItemDocTitle, urlPrItemHeading,",
             "  headingCases, headingTaskRow, headingDecRow,",
             "  headingRunMoment, headingCcuMoment, headingDecMoment, headingOwnerMoment,",
             "  headingTaskH1, headingRunH1, headingCcRunRow, headingAskH1, headingDecH1,",
@@ -4324,9 +4331,12 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
     ) in got["prItemHeading"]
     assert got["prItemDocTitle"] == "Weekly macOS legs on demand + monthly"
     assert (
-        '<a href="https://github.com/yasyf/daemonkit/pull/76" class="subtle-button" '
-        'target="_blank" rel="noopener noreferrer">View on GitHub ↗</a>'
-    ) in got["prItemScreen"]
+        '<cc-page headless class="doc-page pr-card-page" data-doc="pr-item-yasyf/daemonkit#76"'
+        in got["prItemScreen"]
+    )
+    assert got["prItemDoc"]["blocks"][0]["kind"] == "change"
+    assert got["prItemDoc"]["blocks"][0]["url"] == "https://github.com/yasyf/daemonkit/pull/76"
+    assert got["prItemDoc"]["blocks"][0]["status"] == "merged"
     assert ('<h1 tabindex="-1" title="https://github.com/yasyf/cc-unichat/pull/243">yasyf/cc-unichat#243</h1>') in got[
         "urlPrItemHeading"
     ]
@@ -6413,6 +6423,10 @@ def test_focused_decision_renders_answer_controls_above_content() -> None:
 
     helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]
     lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
+    pr_cards = (
+        "const PR_VIDEO_LINE"
+        + site.split("const PR_VIDEO_LINE", 1)[1].split("\nfunction renderHostedCard", 1)[0]
+    )
     script = "\n".join(
         [
             "const custom = { kind: 'custom', title: 'Compare', code: 'kit.live(() => {})' };",
@@ -6439,6 +6453,7 @@ def test_focused_decision_renders_answer_controls_above_content() -> None:
             "const formatPrTitle = (t) => t, relative = () => 'now', runChip = () => '', thread = () => '';",
             helpers,
             lookups,
+            pr_cards,
             *(
                 fn(name)
                 for name in (
@@ -6449,8 +6464,6 @@ def test_focused_decision_renders_answer_controls_above_content() -> None:
                     "formatWhen",
                     "answeredText",
                     "isPrimaryDecision",
-                    "checks",
-                    "riskPreview",
                     "actionReceipt",
                     "choices",
                     "focusCard",
@@ -6458,7 +6471,8 @@ def test_focused_decision_renders_answer_controls_above_content() -> None:
             ),
             "const snap = (page, id, item, embedded = false) => {",
             "  docs.clear(); route = { page, id };",
-            "  return { html: focusCard(item, embedded), doc: docs.get(`story-${item.id}`) ?? null };",
+            "  const html = focusCard(item, embedded);",
+            "  return { html, doc: docs.get(`story-${item.id}`) ?? docs.get(`pr-focus-${item.id}`) ?? null };",
             "};",
             "console.log(JSON.stringify({",
             "  queue: snap('queue', '', decItem),",
@@ -6479,5 +6493,251 @@ def test_focused_decision_renders_answer_controls_above_content() -> None:
         blocks = got[key]["doc"]["blocks"]
         assert [b["kind"] for b in blocks] == (["text", "text", "custom"] if key == "queue" else ["text", "custom"])
         assert blocks[-1] == {"kind": "custom", "title": "Compare", "code": "kit.live(() => {})"}
-    pr_markup = got["pr"]["html"]
-    assert pr_markup.index('class="card-story"') < pr_markup.index('class="decision-actions"')
+    assert '<cc-page headless class="doc-page pr-card-page"' in got["pr"]["html"]
+    assert 'class="decision-actions"' not in got["pr"]["html"]
+    assert got["pr"]["doc"]["blocks"][0]["kind"] == "change"
+    assert got["pr"]["doc"]["blocks"][0]["options"] == ["Merge", "Hold"]
+
+
+def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -> None:
+    site = (web.SITE / "app.js").read_text()
+    assert "function checks(" not in site
+    assert "function riskPreview(" not in site
+    assert "function embeddedChange(" not in site
+    assert "event.composedPath" in site
+
+    arch_json = json.dumps(
+        {
+            "arch": 1,
+            "name": "pr-card",
+            "title": "PR card pipeline",
+            "nodes": [{"id": "ui", "name": "cc-ui", "role": "renders change blocks", "kind": "service"}],
+        }
+    )
+    pr_body = "\n".join(
+        [
+            "## Summary",
+            "Routes PR cards through cc-ui instead of hand-written HTML.",
+            "",
+            "## Show me",
+            "https://cdn.example.com/demos/pr-42-7b2206c.webm",
+            "",
+            "Watch the demo video, then inspect the diagrams below.",
+            "",
+            "![Desktop view](https://cdn.example.com/shots/desktop.png)",
+            "",
+            '<picture><img alt="Open in Web" src="https://example.com/badge.png"></picture>',
+            "",
+            "## Architecture",
+            "```arch",
+            arch_json,
+            "```",
+            "",
+            "```mermaid",
+            "flowchart LR",
+            "  Body[PR body] --> Card[cc-ui change]",
+            "```",
+            "",
+            "## Stored data",
+            "No schema migration.",
+            "",
+            "## What you'll hate most",
+            "Shadow DOM focus needs composedPath.",
+            "",
+            "## Risk",
+            "Video URLs must remain publicly readable.",
+            "",
+            "## Against the plan",
+            "None.",
+        ]
+    )
+
+    story = Story()
+    story("owner.said", "C1/1.0", text="ship stacked pr cards", channel="C1")
+    story("judge.answered", "ask-1", question="route", lane="lane-a", channel="C1")
+    story("task", "ask-1", brief="build base")
+    run_id = f"run-{story.state.seq}"
+    story("change.reported", "acme/queue#41", run=run_id, head=H1)
+    story(
+        "change.read",
+        "acme/queue#41",
+        asked=H1,
+        head=H1,
+        title="feat: base prep",
+        body="## Summary\nBase prep.",
+        state="open",
+        base="main",
+        branch="base-prep",
+        files=["a.py"],
+        comments=[],
+        checks={"lint": "success"},
+    )
+    story("change.reported", "acme/queue#42", run=run_id, head=H2)
+    story(
+        "change.read",
+        "acme/queue#42",
+        asked=H2,
+        head=H2,
+        title="feat: cc-ui PR card",
+        body=pr_body,
+        state="open",
+        base="base-prep",
+        branch="pr-card",
+        files=["cc_unichat/site/app.js", "cc_unichat/web.py"],
+        comments=["## Refresher\nReuses cc-ui change cards across surfaces."],
+        checks={"lint": "success", "test (3.13)": "failure"},
+    )
+    story(
+        "github",
+        "acme/queue",
+        guid="rev-1",
+        event="pull_request_review",
+        numbers=[42],
+        review={"login": "alice", "state": "APPROVED", "head": H2},
+    )
+    story(
+        "github",
+        "acme/queue",
+        guid="rev-2",
+        event="pull_request_review",
+        numbers=[42],
+        review={"login": "bob", "state": "APPROVED", "head": H1},
+    )
+    story("change.graded", "acme/queue#42", head=H2, read=H2, kind=None, verdict="red")
+
+    proj = web.project(story.state, 100.0)
+    pr_row = proj["changes"]["acme/queue#42"]
+    assert pr_row["sections"]["summary"] == "Routes PR cards through cc-ui instead of hand-written HTML."
+    assert pr_row["sections"]["refresher"] == "Reuses cc-ui change cards across surfaces."
+    assert "7b2206c.webm" in pr_row["sections"]["description"]
+
+    page_view = pages.view(story.state, "page-lane-a", 100.0)
+    waits = next(b for b in page_view["blocks"] if b["kind"] == "waits")
+    page_pr = next(p for p in page_view["rows"][waits["id"]]["prs"] if p["id"] == "acme/queue#42")
+    assert page_pr["sections"]["summary"] == "Routes PR cards through cc-ui instead of hand-written HTML."
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]
+    lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
+    humanizers = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
+    pr_cards = (
+        "const PR_VIDEO_LINE"
+        + site.split("const PR_VIDEO_LINE", 1)[1].split("\nfunction renderHostedCard", 1)[0]
+    )
+
+    script = "\n".join(
+        [
+            f"let view = {json.dumps(proj, default=sorted)};",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "let focusIndex = 0;",
+            "const location = { hash: '#/queue' };",
+            "const docs = new Map();",
+            "const receipts = new Map();",
+            "const drafts = new Map();",
+            "const composers = new Set();",
+            "const lastRunProgress = new Map();",
+            "const lastTaskProgress = new Map();",
+            "const fetchItem = () => {};",
+            "const filteredQueue = () => view.queue;",
+            "const docPage = () => '';",
+            "const postPage = () => '';",
+            "const markdown = () => '';",
+            "const relatedItems = () => '';",
+            "const askLeadPage = () => null;",
+            "const expandedUpdates = new Set();",
+            "const wordsDisclosure = () => '';",
+            helpers,
+            lookups,
+            humanizers,
+            pr_cards,
+            *(
+                fn(n)
+                for n in (
+                    "safeHref",
+                    "link",
+                    "token",
+                    "relative",
+                    "decodeSlack",
+                    "shortUrl",
+                    "slackLink",
+                    "inline",
+                    "formatWhen",
+                    "withdrawnDetail",
+                    "answeredText",
+                    "subjectRow",
+                    "optionComparison",
+                    "isPrimaryDecision",
+                    "pageDecisionId",
+                    "pageCardTitle",
+                    "pageLabel",
+                    "renderHostedCard",
+                    "runChip",
+                    "actionReceipt",
+                    "choices",
+                    "composer",
+                    "thread",
+                    "focusCard",
+                    "subject",
+                    "guessKind",
+                    "itemHTML",
+                )
+            ),
+            "const qItem = view.queue.find((q) => q.change === 'acme/queue#42');",
+            "const queueHtml = focusCard(qItem);",
+            "const queueDoc = docs.get(`pr-focus-${qItem.id}`);",
+            "route = { page: 'item', id: 'acme/queue#42', params: new URLSearchParams() };",
+            "const pageHtml = itemHTML();",
+            "const pageDoc = docs.get('pr-item-acme/queue#42');",
+            f"const hostedHtml = renderHostedCard({json.dumps(page_pr | {'kind': 'pr'})});",
+            "const hostedDoc = docs.get(`pr-embed-${qItem.id}`);",
+            "console.log(JSON.stringify({ queueHtml, queueDoc, pageHtml, pageDoc, hostedHtml, hostedDoc }));",
+        ]
+    )
+    proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True)
+    got = json.loads(proc.stdout)
+
+    for html in (got["queueHtml"], got["pageHtml"], got["hostedHtml"]):
+        assert '<cc-page headless class="doc-page pr-card-page"' in html
+        assert "data-pr-card=" in html
+    assert "Ask about this" not in got["queueHtml"] and "Ask about this" not in got["pageHtml"]
+
+    for key in ("queueDoc", "pageDoc", "hostedDoc"):
+        pages.check(got[key])
+
+    block = got["pageDoc"]["blocks"][0]
+    assert block["kind"] == "change"
+    assert block["media"] == [
+        {"kind": "video", "src": "https://cdn.example.com/demos/pr-42-7b2206c.webm"},
+        {"kind": "image", "src": "https://cdn.example.com/shots/desktop.png", "alt": "Desktop view"},
+    ]
+    assert [d.get("format") or "arch" for d in block["diagrams"]] == ["arch", "mermaid"]
+    assert block["diagrams"][0]["title"] == "Architecture"
+    assert block["diagrams"][0]["arch"]["name"] == "pr-card"
+    assert block["diagrams"][1] == {
+        "title": "Architecture",
+        "format": "mermaid",
+        "source": "flowchart LR\n  Body[PR body] --> Card[cc-ui change]",
+    }
+    assert block["sections"]["summary"] == "Routes PR cards through cc-ui instead of hand-written HTML."
+    assert block["sections"]["refresher"] == "Reuses cc-ui change cards across surfaces."
+    assert block["sections"]["show_me"] == "Watch the demo video, then inspect the diagrams below."
+    assert block["sections"]["stored_data"] == "No schema migration."
+    assert block["sections"]["hate_most"] == "Shadow DOM focus needs composedPath."
+    assert "plan" not in block["sections"]
+    assert "body" not in block["sections"]
+    assert block["risk"] == "Video URLs must remain publicly readable."
+    assert block["blocker"] == "test (3.13) failed"
+    assert block["checks"]["state"] == "fail"
+    assert block["checks"]["failing"] == ["test (3.13)"]
+    assert block["review"] == {
+        "decision": "approved",
+        "reviewers": [{"author": "alice", "state": "approved"}, {"author": "bob", "state": "stale"}],
+    }
+    assert block["stack"]["position"] == 2 and block["stack"]["total"] == 2
+    assert [i["key"] for i in block["stack"]["items"]] == ["queue#41", "queue#42"]
+    assert block["options"] == ["Merge", "Hold"]
+    assert block["head"] == H2
+
