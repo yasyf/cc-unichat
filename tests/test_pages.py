@@ -845,7 +845,7 @@ def test_options_block_with_reason_validates_and_missing_cc_ui_fails_cleanly(
 def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_cc_ui() -> None:
     installed_pkg = json.loads((pages.MODULES / "cc-ui/package.json").read_text())
     pinned = json.loads((pages.SITE / "package.json").read_text())["dependencies"]["cc-ui"].rpartition("#v")[2]
-    assert installed_pkg["version"] == pinned == "0.6.0"
+    assert installed_pkg["version"] == pinned == "0.6.1"
     arch_doc = {
         "arch": 1,
         "name": "handover",
@@ -864,9 +864,11 @@ def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_c
         ]
     }
     fixture = {
-        "title": "All blocks under cc-ui v0.4.0",
+        "title": "All blocks under cc-ui v0.6.1",
+        "glance": {"tone": "info", "status": "Rollout planned", "next": "Flip the canary"},
         "blocks": [
             {"id": "b-text", "kind": "text", "text": "Overview:\n\n```mermaid\nflowchart LR\n  A --> B\n```"},
+            {"id": "b-callout", "kind": "callout", "tone": "info", "text": "Read-only rollout note."},
             {"id": "b-table", "kind": "table", "columns": ["Option", "Work"], "rows": [["A", "1d"], ["B", "3d"]]},
             {"id": "b-arch", "kind": "visual", "visual": "arch", "source": json.dumps(arch_doc), "caption": "Map"},
             {
@@ -944,13 +946,26 @@ def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_c
             },
             {"id": "b-video", "kind": "video", "src": "https://example.com/demo.mp4", "caption": "Demo"},
             {"id": "b-image", "kind": "image", "src": "https://example.com/shot.png", "alt": "Screenshot"},
-            {"id": "b-status", "kind": "status", "state": "working", "text": "Two tasks running."},
+            {
+                "id": "b-change-pending",
+                "kind": "change",
+                "key": "queue#44",
+                "title": "Awaiting initial review",
+                "status": "review pending",
+                "tone": "info",
+                "review": "pending",
+            },
+            {"id": "b-status", "kind": "status", "state": "todo", "text": "Waiting to kick off."},
             {
                 "id": "b-status-list",
                 "kind": "status",
                 "items": [
                     {"label": "WAL core", "state": "done", "text": "Proofs pass."},
                     {"label": "Canary", "state": "working", "text": "Replaying traffic."},
+                    {"label": "Shadow", "state": "pending", "text": "Queued for next window."},
+                    {"label": "Backfill", "state": "todo", "text": "Not started."},
+                    {"label": "Legacy sync", "state": "skipped", "text": "No longer needed."},
+                    {"label": "Old job", "state": "stopped", "text": "Halted cleanly."},
                 ],
             },
             {
@@ -959,6 +974,7 @@ def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_c
                 "columns": ["Service", "State"],
                 "rows": [
                     ["api", {"text": "Healthy", "tone": "good"}],
+                    {"cells": ["replay", {"text": "Observing", "tone": "info"}], "tone": "info"},
                     {"cells": ["indexer", {"text": "Held", "tone": "bad"}], "tone": "bad"},
                 ],
             },
@@ -968,6 +984,10 @@ def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_c
                 "tasks": [
                     {"title": "Split pure state", "state": "done", "role": "Builder"},
                     {"title": "Enable canary flag", "state": "working", "detail": "Watching p99"},
+                    {"title": "Cut over readers", "state": "todo"},
+                    {"title": "Await soak window", "state": "pending"},
+                    {"title": "Skip old migration", "state": "skipped"},
+                    {"title": "Drop canary probe", "state": "stopped"},
                 ],
             },
             {
@@ -976,6 +996,10 @@ def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_c
                 "steps": [
                     {"label": "Schema", "state": "done", "done": 3, "total": 3},
                     {"label": "Backfill", "state": "working", "done": 2, "total": 4},
+                    {"label": "Verify", "state": "pending"},
+                    {"label": "Cutover", "state": "todo"},
+                    {"label": "Legacy", "state": "skipped"},
+                    {"label": "Cleanup", "state": "stopped"},
                 ],
             },
             {
@@ -989,6 +1013,10 @@ def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_c
                         "text": "Inspect the replay metrics.",
                         "image": {"src": "https://example.com/metrics.png", "alt": "Canary metrics"},
                     },
+                    {"label": "Await review", "state": "pending", "text": "Reviewer assigned."},
+                    {"label": "Flip flag", "state": "todo", "text": "Roll to 100%."},
+                    {"label": "Bypass cold start", "state": "skipped", "text": "Warm cache already populated."},
+                    {"label": "Abort rehearsal", "state": "stopped", "text": "Superseded."},
                 ],
             },
             {
@@ -996,6 +1024,7 @@ def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_c
                 "kind": "timeline",
                 "events": [
                     {"at": "2026-12-16", "kind": "live", "tone": "good", "text": "Canary healthy"},
+                    {"at": "2026-12-15", "kind": "note", "tone": "info", "text": "Dry-run report posted"},
                     {"at": "2026-12-14", "kind": "merged", "tone": "good", "text": "Core split landed"},
                 ],
             },
@@ -1023,10 +1052,11 @@ def test_fixture_page_with_every_emitted_block_kind_validates_under_the_pinned_c
         "ask-1",
         title="Inline blocks",
         blocks=[
-            {"id": "t-in", "kind": "tasks", "tasks": [{"title": "Local step", "state": "done"}]},
+            {"id": "t-in", "kind": "tasks", "tasks": [{"title": "Local step", "state": "todo"}]},
             {"id": "t-live", "kind": "tasks", "scope": "ask:ask-1"},
-            {"id": "p-in", "kind": "progress", "steps": [{"label": "Stage 1", "state": "done", "done": 1, "total": 1}]},
-            {"id": "w-in", "kind": "path", "steps": [{"label": "Step 1", "text": "Run it."}]},
+            {"id": "p-in", "kind": "progress", "steps": [{"label": "Stage 1", "state": "pending"}]},
+            {"id": "w-in", "kind": "path", "steps": [{"label": "Step 1", "state": "skipped", "text": "Run it."}]},
+            {"id": "c-in", "kind": "change", "key": "q#1", "title": "Draft", "review": "pending"},
         ],
     )
     rendered = pages.view(story.state, f"page-{story.state.seq}", 1.0)

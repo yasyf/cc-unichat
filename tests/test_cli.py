@@ -76,13 +76,17 @@ def test_every_drive_command_help_names_each_field_the_schema_accepts() -> None:
 def test_owner_usage_page_line_states_the_glance_and_scope_shapes_the_validator_demands() -> None:
     page_line = next(line for line in cli.usage().splitlines() if line.startswith("ccu page "))
     assert not page_line.endswith("...")
-    for token in ('"glance": {"tone": plain|good|warn|bad, "status", "next"}', '"items" or "scope" ask:<ask id>|lane:'):
+    for token in (
+        '"glance": {"tone": plain|info|good|warn|bad, "status", "next"}',
+        '"items" or "scope" ask:<ask id>|lane:',
+    ):
         assert token in page_line
     glance = {"tone": "plain", "status": "Checking", "next": "Rank"}
     page = {"title": "Map", "glance": glance, "blocks": [{"kind": "tasks", "scope": "ask:ask-8800"}]}
     pages.check(page)
+    pages.check(page | {"glance": glance | {"tone": "info"}})
     bare_scope = page | {"blocks": [{"kind": "tasks", "scope": "ask-8800"}]}
-    for bad in (page | {"glance": glance | {"tone": "info"}}, bare_scope):
+    for bad in (page | {"glance": glance | {"tone": "urgent"}}, bare_scope):
         with pytest.raises(ValueError):
             pages.check(bad)
 
