@@ -154,6 +154,8 @@ h1:focus { outline: none; }
 .check-state.failure, .check-state.failed, .check-state.error { color: var(--danger); }
 .file-count { margin-left: auto; }
 .decision-actions { padding: 24px 0 3px; }
+.decision-actions:has(+ .card-story) { padding: 0 0 3px; }
+.decision-actions + .card-story:not(:empty) { margin-top: 24px; }
 .call-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 .call-heading .eyebrow { color: #737e75; }
 .answering-label { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 10px; }

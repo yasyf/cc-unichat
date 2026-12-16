@@ -911,8 +911,9 @@ DASHBOARD_POST_PROBE = f"""(() => {{{_TEXT_PROBE_HELPERS}
       if (d.rect[3] - d.rect[1] > 0) sections.push({{ ...d, runs: textRuns(b) }});
     }}
   }}
-  const actions = screen?.querySelector(".decision-actions");
-  if (actions) sections.push({{ ...boxInfo(actions), runs: textRuns(actions) }});
+  const actionsEl = screen?.querySelector(".decision-actions");
+  const actions = actionsEl ? {{ ...boxInfo(actionsEl), runs: textRuns(actionsEl) }} : null;
+  if (actions) sections.push(actions);
   sections.sort((a, b) => a.rect[3] - b.rect[3]);
   const mainBox = mainEl ? mainEl.getBoundingClientRect() : null;
   return {{
@@ -925,7 +926,7 @@ DASHBOARD_POST_PROBE = f"""(() => {{{_TEXT_PROBE_HELPERS}
     mainRect: mainBox ? [mainBox.left, mainBox.top, mainBox.right, mainBox.bottom, mainBox.width] : null,
     footer: footer ? boxInfo(footer) : null,
     ccStates: ccPages.map((p) => p.dataset.ccState ?? null), archDelay: window.__archDelay ?? null,
-    storyPs, frames, arches, visuals, captions, lastSection: sections.length ? sections[sections.length - 1] : null,
+    storyPs, frames, arches, visuals, captions, actions, lastSection: sections.length ? sections[sections.length - 1] : null,
   }};
 }})()"""
 
@@ -1459,7 +1460,8 @@ async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_n
     p_sd = probe.post[-1]
     assert p_sd["imgSize"][0] == 1280 and 720 <= p_sd["imgSize"][1] < 1200
     _assert_story_paragraphs(p_sd, short_beats)
-    _assert_text_visible(p_sd["lastSection"], expected=("Enable",), min_ink=8)
+    _assert_text_visible(p_sd["actions"], expected=("Enable",), min_ink=8)
+    assert p_sd["actions"]["rect"][3] <= p_sd["storyPs"][0]["rect"][1]
 
     short_base = await _serve_decision(tmp_path, short_dec, "lane-log", "short-dec-mob.db")
     await picture.capture(
@@ -1468,7 +1470,8 @@ async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_n
     p_sdm = probe.post[-1]
     assert p_sdm["imgSize"][0] == 390 and 720 <= p_sdm["imgSize"][1] < 1200
     _assert_story_paragraphs(p_sdm, short_beats)
-    _assert_text_visible(p_sdm["lastSection"], expected=("Enable",), min_ink=8)
+    _assert_text_visible(p_sdm["actions"], expected=("Enable",), min_ink=8)
+    assert p_sdm["actions"]["rect"][3] <= p_sdm["storyPs"][0]["rect"][1]
 
     (long_dir := tmp_path / "long").mkdir()
     probe.pre_js = DESKTOP_SIDEBAR_SCROLL_PROBE
@@ -1500,9 +1503,11 @@ async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_n
     assert len(p_ld["arches"]) == 1 and p_ld["arches"][0]["archState"] == "ready"
     _assert_text_visible(p_ld["arches"][0], expected=("API", "Old queue", "New queue"), min_ink=8)
     _assert_visual_captions(p_ld, long_captions, min_left=190, max_bottom=p_ld["footer"]["rect"][1] + 2)
+    _assert_text_visible(p_ld["actions"], expected=("Dual-write", "Copy once"), min_ink=8, min_left=190)
+    assert p_ld["actions"]["rect"][1] < 720 and p_ld["actions"]["rect"][3] <= p_ld["storyPs"][0]["rect"][1]
     _assert_text_visible(
         p_ld["lastSection"],
-        expected=("Dual-write", "Copy once"),
+        expected=("Paragraph 23: Parity check notes.",),
         min_ink=8,
         min_top=720,
         min_left=190,
@@ -1523,9 +1528,11 @@ async def test_dashboard_decision_pages_render_unclipped_story_text_and_sticky_n
     assert p_ldm["imgSize"][0] == 390 and p_ldm["imgSize"][1] > 1800 and p_ldm["imgSize"][1] > p_sdm["imgSize"][1]
     _assert_story_paragraphs(p_ldm, long_beats)
     _assert_visual_captions(p_ldm, long_captions, max_bottom=p_ldm["footer"]["rect"][1] + 2)
+    _assert_text_visible(p_ldm["actions"], expected=("Dual-write", "Copy once"), min_ink=8)
+    assert p_ldm["actions"]["rect"][1] < 720 and p_ldm["actions"]["rect"][3] <= p_ldm["storyPs"][0]["rect"][1]
     _assert_text_visible(
         p_ldm["lastSection"],
-        expected=("Dual-write", "Copy once"),
+        expected=("Paragraph 23: Parity check notes.",),
         min_ink=8,
         min_top=720,
         max_bottom=p_ldm["footer"]["rect"][1] + 2,
@@ -1594,7 +1601,7 @@ async def test_dashboard_waits_for_delayed_arch_readiness(
     )
     _assert_text_visible(
         probed["lastSection"],
-        expected=("Dual-write", "Copy once"),
+        expected=("Paragraph 23: Parity check notes.",),
         min_ink=8,
         min_top=720,
         min_left=190,
@@ -1933,7 +1940,7 @@ async def test_dashboard_tall_ten_stage_decision_remeasures_after_resize_and_sta
     _assert_visual_captions(p_mob, ("Ten-stage pipeline",), max_bottom=p_mob["footer"]["rect"][1] + 2)
     _assert_text_visible(
         p_mob["lastSection"],
-        expected=("Dual-write", "Copy once"),
+        expected=("Paragraph 23: Parity check notes.",),
         min_ink=8,
         min_top=720,
         max_bottom=p_mob["footer"]["rect"][1] + 2,
@@ -1963,7 +1970,7 @@ async def test_dashboard_tall_ten_stage_decision_remeasures_after_resize_and_sta
     _assert_visual_captions(p_grow, ("Ten-stage pipeline",), max_bottom=p_grow["footer"]["rect"][1] + 2)
     _assert_text_visible(
         p_grow["lastSection"],
-        expected=("Dual-write", "Copy once"),
+        expected=("Paragraph 23: Parity check notes.",),
         min_ink=8,
         min_top=720,
         max_bottom=p_grow["footer"]["rect"][1] + 2,
@@ -1982,7 +1989,7 @@ async def test_dashboard_tall_ten_stage_decision_remeasures_after_resize_and_sta
     _assert_visual_captions(p_desk, ("Ten-stage pipeline",), min_left=190, max_bottom=p_desk["footer"]["rect"][1] + 2)
     _assert_text_visible(
         p_desk["lastSection"],
-        expected=("Dual-write", "Copy once"),
+        expected=("Paragraph 23: Parity check notes.",),
         min_ink=8,
         min_top=720,
         min_left=190,
@@ -2059,7 +2066,7 @@ async def test_dashboard_awaits_mermaid_and_chart_visuals_at_desktop_and_mobile(
     )
     _assert_text_visible(
         probed["lastSection"],
-        expected=("Ship", "Hold"),
+        expected=("Paragraph 19: Parity check notes.",),
         min_ink=8,
         min_top=720,
         min_left=min_left,
@@ -2270,7 +2277,8 @@ async def test_dashboard_actual_print_media_and_pdf_suppress_nav_and_preserve_sc
         _assert_text_visible(by_id["happy"], expected=("Happy path", "Accept request"), min_ink=8)
         _assert_text_visible(by_id["retry"], expected=("Retry path", "Abort batch"), min_ink=8)
         _assert_visual_captions(p_pr, ("Ten-stage pipeline",))
-        _assert_text_visible(p_pr["lastSection"], expected=("Dual-write", "Copy once"), min_ink=8, min_top=720)
+        _assert_text_visible(p_pr["actions"], expected=("Dual-write", "Copy once"), min_ink=8)
+        _assert_text_visible(p_pr["lastSection"], expected=("Paragraph 23: Parity check notes.",), min_ink=8, min_top=720)
 
         # 3) Real Chrome Page.printToPDF of long custom kit page with offscreen applet.
         probe.media = None
@@ -2367,7 +2375,7 @@ async def test_dashboard_forced_arch_growth_waits_past_main_thread_stall_before_
     _assert_visual_captions(p_grow, ("Ten-stage pipeline",), max_bottom=p_grow["footer"]["rect"][1] + 2)
     _assert_text_visible(
         p_grow["lastSection"],
-        expected=("Dual-write", "Copy once"),
+        expected=("Paragraph 23: Parity check notes.",),
         min_ink=8,
         min_top=720,
         max_bottom=p_grow["footer"]["rect"][1] + 2,

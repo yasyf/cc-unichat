@@ -6402,3 +6402,82 @@ async def test_dashboard_reloads_on_asset_mismatch_after_inflight_answer_and_edi
     assert probed == {"loads": [1, 1, 1, 2], "assets": next_assets}
     assert act_posts == [f"answer:{dec_id}"] and daemon.state[dec_id].answer == "Yes"
     assert served_paths.count("/") == 2 and served_paths.count("/app.js") == 2
+
+
+def test_focused_decision_renders_answer_controls_above_content() -> None:
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]
+    lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
+    script = "\n".join(
+        [
+            "const custom = { kind: 'custom', title: 'Compare', code: 'kit.live(() => {})' };",
+            "const decDoc = { title: 'Pick plan', blocks: [",
+            "  { kind: 'text', text: '{page-dec-1|Full page}' },",
+            "  { kind: 'text', text: 'Reviewed body' },",
+            "  custom,",
+            "  { kind: 'options', recommended: 'Keep', options: [{ label: 'Keep' }, { label: 'Switch' }] },",
+            "] };",
+            "const decItem = { id: 'dec-1', kind: 'decision', title: 'Pick plan', why: 'waiting', rank: 2,",
+            "  options: ['Keep', 'Switch'], runs: [] };",
+            "const prItem = { id: 'dec-2', kind: 'change', change: 'o/r#1', title: 'Ship fix', why: 'waiting',",
+            "  rank: 2, options: ['Merge', 'Hold'], runs: [] };",
+            "let view = { zone: 'UTC', cost: { day: '2026-12-16' }, runs: [], queue: [decItem, prItem],",
+            "  decisions: { 'dec-1': { id: 'dec-1', open: true, options: ['Keep', 'Switch'], doc: decDoc },",
+            "    'dec-2': { id: 'dec-2', open: true, change: 'o/r#1', options: ['Merge', 'Hold'], doc: { blocks: [] } } },",
+            "  changes: { 'o/r#1': { id: 'o/r#1', head: 'abc1234', ready: true, checks: { ci: 'green' },",
+            "    lead: { why: 'Fixes bug' }, body: '' } },",
+            "  pages: { 'page-dec-1': { id: 'page-dec-1' } } };",
+            "let route = { page: 'queue', id: '' }, focusIndex = 0;",
+            "const location = { hash: '#/queue' };",
+            "const docs = new Map(), receipts = new Map();",
+            "const filteredQueue = () => view.queue, inline = (t) => esc(t), markdown = (t) => esc(t);",
+            "const formatPrTitle = (t) => t, relative = () => 'now', runChip = () => '', thread = () => '';",
+            helpers,
+            lookups,
+            *(
+                fn(name)
+                for name in (
+                    "safeHref",
+                    "link",
+                    "token",
+                    "docPage",
+                    "formatWhen",
+                    "answeredText",
+                    "isPrimaryDecision",
+                    "checks",
+                    "riskPreview",
+                    "actionReceipt",
+                    "choices",
+                    "focusCard",
+                )
+            ),
+            "const snap = (page, id, item, embedded = false) => {",
+            "  docs.clear(); route = { page, id };",
+            "  return { html: focusCard(item, embedded), doc: docs.get(`story-${item.id}`) ?? null };",
+            "};",
+            "console.log(JSON.stringify({",
+            "  queue: snap('queue', '', decItem),",
+            "  item: snap('item', 'dec-1', decItem),",
+            "  page: snap('page', 'page-dec-1', decItem, true),",
+            "  pr: snap('queue', '', prItem),",
+            "}));",
+        ]
+    )
+    proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    got = json.loads(proc.stdout)
+    for key in ("queue", "item", "page"):
+        markup = got[key]["html"]
+        assert markup.count('class="decision-actions"') == 1
+        assert markup.count('class="card-story"') == 1
+        assert markup.index('class="decision-actions"') < markup.index('class="card-story"')
+        blocks = got[key]["doc"]["blocks"]
+        assert [b["kind"] for b in blocks] == (["text", "text", "custom"] if key == "queue" else ["text", "custom"])
+        assert blocks[-1] == {"kind": "custom", "title": "Compare", "code": "kit.live(() => {})"}
+    pr_markup = got["pr"]["html"]
+    assert pr_markup.index('class="card-story"') < pr_markup.index('class="decision-actions"')
