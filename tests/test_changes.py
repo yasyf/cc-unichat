@@ -1228,14 +1228,30 @@ def test_a_report_with_a_lead_keeps_it_whole_on_a_new_head_and_replaces_it_on_th
     )
 
 
-def landing(monkeypatch: pytest.MonkeyPatch, mergeable: str, status: str, auto: bool) -> list[tuple[str, ...]]:
+def landing(
+    monkeypatch: pytest.MonkeyPatch,
+    mergeable: str,
+    status: str,
+    auto: bool,
+    *,
+    squash: bool = True,
+    rebase: bool = False,
+    merge: bool = False,
+) -> list[tuple[str, ...]]:
     calls: list[tuple[str, ...]] = []
 
     async def fake_gh(*argv: str) -> str:
         calls.append(argv)
-        if argv[:2] == ("pr", "view"):
-            return json.dumps({"mergeable": mergeable, "mergeStateStatus": status})
-        return json.dumps(auto) if argv[0] == "api" else ""
+        if argv[:2] == ("api", "graphql"):
+            repo = {
+                "autoMergeAllowed": auto,
+                "squashMergeAllowed": squash,
+                "rebaseMergeAllowed": rebase,
+                "mergeCommitAllowed": merge,
+                "pullRequest": {"mergeable": mergeable, "mergeStateStatus": status},
+            }
+            return json.dumps({"data": {"repository": repo}})
+        return ""
 
     monkeypatch.setattr(changes, "gh", fake_gh)
     return calls
@@ -1245,10 +1261,8 @@ def landing(monkeypatch: pytest.MonkeyPatch, mergeable: str, status: str, auto: 
 async def test_landing_a_clean_change_merges_it_directly(monkeypatch: pytest.MonkeyPatch) -> None:
     change, calls = approved().state[PR], landing(monkeypatch, "MERGEABLE", "CLEAN", auto=True)
     assert await Repo("o/r", {}).land(change) is None
-    assert calls == [
-        ("pr", "view", change.url, "--json", "mergeable,mergeStateStatus"),
-        ("pr", "merge", change.url, "--squash", "--match-head-commit", H1),
-    ]
+    assert len(calls) == 2 and calls[0][:2] == ("api", "graphql")
+    assert calls[1] == ("pr", "merge", change.url, "--squash", "--match-head-commit", H1)
 
 
 @pytest.mark.anyio
@@ -1266,10 +1280,8 @@ async def test_a_repo_without_auto_merge_merges_a_green_change_that_is_not_clean
 ) -> None:
     change, calls = approved().state[PR], landing(monkeypatch, "MERGEABLE", "BLOCKED", auto=False)
     assert await Repo("o/r", {}).land(change) is None
-    assert calls[1:] == [
-        ("api", "repos/o/r", "--jq", ".allow_auto_merge"),
-        ("pr", "merge", change.url, "--squash", "--match-head-commit", H1),
-    ]
+    assert len(calls) == 2 and calls[0][:2] == ("api", "graphql")
+    assert calls[1] == ("pr", "merge", change.url, "--squash", "--match-head-commit", H1)
     landing(monkeypatch, "MERGEABLE", "BEHIND", auto=False)
     assert await Repo("o/r", {}).land(change) == "It is behind main and needs a rebase."
 
@@ -1279,6 +1291,24 @@ async def test_a_repo_with_auto_merge_enables_it_on_a_change_that_is_not_clean(m
     change, calls = approved().state[PR], landing(monkeypatch, "MERGEABLE", "BEHIND", auto=True)
     assert await Repo("o/r", {}).land(change) is None
     assert calls[-1] == ("pr", "merge", change.url, "--auto", "--squash", "--match-head-commit", H1)
+
+
+@pytest.mark.anyio
+async def test_landing_selects_an_allowed_merge_method_when_defaulting(monkeypatch: pytest.MonkeyPatch) -> None:
+    change = approved().state[PR]
+    calls = landing(monkeypatch, "MERGEABLE", "CLEAN", auto=False, squash=False, rebase=True, merge=False)
+    assert await Repo("o/r", {}).land(change) is None
+    assert len(calls) == 2 and calls[0][:2] == ("api", "graphql")
+    assert calls[1] == ("pr", "merge", change.url, "--rebase", "--match-head-commit", H1)
+
+    calls = landing(monkeypatch, "MERGEABLE", "CLEAN", auto=False, squash=False, rebase=True, merge=False)
+    assert await Repo("o/r", {"merge": "merge"}).land(change) is None
+    assert calls[-1] == ("pr", "merge", change.url, "--merge", "--match-head-commit", H1)
+
+    monkeypatch.setitem(changes.MERGES, "o/r", "squash")
+    calls = landing(monkeypatch, "MERGEABLE", "CLEAN", auto=False, squash=False, rebase=True, merge=False)
+    assert await Repo("o/r", {}).land(change) is None
+    assert calls[-1] == ("pr", "merge", change.url, "--squash", "--match-head-commit", H1)
 
 
 @pytest.mark.anyio
@@ -1369,9 +1399,16 @@ def rollup_gh(monkeypatch: pytest.MonkeyPatch, rollup: list[dict], jobs: dict[st
     async def fake_gh(*argv: str) -> str:
         calls.append(argv)
         if argv[:2] == ("api", "graphql"):
+            if "mergeStateStatus" in argv[-1]:
+                repo = {
+                    "autoMergeAllowed": False,
+                    "squashMergeAllowed": True,
+                    "rebaseMergeAllowed": False,
+                    "mergeCommitAllowed": False,
+                    "pullRequest": {"mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED"},
+                }
+                return json.dumps({"data": {"repository": repo}})
             return pulled(argv[-1], "yasyf/cc-unichat", rollup=rollup, files=("cc_unichat/changes.py",))
-        if argv[:2] == ("pr", "view"):
-            return json.dumps({"mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED"})
         if argv[0] == "api" and "/jobs" in argv[1]:
             run = argv[1].split("/runs/")[1].split("/")[0]
             if isinstance(found := jobs[run], Exception):

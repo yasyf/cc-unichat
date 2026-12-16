@@ -207,16 +207,20 @@ class Repo:
 
     async def land(self, change: Change, admin: bool = False) -> str | None:
         """Merge the green change at its head, by admin, or by auto-merge if it is not clean and the repo allows it."""
-        home, url = change.home or change.repo, change.url
-        pr = json.loads(await gh("pr", "view", url, "--json", "mergeable,mergeStateStatus"))
+        owner, _, name = (change.home or change.repo).partition("/")
+        fields = "autoMergeAllowed squashMergeAllowed rebaseMergeAllowed mergeCommitAllowed"
+        pr_q = f"pullRequest(number: {change.number}) {{ mergeable mergeStateStatus }}"
+        query = f'{{ repository(owner: "{owner}", name: "{name}") {{ {fields} {pr_q} }} }}'
+        r = json.loads(await gh("api", "graphql", "-f", f"query={query}"))["data"]["repository"]
+        pr = r["pullRequest"]
         status = "DIRTY" if pr["mergeable"] == "CONFLICTING" else pr["mergeStateStatus"]
-        auto = status != "CLEAN" and not admin
-        auto = auto and json.loads(await gh("api", f"repos/{home}", "--jq", ".allow_auto_merge"))
+        auto = status != "CLEAN" and not admin and bool(r["autoMergeAllowed"])
         if status == "DIRTY" or status == "BEHIND" and not auto:
             return f"It {'conflicts with' if status == 'DIRTY' else 'is behind'} {change.base} and needs a rebase."
-        method = self.config.get("merge") or MERGES.get(change.repo, "squash")
+        allowed = (("squash", "squashMergeAllowed"), ("rebase", "rebaseMergeAllowed"), ("merge", "mergeCommitAllowed"))
+        method = self.config.get("merge") or MERGES.get(change.repo) or next((m for m, k in allowed if r[k]), "squash")
         how = ["--admin"] if admin else ["--auto"] * auto
-        await gh("pr", "merge", url, *how, f"--{method}", "--match-head-commit", change.head)
+        await gh("pr", "merge", change.url, *how, f"--{method}", "--match-head-commit", change.head)
         return None
 
     async def withdraw(self, change: Change) -> None:
