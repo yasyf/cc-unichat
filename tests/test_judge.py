@@ -1199,6 +1199,7 @@ async def test_only_stale_refreshes_hand_off_and_new_text_is_never_duplicated_in
     from collections import defaultdict
 
     path = tmp_path / "log.db"
+    fresh_link = "https://acme.slack.com/archives/C1/p1800000000000012"
     seed_log = Log(path)
     seeded_subs: list[Any] = [
         Lane(id=MAIN, wait=OWNER, channel="C1"),
@@ -1218,7 +1219,7 @@ async def test_only_stale_refreshes_hand_off_and_new_text_is_never_duplicated_in
             id="ask-12",
             wait=OWNER,
             words="Fresh request",
-            source="C1/12",
+            source=fresh_link,
             lane=MAIN,
             title="Existing fresh title",
             title_digest=judge.TITLE_DIGEST,
@@ -1262,7 +1263,7 @@ async def test_only_stale_refreshes_hand_off_and_new_text_is_never_duplicated_in
     daemon.started()
     daemon.submit("owner.said", "C1/22", {"text": "Brand new request", "channel": "C1"})
     new_ask = f"ask-{daemon.state.seq}"
-    daemon.submit("owner.edited", "C1/12", {"text": "Edited fresh request"})
+    daemon.submit("owner.edited", fresh_link, {"text": "Edited fresh request"})
 
     await finish(daemon, gates, "ask-11")
     pending = daemon.log.pending("title")
