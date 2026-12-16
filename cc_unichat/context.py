@@ -33,6 +33,7 @@ HEADING, QUOTE = re.compile(r"^#\s+(.+)$", re.MULTILINE), re.compile(r"^>\s*(.+)
 DIGITS, DV_ID = re.compile(r"(\d+)"), re.compile(r"DV-(.+)-(\d+)")
 SLUG, PART = re.compile(r"[^a-z0-9]+"), re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 FETCH_BACKOFF, FETCH_TIMEOUT, fetch_wait = (2.0, 4.0, 8.0, 16.0), 60.0, wait
+MERGE_BACKOFF, merge_wait = (2.0, 4.0, 8.0, 16.0), wait
 CONFIG_LOCK: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 READ_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[Path, asyncio.Lock]] = WeakKeyDictionary()
 TRANSIENT_FETCH = re.compile(
@@ -678,6 +679,16 @@ def record_entry(project: str, path: str, content: str) -> dict[str, Any] | None
     return entry
 
 
+async def merged_pr(url: str) -> bool:
+    for delay in (0.0, *MERGE_BACKOFF):
+        if delay:
+            await merge_wait(delay)
+        state = (await gh("pr", "view", url, "--json", "state", "--jq", ".state")).strip()
+        if state in ("MERGED", "CLOSED"):
+            return state == "MERGED"
+    return False
+
+
 @executor("context.write")
 async def write(id: str, effect: Effect, state: State) -> Outcome:
     data, repo_name, rel_path, record_id = effect.data, effect.data["repo"], effect.data["path"], effect.data["id"]
@@ -729,9 +740,10 @@ async def write(id: str, effect: Effect, state: State) -> Outcome:
                 try:
                     await gh("pr", "merge", url, "--rebase", "--auto")
                 except RuntimeError as error:
-                    if "is in clean status" not in str(error):
+                    if "is in clean status" in str(error):
+                        await gh("pr", "merge", url, "--rebase")
+                    elif not await merged_pr(url):
                         raise
-                    await gh("pr", "merge", url, "--rebase")
                 return "context.written", record_id, out | {"pr": url}
             finally:
                 await spawned("git", "-C", str(target.clone), "worktree", "remove", "--force", str(wt))

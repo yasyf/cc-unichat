@@ -3504,3 +3504,72 @@ async def test_context_read_rides_out_a_github_timeout_on_its_fetch(
     kind, _, data = await context.read("1.0", Effect("context.read", {"repo": "o/docs", "commit": sha}), State())
     assert (kind, data["commit"], waited) == ("context.indexed", sha, [context.FETCH_BACKOFF[0]])
     assert [r["id"] for r in data["records"]] == ["store-v2/CH01"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("states", "want_kind", "want_waits"),
+    [
+        (["OPEN", "OPEN", "OPEN", "OPEN", "MERGED"], "context.written", list(context.MERGE_BACKOFF)),
+        (["OPEN", "OPEN", "OPEN", "OPEN", "OPEN"], "context.failed", list(context.MERGE_BACKOFF)),
+        (["CLOSED"], "context.failed", []),
+    ],
+    ids=["delayed-merged", "remains-open", "closed-unmerged"],
+)
+async def test_context_write_confirms_pr_state_after_merge_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    states: list[str],
+    want_kind: str,
+    want_waits: list[float],
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    (clone / "context/store-v2").mkdir(parents=True)
+    (clone / "context/store-v2/PRIMER.md").write_text("# Primer\n")
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "init")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+
+    url = "https://github.com/o/docs/pull/1793"
+    calls: list[tuple[str, ...]] = []
+    waited: list[float] = []
+    remaining = iter(states)
+
+    async def fake_gh(*argv: str) -> str:
+        calls.append(argv)
+        if argv[:2] == ("pr", "create"):
+            return f"{url}\n"
+        if argv[:2] == ("pr", "merge"):
+            raise RuntimeError("gh pr merge: GraphQL: Could not enable auto-merge")
+        if argv == ("pr", "view", url, "--json", "state", "--jq", ".state"):
+            return f"{next(remaining)}\n"
+        raise AssertionError(f"unexpected gh call: {argv}")
+
+    async def record_wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(context, "gh", fake_gh)
+    monkeypatch.setattr(context, "merge_wait", record_wait)
+    effect = Effect(
+        "context.write",
+        {
+            "repo": "o/docs",
+            "base": "context/store-v2",
+            "path": "context/store-v2/plans/CH01-a.md",
+            "text": "---\nid: CH01\nkind: chunk\nstatus: open\n---\n# A\n",
+            "id": "store-v2/CH01",
+            "title": "A",
+            "lane": "lane-store",
+        },
+    )
+    kind, subject, data = await context.write("1.0", effect, State())
+    assert (kind, subject, waited) == (want_kind, "store-v2/CH01", want_waits)
+    assert [c for c in calls if c[:2] == ("pr", "merge")] == [("pr", "merge", url, "--rebase", "--auto")]
+    assert [c for c in calls if c[:2] == ("pr", "create")] == [calls[0]]
+    assert sum(context.MERGE_BACKOFF) >= 25.0
+    if want_kind == "context.written":
+        assert data["pr"] == url
+    else:
+        assert "GraphQL: Could not enable auto-merge" in data["error"]
