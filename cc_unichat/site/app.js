@@ -111,6 +111,22 @@ const reconcileReceipt = (id, d) => {
   receipts.delete(id);
   return true;
 };
+let reloadPending = false;
+let reloading = false;
+const isEditing = () => {
+  if ([...drafts.values()].some((v) => v.trim()) || $('#ask-dialog')?.open) return true;
+  let el = document.activeElement;
+  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+  return Boolean(el?.matches?.('input, textarea, [contenteditable="true"]') || el?.isContentEditable);
+};
+const hasUnresolved = () => [...receipts.values()].some((r) => r.pending || r.uncertain || (r.decision && !r.error));
+function maybeReload() {
+  if (!reloadPending || reloading || hasUnresolved() || isEditing()) return false;
+  reloading = true;
+  stream?.close();
+  location.reload();
+  return true;
+}
 const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
 const hostedCardData = new WeakMap();
 const ccVisualCache = new WeakMap();
@@ -1015,6 +1031,7 @@ async function fetchItem(id, force = false) {
     || lastAnswer?.id === id
     || Boolean($(`[data-key="card-${CSS.escape(id)}"]`));
   if (needsRender) render();
+  maybeReload();
 }
 
 function citePopover() {
@@ -3038,12 +3055,14 @@ async function act(action, value, { receiptId, label = '', answer = false, head,
     if (decision) reconcileReceipt(id, decisionOf(id));
     refresh();
     render();
+    maybeReload();
     return true;
   } catch {
     receipt.pending = false;
     if (decision && reconcileReceipt(id, decisionOf(id))) {
       refresh();
       render();
+      maybeReload();
       return true;
     }
     receipt.uncertain = decision
@@ -3300,6 +3319,7 @@ document.addEventListener('submit', async (event) => {
     if (form.isConnected) $('textarea', form).value = '';
     if (!id) $('#ask-dialog')?.close();
     render();
+    maybeReload();
   }
 });
 
@@ -3401,6 +3421,7 @@ async function earlier() {
 
 let stream = null;
 let streamDrive = null;
+const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes(route.page) ? route.id || '' : '');
 
 function inView(page, id) {
@@ -3435,6 +3456,7 @@ function connectStream(drive = route.params.has('drive') ? route.params.get('dri
   stream.addEventListener('error', () => { setConnection('<span class="connection-dot reconnecting"></span>Reconnecting'); });
   stream.addEventListener('message', (event) => {
     const message = JSON.parse(event.data);
+    if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
     view = applyView('history' in message ? null : view, message.view);
     streamDrive = view.drive;
     syncDriveHash(view.drive);
@@ -3451,6 +3473,7 @@ function connectStream(drive = route.params.has('drive') ? route.params.get('dri
     for (const [id] of receipts) {
       if (id in view.decisions) reconcileReceipt(id, view.decisions[id]);
     }
+    if (maybeReload()) return;
     refreshOpenPage();
     render();
     if (!warmed) {
@@ -3465,6 +3488,8 @@ function connectStream(drive = route.params.has('drive') ? route.params.get('dri
 
 if (!location.hash || location.hash === '#main') { history.replaceState(null, '', '#/queue'); route = readRoute(); }
 connectStream();
+document.addEventListener('focusout', () => { if (reloadPending) queueMicrotask(maybeReload); });
+$('#ask-dialog')?.addEventListener('close', () => { if (reloadPending) queueMicrotask(maybeReload); });
 let resizeSeq = 0;
 let readyDeadline = 0;
 window.addEventListener('resize', () => { resizeSeq += 1; });

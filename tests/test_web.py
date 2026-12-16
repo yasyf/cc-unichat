@@ -6123,3 +6123,163 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
     ]
     assert settled["receipt"] == "" and "Answered" in settled["answered"] and "Yes" in settled["answered"]
     assert settled["footerUndo"] is True and settled["btns"] == imm["btns"]
+
+
+@pytest.mark.anyio
+async def test_dashboard_reloads_on_asset_mismatch_after_inflight_answer_and_editing_settle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Ship fix?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    dec_id = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_assets, next_assets = web.ASSETS, "next-dashboard-build"
+    orig_served, orig_act, orig_stream = web.served, channel.act, channel.stream
+    served_paths: list[str] = []
+    act_posts: list[str] = []
+    streams: list[asyncio.StreamWriter] = []
+    release_act = asyncio.Event()
+    probe_html = (
+        f'<!doctype html><html><body style="margin:0">'
+        f'<iframe id="app" src="/#/item/{dec_id}" style="width:1280px;height:720px;border:0"></iframe>'
+        f"</body></html>"
+    ).encode()
+
+    def wrapped_served(path: str, token: str) -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/upgrade":
+            monkeypatch.setattr(web, "ASSETS", next_assets)
+            for writer in streams:
+                writer.close()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/release":
+            release_act.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        served_paths.append(path)
+        return orig_served(path, token)
+
+    async def wrapped_act(body: dict[str, str], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append(body["action"])
+        await release_act.wait()
+        reply = await orig_act(body, allowed)
+        channel.flush()
+        return reply
+
+    async def wrapped_stream(
+        writer: asyncio.StreamWriter, after: int, drive: str | None, about: str | None
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(writer, after, drive, about)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const decId = {json.dumps(dec_id)};
+      const frame = document.getElementById("app");
+      let loads = 1;
+      let onLoad = null;
+      frame.addEventListener("load", () => {{ loads += 1; onLoad?.(); }});
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const doc = () => frame.contentDocument;
+      const meta = () => doc().querySelector("meta[name=ccu-assets]")?.content ?? "";
+      await frame.contentWindow.__ccuReady();
+      const initial = {{ loads, assets: meta() }};
+
+      let sawDrop = false;
+      const reconnected = new Promise((r) => {{
+        const conn = doc().getElementById("connection");
+        const mo = new MutationObserver(() => {{
+          const t = conn.textContent.trim();
+          if (t === "Reconnecting") sawDrop = true;
+          else if (sawDrop && t === "Connected") {{ mo.disconnect(); r(); }}
+        }});
+        mo.observe(conn, {{ childList: true, subtree: true, characterData: true }});
+      }});
+      doc().querySelector(`[data-answer="${{decId}}"][data-value="Yes"]`).click();
+      await fetch("/test/upgrade");
+      await reconnected;
+      await raf2();
+      const duringInflight = {{
+        loads,
+        assets: meta(),
+        receipt: doc().querySelector(`[data-key="receipt-${{decId}}"]`)?.textContent?.trim() ?? "",
+      }};
+
+      const details = doc().querySelector(`[data-composer="${{decId}}"]`);
+      details.open = true;
+      const box = details.querySelector("textarea");
+      box.focus();
+      box.value = "Wait, check latency";
+      box.dispatchEvent(new Event("input", {{ bubbles: true }}));
+      await fetch("/test/release");
+      if (!doc().querySelector(".answered")) {{
+        await new Promise((r) => {{
+          const mo = new MutationObserver(() => {{
+            if (doc().querySelector(".answered")) {{ mo.disconnect(); r(); }}
+          }});
+          mo.observe(doc().getElementById("screen"), {{ childList: true, subtree: true }});
+        }});
+      }}
+      await raf2();
+      const duringEditing = {{
+        loads,
+        assets: meta(),
+        draft: doc().querySelector(`[data-composer="${{decId}}"] textarea`)?.value ?? "",
+        answered: doc().querySelector(".answered")?.textContent?.trim() ?? "",
+      }};
+
+      const reloaded = new Promise((r) => {{ onLoad = r; }});
+      const liveBox = doc().querySelector(`[data-composer="${{decId}}"] textarea`);
+      liveBox.focus();
+      liveBox.value = "";
+      liveBox.dispatchEvent(new Event("input", {{ bubbles: true }}));
+      liveBox.blur();
+      await reloaded;
+      await frame.contentWindow.__ccuReady();
+      await raf2();
+      const afterReload = {{
+        loads,
+        assets: meta(),
+        answered: doc().querySelector(".answered")?.textContent?.trim() ?? "",
+      }};
+      const out = {{ initial, duringInflight, duringEditing, afterReload }};
+      document.documentElement.dataset.probe = JSON.stringify(out);
+    }})()"""
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "asset-reload", size=(1280, 720), wait=wait_js)
+    finally:
+        for writer in streams:
+            writer.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    probed = json.loads(html.unescape(match[1]))
+    assert probed["initial"] == {"loads": 1, "assets": orig_assets}
+    assert probed["duringInflight"] == {"loads": 1, "assets": orig_assets, "receipt": "Sending… · Yes"}
+    assert probed["duringEditing"]["loads"] == 1 and probed["duringEditing"]["assets"] == orig_assets
+    assert probed["duringEditing"]["draft"] == "Wait, check latency"
+    assert "Answered" in probed["duringEditing"]["answered"] and "Yes" in probed["duringEditing"]["answered"]
+    assert probed["afterReload"]["loads"] == 2 and probed["afterReload"]["assets"] == next_assets
+    assert "Answered" in probed["afterReload"]["answered"] and "Yes" in probed["afterReload"]["answered"]
+    assert act_posts == [f"answer:{dec_id}"] and daemon.state[dec_id].answer == "Yes"
+    assert served_paths.count("/") == 2 and served_paths.count("/app.js") == 2
