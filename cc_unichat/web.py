@@ -27,6 +27,7 @@ from .run import box_lines, steps
 from .threads import placed
 
 PORT, TOKEN, PAGE = 41330, b"{{token}}", 200
+COALESCE = 2.0
 RANKS = ("Incident", "Priority", "")
 NAV = (("queue", "Queue"), ("now", "Now"), ("agents", "Agents"), ("history", "History"))
 KEYS = {"a": "Approve the PR in focus", "u": "Undo your answer", "1-9": "Pick that option", "j": "Next item"}
@@ -643,6 +644,7 @@ class Web:
         self.streams: dict[asyncio.Event, dict[str, Any]] = {}
         self.digests: dict[asyncio.Event, list[dict[str, Any]]] = {}
         self.followers: dict[asyncio.Event, str] = {}
+        self.timer: asyncio.TimerHandle | None = None
         self.awake = asyncio.Event()  # set by the first event once the daemon is ready
         daemon.watchers.append(self.changed)
         sql, db = f"create index moments on events (seq) where {MOMENTS}", daemon.log.db
@@ -679,18 +681,32 @@ class Web:
                 woke.set()
         if not self.streams:
             return
-        now = self.daemon.now()
-        views = {d: (v := project(after, now, d), fingerprints(v)) for d in set(self.drives.values())}
         m = moment(event, after, lane_names(after))
         was = before.subjects.get(m["subject"]) if m and m["kind"] in ("merged", "run.ended") else None
         told, said = news(before, after), [m] if m and not (isinstance(was, Change | Run) and not was.open) else []
+        for p in self.streams.values():
+            if told:
+                p["news"] = [*p.get("news", []), *told][-PAGE:]
+            if said:
+                p["moments"] = [*p.get("moments", []), *said][-PAGE:]
+        if self.timer is None:
+            self.timer = asyncio.get_running_loop().call_later(COALESCE, self.flush)
+
+    def flush(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        if not self.streams:
+            return
+        after, now = self.daemon.state, self.daemon.now()
+        views = {d: (v := project(after, now, d), fingerprints(v)) for d in set(self.drives.values())}
         for woke, p in self.streams.items():
             sent, (view, shown) = self.digests[woke], views[self.drives[woke]]
+            told, said = p.get("news", []), p.get("moments", [])
             if shown == sent[1] and not told and not said:
                 continue
             delta = diff_view(sent[0], shown, view)
-            p |= {"seq": after.seq, "view": delta, "news": [*p.get("news", []), *told][-PAGE:]}
-            p["moments"] = [*p.get("moments", []), *said][-PAGE:]
+            p |= {"seq": after.seq, "view": delta, "news": told, "moments": said}
             sent[1] = shown
             woke.set()
 
@@ -883,6 +899,9 @@ class Web:
         finally:
             for d in (self.streams, self.digests, self.drives):
                 d.pop(woke)
+            if not self.streams and self.timer is not None:
+                self.timer.cancel()
+                self.timer = None
 
 
 def pressed(decision: Decision, key: str, head: str | None) -> Outcome:
