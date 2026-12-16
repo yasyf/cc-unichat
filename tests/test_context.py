@@ -3493,3 +3493,42 @@ async def test_context_read_rides_out_a_github_timeout_on_its_fetch(
     kind, _, data = await context.read("1.0", Effect("context.read", {"repo": "o/docs", "commit": sha}), State())
     assert (kind, data["commit"], waited) == ("context.indexed", sha, [context.FETCH_BACKOFF[0]])
     assert [r["id"] for r in data["records"]] == ["store-v2/CH01"]
+
+
+@pytest.mark.anyio
+async def test_context_read_retries_commit_graph_chain_lock_contention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, clone = init_docs_repo(tmp_path)
+    (clone / "context/store-v2/observations").mkdir(parents=True)
+    (clone / "context/store-v2/observations/OB001-a.md").write_text(
+        "---\nid: OB001\nkind: observation\nstatus: open\n---\n# A\n"
+    )
+    git(clone, "add", ".")
+    git(clone, "commit", "-qm", "c1")
+    git(clone, "push", "-qu", "origin", "HEAD")
+    git(clone, "remote", "set-head", "origin", "-a")
+    sha = git(clone, "rev-parse", "HEAD")
+    monkeypatch.setitem(REPOS, "o/docs", Repo("o/docs", {"context": "context"}, clone=clone))
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    real_git, waited = context.git, []
+    lock_err = (
+        f"git fetch: fatal: Unable to create '{clone}/.git/objects/info/commit-graphs/commit-graph-chain.lock': "
+        "File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale"
+    )
+
+    async def contend_once(path: Path, *args: str) -> str:
+        if args[0] == "fetch" and not waited:
+            raise RuntimeError(lock_err)
+        return await real_git(path, *args)
+
+    async def record_wait(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(context, "git", contend_once)
+    monkeypatch.setattr(context, "fetch_wait", record_wait)
+    kind, _, data = await context.read("1.0", Effect("context.read", {"repo": "o/docs", "commit": sha}), State())
+    assert (kind, data["commit"], waited) == ("context.indexed", sha, [context.FETCH_BACKOFF[0]])
+    assert [r["id"] for r in data["records"]] == ["store-v2/OB001"]
+    assert not context.TRANSIENT_FETCH.search(lock_err.replace("File exists.", "Permission denied"))
+    assert not context.TRANSIENT_FETCH.search(lock_err.replace("commit-graph-chain.lock", "index.lock"))
