@@ -26,7 +26,8 @@ from .reduce import HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, digest, lane_of,
 from .run import box_lines, steps
 from .threads import placed
 
-PORT, TOKEN, PAGE = 41330, b"{{token}}", 200
+PORT, TOKEN, ASSET, PAGE = 41330, b"{{token}}", b"{{assets}}", 200
+ASSETS = digest([(SITE / f).read_text() for f in "index.html app.js app.css kinds.js visuals.js package.json".split()])
 COALESCE = 2.0
 RANKS = ("Incident", "Priority", "")
 NAV = (("queue", "Queue"), ("now", "Now"), ("agents", "Agents"), ("history", "History"))
@@ -722,7 +723,7 @@ class Web:
         return {"history": hist, "more": more, "since": 0 if more is not None else after, "range": span}
 
     def snapshot(self, view: Mapping[str, Any], after: int = 0) -> bytes:
-        payload = json.dumps({"view": view, **self.page(after)}, default=sorted)
+        payload = json.dumps({"view": view, "assets": ASSETS, **self.page(after)}, default=sorted)
         return f"id: {self.daemon.state.seq}\ndata: {payload}\n\n".encode()
 
     async def listen(self, port: int = PORT, home: Path | None = None) -> list[str]:
@@ -910,7 +911,8 @@ def served(path: str, token: str) -> tuple[int, bytes]:
     file = (root / name.removeprefix("node_modules/")).resolve()
     if not (file.is_relative_to(root) and file.is_file()):
         return 404, response(404, b"")
-    body = file.read_bytes().replace(TOKEN, token.encode()) if file.name == "index.html" else file.read_bytes()
+    raw = file.read_bytes()
+    body = raw.replace(TOKEN, token.encode()).replace(ASSET, ASSETS.encode()) if file.name == "index.html" else raw
     return 200, response(200, body, TYPES.get(file.suffix, "application/octet-stream"))
 
 
