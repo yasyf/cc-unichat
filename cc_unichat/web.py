@@ -31,8 +31,8 @@ ASSETS = digest([(SITE / f).read_text() for f in "index.html app.js app.css kind
 COALESCE = 2.0
 RANKS = ("Incident", "Priority", "")
 NAV = (("queue", "Queue"), ("now", "Now"), ("agents", "Agents"), ("history", "History"))
-KEYS = {"a": "Approve the PR in focus", "u": "Undo your answer", "1-9": "Pick that option", "j": "Next item"}
-KEYS |= {"k": "Previous item", "o": "Open its full view", "/": "Ask about it"}
+KEYS = {"a": "Approve the PR in focus", "u": "Undo your answer", "1-9": "Pick that option, nine or fewer"}
+KEYS |= {"j": "Next item", "k": "Previous item", "o": "Open its full view", "/": "Ask about it"}
 KEYS |= {"g": "Go to a screen: q queue, n now, a agents, h history"}
 MOMENTS = (
     "kind in ('owner.said', 'decision.answered', 'decide', 'run.ended') or "
@@ -905,7 +905,7 @@ def pressed(decision: Decision, key: str, head: str | None) -> Outcome:
             return "decision.answered", decision.id, {"answer": APPROVE, "source": "web", "head": head}
         case "u" if decision.answer is not None:
             return "decision.undone", decision.id, {"source": "web"}
-        case digit if digit.isdigit() and 0 < int(digit) <= len(labels):
+        case digit if len(labels) <= 9 and digit.isdigit() and 0 < int(digit) <= len(labels):
             return "decision.answered", decision.id, {"answer": labels[int(digit) - 1], "source": "web", "head": head}
     raise WebError(f"{key} does nothing on {decision.id}")
 
