@@ -1593,9 +1593,9 @@ def test_gate_run_scans_stay_flat_as_held_runs_grow(monkeypatch: pytest.MonkeyPa
         monkeypatch.undo()
         assert len([r for r in after.live(Run) if r.held is not None]) == meta_held + int(extra_slot_held)
         assert "$0.20" in after["dec-90"].doc["blocks"][0]["happened"]
-        assert after["run-100"].wait == until(BUDGET)
+        assert after["run-100"] is state["run-100"]
         if extra_slot_held:
-            assert after["run-201"].wait == until("run-200")
+            assert after["run-201"] is state["run-201"]
         return counts[Run], counts[Raise]
 
     one = run_gate(1)

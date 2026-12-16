@@ -8,8 +8,8 @@ from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import reduce
 from . import hosts as host
+from . import reduce
 from .changes import Approval, Change, PastQueue, read, setting
 from .hosts import CURSOR, META, PROFILES, capped, local, seq
 from .meta import Defect
@@ -277,7 +277,7 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
     fresh = {e.data["run"]: e.data for e in effects if e.kind == "run.start" and e.data["run"] in state.subjects}
     state = state.put(*(replace(state[id], held=dict(data)) for id, data in fresh.items())) if fresh else state
     js = enumerate(e for e in effects if e.kind == "judge")
-    judges = [(n, e) for n, e in js if (e.data.get("about") or "") in state.subjects]
+    judges = [(n, e) for n, e in js if e.data.get("about") in state.subjects]
     held, all_raises = [r for r in state.live(Run) if r.held is not None], list(state.of(Raise))
     raises = [r for r in all_raises if r.open]
     if not (judges or held or raises):
@@ -321,7 +321,7 @@ def gate(before: State, state: State, event: Event, effects: list[Effect]) -> Re
         key, wait = why
         if wait.until == {BUDGET} and BUDGET not in state.subjects:
             state = state.put(replace(budget(state), wait=Wait(deadline=bounds(event.at, z)[1])))
-        state, stopping = state.put(replace(run, wait=wait)), stopping | {run.id}
+        state, stopping = state if run.wait == wait else state.put(replace(run, wait=wait)), stopping | {run.id}
         if wait.until == {BUDGET} and key not in blocked:
             state, told = tell(state, event, run, key, day, book)
             released, blocked = released + told, blocked | ({key} if told else set())
@@ -401,7 +401,7 @@ def model_of(run: Run) -> str | None:
 def summary(state: State, at: float) -> dict[str, Any]:
     plan, (start, end) = budget(state), bounds(at, budget(state).zone)
     runs, works = spent(state, at, plan.zone), drives(state)
-    total, kinds, by_key = sum(r.dollars for r in runs), defaultdict(int), defaultdict(float)
+    total, kinds, by_key = sum(r.dollars for r in runs), defaultdict(int), tally(state, runs, works)
     by: dict[str, dict[str, float]] = {k: defaultdict(float) for k in ("lane", "role", "model", "class", "ask")}
     for r in runs:
         if r.dollars:
@@ -409,17 +409,14 @@ def summary(state: State, at: float) -> dict[str, Any]:
             cols = {"lane": lane, "role": r.role, "model": model_of(r), "class": "meta" if lane == META else "product"}
             for k, v in (cols | {"ask": ask_of(state, r.id)}).items():
                 by[k][v or "unknown"] += r.dollars
-            by_key[key_of(state, r, works)] += r.dollars
         for key, count in r.tokens.items():
             kinds[key.rpartition("/")[2]] += count
     merged = [c for c in state.of(Change) if c.status == "merged" and start <= c.active < end]
     answered = {p.about for p in state.of(Post) if p.done and start <= p.at < end}
     product, meta = by["class"].get("product", 0.0), by["class"].get("meta", 0.0)
-    by_key["meta"] = meta
-    keys = (*plan.ceilings, *sorted((k for k in by_key if k not in RANKS), key=seq), "meta")
     caps = {
         RANKS[k] if k in RANKS else f"drive {drive_name(state, k)} ({k})": [by_key[k], ceiling(state, k, at)]
-        for k in keys
+        for k in (*plan.ceilings, *sorted((k for k in by_key if k not in RANKS), key=seq), "meta")
     }
     out = {"day": today(at, plan.zone), "dollars": total, "by": {k: dict(v) for k, v in by.items()}}
     out |= {"tokens": dict(kinds), "ceilings": caps, "per_merged_change": product / len(merged) if merged else None}
