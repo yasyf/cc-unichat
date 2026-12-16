@@ -12,7 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import cli, picture, reduce
-from cc_unichat.daemon import STARTING, Daemon
+from cc_unichat.daemon import START_PREP, STARTING, Daemon, start_prep
 from cc_unichat.effects import Outcome, Refused
 from cc_unichat.log import Log
 from cc_unichat.model import Ask, Effect, Post, Run, State
@@ -1489,6 +1489,105 @@ async def test_in_flight_publish_does_not_overlap_when_lease_passes(tmp_path: Pa
         assert daemon.state.defects == {}
     finally:
         release.set()
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+async def test_restart_replay_bounds_expensive_launch_prep_without_blocking_daemon_or_holding_slots_for_running_jobs(
+    tmp_path: Path,
+) -> None:
+    log = Log(tmp_path / "log.db")
+    state, _ = log.append(State(), 0.0, "budget.configured", BUDGET, DEFAULT | {"caps": 20, "job_caps": 20})
+    state, _ = log.append(state, 0.0, "lane.configured", "lane-a", {"channel": "C1"})
+    state, _ = log.append(state, 0.0, "lane.asked", "lane-a", {"text": "go"})
+    ask_id = f"ask-{state.seq}"
+    queued_tasks = [
+        *({"brief": f"r{i}", "role": "research"} for i in range(3)),
+        {"brief": "lj", "role": "job", "repo": "o/r", "needs": {"command": "true", "host": "local"}},
+        *({"brief": f"b{i}", "role": "builder"} for i in range(2)),
+        *({"brief": f"bj{i}", "role": "job", "needs": {"command": "true", "host": "box"}} for i in range(3)),
+    ]
+    for data in queued_tasks:
+        state, _ = log.append(state, 0.0, "task", ask_id, data)
+    expected_starts = len(queued_tasks) + 1
+    assert len(log.pending("run.start")) == expected_starts
+    log.db.close()
+
+    active = {"checkout": 0, "claim": 0}
+    peak = {"checkout": 0, "claim": 0}
+    gates: dict[str, list[asyncio.Event]] = {"checkout": [], "claim": []}
+    changed, owner_started, finish_jobs = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    following: set[str] = set()
+
+    async def start_run(id: str, effect: Effect, cur: State) -> Outcome:
+        rid, key = effect.data["run"], start_prep(cur, effect.data)
+        if key is None:
+            owner_started.set()
+            changed.set()
+            return "run.started", rid, {"host": "local", "stream": f"/s/{rid}.jsonl", "pid": 1}
+        active[key] += 1
+        peak[key] = max(peak[key], active[key])
+        gates[key].append(gate := asyncio.Event())
+        changed.set()
+        try:
+            await gate.wait()
+        finally:
+            active[key] -= 1
+            changed.set()
+        host = "local" if key == "checkout" else "m-1"
+        return "run.started", rid, {"host": host, "stream": f"/s/{rid}.jsonl", "pid": 1}
+
+    async def follow_run(id: str, effect: Effect, cur: State) -> Outcome:
+        following.add(effect.data["run"])
+        changed.set()
+        await finish_jobs.wait()
+        return "run.ended", effect.data["run"], {"outcome": "ok"}
+
+    async def release_host(id: str, effect: Effect, cur: State) -> Outcome:
+        return "host.released", effect.data["release"], {}
+
+    daemon = Fakes().daemon(
+        tmp_path, **{"run.start": start_run, "run.follow": follow_run, "host.release": release_host}
+    )
+    try:
+        daemon.started()
+        daemon.resume()
+
+        async def wait_for(pred: Any) -> None:
+            async def spin() -> None:
+                while not pred():
+                    changed.clear()
+                    await changed.wait()
+
+            await asyncio.wait_for(spin(), 5.0)
+
+        await wait_for(lambda: owner_started.is_set() and active == {"checkout": START_PREP, "claim": START_PREP})
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert active == {"checkout": START_PREP, "claim": START_PREP}
+        assert peak == {"checkout": START_PREP, "claim": START_PREP}
+        assert daemon.answer({"kind": "show", "subject": ask_id})["words"] == "go"
+
+        while len(following) < expected_starts:
+            for key in ("checkout", "claim"):
+                while gates[key]:
+                    gates[key].pop(0).set()
+            if len(following) < expected_starts:
+                await wait_for(lambda: len(following) >= expected_starts or any(gates.values()))
+
+        assert len(following) == expected_starts and not finish_jobs.is_set()
+        assert peak == {"checkout": START_PREP, "claim": START_PREP}
+        assert daemon.log.pending("run.start") == []
+
+        finish_jobs.set()
+        await settle(daemon)
+        assert daemon.log.pending() == [] and daemon.state.defects == {}
+    finally:
+        finish_jobs.set()
+        for pending_gates in gates.values():
+            for gate in pending_gates:
+                gate.set()
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
