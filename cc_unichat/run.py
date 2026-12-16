@@ -875,11 +875,6 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         resume = found["session"] if found and not found["step"] else resume
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
         argv, lead = command(data["role"], resume, not sprite, picked, rules, root=root, fork=fork, effort=effort)
-        want_trees = not sprite and profile.get("checkout") and not gate.exists()
-        repo_name = sub.repo if isinstance(sub, Task) else None
-        wrun = hosts.latest_run(state, w) if isinstance(sub, Task) and fresh and (w := sub.needs.get("work")) else None
-        ref = hosts.work_ref(sub, wrun.head if wrun else None, sprite) if isinstance(sub, Task) else None
-        trees = await checkouts(id, repo_name, ref) if want_trees else []
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
@@ -889,9 +884,14 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             head["step"] = found["step"] or step
         elif not head:
             head = await claim_box(step)
-            guard_stopped(state, cur)
         if not gate.exists():
+            guard_stopped(state, cur)
             write_private(stream, json.dumps(head) + "\n")
+        repo_name = sub.repo if isinstance(sub, Task) else None
+        wrun = hosts.latest_run(state, w) if isinstance(sub, Task) and fresh and (w := sub.needs.get("work")) else None
+        ref = hosts.work_ref(sub, wrun.head if wrun else None, sprite) if isinstance(sub, Task) else None
+        want_trees = head.get("host") == "local" and profile.get("checkout") and not gate.exists()
+        trees = await checkouts(id, repo_name, ref) if want_trees else []
         if sprite:
             await keyed(head["host"])
             tree, baked = box_tree(repo_name)
