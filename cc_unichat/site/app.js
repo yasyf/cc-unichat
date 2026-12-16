@@ -1431,7 +1431,7 @@ function driveSwitcherHTML() {
   const options = view.drives.map((d) => {
     const active = d.id === view.drive;
     const label = d.id ? headingCase(d.title) : d.title;
-    return `<a href="${esc(withDrive(base, d.id))}" class="collection-link drive-link ${active ? 'selected' : ''}"${active ? ' aria-current="true"' : ''} title="${esc(label)}"><span class="project-symbol" aria-hidden="true"></span><span>${esc(label)}</span></a>`;
+    return `<a href="${esc(withDrive(base, d.id))}" class="collection-link drive-link ${active ? 'selected' : ''}" data-drive="${esc(d.id)}"${active ? ' aria-current="true"' : ''} title="${esc(label)}"><span class="project-symbol" aria-hidden="true"></span><span>${esc(label)}</span></a>`;
   }).join('');
   return `<section aria-label="Drive"><h2 class="nav-label">Drive</h2><details class="drive-switcher" data-key="drive-switcher"><summary class="drive-trigger" title="${esc(current)}"><span class="project-symbol" aria-hidden="true"></span><span class="drive-current">${esc(current)}</span><span class="drive-caret" aria-hidden="true">▾</span></summary><div class="drive-menu">${options}</div></details></section>`;
 }
@@ -3217,9 +3217,11 @@ document.addEventListener('keydown', (event) => {
 });
 
 document.addEventListener('click', (event) => {
-  if (!event.target.closest('.drive-switcher') || event.target.closest('.drive-link')) {
+  const driveLink = event.target.closest('.drive-link');
+  if (!event.target.closest('.drive-switcher') || driveLink) {
     for (const el of document.querySelectorAll('.drive-switcher[open]')) el.open = false;
   }
+  if (driveLink) rememberDrive(driveLink.dataset.drive);
   const cite = event.target.closest('.cite-link[data-cite-id]');
   if (cite) { event.preventDefault(); toggleCitation(cite, cite.dataset.citeId); return; }
   if (citeState.id && !event.target.closest('#cite-popover')) hideCitation(true);
@@ -3422,6 +3424,9 @@ async function earlier() {
 let stream = null;
 let streamDrive = null;
 const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
+const DRIVE_KEY = 'ccu:drive';
+const savedDrive = () => { try { return localStorage.getItem(DRIVE_KEY); } catch { return null; } };
+const rememberDrive = (drive) => { if (drive != null) try { localStorage.setItem(DRIVE_KEY, drive); } catch {} };
 const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes(route.page) ? route.id || '' : '');
 
 function inView(page, id) {
@@ -3445,7 +3450,9 @@ function refreshOpenPage() {
   if (decId && !(decId in (view.decisions ?? {})) && fetchedItems.has(decId) && fetchedItems.get(decId) !== false) fetchItem(decId, true);
 }
 
-function connectStream(drive = route.params.has('drive') ? route.params.get('drive') : null, about = routeAbout()) {
+function connectStream(drive, about = routeAbout()) {
+  let remember = drive === undefined && !route.params.has('drive') && !about;
+  if (drive === undefined) drive = route.params.has('drive') ? route.params.get('drive') : about ? null : savedDrive();
   stream?.close();
   streamDrive = drive;
   const qs = new URLSearchParams();
@@ -3459,6 +3466,7 @@ function connectStream(drive = route.params.has('drive') ? route.params.get('dri
     if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
     view = applyView('history' in message ? null : view, message.view);
     streamDrive = view.drive;
+    if (remember) { remember = false; rememberDrive(view.drive); }
     syncDriveHash(view.drive);
     if ('history' in message && !message.since) {
       [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
