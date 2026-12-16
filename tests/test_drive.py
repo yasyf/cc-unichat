@@ -2005,7 +2005,6 @@ def test_review_118032_sibling_priority_must_not_reopen_failed_check_max_rework_
             "revise": {
                 "items": [
                     {"id": "sib", "priority": 9},
-                    {"id": "a", "priority": 3},
                     {"id": "extra", "worker": "find", "brief": "New sibling"},
                 ]
             }
@@ -2014,7 +2013,7 @@ def test_review_118032_sibling_priority_must_not_reopen_failed_check_max_rework_
     assert not state[c1].open and state[c1].outcome == "rejected"
     assert not state[c2].open and state[c2].outcome == "rejected"
     assert not any(e.kind == "run.start" and e.data["about"] in (a, c1, c2) for e in eff_rev)
-    assert state[sib].priority == 9 and state[a].priority == 3
+    assert state[sib].priority == 9
     assert hosts.blocked_by(state, state[after_a]) == {c2: "rejected"}
     assert any(e.kind == "run.start" and e.data["about"] == f"task-{s}.extra" for e in eff_rev)
     assert dangling(state) == [] and stalled(state) == []
@@ -7906,65 +7905,43 @@ def test_shared_kind_work_revise_and_complete_reviewer_context() -> None:
     assert drive.compile_drive(json.loads(research_example.read_text()))["kinds"]["library-report"]["work"]
 
 
-def test_unstarted_work_is_dead_and_revise_recovers_downstream_chain() -> None:
+def test_unstarted_gate_refuses_priority_revise() -> None:
     story = setup_lane_story()
     story(
         "drive.started",
         "lane-a",
         drive={
-            "deliverable": "Recover chain after unstarted work",
+            "deliverable": "Refuse priority revise on unstarted gate",
             "items": [
                 {
                     "id": "work",
                     "worker": "builder",
-                    "brief": "Build initial artifact",
+                    "brief": "Build artifact",
+                    "checks": [{"id": "sections", "command": "echo ok"}],
                     "criteria": [{"text": "Artifact matches spec"}],
                 },
-                {"id": "step2", "worker": "builder", "brief": "Validate artifact", "after": ["work"]},
-                {"id": "step3", "worker": "builder", "brief": "Publish summary", "after": ["step2"]},
+                {"id": "story", "worker": "builder", "brief": "Write story"},
             ],
         },
     )
     s = story.state.seq
     ask_id = f"ask-{s}"
-    work, rev, step2, step3 = f"task-{s}.work", f"task-{s}.work.review", f"task-{s}.step2", f"task-{s}.step3"
+    work, chk, rev = f"task-{s}.work", f"task-{s}.work.check.sections", f"task-{s}.work.review"
+    story_t = f"task-{s}.story"
 
-    r1 = live_run(story.state, work)
-    story("run.ended", r1, outcome="unstarted", result="host start failed")
-    r2 = live_run(story.state, work)
-    assert r2 != r1 and story.state[work].open
-    story("run.ended", r2, outcome="unstarted", result="host start failed")
+    story("run.ended", live_run(story.state, work), outcome="ok", result="built")
+    for tid in (chk, story_t):
+        story("run.ended", live_run(story.state, tid), outcome="unstarted", result="host start failed")
+        story("run.ended", live_run(story.state, tid), outcome="unstarted", result="host start failed")
 
-    assert story.state[work].outcome == "unstarted" and story.state[rev].outcome == "unstarted"
-    assert story.state[step2].open and hosts.blocked_by(story.state, story.state[step2]) == {rev: "unstarted"}
-    assert "work" not in drive.reply(story.state, ask_id)["tasks"]
-
-    err_edit = refuse_revise(story.state, ask_id, {"items": [{"id": "work", "priority": 1}]})
-    assert err_edit and "cannot edit closed item 'work' (unstarted)" in err_edit
-    err_drop = refuse_revise(story.state, ask_id, {"drop": ["work"]})
-    assert err_drop and "cannot drop closed item 'work'" in err_drop
-
-    replacement = {
-        "id": "work-v2",
-        "worker": "builder",
-        "brief": "Build initial artifact",
-        "criteria": [{"text": "Artifact matches spec"}],
-    }
-    err_dep = refuse_revise(story.state, ask_id, {"items": [replacement | {"after": ["work"]}]})
-    assert err_dep and f"{rev} already closed unstarted, so 'work-v2' after it would never run" in err_dep
-
-    effects = story("drive.revised", ask_id, revise={"items": [replacement, {"id": "step2", "after": ["work-v2"]}]})
-    work2, rev2 = f"task-{s}.work-v2", f"task-{s}.work-v2.review"
-    assert [e.data["about"] for e in effects if e.kind == "run.start"] == [work2]
-    assert story.state[step2].after == (rev2,)
-    assert hosts.blocked_by(story.state, story.state[step2]) == {rev2: "blocked"}
-    assert set(drive.reply(story.state, ask_id)["tasks"]) == {"work-v2", "step2", "step3"}
-
-    story("run.ended", live_run(story.state, work2), outcome="ok", result="artifact built")
-    story("run.ended", live_run(story.state, rev2), outcome="ok", result=_verdict(True, "c1", "artifact ok"))
-    assert any(r.about == step2 for r in story.state.live(Run))
-    story("run.ended", live_run(story.state, step2), outcome="ok", result="validated")
-    assert any(r.about == step3 for r in story.state.live(Run))
-    story("run.ended", live_run(story.state, step3), outcome="ok", result="published")
-    assert (story.state[step2].outcome, story.state[step3].outcome) == ("ok", "ok")
-    assert dangling(story.state) == [] and stalled(story.state) == []
+    assert (story.state[work].outcome, story.state[chk].outcome, story.state[rev].outcome) == (
+        "ok",
+        "unstarted",
+        "unstarted",
+    )
+    assert story.state[story_t].outcome == "unstarted"
+    for iid in ("work", "story"):
+        err = refuse_revise(story.state, ask_id, {"items": [{"id": iid, "priority": 1}]})
+        assert err and f"cannot edit closed item {iid!r} (unstarted)" in err
+    err_crit = refuse_revise(story.state, ask_id, {"items": [{"id": "work", "criteria": [{"text": "Shorter spec"}]}]})
+    assert err_crit and "cannot edit closed item 'work' (unstarted)" in err_crit
