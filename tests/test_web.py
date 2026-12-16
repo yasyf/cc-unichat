@@ -5834,7 +5834,8 @@ async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_
         daemon.submit("run.alive", r1_id, {"progress": "Edit: b.py"})
         daemon.submit("run.alive", r2_id, {"progress": "Read: c.py"})
         daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Ship coalescing?"}})
-        daemon.submit("owner.said", "web/burst", {"text": "Follow-up during burst"})
+        dec_burst = f"dec-{daemon.state.seq}"
+        daemon.submit("owner.said", "web/burst", {"text": "Follow-up during burst", "about": dec_burst})
         daemon.submit("run.alive", r1_id, {"progress": "Bash: final"})
         daemon.submit("run.alive", r2_id, {"progress": "Bash: d2 final"})
 
@@ -6106,9 +6107,8 @@ async def test_selected_drive_scopes_history_spend_now_counts_and_links(tmp_path
             "const patch = (s, h) => { patched[s] = h; };",
             "const $ = () => ({ hidden: false });",
             "const renderMapFold = () => {}, shouldShowMap = () => false, mapHTML = () => '';",
-            "const isHiddenTestAsk = () => false, isQueuePage = () => route.page === 'queue';",
-            "const visibleProjectLanes = (p) => p.lanes, visibleLaneAsks = (e) => e.asks;",
-            "const subject = () => null, runChip = () => '', errorFold = () => '', subjectRow = () => '';",
+            "const isQueuePage = () => route.page === 'queue';",
+            "const subject = () => null, runChip = () => '', subjectRow = () => '';",
             "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
             "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
             "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],

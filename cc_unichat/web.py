@@ -222,10 +222,6 @@ def live_drives(state: State) -> set[str]:
     return spend.drives(state) & {a.id for a in state.live(Ask)}
 
 
-def drive_of(state: State, works: set[str], ask: Subject | None) -> str:
-    return (spend.ask_drive(state, works, ask.id) or "") if works and isinstance(ask, Ask) else ""
-
-
 def run_home(state: State, works: set[str], r: Run) -> str:
     if not works:
         return ""
@@ -242,7 +238,7 @@ def moment_drive(state: State, works: set[str], m: Mapping[str, Any]) -> str:
 
 
 def drives(state: State, live_asks: Sequence[Ask], works: set[str]) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    homes = {a.id: drive_of(state, works, a) for a in live_asks}
+    homes = {a.id: spend.ask_drive(state, works, a.id) or "" for a in live_asks}
     recent: dict[str, int] = {}
     for r in state.live(Run):
         if r.role != "judge" and (d := run_home(state, works, r)):
@@ -262,7 +258,7 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
     if drive == "" or (drive and isinstance(state.subjects.get(drive), Ask)):
         selected = drive
     elif about and (aid := spend.ask_of(state, about) or spend.ask_of(state, bare)):
-        selected = drive_of(state, works, state.subjects.get(aid))
+        selected = spend.ask_drive(state, works, aid) or ""
     elif about and isinstance(
         ln := state.subjects.get(getattr(state.subjects.get(about), "about", None) or bare), Lane
     ):

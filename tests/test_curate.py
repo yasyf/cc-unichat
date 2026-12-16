@@ -1572,7 +1572,7 @@ def test_open_decision_fold_guard_with_multiple_decisions_and_decision_pages() -
     # Decision page for d1 (live root card c1) can fold under a plain same-place reply, while a decision page for d2
     # (no live root card yet) cannot fold under a plain reply — only under a same-place cover carrying d2's buttons.
     story("page", d1, title="First decision notes", blocks=[{"kind": "text", "text": "Context for d1."}])
-    page_d1 = next(p.id for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
+    page_d1 = next(p.id for p in story.state.of(Post) if p.about == f"page-{d1}")
     deliver(story, page_d1, 325)
     reply_plain_c1 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "note"}]}, to=c1)[0].data["post"]
     deliver(story, reply_plain_c1, 327)
@@ -1583,7 +1583,7 @@ def test_open_decision_fold_guard_with_multiple_decisions_and_decision_pages() -
     assert story.state[page_d1].folded is True and story.state[page_d1].cover == reply_plain_c1
 
     story("page", d2, title="Second decision notes", blocks=[{"kind": "text", "text": "Context for d2."}])
-    page_d2 = next(p.id for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
+    page_d2 = next(p.id for p in story.state.of(Post) if p.about == f"page-{d2}")
     story.state = story.state.put(replace(story.state[page_d2], to=story.state[c1].ref))
     deliver(story, page_d2, 330)
     reply_plain_2 = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "plain note"}]}, to=c1)[0].data[
@@ -1601,15 +1601,17 @@ def test_open_decision_fold_guard_with_multiple_decisions_and_decision_pages() -
     ]
     assert story.state[page_d2].folded is True and story.state[page_d2].cover == reply_d2
 
-    # A second decision page for d2 can also be covered by a newer decision page for d2 in the same place.
-    story("page", d2, title="Second decision notes v2", blocks=[{"kind": "text", "text": "v2"}])
-    page_d2_a = next(p.id for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
-    story.state = story.state.put(replace(story.state[page_d2_a], to=story.state[c1].ref))
-    deliver(story, page_d2_a, 336)
-    story("page", d2, title="Second decision notes v3", blocks=[{"kind": "text", "text": "v3"}])
-    page_d2_b = next(p.id for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
-    story.state = story.state.put(replace(story.state[page_d2_b], to=story.state[c1].ref))
-    deliver(story, page_d2_b, 338)
+    # A legacy decision page for d2 can also be covered by a newer decision page for d2 in the same place.
+    for pid, post_id, title, ts in (
+        ("page-legacy-a", "post-legacy-a", "Second decision notes v2", 336),
+        ("page-legacy-b", "post-legacy-b", "Second decision notes v3", 338),
+    ):
+        pg = pages.Page(id=pid, wait=None, about=d2, lane="lane-a", title=title, at=story.at)
+        doc = {"blocks": [{"kind": "text", "text": f"{{{pid}|{title}}}"}]}
+        post = Post(id=post_id, wait=None, about=pid, channel="C1", to=story.state[c1].ref, doc=doc, at=story.at)
+        story.state = story.state.put(pg, post)
+        deliver(story, post_id, ts)
+    page_d2_a, page_d2_b = "post-legacy-a", "post-legacy-b"
     assert reduce.fold_blocked(story.state.subjects, story.state[page_d2_a], (), page_d2_b) is None
     assert story("curated", "lane-a", fold=[page_d2_a], covers={page_d2_a: page_d2_b}) == [
         Effect("publish", {"post": page_d2_a})
