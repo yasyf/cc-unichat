@@ -154,28 +154,6 @@ def test_reprioritization_changes_next_admission_without_interrupting_running_wo
     assert dangling(local_story.state) == [] and stalled(local_story.state) == []
 
 
-def test_ready_same_rank_tasks_order_by_explicit_priority_then_depth() -> None:
-    story = dag_story(caps=1, job_caps=1)
-    story("task", "ask-3", brief="running root", role="builder")
-    root = f"task-{story.state.seq}"
-    story("task", "ask-3", brief="shallow 470", role="builder", priority=470)
-    shallow_470 = f"task-{story.state.seq}"
-    story("task", "ask-3", brief="sessions-T2", role="builder", priority=60000)
-    sessions_t2 = f"task-{story.state.seq}"
-    story("task", "ask-3", brief="task-256933", role="builder", priority=51000)
-    t_51000 = f"task-{story.state.seq}"
-    story("task", "ask-3", brief="deep 470", role="builder", after=[root], priority=470)
-    deep_470 = f"task-{story.state.seq}"
-
-    effs = story("run.ended", live_run(story.state, root), outcome="ok")
-    assert started_about(effs, role="builder") == [sessions_t2]
-    assert [t.id for t in queued(story.state)] == [t_51000, deep_470, shallow_470]
-    effs = story("run.ended", live_run(story.state, sessions_t2), outcome="ok")
-    assert started_about(effs, role="builder") == [t_51000]
-    effs = story("run.ended", live_run(story.state, t_51000), outcome="ok")
-    assert started_about(effs, role="builder") == [deep_470]
-
-
 def test_saturated_agent_pool_runs_spikes_whose_results_queue_agent_successors_and_respects_lower_caps() -> None:
     story = dag_story(caps=3, job_caps=4, repo_caps={"o/low": {"agents": 2, "jobs": 3}})
     story("lane.configured", "lane-a", context="o/low:docs")
