@@ -1,5 +1,3 @@
-import hljs from "./vendor/highlight.js@11.12.0/highlight.min.js";
-
 const HLJS = new URL("./vendor/highlight.js@11.12.0/", import.meta.url);
 const ARCH_MAP = new URL("./node_modules/cc-ui/dist/arch-map.js", import.meta.url);
 const MERMAID = new URL("./vendor/mermaid@12.3.0/mermaid.esm.min.mjs", import.meta.url);
@@ -72,12 +70,23 @@ const CSS = `
 
 // A target repo lists grammars under [site] grammars in its .claude/unichat/config.toml; the daemon serves them at
 // /local/grammars/<name>. Each is an ES module whose default export takes highlight.js and registers its languages.
-// LOCAL resolves to the names of the grammars that failed to load, each logged.
+// localGrammars resolves to the names of the grammars that failed to load, each logged.
 const failed = (name) => (error) => console.error(`grammar ${name} failed to load:`, error) ?? [name];
-export const LOCAL = fetch(new URL("./local/grammars/", import.meta.url))
-  .then((listed) => listed.json())
-  .then((names) => Promise.all(names.map((name) => import(new URL(`./local/grammars/${name}`, import.meta.url)).then((loaded) => (loaded.default(hljs), [])).catch(failed(name)))))
-  .then((each) => each.flat(), failed("list"));
+let hljsLoaded;
+let localLoaded;
+
+function loadHljs() {
+  return (hljsLoaded ??= import(new URL("highlight.min.js", HLJS)).then(({ default: loaded }) => loaded).catch((error) => {
+    hljsLoaded = undefined;
+    throw error;
+  }));
+}
+
+export function localGrammars() {
+  return (localLoaded ??= Promise.all([loadHljs(), fetch(new URL("./local/grammars/", import.meta.url)).then((listed) => listed.json())])
+    .then(([hljs, names]) => Promise.all(names.map((name) => import(new URL(`./local/grammars/${name}`, import.meta.url)).then((loaded) => (loaded.default(hljs), [])).catch(failed(name)))))
+    .then((each) => each.flat(), failed("list")));
+}
 
 const styled = new WeakMap();
 const scrollWatchers = new WeakMap();
@@ -97,7 +106,7 @@ function style(document) {
 
 async function grammar(name) {
   if (!name) return null;
-  await LOCAL;
+  const [hljs] = await Promise.all([loadHljs(), localGrammars()]);
   if (hljs.getLanguage(name)) return name;
   try {
     hljs.registerLanguage(name, (await import(new URL(`languages/${GRAMMAR_FILES[name] ?? name}.min.js`, HLJS))).default);
@@ -109,7 +118,7 @@ async function grammar(name) {
 
 async function code(document, name, source) {
   const text = source.replace(/\n+$/, "");
-  const language = await grammar(name.toLowerCase());
+  const [hljs, language] = await Promise.all([loadHljs(), grammar(name.toLowerCase())]);
   const pre = Object.assign(document.createElement("pre"), { className: "visual-code" });
   const lit = language ? hljs.highlight(text, { language }) : hljs.highlightAuto(text);
   pre.innerHTML = `<code class="hljs">${lit.value}</code>`;
@@ -118,9 +127,9 @@ async function code(document, name, source) {
 
 export async function lines(path, texts) {
   await style(document);
-  const language = (await grammar(path.split("/").pop().split(".").pop().toLowerCase())) ?? "plaintext";
+  const [hljs, language] = await Promise.all([loadHljs(), grammar(path.split("/").pop().split(".").pop().toLowerCase())]);
   const open = [];
-  return hljs.highlight(texts.join("\n"), { language, ignoreIllegals: true }).value.split("\n").map((line) => {
+  return hljs.highlight(texts.join("\n"), { language: language ?? "plaintext", ignoreIllegals: true }).value.split("\n").map((line) => {
     const opened = open.join("");
     for (const [tag] of line.matchAll(/<span[^>]*>|<\/span>/g)) tag === "</span>" ? open.pop() : open.push(tag);
     return opened + line + "</span>".repeat(open.length);
