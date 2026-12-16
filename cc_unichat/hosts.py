@@ -160,7 +160,7 @@ def runnable(state: State, task: Task) -> bool:
 
 
 def task_order(gens: Mapping[str, int], task: Task) -> tuple[int, int, int, int]:
-    return (-gens.get(task.id, 0), -task.priority, seq(task.id), task.needs.get("order", 0))
+    return (-task.priority, -gens.get(task.id, 0), seq(task.id), task.needs.get("order", 0))
 
 
 def teardowns(state: State, lane_id: str) -> set[tuple[str, str]]:
