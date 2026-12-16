@@ -715,7 +715,7 @@ const PR_IMAGE_LINE = /^[ \t]*(?:[-*][ \t]+)?!\[([^\]]*)\]\((https?:\/\/[^\s)]+)
 const PR_DIAGRAM_FENCE = /^[ \t]*```(arch|mermaid|dot)[ \t]*$/i;
 const PR_FENCE_LINE = /^[ \t]*```/;
 const PR_HEADING_LINE = /^#{1,3}[ \t]+(.+?)[ \t#]*$/;
-const PR_CODE_SPAN = /(^[ \t]*```[\s\S]*?^[ \t]*```|`[^`\n]*`|https?:\/\/\S+)/gm;
+const PR_CODE_SPAN = /(^[ \t]*```[\s\S]*?^[ \t]*```|`[^`\n]*`)/gm;
 const PR_HTML_TAG = /<\/?(?:a|b|br|code|del|details|div|em|h[1-6]|hr|i|img|ins|kbd|li|ol|p|picture|pre|source|span|strong|sub|summary|sup|table|tbody|td|th|thead|tr|ul)(?:\s[^<>]*)?\/?>/gi;
 const PR_RISK_HEADING = /\b(?:risks?|caveats?|trade[- ]?offs?|breaking)\b/i;
 const PR_STORED_HEADING = /migrat|\bhow (?:the )?old\b|data[- ]location|stored data/i;
@@ -754,11 +754,18 @@ function parsePrBody(raw, parsed = null, staging = '') {
   const showMeMedia = [];
   const otherMedia = [];
   const diagrams = [];
+  let sectionDiagrams = [];
   const secLines = new Map([[null, []]]);
   const ordered = [{ norm: null, headingLine: '', lines: secLines.get(null) }];
   let heading = '';
   let norm = null;
   let inFence = false;
+  const flushDiagrams = () => {
+    for (const { item, ownTitle } of sectionDiagrams) {
+      diagrams.push(heading && heading !== ownTitle && sectionDiagrams.length === 1 ? { title: heading, ...item } : item);
+    }
+    sectionDiagrams = [];
+  };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!inFence) {
@@ -773,13 +780,13 @@ function parsePrBody(raw, parsed = null, staging = '') {
             try {
               const obj = JSON.parse(code);
               if (obj && typeof obj === 'object' && obj.arch === 1 && typeof obj.name === 'string' && typeof obj.title === 'string' && Array.isArray(obj.nodes) && obj.nodes.length) {
-                diagrams.push({ ...(heading && heading !== obj.title ? { title: heading } : {}), arch: obj });
+                sectionDiagrams.push({ item: { arch: obj }, ownTitle: obj.title });
                 i = j;
                 continue;
               }
             } catch {}
           } else if (code) {
-            diagrams.push({ ...(heading ? { title: heading } : {}), format: lang, source: code });
+            sectionDiagrams.push({ item: { format: lang, source: code } });
             i = j;
             continue;
           }
@@ -790,6 +797,7 @@ function parsePrBody(raw, parsed = null, staging = '') {
       } else {
         const hMatch = line.match(PR_HEADING_LINE);
         if (hMatch) {
+          flushDiagrams();
           heading = hMatch[1].trim().replace(/:$/, '');
           norm = heading.toLowerCase().replace(/’/g, "'");
           if (!secLines.has(norm)) secLines.set(norm, []);
@@ -812,11 +820,12 @@ function parsePrBody(raw, parsed = null, staging = '') {
     }
     secLines.get(norm).push(line);
   }
+  flushDiagrams();
   const seenSrc = new Set();
   const media = [...showMeMedia, ...otherMedia].filter((m) => !seenSrc.has(m.src) && seenSrc.add(m.src));
   const sections = {};
   for (const key of PR_SECTION_KEYS) {
-    const val = stripPrExtracted(parsed?.[key] ?? (key === 'staging' ? staging : ''));
+    const val = stripPrExtracted(stripPrHtml(parsed?.[key] ?? (key === 'staging' ? staging : '')));
     if (val) sections[key] = val;
   }
   if (!sections.staging && staging) sections.staging = staging;
@@ -1490,6 +1499,7 @@ function wireCcPage(el) {
   if (!el.hasAttribute('data-pr-card')) {
     el.cardRenderer = (card, host) => {
       hostedCardData.set(host, card);
+      delete host._html;
       patch(host, renderHostedCard(optionReason(el, card)));
       renderDocs(host);
     };

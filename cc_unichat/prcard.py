@@ -20,7 +20,7 @@ SCOPED = re.compile(r"[a-z0-9][a-z0-9_./-]*:\s*(?=\S)")
 HEADING = re.compile(r"#{1,2}[ \t]+(.+?)[ \t#]*")
 FENCE_LINE = re.compile(r"[ \t]*```")
 COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
-CODE = re.compile(r"(^[ \t]*```.*?^[ \t]*```|`[^`\n]*`|https?://\S+)", re.DOTALL | re.MULTILINE)
+CODE = re.compile(r"(^[ \t]*```.*?^[ \t]*```|`[^`\n]*`)", re.DOTALL | re.MULTILINE)
 TRAILER = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+:[ \t]+\S.*")
 HTML_TAG = re.compile(
     r"</?(?:a|b|br|code|del|details|div|em|h[1-6]|hr|i|img|ins|kbd|li|ol|p|picture|pre|source|span|strong|sub"
