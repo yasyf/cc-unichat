@@ -2076,13 +2076,6 @@ async def test_verify_push_guard_fails_closed_on_missing_disabled_tampered_and_b
         await run.verify_push_guard(base | {"PATH": str(bad_utf8_bin)}, home)
     assert "SECRET_BIN_BYTES" not in str(utf8_exc.value)
 
-    # 8. Hanging git times out cleanly with TimeoutError.
-    hang_bin = tmp_path / "hang-bin"
-    write_script(hang_bin / "git", f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
-    monkeypatch.setattr(run, "GUARD_TIMEOUT", 0.2)
-    with pytest.raises(RuntimeError, match="TimeoutError"):
-        await run.verify_push_guard(base | {"PATH": str(hang_bin)}, home)
-
 
 MIN_MAC_GIT = (2, 54)
 REAL_MAC_GIT = run.MAC_GIT

@@ -57,7 +57,7 @@ TASK_QUIET = frozenset("criteria spec pending shared_work".split())
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
 ROW_FIELDS = tuple("id kind role status outcome title words supersedes head ready queued checks".split())
 PLUGIN = Path(__file__).with_name("plugin")
-MAC_GIT, GUARD_TIMEOUT = "/usr/bin/git", 10.0
+MAC_GIT = "/usr/bin/git"
 GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
 PRIVATE = partial(os.open, mode=0o600)
 PUBLIC_GIT = "https://github.com"
@@ -355,10 +355,9 @@ async def verify_push_guard(env: Mapping[str, str], home: Path) -> None:
         for git_bin in gits:
             try:
                 (code, out), (cc, cmd) = [
-                    await asyncio.wait_for(spawned(git_bin, "--git-dir", str(probe), *a, env=clean), GUARD_TIMEOUT)
-                    for a in checks
+                    await spawned(git_bin, "--git-dir", str(probe), *a, env=clean) for a in checks
                 ]
-            except (OSError, TimeoutError, UnicodeError) as error:
+            except (OSError, UnicodeError) as error:
                 raise RuntimeError(f"push guard failed for {git_bin} ({type(error).__name__}); {GUARD_HINT}") from None
             if code != 0 or "command\tccu-history" not in out.splitlines():
                 why = f"exit {code}" if code else "disabled" if "disabled\tccu-history" in out else "inactive"
