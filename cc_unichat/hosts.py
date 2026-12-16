@@ -134,7 +134,6 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
     w, f = blockers(state, task)
     if not (w or f):
         return {}
-    live = {r.about for r in state.live(Run) if r.held is None and r.role != "judge"}
     out: dict[str, str] = {}
     for d in deps(task):
         if d in f:
@@ -143,7 +142,7 @@ def blocked_by(state: State, task: Task) -> dict[str, str]:
             if isinstance(s := state.subjects[d], Decision):
                 out[d] = "open"
             else:
-                out[d] = "running" if d in live else "blocked" if any(blockers(state, s)) else "queued"
+                out[d] = "running" if d in state.running_about else "blocked" if any(blockers(state, s)) else "queued"
     return out
 
 

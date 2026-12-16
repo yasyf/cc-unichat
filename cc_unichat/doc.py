@@ -4,6 +4,7 @@ import inspect
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Literal, get_args
 
 from .effects import Refused
@@ -35,6 +36,7 @@ def clean_title(text: str | None) -> str:
     return s
 
 
+@lru_cache(maxsize=4096)
 def usable_title(text: str | None, source: str | None = None) -> bool:
     s = clean_title(text)
     if not s or "\n" in s or len(s) > 120 or BAD_TITLE.search(s) or BAD_ID.search(s):
@@ -61,7 +63,8 @@ def usable_title(text: str | None, source: str | None = None) -> bool:
 
 def title_rules() -> str:
     patterns = (p.pattern for p in (BAD_TITLE, BAD_ID, CTRL, DOUBLED))
-    return "\n".join((*patterns, *(inspect.getsource(fn) for fn in (clean_title, usable_title))))
+    srcs = (s[s.index("def ") :] for fn in (clean_title, usable_title) for s in (inspect.getsource(fn),))
+    return "\n".join((*patterns, *srcs))
 
 
 VISUALS = ("arch", "mermaid", "chart", "compare", "dot", "code")
