@@ -479,7 +479,7 @@ def live(state: State, at: float) -> str:
     holds = [
         f"  {h.id}  {h.why}, frees {clock(state, h.wait.deadline)}"
         for h in sorted(state.live(model.Hold), key=lambda h: h.id)
-        if h.wait and h.wait.deadline is not None
+        if h.wait.deadline is not None
     ]
     blocked = [
         f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"

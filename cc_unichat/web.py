@@ -576,9 +576,8 @@ def moment(event: Event, state: State | None, names: Mapping[str, str]) -> dict[
             said = {"label": "PR opened", "text": text}
         case "run.ended" if not (isinstance(sub, Run) and sub.role == "owner"):
             run_sub = sub if isinstance(sub, Run) else None
-            role = pages.role_name(run_sub.role) if run_sub else "Agent"
-            outcome = run_sub.outcome if run_sub and run_sub.outcome else data["outcome"]
-            st = "done" if outcome in pages.OK else "stopped" if outcome in ("stopped", "held") else "failed"
+            role, outcome = pages.role_name(run_sub.role) if run_sub else "Agent", data["outcome"]
+            st = "done" if outcome in pages.OK else "stopped" if outcome == "stopped" or data.get("hold") else "failed"
             res = data.get("result") or (run_sub.result if run_sub else None)
             about = state.subjects.get(run_sub.about) if state and run_sub else None
             task = pages.heading(about.title, about.brief) if isinstance(about, Task) else None
