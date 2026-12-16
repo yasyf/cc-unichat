@@ -13,17 +13,16 @@ from typing import Any
 from urllib.parse import parse_qs, unquote
 
 from . import config, context, effects, hosts, pages, prcard, spend, webhook
-from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, change_id, resolve_change, spawned
 from .daemon import STARTING, Daemon
 from .doc import REF
 from .effects import EXECUTORS, Outcome, executor
-from .hosts import JOB, META, seq
+from .hosts import META, seq
 from .log import Log
 from .model import WEB, Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task, Wait
 from .picture import LOCAL, MODULES, SITE, TYPES, grammar, response
 from .reduce import HANDLERS, JUDGE_LEASE, MAIN, RULES, Result, digest, lane_of, on, owning, route, undo_until
-from .run import box_lines, steps
+from .run import steps
 from .threads import placed
 
 PORT, TOKEN, ASSET, PAGE, SCAN = 41330, b"{{token}}", b"{{assets}}", 200, 5
@@ -643,9 +642,7 @@ class Web:
         self.token = webhook.secret(daemon.log.path.parent, "web-token").decode()
         self.streams: dict[asyncio.Event, dict[str, Any]] = {}
         self.digests: dict[asyncio.Event, list[dict[str, Any]]] = {}
-        self.followers: dict[asyncio.Event, str] = {}
         self.timer: asyncio.TimerHandle | None = None
-        self.awake = asyncio.Event()  # set by the first event once the daemon is ready
         daemon.watchers.append(self.changed)
         sql, db = f"create index moments on events (seq) where {MOMENTS}", daemon.log.db
         row = db.execute("select sql from sqlite_master where type='index' and name='moments'").fetchone()
@@ -674,11 +671,6 @@ class Web:
         raise WebError(f"not a control the dashboard draws: {action}")
 
     def changed(self, before: State, after: State, event: Event) -> None:
-        moved = after.subjects.get(event.subject)
-        self.awake.set()
-        for woke, task in self.followers.items():
-            if event.subject == task or (isinstance(moved, Run) and moved.about == task):
-                woke.set()
         if not self.streams:
             return
         m = moment(event, after, lane_names(after))
@@ -765,8 +757,8 @@ class Web:
             headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:] if line)}
             path, _, query = target.partition("?")
             signed = secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
-            if path == "/box" and not self.daemon.ready:  # a box caller rides through a restart: hold it till ready
-                await self.awake.wait()
+            if path == "/box":  # a box caller rides through a restart: hold it till ready
+                await self.daemon.wait_ready()
             api = path.startswith("/api/item/") or (path.startswith("/api/run/") and path.endswith("/steps"))
             if not self.daemon.ready and (path in ("/stream", "/history", "/act", "/ccu", "/box") or api):
                 if path == "/stream":
@@ -803,7 +795,7 @@ class Web:
                         err = {"refused": f"no open remote run for {node or 'peer'}"}
                         reply = response(403, json.dumps(err).encode())
                     elif path == "/box":
-                        return await self.box(writer, live[0], body)
+                        return await self.daemon.box(writer, live[0], body, local=False)
                     else:
                         data = {**(body.get("data") or {}), "run": live[0].id}
                         ans = await self.daemon.respond({**body, "data": data}, local=False)
@@ -820,45 +812,6 @@ class Web:
             pass
         finally:
             writer.close()
-
-    async def box(self, writer: asyncio.StreamWriter, caller: Run, body: Mapping[str, Any]) -> None:
-        """Start a box job for a remote run, or follow one from its lines-th line; either reply ends with exit N."""
-        ans: dict[str, Any] = {}
-        if (task := body.get("task")) is None:
-            needs = {k: body[k] for k in ("command", "ref") if body.get(k) is not None} | {"host": hosts.BOX}
-            data = {"run": caller.id, "brief": body.get("command"), "role": JOB, "repo": body.get("repo")}
-            data["needs"] = needs | {"follow": caller.id}
-            ans = self.daemon.answer({"kind": "task", "subject": "", "data": data}, local=False)
-            task = f"task-{ans.get('seq')}"
-        elif not isinstance(t := self.daemon.state.subjects.get(task), Task) or (t.role, t.lane) != (JOB, caller.lane):
-            ans = {"refused": f"{task} is not a box job of this run's lane"}
-        if "refused" in ans:
-            writer.write(response(403, json.dumps(ans).encode()))
-            return await writer.drain()
-        writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nccu box: following {task}\n".encode())
-        moved, sent, seen = asyncio.Event(), int(body.get("lines") or 0), {}
-        self.followers[moved] = task
-        try:
-            while True:
-                moved.clear()
-                lines, code = box_lines(self.daemon.state, task, seen)
-                said = [*lines[sent:], *[f"exit {code}"] * (code is not None)]
-                writer.write("".join(f"{line}\n" for line in said).encode())
-                sent = max(sent, len(lines))
-                await writer.drain()
-                if code is not None:
-                    return
-                live = [Path(r.stream) for r in self.daemon.state.live(Run) if r.about == task and r.stream]
-                if not (live and live[-1].is_file()):
-                    await moved.wait()
-                    continue
-                with open(live[-1], "rb") as spool, runner.watched(spool) as wake:
-                    waits = [asyncio.ensure_future(wake()), asyncio.ensure_future(moved.wait())]
-                    await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
-                    for waiting in waits:
-                        waiting.cancel()
-        finally:
-            self.followers.pop(moved, None)
 
     async def act(self, body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
         if not allowed or body.get("fromCustom"):

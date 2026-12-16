@@ -308,11 +308,15 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
     url = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
     repo = repo or (m[1] if (m := re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)) else None)
     body = {"command": shell_command(command)} | ({"ref": ref} if ref else {}) | ({"repo": repo} if repo else {})
-    lines, url = 0, f"{os.environ['CCU_URL'].rstrip('/')}/box"
-    with httpx.Client(transport=httpx.HTTPTransport(retries=BOX_CONNECTS), timeout=None) as client:
+    base = os.environ.get("CCU_URL")
+    lines, url = 0, f"{base.rstrip('/')}/box" if base else "http://localhost/box"
+    via = httpx.HTTPTransport(retries=BOX_CONNECTS, **({} if base else {"uds": str(HOME / "ccu.sock")}))
+    who = {"run": r} if not base and (r := os.environ.get("CCU_RUN")) else {}
+    with httpx.Client(transport=via, timeout=None) as client:
         for _ in range(BOX_RECONNECTS):
             try:
-                with client.stream("POST", url, json=body if task is None else {"task": task, "lines": lines}) as reply:
+                payload = (body if task is None else {"task": task, "lines": lines}) | who
+                with client.stream("POST", url, json=payload) as reply:
                     said = reply.iter_lines()
                     if reply.status_code != 200:
                         raise click.ClickException(f"ccu box: {''.join(said)}")

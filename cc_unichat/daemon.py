@@ -17,7 +17,7 @@ from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
-from .run import CURRENT, PROGRESS, ask_facts
+from .run import CURRENT, PROGRESS, ask_facts, box_lines, watched
 
 Watcher = Callable[[State, State, Event], None]
 SLEPT, PUT_WAIT = 60.0, 25.0
@@ -195,6 +195,8 @@ class Daemon:
         self.timer: asyncio.TimerHandle | None = None
         self.running: set[asyncio.Task[None]] = set()
         self.follows: dict[str, asyncio.Task[None]] = {}
+        self.followers: dict[asyncio.Event, str] = {}
+        self.awake = asyncio.Event()
         self.publishing: dict[str, str] = {}
         self.watchers: list[Watcher] = []
         self.drift = now() - time.monotonic()
@@ -228,6 +230,11 @@ class Daemon:
         self.wake()
         before, at = self.state, self.now()
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
+        moved = self.state.subjects.get(subject)
+        self.awake.set()
+        for woke, task in self.followers.items():
+            if subject == task or (isinstance(moved, Run) and moved.about == task):
+                woke.set()
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
         if kind in ("run.ended", "deadline.fired") and isinstance(r := self.state.subjects.get(subject), Run):
@@ -456,17 +463,78 @@ class Daemon:
             reply |= {"pr": ev.data.get("pr")} if ev.kind == "context.written" else {"failed": err}
         return reply
 
+    async def wait_ready(self) -> None:
+        if not self.ready:
+            self.awake.clear()
+            await self.awake.wait()
+
+    async def box(
+        self, writer: asyncio.StreamWriter, caller: Run | None, body: Mapping[str, Any], *, local: bool
+    ) -> None:
+        ans: dict[str, Any] = {}
+        task = body.get("task")
+        if caller is None:
+            ans = {"refused": f"no open local run for {body.get('run') or 'caller'}"}
+        elif task is None:
+            needs = {k: body[k] for k in ("command", "ref") if body.get(k) is not None} | {"host": hosts.BOX}
+            data = {"run": caller.id, "brief": body.get("command"), "role": hosts.JOB, "repo": body.get("repo")}
+            data["needs"] = needs | {"follow": caller.id}
+            ans = self.answer({"kind": "task", "subject": "", "data": data}, local=local)
+            task = f"task-{ans.get('seq')}"
+        elif not isinstance(t := self.state.subjects.get(task), Task) or (t.role, t.lane) != (hosts.JOB, caller.lane):
+            ans = {"refused": f"{task} is not a box job of this run's lane"}
+        if "refused" in ans:
+            writer.write(picture.response(403, json.dumps(ans).encode()))
+            return await writer.drain()
+        writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nccu box: following {task}\n".encode())
+        moved, sent, seen = asyncio.Event(), int(body.get("lines") or 0), {}
+        self.followers[moved] = task
+        try:
+            while True:
+                moved.clear()
+                lines, code = box_lines(self.state, task, seen)
+                said = [*lines[sent:], *[f"exit {code}"] * (code is not None)]
+                writer.write("".join(f"{line}\n" for line in said).encode())
+                sent = max(sent, len(lines))
+                await writer.drain()
+                if code is not None:
+                    return
+                live = [Path(r.stream) for r in self.state.live(Run) if r.about == task and r.stream]
+                if not (live and live[-1].is_file()):
+                    await moved.wait()
+                    continue
+                with open(live[-1], "rb") as spool, watched(spool) as wake:
+                    waits = [asyncio.ensure_future(wake()), asyncio.ensure_future(moved.wait())]
+                    await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                    for waiting in waits:
+                        waiting.cancel()
+        finally:
+            self.followers.pop(moved, None)
+
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        request = json.loads(await reader.readline())
-        if request["kind"] in ("show", "log", "spend"):
-            fd = writer.get_extra_info("socket").fileno()
-            try:
-                with socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-                    probe.send(b"", socket.MSG_DONTWAIT)
-            except OSError:
-                writer.close()
+        try:
+            if not (line := await reader.readline()):
                 return
-        reply = await self.respond(request)
-        writer.write(json.dumps(reply, default=sorted).encode() + b"\n")
-        await writer.drain()
-        writer.close()
+            if line.startswith(b"POST /box "):
+                head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
+                hdrs = {k.strip().lower(): v.strip() for k, _, v in (h.partition(":") for h in head if h)}
+                body = json.loads(await reader.readexactly(int(hdrs.get("content-length", "0"))))
+                await self.wait_ready()
+                r = self.state.subjects.get(body.get("run") or "")
+                caller = r if isinstance(r, Run) and r.open and hosts.host(r) != "remote" else None
+                return await self.box(writer, caller, body, local=True)
+            request = json.loads(line)
+            if request["kind"] in ("show", "log", "spend"):
+                fd = writer.get_extra_info("socket").fileno()
+                try:
+                    with socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                        probe.send(b"", socket.MSG_DONTWAIT)
+                except OSError:
+                    return
+            reply = await self.respond(request)
+            writer.write(json.dumps(reply, default=sorted).encode() + b"\n")
+            await writer.drain()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
