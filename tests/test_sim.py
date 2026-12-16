@@ -75,7 +75,7 @@ async def test_curate_scenario_records_fresh_brief_and_runs_a_second_owner_turn(
 
 @pytest.mark.parametrize(
     ("name", "written", "moved"),
-    [("dashboard", "dec-38", "dec-37"), ("slack-transport", "dec-6", "dec-5")],
+    [("dashboard", "dec-36", "dec-35"), ("slack-transport", "dec-6", "dec-5")],
     ids=["dashboard-decision", "slack-transport-decision"],
 )
 async def test_a_late_title_plays_the_scenario_as_written_with_its_ids_mapped_onto_the_live_trace(
@@ -152,9 +152,6 @@ async def test_fronted_patches_pictures_loads_target_repo_rules_and_checks_page(
     async def fake_title(id: str, effect: Effect, state: State) -> Outcome:
         return "titled", effect.data["about"], {"title": "Status", "text": effect.data["text"]}
 
-    async def fake_rewrite(id: str, effect: Effect, state: State) -> Outcome:
-        return "post.rewritten", effect.data["post"], {"doc": effect.data["doc"], "was": effect.data["doc"]}
-
     async def fake_start(id: str, effect: Effect, state: State) -> Outcome:
         seen["home"] = run.HOME
         seen["xdg"] = Path(os.environ["XDG_STATE_HOME"]) / "cc-unichat"
@@ -171,7 +168,7 @@ async def test_fronted_patches_pictures_loads_target_repo_rules_and_checks_page(
         return "run.ended", effect.data["run"], {"outcome": "ok"}
 
     monkeypatch.setattr(config, "target", lambda: ("o/r", tmp_path, "deadbeef"))
-    fakes = {"judge": fake_judge, "title": fake_title, "rewrite": fake_rewrite, "run.start": fake_start}
+    fakes = {"judge": fake_judge, "title": fake_title, "run.start": fake_start}
     for kind, fn in fakes.items():
         monkeypatch.setitem(EXECUTORS, kind, fn)
 

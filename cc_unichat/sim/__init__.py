@@ -72,7 +72,6 @@ def scripted(scenario: Scenario, daemon: Daemon, was: dict[int, int], ids: dict[
         "react": lambda i, d: ("reacted", d["ref"], {"emoji": d.get("emoji")}),
         "hear": lambda i, d: ("transport.heard", TRANSPORT, {"channels": d["channels"]}),
         "publish": lambda i, d: ("post.published", d["post"], {"ref": f"sim/{i}"}),
-        "rewrite": lambda i, d: ("post.rewritten", d["post"], {"doc": d["doc"], "was": d["doc"]}),
         "channel.create": lambda i, d: ("lane.configured", d["lane"], {"channel": f"CSIM{d['lane'].upper()[:8]}"}),
         "title": lambda i, d: ("titled", d["about"], {"title": d["text"][:40], "text": d["text"]}),
     }

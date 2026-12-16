@@ -51,7 +51,7 @@ def _noop_executors(**overrides: Any) -> dict[str, Any]:
 
     return (
         dict.fromkeys(
-            "react judge publish title rewrite status run.start run.follow run.stop run.check "
+            "react judge publish title status run.start run.follow run.stop run.check "
             "host.release operator.tell change.read change.grade enqueue withdraw".split(),
             noop,
         )

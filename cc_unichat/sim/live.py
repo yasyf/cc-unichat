@@ -21,7 +21,7 @@ from . import Scenario, play
 from .grade import grade, p
 
 KINDS = ("input", "cache_creation_input", "cache_read_input")
-REAL = ("judge", "title", "rewrite", "run.follow", "run.check", "run.stop", "host.release")
+REAL = ("judge", "title", "run.follow", "run.check", "run.stop", "host.release")
 POSTS = {
     "decision": "It asks the owner to choose, approve or act, as a card or as a question.",
     "change": "It is about a pull request: its state, its card, or what it changes.",
