@@ -1331,8 +1331,13 @@ class BoxHost(Host):
         return await super().probe(run, stream, info, id, state)
 
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
-        renew(head.get("host") or run.host, scope(head))
-        return await super().follow(run, stream, head, offset, state)
+        renew(host := head.get("host") or run.host, only := scope(head))
+        tok = PROGRESS.set(lambda r, d: (renew(host, only), emit(r, d))[1]) if (emit := PROGRESS.get()) else None
+        try:
+            return await super().follow(run, stream, head, offset, state)
+        finally:
+            if tok is not None:
+                PROGRESS.reset(tok)
 
     async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
         if task := ATTACHING.get(run.id):
@@ -1520,9 +1525,9 @@ def watched(spool: BinaryIO) -> Iterator[Callable[[], Awaitable[None]]]:
         queue.close()
 
 
-async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Awaitable[None]]) -> Outcome:
+async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Awaitable[None]]) -> Outcome | None:
     loop, tr, paid = asyncio.get_running_loop(), codex.Translator(), {}
-    since, start, pos, held = loop.time(), offset, 0, b""
+    emit, reported, since, start, pos, held = PROGRESS.get(), run.progress, loop.time(), offset, 0, b""
     result = at = exited = progress = None
     spool.seek(0)
     while True:
@@ -1545,14 +1550,18 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
             ex = {"head": at} | exited if at else exited
             if done := ended_from(run, ({}, 0, result, ex, None, paid, pos, None), Path(spool.name)):
                 return done
-        window = min(STEP, ALIVE) if progress and progress != run.progress else ALIVE
+        window = min(STEP, ALIVE) if progress and progress != reported else ALIVE
         try:
             if (due := None if result or pos <= start else since + window - loop.time()) is not None and due <= 0:
                 raise TimeoutError
             await asyncio.wait_for(wake(), due)
         except TimeoutError:
-            step = {"progress": progress} if progress and progress != run.progress else {}
-            return "run.alive", run.id, {"offset": pos, **spent(paid)} | step
+            step = {"progress": progress} if progress and progress != reported else {}
+            if emit is None:
+                return "run.alive", run.id, {"offset": pos, **spent(paid)} | step
+            if not emit(run.id, spent(paid) | step):
+                return None
+            since, start, reported, progress = loop.time(), pos, progress or reported, None
 
 
 @executor("host.release")
