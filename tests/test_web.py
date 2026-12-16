@@ -5291,6 +5291,120 @@ def test_unscoped_landing_prefers_drive_with_pending_owner_decisions() -> None:
     assert explicit["drive"] == d_empty and explicit["queue"] == []
 
 
+def test_browser_remembers_initial_drive_and_switcher_choice_across_reorders() -> None:
+    story = Story()
+
+    def ask(src: str, text: str, lane: str) -> str:
+        story("owner.said", src, text=text)
+        aid = f"ask-{story.state.seq}"
+        story("judge.answered", aid, question="route", lane=lane, channel=None)
+        return aid
+
+    d_b = ask("web/b", "Second drive", "lane-b")
+    story("task", d_b, brief="Work B", needs={"node": "work"})
+    story("decide", d_b, doc=QUESTION | {"title": "Pick B?"})
+    dec_b = f"dec-{story.state.seq}"
+
+    d_a = ask("web/a", "First drive", "lane-a")
+    story("task", d_a, brief="Work A", needs={"node": "work"})
+    story("decide", d_a, doc=QUESTION | {"title": "Pick A?"})
+
+    d_idle = ask("web/idle", "Active idle drive", "lane-idle")
+    story("task", d_idle, brief="Idle work", needs={"node": "work"})
+
+    first_view = web.project(story.state, story.at)
+    assert first_view["drive"] == d_a
+
+    story("task", d_b, brief="Newer work on B", needs={"node": "work"})
+    after = {
+        "/stream": web.project(story.state, story.at),
+        f"/stream?drive={d_a}": web.project(story.state, story.at, drive=d_a),
+        f"/stream?drive={d_b}": web.project(story.state, story.at, drive=d_b),
+        "/stream?drive=": web.project(story.state, story.at, drive=""),
+        f"/stream?about={dec_b}": web.project(story.state, story.at, about=dec_b),
+    }
+    assert after["/stream"]["drive"] == d_b and after[f"/stream?drive={d_a}"]["drive"] == d_a
+
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    click_fn = site.split("document.addEventListener('click'", 1)[1].split("\ndocument.addEventListener('change'", 1)[0]
+    script = "\n".join(
+        [
+            f"const first = {json.dumps(first_view, default=sorted)};",
+            f"const after = {json.dumps(after, default=sorted)};",
+            f"const dA = {json.dumps(d_a)}, dB = {json.dumps(d_b)}, decB = {json.dumps(dec_b)};",
+            "const store = new Map();",
+            "const localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null),",
+            "  setItem: (k, v) => { store.set(k, String(v)); } };",
+            "let view = null, moments = [], older = null, historyRange = null, onClick = null;",
+            "let lastHash = '#/queue', route = null, warmed = true, esMsg = null;",
+            "const location = { hash: '#/queue' }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const citeState = { id: null }, receipts = new Map(), urls = [];",
+            "const lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const document = { addEventListener(k, f) { if (k === 'click') onClick = f; },",
+            "  querySelectorAll: () => [] };",
+            "const $ = () => null;",
+            "const setConnection = () => {}, notify = () => {}, render = () => {}, reviewOpenItem = () => {};",
+            "const mergeMoments = () => [], humanizeMoments = (m) => m;",
+            "class EventSource { constructor(u) { urls.push(u); }",
+            "  addEventListener(k, f) { if (k === 'message') esMsg = f; } close() {} }",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(fn(n) for n in ("readRoute", "driveSwitcherHTML")),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            f"document.addEventListener('click'{click_fn}",
+            "const open = (hash, replies) => {",
+            "  view = null; streamDrive = null; location.hash = hash; lastHash = hash; route = readRoute();",
+            "  connectStream();",
+            "  const url = urls.at(-1);",
+            "  esMsg({ data: JSON.stringify({ view: replies[url], history: [], more: null }) });",
+            "  return { url, hash: location.hash, saved: localStorage.getItem('ccu:drive'), drive: view.drive };",
+            "};",
+            "const visit1 = open('#/queue', { '/stream': first });",
+            "const switcher = driveSwitcherHTML();",
+            "const visit2 = open('#/queue', after);",
+            "const explicitDrive = open(`#/now?drive=${dB}`, after);",
+            "const explicitItem = open(`#/item/${decB}`, after);",
+            "const afterExplicit = open('#/queue', after);",
+            "onClick({ target: { closest: (s) => (s === '.drive-link' ? { dataset: { drive: dB } } : null) } });",
+            "const afterSwitchB = open('#/queue', after);",
+            "onClick({ target: { closest: (s) => (s === '.drive-link' ? { dataset: { drive: '' } } : null) } });",
+            "const afterSwitchOut = open('#/queue', after);",
+            "console.log(JSON.stringify({ switcher, visit1, visit2, explicitDrive, explicitItem,",
+            "  afterExplicit, afterSwitchB, afterSwitchOut }));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert f'data-drive="{d_b}"' in got["switcher"] and 'data-drive=""' in got["switcher"]
+    assert got["visit1"] == {"url": "/stream", "hash": f"#/queue?drive={d_a}", "saved": d_a, "drive": d_a}
+    assert got["visit2"] == {"url": f"/stream?drive={d_a}", "hash": f"#/queue?drive={d_a}", "saved": d_a, "drive": d_a}
+    assert got["explicitDrive"] == {
+        "url": f"/stream?drive={d_b}",
+        "hash": f"#/now?drive={d_b}",
+        "saved": d_a,
+        "drive": d_b,
+    }
+    assert got["explicitItem"] == {
+        "url": f"/stream?about={dec_b}",
+        "hash": f"#/item/{dec_b}?drive={d_b}",
+        "saved": d_a,
+        "drive": d_b,
+    }
+    assert got["afterExplicit"]["url"] == f"/stream?drive={d_a}"
+    assert got["afterSwitchB"] == {
+        "url": f"/stream?drive={d_b}",
+        "hash": f"#/queue?drive={d_b}",
+        "saved": d_b,
+        "drive": d_b,
+    }
+    assert got["afterSwitchOut"] == {"url": "/stream?drive=", "hash": "#/queue?drive=", "saved": "", "drive": ""}
+
+
 @pytest.mark.anyio
 async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconnecting(tmp_path: Path) -> None:
     now = [1_700_000_100.0]
