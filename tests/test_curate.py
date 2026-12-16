@@ -10,7 +10,7 @@ from click.testing import CliRunner
 
 from cc_unichat import changes, cli, curate, meta, pages, reduce, spend
 from cc_unichat.curate import AFTER_SECONDS, LEASE, Curation
-from cc_unichat.daemon import Daemon, refusal
+from cc_unichat.daemon import Daemon
 from cc_unichat.doc import Doc, Visual
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Run, State, Wait
@@ -18,7 +18,7 @@ from cc_unichat.slack import Drawn, Slack, View, folded, layout
 from cc_unichat.slack import uncovered as slack_uncovered
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.changes import QUEUE
-from tests.test_reduce import ASKED, Story
+from tests.test_reduce import ASKED, Story, refusal
 
 THREAD = "https://acme.slack.com/archives/C1/p1700000000000100"
 KEY = "C1/1700000000000100"

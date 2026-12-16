@@ -267,11 +267,12 @@ def curate(lane: str, fold: tuple[str, ...], cover: str | None, keep: tuple[str,
 
 @main.command()
 @click.argument("ask")
-@click.argument("doc", type=lambda v: check_doc("decide", v))
+@click.argument("doc", required=False, type=lambda v: check_doc("decide", v))
+@click.option("--item", metavar="ITEM", help="Passed card-producing drive item whose JSON card to post.")
 @click.option("--replace", "replaces", metavar="DECISION", help="An open decision to correct and redraw in place.")
 @click.option("--apart", is_flag=True, help="Post it on its own in the lane's channel, not in a thread.")
 @click.option("--ledger", metavar="LINE", help="Append one line to the lane's ledger.")
-def decide(ask: str, doc: Any, replaces: str | None, apart: bool, ledger: str | None) -> None:
+def decide(ask: str, doc: Any, item: str | None, replaces: str | None, apart: bool, ledger: str | None) -> None:
     """Put a decision to the owner as DOC: the question as title, a short lede, any table or visual, one options block.
 
     The lede is a story block, {"kind": "story", "happened", "matters"}: a sentence on what changed and one on what
@@ -282,9 +283,11 @@ def decide(ask: str, doc: Any, replaces: str | None, apart: bool, ledger: str | 
     page-<decision>, draws this card with its buttons at the top on the dashboard: tell the story behind the pick under
     it with `ccu page <lane> DOC --page page-<decision>`.
     """
+    if (doc is None) == (item is None):
+        raise click.UsageError("pass DOC, or --item ITEM (not both)")
     placed = ({"apart": True} if apart else {}) | ({"ledger": ledger} if ledger is not None else {})
     placed |= {"replaces": replaces} if replaces is not None else {"opens": True}
-    said = rpc("decide", ask, doc=doc, **placed)
+    said = rpc("decide", ask, **({"item": item} if item is not None else {"doc": doc}), **placed)
     click.echo(json.dumps(said | {"decision": replaces or f"dec-{said['seq']}"}, default=sorted))
 
 

@@ -8,7 +8,7 @@ import pytest
 
 from cc_unichat import changes, pages, run, spend
 from cc_unichat.changes import Approval, Change, Repo
-from cc_unichat.daemon import Daemon, refusal
+from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Record, Run, State, Task, Wait, until
@@ -16,7 +16,7 @@ from cc_unichat.pages import IDLE_GRACE, Idle, ask_activity, stranded_targets
 from cc_unichat.sim.grade import dangling, stalled
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests.cases import QUESTION
-from tests.test_reduce import SAID, Story
+from tests.test_reduce import SAID, Story, refusal
 from tests.test_run import judge, publish, react, settle, title
 
 

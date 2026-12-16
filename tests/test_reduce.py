@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,7 @@ import pytest
 
 from cc_unichat import pages
 from cc_unichat.changes import Approval, Change
-from cc_unichat.daemon import Daemon, refusal
+from cc_unichat.daemon import Daemon, prepare
 from cc_unichat.hosts import CAPS, META
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Release, Run, State, Task, Wait, until
@@ -44,6 +45,11 @@ class Story:
 
     def kinds(self, effects: list[Effect]) -> list[str]:
         return [effect.kind for effect in effects]
+
+
+def refusal(state: State, request: Mapping[str, Any], *, local: bool = False) -> str | None:
+    got = prepare(state, request["kind"], request["subject"], request["data"], local=local)
+    return got if isinstance(got, str) else None
 
 
 def routed() -> Story:

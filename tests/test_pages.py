@@ -17,7 +17,7 @@ from jsonschema import Draft202012Validator
 from cc_unichat import cli, pages, run, slack, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
-from cc_unichat.daemon import TOOLS, Daemon, refusal
+from cc_unichat.daemon import TOOLS, Daemon
 from cc_unichat.doc import DocError, usable_title
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.hosts import META
@@ -27,7 +27,7 @@ from cc_unichat.reduce import MAIN, PUBLISH_LEASE, PUBLISH_TRIES, reduce
 from cc_unichat.spend import BUDGET, DEFAULT, summary
 from tests import schema
 from tests.cases import QUESTION
-from tests.test_reduce import Story, routed
+from tests.test_reduce import Story, refusal, routed
 
 BOARD = {"title": "The claims rollout", "blocks": [{"kind": "cards", "items": ["dec-4"]}, {"kind": "cost"}]}
 

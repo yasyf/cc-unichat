@@ -8,12 +8,11 @@ from click.testing import CliRunner
 
 from cc_unichat import cli, pages
 from cc_unichat.cli import main
-from cc_unichat.daemon import refusal
 from cc_unichat.doc import Doc, DocError, check_options
 from cc_unichat.log import Log
 from cc_unichat.slack import View, layout
 from tests.cases import QUESTION, YES_NO
-from tests.test_reduce import routed
+from tests.test_reduce import refusal, routed
 
 TEXT = {"kind": "text", "text": "hi"}
 TABLE = {"kind": "table", "columns": ["a"], "rows": [["1"]]}

@@ -733,3 +733,29 @@ def unfinished_teardown(state: State, lane_id: str) -> list[str]:
     works = [t for t in state.of(Task) if t.lane == lane_id and t.needs.get("node") == "work"]
     unfinished = [t for t in works if any(state[i].outcome not in ok for i in (t.id, *work_kids(t)))]
     return sorted({t.needs["item"] for t in unfinished if (t.ask, t.needs["item"]) in tds})
+
+
+def card_ask(a: Subject | None) -> bool:
+    return isinstance(a, Ask) and any(c.get("id") == "card" for k in a.kinds.values() for c in k.get("checks") or ())
+
+
+def decide_data(state: State, subject: str, data: Mapping[str, Any]) -> str | Mapping[str, Any]:
+    t, item = state.subjects.get(subject), data.get("item")
+    asks = (a for a in state.live(Ask) if isinstance(t, Lane) and a.lane == t.id and card_ask(a))
+    strict = t if card_ask(t) else min(asks, key=lambda a: seq(a.id), default=None)
+    if strict is not None and (not isinstance(t, Ask) or not isinstance(item, str) or not item or "doc" in data):
+        return (
+            f"{strict.id} defines a card check; use: ccu decide {strict.id} --item ITEM [--replace DEC]\n"
+            f"For unrelated questions: ccu ask {strict.lane or 'LANE'} WORDS then ccu decide NEW_ASK DOC"
+        )
+    if item is None:
+        return data
+    work = next((w for w in ask_works(state.subjects, subject) if w.needs.get("item") == item), None)
+    if work is None or work.needs.get("dropped") or f"{work.id}.check.card" not in work_kids(work):
+        return f"item {item!r} on {subject} is not a card-producing item"
+    if "pending" in work.needs or any(state[n].open or state[n].outcome != "ok" for n in (work.id, *work_kids(work))):
+        return f"item {item!r} on {subject} has not passed"
+    raw = parse_json(wrun.result or "") if (wrun := hosts.latest_run(state, work.id)) and wrun.outcome == "ok" else {}
+    if not isinstance(card := raw.get("card", raw), dict) or not card:
+        return f"item {item!r} on {subject} has no valid JSON card result"
+    return {**data, "doc": card}

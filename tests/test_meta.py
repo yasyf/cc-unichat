@@ -7,12 +7,11 @@ from pathlib import Path
 import pytest
 
 from cc_unichat import meta, pages
-from cc_unichat.daemon import refusal
 from cc_unichat.hosts import META
 from cc_unichat.meta import Defect
 from cc_unichat.model import Ask, Decision, Effect, Run, State, Task, until
 from cc_unichat.spend import BUDGET, DEFAULT
-from tests.test_reduce import Story
+from tests.test_reduce import Story, refusal
 from tests.test_web import spoken
 
 FAULT = "no.such.kind:KeyError"

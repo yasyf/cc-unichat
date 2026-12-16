@@ -14,7 +14,7 @@ from spawnllm import _core
 
 from cc_unichat import changes, cli, context, meta, picture, reduce, run, slack
 from cc_unichat.changes import IDLE, VERDICT_LEASE, Approval, Change, Repo, plugin, since
-from cc_unichat.daemon import Daemon, refusal
+from cc_unichat.daemon import Daemon
 from cc_unichat.doc import Doc
 from cc_unichat.effects import Outcome
 from cc_unichat.intake import event_of
@@ -23,7 +23,7 @@ from cc_unichat.model import OWNER, Effect, Post, Run, State, Wait, until
 from cc_unichat.prcard import card
 from cc_unichat.spend import BUDGET, DEFAULT
 from tests import test_intake
-from tests.test_reduce import Story, routed
+from tests.test_reduce import Story, refusal, routed
 
 H1, H2, H3 = "1" * 40, "2" * 40, "3" * 40
 PR = "o/r#7"
