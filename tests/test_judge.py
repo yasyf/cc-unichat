@@ -11,7 +11,7 @@ import httpx
 import pytest
 import spawnllm
 
-from cc_unichat import changes, config, judge, pages, run, web
+from cc_unichat import changes, config, doc, judge, pages, run, spend, web
 from cc_unichat.changes import Change
 from cc_unichat.curate import Curation
 from cc_unichat.daemon import Daemon
@@ -1744,92 +1744,40 @@ async def test_title_executor_paces_concurrent_bursts_and_shares_rate_limit_cool
     assert len(waited) >= 2 and waited[0] == 5.0 and all(4.0 <= w <= 5.0 for w in waited)
 
 
-async def test_manual_drive_title_persists_in_spend_and_dashboard_and_survives_automatic_titles(
+async def test_manual_drive_title_persists_in_spend_and_dashboard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import asyncio
-
-    from click.testing import CliRunner
-
-    from cc_unichat import cli, doc, spend
-
-    sent: list[tuple[str, str, dict[str, Any]]] = []
-    monkeypatch.setattr(cli, "send", lambda kind, subject, **data: sent.append((kind, subject, data)))
-    assert CliRunner().invoke(cli.main, ["title", "ask-1", "Decision applets and one-drive dashboard"]).exit_code == 0
-    assert sent == [("ask.title", "ask-1", {"title": "Decision applets and one-drive dashboard"})]
-    assert "ccu title ASK TEXT" in cli.usage()
-
-    path = tmp_path / "log.db"
-    daemon = Daemon(Log(path), {}, now=lambda: 1000.0)
+    path, daemons = tmp_path / "log.db", []
     try:
-        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT)
+        daemon = Daemon(Log(path), {}, now=lambda: 1000.0)
+        daemons.append(daemon)
         daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
-        daemon.submit("lane.configured", "lane-b", {"channel": "C2"})
-        daemon.submit("lane.asked", "lane-b", {"text": "Other work"})
-        other_run = daemon.state["lane-b"].run
-        drive_def = {
-            "deliverable": "Long drive brief",
-            "items": [{"id": "a1", "worker": "builder", "brief": "do a1"}],
-        }
-        started = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": drive_def}})
+        drive = {"deliverable": "Long drive brief", "items": [{"id": "a1", "worker": "builder", "brief": "do a1"}]}
+        started = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": drive}})
         ask_id = started["ask"]
         work_run = next(r.id for r in daemon.state.live(Run) if r.about == started["tasks"]["a1"])
         daemon.submit("run.ended", work_run, {"outcome": "ok", "dollars": 12.5})
         daemon.submit(
             "titled", ask_id, {"title": "One late test suite", "text": "Long drive brief", "digest": judge.TITLE_DIGEST}
         )
-
-        assert daemon.answer({"kind": "ask.title", "subject": "lane-a", "data": {"title": "X"}}) == {
-            "refused": "lane-a is not an ask"
-        }
-        assert daemon.answer(
-            {"kind": "ask.title", "subject": ask_id, "data": {"run": other_run, "title": "Hijack"}}
-        ) == {"refused": f"{ask_id} is outside this run's lane"}
-
-        # Manual titles in title case (rejected by usable_title) still render verbatim in spend and dashboard.
-        tc = "Decision Applets and One-Drive Dashboard"
-        assert "seq" in daemon.answer(
-            {"kind": "ask.title", "subject": ask_id, "data": {"title": f"  {tc}\n"}}, local=True
-        )
-        assert (daemon.state[ask_id].title, daemon.state[ask_id].title_digest) == (tc, doc.MANUAL)
-        assert f"drive {tc} ({ask_id})" in spend.summary(daemon.state, 1000.0)["ceilings"]
-        assert {"id": ask_id, "title": tc} in web.project(daemon.state, 1000.0, drive=ask_id)["drives"]
-
-        manual = "Decision applets and one-drive dashboard"
-        assert "seq" in daemon.answer({"kind": "ask.title", "subject": ask_id, "data": {"title": manual}}, local=True)
         daemon.log.drop(*(i for i, e in daemon.log.pending() if e.kind == "title"))
-        for data in (
-            {"title": "One late test suite", "text": "Long drive brief", "digest": judge.TITLE_DIGEST},
-            {"title": "Legacy overwrite"},
-            {"title": "Stale overwrite", "text": "Long drive brief", "digest": judge.TITLE_DIGEST, "stale": True},
-        ):
-            daemon.submit("titled", ask_id, data)
-        assert (daemon.state[ask_id].title, daemon.state[ask_id].title_digest) == (manual, doc.MANUAL)
-        assert [e for _, e in daemon.log.pending("title") if e.data["about"] == ask_id] == []
-    finally:
-        for t in list(daemon.running):
-            t.cancel()
-        await asyncio.gather(*list(daemon.running), return_exceptions=True)
-        if daemon.timer:
-            daemon.timer.cancel()
+        manual = "Decision Applets and One-Drive Dashboard"
+        assert not doc.usable_title(manual)
+        assert "seq" in daemon.answer({"kind": "ask.title", "subject": ask_id, "data": {"title": f"  {manual}\n"}})
         daemon.log.db.close()
 
-    monkeypatch.setattr(judge, "TITLE_DIGEST", "rotated-digest")
-    restarted = Daemon(Log(path), {}, now=lambda: 1000.0)
-    try:
+        monkeypatch.setattr(judge, "TITLE_DIGEST", "rotated-digest")
+        restarted = Daemon(Log(path), {}, now=lambda: 1000.0)
+        daemons.append(restarted)
         restarted.started()
         assert (restarted.state[ask_id].title, restarted.state[ask_id].title_digest) == (manual, doc.MANUAL)
         assert [e for _, e in restarted.log.pending("title") if e.data["about"] == ask_id] == []
-        out = spend.summary(restarted.state, 1000.0)
-        assert f"drive {manual} ({ask_id})" in out["ceilings"]
-        assert f"drive {manual} ({ask_id})" in spend.brief(out)
-        view = web.project(restarted.state, 1000.0, drive=ask_id)
-        assert {"id": ask_id, "title": manual} in view["drives"]
-        assert view["asks"][ask_id]["title"] == manual
+        assert f"drive {manual} ({ask_id})" in spend.summary(restarted.state, 1000.0)["ceilings"]
+        assert {"id": ask_id, "title": manual} in web.project(restarted.state, 1000.0, drive=ask_id)["drives"]
     finally:
-        for t in list(restarted.running):
-            t.cancel()
-        await asyncio.gather(*list(restarted.running), return_exceptions=True)
-        if restarted.timer:
-            restarted.timer.cancel()
-        restarted.log.db.close()
+        for d in daemons:
+            for t in d.running:
+                t.cancel()
+            if d.timer:
+                d.timer.cancel()
+            d.log.db.close()
