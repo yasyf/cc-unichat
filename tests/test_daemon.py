@@ -1430,3 +1430,65 @@ async def test_disconnected_local_reads_skip_respond_while_live_and_inbox_run(
         if daemon.timer:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+async def test_in_flight_publish_does_not_overlap_when_lease_passes(tmp_path: Path) -> None:
+    fakes = Fakes()
+    hold, started, release = False, asyncio.Event(), asyncio.Event()
+    edits: list[str] = []
+
+    async def publish(id: str, effect: Effect, state: State) -> Outcome:
+        pid = effect.data["post"]
+        if hold and pid == post_id:
+            edits.append(id)
+            started.set()
+            await release.wait()
+        return "post.published", pid, {"ref": state[pid].ref or f"https://acme.slack.com/archives/C1/p{id}"}
+
+    daemon = fakes.daemon(tmp_path, publish=publish)
+    try:
+        daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+        await settle(daemon)
+        card_doc = {
+            "title": "Ship?",
+            "blocks": [
+                {"kind": "text", "text": "Ready."},
+                {"kind": "options", "options": [{"label": "Yes", "quiet": True}, {"label": "No"}]},
+            ],
+        }
+        daemon.submit("decide", "ask-1", {"doc": card_doc})
+        dec_id, post_id = f"dec-{daemon.state.seq}", f"post-{daemon.state.seq}"
+        await settle(daemon)
+        daemon.submit("decision.answered", dec_id, {"answer": "Yes"})
+        await settle(daemon)
+        while rid := daemon.state["lane-a"].run:
+            daemon.submit("inbox.read", rid, {"read": len(daemon.state[rid].inbox)})
+            daemon.submit("run.ended", rid, {"outcome": "ok"})
+        await settle(daemon)
+
+        hold = True
+        fakes.now = daemon.state[f"undo-{dec_id}"].wait.deadline
+        daemon.drift = fakes.now - time.monotonic()
+        daemon.fire()
+        await asyncio.wait_for(started.wait(), 5.0)
+        assert daemon.timer is None
+
+        for _ in range(reduce.PUBLISH_TRIES):
+            fakes.now += reduce.PUBLISH_LEASE
+            daemon.drift = fakes.now - time.monotonic()
+            daemon.fire()
+            await asyncio.sleep(0)
+
+        assert len(edits) == 1
+        assert daemon.state[post_id].open and daemon.state[post_id].tries == 1
+        assert daemon.state.defects == {}
+
+        release.set()
+        await settle(daemon)
+        assert not daemon.state[post_id].open and daemon.state[post_id].tries == 1
+        assert daemon.state.defects == {}
+    finally:
+        release.set()
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
