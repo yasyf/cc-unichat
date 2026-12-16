@@ -2756,3 +2756,52 @@ async def test_stopped_lane_stays_asleep_across_metadata_trim_stale_and_matching
     ln = daemon.state["lane-stopped"]
     assert (ln.open, ln.wait, ln.run, ln.pending) == (False, None, None, ())
     assert daemon.state.defects == {}
+
+
+def test_decision_page_defaults_to_canonical_and_listed_dedupes_by_decision_identity() -> None:
+    story = routed()
+    story("decide", "ask-1", doc=QUESTION | {"title": "Admin route?"})
+    dec_a = f"dec-{story.state.seq}"
+    story("decide", "ask-1", doc=QUESTION | {"title": "Bucket copies?"})
+    dec_b = f"dec-{story.state.seq}"
+    story("decide", "ask-1", doc=QUESTION | {"title": "Keep empty?"})
+    dec_c = f"dec-{story.state.seq}"
+
+    story("page", dec_a, title="Admin route notes", blocks=[{"kind": "text", "text": "Current canonical."}])
+    first_seq = story.state.seq
+    assert f"page-{first_seq}" not in story.state.subjects
+    assert story.state[f"page-{dec_a}"].title == "Admin route notes"
+    assert any(p.about == f"page-{dec_a}" for p in story.state.of(Post))
+    story("page", dec_a, title="Admin route revised", blocks=[{"kind": "text", "text": "Updated canonical."}])
+    assert f"page-{story.state.seq}" not in story.state.subjects
+    assert len([p for p in story.state.of(Post) if p.about == f"page-{dec_a}"]) == 1
+
+    alt_a = pages.Page(
+        id="page-247016",
+        wait=None,
+        about=dec_a,
+        lane="lane-a",
+        title="Keep row counter?",
+        at=story.at + 10.0,
+        blocks=({"kind": "text", "text": "Row counter is a separate pick."},),
+    )
+    alt_b = pages.Page(
+        id="page-244121",
+        wait=None,
+        about=dec_b,
+        lane="lane-a",
+        title="Bucket copies story",
+        at=story.at + 5.0,
+        blocks=({"kind": "text", "text": "Authored alt over empty canonical."},),
+    )
+    story.state = story.state.put(alt_a, alt_b)
+
+    listed_ids = {p["id"] for p in pages.listed(story.state, story.state.of(pages.Page), story.at)}
+    assert listed_ids == {"page-lane-a", f"page-{dec_a}", "page-244121", f"page-{dec_c}"}
+    old_a = web.item_row(story.state, "page-247016", story.at)
+    old_b = web.item_row(story.state, "page-244121", story.at)
+    empty_b = web.item_row(story.state, f"page-{dec_b}", story.at)
+    assert old_a is not None and old_a["blocks"][0]["text"] == "Row counter is a separate pick."
+    assert old_b is not None and old_b["blocks"][0]["text"] == "Authored alt over empty canonical."
+    assert empty_b is not None and empty_b["id"] == f"page-{dec_b}"
+

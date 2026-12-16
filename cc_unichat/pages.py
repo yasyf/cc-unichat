@@ -397,13 +397,17 @@ def link(state: State, event: Event, page: Page, id: str | None = None) -> Post:
 
 @on("page")
 def made(state: State, event: Event) -> Result:
-    data, id, about = event.data, event.data.get("page") or f"page-{event.seq}", state[event.subject].id
+    data, sub = event.data, state[event.subject]
+    about, canon = sub.id, f"page-{sub.id}"
+    defaulted = not data.get("page") and isinstance(sub, Decision) and isinstance(state.subjects.get(canon), Page)
+    id = data.get("page") or (canon if defaulted else f"page-{event.seq}")
     old, head = state.subjects.get(id), {k: data[k] for k in ("summary", "glance") if data.get(k)} or None
     blocks, prior = tuple(data["blocks"]), old.blocks if isinstance(old, Page) else ()
     page = Page(id=id, wait=None, about=about, lane=lane_of(state, about), title=data["title"], at=event.at, head=head)
     page = replace(page, blocks=blocks, post=old.post if isinstance(old, Page) else None, edit=event.seq)
     state = state.put(page)
-    state, effects = publish(state, event, link(state, event, page)) if old is None else redraw(state, event, id)
+    fresh = old is None or (defaulted and not prior)
+    state, effects = publish(state, event, link(state, event, page)) if fresh else redraw(state, event, id)
     it = (json.dumps(b, sort_keys=True) for b in prior)
     trim = 0 < len(blocks) < len(prior) and all(json.dumps(b, sort_keys=True) in it for b in blocks)
     rw = [] if id[:9] == "page-dec-" or trim else [Effect("rewrite", {"post": id, "doc": page.doc, "edit": event.seq})]
@@ -790,9 +794,17 @@ def listed(
     state: State, shown: Iterable[Page], at: float = 0.0, posts: Mapping[str, Sequence[Post]] | None = None
 ) -> list[dict[str, Any]]:
     """The given pages, newest first, for the dashboard's Pages section and its filters."""
+    picked: dict[str, tuple[tuple[bool, bool, float, int], Page, Subject | None]] = {}
+    for p in shown:
+        if withdrawn(state, p, posts):
+            continue
+        s = state.subjects.get(p.id[5:] if p.id.startswith("page-dec-") else p.about)
+        key = s.id if isinstance(s, Decision) else p.id
+        rank = (bool(p.blocks or p.head), p.id == f"page-{key}", p.at, seq(p.id))
+        if key not in picked or rank > picked[key][0]:
+            picked[key] = (rank, p, s)
     out = []
-    for p in sorted((p for p in shown if not withdrawn(state, p, posts)), key=lambda p: -p.at):
-        s = state.subjects.get(p.id.removeprefix("page-") if p.id.startswith("page-dec-") else p.about)
+    for _, p, s in sorted(picked.values(), key=lambda x: -x[1].at):
         row = {"id": p.id, "title": page_title(state, p), "about": p.about, "lane": p.lane, "at": p.at}
         d = s if isinstance(s, Decision) else None
         cl = closed_line(state, d, at, posts) if d else None

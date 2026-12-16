@@ -2052,7 +2052,7 @@ def test_place_never_picks_folded_roots_for_decision_updates_while_preserving_ex
     story("say", dec1, doc=said("Context before card publishes."))
     assert story.state[f"post-{story.state.seq}"].to is None
     story("page", dec1, title="Decision brief", blocks=[{"kind": "text", "text": "Full context."}])
-    [page1_post] = [p for p in story.state.of(Post) if p.about == f"page-{story.state.seq}"]
+    [page1_post] = [p for p in story.state.of(Post) if p.about == f"page-{dec1}"]
     assert page1_post.to is None
 
     # 2. Thread-only legacy card under folded ask root: update does not route under folded r1.

@@ -462,7 +462,7 @@ def test_a_page_post_about_an_open_decision_carries_its_buttons_and_a_stray_deci
     decision = next(d for d in story.state.subjects if d.startswith("dec-"))
     page = {"title": "The whole story", "blocks": [{"kind": "text", "text": "Pick on the card."}]}
     story("page", decision, **page)
-    post = next(p for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
+    post = next(p for p in story.state.of(Post) if p.about == f"page-{decision}")
     drawn = asyncio.run(Slack(unused, Path()).draw(post, story.state))
     assert [e["text"]["text"] for e in drawn.blocks[-1]["elements"]] == ["a", "b", "Other"]
     assert refusal(story.state, {"kind": "page", "subject": "ask-2", "data": {"page": "page-dec-1", **page}}) == (
@@ -1209,7 +1209,7 @@ def test_open_decision_last_buttons_stay_unfolded_until_covered_answered_or_with
     # Also create a decision page post in a separate thread alongside a later plain reply in that same thread.
     page_root = root_post(story, "decision workspace", 190)
     story("page", dec_id, title="Decision notes", blocks=[{"kind": "text", "text": "Context for the pick."}])
-    page_post = next(p.id for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
+    page_post = next(p.id for p in story.state.of(Post) if p.about == f"page-{dec_id}")
     story.state = story.state.put(replace(story.state[page_post], to=story.state[page_root].ref))
     deliver(story, page_post, 200)
     later_page_reply = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "later note"}]}, to=page_root)[
@@ -1432,7 +1432,7 @@ def test_live_root_card_and_same_place_button_covers_allow_replacing_decision_me
 
     # Decision page in card's thread can fold under a visible same-place reply when actual live root card exists.
     story("page", dec_id, title="Decision notes", blocks=[{"kind": "text", "text": "Context."}])
-    page_post = next(p.id for p in story.state.of(Post) if p.about == f"page-{story.state.seq}")
+    page_post = next(p.id for p in story.state.of(Post) if p.about == f"page-{dec_id}")
     deliver(story, page_post, 140)
     page_reply = story("say", "ask-2", doc={"blocks": [{"kind": "text", "text": "Updated context"}]}, to=card_id)[
         0
