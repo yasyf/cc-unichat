@@ -12,7 +12,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
-from . import changes, clock, context, curate, doc, drive, hosts, pages, picture, prcard, reduce, spend
+from . import changes, clock, context, curate, doc, drive, hosts, picture, prcard, reduce, spend
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -27,6 +27,7 @@ TOOLS = frozenset(
     "lane.asked ask.deliverable curated problem tell drive.started drive.revised".split()
 )
 MAKES = frozenset({"change.reported", "lane.configured", "lane.asked", "ruling", "context.put", "problem"})
+RETIRED = ("canvas", "rewrite")
 NAMELESS = "{} names nothing ccu holds: name an ask, decision, post, task or lane by its id, as ccu show lists them"
 
 
@@ -230,7 +231,6 @@ class Daemon:
         self.state, outbox = self.log.append(before, at, kind, subject, data, done, queued)
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
-        self.drop({id for id, effect in self.log.pending("rewrite") if pages.stale(self.state, effect)})
         if kind in ("run.ended", "deadline.fired") and isinstance(r := self.state.subjects.get(subject), Run):
             if not r.open and (ids := {id for id, e in self.log.pending("run.follow") if e.data["run"] == subject}):
                 self.log.drop(*ids)
@@ -275,7 +275,7 @@ class Daemon:
         try:
             if effect.kind == "run.follow" and (me := asyncio.current_task()) is not None:
                 self.follows[id] = me
-            outcome = None if effect.kind == "canvas" else await self.executors[effect.kind](id, effect, self.state)
+            outcome = None if effect.kind in RETIRED else await self.executors[effect.kind](id, effect, self.state)
         except asyncio.CancelledError:
             if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
                 return
@@ -342,7 +342,7 @@ class Daemon:
         extra = {k: v for k, v in pairs if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
         runs = {r.id for r in state.live(Run) if not r.lapses and not reduce.task_stopped(state, r)}
-        self.drop({id for id, e in pending if e.kind == "run.stop" and e.data["run"] in runs})
+        self.drop({id for id, e in pending if e.kind in RETIRED or (e.kind == "run.stop" and e.data["run"] in runs)})
         return state
 
     async def listen(self, socket: Path) -> asyncio.Server:

@@ -1,23 +1,19 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
-import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
-import spawnllm
 
-from cc_unichat import config, judge, slack, speak
-from cc_unichat.daemon import Daemon
+from cc_unichat import judge, slack, speak
 from cc_unichat.doc import Doc
 from cc_unichat.log import Log
-from cc_unichat.model import Effect, Post, Run, State, Task, until
+from cc_unichat.model import Effect, Post, State, Task, until
 from cc_unichat.speak import ROLES, prefix, problems, system
-from cc_unichat.spend import BUDGET, DEFAULT, bounds
+from cc_unichat.spend import BUDGET, DEFAULT
 from tests.test_reduce import ASKED, Story, routed
 
 PREFIX_SHA256 = "e455ff94d6599344c03907e2bf4f9d1cfda498cbc562fc276b1c32e2ae44d843"
@@ -69,17 +65,15 @@ def test_a_post_with_a_raw_url_goes_out_like_any_other() -> None:
     assert story("say", "ask-1", doc=doc) == [
         Effect("publish", {"post": "post-3"}),
         Effect("judge", {"question": "advice", "about": "post-3"}),
-        Effect("rewrite", {"post": "post-3", "doc": doc}),
     ]
 
 
-def test_a_post_publishes_at_once_and_queues_advice_and_rewrite() -> None:
+def test_a_post_publishes_at_once_and_queues_advice_without_rewrite() -> None:
     story = routed()
     doc = said("The fix is live.")
     assert story("say", "ask-1", doc=doc) == [
         Effect("publish", {"post": "post-3"}),
         Effect("judge", {"question": "advice", "about": "post-3"}),
-        Effect("rewrite", {"post": "post-3", "doc": doc}),
     ]
     assert not story.state["post-3"].draft
     assert story("post.published", "post-3", ref="C1/3.0") == []
@@ -94,7 +88,6 @@ def test_a_post_goes_out_unjudged_and_its_advice_is_held_for_future_turns_withou
     assert effects == [
         Effect("publish", {"post": "post-4"}),
         Effect("judge", {"question": "advice", "about": "post-4"}),
-        Effect("rewrite", {"post": "post-4", "doc": doc}),
     ]
     assert not story.state["post-4"].draft and story.state["post-4"].returned == ()
     pending = story.state["lane-a"].pending
@@ -116,7 +109,7 @@ def test_a_post_goes_out_unjudged_and_its_advice_is_held_for_future_turns_withou
 def test_a_posts_thread_detail_is_posted_as_its_reply_once_it_is_out() -> None:
     story = routed()
     said_effects = story("say", "ask-1", doc={**said("Five picks changed."), "thread": said("Why each changed.")})
-    assert Effect("rewrite", {"post": "post-3", "doc": said("Five picks changed.")}) in said_effects
+    assert "rewrite" not in story.kinds(said_effects)
     story("judge.answered", "post-3", question="post")
     effects = story("post.published", "post-3", ref="C1/9.0")
     reply = story.state["post-3.thread"]
@@ -247,7 +240,6 @@ def test_a_judge_note_holds_writing_advice_for_future_turns_and_delivers_task_ad
     page_id = f"page-{story.state.seq}"
     assert page_eff[0].kind == "publish" and page_eff[1:] == [
         Effect("judge", {"question": "advice", "about": page_id}),
-        Effect("rewrite", {"post": page_id, "doc": page_doc, "edit": story.state.seq}),
     ]
     story("judge.answered", page_id, question="advice", note="Contradicts CN009: keep replicas.")
     page_note = story.state.seq
@@ -297,7 +289,7 @@ def test_a_rewritten_outcome_keeps_an_authored_title_and_thread_while_editing_th
     said_effects = story("say", "ask-1", doc={**orig, "thread": thread})
     post_id = f"post-{story.state.seq}"
     assert Effect("judge", {"question": "advice", "about": post_id}) in said_effects
-    assert Effect("rewrite", {"post": post_id, "doc": orig}) in said_effects
+    assert "rewrite" not in story.kinds(said_effects)
     story.at = 101.0
     pub = story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1700000000000900")
     assert pub == [Effect("publish", {"post": f"{post_id}.thread"})]
@@ -380,7 +372,7 @@ def test_untitled_post_publishes_immediately_and_accepts_one_generated_title_wit
     said_effects = story("say", "ask-1", doc={**orig, "thread": thread})
     post_id = f"post-{story.state.seq}"
     assert Effect("publish", {"post": post_id}) in said_effects
-    assert Effect("rewrite", {"post": post_id, "doc": orig}) in said_effects
+    assert "rewrite" not in story.kinds(said_effects)
 
     story.at = 2001.0
     story("post.published", post_id, ref="https://acme.slack.com/archives/C1/p1700000000002000")
@@ -602,8 +594,8 @@ def test_change_decide_page_link_and_task_posts_get_no_rewrite() -> None:
     page_doc = {"title": "Plan", "blocks": [{"kind": "text", "text": "Details."}]}
     page_eff = story("page", "ask-1", **page_doc)
     page_id, page_post = f"page-{story.state.seq}", f"post-{story.state.seq}"
-    expected = Effect("rewrite", {"post": page_id, "doc": page_doc, "edit": story.state.seq})
-    assert [e for e in page_eff if e.kind == "rewrite"] == [expected]
+    assert "rewrite" not in story.kinds(page_eff)
+    assert Effect("judge", {"question": "advice", "about": page_id}) in page_eff
     assert "rewrite" not in story.kinds(story("post.published", page_post, ref="C1/3.0"))
 
     task_doc = {
@@ -613,130 +605,6 @@ def test_change_decide_page_link_and_task_posts_get_no_rewrite() -> None:
     task_eff = story("say", "ask-1", doc=task_doc)
     assert "rewrite" not in story.kinds(task_eff)
     assert Effect("judge", {"question": "advice", "about": f"post-{story.state.seq}"}) in task_eff
-
-
-async def test_rewrite_executor_calls_gemini_medium_records_spend_respects_ceiling_and_survives_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    story = routed()
-    story.at = bounds(time.time(), "UTC")[0] + 1.0
-    story("budget.configured", BUDGET, **DEFAULT)
-    orig = said("The integration test moved to the merge queue and cut daily minutes by 79%.")
-    said_effects = story("say", "ask-1", doc=orig)
-    post_id = f"post-{story.state.seq}"
-    [eff] = [e for e in said_effects if e.kind == "rewrite"]
-    assert story("post.published", post_id, ref="C1/5.0") == []
-
-    seen: dict[str, Any] = {}
-    rewritten = said("Integration tests moved to the merge queue; daily minutes dropped 79%.")
-    raw_out = json.dumps(
-        {
-            "response": f"```json\n{json.dumps(rewritten)}\n```",
-            "stats": {
-                "models": {
-                    "gemini-4-neon": {"tokens": {"prompt": 1200, "candidates": 150, "thoughts": 250, "cached": 200}},
-                }
-            },
-        }
-    )
-
-    async def fake_run(spec: Any, *, backend: Any) -> spawnllm.Response:
-        cwd = Path(spec.cwd)
-        seen["spec"] = spec
-        seen["backend"] = backend
-        seen["cwd"] = cwd
-        seen["settings"] = json.loads((cwd / ".gemini" / "settings.json").read_text())
-        seen["system"] = (cwd / "system.md").read_text()
-        return spawnllm.Response(
-            spec=spec,
-            output=spawnllm.Output(raw=raw_out),
-            result=spawnllm.Result(raw=f"```json\n{json.dumps(rewritten)}\n```"),
-        )
-
-    monkeypatch.setattr(spawnllm, "run", fake_run)
-    outcome = await judge.rewrite("5.0", eff, story.state)
-    assert outcome is not None
-    kind, subject, data = outcome
-    assert (kind, subject) == ("post.rewritten", post_id)
-    assert isinstance(seen["backend"], spawnllm.GeminiCliBackend)
-    assert seen["spec"].model == "neon-medium"
-    assert seen["spec"].prompt == json.dumps(orig, ensure_ascii=False)
-    assert seen["spec"].env == {
-        "GEMINI_SYSTEM_MD": f"{seen['cwd']}/system.md",
-        "GEMINI_CLI_TRUST_WORKSPACE": "true",
-    }
-    assert seen["settings"] == {
-        "modelConfigs": {
-            "customAliases": {
-                "neon-medium": {
-                    "extends": "chat-base-3",
-                    "modelConfig": {
-                        "model": "gemini-4-neon",
-                        "generateContentConfig": {"thinkingConfig": {"thinkingLevel": "MEDIUM"}},
-                    },
-                }
-            }
-        },
-        "tools": {"core": []},
-    }
-    assert seen["system"] == config.text("voice/rewrite.md")
-    assert not seen["cwd"].exists()
-
-    want_dollars = (1000 * 3.0 + 200 * 0.15 + 400 * 15.0) / 1e6
-    assert data["doc"] == rewritten and data["was"] == orig
-    assert data["spent"] == [
-        {
-            "model": "gemini-4-neon",
-            "tokens": {"input": 1000, "cache_read_input": 200, "output": 400},
-            "dollars": pytest.approx(want_dollars),
-        }
-    ]
-
-    effects = story(kind, subject, **data)
-    assert effects == [Effect("publish", {"post": post_id})]
-    assert story.state[post_id].doc == rewritten
-    [rw_run] = [r for r in story.state.of(Run) if r.model == "gemini-4-neon"]
-    assert rw_run.role == "judge" and rw_run.lane == "lane-a" and rw_run.dollars == pytest.approx(want_dollars)
-    assert rw_run.tokens == {
-        "gemini-4-neon/input": 1000,
-        "gemini-4-neon/cache_read": 200,
-        "gemini-4-neon/output": 400,
-    }
-
-    story("budget.configured", BUDGET, ceilings={"0": 3.0, "1": 2.0, "2": 0.0001}, meta=0.15, zone="UTC")
-
-    async def fail_if_called(spec: Any, *, backend: Any) -> spawnllm.Response:
-        raise AssertionError("ceiling should drop rewrite before calling model")
-
-    monkeypatch.setattr(spawnllm, "run", fail_if_called)
-    assert await judge.rewrite("6.0", eff, story.state) is None
-
-    async def broken_run(spec: Any, *, backend: Any) -> spawnllm.Response:
-        err = spawnllm.BackendCallError("gemini crashed")
-        return spawnllm.Response(spec=spec, output=spawnllm.Output(raw=""), error=spawnllm.Error("gemini crashed", err))
-
-    monkeypatch.setattr(spawnllm, "run", broken_run)
-    story("budget.configured", BUDGET, **DEFAULT)
-    with pytest.raises(spawnllm.BackendCallError):
-        await judge.rewrite("7.0", eff, story.state)
-
-    async def stub(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]] | None:
-        return ("post.published", effect.data["post"], {"ref": f"C1/{id}"}) if effect.kind == "publish" else None
-
-    table = {kind: stub for kind in ("publish", "react", "judge", "title", "run.start")} | {
-        "rewrite": judge.rewrite,
-    }
-    daemon = Daemon(Log(tmp_path / "log.db"), table, lambda: 0.0)
-    daemon.submit("owner.said", "C1/1.0", {"text": "status", "channel": "C1"})
-    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
-    daemon.submit("say", "ask-1", {"doc": orig})
-    while pending := [t for t in daemon.running if not t.done()]:
-        await asyncio.gather(*pending)
-    if daemon.timer:
-        daemon.timer.cancel()
-    [live_post] = [p for p in daemon.state.of(Post) if p.about == "ask-1"]
-    assert live_post.doc == orig and live_post.ref is not None
-    assert daemon.state.defects.get("effect.failed:rewrite") == 1
 
 
 def test_withdrawing_a_decision_preserves_its_replacement_reference_across_doc_shapes() -> None:
@@ -1074,114 +942,3 @@ def test_late_publish_successes_duplicate_failures_and_replay_with_canvas_histor
     assert replayed["dec-15"].open and replayed["post-15"].ref == ref2 and replayed["post-15"].returned == ()
     assert replayed["lane-a"].run is not None
     assert replayed.defects == {"effect.failed:canvas": 1, "effect.failed:publish": 2}
-
-
-async def test_no_paid_rewrite_when_lane_has_no_open_ask_while_closing_delivery_and_active_rewrites_stay(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    now = bounds(time.time(), "UTC")[0] + 10.0
-    calls: list[dict[str, Any]] = []
-    published: list[str] = []
-
-    async def fake_run(spec: Any, *, backend: Any) -> spawnllm.Response:
-        doc = json.loads(spec.prompt)
-        calls.append(doc)
-        shorter = said(f"Short: {doc['blocks'][0]['text']}")
-        raw = json.dumps(
-            {
-                "response": f"```json\n{json.dumps(shorter)}\n```",
-                "stats": {
-                    "models": {
-                        "gemini-4-neon": {"tokens": {"prompt": 400, "candidates": 60, "thoughts": 40, "cached": 0}},
-                    }
-                },
-            }
-        )
-        return spawnllm.Response(
-            spec=spec,
-            output=spawnllm.Output(raw=raw),
-            result=spawnllm.Result(raw=f"```json\n{json.dumps(shorter)}\n```"),
-        )
-
-    monkeypatch.setattr(spawnllm, "run", fake_run)
-
-    async def stub(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]] | None:
-        if effect.kind == "publish":
-            published.append(effect.data["post"])
-            return "post.published", effect.data["post"], {"ref": f"C1/{id}"}
-        if effect.kind == "react":
-            return "reacted", effect.data["ref"], {"emoji": effect.data["emoji"]}
-        return None
-
-    table = {k: stub for k in ("publish", "react", "judge", "title", "run.start", "run.stop", "operator.tell")} | {
-        "rewrite": judge.rewrite
-    }
-    daemon = Daemon(Log(tmp_path / "rewrite.db"), table, lambda: now)
-
-    async def drain() -> None:
-        while pending := [t for t in daemon.running if not t.done()]:
-            await asyncio.gather(*pending)
-        if daemon.timer:
-            daemon.timer.cancel()
-
-    try:
-        daemon.submit("budget.configured", BUDGET, DEFAULT)
-
-        # Throwaway lane with sole ask: closing answer delivers and closes ask with zero paid rewrite.
-        daemon.submit("owner.said", "C1/1.0", {"text": "throwaway", "channel": "C1"})
-        ask_closed = f"ask-{daemon.state.seq}"
-        daemon.submit("judge.answered", ask_closed, {"question": "route", "lane": "lane-throwaway", "channel": "C1"})
-        closing_doc = said("Throwaway lane finished.")
-        daemon.submit("say", ask_closed, {"doc": closing_doc, "done": True})
-        closing_post = f"post-{daemon.state.seq}"
-        await drain()
-        assert closing_post in published and not daemon.state[ask_closed].open
-        assert daemon.state[closing_post].doc == closing_doc and calls == []
-
-        # Post on already-closed lane or stopped lane also delivers without scheduling rewrite.
-        late_doc = said("Follow-up after close.")
-        daemon.submit("say", ask_closed, {"doc": late_doc})
-        late_post = f"post-{daemon.state.seq}"
-        daemon.submit("lane.stopped", "lane-throwaway", {"why": "throwaway done"})
-        stopped_doc = said("Note on stopped lane.")
-        daemon.submit("say", "lane-throwaway", {"doc": stopped_doc})
-        stopped_post = f"post-{daemon.state.seq}"
-        await drain()
-        assert late_post in published and stopped_post in published and calls == []
-
-        # Active lane still rewrites, and closing one of two open asks still rewrites while the other remains open.
-        daemon.submit("owner.said", "C2/2.0", {"text": "active one", "channel": "C2"})
-        ask_a = f"ask-{daemon.state.seq}"
-        daemon.submit("judge.answered", ask_a, {"question": "route", "lane": "lane-active", "channel": "C2"})
-        active_doc = said("Active update.")
-        daemon.submit("say", ask_a, {"doc": active_doc})
-        active_post = f"post-{daemon.state.seq}"
-        await drain()
-        assert daemon.state[active_post].doc == said("Short: Active update.") and calls == [active_doc]
-
-        # Open ask on lane-active does not cause rewrites on closed/stopped lane-throwaway.
-        daemon.submit("say", ask_closed, {"doc": said("Still closed.")})
-        await drain()
-        assert calls == [active_doc]
-
-        daemon.submit("owner.said", "C2/3.0", {"text": "active two", "channel": "C2"})
-        ask_b = f"ask-{daemon.state.seq}"
-        daemon.submit("judge.answered", ask_b, {"question": "route", "lane": "lane-active", "channel": "C2"})
-        shared_doc = said("First ask done while second stays open.")
-        daemon.submit("say", ask_a, {"doc": shared_doc, "done": True})
-        shared_post = f"post-{daemon.state.seq}"
-        await drain()
-        assert not daemon.state[ask_a].open and daemon.state[ask_b].open
-        assert daemon.state[shared_post].doc == said("Short: First ask done while second stays open.")
-        assert calls == [active_doc, shared_doc]
-    finally:
-        daemon.log.db.close()
-
-    # Closing post publish refusal still reopens the sole ask without rewrite.
-    story = routed()
-    effects = story("say", "ask-1", doc=said("Closing."), done=True)
-    assert "rewrite" not in story.kinds(effects)
-    refused = {"kind": "publish", "error": "SlackRefused('cant_post')", "refused": {"post": f"post-{story.state.seq}"}}
-    story("run.ended", "run-2", outcome="ok")
-    woke = story("effect.failed", "9.0", **refused)
-    assert story.state["ask-1"].open and "run.start" in story.kinds(woke)
