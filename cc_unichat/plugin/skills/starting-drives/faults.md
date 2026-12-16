@@ -11,6 +11,8 @@ Each fault below is a gap in the definition. Change the definition with `ccu dri
 | You are reading output and sending fixes | A criterion that is neither a check nor the verifier's | Add it to the kind, as a check where a command can decide |
 | The same defect on item after item | The fix went to one item | Put the criterion in the kind; finished items are held to it too |
 | Every item of a kind fails the same check | The check is wrong: it grades the machine it runs on or a tree the worker never touched | Fix the check's command or host in the kind; the items' checks run again |
+| A check passes while the result names files it never opened | The check grades only the names it can resolve and skips the rest | Make it fail on any name it cannot resolve, and ask for absolute paths |
+| A reviewer reports it cannot open the files it judges | Its role runs on another machine | Set `verify` to a role that runs where the files are |
 | A pick that rests on the only option measured | Nothing requires a number that separates the options | Add that criterion to the kind and an experiment item for the missing measurement |
 | The human gets related questions one at a time | No item tests the sibling picks against each other | Add a fit check after the cluster and put the card drafts after it |
 | A stopped drive still costs money | The item that started the resource names no teardown | Give it a `teardown`. A started item's `teardown` cannot change, so decide this before the start |
