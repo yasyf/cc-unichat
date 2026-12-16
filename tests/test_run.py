@@ -5366,6 +5366,197 @@ def test_task_return_prompt_names_run_and_task_ids_and_owner_prompt_points_to_cc
     assert run.returned(state, Event(6, 0.0, "run.ended", "run-3", {"outcome": "ok"})) == {}
 
 
+def test_oversized_fan_in_dependency_evidence_hands_off_ccu_show_references(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    log = Log(tmp_path / "log.db")
+    try:
+        state = State().put(
+            Lane(id="lane-a", wait=OWNER, channel="C1"),
+            Ask(id="ask-1", wait=OWNER, words="synthesize fan-in", source="ask-1", lane="lane-a"),
+        )
+        dep_ids: list[str] = []
+        expected_work: dict[str, str] = {}
+        chk_body, rev_body = "CHK-00 " + ("c" * 4000), "REV-00 " + ("r" * 4000)
+        for i in range(21):
+            body = f"DEP-{i:02d}-START " + ("evidence-payload " * 6290) + f" DEP-{i:02d}-END"
+            work_id, work_run = f"task-1.dep-{i:02d}", f"run-{1000 + i * 3}"
+            expected_work[work_run] = body
+            if i == 0:
+                chk_id, chk_run = f"{work_id}.check.c1", f"run-{1001 + i * 3}"
+                rev_id, rev_run = f"{work_id}.review", f"run-{1002 + i * 3}"
+                state = state.put(
+                    Task(
+                        id=work_id,
+                        wait=None,
+                        ask="ask-1",
+                        lane="lane-a",
+                        role="research",
+                        brief=f"dep {i}",
+                        outcome="ok",
+                        needs={"node": "work", "children": [chk_id, rev_id]},
+                    ),
+                    Run(
+                        id=work_run,
+                        wait=None,
+                        role="research",
+                        about=work_id,
+                        lane="lane-a",
+                        outcome="ok",
+                        result=body,
+                        finished=1.0 + i,
+                    ),
+                    Task(
+                        id=chk_id,
+                        wait=None,
+                        ask="ask-1",
+                        lane="lane-a",
+                        role="job",
+                        brief="check c1",
+                        outcome="ok",
+                        needs={"node": "check", "work": work_id, "check_id": "c1"},
+                    ),
+                    Run(
+                        id=chk_run,
+                        wait=None,
+                        role="job",
+                        about=chk_id,
+                        lane="lane-a",
+                        outcome="ok",
+                        result=chk_body,
+                        finished=1.1 + i,
+                    ),
+                    Task(
+                        id=rev_id,
+                        wait=None,
+                        ask="ask-1",
+                        lane="lane-a",
+                        role="review",
+                        brief="review dep 0",
+                        outcome="ok",
+                        needs={"node": "review", "work": work_id},
+                    ),
+                    Run(
+                        id=rev_run,
+                        wait=None,
+                        role="review",
+                        about=rev_id,
+                        lane="lane-a",
+                        outcome="ok",
+                        result=rev_body,
+                        finished=1.2 + i,
+                    ),
+                )
+                dep_ids.append(rev_id)
+            else:
+                state = state.put(
+                    Task(
+                        id=work_id,
+                        wait=None,
+                        ask="ask-1",
+                        lane="lane-a",
+                        role="research",
+                        brief=f"dep {i}",
+                        outcome="ok",
+                        needs={"node": "work"},
+                    ),
+                    Run(
+                        id=work_run,
+                        wait=None,
+                        role="research",
+                        about=work_id,
+                        lane="lane-a",
+                        outcome="ok",
+                        result=body,
+                        finished=1.0 + i,
+                    ),
+                )
+                dep_ids.append(work_id)
+
+        assert sum(len(v) for v in expected_work.values()) > 2_245_000
+        fan_in = Task(
+            id="task-1.fan-in",
+            wait=until("run-2000"),
+            ask="ask-1",
+            lane="lane-a",
+            role="research",
+            brief="Synthesize all 21 dependency results.",
+            after=tuple(dep_ids),
+            needs={"node": "work"},
+        )
+        fan_run = Run(id="run-2000", wait=Wait(deadline=99.0), role="research", about=fan_in.id, lane="lane-a")
+        small = Task(
+            id="task-1.small",
+            wait=None,
+            ask="ask-1",
+            lane="lane-a",
+            role="research",
+            brief="small",
+            outcome="ok",
+        )
+        small_run = Run(
+            id="run-2001",
+            wait=None,
+            role="research",
+            about=small.id,
+            lane="lane-a",
+            outcome="ok",
+            result="compact finding",
+            finished=50.0,
+        )
+        small_down = Task(
+            id="task-1.small-down",
+            wait=until("run-2002"),
+            ask="ask-1",
+            lane="lane-a",
+            role="research",
+            brief="Read one small dep.",
+            after=(small.id,),
+        )
+        small_down_run = Run(
+            id="run-2002", wait=Wait(deadline=99.0), role="research", about=small_down.id, lane="lane-a"
+        )
+        state = state.put(fan_in, fan_run, small, small_run, small_down, small_down_run)
+
+        raw = run.prompt(state, {"run": fan_run.id, "about": fan_in.id, "role": "research", "events": []}).decode()
+        proj = json.loads(raw)["projection"]
+        assert len(raw) < 50_000
+        assert len(proj["evidence"]) == 21
+        assert "ccu show" in proj["evidence_read"]
+        assert all("result" not in row and row["run"] in expected_work for row in proj["evidence"])
+        assert all(f"DEP-{i:02d}-START" not in raw for i in range(21))
+        first = proj["evidence"][0]
+        assert first["gate"] == "task-1.dep-00.review" and first["gate_run"] == "run-1002"
+        assert "gate_result" not in first
+        assert first["checks"] == [
+            {"id": "c1", "outcome": "ok", "task": "task-1.dep-00.check.c1", "run": "run-1001"}
+        ]
+        assert "CHK-00" not in raw and "REV-00" not in raw
+
+        worker_rules = command("research", None, True)[1].decode()
+        assert "ccu show " in worker_rules.split("<usage>\n", 1)[1].split("\n</usage>", 1)[0]
+        daemon = Daemon(log, {})
+        daemon.state = state
+        for is_local in (True, False):
+            for rid, want in (
+                (first["run"], expected_work[first["run"]]),
+                (first["checks"][0]["run"], chk_body),
+                (first["gate_run"], rev_body),
+            ):
+                shown = daemon.answer({"kind": "show", "subject": rid, "data": {"json": True}}, local=is_local)
+                assert shown["id"] == rid and shown["result"] == want
+
+        small_proj = json.loads(
+            run.prompt(
+                state, {"run": small_down_run.id, "about": small_down.id, "role": "research", "events": []}
+            ).decode()
+        )["projection"]
+        assert small_proj["evidence"][0]["result"] == "compact finding" and "evidence_read" not in small_proj
+    finally:
+        log.db.close()
+
+
 def test_the_coordinator_prompt_names_only_commands_and_flags_its_usage_lists() -> None:
     told, listed = "\n".join(run.config.text(f"roles/{name}.md") for name in ("owner", "running")), cli.usage()
     commands = set(re.findall(r"`ccu ((?:drive )?[a-z][a-z-]*)", told))
