@@ -836,7 +836,7 @@ def fired(state: State, event: Event) -> Result:
             if task_stopped(state, subject):
                 out = stopped_outcome(state, subject)
                 return ended(state, event, subject, out.get("outcome", "stopped"), out.get("result", "stopped"))
-            return ended(state, event, subject, "lost", "lost: run never started")
+            return ended(state, event, subject, "unstarted", "unstarted: run never started")
         case Run():
             stopped = task_stopped(state, subject)
             if subject.lapses >= HEARTBEAT_LIMIT:

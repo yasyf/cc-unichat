@@ -277,14 +277,14 @@ def test_a_check_back_on_a_closed_ask_settles_without_waking_its_lane() -> None:
     assert [r.id for r in story.state.of(Run) if r.lane == "lane-a"] == ["run-2"]
 
 
-def test_a_run_whose_lease_lapses_is_lost_and_output_moves_the_lease() -> None:
+def test_a_run_whose_lease_lapses_before_it_starts_ends_unstarted_and_output_moves_the_lease() -> None:
     story = routed()
     story.at = 100.0
     story("run.alive", "run-2")
     assert story("deadline.fired", "run-2", deadline=RUN_LEASE) == []
     assert story.state["run-2"].open
     story("deadline.fired", "run-2", deadline=100.0 + RUN_LEASE)
-    assert story.state["run-2"].outcome == "lost"
+    assert story.state["run-2"].outcome == "unstarted"
 
 
 def test_a_legacy_draft_post_publishes_directly_when_its_deadline_fires() -> None:
@@ -2156,31 +2156,15 @@ def test_last_retry_releases_workspace_once_for_lost_twice_unstarted_and_sibling
     assert f"release-{r2}" not in story.state.subjects
     assert story.state[r2].released is True and story.state[r1].released is True
 
-    # 2. Retry never started (RUN_LEASE fires with stream=None): releases retained same-task receipt once.
-    story("task", "ask-1", brief="retry never started", role="builder")
-    t_ns, r_ns1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
-    story("run.started", r_ns1, host="m-2", workspace="w-2", stream="/s/ns1.jsonl", pid=9)
-    story.at += 10.0
-    assert releases(story("run.ended", r_ns1, outcome="lost")) == []
-    [r_ns2] = [r.id for r in story.state.live(Run) if r.about == t_ns]
-    assert story.state[r_ns2].stream is None
-    story.at = story.state[r_ns2].wait.deadline
-    ns_end = story("deadline.fired", r_ns2, deadline=story.at)
-    want_ns = Effect("host.release", {"release": f"release-{r_ns1}", "stream": "/s/ns1.jsonl"})
-    assert releases(ns_end) == [want_ns]
-    assert story.state[t_ns].outcome == "lost" and story.state[f"release-{r_ns1}"].open
-    story("host.released", f"release-{r_ns1}", host="m-2", workspace="w-2")
-    assert story.state[r_ns1].released is True and f"release-{r_ns1}" not in story.state.subjects
-
-    # 3. Terminal unstarted with no stream: first unstarted retries without releasing; second releases retained receipt.
+    # 2. Terminal unstarted with no stream: first unstarted retries without releasing; second releases retained receipt.
     story("task", "ask-1", brief="unstarted twice", role="builder")
     t_u, r_u1 = f"task-{story.state.seq}", f"run-{story.state.seq}"
     story("run.started", r_u1, host="m-3", workspace="w-3", stream="/s/u1.jsonl", pid=10)
     story.at += 10.0
     assert releases(story("run.ended", r_u1, outcome="lost")) == []
     [r_u2] = [r.id for r in story.state.live(Run) if r.about == t_u]
-    story.at += 5.0
-    assert releases(story("run.ended", r_u2, outcome="unstarted", result="unstarted: transient")) == []
+    story.at = story.state[r_u2].wait.deadline
+    assert releases(story("deadline.fired", r_u2, deadline=story.at)) == []
     assert story.state[t_u].open
     [r_u3] = [r.id for r in story.state.live(Run) if r.about == t_u]
     story.at += 5.0
@@ -2191,7 +2175,7 @@ def test_last_retry_releases_workspace_once_for_lost_twice_unstarted_and_sibling
     story("host.released", f"release-{r_u1}", host="m-3", workspace="w-3")
     assert story.state[r_u1].released is True
 
-    # 4. Sibling dedup: two retained receipts on same workspace emit one release (latest), distinct workspaces emit one
+    # 3. Sibling dedup: two retained receipts on same workspace emit one release (latest), distinct workspaces emit one
     #    each, and an already-open Release for a workspace suppresses a duplicate.
     story("task", "ask-1", brief="dedup siblings", role="builder")
     t_d, r_d_live = f"task-{story.state.seq}", f"run-{story.state.seq}"

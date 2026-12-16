@@ -1615,7 +1615,7 @@ async def stop(id: str, effect: Effect, state: State) -> Outcome:
     run = state[effect.data["run"]]
     extra = reduce.stopped_outcome(state, run) or {"result": "stopped: no heartbeat through its checks"}
     if not run.stream:
-        return "run.ended", run.id, {"outcome": "lost", **extra}
+        return "run.ended", run.id, {"outcome": "unstarted", **extra}
     stream, (head, _, found, *_) = (p := Path(run.stream)), inspect_stream(p)
     paid = await host_driver(head).stop(run, stream, head, state) or found
     kind, subject, data = closed(stream, run.id, paid, why=extra["result"])
@@ -1640,6 +1640,6 @@ def closed(stream: Path, run: str, result: dict[str, Any] | None, *, why: str | 
 async def check(id: str, effect: Effect, state: State) -> Outcome:
     run: Run = state[effect.data["run"]]
     if not run.stream:
-        return "run.ended", run.id, {"outcome": "lost", "result": "lost: run has no stream"}
+        return "run.ended", run.id, {"outcome": "unstarted", "result": "unstarted: run has no stream"}
     info = inspect_stream(stream := Path(run.stream))
     return ended_from(run, info, stream) or await host_driver(info[0]).probe(run, stream, info, id, state)

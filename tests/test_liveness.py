@@ -96,13 +96,14 @@ def test_silent_living_run_is_never_reaped_across_many_leases_and_missing_heartb
     assert not story.state["run-3"].open and story.state["run-3"].outcome == "lost"
     assert story.state["run-3"].result == f"lost: no heartbeat ({HEARTBEAT_LIMIT - 1} checks)"
 
-    # An unstarted run that never starts still reaps with a reason.
+    # A run that never gets a host ends unstarted with a reason, and no host counts as lost.
     story("task", "ask-2", brief="never starts", role="operator")
     rid = next(r.id for r in story.state.live(Run) if r.role == "operator")
     story.at = story.state[rid].wait.deadline
     story("deadline.fired", rid, deadline=story.at)
-    assert not story.state[rid].open and story.state[rid].outcome == "lost"
-    assert story.state[rid].result == "lost: run never started"
+    assert not story.state[rid].open and story.state[rid].outcome == "unstarted"
+    assert story.state[rid].result == "unstarted: run never started"
+    assert not [d for d in story.state.defects if d.startswith("host.lost")]
 
     # A stopped task retries run.stop (never run.check) and ignores late run.alive.
     story("task", "ask-2", brief="stop me", role="operator")
