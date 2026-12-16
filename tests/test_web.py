@@ -6071,21 +6071,23 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
           opacity: getComputedStyle(b).opacity,
         }})),
         receipt: document.querySelector(`[data-key="receipt-${{decId}}"]`)?.textContent?.trim() ?? "",
+        cardUndo: Boolean(document.querySelector(`[data-key="card-${{decId}}"] [data-undo="${{decId}}"]`)),
         answered: document.querySelector(".answered")?.textContent?.trim() ?? "",
         footer: document.getElementById("receipt")?.textContent?.trim() ?? "",
         footerUndo: Boolean(document.querySelector(`#receipt [data-undo="${{decId}}"]`)),
       }});
       await window.__ccuReady();
-      let actDone;
-      const actReady = new Promise((r) => {{ actDone = r; }});
+      const waiters = [];
+      const nextAct = () => new Promise((r) => waiters.push(r));
       const origFetch = window.fetch;
       window.fetch = async (...args) => {{
         const res = await origFetch(...args);
-        if (String(args[0]) === "/act") actDone(res.status);
+        if (String(args[0]) === "/act" && waiters.length) waiters.shift()(res.status);
         return res;
       }};
+      const first = nextAct();
       document.querySelector(`[data-answer="${{decId}}"][data-value="Yes"]`).click();
-      const status = await actReady;
+      const status = await first;
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const immediate = snap();
       if (!document.querySelector(".answered")) {{
@@ -6097,7 +6099,12 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
         }});
       }}
       const settled = snap();
-      document.documentElement.dataset.probe = JSON.stringify({{ status, immediate, settled }});
+      const undoWait = nextAct();
+      document.querySelector(`[data-key="card-${{decId}}"] [data-undo="${{decId}}"]`).click();
+      const undoStatus = await undoWait;
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const undone = snap();
+      document.documentElement.dataset.probe = JSON.stringify({{ status, undoStatus, immediate, settled, undone }});
     }})()"""
     try:
         dom, _ = await picture.capture(f"{base}#/item/{dec_id}", tmp_path / "saved-tap", size=(1280, 720), wait=wait_js)
@@ -6113,13 +6120,180 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
     match = re.search(r'data-probe="([^"]*)"', dom)
     assert match is not None
     probed = json.loads(html.unescape(match[1]))
-    assert probed["status"] == 200 and daemon.state[dec_id].answer == "Yes"
-    imm, settled = probed["immediate"], probed["settled"]
-    assert imm["answered"] == ""
-    assert imm["receipt"] == "✓ Saved · Yes" and imm["footer"] == "✓ Saved · Yes"
+    assert probed["status"] == 200 and probed["undoStatus"] == 200
+    assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
+    imm, settled, undone = probed["immediate"], probed["settled"], probed["undone"]
+    assert imm["answered"] == "" and imm["cardUndo"] is True and imm["footerUndo"] is True
+    assert imm["receipt"].startswith("✓ Saved · Yes") and imm["footer"].startswith("✓ Saved · Yes")
     assert imm["btns"] == [
         {"value": "Yes", "chosen": True, "disabled": True, "opacity": "1"},
         {"value": "No", "chosen": False, "disabled": True, "opacity": "0.45"},
     ]
     assert settled["receipt"] == "" and "Answered" in settled["answered"] and "Yes" in settled["answered"]
-    assert settled["footerUndo"] is True and settled["btns"] == imm["btns"]
+    assert settled["cardUndo"] is True and settled["footerUndo"] is True and settled["btns"] == imm["btns"]
+    assert undone["answered"] == "" and undone["receipt"] == "✓ Undone" and undone["footer"] == "✓ Undone"
+    assert undone["cardUndo"] is False and undone["footerUndo"] is False
+    assert undone["btns"] == [
+        {"value": "Yes", "chosen": False, "disabled": False, "opacity": "1"},
+        {"value": "No", "chosen": False, "disabled": False, "opacity": "1"},
+    ]
+
+
+@pytest.mark.anyio
+async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immediately(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Ship fixes?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("decide", "ask-1", {"doc": {**QUESTION, "title": "First call?"}})
+    dec_1 = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", "ask-1", {"doc": {**QUESTION, "title": "Second call?"}})
+    dec_2 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const dec1 = {json.dumps(dec_1)}, dec2 = {json.dumps(dec_2)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitDom = (pred) => pred() ? Promise.resolve() : new Promise((r) => {{
+        const mo = new MutationObserver(() => {{ if (pred()) {{ mo.disconnect(); r(); }} }});
+        mo.observe(document.body, {{ childList: true, subtree: true, characterData: true }});
+      }});
+      const snap = () => ({{
+        card: document.querySelector(".focus-card")?.dataset.key ?? "",
+        nav: document.querySelector(".nav-count")?.textContent?.trim() ?? "",
+        btns: [...document.querySelectorAll(`[data-answer="${{dec1}}"]`)].map((b) => ({{
+          value: b.dataset.value, chosen: b.classList.contains("chosen"), disabled: b.disabled,
+        }})),
+        receipt: document.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? "",
+        answered: document.querySelector(`[data-key="card-${{dec1}}"] .answered`)?.textContent?.trim() ?? "",
+        cardUndo: Boolean(document.querySelector(`[data-key="card-${{dec1}}"] [data-undo="${{dec1}}"]`)),
+      }});
+      await window.__ccuReady();
+      const acts = [], waiters = [];
+      const nextAct = () => new Promise((r) => waiters.push(r));
+      const origFetch = window.fetch;
+      window.fetch = async (...args) => {{
+        if (String(args[0]) === "/act") acts.push(JSON.parse(args[1].body).action);
+        const res = await origFetch(...args);
+        if (String(args[0]) === "/act" && waiters.length) waiters.shift()(res.status);
+        return res;
+      }};
+      const btn = document.querySelector(`[data-answer="${{dec1}}"][data-value="Yes"]`);
+      const rect = btn.getBoundingClientRect();
+      const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+      const ansWait = nextAct();
+      btn.click();
+      const ansStatus = await ansWait;
+      await raf2();
+      const immediate = snap();
+      await waitDom(() => (
+        document.querySelector(`[data-key="card-${{dec1}}"] .answered`)
+        && document.querySelector(".nav-count")?.textContent?.trim() === "1"
+      ));
+      const settled = snap();
+      const hit = document.elementFromPoint(x, y);
+      const hitCard = hit?.closest(".focus-card")?.dataset.key ?? "";
+      const hitAnswer = hit?.closest("[data-answer]")?.dataset.answer ?? "";
+      hit?.click();
+      hit?.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: true, clientX: x, clientY: y }}));
+      await raf2();
+      const actsAfterSecondClick = [...acts];
+      const undoWait = nextAct();
+      document.querySelector(`[data-key="card-${{dec1}}"] [data-undo="${{dec1}}"]`).click();
+      const undoStatus = await undoWait;
+      await raf2();
+      const undoImmediate = snap();
+      await waitDom(() => document.querySelector(".nav-count")?.textContent?.trim() === "2");
+      const undoSettled = snap();
+      document.documentElement.dataset.probe = JSON.stringify({{
+        ansStatus, undoStatus, immediate, settled, hitCard, hitAnswer, actsAfterSecondClick, acts,
+        undoImmediate, undoSettled, dec2InDom: Boolean(document.querySelector(`[data-answer="${{dec2}}"]`)),
+      }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(f"{base}#/queue", tmp_path / "queue-slot", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    got = json.loads(html.unescape(match[1]))
+    assert got["ansStatus"] == 200 and got["undoStatus"] == 200
+    assert got["immediate"]["card"] == f"card-{dec_1}" and got["immediate"]["cardUndo"] is True
+    assert got["immediate"]["receipt"].startswith("✓ Saved · Yes")
+    assert got["settled"]["card"] == f"card-{dec_1}" and got["settled"]["nav"] == "1"
+    assert got["settled"]["cardUndo"] is True and "Yes" in got["settled"]["answered"]
+    assert got["settled"]["btns"] == [
+        {"value": "Yes", "chosen": True, "disabled": True},
+        {"value": "No", "chosen": False, "disabled": True},
+    ]
+    assert got["hitCard"] == f"card-{dec_1}" and got["hitAnswer"] == dec_1 and got["dec2InDom"] is False
+    assert got["actsAfterSecondClick"] == [f"answer:{dec_1}"]
+    assert got["acts"] == [f"answer:{dec_1}", f"undo:{dec_1}"]
+    assert got["undoImmediate"]["card"] == f"card-{dec_1}" and got["undoImmediate"]["answered"] == ""
+    assert got["undoImmediate"]["receipt"] == "✓ Undone" and got["undoImmediate"]["cardUndo"] is False
+    assert got["undoImmediate"]["btns"] == [
+        {"value": "Yes", "chosen": False, "disabled": False},
+        {"value": "No", "chosen": False, "disabled": False},
+    ]
+    assert got["undoSettled"]["card"] == f"card-{dec_1}" and got["undoSettled"]["nav"] == "2"
+    assert got["undoSettled"]["answered"] == "" and got["undoSettled"]["btns"] == got["undoImmediate"]["btns"]
+    assert daemon.state[dec_1].open is True and daemon.state[dec_1].answer is None
+    assert daemon.state[dec_2].open is True and daemon.state[dec_2].answer is None
+
+
+def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
+    site = (web.SITE / "app.js").read_text()
+    helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]
+    lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
+    receipt_fn = "function renderReceipt(" + site.split("function renderReceipt(", 1)[1].split("\n}\n", 1)[0] + "\n}"
+    key_fn = site.split("document.addEventListener('keydown', ", 1)[1].split("\n});\n", 1)[0]
+    script = "\n".join(
+        [
+            "let view = { drive: 'd1', decisions: {}, changes: { 'o/r#1': { head: 'h1' } }, pages: {} };",
+            "let lastAnswer = { id: 'dec-gone', label: 'Yes' }, goKey = 0;",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "const receipts = new Map([['dec-gone',",
+            "  { label: 'Yes', saved: true, undoUntil: Date.now() / 1000 + 600 }]]);",
+            "const patched = {}, acts = [];",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const $ = () => null;",
+            "const currentActionItem = () => ({",
+            "  id: 'dec-pr', kind: 'change', change: 'o/r#1', options: ['Hold', 'Merge'],",
+            "});",
+            "const pageDecisionId = () => null, openComposer = () => {}, isQueuePage = () => true;",
+            "const step = () => {}, undone = () => {};",
+            "const act = (action, value, opts) => {",
+            "  acts.push({ action, value, label: opts.label, head: opts.head });",
+            "  return Promise.resolve(true);",
+            "};",
+            helpers,
+            lookups,
+            receipt_fn,
+            "renderReceipt();",
+            "const afterSaved = { footer: patched['#receipt'], lastAnswer };",
+            "receipts.set('dec-gone', { label: 'Undo', undone: true });",
+            "lastAnswer = { id: 'dec-gone', label: 'Undone' };",
+            "renderReceipt();",
+            "const afterUndone = { footer: patched['#receipt'], lastAnswer };",
+            f"({key_fn})({{ key: 'a', target: {{ closest: () => null }}, preventDefault() {{}} }});",
+            "console.log(JSON.stringify({ afterSaved, afterUndone, acts }));",
+        ]
+    )
+    out = subprocess.run(["bun", "-e", script], capture_output=True, text=True, check=True)
+    got = json.loads(out.stdout)
+    assert got["afterSaved"] == {"footer": "", "lastAnswer": None}
+    assert got["afterUndone"] == {"footer": "", "lastAnswer": None}
+    assert got["acts"] == [{"action": "key:dec-pr", "value": "a", "label": "Merge", "head": "h1"}]
