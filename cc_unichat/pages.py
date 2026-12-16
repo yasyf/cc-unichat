@@ -44,14 +44,11 @@ AskSummary = namedtuple("AskSummary", "status reason has_work controls on progre
 def bound(block: Mapping[str, Any]) -> bool:
     if not (isinstance(kind := block.get("kind"), str) and kind in BOUND):
         return False
+    rows = bool(block.get("scope") or block.get("items"))
     if kind == "tasks":
-        return not block.get("tasks") or bool(block.get("scope") or block.get("items"))
+        return rows or not block.get("tasks")
     if kind in ("progress", "path") and isinstance(steps := block.get("steps"), list | tuple):
-        return bool(
-            block.get("scope")
-            or block.get("items")
-            or any(isinstance(s, Mapping) and (s.get("items") or s.get("orders")) for s in steps)
-        )
+        return rows or any(isinstance(s, Mapping) and (s.get("items") or s.get("orders")) for s in steps)
     return kind != "change" or bool(block.get("change") or block.get("scope"))
 
 
@@ -726,9 +723,7 @@ def view(state: State, id: str, at: float, *, full: bool = True) -> dict[str, An
             raw = [{"kind": "cards", "items": [dec.id]}, *raw]
         case Lane() as lane:
             kept = {b["kind"] for b in raw if bound(b)}
-            tail = [
-                b for b in derived(state, lane, s, posts) if b["kind"] not in kept and (not raw or bound(b))
-            ]
+            tail = [b for b in derived(state, lane, s, posts) if b["kind"] not in kept and (not raw or bound(b))]
             raw = [*deliverable_blocks(state, lane), *raw, *tail]
     blocks = [{"id": f"b{i}"} | b for i, b in enumerate(raw)]
     default = {"scope": f"ask:{sub.id}"} if isinstance(sub, Ask) else {}
