@@ -82,7 +82,7 @@ def tallied(before: State, state: State, event: Event, effects: list[Effect]) ->
         state, more = detach(state, event, d, count(before, d))
         effects = [*effects, *more]
     fixed = [d for d in clusters(state) if d.ask and (ask := state.subjects.get(d.ask)) and not ask.open]
-    state = state.put(*(replace(d, ask=None, tasked=count(state, d)) for d in fixed))
+    state = state.put(*(replace(d, ask=None, tasked=count(state, d)) for d in fixed)) if fixed else state
     for defect in [d for d in clusters(state) if earns(state, d)]:
         state, more = earn(state, event, defect)
         effects = [*effects, *more]

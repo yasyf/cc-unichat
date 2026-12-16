@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from cc_unichat import meta
+from cc_unichat import meta, pages
 from cc_unichat.daemon import refusal
 from cc_unichat.hosts import META
 from cc_unichat.meta import Defect
@@ -277,3 +277,12 @@ def test_a_report_after_its_fix_pr_merged_reaches_triage_and_survives_ask_closur
     [earned] = [t for t in story.state.of(Task) if t.id != task.id]
     assert " happened 2 times." in earned.brief and "report 144575 after #193 merged" in earned.brief
     assert (story.state["defect-1.0"].ask, story.state["defect-1.0"].tasked) == (earned.ask, 5)
+
+
+def test_tallied_skips_empty_put_so_no_op_status_shown_skips_idle_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    story = Story()
+    story("owner.said", "https://acme.slack.com/archives/C1/p1", text="status", channel="C1")
+    before = story.state.subjects
+    monkeypatch.setattr(pages, "stranded_targets", lambda _: pytest.fail("idle scan ran"))
+    story("status.shown", "https://acme.slack.com/archives/C1/p1", text="Reading your message")
+    assert story.state.subjects is before
