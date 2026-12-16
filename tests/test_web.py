@@ -8939,7 +8939,8 @@ def test_directly_linked_finished_drive_shows_manual_title() -> None:
         [
             f"const linked = {json.dumps(linked, default=sorted)};",
             "let view = null, route = null, moments = [];",
-            "const docs = new Map(), patched = {}, patch = (s, h) => { patched[s] = h; };",
+            "const docs = new Map(), lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const location = { hash: '#/queue' }, patched = {}, patch = (s, h) => { patched[s] = h; };",
             "const document = { title: '' }, $ = () => ({ classList: { toggle() {} }, hidden: false });",
             "const filteredQueue = () => [], queueHTML = () => '', renderDocs = () => {}, renderCcPages = () => {};",
             "const renderMap = () => {}, renderContext = () => {};",
