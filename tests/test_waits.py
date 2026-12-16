@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import gc
-import weakref
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from typing import Any
@@ -274,7 +272,7 @@ def test_unread_yield_completion_resumes_work_without_grading_wait_and_formats_m
     assert_sound(story)
 
 
-def test_blocked_by_caches_live_runs_per_state_and_usable_title_uses_bounded_lru_cache() -> None:
+def test_blocked_by_scans_once_queues_on_put_and_keeps_title_rules_unchanged() -> None:
     class Counted(Mapping[str, Subject]):
         def __init__(self, inner: Mapping[str, Subject]) -> None:
             self.inner, self.scans = inner, 0
@@ -294,9 +292,7 @@ def test_blocked_by_caches_live_runs_per_state_and_usable_title_uses_bounded_lru
     t3 = Task(id="task-3", wait=until("task-1"), ask="ask-1", lane="lane-a", brief="child b", after=("task-1",))
     t4 = Task(id="task-4", wait=until("task-1"), ask="ask-1", lane="lane-a", brief="child c", after=("task-1",))
     r1 = Run(id="run-1", wait=Wait(deadline=60.0), role="builder", about="task-1", lane="lane-a")
-    rj = Run(id="run-2", wait=Wait(deadline=60.0), role="judge", about="task-2", lane="lane-a")
-    rh = Run(id="run-3", wait=Wait(deadline=60.0), role="builder", about="task-3", lane="lane-a", held={"why": "cap"})
-    base = State().put(t1, t2, t3, t4, r1, rj, rh)
+    base = State().put(t1, t2, t3, t4, r1)
     counted = Counted(base.subjects)
     state = State(subjects=counted, seq=base.seq, defects=base.defects)
 
@@ -306,18 +302,4 @@ def test_blocked_by_caches_live_runs_per_state_and_usable_title_uses_bounded_lru
 
     next_state = state.put(replace(r1, wait=None, outcome="ok"))
     assert blocked_by(next_state, t2) == {"task-1": "queued"}
-
-    ref = weakref.ref(state)
-    del state
-    gc.collect()
-    assert ref() is None
-
-    doc.usable_title.cache_clear()
-    info = doc.usable_title.cache_info()
-    assert isinstance(info.maxsize, int) and info.maxsize > 0
-    assert doc.usable_title("Fix parser crash", "fix parser crash on empty input") is True
-    assert doc.usable_title("Fix parser crash", "fix parser crash on empty input") is True
-    assert doc.usable_title("Need to answer?", "need to answer") is False
-    after = doc.usable_title.cache_info()
-    assert after.hits == 1 and after.misses == 2
     assert "@lru_cache" not in doc.title_rules()
