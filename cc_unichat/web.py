@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
-from . import config, context, effects, hosts, pages, spend, webhook
+from . import config, context, effects, hosts, pages, prcard, spend, webhook
 from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, change_id, resolve_change, spawned
 from .daemon import STARTING, Daemon
@@ -115,7 +115,7 @@ def change_row(state: State, c: Change, names: Mapping[str, str]) -> dict[str, A
     fs = "id repo number lane url title body head status base branch staging verdict ready refused changed".split()
     ask, app = state.subjects.get(c.ask), c.approval if c.approval and state[c.approval].open else None
     row = {f: getattr(c, f) for f in fs} | {"files": list(c.files), "lead": dict(c.lead), "checks": dict(c.checks)}
-    row |= {"reviewed": list(c.reviewed), "stored": list(c.stored), "ask": c.ask}
+    row |= {"reviewed": list(c.reviewed), "stored": list(c.stored), "ask": c.ask, "sections": prcard.row(c.prs[0])}
     row |= {"tap": c.tap["answer"] if c.tap else None, "approval": app}
     return row | {"project": project_name(state, ask, names) if isinstance(ask, Ask) else None}
 

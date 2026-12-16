@@ -565,9 +565,9 @@ def rows(
         elif isinstance(s, Change) and (s.open or named):
             card = s.approval if s.approval and state[s.approval].open else None
             opts = next((b for b in state[card].doc["blocks"] if b["kind"] == "options"), {}) if card else {}
-            rec = {k: opts[k] for k in ("recommended", "reason") if opts.get(k)}
             pr = {"card": card, "url": s.url, "head": s.head, "checks": dict(s.checks), "waiting": bool(card)}
-            out["prs"].append(item | pr | {"options": [APPROVE, HOLD], "ready": s.ready, "staging": s.staging} | rec)
+            pr |= {"options": [APPROVE, HOLD], "ready": s.ready, "staging": s.staging, "sections": prcard.row(s.prs[0])}
+            out["prs"].append(item | pr | {k: opts[k] for k in ("recommended", "reason") if opts.get(k)})
         elif isinstance(s, Decision) and type(s) is not Approval and (named or not rejected(state, s, posts)):
             opts = next((b for b in s.doc["blocks"] if b["kind"] == "options"), {})
             story = next((b for b in s.doc["blocks"] if b["kind"] == "story"), {})
