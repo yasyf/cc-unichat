@@ -5322,6 +5322,11 @@ def test_browser_remembers_initial_drive_and_switcher_choice_across_reorders() -
     d_idle = ask("web/idle", "Active idle drive", "lane-idle")
     story("task", d_idle, brief="Idle work", needs={"node": "work"})
 
+    d_closed = ask("web/closed", "Finished drive", "lane-closed")
+    story("task", d_closed, brief="Done work", needs={"node": "work"})
+    story("say", d_closed, doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
+    story("post.published", f"post-{story.state.seq}", ref="web/p-closed", drawn="h")
+
     first_view = web.project(story.state, story.at)
     assert first_view["drive"] == d_a
 
@@ -5330,6 +5335,7 @@ def test_browser_remembers_initial_drive_and_switcher_choice_across_reorders() -
         "/stream": web.project(story.state, story.at),
         f"/stream?drive={d_a}": web.project(story.state, story.at, drive=d_a),
         f"/stream?drive={d_b}": web.project(story.state, story.at, drive=d_b),
+        f"/stream?drive={d_closed}": web.project(story.state, story.at, drive=d_closed),
         "/stream?drive=": web.project(story.state, story.at, drive=""),
         f"/stream?about={dec_b}": web.project(story.state, story.at, about=dec_b),
     }
@@ -5346,10 +5352,11 @@ def test_browser_remembers_initial_drive_and_switcher_choice_across_reorders() -
         [
             f"const first = {json.dumps(first_view, default=sorted)};",
             f"const after = {json.dumps(after, default=sorted)};",
-            f"const dA = {json.dumps(d_a)}, dB = {json.dumps(d_b)}, decB = {json.dumps(dec_b)};",
+            f"const dA = {json.dumps(d_a)}, dB = {json.dumps(d_b)}, dClosed = {json.dumps(d_closed)};",
+            f"const decB = {json.dumps(dec_b)};",
             "const store = new Map();",
             "const localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null),",
-            "  setItem: (k, v) => { store.set(k, String(v)); } };",
+            "  setItem: (k, v) => { store.set(k, String(v)); }, removeItem: (k) => { store.delete(k); } };",
             "let view = null, moments = [], older = null, historyRange = null, onClick = null;",
             "let lastHash = '#/queue', route = null, warmed = true, esMsg = null;",
             "const location = { hash: '#/queue' }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
@@ -5372,8 +5379,11 @@ def test_browser_remembers_initial_drive_and_switcher_choice_across_reorders() -
             "  view = null; stream = null; streamDrive = null;",
             "  location.hash = hash; lastHash = hash; route = readRoute();",
             "  connectStream();",
-            "  const url = urls.at(-1);",
-            "  esMsg({ data: JSON.stringify({ view: replies[url], history: [], more: null }) });",
+            "  let url;",
+            "  while (!view) {",
+            "    url = urls.at(-1);",
+            "    esMsg({ data: JSON.stringify({ view: replies[url], history: [], more: null }) });",
+            "  }",
             "  return { url, hash: location.hash, saved: localStorage.getItem('ccu:drive'), drive: view.drive };",
             "};",
             "const visit1 = open('#/queue', { '/stream': first });",
@@ -5385,9 +5395,14 @@ def test_browser_remembers_initial_drive_and_switcher_choice_across_reorders() -
             "onClick({ target: { closest: (s) => (s === '.drive-link' ? { dataset: { drive: dB } } : null) } });",
             "const afterSwitchB = open('#/queue', after);",
             "onClick({ target: { closest: (s) => (s === '.drive-link' ? { dataset: { drive: '' } } : null) } });",
+            "const explicitOut = open('#/queue?drive=', after);",
             "const afterSwitchOut = open('#/queue', after);",
+            "localStorage.setItem('ccu:drive', '');",
+            "const rememberedEmpty = open('#/queue', after);",
+            "localStorage.setItem('ccu:drive', dClosed);",
+            "const rememberedClosed = open('#/queue', after);",
             "console.log(JSON.stringify({ switcher, visit1, visit2, explicitDrive, explicitItem,",
-            "  afterExplicit, afterSwitchB, afterSwitchOut }));",
+            "  afterExplicit, afterSwitchB, explicitOut, afterSwitchOut, rememberedEmpty, rememberedClosed }));",
         ]
     )
     got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
@@ -5413,7 +5428,11 @@ def test_browser_remembers_initial_drive_and_switcher_choice_across_reorders() -
         "saved": d_b,
         "drive": d_b,
     }
-    assert got["afterSwitchOut"] == {"url": "/stream?drive=", "hash": "#/queue?drive=", "saved": "", "drive": ""}
+    assert got["explicitOut"] == {"url": "/stream?drive=", "hash": "#/queue?drive=", "saved": None, "drive": ""}
+    want_live = {"url": "/stream", "hash": f"#/queue?drive={d_b}", "saved": d_b, "drive": d_b}
+    assert got["afterSwitchOut"] == want_live
+    assert got["rememberedEmpty"] == want_live
+    assert got["rememberedClosed"] == want_live
 
 
 @pytest.mark.anyio
