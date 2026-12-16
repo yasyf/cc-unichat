@@ -35,7 +35,7 @@ from .effects import HOME, Outcome, executor
 from .hosts import BOX, CURSOR, JOB, PROFILES, TERMINAL, CursorCloud, cursor_client, lane_caps, parse_json, seq
 from .judge import retry_after
 from .log import Log
-from .model import Ask, Decision, Effect, Event, Lane, Post, Record, Ruling, Run, State, Subject, Task
+from .model import Ask, Decision, Effect, Event, Hold, Lane, Post, Record, Ruling, Run, State, Subject, Task
 from .pages import AskSummary, ask_activity, ask_status, ask_summaries, deliverable_items, runs_by, slotless
 from .speak import ROLES, flat, prefix, system, told, worker_rules
 
@@ -80,7 +80,11 @@ def warm_run(state: State, about: str, now: float, *, cursor: bool = False, sinc
 def task_row(state: State, t: Task) -> dict[str, Any]:
     r = next((r for r in reversed(list(state.live(Run))) if r.about == t.id and r.role != "judge"), None)
     blk = hosts.blocked_by(state, t) if r is None else {}
-    st = ("held" if r.held is not None else "running") if r else ("blocked" if blk else "queued")
+    st = (
+        ("held" if r.held is not None else "running")
+        if r
+        else ("blocked" if blk else "held" if hosts.HOLD_BOX in t.wait.until else "queued")
+    )
     row: dict[str, Any] = {"task": t.id, "role": t.role, "title": t.title or t.brief[:160], "status": st}
     row |= {"blocked_by": blk} if blk else {}
     if r is not None:
@@ -188,7 +192,13 @@ def projection(state: State, about: str) -> dict[str, Any]:
         for t in tasks
     ]
     slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
-    out |= {"open": rows, "tasks": told, "runs": slim} | ({"caps": lane_caps(state, subject)} if is_lane else {})
+    holds = [
+        {"id": h.id, "why": h.why, "frees": spend.clock(state, h.wait.deadline)}
+        for h in state.live(Hold)
+        if h.wait and h.wait.deadline is not None
+    ]
+    out |= {"open": rows, "tasks": told, "runs": slim} | ({"holds": holds} if holds else {})
+    out |= {"caps": lane_caps(state, subject)} if is_lane else {}
     n = subject.needs if (is_task := isinstance(subject, Task)) else {}
     tries = [r for r in state.of(Run) if r.about == about and r.finished is not None] if is_task else []
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
@@ -669,6 +679,21 @@ async def cleanup_checkouts(id: str, gate: Path) -> None:
             await output("git", "-C", str(target.clone), "worktree", "prune")
 
 
+def quota_hold(text: str) -> dict[str, Any]:
+    m = re.search(r"\bfreesAt\s+(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))", text)
+    if "start_window_exhausted" not in text or not m:
+        return {}
+    try:
+        until = datetime.fromisoformat(m[1]).timestamp()
+    except ValueError:
+        return {}
+    w = re.search(r"\b(?:(minute|hour|day)\s+start window|window\s+(minute|hour|day))\b", text)
+    win = (w[1] or w[2]) if w else ""
+    lim = f"limit {lm[1]}" if (lm := re.search(r"\blimit\s+(\d+)\b", text)) else ""
+    detail = ", ".join(filter(None, (win, lim)))
+    return {"hold": {"until": until, "why": f"Box start limit ({detail})" if detail else "Box start limit"}}
+
+
 async def claim_box(step: str, **extra: Any) -> dict[str, Any]:
     await refresh_remote_config(claim := remote("pool", "claim", step))
     c = json.loads(await output(*claim))
@@ -771,7 +796,8 @@ async def start_job(
         if "workspace" in head:
             await output(*remote("destroy", head["workspace"]))
         await cleanup_checkouts(id, gate)
-        return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"}
+        held = quota_hold(str(error)) if kind != "local" and "workspace" not in head else {}
+        return "run.ended", data["run"], {"outcome": "unstarted", "result": f"{type(error).__name__}: {error}"} | held
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"]} | extra
 
@@ -924,7 +950,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
             await output(*remote("destroy", head["workspace"]))
         await cleanup_checkouts(id, gate)
         outcome = "lost" if found or head.get("workspace") in ws else "unstarted"
-        return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"}
+        held = quota_hold(str(error)) if profile["host"] == "remote" and not found and "workspace" not in head else {}
+        return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"} | held
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
 

@@ -13,7 +13,7 @@ from .doc import Change, Doc
 from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, reachable, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
 
-JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT = 20.0, 600.0, 60.0, 3
+JUDGE_LEASE, RUN_LEASE, CHECK_LEASE, HEARTBEAT_LIMIT, HOLD_MAX = 20.0, 600.0, 60.0, 3, 86400.0
 PUBLISH_LEASE, PUBLISH_TRIES, RELEASE_LEASE, RELEASE_TRIES, UNDO_WINDOW = 30.0, 3, 120.0, 3, 600.0
 UNDO_PASSED = "the ten minutes to undo this answer have passed; reply in the thread to change it"
 MAIN = "lane-main"
@@ -660,7 +660,9 @@ def sync_waits(state: State) -> tuple[State, list[Task]]:
             if not any(r.held is None for r in live) and t.wait != (want := OWNER if failed else until(*waiting)):
                 updates.append(nt := replace(t, wait=want))
                 blocked.extend([nt] if failed else ())
-        elif not live and any(not isinstance(s := state.subjects.get(i), Run) or not s.open for i in t.wait.until):
+        elif not live and any(
+            not isinstance(s := state.subjects.get(i), Run | model.Hold) or not s.open for i in t.wait.until
+        ):
             updates.append(replace(t, wait=OWNER))
     return (state.put(*updates) if updates else state), blocked
 
@@ -687,7 +689,12 @@ def schedule(state: State, event: Event) -> Result:
         effects += more
     state, _ = sync_waits(state)
     updates, occ = [], hosts.occupancy(state) if (cand := queued(state)) else {}
+    box_hold = isinstance(h := state.subjects.get(hosts.HOLD_BOX), model.Hold) and h.open
     for task in cand:
+        if box_hold and hosts.boxed(task):
+            if task.wait != (want := until(hosts.HOLD_BOX)):
+                updates.append(replace(task, wait=want))
+            continue
         held, cap = running(state, task, occ=occ)
         if capped(task.role) and len(held) >= cap:
             if task.wait != (want := until(*held) if held else OWNER):
@@ -749,10 +756,19 @@ def retried(state: State, event: Event, run: Run) -> State:
 
 def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None = None) -> Result:
     data = event.data
+    hold = data.get("hold") if outcome == "unstarted" and isinstance(data.get("hold"), Mapping) else None
+    until_at = float(hold["until"]) if hold and isinstance(hold.get("until"), int | float) else 0.0
+    holding = until_at > event.at
+    outcome = "held" if holding else outcome
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
     text = data.get("result") if data.get("result") is not None else reason
     run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
     state = state.put(replace(run, finished=event.at, context=data.get("context", run.context), head=data.get("head")))
+    if holding:
+        prev, cap = state.subjects.get(hosts.HOLD_BOX), min(until_at, event.at + HOLD_MAX)
+        due = max(cap, prev.wait.deadline) if isinstance(prev, model.Hold) and prev.open and prev.wait.deadline else cap
+        why = str(hold.get("why") or "Box start limit")
+        state = state.put(model.Hold(id=hosts.HOLD_BOX, wait=Wait(deadline=due), why=why))
     match run.role:
         case "side":
             ask = state[run.about]
@@ -779,6 +795,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 if yielded:
                     clean = {k: v for k, v in task.needs.items() if k != "yielded_run"}
                     state, _ = sync_waits(state.put(replace(task, wait=OWNER, needs=clean)))
+                elif holding:
+                    state = state.put(replace(task, wait=until(hosts.HOLD_BOX)))
                 else:
                     same = (r for r in state.of(Run) if r.about == task.id and seq(r.id) >= fence)
                     tried = sum(r.outcome == outcome for r in same)
@@ -797,7 +815,8 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
                 effects += told
             if (keep_ws := kept and not ls) or (run.stream is None and holds(run) and (run.workspace or run.host)):
                 state = state.put(replace(state[run.id], released=False))
-            state, released = (state, []) if keep_ws else release_runs(state, event, run, fence, not (retry or yielded))
+            drain = not (retry or yielded or holding)
+            state, released = (state, []) if keep_ws else release_runs(state, event, run, fence, drain)
             return state, [*effects, *more, *released]
 
 
@@ -872,6 +891,9 @@ def fired(state: State, event: Event) -> Result:
         case Task():
             state = deliver(state.put(replace(subject, wait=None, outcome="due")), subject.lane, event, subject.ask)
             return settle(state, subject.lane, event)
+        case model.Hold():
+            freed = [replace(t, wait=OWNER) for t in state.live(Task) if subject.id in t.wait.until]
+            return schedule(state.put(replace(subject, wait=None), *freed), event)
         case _ if wake := next((WAKE[t] for t in type(subject).__mro__ if t in WAKE), None):
             return wake(state, event, subject)
     raise model.Stall(subject.id)
