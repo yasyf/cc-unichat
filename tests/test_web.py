@@ -6,6 +6,7 @@ import subprocess
 import time
 import weakref
 import zlib
+from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -360,7 +361,10 @@ async def frames(reader: asyncio.StreamReader) -> dict:
 
 
 @pytest.mark.anyio
-async def test_a_change_pushes_exactly_once_and_an_idle_stream_sends_nothing(tmp_path: Path) -> None:
+async def test_a_change_pushes_exactly_once_and_an_idle_stream_sends_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(web, "COALESCE", 0.01)
     daemon = Daemon(Log(tmp_path / "log.db"), {})
     channel = web.Web(daemon)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
@@ -573,6 +577,7 @@ async def test_a_slow_client_holds_one_pending_projection_that_carries_every_mom
     await frames(reader)
     for n in range(3):
         daemon.submit("owner.said", f"C1/{n}.0", {"text": f"ask {n}", "channel": "C1"})
+    channel.flush()
     [pending] = channel.streams.values()
     assert pending["seq"] == 3 and list(pending["view"]["asks"]) == ["ask-1", "ask-2", "ask-3"]
     pushed = await frames(reader)
@@ -3279,7 +3284,10 @@ async def test_late_undo_before_timer_callback_fires_deadline_first_and_keeps_an
 
 
 @pytest.mark.anyio
-async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(tmp_path: Path) -> None:
+async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(web, "COALESCE", 0.01)
     now = 1_700_000_000.0
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
     daemon.submit("owner.said", "C1/1.0", {"text": "first ask", "channel": "C1"})
@@ -3420,11 +3428,13 @@ async def test_stream_gzip_decodes_frame_by_frame(tmp_path: Path) -> None:
         assert "history" in frame1 and "nav" in frame1["view"]
 
         daemon.submit("owner.said", "C1/1.0", {"text": "first", "channel": "C1"})
+        channel.flush()
         ask1 = f"ask-{daemon.state.seq}"
         wire2, frame2 = await next_frame()
         assert wire2 and "nav" not in frame2["view"] and list(frame2["view"]["asks"]) == [ask1]
 
         daemon.submit("owner.said", "C1/2.0", {"text": "second", "channel": "C1"})
+        channel.flush()
         ask2 = f"ask-{daemon.state.seq}"
         wire3, frame3 = await next_frame()
         assert wire3 and "nav" not in frame3["view"] and list(frame3["view"]["asks"]) == [ask2]
@@ -5066,7 +5076,10 @@ def test_site_decision_labels_reuse_server_fields_and_preserve_older_inputs() ->
 
 
 @pytest.mark.anyio
-async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks(tmp_path: Path) -> None:
+async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(web, "COALESCE", 0.01)
     now = [1_700_000_100.0]
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
 
@@ -5509,6 +5522,7 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
     woke = asyncio.Event()
     channel.streams[woke], channel.digests[woke], channel.drives[woke] = {}, [fp0, fp0], ""
     daemon.submit("run.alive", r_other, {"progress": "Indexing shard 3"})
+    channel.flush()
     assert woke.is_set() and "page-lane-out" in channel.streams[woke]["view"].get("pages", {})
     woke.clear()
     channel.streams[woke].clear()
@@ -5524,11 +5538,13 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
         "lane": "lane-out",
     }
     daemon.submit("context.indexed", "o/docs", idx_base | {"commit": "sha1", "records": [rec]})
+    channel.flush()
     assert woke.is_set() and "page-lane-out" in channel.streams[woke]["view"].get("pages", {})
     woke.clear()
     channel.streams[woke].clear()
     channel.digests[woke][0] = channel.digests[woke][1]
     daemon.submit("context.indexed", "o/docs", idx_base | {"commit": "sha2", "records": [rec | {"status": "done"}]})
+    channel.flush()
     assert woke.is_set() and "page-lane-out" in channel.streams[woke]["view"].get("pages", {})
     for d in (channel.streams, channel.digests, channel.drives):
         d.pop(woke)
@@ -5744,3 +5760,108 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
         f"/api/item/{r_fail}",
     }
     assert expected_api <= set(got["apiUrls"])
+
+
+@pytest.mark.anyio
+async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def hang(id: str, effect: Effect, state: State) -> Outcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    now = [1_700_000_200.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), defaultdict(lambda: hang), now=lambda: now[0])
+
+    def make_drive(src: str, text: str, lane: str) -> tuple[str, str, str]:
+        daemon.submit("owner.said", src, {"text": text})
+        aid = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", aid, {"question": "route", "lane": lane, "channel": None})
+        daemon.submit("task", aid, {"brief": f"Work for {lane}", "role": "builder", "needs": {"node": "work"}})
+        tid = f"task-{daemon.state.seq}"
+        return aid, tid, f"run-{daemon.state.seq}"
+
+    d1, t1, r1_id = make_drive("web/d1", "Drive one", "lane-one")
+    d2, t2, r2_id = make_drive("web/d2", "Drive two", "lane-two")
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def connect(drive: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        r, w = await asyncio.open_connection("127.0.0.1", port)
+        w.write(f"GET /stream?drive={drive} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        first = await frames(r)
+        assert first["view"]["drive"] == drive
+        return r, w
+
+    r1, w1 = await connect(d1)
+    r1b, w1b = await connect(d1)
+    r2, w2 = await connect(d2)
+
+    projected: list[str | None] = []
+    diffed = 0
+    real_project, real_diff = web.project, web.diff_view
+
+    def count_project(state: State, at: float, drive: str | None = None, about: str | None = None) -> dict[str, Any]:
+        projected.append(drive)
+        return real_project(state, at, drive, about)
+
+    def count_diff(prev: Any, curr: Any, view: Any) -> dict[str, Any]:
+        nonlocal diffed
+        diffed += 1
+        return real_diff(prev, curr, view)
+
+    monkeypatch.setattr(web, "project", count_project)
+    monkeypatch.setattr(web, "diff_view", count_diff)
+    monkeypatch.setattr(web, "COALESCE", 0.08)
+
+    try:
+        daemon.submit("run.alive", r1_id, {"progress": "Read: a.py"})
+        daemon.submit("run.alive", r1_id, {"progress": "Edit: b.py"})
+        daemon.submit("run.alive", r2_id, {"progress": "Read: c.py"})
+        daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Ship coalescing?"}})
+        daemon.submit("owner.said", "web/burst", {"text": "Follow-up during burst"})
+        daemon.submit("run.alive", r1_id, {"progress": "Bash: final"})
+        daemon.submit("run.alive", r2_id, {"progress": "Bash: d2 final"})
+
+        assert projected == [] and diffed == 0
+
+        f1, f1b, f2 = await asyncio.wait_for(asyncio.gather(frames(r1), frames(r1b), frames(r2)), 1.0)
+        assert len(projected) == 2 and set(projected) == {d1, d2} and diffed == 3
+        assert channel.timer is None
+        assert f1["seq"] == f1b["seq"] == f2["seq"] == daemon.state.seq
+        assert f1["view"]["tasks"][t1]["progress"] == "Bash: final"
+        assert f1b["view"] == f1["view"]
+        assert f2["view"]["tasks"][t2]["progress"] == "Bash: d2 final"
+        assert [n["body"] for n in f1["news"]] == ["Ship coalescing?"]
+        assert [m["kind"] for m in f1["moments"]] == ["decide", "owner.said"]
+
+        stop = asyncio.Event()
+        sent = 0
+
+        async def steady() -> None:
+            nonlocal sent
+            while not stop.is_set() and sent < 50:
+                sent += 1
+                daemon.submit("run.alive", r1_id, {"progress": f"Step {sent}"})
+                await asyncio.sleep(0.02)
+
+        producer = asyncio.create_task(steady())
+        try:
+            f_mid = await asyncio.wait_for(frames(r1), 1.0)
+            assert not producer.done() and 1 <= sent < 50
+            assert f_mid["view"]["tasks"][t1]["progress"].startswith("Step ")
+        finally:
+            stop.set()
+            await producer
+    finally:
+        for w in (w1, w1b, w2):
+            w.close()
+        server.close()
+        if channel.timer is not None:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()

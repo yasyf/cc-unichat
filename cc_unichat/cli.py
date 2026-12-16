@@ -131,6 +131,10 @@ def send(kind: str, subject: str, **data: Any) -> None:
     click.echo(json.dumps(rpc(kind, subject, **data), default=sorted))
 
 
+def shell_command(command: tuple[str, ...]) -> str:
+    return command[0] if len(command) == 1 else shlex.join(command)
+
+
 @click.group()
 @click.version_option(package_name="cc-unichat")
 def main() -> None:
@@ -300,7 +304,7 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
         raise click.UsageError("name a COMMAND, or --follow TASK")
     url = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
     repo = repo or (m[1] if (m := re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)) else None)
-    body = {"command": shlex.join(command)} | ({"ref": ref} if ref else {}) | ({"repo": repo} if repo else {})
+    body = {"command": shell_command(command)} | ({"ref": ref} if ref else {}) | ({"repo": repo} if repo else {})
     lines, url = 0, f"{os.environ['CCU_URL'].rstrip('/')}/box"
     with httpx.Client(transport=httpx.HTTPTransport(retries=BOX_CONNECTS), timeout=None) as client:
         for _ in range(BOX_RECONNECTS):
@@ -340,7 +344,7 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
 @click.argument("command", nargs=-1, required=True, type=click.UNPROCESSED)
 def job(ask: str, command: tuple[str, ...], **kw: Any) -> None:
     """Schedule a shell command in the shared job pool (no agent slot) and return; its result wakes you."""
-    repo, needs = kw["repo"], {"command": (cmd := shlex.join(command)), "host": kw["host_kind"]}
+    repo, needs = kw["repo"], {"command": (cmd := shell_command(command)), "host": kw["host_kind"]}
     needs |= ({"ref": kw["ref"]} if kw["ref"] else {}) | ({"yield": True} if kw["yields"] else {})
     extra = ({"repo": repo} if repo else {}) | ({"after": list(kw["after"])} if kw["after"] else {})
     extra |= {"priority": kw["priority"]} if kw["priority"] is not None else {}

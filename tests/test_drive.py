@@ -2567,10 +2567,12 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
         owner_eff = next(e for _, e in daemon.log.pending() if e.kind == "run.start" and e.data["run"] == owner_run)
         p_owner = json.loads(run.prompt(daemon.state, owner_eff.data, resumed=False).decode())
         rev_ev = next(e for e in p_owner["events"] if e["subject"] == r_draft_rev)
-        assert rev_ev["work"] == {"task": draft, "run": r_draft1, "result": json.dumps(doc)}
+        assert rev_ev["work"] == {"task": draft, "run": r_draft1}
+        assert "result" not in rev_ev["data"]
         chk_evs = [e for e in p_owner["events"] if e.get("task") == f"{draft}.check.valid"]
         assert chk_evs and all("work" not in e for e in chk_evs)
-        assert doc["title"] in json.dumps(p_owner["projection"].get("returns", []))
+        assert {"task": draft, "run": r_draft1, "outcome": "ok"} in p_owner["projection"].get("returns", [])
+        assert doc["title"] not in json.dumps(p_owner) and daemon.state[r_draft1].result == json.dumps(doc)
 
         # Coordinator posts via normal ccu decide and adds deferred dependents via ccu drive revise.
         async with await daemon.listen(home1 / "ccu.sock"):
@@ -2733,7 +2735,8 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
         for resumed in (False, True):
             p_o2 = json.loads(run.prompt(d2.state, o2_eff.data, resumed=resumed).decode())
             assert p_o2["events"] == [e for e in p_o2["events"] if e["subject"] == r_rev_r1]
-            assert p_o2["events"][0]["work"] == {"task": draft2, "run": r_draft2_r1, "result": json.dumps(doc)}
+            assert p_o2["events"][0]["work"] == {"task": draft2, "run": r_draft2_r1}
+            assert json.dumps(doc) not in json.dumps(p_o2) and d2.state[r_draft2_r1].result == json.dumps(doc)
         # Stale round-0 review event must NOT attach round-1's work doc!
         r0_ev = next(e for e in d2.log.events() if e.kind == "run.ended" and e.subject == r_rev_r0)
         assert "work" not in run.returned(d2.state, r0_ev)
@@ -2747,7 +2750,7 @@ async def test_coordinator_posted_card_deferred_dependents_workflow(
         assert o3 is not None
         o3_eff = next(e for _, e in d2.log.pending() if e.kind == "run.start" and e.data["run"] == o3)
         p_o3 = json.loads(run.prompt(d2.state, o3_eff.data, resumed=False).decode())
-        assert p_o3["events"][0]["work"] == {"task": chk_d2, "run": r_chk_d2, "result": json.dumps(doc)}
+        assert p_o3["events"][0]["work"] == {"task": chk_d2, "run": r_chk_d2}
     finally:
         for t in list(d2.running):
             t.cancel()
@@ -3447,13 +3450,14 @@ def test_thin_malformed_and_contradictory_review_verdicts_never_pass(
 
     # Verify pass verdict with substantive reasons passes and preserves evidence (both prose+fence and raw JSON).
     empty_crit = replace(review_task, needs={"node": "review", "criteria": []})
-    ok_c, sum_c, fails_c = drive.evaluate_verdict(
-        empty_crit,
-        "Checked diff and tests.\n```json:ccu-verdict\n"
-        + json.dumps({"verdict": "pass", "reasons": ["verified checks and diff", "no regressions found"]})
-        + "\n```",
-    )
-    assert ok_c is True and sum_c == "verified checks and diff; no regressions found" and fails_c == []
+    for fence in ("json:ccu-verdict", "ccu-verdict"):
+        ok_c, sum_c, fails_c = drive.evaluate_verdict(
+            empty_crit,
+            f"Checked diff and tests.\n```{fence}\n"
+            + json.dumps({"verdict": "pass", "reasons": ["verified checks and diff", "no regressions found"]})
+            + "\n```",
+        )
+        assert ok_c is True and sum_c == "verified checks and diff; no regressions found" and fails_c == []
     # Verify fail verdict preserves every reason row for rework.
     ok_f, sum_f, fails_f = drive.evaluate_verdict(
         review_task, json.dumps({"verdict": "fail", "reasons": ["missing p99 numbers", "race on retry"]})
@@ -7900,3 +7904,67 @@ def test_shared_kind_work_revise_and_complete_reviewer_context() -> None:
 
     research_example = Path(__file__).parent.parent / "cc_unichat/plugin/skills/starting-drives/examples/research.json"
     assert drive.compile_drive(json.loads(research_example.read_text()))["kinds"]["library-report"]["work"]
+
+
+def test_unstarted_work_is_dead_and_revise_recovers_downstream_chain() -> None:
+    story = setup_lane_story()
+    story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "Recover chain after unstarted work",
+            "items": [
+                {
+                    "id": "work",
+                    "worker": "builder",
+                    "brief": "Build initial artifact",
+                    "criteria": [{"text": "Artifact matches spec"}],
+                },
+                {"id": "step2", "worker": "builder", "brief": "Validate artifact", "after": ["work"]},
+                {"id": "step3", "worker": "builder", "brief": "Publish summary", "after": ["step2"]},
+            ],
+        },
+    )
+    s = story.state.seq
+    ask_id = f"ask-{s}"
+    work, rev, step2, step3 = f"task-{s}.work", f"task-{s}.work.review", f"task-{s}.step2", f"task-{s}.step3"
+
+    r1 = live_run(story.state, work)
+    story("run.ended", r1, outcome="unstarted", result="host start failed")
+    r2 = live_run(story.state, work)
+    assert r2 != r1 and story.state[work].open
+    story("run.ended", r2, outcome="unstarted", result="host start failed")
+
+    assert story.state[work].outcome == "unstarted" and story.state[rev].outcome == "unstarted"
+    assert story.state[step2].open and hosts.blocked_by(story.state, story.state[step2]) == {rev: "unstarted"}
+    assert "work" not in drive.reply(story.state, ask_id)["tasks"]
+
+    err_edit = refuse_revise(story.state, ask_id, {"items": [{"id": "work", "priority": 1}]})
+    assert err_edit and "cannot edit closed item 'work' (unstarted)" in err_edit
+    err_drop = refuse_revise(story.state, ask_id, {"drop": ["work"]})
+    assert err_drop and "cannot drop closed item 'work'" in err_drop
+
+    replacement = {
+        "id": "work-v2",
+        "worker": "builder",
+        "brief": "Build initial artifact",
+        "criteria": [{"text": "Artifact matches spec"}],
+    }
+    err_dep = refuse_revise(story.state, ask_id, {"items": [replacement | {"after": ["work"]}]})
+    assert err_dep and f"{rev} already closed unstarted, so 'work-v2' after it would never run" in err_dep
+
+    effects = story("drive.revised", ask_id, revise={"items": [replacement, {"id": "step2", "after": ["work-v2"]}]})
+    work2, rev2 = f"task-{s}.work-v2", f"task-{s}.work-v2.review"
+    assert [e.data["about"] for e in effects if e.kind == "run.start"] == [work2]
+    assert story.state[step2].after == (rev2,)
+    assert hosts.blocked_by(story.state, story.state[step2]) == {rev2: "blocked"}
+    assert set(drive.reply(story.state, ask_id)["tasks"]) == {"work-v2", "step2", "step3"}
+
+    story("run.ended", live_run(story.state, work2), outcome="ok", result="artifact built")
+    story("run.ended", live_run(story.state, rev2), outcome="ok", result=_verdict(True, "c1", "artifact ok"))
+    assert any(r.about == step2 for r in story.state.live(Run))
+    story("run.ended", live_run(story.state, step2), outcome="ok", result="validated")
+    assert any(r.about == step3 for r in story.state.live(Run))
+    story("run.ended", live_run(story.state, step3), outcome="ok", result="published")
+    assert (story.state[step2].outcome, story.state[step3].outcome) == ("ok", "ok")
+    assert dangling(story.state) == [] and stalled(story.state) == []

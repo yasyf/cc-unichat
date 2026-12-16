@@ -49,7 +49,7 @@ REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
 ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
 CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=None)
-CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset({"tokens", "dollars", "session", "offset"})
+CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset("tokens dollars session offset result".split())
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
 LANE_QUIET = frozenset("pending held run wait asks".split())
@@ -57,7 +57,7 @@ TASK_QUIET = frozenset("criteria spec pending shared_work".split())
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
 ROW_FIELDS = tuple("id kind role status outcome title words supersedes head ready queued checks".split())
 PLUGIN = Path(__file__).with_name("plugin")
-MAC_GIT, GUARD_TIMEOUT = "/usr/bin/git", 10.0
+MAC_GIT = "/usr/bin/git"
 GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
 PRIVATE = partial(os.open, mode=0o600)
 PUBLIC_GIT = "https://github.com"
@@ -202,6 +202,12 @@ def projection(state: State, about: str) -> dict[str, Any]:
     earlier = [{"run": r.id, "outcome": r.outcome, "result": r.result, "progress": r.progress} for r in tries]
     ev = hosts.dep_evidence(state, subject) if is_task else []
     out |= ({"earlier_runs": earlier} if tries else {}) | ({"evidence": ev} if ev else {})
+    if any(e.get("kind") == "task" and "result" not in e for e in ev):
+        out["evidence_read"] = (
+            "Dependency results were omitted to stay within the prompt limit; "
+            "read any run's full result (`run`, `gate_run`, or check `run`) with "
+            "`ccu show <run> --json` (or `ccu show <id> --json` when a run is null)."
+        )
     if n.get("node") == "work":
         out["result"] = (
             "Your final message is the item result: include the deliverable itself,"
@@ -223,7 +229,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
     out |= {"rulings": [asdict(r) for r in applying]}
     if is_lane and (done := [r for r in fresh if r.finished > after and r.result is not None]):
         done.sort(key=lambda r: (r.finished or 0.0, seq(r.id)))
-        out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome, "result": r.result} for r in done]
+        out["returns"] = [{"task": r.about, "run": r.id, "outcome": r.outcome} for r in done]
     bound = state[lane] if lane and isinstance(state.subjects.get(lane), Lane) else None
     out |= {"ledger": list(recent)} if bound and (recent := bound.ledger[bound.briefed :]) else {}
     out |= {"brief": bound.brief} if bound and bound.brief else {}
@@ -300,7 +306,7 @@ def command(
     session, profile = PROFILES["session"], PROFILES["role"][role]
     lead = system(role) if role in ROLES else f"{prefix()}\n\n{told(role)}"
     lead = f"{lead}\n\n{config.text('roles/running.md')}" if role == "owner" else lead
-    verbs = profile.get("verbs", ["problem", "tell"])
+    verbs = profile.get("verbs", ["show", "problem", "tell"])
     lead = f"{lead}\n\n<usage>\n{usage() if role == 'owner' else usage(*verbs)}\n</usage>"
     rules = "\n\n".join([lead, *filter(None, (*(r.rules() for r in REPOS.values()), project_rules))])
     effort = effort or profile["effort"]
@@ -349,10 +355,9 @@ async def verify_push_guard(env: Mapping[str, str], home: Path) -> None:
         for git_bin in gits:
             try:
                 (code, out), (cc, cmd) = [
-                    await asyncio.wait_for(spawned(git_bin, "--git-dir", str(probe), *a, env=clean), GUARD_TIMEOUT)
-                    for a in checks
+                    await spawned(git_bin, "--git-dir", str(probe), *a, env=clean) for a in checks
                 ]
-            except (OSError, TimeoutError, UnicodeError) as error:
+            except (OSError, UnicodeError) as error:
                 raise RuntimeError(f"push guard failed for {git_bin} ({type(error).__name__}); {GUARD_HINT}") from None
             if code != 0 or "command\tccu-history" not in out.splitlines():
                 why = f"exit {code}" if code else "disabled" if "disabled\tccu-history" in out else "inactive"
@@ -435,7 +440,7 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
         kids = tuple(work.needs.get("children") or ()) if work else ()
         glast = hosts.latest_run(state, task.id) if kids and kids[-1] == task.id and task.outcome == "ok" else None
         wr = hosts.latest_run(state, work.id) if work and glast and glast.id == r.id else None
-        art = {"work": {"task": work.id, "run": wr.id, "result": wr.result}} if wr and wr.result is not None else {}
+        art = {"work": {"task": work.id, "run": wr.id}} if wr and wr.result is not None else {}
         return {"task": task.id, "outcome": task.outcome} | ({"changes": changes} if changes else {}) | why | art
     return {}
 

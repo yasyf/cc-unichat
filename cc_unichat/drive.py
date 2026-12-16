@@ -17,13 +17,13 @@ from .hosts import BOX, JOB, PROFILES, parse_json, seq
 from .model import OWNER, Ask, Event, Lane, Run, State, Subject, Task, until
 
 SCHEMA = json.loads(files(__package__).joinpath("drive.schema.json").read_text())
-VERDICT_RE = re.compile(r"```json:ccu-verdict\s*\n(.*?)\n[ \t]*```", re.S)
+VERDICT_RE = re.compile(r"```(?:json:)?ccu-verdict\s*\n(.*?)\n[ \t]*```", re.S)
 TASK_ROLES = frozenset(PROFILES["role"]) - {"owner", "side", "parent", JOB}
 KIND_KEYS = frozenset(SCHEMA["$defs"]["kind_fields"]["properties"])
 SPEC_KEYS = KIND_KEYS | frozenset(("kind", "after", "needs"))
 TASK_IMMUTABLE = ("brief", "role", "repo", "effort", "group", "advances", "pick")
 NEEDS_IMMUTABLE = ("max_rework", "block_successors", "teardown", "command", "host", "ref")
-DEFAULT_REWORK, DEAD = 2, frozenset(("stopped", "failed", "rejected"))
+DEFAULT_REWORK, DEAD = 2, frozenset(("stopped", "failed", "rejected", "unstarted"))
 RUNTIME_NEEDS = ("reworks", "failures", "history", "fence_seq", "yielded_run", "children", "pending")
 MUTABLE_NEEDS = ("criteria", "pool_limit", "limits", "spec", "shared_work")
 NO_EVENT = Event(0, 0.0, "", "", {})
@@ -114,7 +114,7 @@ def substantive(v: str) -> bool:
 
 
 def verdict_marked(body: str | None) -> bool:
-    return bool(body and ("```json:ccu-verdict" in body or ((s := body.strip()).startswith("{") and '"verdict"' in s)))
+    return bool(body and ("ccu-verdict" in body or ((s := body.strip()).startswith("{") and '"verdict"' in s)))
 
 
 def evaluate_verdict(review_task: Task | None, body: str | None) -> tuple[bool, str, list[dict[str, Any]]]:
