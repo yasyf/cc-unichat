@@ -6,7 +6,7 @@ import re
 import socket
 import time
 from collections.abc import Callable, Mapping
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict
 from itertools import takewhile
 from pathlib import Path
@@ -20,7 +20,7 @@ from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
 from .run import CURRENT, PROGRESS, ask_facts
 
 Watcher = Callable[[State, State, Event], None]
-SLEPT, PUT_WAIT = 60.0, 25.0
+SLEPT, PUT_WAIT, START_PREP = 60.0, 25.0, 2
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.updated task.stopped lane.stopped ruling change.reported lane.configured context.put "
@@ -179,6 +179,14 @@ def short_change(change: Change) -> dict[str, Any]:
     return asdict(change) | {"prs": prs, "comments": notes, "heard": len(change.heard)}
 
 
+def start_prep(state: State, data: Mapping[str, Any]) -> str | None:
+    if (role := data["role"]) == hosts.JOB:
+        t = state.subjects.get(data["about"])
+        return ("checkout" if t.repo else None) if isinstance(t, Task) and t.needs.get("host") == "local" else "claim"
+    h = (p := hosts.PROFILES["role"].get(role, {})).get("host")
+    return "claim" if h == "remote" else "checkout" if h == "local" and p.get("checkout") else None
+
+
 class Daemon:
     def __init__(
         self,
@@ -196,6 +204,7 @@ class Daemon:
         self.running: set[asyncio.Task[None]] = set()
         self.follows: dict[str, asyncio.Task[None]] = {}
         self.publishing: dict[str, str] = {}
+        self.prep: dict[str, asyncio.Semaphore] = {}
         self.watchers: list[Watcher] = []
         self.drift = now() - time.monotonic()
 
@@ -276,7 +285,9 @@ class Daemon:
         try:
             if effect.kind == "run.follow" and (me := asyncio.current_task()) is not None:
                 self.follows[id] = me
-            outcome = None if effect.kind in RETIRED else await self.executors[effect.kind](id, effect, self.state)
+            key = start_prep(self.state, effect.data) if effect.kind == "run.start" else None
+            async with self.prep.setdefault(key, asyncio.Semaphore(START_PREP)) if key else nullcontext():
+                outcome = None if effect.kind in RETIRED else await self.executors[effect.kind](id, effect, self.state)
         except asyncio.CancelledError:
             if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
                 return
