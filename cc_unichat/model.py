@@ -194,6 +194,11 @@ class Undo(Subject):
 
 
 @dataclass(frozen=True, kw_only=True)
+class Hold(Subject):
+    why: str
+
+
+@dataclass(frozen=True, kw_only=True)
 class Ruling(Subject):
     words: str
     scope: str
