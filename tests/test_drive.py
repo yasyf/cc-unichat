@@ -8257,7 +8257,7 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         daemon.submit("run.ended", live_run(daemon.state, jloc), {"outcome": "ok", "result": "local ok"})
         daemon.submit("run.ended", live_run(daemon.state, impl), {"outcome": "ok", "result": "cursor ok"})
         await settle_running(daemon)
-        if owner_run := daemon.state["lane-a"].run:
+        while owner_run := daemon.state["lane-a"].run:
             daemon.submit("run.ended", owner_run, {"outcome": "ok", "result": "noted"})
             await settle_running(daemon)
         summaries = pages.ask_summaries(daemon.state, pages.runs_by(daemon.state), now[0])
