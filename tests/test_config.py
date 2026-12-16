@@ -2442,3 +2442,237 @@ async def test_dashboard_stalled_or_flapping_frames_yield_image_within_single_de
         )
     else:
         assert len(probe.resizes) == 5 and probed["imgSize"][1] > 2000
+
+
+async def test_dashboard_queue_and_decision_page_lead_with_controls_then_authored_story_without_noise(
+    tmp_path: Path, drawn: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat import pages
+    from cc_unichat.daemon import Daemon
+    from cc_unichat.log import Log
+
+    dec_a_doc = {
+        "title": "Choose the write-ahead log format?",
+        "blocks": [
+            {
+                "kind": "story",
+                "happened": "Slack card summary text only.",
+                "matters": "Slack card matters line.",
+            },
+            {
+                "kind": "options",
+                "recommended": "Segment files",
+                "reason": "Zero extra services and linear recovery.",
+                "options": [
+                    {"label": "Segment files", "detail": "Append-only files on local disk"},
+                    {"label": "Embedded KV", "detail": "B-tree store with compaction"},
+                ],
+            },
+        ],
+    }
+    dec_b_doc = {
+        "title": "Enable checksums on every frame?",
+        "blocks": [
+            {
+                "kind": "story",
+                "happened": "Frame corruption hit twice last week.",
+                "matters": "Catches silent bit flips before replay.",
+            },
+            {
+                "kind": "options",
+                "recommended": "Verify always",
+                "reason": "Overhead is under 1%.",
+                "options": [
+                    {"label": "Verify always", "detail": "CRC32C on every frame"},
+                    {"label": "Sample 10%", "detail": "Spot-check frames only"},
+                ],
+            },
+        ],
+    }
+    chart_spec = {
+        "data": {"values": [{"format": "Segments", "ms": 12}, {"format": "KV", "ms": 48}]},
+        "mark": "bar",
+        "encoding": {"x": {"field": "format", "type": "nominal"}, "y": {"field": "ms", "type": "quantitative"}},
+    }
+    authored_doc = {
+        "title": "Choose the write-ahead log format?",
+        "summary": "Segment files keep crash recovery linear with no extra daemon.",
+        "glance": {"tone": "warn", "status": "Waiting on your call", "next": "Pick format to start writer work"},
+        "blocks": [
+            {
+                "kind": "custom",
+                "title": "Recovery simulator",
+                "height": 80,
+                "code": (
+                    "kit.live(() => kit.patch(document.getElementById('app'),"
+                    "  '<div style=\"height:96px;background:#be123c;color:#fff;padding:14px;"
+                    "font:600 16px sans-serif;border-radius:8px\">Interactive simulator ready</div>'));"
+                ),
+            },
+            {"kind": "visual", "visual": "chart", "caption": "Replay latency", "source": json.dumps(chart_spec)},
+            {"kind": "text", "title": "Benchmark notes", "text": "Measured 12ms replay.", "fold": True},
+        ],
+    }
+    pages.check(authored_doc)
+
+    at = 1797030000.0
+    daemon = Daemon(Log(tmp_path / "focused-decision.db"), {}, now=lambda: at)
+    daemon.submit("owner.said", "sim/1", {"text": "Design storage engine decisions", "channel": "C1"})
+    ask_id = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", ask_id, {"question": "route", "lane": "lane-engine", "channel": "C1"})
+    daemon.submit("task", ask_id, {"brief": "Draft storage engine plan", "needs": {"node": "work"}})
+    daemon.submit("decide", ask_id, {"doc": dec_a_doc})
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", ask_id, {"doc": dec_b_doc})
+    dec_b = f"dec-{daemon.state.seq}"
+    daemon.submit("page", "lane-engine", authored_doc | {"page": f"page-{dec_a}"})
+    for label in ("File reviewed record-B3", "File reviewed record-B4", "File reviewed record-B5"):
+        daemon.submit("task", ask_id, {"brief": label, "after": [dec_a]})
+
+    view = web.project(daemon.state, at, drive=ask_id)
+    assert view["queue"][0]["id"] == dec_a and view["queue"][1]["id"] == dec_b
+    assert "holds up" in view["queue"][0]["why"] and len(view["queue"][0]["unlocks"]) >= 3
+
+    try:
+        base = (await web.Web(daemon).listen(0))[0]
+        inspect_js = """(() => {
+          const h1 = document.querySelector("#page-heading h1")?.textContent.trim() ?? "";
+          const screen = document.getElementById("screen");
+          const ctx = document.getElementById("context");
+          const actions = screen?.querySelector(".decision-actions");
+          const ccPage = screen?.querySelector("#cc-page-dec, #cc-page-view");
+          const fold = screen?.querySelector("details.card-fold");
+          const pager = document.querySelector(".queue-pager");
+          const buttons = [...(actions?.querySelectorAll("button[data-answer]") ?? [])].map((b) => ({
+            card: b.dataset.answer, value: b.dataset.value, disabled: b.disabled,
+          }));
+          const sr = ccPage?.shadowRoot;
+          const folds = sr ? [...sr.querySelectorAll("details")].map((d) => ({
+            summary: d.querySelector("summary")?.textContent.trim() ?? "", open: d.open,
+          })) : [];
+          const bodyText = `${document.getElementById("page-heading")?.innerText ?? ""}\\n${document.getElementById("page-tools")?.innerText ?? ""}\\n${screen?.innerText ?? ""}\\n${ctx?.hidden ? "" : (ctx?.innerText ?? "")}`;
+          return {
+            h1,
+            titleCount: bodyText.split(h1).length - 1,
+            bodyText,
+            hasRail: Boolean(document.querySelector(".queue-rail")),
+            ctxHidden: Boolean(ctx?.hidden),
+            pagerText: pager?.innerText.replace(/\\s+/g, " ").trim() ?? "",
+            ccPageId: ccPage?.id ?? null,
+            ccPageTop: ccPage ? ccPage.getBoundingClientRect().top : null,
+            actionsBottom: actions ? actions.getBoundingClientRect().bottom : null,
+            recText: actions?.querySelector(".decision-rec")?.innerText.replace(/\\s+/g, " ").trim() ?? "",
+            buttons,
+            hasFold: Boolean(fold),
+            foldOpen: Boolean(fold?.open),
+            ccFolds: folds,
+            hasAskLine: Boolean(screen?.querySelector(".page-ask")),
+          };
+        })()"""
+
+        probe = _ChromeProbe(monkeypatch)
+        probe.post_js = DASHBOARD_POST_PROBE
+        probe.swatch = (190, 18, 60)
+
+        # 1) Direct decision page leads with controls then authored story.
+        probe.pre_js = inspect_js
+        await picture.capture(
+            f"{base}#/page/page-{dec_a}?drive={ask_id}",
+            tmp_path / "direct-authored-page",
+            size=(1280, 720),
+            wait=live.READY,
+            clip=_full_box,
+        )
+        direct = probe.pre[-1]
+        direct_post = probe.post[-1]
+        assert direct["h1"] == "Choose the write-ahead log format?" and direct["titleCount"] == 1
+        assert not direct["hasAskLine"] and not direct["hasRail"] and direct["ctxHidden"]
+        for noise in (
+            "holds up",
+            "In this queue",
+            "What your call unlocks",
+            "File reviewed record-B3",
+            "Slack card summary text only.",
+        ):
+            assert noise not in direct["bodyText"], (noise, direct["bodyText"])
+        assert "Segment files" in direct["recText"] and "Zero extra services and linear recovery." in direct["recText"]
+        assert direct["buttons"] == [
+            {"card": dec_a, "value": "Segment files", "disabled": False},
+            {"card": dec_a, "value": "Embedded KV", "disabled": False},
+        ]
+        assert direct["ccPageId"] == "cc-page-view" and direct["actionsBottom"] <= direct["ccPageTop"] + 4
+        assert direct["hasFold"] and not direct["foldOpen"]
+        assert any("Benchmark notes" in f["summary"] and not f["open"] for f in direct["ccFolds"])
+        assert len(direct_post["frames"]) == 1 and direct_post["frames"][0]["kitState"] == "ready"
+        assert direct_post["frames"][0]["pixels"]["hits"] > 1000
+        assert len(direct_post["visuals"]) == 1 and direct_post["visuals"][0]["visualState"] == "ready"
+
+        # 2) Queue view: authored story, on-demand card fold, unauthored dec_b, and live answer.
+        queue_flow = f"""(async () => {{
+          await window.__ccuReady();
+          const tick = () => new Promise((r) => setTimeout(r, 30));
+          const snap = () => ({inspect_js});
+          const initial = snap();
+          document.querySelector("details.card-fold > summary").click();
+          await tick();
+          await window.__ccuReady();
+          const foldShadowText = document.querySelector("details.card-fold cc-page")?.shadowRoot?.textContent ?? "";
+          document.querySelector('[data-step="1"]').click();
+          await tick();
+          await window.__ccuReady();
+          const unauthored = snap();
+          const unauthoredStory = document.querySelector(".card-story cc-page")?.shadowRoot?.textContent ?? "";
+          document.querySelector('[data-step="-1"]').click();
+          await tick();
+          await window.__ccuReady();
+          document.querySelector('button[data-answer="{dec_a}"][data-value="Segment files"]').click();
+          for (let i = 0; i < 40; i++) {{
+            if (document.querySelector("#page-heading h1")?.textContent.trim() === "Enable checksums on every frame?") break;
+            await new Promise((r) => setTimeout(r, 50));
+          }}
+          await window.__ccuReady();
+          window.__flow = {{
+            initial,
+            foldShadowText,
+            unauthored,
+            unauthoredStory,
+            afterAnswerH1: document.querySelector("#page-heading h1")?.textContent.trim() ?? "",
+          }};
+        }})()"""
+        probe.pre_js = "window.__flow"
+        await picture.capture(
+            f"{base}#/queue?drive={ask_id}",
+            tmp_path / "queue-focused-decision",
+            size=(1280, 720),
+            wait=queue_flow,
+            clip=_full_box,
+        )
+        flow = probe.pre[-1]
+        q0 = flow["initial"]
+        assert q0["h1"] == "Choose the write-ahead log format?" and q0["titleCount"] == 1
+        assert not q0["hasRail"] and q0["ctxHidden"] and "1 / 2" in q0["pagerText"]
+        for noise in (
+            "holds up",
+            "In this queue",
+            "What your call unlocks",
+            "File reviewed record-B3",
+            "Slack card summary text only.",
+        ):
+            assert noise not in q0["bodyText"], (noise, q0["bodyText"])
+        assert "Segment files" in q0["recText"] and "Zero extra services and linear recovery." in q0["recText"]
+        assert q0["ccPageId"] == "cc-page-dec" and q0["actionsBottom"] <= q0["ccPageTop"] + 4
+        assert q0["hasFold"] and not q0["foldOpen"]
+        assert "Slack card summary text only." in flow["foldShadowText"]
+        assert any("Benchmark notes" in f["summary"] and not f["open"] for f in q0["ccFolds"])
+        q1 = flow["unauthored"]
+        assert q1["h1"] == "Enable checksums on every frame?" and q1["titleCount"] == 1
+        assert q1["ccPageId"] is None and not q1["hasFold"]
+        assert "Frame corruption hit twice last week." in flow["unauthoredStory"]
+        assert "Verify always" in q1["recText"] and "Overhead is under 1%." in q1["recText"]
+        assert flow["afterAnswerH1"] == "Enable checksums on every frame?"
+        assert daemon.state[dec_a].answer == "Segment files"
+    finally:
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
