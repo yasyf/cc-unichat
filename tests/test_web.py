@@ -6609,6 +6609,10 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
     pr_row = proj["changes"]["acme/queue#42"]
     assert pr_row["sections"]["summary"] == "Routes PR cards through cc-ui instead of hand-written HTML."
     assert pr_row["sections"]["refresher"] == "Reuses cc-ui change cards across surfaces."
+    assert pr_row["sections"]["show_me"] == (
+        "Watch the demo video, then inspect the diagrams below.\n\n"
+        "![Desktop view](https://cdn.example.com/shots/desktop.png)"
+    )
     assert "7b2206c.webm" in pr_row["sections"]["description"]
 
     page_view = pages.view(story.state, "page-lane-a", 100.0)
@@ -6649,6 +6653,13 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
             "const askLeadPage = () => null;",
             "const expandedUpdates = new Set();",
             "const wordsDisclosure = () => '';",
+            "const hostedCardData = new WeakMap();",
+            "const ccVisualRenderer = () => {};",
+            "const ccLoadSteps = () => {};",
+            "const optionReason = (_el, card) => card;",
+            "const document = { createElement: () => ({ content: '', set innerHTML(v) { this.content = v; } }) };",
+            "const reconcile = (parent, content) => { parent.childrenHtml = content; };",
+            "const renderDocs = (host) => { host.synced = Boolean(host.childrenHtml); };",
             helpers,
             lookups,
             humanizers,
@@ -6674,6 +6685,8 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
                     "pageCardTitle",
                     "pageLabel",
                     "renderHostedCard",
+                    "wireCcPage",
+                    "patch",
                     "runChip",
                     "actionReceipt",
                     "choices",
@@ -6691,9 +6704,26 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
             "route = { page: 'item', id: 'acme/queue#42', params: new URLSearchParams() };",
             "const pageHtml = itemHTML();",
             "const pageDoc = docs.get('pr-item-acme/queue#42');",
-            f"const hostedHtml = renderHostedCard({json.dumps(page_pr | {'kind': 'pr'})});",
+            f"const hostedCard = {json.dumps(page_pr | {'kind': 'pr'})};",
+            "const hostedHtml = renderHostedCard(hostedCard);",
             "const hostedDoc = docs.get(`pr-embed-${qItem.id}`);",
-            "console.log(JSON.stringify({ queueHtml, queueDoc, pageHtml, pageDoc, hostedHtml, hostedDoc }));",
+            (
+                "const rawBadge = parsePrBody('', { show_me: 'Watch the clip.\\n\\n"
+                '<picture><img alt="Open in Web" src="https://example.com/badge.png"></picture>\' });'
+            ),
+            "const singleDiag = parsePrBody('## Flow\\n```mermaid\\nflowchart LR\\n  A --> B\\n```');",
+            "const pageEl = { _wired: false, shadowRoot: null, hasAttribute: () => false, addEventListener: () => {} };",
+            "wireCcPage(pageEl);",
+            "const cardHost = { childrenHtml: '', synced: false, replaceChildren() { this.childrenHtml = ''; } };",
+            "pageEl.cardRenderer(hostedCard, cardHost);",
+            "cardHost.replaceChildren();",
+            "cardHost.synced = false;",
+            "pageEl.cardRenderer(hostedCard, cardHost);",
+            "const rerendered = { html: cardHost.childrenHtml, synced: cardHost.synced };",
+            (
+                "console.log(JSON.stringify({ queueHtml, queueDoc, pageHtml, pageDoc, hostedHtml, hostedDoc, "
+                "rawBadge, singleDiag, rerendered }));"
+            ),
         ]
     )
     proc = subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True)
@@ -6703,6 +6733,12 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
         assert '<cc-page headless class="doc-page pr-card-page"' in html
         assert "data-pr-card=" in html
     assert "Ask about this" not in got["queueHtml"] and "Ask about this" not in got["pageHtml"]
+    assert got["rawBadge"]["sections"]["show_me"] == "Watch the clip."
+    assert got["singleDiag"]["diagrams"] == [
+        {"title": "Flow", "format": "mermaid", "source": "flowchart LR\n  A --> B"}
+    ]
+    assert got["rerendered"]["synced"] is True
+    assert '<cc-page headless class="doc-page pr-card-page"' in got["rerendered"]["html"]
 
     for key in ("queueDoc", "pageDoc", "hostedDoc"):
         pages.check(got[key])
@@ -6714,10 +6750,9 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
         {"kind": "image", "src": "https://cdn.example.com/shots/desktop.png", "alt": "Desktop view"},
     ]
     assert [d.get("format") or "arch" for d in block["diagrams"]] == ["arch", "mermaid"]
-    assert block["diagrams"][0]["title"] == "Architecture"
+    assert "title" not in block["diagrams"][0]
     assert block["diagrams"][0]["arch"]["name"] == "pr-card"
     assert block["diagrams"][1] == {
-        "title": "Architecture",
         "format": "mermaid",
         "source": "flowchart LR\n  Body[PR body] --> Card[cc-ui change]",
     }
