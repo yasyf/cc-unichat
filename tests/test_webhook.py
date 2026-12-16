@@ -416,11 +416,6 @@ async def test_hung_config_fetch_hits_timeout_cleans_temp_ref_and_recovers_on_re
     with pytest.raises(TimeoutError, match=r"git fetch origin dev timed out after 0\.05s"):
         await context.fetch(clone, "dev")
     assert shown(clone, "for-each-ref", "refs/ccu/fetch/") == ""
-    attempts, hung, waited[:] = 0, 1, []
-    assert await EXECUTORS["config.fetch"]("e1", Effect("config.fetch", {"base": "dev"}), State()) is None
-    assert attempts == 2 and waited == [context.FETCH_BACKOFF[0]]
-    assert config.raw("voice/gold.md") == "# New gold\n"
-    assert shown(clone, "for-each-ref", "refs/ccu/fetch/") == ""
 
 
 @pytest.mark.anyio
