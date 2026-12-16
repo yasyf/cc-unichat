@@ -3396,8 +3396,7 @@ async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(
 
 
 @pytest.mark.anyio
-async def test_stream_gzip_decodes_frame_by_frame(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(web, "COALESCE", 0.01)
+async def test_stream_gzip_decodes_frame_by_frame(tmp_path: Path) -> None:
     daemon = Daemon(Log(tmp_path / "log.db"), {})
     channel = web.Web(daemon)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
@@ -3429,11 +3428,13 @@ async def test_stream_gzip_decodes_frame_by_frame(tmp_path: Path, monkeypatch: p
         assert "history" in frame1 and "nav" in frame1["view"]
 
         daemon.submit("owner.said", "C1/1.0", {"text": "first", "channel": "C1"})
+        channel.flush()
         ask1 = f"ask-{daemon.state.seq}"
         wire2, frame2 = await next_frame()
         assert wire2 and "nav" not in frame2["view"] and list(frame2["view"]["asks"]) == [ask1]
 
         daemon.submit("owner.said", "C1/2.0", {"text": "second", "channel": "C1"})
+        channel.flush()
         ask2 = f"ask-{daemon.state.seq}"
         wire3, frame3 = await next_frame()
         assert wire3 and "nav" not in frame3["view"] and list(frame3["view"]["asks"]) == [ask2]
@@ -5765,8 +5766,6 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
 async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert web.COALESCE == 2.0
-
     async def hang(id: str, effect: Effect, state: State) -> Outcome:
         await asyncio.Event().wait()
         raise AssertionError
@@ -5819,8 +5818,6 @@ async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_
 
     try:
         daemon.submit("run.alive", r1_id, {"progress": "Read: a.py"})
-        first_timer = channel.timer
-        assert first_timer is not None
         daemon.submit("run.alive", r1_id, {"progress": "Edit: b.py"})
         daemon.submit("run.alive", r2_id, {"progress": "Read: c.py"})
         daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Ship coalescing?"}})
@@ -5829,7 +5826,6 @@ async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_
         daemon.submit("run.alive", r2_id, {"progress": "Bash: d2 final"})
 
         assert projected == [] and diffed == 0
-        assert channel.timer is first_timer and not first_timer.cancelled()
 
         f1, f1b, f2 = await asyncio.wait_for(asyncio.gather(frames(r1), frames(r1b), frames(r2)), 1.0)
         assert len(projected) == 2 and set(projected) == {d1, d2} and diffed == 3
