@@ -8884,3 +8884,87 @@ async def test_selected_drive_scopes_history_spend_now_counts_and_links(
     assert "this drive" in got["now"] and "this lane, all asks" not in got["now"]
     assert "#/lane/lane-shared" in got["now"] and "#/page/page-lane-shared" not in got["now"]
     assert "#/lane/lane-shared" in got["agents"] and "#/page/page-lane-shared" not in got["agents"]
+
+
+def test_directly_linked_finished_drive_shows_manual_title() -> None:
+    story = Story()
+
+    def make_drive(
+        src: str, words: str, lane: str, manual: str, *, close: bool = False, aid: str | None = None
+    ) -> str:
+        if aid:
+            story("lane.configured", lane, channel=None)
+            story.state = story.state.put(Ask(id=aid, wait=OWNER, words=words, source=aid, lane=lane))
+            got = aid
+        else:
+            story("owner.said", src, text=words)
+            got = f"ask-{story.state.seq}"
+            story("judge.answered", got, question="route", lane=lane, channel=None)
+        story("task", got, brief="Work item", needs={"node": "work"})
+        story("ask.title", got, title=manual)
+        if close:
+            story("say", got, doc={"blocks": [{"kind": "text", "text": "Done."}]}, done=True)
+            story("post.published", f"post-{story.state.seq}", ref=f"{src}/done", drawn="h")
+        return got
+
+    d_live = make_drive("web/live", "Live work", "lane-live", "Single-drive dashboard")
+    d_done = make_drive("web/done", "Limit spend", "lane-done", "Daily spending limits per drive", close=True)
+    d_defect = make_drive(
+        "web/defect",
+        "Fix reads",
+        META,
+        "Reliable design-doc reads",
+        close=True,
+        aid="ask-266577.defect-147418.0",
+    )
+
+    default_view = web.project(story.state, story.at)
+    assert default_view["drive"] == d_live and [r["id"] for r in default_view["drives"]] == [d_live, ""]
+
+    linked = {
+        "done": web.project(story.state, story.at, drive=d_done),
+        "defect": web.project(story.state, story.at, drive=d_defect),
+    }
+    assert linked["done"]["drive"] == d_done and linked["done"]["drive_title"] == "Daily spending limits per drive"
+    assert linked["defect"]["drive"] == d_defect and linked["defect"]["drive_title"] == "Reliable design-doc reads"
+    assert all([r["id"] for r in v["drives"]] == [d_live, ""] for v in linked.values())
+
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    script = "\n".join(
+        [
+            f"const linked = {json.dumps(linked, default=sorted)};",
+            "let view = null, route = null, moments = [];",
+            "const docs = new Map(), patched = {}, patch = (s, h) => { patched[s] = h; };",
+            "const document = { title: '' }, $ = () => ({ classList: { toggle() {} }, hidden: false });",
+            "const filteredQueue = () => [], queueHTML = () => '', renderDocs = () => {}, renderCcPages = () => {};",
+            "const renderMap = () => {}, renderContext = () => {};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(fn(n) for n in ("safeHref", "link", "queueHref", "filters", "driveSwitcherHTML", "renderPage")),
+            "const out = {};",
+            "for (const [k, raw] of Object.entries(linked)) {",
+            "  view = applyView(null, raw);",
+            "  route = { page: 'queue', id: '', params: new URLSearchParams(`drive=${view.drive}`) };",
+            "  const sw = driveSwitcherHTML();",
+            "  renderPage();",
+            "  out[k] = { sw, head: patched['#page-heading'], title: document.title };",
+            "}",
+            "console.log(JSON.stringify(out));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    for key, did, expected in (
+        ("done", d_done, "Daily spending limits per drive"),
+        ("defect", d_defect, "Reliable design-doc reads"),
+    ):
+        summary = got[key]["sw"].split("<summary", 1)[1].split("</summary>", 1)[0]
+        menu = got[key]["sw"].split('<div class="drive-menu">', 1)[1]
+        assert expected in summary and did not in summary and did.capitalize() not in summary
+        assert f'data-drive="{d_live}"' in menu and 'data-drive=""' in menu and did not in menu
+        assert f">{expected}</h1>" in got[key]["head"] and got[key]["title"] == expected
