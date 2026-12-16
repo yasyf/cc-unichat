@@ -3450,13 +3450,14 @@ def test_thin_malformed_and_contradictory_review_verdicts_never_pass(
 
     # Verify pass verdict with substantive reasons passes and preserves evidence (both prose+fence and raw JSON).
     empty_crit = replace(review_task, needs={"node": "review", "criteria": []})
-    ok_c, sum_c, fails_c = drive.evaluate_verdict(
-        empty_crit,
-        "Checked diff and tests.\n```json:ccu-verdict\n"
-        + json.dumps({"verdict": "pass", "reasons": ["verified checks and diff", "no regressions found"]})
-        + "\n```",
-    )
-    assert ok_c is True and sum_c == "verified checks and diff; no regressions found" and fails_c == []
+    for fence in ("json:ccu-verdict", "ccu-verdict"):
+        ok_c, sum_c, fails_c = drive.evaluate_verdict(
+            empty_crit,
+            f"Checked diff and tests.\n```{fence}\n"
+            + json.dumps({"verdict": "pass", "reasons": ["verified checks and diff", "no regressions found"]})
+            + "\n```",
+        )
+        assert ok_c is True and sum_c == "verified checks and diff; no regressions found" and fails_c == []
     # Verify fail verdict preserves every reason row for rework.
     ok_f, sum_f, fails_f = drive.evaluate_verdict(
         review_task, json.dumps({"verdict": "fail", "reasons": ["missing p99 numbers", "race on retry"]})
