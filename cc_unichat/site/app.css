@@ -49,9 +49,6 @@ pre code { padding: 0; background: none; }
 .skip-link:focus { top: 12px; color: #fff; }
 .app-shell { display: grid; grid-template-columns: 190px minmax(0, 1fr); min-height: 100dvh; }
 .sidebar { position: sticky; top: 0; align-self: start; display: flex; flex-direction: column; height: 100dvh; min-width: 0; padding: 28px 16px 16px; border-right: 1px solid var(--line); background: #f1f3ef; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
-.brand { display: flex; align-items: center; gap: 10px; padding: 0 10px 34px; font-size: 18px; font-weight: 650; letter-spacing: -.6px; }
-.brand-mark { display: grid; place-content: center; flex-shrink: 0; width: 31px; height: 33px; color: #fff; background: var(--accent); border-radius: 10px 10px 12px 12px; font-size: 29px; line-height: 1; font-weight: 500; padding-bottom: 5px; }
-.brand-owner { display: block; margin-top: 2px; color: var(--muted); font-size: 10px; font-weight: 450; letter-spacing: 0; }
 #navigation { display: grid; gap: 5px; }
 .nav-link { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 9px; font-size: 13px; font-weight: 500; color: #67716c; }
 .nav-link:hover { background: #e8eee7; }
@@ -464,8 +461,6 @@ noscript { display: block; padding: 30px; text-align: center; }
 @media (max-width: 1050px) {
   .app-shell { grid-template-columns: 165px minmax(0, 1fr); }
   .sidebar { padding-left: 12px; padding-right: 12px; }
-  .brand { font-size: 16px; padding-left: 7px; gap: 8px; }
-  .brand-owner { font-size: 9px; }
   .page-layout { grid-template-columns: minmax(0, 1fr); }
   .context { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; border-left: 0; padding-left: 0; padding-top: 24px; border-top: 1px solid var(--line); }
   .context-section + .context-section { margin: 0; padding-top: 0; border: 0; }
@@ -478,9 +473,6 @@ noscript { display: block; padding: 30px; text-align: center; }
 @media (max-width: 720px) {
   .app-shell { grid-template-columns: minmax(0, 1fr); }
   .sidebar { position: sticky; top: 0; z-index: 40; flex-direction: row; align-items: center; gap: 8px; height: 64px; padding: 10px 14px; border-right: 0; border-bottom: 1px solid var(--line); overflow: visible; }
-  .brand { padding: 0; font-size: 0; gap: 0; }
-  .brand-mark { font-size: 26px; width: 29px; height: 31px; }
-  .brand-owner { display: none; }
   #navigation { display: flex; justify-content: space-between; flex: 1; gap: 2px; min-width: 0; }
   .nav-link { gap: 4px; padding: 7px 6px; font-size: 11px; }
   .nav-link svg { display: none; }
@@ -680,11 +672,6 @@ noscript { display: block; padding: 30px; text-align: center; }
 .queue-clear a { color: var(--accent); font-size: 11px; white-space: nowrap; }
 .queue-moving { margin-top: 18px; }
 .queue-clear + .queue-moving { margin-top: 0; }
-.nav-page-group { margin-top: 8px; }
-.nav-page-group-label { margin: 0 12px 3px; font-size: 10px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nav-page-group-link { display: block; margin: 0 6px 3px; padding: 2px 6px; border-radius: 6px; text-decoration: none; }
-.nav-page-group-link:hover { color: var(--ink); background: #eff3ec; }
-.nav-page-group-link.selected { color: var(--accent); background: #e8efe7; font-weight: 600; }
 .nav-answered { margin-top: 10px; }
 .nav-answered > summary { display: flex; align-items: center; gap: 4px; margin: 0 12px 4px; color: var(--muted); font-size: 10px; font-weight: 550; letter-spacing: .06em; text-transform: uppercase; cursor: pointer; list-style: none; }
 .nav-answered > summary::-webkit-details-marker { display: none; }
