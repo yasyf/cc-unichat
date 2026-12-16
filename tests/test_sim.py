@@ -75,7 +75,7 @@ async def test_curate_scenario_records_fresh_brief_and_runs_a_second_owner_turn(
 
 @pytest.mark.parametrize(
     ("name", "written", "moved"),
-    [("dashboard", "dec-38", "dec-37"), ("slack-transport", "dec-6", "dec-5")],
+    [("dashboard", "dec-36", "dec-35"), ("slack-transport", "dec-6", "dec-5")],
     ids=["dashboard-decision", "slack-transport-decision"],
 )
 async def test_a_late_title_plays_the_scenario_as_written_with_its_ids_mapped_onto_the_live_trace(

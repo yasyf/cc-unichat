@@ -4,7 +4,7 @@ import asyncio
 import json
 import shutil
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -22,8 +22,8 @@ from cc_unichat.doc import DocError, usable_title
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.hosts import META
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Post, Run, State, Subject, Task, Wait, until
-from cc_unichat.reduce import MAIN, PUBLISH_LEASE, PUBLISH_TRIES
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Run, State, Subject, Task, Wait, until
+from cc_unichat.reduce import MAIN, PUBLISH_LEASE, PUBLISH_TRIES, reduce
 from cc_unichat.spend import BUDGET, DEFAULT, summary
 from tests import schema
 from tests.cases import QUESTION
