@@ -5399,6 +5399,10 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             f"  await act('answer:{dec_new}', 'Yes',",
             f"    {{ receiptId: {json.dumps(dec_new)}, label: 'Yes', answer: true }});",
             "  await settle();",
+            f"  const decRow = await (await fetch('/api/item/{dec_new}',",
+            "    { headers: { 'X-Ccu-Token': token } })).json();",
+            f"  view.decisions[{json.dumps(dec_new)}] = decRow;",
+            "  render();",
             "  const undoAfterAct = { lastAnswer, receipt: patched['#receipt'] };",
             "  const laneRefetched = await open(hrefFor('page-lane-new'));",
             f"  await open(hrefFor({json.dumps(f'page-{dec_new}')}));",
@@ -5452,7 +5456,6 @@ def test_single_drive_queue_switcher_scopes_counts_projects_pages_and_body_acros
     story.at = 1_700_000_100.0
     story("lane.configured", "lane-alpha", context="o/docs:context/proj-alpha", channel="C1")
     story("lane.configured", "lane-beta", context="o/docs:context/proj-beta", channel="C2")
-    story("lane.configured", "lane-out", context="o/docs:context/proj-out", channel="C3")
 
     def ask(src: str, text: str, lane: str, **extra: object) -> str:
         story("owner.said", src, text=text)
@@ -5475,6 +5478,7 @@ def test_single_drive_queue_switcher_scopes_counts_projects_pages_and_body_acros
     p_beta = f"page-{story.state.seq}"
 
     out_ask = ask("web/out", "Outside triage", "lane-out", rank=0)
+    story("lane.configured", "lane-out", context="o/docs:context/proj-out", channel="C3")
     story("decide", out_ask, doc=QUESTION | {"title": "Outside choice?"})
     story("decide", "lane-alpha", doc=QUESTION | {"title": "Shared lane outside choice?"})
     dec_shared = f"dec-{story.state.seq}"
@@ -5497,7 +5501,7 @@ def test_single_drive_queue_switcher_scopes_counts_projects_pages_and_body_acros
     script = "\n".join(
         [
             f"const views = {json.dumps(views, default=sorted)};",
-            f"let view = null, moments = [], older = null, historyRange = null, headingNameSet = null;",
+            f"let view = null, moments = [], older = null, historyRange = null;",
             f"let onHash = null, lastHash = '#/queue?drive={d_alpha}';",
             f"let route = {{ page: 'queue', id: '', params: new URLSearchParams('drive={d_alpha}') }};",
             "let routeFromCustom = false, pendingCustomHash = null, focusId = null, focusIndex = 0;",
@@ -5518,7 +5522,7 @@ def test_single_drive_queue_switcher_scopes_counts_projects_pages_and_body_acros
             "const renderReceipt = () => {}, setConnection = () => {}, shouldShowMap = () => false;",
             "const currentActionItem = () => null, relative = () => 'just now';",
             "const docPage = (d) => `<doc>${esc(d?.title ?? '')}</doc>`, postPage = () => '';",
-            "const isPrimaryDecision = () => false, formatPrTitle = (t) => t, token = (s) => s;",
+            "const isPrimaryDecision = () => false, token = (s) => s;",
             "const inline = (s) => esc(s), markdown = (s) => esc(s), progressRing = () => '';",
             "const mergeMoments = (a) => a, humanizeMoments = (a) => a, subjectRow = (s) => esc(s.title);",
             "const streamUrls = [];",
@@ -5547,6 +5551,7 @@ def test_single_drive_queue_switcher_scopes_counts_projects_pages_and_body_acros
                     "formatWhen",
                     "withdrawnDetail",
                     "answeredText",
+                    "pageDecisionId",
                     "pageCardTitle",
                     "pageLabel",
                     "projectFor",
