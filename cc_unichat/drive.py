@@ -627,6 +627,8 @@ def plan_revise(subjects: Mapping[str, Subject], subject: str, raw: Any, *, loca
         old_kids, old_g = work_kids(work), work_gate(work)
         updated = next_work(work, sp, iid in started, subjects)
         ns, _, dirty, new_g = sync_nodes(base_state.put(updated), NO_EVENT, updated, sp, compiled["limits"])
+        if iid in patches and (dead := [ns[n].outcome for n in work_kids(ns[updated.id]) if ns[n].outcome in DEAD]):
+            chk(False, iid, f"cannot edit closed item {iid!r} ({dead[0]})", "started")
         if dirty or new_g != old_g:
             desc = hosts.reachable((old_g,), lambda u: by_dep.get(u, ())) - {old_g, *old_kids}
             if hit := sorted(tid for tid in desc if tid in running):
