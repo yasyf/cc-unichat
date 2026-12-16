@@ -40,6 +40,7 @@ TRANSIENT_FETCH = re.compile(
     r"|connection (?:reset|refused|closed|aborted)|network is unreachable|no route to host|early eof|broken pipe"
     r"|unexpected (?:disconnect|eof)|hung up unexpectedly|transfer closed|not closed cleanly|rpc failed"
     r"|internal server error|(?:returned error:|http) (?:429|5\d\d)|cannot lock ref"
+    r"|unable to create '[^'\n]*commit-graph-chain\.lock': file exists"
 )
 
 
