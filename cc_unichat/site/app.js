@@ -3880,8 +3880,13 @@ let knownNav = [];
 let switching = false;
 const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const DRIVE_KEY = 'ccu:drive';
-const savedDrive = () => { try { return localStorage.getItem(DRIVE_KEY); } catch { return null; } };
-const rememberDrive = (drive) => { if (drive != null) try { localStorage.setItem(DRIVE_KEY, drive); } catch {} };
+const savedDrive = () => { try { return localStorage.getItem(DRIVE_KEY) || null; } catch { return null; } };
+const rememberDrive = (drive) => {
+  try {
+    if (drive) localStorage.setItem(DRIVE_KEY, drive);
+    else localStorage.removeItem(DRIVE_KEY);
+  } catch {}
+};
 const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes(route.page) ? route.id || '' : '');
 
 function inView(page, id) {
@@ -3939,7 +3944,7 @@ function renderLoading(drive) {
 }
 
 function connectStream(drive, about = routeAbout()) {
-  let remember = drive === undefined && !route.params.has('drive') && !about;
+  let remember = (drive === undefined || drive === null) && !route.params.has('drive') && !about;
   if (drive === undefined) drive = route.params.has('drive') ? route.params.get('drive') : about ? null : savedDrive();
   const prev = stream;
   const hadView = Boolean(view);
@@ -3973,12 +3978,22 @@ function connectStream(drive, about = routeAbout()) {
     const message = JSON.parse(event.data);
     if (!('history' in message) && !view) return;
     if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
+    const next = applyView('history' in message ? null : view, message.view);
+    if (remember) {
+      remember = false;
+      if (drive && !next.drives?.some((d) => d.id && d.id === next.drive)) {
+        rememberDrive('');
+        source.close();
+        stream = null;
+        return connectStream(null, '');
+      }
+      rememberDrive(next.drive);
+    }
     switching = false;
-    view = applyView('history' in message ? null : view, message.view);
+    view = next;
     if (view.drives) knownDrives = view.drives;
     if (view.nav) knownNav = view.nav;
     streamDrive = view.drive;
-    if (remember) { remember = false; rememberDrive(view.drive); }
     syncDriveHash(view.drive);
     if ('history' in message && !message.since) {
       [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
