@@ -57,7 +57,9 @@ function withDrive(href, drive) {
 function readRoute(hash = location.hash) {
   const [path, query = ''] = (hash.slice(1) || '/queue').split('?');
   const [, page = 'queue', ...rest] = path.split('/');
-  return { page, id: decodeURIComponent(rest.join('/')), params: new URLSearchParams(query) };
+  let id = rest.join('/');
+  try { id = decodeURIComponent(id); } catch {}
+  return { page, id, params: new URLSearchParams(query) };
 }
 
 function normalizeShellUrl() {
@@ -131,6 +133,8 @@ function slimView(v) {
     runs: (v.runs ?? []).filter((r) => r && (r.live || r.status === 'held')).map((r) => ({ id: r.id, live: Boolean(r.live), status: r.status })),
     cost: v.cost ? { day: v.cost.day, dollars: v.cost.dollars } : { dollars: 0 },
     pages: Object.fromEntries(Object.entries(v.pages ?? {}).map(([id, p]) => [id, p ? { id: p.id, title: p.title, summary: p.summary, has_blocks: p.has_blocks } : p])),
+    lanes: (v.lanes ?? []).map((l) => ({ id: l.id, rank: l.rank, kind: l.kind })),
+    priorities: (v.priorities ?? []).map((p) => ({ id: p.id, rank: p.rank, kind: p.kind })),
     citations: v.citations ?? {},
     links: v.links ?? {},
   };
@@ -235,6 +239,9 @@ const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const fetchedItems = new Map();
 const itemFetchSeq = new Map();
 const stalePages = new Set();
+const resolvedCitations = new Map();
+const resolvedLaneAliases = new Map();
+const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
 const decisionSeenGen = new Map();
 const receipts = new Map();
 const inFlight = new Set();
@@ -400,7 +407,7 @@ function visibleQueueItems() {
 }
 
 function activeDecisionContext() {
-  if (!view || isUnsupportedRoute(route)) return null;
+  if (!view || isUnsupportedRoute(route) || laneAliasHref(route)) return null;
   const list = visibleQueueItems();
   if (route.page === 'item' && route.id) {
     const fromList = list.find((q) => q.id === route.id || q.change === route.id);
@@ -420,6 +427,9 @@ function activeDecisionContext() {
       focusId = decId;
       return { item: { id: decId, kind: 'change', title: ch.title, change: ch.id, options: app?.options ?? ['Merge', 'Hold'] }, index: -1, total: list.length, fromQueue: false };
     }
+    const cite = citationOf(route.id);
+    if (cite) return { citation: cite };
+    if (fetchedItems.get(route.id) === false) return { missingItem: route.id };
     return { loadingItem: route.id };
   }
   if (route.page === 'page') {
@@ -500,6 +510,187 @@ const isUnsupportedRoute = (r) => (
   || (r.page === 'page' && !r.id?.startsWith('page-dec-'))
 );
 
+const citationOf = (id) => (id ? (view?.citations?.[id] ?? resolvedCitations.get(id)?.cite ?? null) : null);
+
+function citedItemId(routeStr) {
+  if (!routeStr?.startsWith('#/item/')) return null;
+  const parsed = readRoute(routeStr);
+  return parsed.page === 'item' && parsed.id && citationOf(parsed.id) ? parsed.id : null;
+}
+
+function laneAliasBaseFromView(v, id) {
+  if (!v || !id) return null;
+  const linked = v.links?.[id];
+  if (linked && /^#\/(?:lane|priority)\//.test(linked)) return linked.split('?')[0];
+  if ((v.priorities ?? []).some((p) => p?.id === id)) return `#/priority/${encodeURIComponent(id)}`;
+  const ln = (v.lanes ?? []).find((l) => l?.id === id);
+  if (ln) return `#/${ln.kind === 'priority' || ln.rank < 2 ? 'priority' : 'lane'}/${encodeURIComponent(id)}`;
+  return null;
+}
+
+const laneAliasBase = (id) => (id ? (laneAliasBaseFromView(view, id) ?? resolvedLaneAliases.get(id) ?? null) : null);
+
+function laneAliasHref(r) {
+  if (r?.page !== 'item' || !r.id) return null;
+  const base = laneAliasBase(r.id);
+  if (!base) return null;
+  return r.params?.size ? `${base}?${r.params}` : base;
+}
+
+function citePopover() {
+  let pop = $('#cite-popover');
+  if (!pop) {
+    pop = document.createElement('div');
+    pop.id = 'cite-popover';
+    pop.className = 'cite-pop';
+    pop.setAttribute('role', 'dialog');
+    pop.hidden = true;
+    pop.addEventListener('pointerenter', () => clearTimeout(citeState.timer));
+    pop.addEventListener('pointerleave', () => scheduleHideCitation());
+    document.body.appendChild(pop);
+  }
+  return pop;
+}
+
+function citationHTML(cite) {
+  const head = cite.kind === 'ruling'
+    ? (cite.scope ? `Your ruling · ${cite.scope}` : 'Your ruling')
+    : [cite.kind, cite.status].filter(Boolean).join(' · ');
+  const when = cite.at ? new Date(cite.at * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : '';
+  const where = cite.source || cite.path || '';
+  const meta = [when, where].filter(Boolean).join(' · ');
+  const gh = cite.url && /^https?:\/\//i.test(cite.url)
+    ? `<a class="cite-ext" href="${esc(cite.url)}" target="_blank" rel="noopener noreferrer">View on GitHub ↗</a>`
+    : '';
+  return `<div class="cite-head"><span>${esc(head)}</span>${gh}</div><blockquote class="cite-words">${esc(cite.words || cite.title || cite.id)}</blockquote>${meta ? `<p class="cite-meta">${esc(meta)}</p>` : ''}`;
+}
+
+function showCitation(trigger, id, pin = false) {
+  const cite = citationOf(id);
+  if (!cite) return;
+  clearTimeout(citeState.timer);
+  const pop = citePopover();
+  pop.innerHTML = citationHTML(cite);
+  pop.hidden = false;
+  const anchor = trigger && typeof trigger.getBoundingClientRect === 'function' ? trigger : null;
+  const r = anchor ? anchor.getBoundingClientRect() : { left: 24, top: 72, bottom: 72 };
+  const pw = Math.min(360, window.innerWidth - 24);
+  pop.style.width = `${pw}px`;
+  const ph = pop.offsetHeight || 120;
+  const left = Math.max(12, Math.min(r.left, window.innerWidth - pw - 12));
+  const below = r.bottom + 8 + ph <= window.innerHeight - 12;
+  const top = below ? r.bottom + 8 : Math.max(12, r.top - ph - 8);
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+  citeState.trigger = anchor;
+  citeState.id = id;
+  citeState.pinned = pin || citeState.pinned;
+}
+
+function hideCitation(force = false) {
+  clearTimeout(citeState.timer);
+  if (!force && citeState.pinned) return;
+  const pop = $('#cite-popover');
+  if (pop) pop.hidden = true;
+  citeState.trigger = null;
+  citeState.id = null;
+  citeState.pinned = false;
+}
+
+function scheduleHideCitation() {
+  if (citeState.pinned) return;
+  clearTimeout(citeState.timer);
+  citeState.timer = setTimeout(() => hideCitation(false), 180);
+}
+
+function toggleCitation(trigger, id) {
+  const anchor = trigger && typeof trigger.getBoundingClientRect === 'function' ? trigger : null;
+  if (citeState.pinned && citeState.id === id && (!anchor || citeState.trigger === anchor)) {
+    hideCitation(true);
+  } else {
+    citeState.pinned = false;
+    showCitation(anchor, id, true);
+  }
+}
+
+function probeStreamSnapshot(params) {
+  if (isFixture) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const qs = new URLSearchParams(params);
+    const source = new EventSource(`/stream?${qs}`);
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      source.close();
+      resolve(v);
+    };
+    const timer = setTimeout(() => finish(null), 4000);
+    source.addEventListener('message', (event) => {
+      try {
+        finish(JSON.parse(event.data)?.view ?? null);
+      } catch {
+        finish(null);
+      }
+    });
+    source.addEventListener('error', () => finish(null));
+  });
+}
+
+async function resolveUnknownItem(id) {
+  if (!id) return null;
+  const existingCite = citationOf(id);
+  if (existingCite) return { kind: 'citation', cite: existingCite, drive: resolvedCitations.get(id)?.drive ?? view?.drive ?? null };
+  const existingAlias = laneAliasBase(id);
+  if (existingAlias) return { kind: 'lane', base: existingAlias };
+
+  if (isFixture) {
+    const data = await loadFixtureData();
+    for (const [did, snap] of Object.entries(data.snapshots ?? {})) {
+      const alias = laneAliasBaseFromView(snap?.view, id);
+      if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
+      const cite = snap?.view?.citations?.[id];
+      if (cite) { resolvedCitations.set(id, { cite, drive: did }); return { kind: 'citation', cite, drive: did }; }
+    }
+    return null;
+  }
+
+  for (const d of view?.drives ?? knownDrives) {
+    const cached = readCachedDrive(d.id)?.view;
+    if (!cached) continue;
+    const alias = laneAliasBaseFromView(cached, id);
+    if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
+    const cite = cached.citations?.[id];
+    if (cite) { resolvedCitations.set(id, { cite, drive: d.id }); return { kind: 'citation', cite, drive: d.id }; }
+  }
+
+  const aboutView = await probeStreamSnapshot({ about: id });
+  if (aboutView) {
+    const alias = laneAliasBaseFromView(aboutView, id);
+    if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
+    if (aboutView.citations?.[id]) {
+      resolvedCitations.set(id, { cite: aboutView.citations[id], drive: aboutView.drive });
+      return { kind: 'citation', cite: aboutView.citations[id], drive: aboutView.drive };
+    }
+  }
+
+  const seen = new Set([view?.drive, aboutView?.drive].filter((d) => d != null));
+  for (const d of view?.drives ?? aboutView?.drives ?? knownDrives) {
+    if (seen.has(d.id)) continue;
+    seen.add(d.id);
+    const snap = await probeStreamSnapshot({ drive: d.id });
+    if (!snap) continue;
+    const alias = laneAliasBaseFromView(snap, id);
+    if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
+    if (snap.citations?.[id]) {
+      resolvedCitations.set(id, { cite: snap.citations[id], drive: d.id });
+      return { kind: 'citation', cite: snap.citations[id], drive: d.id };
+    }
+  }
+  return null;
+}
+
 const classicViewUrl = (hashHref) => `${location.pathname}${hashHref}`;
 
 function openClassicRoute(hashHref, replace = false) {
@@ -517,13 +708,43 @@ function openClassicRoute(hashHref, replace = false) {
   return true;
 }
 
-function openEvidenceRoute(href) {
+function openEvidenceRoute(href, trigger = null) {
   if (!href?.startsWith('#/')) return;
-  if (isUnsupportedRoute(readRoute(href))) {
-    if (!openClassicRoute(href)) render();
-  } else {
-    location.hash = href;
+  const citeId = citedItemId(href);
+  if (citeId) {
+    const anchor = trigger?.tagName === 'CC-PAGE'
+      ? trigger.shadowRoot?.querySelector(`[data-cc-open="${CSS.escape(href)}"]`) ?? trigger
+      : trigger;
+    toggleCitation(anchor, citeId);
+    return;
   }
+  hideCitation(true);
+  const parsed = readRoute(href);
+  const alias = laneAliasHref(parsed);
+  if (alias) {
+    if (!openClassicRoute(alias)) render();
+    return;
+  }
+  if (isUnsupportedRoute(parsed)) {
+    if (!openClassicRoute(href)) render();
+    return;
+  }
+  if (parsed.page === 'item' && parsed.id && !decisionOf(parsed.id) && !changeOf(parsed.id) && !/^(?:dec-|page-|[\w.-]+\/[\w.-]+#\d+)/i.test(parsed.id)) {
+    const seqAtStart = switchSeq;
+    resolveUnknownItem(parsed.id).then((resolved) => {
+      if (switchSeq !== seqAtStart) return;
+      if (resolved?.kind === 'lane') {
+        const target = parsed.params.size ? `${resolved.base}?${parsed.params}` : resolved.base;
+        if (!openClassicRoute(target)) render();
+      } else if (resolved?.kind === 'citation') {
+        toggleCitation(trigger, parsed.id);
+      } else {
+        location.hash = href;
+      }
+    });
+    return;
+  }
+  location.hash = href;
 }
 
 function deferredHandoffHtml() {
@@ -723,7 +944,11 @@ function renderInline(text) {
   const tokens = [];
   const marked = String(text ?? '').replace(/\{([^{}|\s]+)\|([^{}]+)\}/g, (_, target, words) => {
     const label = plainLabel(words);
-    const raw = view?.links?.[target] ?? (RAW_ID.test(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
+    if (citationOf(target)) {
+      tokens.push(`<button type="button" class="cite-link" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(label)}</button>`);
+      return `\u0000${tokens.length - 1}\u0000`;
+    }
+    const raw = view?.links?.[target] ?? laneAliasBase(target) ?? (RAW_ID.test(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
     const html = raw.startsWith('#/')
       ? `<a class="ds-evidence-link" href="${esc(isUnsupportedRoute(readRoute(raw)) ? classicViewUrl(raw) : raw)}">${esc(label)}</a>`
       : esc(label);
@@ -1008,6 +1233,67 @@ function renderEmptyDriveMain() {
   </section>`;
 }
 
+function renderCitationCard(cite) {
+  const backDrive = resolvedCitations.get(cite.id)?.drive ?? view?.drive ?? '';
+  return `<article class="ds-card cite-card" data-key="cite-${esc(cite.id)}" data-citation-id="${esc(cite.id)}">${citationHTML(cite)}<div class="ds-empty-actions"><a class="ds-secondary-btn" href="${esc(withDrive('#/queue', backDrive))}">← Back to drive</a></div></article>`;
+}
+
+function renderMissingItemMain(id) {
+  const backDrive = view?.drive ?? '';
+  return `<section class="ds-empty-card" data-missing-item="${esc(id)}"><h1 class="ds-empty-title">This item is not in this drive</h1><p class="ds-empty-note">Could not find ${esc(id)} in the live view.</p><div class="ds-empty-actions"><a class="ds-secondary-btn" href="${esc(withDrive('#/queue', backDrive))}">← Back to drive</a></div></section>`;
+}
+
+function decorateCitations(el) {
+  const root = el?.shadowRoot;
+  if (!root) return;
+  if (!root.querySelector('style[data-ccu-cite]')) {
+    const style = document.createElement('style');
+    style.dataset.ccuCite = '1';
+    style.textContent = '.cc-cite-link{text-decoration:underline dotted var(--accent,#2f6feb)!important;text-underline-offset:3px;cursor:help;}';
+    root.appendChild(style);
+  }
+  for (const btn of root.querySelectorAll('button.cc-link[data-cc-open^="#/item/"]')) {
+    const id = citedItemId(btn.dataset.ccOpen);
+    if (id) {
+      btn.classList.add('cc-cite-link');
+      btn.dataset.citeId = id;
+      btn.setAttribute('aria-haspopup', 'dialog');
+    } else {
+      btn.classList.remove('cc-cite-link');
+      delete btn.dataset.citeId;
+      btn.removeAttribute('aria-haspopup');
+    }
+  }
+}
+
+function wireCcPage(el) {
+  if (!el || el._dsWired || !el.shadowRoot) return;
+  el._dsWired = true;
+  const root = el.shadowRoot;
+  root.addEventListener('pointerover', (e) => {
+    const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
+    if (btn && !citeState.pinned) showCitation(btn, btn.dataset.citeId, false);
+  });
+  root.addEventListener('pointerout', (e) => {
+    if (e.target?.closest?.('.cc-cite-link[data-cite-id]')) scheduleHideCitation();
+  });
+  root.addEventListener('focusin', (e) => {
+    const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
+    if (btn && !citeState.pinned) showCitation(btn, btn.dataset.citeId, false);
+  });
+  root.addEventListener('focusout', (e) => {
+    if (e.target?.closest?.('.cc-cite-link[data-cite-id]')) scheduleHideCitation();
+  });
+  root.addEventListener('click', (e) => {
+    const btn = e.target?.closest?.('[data-cc-open]');
+    const id = btn && (btn.dataset.citeId || citedItemId(btn.dataset.ccOpen));
+    if (!id) return;
+    e.preventDefault();
+    e.stopPropagation();
+    toggleCitation(btn, id);
+  }, true);
+}
+
 async function syncLiveCcPage() {
   if (isFixture) return;
   const el = $('#ds-cc-page');
@@ -1021,6 +1307,7 @@ async function syncLiveCcPage() {
     if ($('#ds-cc-page') !== el || el.dataset.pageId !== pageId) return;
     const latest = pageOf(pageId);
     if (!latest?.rows) return;
+    wireCcPage(el);
     const blocks = (latest.blocks ?? []).filter((b) => b.kind !== 'cards').map(hosted);
     el.visualRenderer = async (fig, kind, source) => {
       const { draw } = await (visualsModulePromise ??= import('./visuals.js'));
@@ -1036,6 +1323,7 @@ async function syncLiveCcPage() {
       el.doc = doc;
     }
     el.updateRows(latest.rows);
+    decorateCitations(el);
   } catch {}
 }
 
@@ -1055,6 +1343,8 @@ function renderKeysDialog() {
 }
 
 function render() {
+  const aliasHref = laneAliasHref(route);
+  if (aliasHref && openClassicRoute(aliasHref, true)) return;
   if (isUnsupportedRoute(route) && openClassicRoute(location.hash, true)) return;
   renderHeader();
   const main = $('#main');
@@ -1071,6 +1361,20 @@ function render() {
   }
   const ctx = activeDecisionContext();
   renderNav(ctx);
+  if (ctx?.citation) {
+    appletPreview.patchDom(main, renderCitationCard(ctx.citation));
+    markPaint('namedFeedbackMs');
+    markPaint('usableRowsMs');
+    scheduleUndoExpiry();
+    return;
+  }
+  if (ctx?.missingItem) {
+    appletPreview.patchDom(main, renderMissingItemMain(ctx.missingItem));
+    markPaint('namedFeedbackMs');
+    markPaint('usableRowsMs');
+    scheduleUndoExpiry();
+    return;
+  }
   if (ctx?.loadingItem) {
     if (fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null) {
       fetchItem(ctx.loadingItem);
@@ -1380,7 +1684,17 @@ async function fetchItem(id, force = false) {
       return null;
     }
     if (!row) {
-      fetchedItems.set(id, false);
+      const resolved = await resolveUnknownItem(id);
+      if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
+      if (resolved) {
+        fetchedItems.delete(id);
+        if (resolved.kind === 'citation' && !route.params.has('drive') && resolved.drive && resolved.drive !== view?.drive) {
+          connectStream(resolved.drive, '', false);
+          return null;
+        }
+      } else {
+        fetchedItems.set(id, false);
+      }
     } else {
       fetchedItems.set(id, row);
       if (row.kind === 'decision') {
@@ -1653,7 +1967,9 @@ function handleStreamMessage(sourceSeq, message, metric) {
   if (metric && !metric.to) metric.to = view.drive;
   if (view.drives) knownDrives = view.drives;
   streamDrive = view.drive;
-  syncDriveHash(view.drive);
+  const unresolvedItem = !route.params.has('drive') && route.page === 'item' && route.id
+    && !decisionOf(route.id) && !changeOf(route.id) && !citationOf(route.id) && !laneAliasHref(route);
+  if (!unresolvedItem) syncDriveHash(view.drive);
   writeCachedDrive(view.drive, view);
   const toRecheck = [];
   const toFetch = [];
@@ -1703,6 +2019,9 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   const mySeq = switchSeq;
   fetchedItems.clear();
   stalePages.clear();
+  resolvedCitations.clear();
+  resolvedLaneAliases.clear();
+  hideCitation(true);
   streamDrive = drive;
 
   const cached = drive != null ? readCachedDrive(drive) : null;
@@ -1825,7 +2144,13 @@ function mountShell() {
 
 window.addEventListener('hashchange', () => {
   closeSwitcher(false);
+  hideCitation(true);
   route = readRoute();
+  const aliasHref = laneAliasHref(route);
+  if (aliasHref) {
+    if (!openClassicRoute(aliasHref, true)) render();
+    return;
+  }
   if (isUnsupportedRoute(route)) {
     if (!openClassicRoute(location.hash, true)) render();
     return;
@@ -1836,7 +2161,7 @@ window.addEventListener('hashchange', () => {
       focusId = route.page === 'queue' ? (route.id || null) : route.params.get('focus');
       return connectStream(nextDrive, routeAbout(), true);
     }
-  } else if (route.id && view && !view.decisions?.[route.id] && !view.pages?.[route.id] && !view.changes?.[route.id]) {
+  } else if (route.id && view && !view.decisions?.[route.id] && !view.pages?.[route.id] && !view.changes?.[route.id] && !citationOf(route.id)) {
     return connectStream(null, route.id, true);
   } else if (streamDrive != null) {
     syncDriveHash(streamDrive);
@@ -1848,10 +2173,31 @@ window.addEventListener('message', (event) => {
   appletPreview.handleAppletMessage(event, previewStore, () => render());
 });
 
-document.addEventListener('cc-open', (event) => openEvidenceRoute(event.detail?.route));
+document.addEventListener('cc-open', (event) => {
+  openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
+});
+
+document.addEventListener('pointerover', (event) => {
+  const cite = event.target?.closest?.('.cite-link[data-cite-id]');
+  if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
+});
+
+document.addEventListener('pointerout', (event) => {
+  if (event.target?.closest?.('.cite-link[data-cite-id]')) scheduleHideCitation();
+});
+
+document.addEventListener('focusin', (event) => {
+  const cite = event.target?.closest?.('.cite-link[data-cite-id]');
+  if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
+});
+
+document.addEventListener('focusout', (event) => {
+  if (event.target?.closest?.('.cite-link[data-cite-id]')) scheduleHideCitation();
+});
 
 function switchDrive(targetDrive) {
   deferredClassic = null;
+  hideCitation(true);
   rememberDrive(targetDrive);
   switcherFilter = '';
   closeSwitcher(false);
@@ -1875,17 +2221,24 @@ document.addEventListener('click', (event) => {
     return;
   }
   if (!event.target.closest('.ds-switcher')) closeSwitcher(false);
-  if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main')?.focus(); return; }
+  const cite = event.target.closest('.cite-link[data-cite-id]');
+  if (cite) {
+    event.preventDefault();
+    toggleCitation(cite, cite.dataset.citeId);
+    return;
+  }
   const evidenceLink = event.target.closest('a.ds-evidence-link[href]');
   if (evidenceLink) {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
     const hash = evidenceLink.hash;
     if (hash.startsWith('#/')) {
       event.preventDefault();
-      openEvidenceRoute(hash);
+      openEvidenceRoute(hash, evidenceLink);
       return;
     }
   }
+  if (citeState.id && !event.target.closest('#cite-popover')) hideCitation(true);
+  if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main')?.focus(); return; }
   if (event.target.closest('[data-dismiss-handoff]')) {
     deferredClassic = null;
     render();
@@ -2092,6 +2445,12 @@ document.addEventListener('keydown', (event) => {
       $('.ds-pick-btn')?.focus();
       return;
     }
+    return;
+  }
+
+  if (event.key === 'Escape' && citeState.id) {
+    event.preventDefault();
+    hideCitation(true);
     return;
   }
 

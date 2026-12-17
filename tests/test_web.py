@@ -10809,6 +10809,291 @@ async def test_drive_shell_hands_off_generated_and_direct_collection_links_to_cl
     }
 
 
+@pytest.mark.anyio
+async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_275.0)
+    daemon.submit("owner.said", "web/cedar", {"text": "Cedar harvest"})
+    d_c = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_c, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_c, {"brief": "Measure cedar batch", "needs": {"node": "work"}})
+
+    daemon.submit("owner.said", "web/orchard", {"text": "Orchard harvest"})
+    d_o = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_o, {"question": "route", "lane": "lane-orchard", "channel": None})
+    daemon.submit("task", d_o, {"brief": "Measure orchard batch", "needs": {"node": "work"}})
+
+    daemon.submit("owner.said", "web/quill", {"text": "Quill outage"})
+    d_q = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_q, {"question": "route", "lane": "lane-quill", "channel": None, "rank": 1})
+    daemon.submit("task", d_q, {"brief": "Stabilize quill queue", "needs": {"node": "work"}})
+
+    daemon.submit(
+        "decide",
+        d_c,
+        {
+            "doc": {
+                "title": "Keep cedar cap?",
+                "blocks": [
+                    {"kind": "text", "text": "Compare with {lane-orchard|Orchard lane}."},
+                    {"kind": "options", "options": [{"label": "Keep cap"}, {"label": "Raise cap"}]},
+                ],
+            }
+        },
+    )
+    dec_c = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_c,
+        {
+            "page": f"page-{dec_c}",
+            "title": "Keep cedar cap?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": (
+                        "Refs: {ruling-8|Standing ceiling} · {lane-orchard/RL001|Orchard RL001} · "
+                        "{lane-orchard|Orchard lane} · {lane-quill|Quill priority}"
+                    ),
+                }
+            ],
+        },
+    )
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-8",
+                wait=None,
+                words="Keep batch ceiling under 50.",
+                scope="orchard-cap",
+                at=1_700_000_100.0,
+                source="note-8",
+            ),
+            Ruling(
+                id="ruling-lane-orchard/RL001",
+                wait=None,
+                words="Record RL001 keeps orchard batch bounded.",
+                scope="lane-orchard",
+                at=1_700_000_120.0,
+            ),
+            Record(
+                id="lane-orchard/RL001",
+                wait=None,
+                kind="ruling",
+                path="context/lane-orchard/RL001.md",
+                title="Orchard batch bound",
+                status="ruled",
+                repo="o/docs",
+                commit="abc123",
+            ),
+        )
+    )
+
+    channel = web.Web(daemon)
+    orig_served = web.served
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        return (200, picture.response(200, probe_html, "text/html")) if path == "/probe.html" else orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dC = {json.dumps(d_c)}, dO = {json.dumps(d_o)}, dQ = {json.dumps(d_q)}, decC = {json.dumps(dec_c)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const findCcLink = (route) => doc()?.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="${{route}}"]`);
+      const snapClassic = () => ({{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        eyebrow: doc().querySelector('#page-heading .eyebrow')?.textContent?.trim() ?? '',
+        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn, [data-answer]')),
+        hasWaitingTitle: (doc().querySelector('#screen')?.textContent ?? '').includes('Keep cedar cap?'),
+      }});
+      const snapShellCite = () => ({{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        citeId: doc().querySelector('#main [data-citation-id]')?.dataset?.citationId ?? null,
+        text: doc().querySelector('#main')?.textContent?.trim() ?? '',
+        ghHref: doc().querySelector('#main .cite-ext')?.getAttribute('href') ?? '',
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn, [data-answer]')),
+        stuckOpening: (doc().querySelector('#main')?.textContent ?? '').includes('Opening decision'),
+      }});
+
+      // 1. Real cc-page citation clicks open in-shell popover without navigation or draft loss
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decC}}?drive=${{dC}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'init');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => (
+        Boolean(findCcLink('#/item/ruling-8'))
+        && Boolean(findCcLink('#/item/lane-orchard%2FRL001'))
+        && Boolean(findCcLink('#/item/lane-orchard'))
+        && Boolean(findCcLink('#/item/lane-quill'))
+      ), 'cc-links');
+
+      doc().querySelector(`[data-toggle-ask="${{decC}}"]`).click();
+      await waitFor(() => doc()?.querySelector('#ds-ask-input'), 'open-ask');
+      const box = doc().querySelector('#ds-ask-input');
+      box.value = 'Check ceiling';
+      box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+
+      findCcLink('#/item/ruling-8').click();
+      await waitFor(() => doc()?.querySelector('#cite-popover:not([hidden])'), 'ruling-pop');
+      const rulingClick = {{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        popText: doc().querySelector('#cite-popover')?.textContent?.trim() ?? '',
+        draft: doc().querySelector('#ds-ask-input')?.value ?? '',
+        hasNotice: Boolean(doc().querySelector('[data-deferred-handoff]')),
+      }};
+
+      findCcLink('#/item/lane-orchard%2FRL001').click();
+      await waitFor(() => (doc().querySelector('#cite-popover:not([hidden])')?.textContent ?? '').includes('Record RL001'), 'record-pop');
+      const recordClick = {{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        popText: doc().querySelector('#cite-popover')?.textContent?.trim() ?? '',
+        ghHref: doc().querySelector('#cite-popover .cite-ext')?.getAttribute('href') ?? '',
+        draft: doc().querySelector('#ds-ask-input')?.value ?? '',
+      }};
+      doc().body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', bubbles: true, cancelable: true }}));
+      await waitFor(() => Boolean(doc()?.querySelector('#cite-popover')?.hidden), 'pop-closed');
+
+      // 2. Real cc-page lane item alias clicks resolve by metadata, guard draft, then hand off
+      findCcLink('#/item/lane-quill').click();
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'quill-deferred');
+      const quillDeferred = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        draft: doc().querySelector('#ds-ask-input')?.value ?? '',
+        newTabHref: doc().querySelector('[data-handoff-new-tab]')?.getAttribute('href') ?? '',
+      }};
+      const clearBox = doc().querySelector('#ds-ask-input');
+      clearBox.focus();
+      clearBox.value = '';
+      clearBox.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      clearBox.blur();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === '↗ Priority' && doc()?.querySelector('.drive-link.selected'), 'quill-handoff');
+      const quillClick = snapClassic();
+
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decC}}?drive=${{dC}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'reinit');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink('#/item/lane-orchard')), 'orchard-link');
+      findCcLink('#/item/lane-orchard').click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === 'Workstream' && doc()?.querySelector('.drive-link.selected'), 'orchard-handoff');
+      const orchardClick = snapClassic();
+      win().history.back();
+      await waitFor(() => win().location.search.includes('shell=drive') && (doc().querySelector('.ds-question')?.textContent ?? '').includes('Keep cedar cap?'), 'orchard-back');
+      const afterBack = {{ shell: doc()?.documentElement?.dataset?.shell ?? null }};
+
+      // 3. Direct hashes for all four observed links (no unrelated Pick or stuck Opening decision)
+      frame.src = '/?shell=drive&clearCache=1#/item/ruling-8';
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('#main [data-citation-id="ruling-8"]'), 'direct-ruling');
+      const directRuling = snapShellCite();
+
+      frame.src = `/?shell=drive&clearCache=1#/item/lane-orchard%2FRL001?drive=${{dC}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('#main [data-citation-id="lane-orchard/RL001"]'), 'direct-record');
+      const directRecord = snapShellCite();
+
+      frame.src = '/?shell=drive&clearCache=1#/item/lane-orchard';
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === 'Workstream' && doc()?.querySelector('.drive-link.selected'), 'direct-orchard');
+      const directOrchard = snapClassic();
+
+      frame.src = `/?shell=drive&clearCache=1#/item/lane-quill?drive=${{dC}}`;
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === '↗ Priority' && doc()?.querySelector('.drive-link.selected'), 'direct-quill');
+      const directQuill = snapClassic();
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        rulingClick, recordClick, quillDeferred, quillClick, orchardClick, afterBack,
+        directRuling, directRecord, directOrchard, directQuill,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "citation-open", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert "shell=drive" in got["rulingClick"]["search"]
+    assert got["rulingClick"]["hashPath"] == f"#/queue/{dec_c}"
+    assert "Keep batch ceiling under 50." in got["rulingClick"]["popText"]
+    assert "orchard-cap" in got["rulingClick"]["popText"]
+    assert got["rulingClick"]["draft"] == "Check ceiling" and got["rulingClick"]["hasNotice"] is False
+    assert "shell=drive" in got["recordClick"]["search"]
+    assert got["recordClick"]["hashPath"] == f"#/queue/{dec_c}"
+    assert "Record RL001 keeps orchard batch bounded." in got["recordClick"]["popText"]
+    assert got["recordClick"]["ghHref"] == "https://github.com/o/docs/blob/abc123/context/lane-orchard/RL001.md"
+    assert got["recordClick"]["draft"] == "Check ceiling"
+    assert got["quillDeferred"] == {"shell": "drive", "draft": "Check ceiling", "newTabHref": "/#/priority/lane-quill"}
+    assert got["quillClick"] == {
+        "search": "",
+        "hashPath": "#/priority/lane-quill",
+        "eyebrow": "↗ Priority",
+        "selectedDrive": d_q,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["orchardClick"] == {
+        "search": "",
+        "hashPath": "#/lane/lane-orchard",
+        "eyebrow": "Workstream",
+        "selectedDrive": d_o,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["afterBack"] == {"shell": "drive"}
+    assert "shell=drive" in got["directRuling"]["search"] and got["directRuling"]["hashPath"] == "#/item/ruling-8"
+    assert got["directRuling"]["citeId"] == "ruling-8" and "Keep batch ceiling under 50." in got["directRuling"]["text"]
+    assert got["directRuling"]["hasPick"] is False and got["directRuling"]["stuckOpening"] is False
+    assert "shell=drive" in got["directRecord"]["search"] and got["directRecord"]["citeId"] == "lane-orchard/RL001"
+    assert "Record RL001 keeps orchard batch bounded." in got["directRecord"]["text"]
+    assert got["directRecord"]["ghHref"] == "https://github.com/o/docs/blob/abc123/context/lane-orchard/RL001.md"
+    assert got["directRecord"]["hasPick"] is False and got["directRecord"]["stuckOpening"] is False
+    assert got["directOrchard"] == {
+        "search": "",
+        "hashPath": "#/lane/lane-orchard",
+        "eyebrow": "Workstream",
+        "selectedDrive": d_o,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["directQuill"] == {
+        "search": "",
+        "hashPath": "#/priority/lane-quill",
+        "eyebrow": "↗ Priority",
+        "selectedDrive": d_c,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+
+
 def test_assets_version_changes_for_each_preview_asset_edit(tmp_path: Path) -> None:
     site = tmp_path / "site"
     shutil.copytree(web.SITE, site)
