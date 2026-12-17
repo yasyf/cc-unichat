@@ -91,6 +91,7 @@ const isFixture = Boolean(fixtureName);
 const configuredDelay = searchParams.has('delay') ? Math.max(0, Number(searchParams.get('delay')) || 0) : null;
 const configuredInitialDelay = searchParams.has('initialDelay') ? Math.max(0, Number(searchParams.get('initialDelay')) || 0) : 0;
 const slackRaceTarget = searchParams.get('slackRace') || '';
+const slackFirstTarget = searchParams.get('slackFirst') || '';
 const CACHE_PREFIX = `ccu:drive-shell:v1:${isFixture ? `fixture:${fixtureName}` : 'live'}:`;
 const DRIVE_KEY = isFixture ? `ccu:drive-shell:last:${fixtureName}` : 'ccu:drive';
 
@@ -334,13 +335,24 @@ function extractOptionMeta(decision, options) {
   return { recommended, reason, leadText, byLabel, tableFacts, extraBlocks };
 }
 
+function queueTargetId() {
+  return route.page === 'queue' ? (route.id || route.params.get('focus')) : route.params.get('focus');
+}
+
+function pinClosedSlot(id, prevList, drive) {
+  if (!id || answeredSlots.has(id)) return;
+  const idx = prevList.findIndex((q) => q.id === id);
+  if (idx >= 0) answeredSlots.set(id, { item: prevList[idx], index: idx, drive });
+}
+
 function visibleQueueItems() {
   if (!view) return [];
   const open = view.queue ?? [];
   const openIds = new Set(open.map((q) => q.id));
   const merged = [...open];
+  const activeId = queueTargetId() || focusId;
   const kept = [...answeredSlots.entries()]
-    .filter(([id, s]) => !openIds.has(id) && s.drive === view.drive && (id === focusId || canUndo(decisionOf(id)) || receipts.has(id)))
+    .filter(([id, s]) => !openIds.has(id) && s.drive === view.drive && (id === activeId || canUndo(decisionOf(id)) || receipts.has(id)))
     .sort(([, a], [, b]) => a.index - b.index);
   for (const [, s] of kept) merged.splice(Math.min(s.index, merged.length), 0, s.item);
   return merged;
@@ -383,8 +395,20 @@ function activeDecisionContext() {
     }
     return { loadingItem: did };
   }
-  const requested = route.page === 'queue' ? (route.id || route.params.get('focus')) : route.params.get('focus');
-  const picked = list.find((q) => q.id === requested) ?? list.find((q) => q.id === focusId) ?? list[0] ?? null;
+  const requested = queueTargetId();
+  const direct = requested ? list.find((q) => q.id === requested) : null;
+  if (direct) {
+    focusId = direct.id;
+    return { item: direct, index: list.indexOf(direct), total: list.length, fromQueue: true };
+  }
+  if (requested) {
+    const dec = decisionOf(requested);
+    if (dec) {
+      focusId = dec.id;
+      return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false };
+    }
+  }
+  const picked = list.find((q) => q.id === focusId) ?? list[0] ?? null;
   if (!picked) {
     focusId = null;
     return null;
@@ -617,9 +641,11 @@ function renderComparisonPane(options, st, meta, recordedAnswer) {
     heading = `Comparing ${shown.length} of ${options.length}`;
   } else {
     const primary = st.focused ?? options[0];
-    const partner = primary !== recommended && recommended && options.includes(recommended)
-      ? recommended
-      : options.find((lbl) => lbl !== primary) ?? null;
+    const partner = primary !== recordedAnswer && recordedAnswer && options.includes(recordedAnswer)
+      ? recordedAnswer
+      : primary !== recommended && recommended && options.includes(recommended)
+        ? recommended
+        : options.find((lbl) => lbl !== primary) ?? null;
     shown = partner ? [primary, partner] : [primary].filter(Boolean);
     heading = partner ? 'Compare side by side' : 'Option detail';
   }
@@ -729,7 +755,8 @@ function renderDecisionCard(ctx, skipPreview = false) {
     });
   } else if (isLarge && !st.showAll) {
     const lead = [];
-    if (meta.recommended && options.includes(meta.recommended)) lead.push(meta.recommended);
+    if (recordedAnswer && options.includes(recordedAnswer)) lead.push(recordedAnswer);
+    if (meta.recommended && options.includes(meta.recommended) && !lead.includes(meta.recommended)) lead.push(meta.recommended);
     for (const lbl of options) {
       if (lead.length >= 2) break;
       if (!lead.includes(lbl)) lead.push(lbl);
@@ -812,7 +839,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
         ${pickControlsHtml}
         <button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button>
       </div>
-      <span class="ds-explore-hint">${options.length > 9 ? 'Explore with ↑↓ or filter · deliberate Pick commits' : 'Explore with ↑↓ or tap · deliberate Pick commits'}</span>
+      <span class="ds-explore-hint">${closed ? 'Answered · exploring only' : (options.length > 9 ? 'Explore with ↑↓ or filter · deliberate Pick commits' : 'Explore with ↑↓ or tap · deliberate Pick commits')}</span>
     </div>
     ${askFormHtml}
   </article>${detailsHtml}${questionsHtml}`;
@@ -965,6 +992,13 @@ function reconcileDecisionReceipt(decId, dec) {
     }
     return false;
   }
+  if (rec.phase === 'undone') {
+    if (!dec.open) {
+      receipts.delete(decId);
+      return true;
+    }
+    return false;
+  }
   if (['saving', 'confirming', 'uncertain'].includes(rec.phase)) {
     if (!dec.open) {
       if (dec.answer) {
@@ -1016,14 +1050,32 @@ function findFixtureDecision(decId) {
   return null;
 }
 
+function recordFixtureAnswer(snap, dec, winner) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  dec.open = false;
+  dec.answer = winner;
+  dec.answered_at = nowSec;
+  dec.picked = [winner];
+  dec.undo_until = nowSec + 600;
+  dec.status = 'done';
+  snap.view.queue = snap.view.queue.filter((q) => q.id !== dec.id);
+  snap.view.band.decisions = snap.view.queue.filter((q) => q.kind !== 'change').length;
+  snap.seq = (snap.seq ?? 5000) + 1;
+  return { seq: snap.seq, view: { queue: structuredClone(snap.view.queue), band: structuredClone(snap.view.band), decisions: { [dec.id]: structuredClone(dec) } } };
+}
+
+let slackFirstDone = false;
+
 function openFixtureStream(drive, about, onMessage, delayMs) {
   let closed = false;
   let timer = null;
+  let slackTimer = null;
   const listeners = new Set();
   const handle = {
     close() {
       closed = true;
       if (timer != null) clearTimeout(timer);
+      if (slackTimer != null) clearTimeout(slackTimer);
       fixtureListeners.delete(handle);
     },
     emit(payload) {
@@ -1050,6 +1102,20 @@ function openFixtureStream(drive, about, onMessage, delayMs) {
       if (closed) return;
       const snap = structuredClone(data.snapshots[target]);
       onMessage(snap);
+      const liveSnap = data.snapshots[target];
+      const liveDec = slackFirstTarget ? liveSnap?.view?.decisions?.[slackFirstTarget] : null;
+      if (liveDec?.open && !slackFirstDone) {
+        slackFirstDone = true;
+        slackTimer = setTimeout(() => {
+          if (closed || !liveDec.open) return;
+          const winner = (liveDec.options ?? [])[0];
+          if (!winner) return;
+          const delta = recordFixtureAnswer(liveSnap, liveDec, winner);
+          for (const h of fixtureListeners) {
+            if (h.drive === liveSnap.view.drive) h.emit(delta);
+          }
+        }, configuredDelay ?? 400);
+      }
     };
     if (delayMs > 0) timer = setTimeout(deliver, delayMs);
     else deliver();
@@ -1076,30 +1142,18 @@ async function fixtureAct(body) {
     const found = findFixtureDecision(id);
     if (!found) return { status: 404, json: { error: 'Decision not found.' } };
     const { snap, dec } = found;
-    const nowSec = Math.floor(Date.now() / 1000);
     const shouldRace = slackRaceTarget === 'all' || slackRaceTarget === '1' || slackRaceTarget === id;
     if (dec.open) {
       let winner = body.value;
       if (shouldRace) {
         winner = (dec.options ?? []).find((o) => o !== body.value) ?? body.value;
       }
-      dec.open = false;
-      dec.answer = winner;
-      dec.answered_at = nowSec;
-      dec.picked = [winner];
-      dec.undo_until = nowSec + 600;
-      dec.status = 'done';
-      snap.view.queue = snap.view.queue.filter((q) => q.id !== id);
-      snap.view.band.decisions = snap.view.queue.filter((q) => q.kind !== 'change').length;
-      snap.seq = (snap.seq ?? 5000) + 1;
-      const pushDelta = () => {
+      const delta = recordFixtureAnswer(snap, dec, winner);
+      setTimeout(() => {
         for (const h of fixtureListeners) {
-          if (h.drive === snap.view.drive) {
-            h.emit({ seq: snap.seq, view: { queue: structuredClone(snap.view.queue), band: structuredClone(snap.view.band), decisions: { [id]: structuredClone(dec) } } });
-          }
+          if (h.drive === snap.view.drive) h.emit(delta);
         }
-      };
-      setTimeout(pushDelta, shouldRace ? 220 : 120);
+      }, shouldRace ? 220 : 120);
     }
     // Mirrors today's web.py: returns 200 { seq } without naming which answer won.
     return { status: 200, json: { seq: snap.seq } };
@@ -1169,8 +1223,11 @@ async function fetchItem(id, force = false) {
       fetchedItems.set(id, row);
       if (row.kind === 'decision') {
         if (view?.decisions && id in view.decisions) {
+          if (!row.open && view.queue) {
+            if (id === (queueTargetId() || focusId)) pinClosedSlot(id, visibleQueueItems(), view.drive);
+            view.queue = view.queue.filter((q) => q.id !== id);
+          }
           view.decisions[id] = { ...view.decisions[id], ...row };
-          if (!row.open && view.queue) view.queue = view.queue.filter((q) => q.id !== id);
         }
         reconcileDecisionReceipt(id, row);
         if (view) writeCachedDrive(view.drive, view);
@@ -1197,11 +1254,7 @@ async function submitAnswer(decId, label, head) {
   const dec = decisionOf(decId);
   if (dec && !dec.open && prior?.phase !== 'undone') return false;
 
-  const list = visibleQueueItems();
-  const qItem = list.find((q) => q.id === decId);
-  if (qItem && !answeredSlots.has(decId)) {
-    answeredSlots.set(decId, { item: qItem, index: list.indexOf(qItem), drive: view?.drive });
-  }
+  pinClosedSlot(decId, visibleQueueItems(), view?.drive);
   const rec = { phase: 'saving', label, decision: true };
   receipts.set(decId, rec);
   render();
@@ -1228,13 +1281,10 @@ async function submitAnswer(decId, label, head) {
       render();
       return false;
     }
-    // If the write reply proves the winning answer directly, reconcile immediately.
-    if (typeof payload?.answer === 'string') {
-      reconcileDecisionReceipt(decId, { open: false, answer: payload.answer, answered_at: payload.answered_at });
+    if (['saved', 'conflict', 'closed'].includes(rec.phase)) {
       render();
       return rec.phase === 'saved';
     }
-    // Otherwise distinguish pending confirmation until authoritative state arrives.
     if (!reconcileDecisionReceipt(decId, decisionOf(decId))) {
       rec.phase = 'confirming';
       render();
@@ -1356,12 +1406,28 @@ function handleStreamMessage(sourceSeq, message, metric) {
   if (!('history' in message) && !view) return;
   if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
   const isSnapshot = 'history' in message;
+  const prevView = view;
+  const prevList = prevView ? visibleQueueItems() : [];
   const next = applyView(isSnapshot ? null : view, message.view);
   stopSwitchTimer();
   switching = null;
   refreshing = false;
   staleAsOf = null;
+  if (prevView && next && prevView.drive === next.drive) {
+    const nextOpenIds = new Set((next.queue ?? []).map((q) => q.id));
+    const targetId = queueTargetId() || focusId;
+    if (targetId && !nextOpenIds.has(targetId)) {
+      const dec = next.decisions?.[targetId] ?? fetchedItems.get(targetId);
+      if (dec && !dec.open) pinClosedSlot(targetId, prevList, next.drive);
+    }
+  }
   view = next;
+  for (const q of view?.queue ?? []) {
+    const r = receipts.get(q.id);
+    if (!r || !['saving', 'confirming', 'uncertain', 'undoing'].includes(r.phase)) {
+      answeredSlots.delete(q.id);
+    }
+  }
   if (metric && !metric.to) metric.to = view.drive;
   if (view.drives) knownDrives = view.drives;
   streamDrive = view.drive;
