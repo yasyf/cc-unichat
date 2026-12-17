@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -13,7 +13,7 @@ from cc_unichat.changes import Approval, Change
 from cc_unichat.daemon import Daemon, prepare
 from cc_unichat.hosts import CAPS, META
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Post, Release, Run, State, Task, Wait, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Lane, Post, Release, Run, State, Task, Wait, until
 from cc_unichat.pages import Page
 from cc_unichat.reduce import (
     CHECK_LEASE,
@@ -2314,3 +2314,79 @@ def test_last_retry_release_preserves_foreign_live_owner_protection() -> None:
     f_end = story("deadline.fired", r_f2, deadline=story.at)
     assert releases(f_end) == [Effect("host.release", {"release": f"release-{r_f1}", "stream": "/s/f1.jsonl"})]
     assert not workspace_held(story.state, "w-2")
+
+
+class WorkGrew(AssertionError):
+    why = "defects-2: per-event work grows with history (spend.py:237, model.py:249, reduce.py:1552)"
+
+
+@pytest.mark.xfail(strict=True, raises=WorkGrew, reason=WorkGrew.why)
+@pytest.mark.parametrize("kind", ["run.ended", "run.usage", "change.read", "context.merged"])
+def test_event_work_is_constant_across_history_and_drive_size(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_of, real_put, n, h1 = State.of, State.put, {"r": 0, "c": 0}, "1" * 40
+
+    class Spy(Mapping[str, Any]):
+        def __init__(self, inner: Mapping[str, Any], key: str) -> None:
+            self._m, self._k = inner, key
+
+        def __getitem__(self, key: str) -> Any:
+            n[self._k] += 1
+            return self._m[key]
+
+        def __iter__(self) -> Iterator[str]:
+            return iter(self._m)
+
+        def __len__(self) -> int:
+            return len(self._m)
+
+    s = Story() if kind == "context.merged" else routed()
+    match kind:
+        case "context.merged":
+            s("lane.configured", "lane-docs", context="o/docs:context/p", channel="C1")
+            s("context.indexed", "o/docs", commit="c1", base="context/p", op="ctx-op-1", records=[])
+            subj, data = "o/docs", dict(commit="c2", number=7)
+        case "change.read":
+            s("task", "ask-1", brief="build it")
+            s("change.reported", "o/r#7", run="run-3", head=h1)
+            pr = dict(title="fix", body="", state="open", base="main", branch="fix", files=["a.py"])
+            subj, data = "o/r#7", dict(asked=h1, head=h1, comments=[], checks={}, **pr)
+        case _:
+            s("task", "ask-1", brief="build it")
+            s("run.ended", "run-2", outcome="ok", dollars=2.0, tokens={"opus/input": 200}, session="s-1")
+            subj, data = "run-3", dict(dollars=5.0, tokens={"opus/input": 500}, session="s-1", outcome="ok")
+            if kind == "run.usage":
+                s("run.alive", "run-3", progress="working", dollars=1.0, tokens={"opus/input": 100})
+                s("run.ended", "run-3", outcome="lost")
+                assert s.state["run-3"].outcome == "lost" and s.state["run-3"].dollars == 1.0
+                data = dict(dollars=5.0, tokens={"opus/input": 500}, session="s-1", model="opus")
+    dec, bs, got = Decision(id="d9", wait=Wait(owner=True, deadline=9e5), ask="a9", lane="lb", doc=ASKED), s.state, {}
+    tk = dict(wait=until("d9"), ask="a9", lane="lb", brief="d", after=("d9",))
+    rk = dict(wait=None, role="builder", about="t", lane="lb", outcome="ok", session="s-bg", finished=0.0)
+    for h, d in ((10, 1), (10, 200), (1_000, 1), (1_000, 200)):
+        items = [Task(id=f"t9.{i}", needs={"node": "work", "item": f"d{i}"}, **tk) for i in range(d)]
+        ak = Ask(id="a9", wait=until("d9", *(t.id for t in items)), words="b", source="a9", lane="lb", deliverable="b")
+        ln, s.at = Lane(id="lb", wait=Wait(ak.wait.until | {"a9"}, owner=True), channel="Cb"), 1.0
+        s.state, n["r"], n["c"] = bs.put(ln, ak, dec, *items, *(Run(id=f"r-{90 + i}", **rk) for i in range(h))), 0, 0
+        with monkeypatch.context() as mp:
+            mp.setattr(State, "of", lambda self, cls: real_of(replace(self, subjects=Spy(self.subjects, "r")), cls))
+            mp.setattr(State, "put", lambda self, *xs: real_put(replace(self, subjects=Spy(self.subjects, "c")), *xs))
+            effs = s(kind, subj, **data)
+        got[h, d] = (n["r"], n["c"])
+        match kind:
+            case "run.ended":
+                assert not (r := s.state[subj]).open and r.outcome == s.state["task-3"].outcome == "ok"
+                assert (r.dollars, r.tokens) == (3.0, {"opus/input": 300})
+                assert s.kinds(effs) == ["react", "react", "run.start"]
+            case "run.usage":
+                assert not (effs or (r := s.state[subj]).open) and r.tokens == {"opus/input": 300}
+                assert (r.outcome, r.finished, r.model, r.dollars) == ("lost", 0.0, "opus", 3.0)
+            case "change.read":
+                assert effs == [Effect("change.grade", {"change": subj, "head": h1})]
+                assert (c := s.state[subj]).read == h1
+                assert (c.title, c.status, c.base, c.branch, c.files) == ("fix", "open", "main", "fix", ("a.py",))
+            case "context.merged":
+                assert s.state[op := f"ctx-op-{s.state.seq}"].repo == subj
+                assert effs == [Effect("context.read", dict(repo=subj, commit="c2", op=op, number=7, since=["c1"]))]
+    if len(vs := set(got.values())) > 1 and all(r >= got[10, 1][0] and c >= got[10, 1][1] for r, c in vs):
+        raise WorkGrew(f"{kind}: {got}")
+    assert vs == {got[10, 1]}, got
