@@ -1133,7 +1133,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
   const preview = !skipPreview && !change ? activeAppletPreview(item.id) : null;
   if (preview) {
     const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
-    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
+    const originalBody = `${leadLine ? `<p class="ds-diff">${renderInline(leadLine)}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
     const footerHtml = `<div class="ds-preview-footer">${closed && nextWaiting ? `<a class="ds-pick-btn" href="${esc(decisionHref(nextWaiting.id))}">Next waiting decision →</a>` : ''}<button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button></div>${askFormHtml}${questionsHtml}`;
     return appletPreview.renderAppletPreview({
       item,
