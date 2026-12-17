@@ -9266,6 +9266,7 @@ async def test_drive_shell_ignores_fixture_query_knobs_and_omits_packaged_fixtur
       await window.__ccuReady();
       const trigger = () => document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() ?? '';
       await waitFor(() => trigger() === 'Live archive rollout');
+      await waitFor(() => Boolean(document.querySelector('.ds-detail-fold > summary')));
       document.querySelector('.ds-detail-fold > summary').click();
       const ccText = () => document.querySelector('#ds-cc-page')?.shadowRoot?.textContent?.trim() ?? '';
       await waitFor(() => ccText().includes('Live cc-ui evidence paragraph.'));
