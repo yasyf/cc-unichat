@@ -223,6 +223,7 @@ let focusId = null;
 let switcherFilter = '';
 let reloadPending = false;
 let reloading = false;
+let deferredClassic = null;
 let undoTimer = null;
 let ccPageModulePromise = null;
 let kindsModulePromise = null;
@@ -252,13 +253,22 @@ function isEditing() {
 }
 
 const hasUnresolved = () => [...receipts.values()].some((r) => UNRESOLVED_PHASES.has(r.phase));
+const hasProblemReceipt = () => [...receipts.values()].some((r) => ['error', 'conflict', 'closed'].includes(r.phase) || Boolean(r.error));
 
 function maybeReload() {
-  if (!reloadPending || reloading || hasUnresolved() || isEditing()) return false;
-  reloading = true;
-  stream?.close();
-  location.reload();
-  return true;
+  if (reloading || hasUnresolved() || isEditing()) return false;
+  if (reloadPending) {
+    reloading = true;
+    stream?.close();
+    location.reload();
+    return true;
+  }
+  if (deferredClassic) {
+    const next = deferredClassic;
+    deferredClassic = null;
+    if (!hasProblemReceipt()) return openClassicRoute(next.href, next.replace);
+  }
+  return false;
 }
 
 const metrics = [];
@@ -407,7 +417,8 @@ function activeDecisionContext() {
     }
     return { loadingItem: route.id };
   }
-  if (route.page === 'page' && route.id?.startsWith('page-dec-')) {
+  if (route.page === 'page') {
+    if (!route.id?.startsWith('page-dec-')) return null;
     const did = route.id.slice(5);
     const fromList = list.find((q) => q.id === did);
     if (fromList) {
@@ -479,20 +490,47 @@ function activeAppletPreview(id) {
   });
 }
 
-const isUnsupportedRoute = (r) => r.page === 'item' && /^(?:task|run|ask)-/i.test(r.id);
+const isUnsupportedRoute = (r) => (
+  (r.page === 'item' && /^(?:task|run|ask)-|^page-(?!dec-)/i.test(r.id))
+  || (r.page === 'page' && !r.id?.startsWith('page-dec-'))
+);
 
 const classicViewUrl = (hashHref) => `${location.pathname}${hashHref}`;
 
 function openClassicRoute(hashHref, replace = false) {
+  if (!hashHref?.startsWith('#/')) return false;
+  if (hasUnresolved() || hasAskDraft()) {
+    deferredClassic = { href: hashHref, replace };
+    return false;
+  }
+  deferredClassic = null;
+  reloading = true;
+  stream?.close();
   const target = classicViewUrl(hashHref);
   if (replace) location.replace(target);
   else location.assign(target);
+  return true;
 }
 
 function openEvidenceRoute(href) {
   if (!href?.startsWith('#/')) return;
-  if (isUnsupportedRoute(readRoute(href))) openClassicRoute(href);
-  else location.hash = href;
+  if (isUnsupportedRoute(readRoute(href))) {
+    if (!openClassicRoute(href)) render();
+  } else {
+    location.hash = href;
+  }
+}
+
+function deferredHandoffHtml() {
+  if (!deferredClassic) return '';
+  const pending = hasUnresolved();
+  const draft = hasAskDraft();
+  const why = pending && draft
+    ? 'your pending action finishes and your question draft is sent or cleared'
+    : pending
+      ? 'your pending action finishes'
+      : 'your unsent question draft is sent or cleared';
+  return `<div class="ds-receipt pending ds-handoff-notice" data-deferred-handoff="1" role="status"><span>Paused opening in classic view until ${why}.</span><span class="ds-receipt-actions"><a class="text-button" href="${esc(classicViewUrl(deferredClassic.href))}" target="_blank" rel="noopener noreferrer" data-handoff-new-tab="1">Open in new tab ↗</a><button type="button" class="text-button" data-dismiss-handoff="1">Dismiss</button></span></div>`;
 }
 
 function renderHeader() {
@@ -555,7 +593,7 @@ function renderHeader() {
       <p class="ds-state" role="status" aria-live="polite">${stateHtml}</p>
       <button type="button" class="ds-keys-btn" data-command="keys" aria-label="Keyboard shortcuts" title="Keyboard shortcuts"><kbd>?</kbd></button>
     </div>
-  </div>`;
+  </div>${deferredHandoffHtml()}`;
   if (prevFilterFocused) {
     const inp = $('.ds-switcher-filter', host);
     if (inp) {
@@ -680,7 +718,7 @@ function renderInline(text) {
   const tokens = [];
   const marked = String(text ?? '').replace(/\{([^{}|\s]+)\|([^{}]+)\}/g, (_, target, words) => {
     const label = plainLabel(words);
-    const raw = view?.links?.[target] ?? (RAW_ID.test(target) ? `#/item/${encodeURIComponent(target)}` : '');
+    const raw = view?.links?.[target] ?? (RAW_ID.test(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
     const html = raw.startsWith('#/')
       ? `<a class="ds-evidence-link" href="${esc(isUnsupportedRoute(readRoute(raw)) ? classicViewUrl(raw) : raw)}">${esc(label)}</a>`
       : esc(label);
@@ -996,10 +1034,7 @@ function renderKeysDialog() {
 }
 
 function render() {
-  if (isUnsupportedRoute(route)) {
-    openClassicRoute(location.hash, true);
-    return;
-  }
+  if (isUnsupportedRoute(route) && openClassicRoute(location.hash, true)) return;
   renderHeader();
   const main = $('#main');
   if (switching) {
@@ -1524,7 +1559,7 @@ async function submitAsk(decId, text) {
     const box = $(`[data-ds-ask="${CSS.escape(decId)}"] textarea`);
     if (box && box.value.trim() === text) {
       box.value = '';
-      if (reloadPending && document.activeElement === box) box.blur();
+      if ((reloadPending || deferredClassic) && document.activeElement === box) box.blur();
     }
     receipts.set(key, { sent: true });
     if (!maybeReload()) render();
@@ -1664,6 +1699,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   } else {
     render();
   }
+  if (reloading) return;
 
   const onMessage = (message) => {
     if (mySeq !== switchSeq) return;
@@ -1771,6 +1807,7 @@ window.addEventListener('message', (event) => {
 document.addEventListener('cc-open', (event) => openEvidenceRoute(event.detail?.route));
 
 function switchDrive(targetDrive) {
+  deferredClassic = null;
   rememberDrive(targetDrive);
   switcherFilter = '';
   closeSwitcher(false);
@@ -1795,6 +1832,25 @@ document.addEventListener('click', (event) => {
   }
   if (!event.target.closest('.ds-switcher')) closeSwitcher(false);
   if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main')?.focus(); return; }
+  const evidenceLink = event.target.closest('a.ds-evidence-link[href]');
+  if (evidenceLink) {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    const hash = evidenceLink.hash;
+    if (hash.startsWith('#/')) {
+      event.preventDefault();
+      openEvidenceRoute(hash);
+      return;
+    }
+  }
+  if (event.target.closest('[data-dismiss-handoff]')) {
+    deferredClassic = null;
+    render();
+    return;
+  }
+  if (event.target.closest('[data-handoff-new-tab]')) {
+    setTimeout(() => { deferredClassic = null; render(); }, 0);
+    return;
+  }
   if (appletPreview.handleAppletClick(event, previewStore, () => render())) return;
 
   const inspect = event.target.closest('[data-inspect-opt]');
@@ -1936,7 +1992,7 @@ document.addEventListener('input', (event) => {
 });
 
 document.addEventListener('focusout', () => {
-  if (reloadPending) queueMicrotask(maybeReload);
+  if (reloadPending || deferredClassic) queueMicrotask(maybeReload);
 });
 
 document.addEventListener('submit', async (event) => {
@@ -2072,4 +2128,4 @@ if (!location.hash || location.hash === '#main') {
   history.replaceState(null, '', '#/queue');
   route = readRoute();
 }
-connectStream();
+if (!(isUnsupportedRoute(route) && openClassicRoute(location.hash, true))) connectStream();
