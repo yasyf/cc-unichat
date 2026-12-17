@@ -16,10 +16,23 @@ function plainLabel(text) {
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
     .replace(/(^|[^\w])\*([^*\n]+)\*(?!\w)/g, '$1$2')
+    .replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1$2')
     .replace(/\*\*/g, '')
     .replace(/[\u00A0\u202F]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+const INLINE_REF = /\{([^{}|\s]+)\|([^{}]+)\}/g;
+const textLines = (text) => String(text ?? '').split(/\r?\n/).map((line) => line.trim()).filter((line) => plainLabel(line));
+
+function lineIdentity(line) {
+  const refs = [];
+  const marked = String(line ?? '').replace(INLINE_REF, (_, target, words) => {
+    refs.push(`\u0001${target}\u0002${plainLabel(words)}\u0001`);
+    return `\u0000${refs.length - 1}\u0000`;
+  });
+  return plainLabel(marked).replace(/\u0000(\d+)\u0000/g, (_, n) => refs[Number(n)] ?? '');
 }
 
 const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;
@@ -372,8 +385,9 @@ function extractOptionMeta(decision, options) {
   const optBlock = blocks.find((b) => b.kind === 'options');
   const recommended = optBlock?.recommended ?? null;
   const reason = optBlock?.reason ?? '';
-  const leadBlock = blocks.find((b) => b.kind === 'text' && String(b.text ?? '').trim()) ?? null;
-  const leadText = leadBlock?.text ?? '';
+  const leadBlock = blocks.find((b) => b.kind === 'text' && textLines(b.text).length) ?? null;
+  const leadLines = textLines(leadBlock?.text);
+  const leadText = leadLines[0] ?? '';
   const byLabel = new Map();
   for (const o of optBlock?.options ?? []) {
     if (o && typeof o === 'object' && o.label) byLabel.set(o.label, o);
@@ -390,7 +404,24 @@ function extractOptionMeta(decision, options) {
       }
     }
   }
-  const extraBlocks = blocks.filter((b) => b !== optBlock && !(b.kind === 'text' && leadBlock && b.text === leadText));
+  const leadKeys = new Set(leadText ? [lineIdentity(leadText)] : []);
+  const extraBlocks = [];
+  for (const line of leadLines.slice(1)) {
+    const key = lineIdentity(line);
+    if (leadKeys.has(key)) continue;
+    leadKeys.add(key);
+    extraBlocks.push({ kind: 'text', text: line, fromLead: true });
+  }
+  for (const b of blocks) {
+    if (b === optBlock || b === leadBlock) continue;
+    if (b.kind === 'text') {
+      const kept = textLines(b.text).filter((line) => !leadKeys.has(lineIdentity(line)));
+      if (!kept.length) continue;
+      extraBlocks.push({ kind: 'text', text: kept.join('\n') });
+      continue;
+    }
+    extraBlocks.push(b);
+  }
   return { recommended, reason, leadText, byLabel, tableFacts, extraBlocks };
 }
 
@@ -1094,8 +1125,6 @@ function receiptHtml(decId, decision) {
   return `<div class="ds-receipt" data-key="receipt-${esc(decId)}" role="status"></div>`;
 }
 
-const INLINE_REF = /\{([^{}|\s]+)\|([^{}]+)\}/g;
-
 function leadCiteIds(text) {
   const ids = new Set();
   for (const [, target] of String(text ?? '').matchAll(INLINE_REF)) {
@@ -1132,7 +1161,7 @@ function renderInline(text, lead = null) {
 
 function renderFallbackBlocks(blocks) {
   return (blocks ?? []).map((b) => {
-    if (b.kind === 'text' && String(b.text ?? '').trim()) return `<p>${renderInline(b.text)}</p>`;
+    if (b.kind === 'text') return textLines(b.text).map((line) => `<p>${renderInline(line)}</p>`).join('');
     if (b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)) {
       return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(plainLabel(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     }
@@ -1144,14 +1173,27 @@ function renderFallbackBlocks(blocks) {
 const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');
 
 function renderEvidenceBody(meta, decPage, pageId) {
-  const summary = String(decPage?.summary ?? '').trim();
+  const summaryLines = textLines(decPage?.summary);
   const detailBlocks = pageDetailBlocks(decPage);
-  const pageTexts = new Set(detailBlocks.filter((b) => b.kind === 'text').map((b) => String(b.text ?? '').trim()).filter(Boolean));
-  if (summary) pageTexts.add(summary);
-  const extraHtml = renderFallbackBlocks(meta.extraBlocks.filter((b) => !(b.kind === 'text' && pageTexts.has(String(b.text ?? '').trim()))));
+  const summaryKeys = summaryLines.map(lineIdentity);
+  const pageLineKeys = new Set(summaryKeys);
+  const pageBlockKeys = new Set(summaryKeys.length ? [summaryKeys.join('\n'), ...summaryKeys] : []);
+  for (const b of detailBlocks) {
+    if (b.kind !== 'text') continue;
+    const keys = textLines(b.text).map(lineIdentity);
+    if (!keys.length) continue;
+    pageBlockKeys.add(keys.join('\n'));
+    for (const key of keys) pageLineKeys.add(key);
+  }
+  const extraHtml = renderFallbackBlocks(meta.extraBlocks.filter((b) => {
+    if (b.kind !== 'text') return true;
+    const keys = textLines(b.text).map(lineIdentity);
+    if (!keys.length) return false;
+    return b.fromLead ? !pageLineKeys.has(keys[0]) : !pageBlockKeys.has(keys.join('\n'));
+  }));
   const pageHtml = decPage?.rows
-    ? (summary || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
-    : `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${renderFallbackBlocks(detailBlocks)}`;
+    ? (summaryLines.length || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
+    : `${summaryLines.map((line) => `<p><strong>${renderInline(line)}</strong></p>`).join('')}${renderFallbackBlocks(detailBlocks)}`;
   return `${extraHtml}${pageHtml}`;
 }
 
