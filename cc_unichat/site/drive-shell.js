@@ -1513,14 +1513,17 @@ function renderFallbackBlocks(blocks) {
 
 const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');
 
-function renderEvidenceBody(meta, decPage, pageId) {
-  const summaryAnnotated = annotateLines(decPage?.summary);
-  const summaryLines = summaryAnnotated.entries.map((e) => e.line);
+function renderEvidenceBody(meta, decPage, pageId, leadLine = '') {
+  const rawSummary = annotateLines(decPage?.summary).entries;
+  const leadEntries = annotateLines(leadLine).entries;
+  const omitSummary = rawSummary.length === 1 && leadEntries.length === 1 && rawSummary[0].ctx === leadEntries[0].ctx;
+  const summaryEntries = omitSummary ? [] : rawSummary;
+  const summaryLines = summaryEntries.map((e) => e.line);
   const detailBlocks = pageDetailBlocks(decPage);
-  const pageLineKeys = new Set(summaryAnnotated.entries.map((e) => e.ctx));
+  const pageLineKeys = new Set(summaryEntries.map((e) => e.ctx));
   const pageBlockKeys = new Set(
-    summaryAnnotated.entries.length
-      ? [summaryAnnotated.entries.map((e) => e.ctx).join('\n'), ...summaryAnnotated.entries.map((e) => e.ctx)]
+    summaryEntries.length
+      ? [summaryEntries.map((e) => e.ctx).join('\n'), ...summaryEntries.map((e) => e.ctx)]
       : [],
   );
   let pageStack = [];
@@ -1572,7 +1575,7 @@ function renderEvidenceBody(meta, decPage, pageId) {
   }
   const extraHtml = renderFallbackBlocks(meta.extraBlocks.filter((_, i) => keepExtra[i]));
   const pageHtml = decPage?.rows
-    ? (summaryLines.length || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
+    ? (summaryLines.length || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"${omitSummary ? ' data-omit-summary="1"' : ''}></cc-page>` : '')
     : `${summaryLines.map((line) => `<p><strong>${renderInline(line)}</strong></p>`).join('')}${renderFallbackBlocks(detailBlocks)}`;
   return `${extraHtml}${pageHtml}`;
 }
@@ -1676,7 +1679,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     ? `<section class="ds-details"><details class="ds-detail-fold" open><summary>Questions on this decision (${relatedQuestions.length})</summary><div class="ds-detail-body">${relatedQuestions.map((a) => `<p><strong>You:</strong> ${esc(plainLabel(a.words))}</p>`).join('')}</div></details></section>`
     : '';
 
-  const evidenceHtml = renderEvidenceBody(meta, decPage, pageId);
+  const evidenceHtml = renderEvidenceBody(meta, decPage, pageId, leadLine);
   const preview = !skipPreview && !change ? activeAppletPreview(item.id, item) : null;
   if (preview) {
     const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
@@ -1946,7 +1949,7 @@ async function syncLiveCcPage() {
         restorePreviewScroll();
       }
     };
-    const summary = String(latest.summary ?? '').trim();
+    const summary = el.dataset.omitSummary ? '' : String(latest.summary ?? '').trim();
     const doc = { title: cleanLabel(latest.title, 'Decision'), ...(summary ? { summary: latest.summary } : {}), blocks };
     const docKey = JSON.stringify([pageId, doc]);
     el.now = Date.now();

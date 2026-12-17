@@ -23654,6 +23654,39 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
     )
     dec_single = f"dec-{daemon.state.seq}"
 
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Schedule rainwater cistern flush",
+                "blocks": [
+                    {"kind": "text", "text": "Flush cistern valve at **12 psi**."},
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_same_summary = f"dec-{daemon.state.seq}"
+    same_summary_page = f"page-{dec_same_summary}"
+    daemon.submit(
+        "page",
+        dec_same_summary,
+        {
+            "page": same_summary_page,
+            "title": "Schedule rainwater cistern flush",
+            "summary": "Flush cistern valve at 12 psi.",
+            "blocks": [
+                {"kind": "text", "text": "Distinct cistern sediment readout from winter gauge."},
+                {
+                    "kind": "table",
+                    "columns": ["Gauge", "Sediment"],
+                    "rows": [["Winter cistern", "14 mm"]],
+                },
+            ],
+        },
+    )
+
     daemon.finish(
         daemon.state.put(
             Ruling(
@@ -23712,6 +23745,25 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
     streams: list[asyncio.StreamWriter] = []
     page_requested = asyncio.Event()
     release_page = asyncio.Event()
+    same_requested = asyncio.Event()
+    release_same = asyncio.Event()
+    release_same.set()
+    hold_same = False
+    strip_same_rows = False
+    applet_html = b"<!doctype html><meta charset=utf-8><body><h1>Cistern preview</h1></body>"
+    orig_served = web.served
+    orig_item_row = web.item_row
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/cistern-applet.html":
+            return 200, picture.response(200, applet_html, "text/html; charset=utf-8")
+        return orig_served(path, token, accept)
+
+    def wrapped_item_row(state: Any, item_id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
+        row = orig_item_row(state, item_id, at, log)
+        if strip_same_rows and item_id == same_summary_page and row:
+            return {k: v for k, v in row.items() if k != "rows"}
+        return row
 
     async def wrapped_stream(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
@@ -23742,26 +23794,31 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
         if first.startswith(f"GET /api/item/{overlap_page} ") and not release_page.is_set():
             page_requested.set()
             await release_page.wait()
+        if first.startswith(f"GET /api/item/{same_summary_page} ") and hold_same and not release_same.is_set():
+            same_requested.set()
+            await release_same.wait()
         await channel.handle(ReplayReader(head, reader), writer, True)
 
     monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "item_row", wrapped_item_row)
     monkeypatch.setattr(channel, "stream", wrapped_stream)
     server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
     raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
 
     async def drive_multiline(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        nonlocal hold_same, strip_same_rows
         results: dict[str, Any] = {}
         for width, height, mobile in ((390, 844, True), (1280, 720, False)):
             page_requested.clear()
             release_page.clear()
-            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
-            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
-            await devtools.call("Page.enable", session=session)
-            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
-            await devtools.call("Page.bringToFront", {}, session)
+            hold_same = False
+            strip_same_rows = False
+            same_requested.clear()
+            release_same.set()
+            tab, session = "", ""
             metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
-            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
 
             async def click_sel(sel: str, label: str) -> None:
                 x, y = await _cdp_hit(devtools, session, f"document.querySelector({json.dumps(sel)})", label)
@@ -23792,16 +23849,31 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
                     key = {"type": kind, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}
                     await devtools.call("Input.dispatchKeyEvent", key, session)
 
-            async def go(dec_id: str) -> None:
-                target_url = f"{base}?shell=drive&clearCache=1&case={dec_id}#/queue/{dec_id}?drive={d1}"
+            async def go(dec_id: str, case: str | None = None, extra_hash: str = "") -> None:
+                nonlocal tab, session
+                if tab:
+                    await devtools.call("Target.closeTarget", {"targetId": tab})
+                    while streams:
+                        streams.pop().close()
+                tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+                session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))[
+                    "sessionId"
+                ]
+                await devtools.call("Page.enable", session=session)
+                await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+                await devtools.call("Page.bringToFront", {}, session)
+                await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+                tag = case or dec_id
+                target_url = f"{base}?shell=drive&clearCache=1&case={tag}#/queue/{dec_id}?drive={d1}{extra_hash}"
                 nav = await devtools.call("Page.navigate", {"url": target_url}, session)
                 if loader := nav.get("loaderId"):
                     await devtools.loaded(loader)
+                ready_sel = "details.preview-original > summary" if extra_hash else f'[data-key="card-{dec_id}"]'
                 await _cdp_poll(
                     devtools,
                     session,
-                    f'Boolean(document.querySelector(\'[data-key="card-{dec_id}"]\'))',
-                    f"card-{width}-{dec_id}",
+                    f"Boolean(document.querySelector({json.dumps(ready_sel)}))",
+                    f"card-{width}-{tag}",
                 )
                 await devtools.evaluate(raf2, session)
 
@@ -23887,6 +23959,7 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
                 session,
             )
 
+            page_requested.clear()
             await go(dec_overlaps)
             await asyncio.wait_for(page_requested.wait(), timeout=8.0)
             await click_sel(".ds-detail-fold > summary", f"open-overlaps-{width}")
@@ -23962,14 +24035,207 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
                 session,
             )
 
+            hold_same = True
+            strip_same_rows = True
+            same_requested.clear()
+            release_same.clear()
+            await go(dec_same_summary, case="same-fb")
+            await asyncio.wait_for(same_requested.wait(), timeout=8.0)
+            await devtools.evaluate(raf2, session)
+            same_before = await devtools.evaluate(
+                """(() => ({
+                  diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                  mainText: document.querySelector('#main')?.textContent ?? '',
+                  hasFold: Boolean(document.querySelector('.ds-detail-fold')),
+                  hasCcPage: Boolean(document.querySelector('#ds-cc-page')),
+                  overflow: document.documentElement.scrollWidth - window.innerWidth,
+                }))()""",
+                session,
+            )
+            release_same.set()
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold > summary"))',
+                f"same-fb-fold-{width}",
+            )
+            await click_sel(".ds-detail-fold > summary", f"open-same-fb-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"same-fb-open-{width}",
+            )
+            await devtools.evaluate(raf2, session)
+            same_fallback = await devtools.evaluate(
+                """(() => ({
+                  open: Boolean(document.querySelector('.ds-detail-fold')?.open),
+                  hasCcPage: Boolean(document.querySelector('#ds-cc-page')),
+                  hasTable: Boolean(document.querySelector('.ds-detail-body table')),
+                  mainText: document.querySelector('#main')?.textContent ?? '',
+                  bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                  overflow: document.documentElement.scrollWidth - window.innerWidth,
+                }))()""",
+                session,
+            )
+
+            hold_same = False
+            strip_same_rows = False
+            release_same.set()
+            await go(dec_same_summary, case="same-live")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold > summary"))',
+                f"same-live-fold-{width}",
+            )
+            await click_sel(".ds-detail-fold > summary", f"open-same-live-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"same-live-open-{width}",
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                '(() => {'
+                ' const r = document.querySelector("#ds-cc-page")?.shadowRoot;'
+                ' const t = r?.textContent ?? "";'
+                ' return Boolean(r?.querySelector("table"))'
+                ' && t.includes("Distinct cistern sediment readout from winter gauge.")'
+                ' && t.includes("Winter cistern") && t.includes("14 mm");'
+                ' })()',
+                f"same-live-rows-{width}",
+            )
+            await devtools.evaluate(raf2, session)
+            same_live = await devtools.evaluate(
+                """(() => {
+                  const el = document.querySelector('#ds-cc-page');
+                  const root = el?.shadowRoot;
+                  return {
+                    open: Boolean(document.querySelector('.ds-detail-fold')?.open),
+                    hasCcPage: Boolean(el),
+                    ccPageTag: el?.tagName?.toLowerCase() ?? '',
+                    omitSummary: el?.dataset?.omitSummary ?? '',
+                    hasTable: Boolean(root?.querySelector('table')),
+                    mainText: document.querySelector('#main')?.textContent ?? '',
+                    bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                    shadowText: root?.textContent ?? '',
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                  };
+                })()""",
+                session,
+            )
+
+            hold_same = True
+            strip_same_rows = True
+            same_requested.clear()
+            release_same.clear()
+            await go(dec_same_summary, case="applet-fb", extra_hash="&applet=/test/cistern-applet.html")
+            await asyncio.wait_for(same_requested.wait(), timeout=8.0)
+            await click_sel("details.preview-original > summary", f"open-applet-fb-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector("details.preview-original")?.open)',
+                f"applet-fb-open-{width}",
+            )
+            await devtools.evaluate(raf2, session)
+            applet_before = await devtools.evaluate(
+                """(() => ({
+                  open: Boolean(document.querySelector('details.preview-original')?.open),
+                  hasCcPage: Boolean(document.querySelector('#ds-cc-page')),
+                  hasTable: Boolean(document.querySelector('.preview-original-body table')),
+                  origText: document.querySelector('.preview-original-body')?.textContent ?? '',
+                  overflow: document.documentElement.scrollWidth - window.innerWidth,
+                }))()""",
+                session,
+            )
+            release_same.set()
+            await _cdp_poll(
+                devtools,
+                session,
+                '(() => {'
+                ' const body = document.querySelector(".preview-original-body");'
+                ' const t = body?.textContent ?? "";'
+                ' return Boolean(body?.querySelector("table"))'
+                ' && t.includes("Distinct cistern sediment readout from winter gauge.")'
+                ' && t.includes("Winter cistern") && t.includes("14 mm");'
+                ' })()',
+                f"applet-fb-loaded-{width}",
+            )
+            await devtools.evaluate(raf2, session)
+            applet_fallback = await devtools.evaluate(
+                """(() => ({
+                  open: Boolean(document.querySelector('details.preview-original')?.open),
+                  hasCcPage: Boolean(document.querySelector('#ds-cc-page')),
+                  hasTable: Boolean(document.querySelector('.preview-original-body table')),
+                  origText: document.querySelector('.preview-original-body')?.textContent ?? '',
+                  overflow: document.documentElement.scrollWidth - window.innerWidth,
+                }))()""",
+                session,
+            )
+
+            hold_same = False
+            strip_same_rows = False
+            release_same.set()
+            await go(dec_same_summary, case="applet-live", extra_hash="&applet=/test/cistern-applet.html")
+            await click_sel("details.preview-original > summary", f"open-applet-live-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector("details.preview-original")?.open)',
+                f"applet-live-open-{width}",
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                '(() => {'
+                ' const r = document.querySelector("#ds-cc-page")?.shadowRoot;'
+                ' const t = r?.textContent ?? "";'
+                ' return Boolean(r?.querySelector("table"))'
+                ' && t.includes("Distinct cistern sediment readout from winter gauge.")'
+                ' && t.includes("Winter cistern") && t.includes("14 mm");'
+                ' })()',
+                f"applet-live-rows-{width}",
+            )
+            await devtools.evaluate(raf2, session)
+            applet_live = await devtools.evaluate(
+                """(() => {
+                  const el = document.querySelector('#ds-cc-page');
+                  const root = el?.shadowRoot;
+                  return {
+                    open: Boolean(document.querySelector('details.preview-original')?.open),
+                    hasCcPage: Boolean(el),
+                    ccPageTag: el?.tagName?.toLowerCase() ?? '',
+                    omitSummary: el?.dataset?.omitSummary ?? '',
+                    hasTable: Boolean(root?.querySelector('table')),
+                    origText: document.querySelector('.preview-original-body')?.textContent ?? '',
+                    shadowText: root?.textContent ?? '',
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                  };
+                })()""",
+                session,
+            )
+
             results[str(width)] = {
                 "citeOnly": cite_only,
                 "threeLines": three_lines,
                 "beforeRows": before_rows,
                 "afterRows": after_rows,
                 "single": single,
+                "sameBefore": same_before,
+                "sameFallback": same_fallback,
+                "sameLive": same_live,
+                "appletBefore": applet_before,
+                "appletFallback": applet_fallback,
+                "appletLive": applet_live,
             }
-            await devtools.call("Target.closeTarget", {"targetId": tab})
+            if tab:
+                await devtools.call("Target.closeTarget", {"targetId": tab})
+                while streams:
+                    streams.pop().close()
 
         return json.dumps(results), b""
 
@@ -23980,8 +24246,10 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
             tmp_path / "multiline-lead",
             size=(1280, 720),
         )
+        authored_same_summary = pages.view(daemon.state, same_summary_page, daemon.now())["summary"]
     finally:
         release_page.set()
+        release_same.set()
         for s in list(streams):
             s.close()
         server.close()
@@ -24056,6 +24324,59 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
         assert sg["hasFold"] is False
         assert sg["diffText"] == "Confirm cedar bench delivery window."
         assert sg["overflow"] <= 1
+
+        sb = w["sameBefore"]
+        assert sb["diffText"] == "Flush cistern valve at 12 psi."
+        assert sb["mainText"].count("Flush cistern valve at 12 psi.") == 1
+        assert sb["hasFold"] is False and sb["hasCcPage"] is False
+        assert sb["overflow"] <= 1
+
+        sf = w["sameFallback"]
+        assert sf["open"] is True and sf["hasCcPage"] is False and sf["hasTable"] is True
+        assert sf["mainText"].count("Flush cistern valve at 12 psi.") == 1
+        assert "Flush cistern valve at 12 psi." not in sf["bodyText"]
+        assert sf["bodyText"].count("Distinct cistern sediment readout from winter gauge.") == 1
+        assert sf["bodyText"].count("Winter cistern") == 1
+        assert sf["bodyText"].count("14 mm") == 1
+        assert sf["overflow"] <= 1
+
+        sl = w["sameLive"]
+        assert sl["open"] is True and sl["hasCcPage"] is True and sl["ccPageTag"] == "cc-page"
+        assert sl["omitSummary"] == "1" and sl["hasTable"] is True
+        assert sl["mainText"].count("Flush cistern valve at 12 psi.") == 1
+        assert "Flush cistern valve at 12 psi." not in sl["bodyText"]
+        assert "Flush cistern valve at 12 psi." not in sl["shadowText"]
+        assert sl["shadowText"].count("Distinct cistern sediment readout from winter gauge.") == 1
+        assert sl["shadowText"].count("Winter cistern") == 1
+        assert sl["shadowText"].count("14 mm") == 1
+        assert sl["overflow"] <= 1
+
+        ab = w["appletBefore"]
+        assert ab["open"] is True and ab["hasCcPage"] is False and ab["hasTable"] is False
+        assert ab["origText"].count("Flush cistern valve at 12 psi.") == 1
+        assert "Distinct cistern sediment readout from winter gauge." not in ab["origText"]
+        assert "Winter cistern" not in ab["origText"]
+        assert ab["overflow"] <= 1
+
+        af = w["appletFallback"]
+        assert af["open"] is True and af["hasCcPage"] is False and af["hasTable"] is True
+        assert af["origText"].count("Flush cistern valve at 12 psi.") == 1
+        assert af["origText"].count("Distinct cistern sediment readout from winter gauge.") == 1
+        assert af["origText"].count("Winter cistern") == 1
+        assert af["origText"].count("14 mm") == 1
+        assert af["overflow"] <= 1
+
+        al = w["appletLive"]
+        assert al["open"] is True and al["hasCcPage"] is True and al["ccPageTag"] == "cc-page"
+        assert al["omitSummary"] == "1" and al["hasTable"] is True
+        assert al["origText"].count("Flush cistern valve at 12 psi.") == 1
+        assert "Flush cistern valve at 12 psi." not in al["shadowText"]
+        assert al["shadowText"].count("Distinct cistern sediment readout from winter gauge.") == 1
+        assert al["shadowText"].count("Winter cistern") == 1
+        assert al["shadowText"].count("14 mm") == 1
+        assert al["overflow"] <= 1
+
+    assert authored_same_summary == "Flush cistern valve at 12 psi."
 
 
 @pytest.mark.anyio
