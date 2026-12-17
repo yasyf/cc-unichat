@@ -327,7 +327,9 @@ class Daemon:
 
     def drain(self) -> None:
         for deadline, id in clock.deadlines(self.state):
-            if deadline <= self.now() and id not in self.publishing.values():
+            if deadline > self.now():
+                break
+            if id not in self.publishing.values():
                 self.submit("deadline.fired", id, {"deadline": deadline})
 
     def fire(self) -> None:

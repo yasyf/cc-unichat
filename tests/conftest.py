@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import functools
 import json
 import os
 import shlex
@@ -38,22 +37,20 @@ def pytest_configure(config: pytest.Config) -> None:
     if not config.option.basetemp:
         config.option.basetemp = tempfile.mkdtemp(prefix="ccu-", dir="/tmp")
         atexit.register(shutil.rmtree, config.option.basetemp, ignore_errors=True)
-    from cc_unichat import log, reduce
+    from cc_unichat import log, model, reduce
 
     real = reduce.reduce
     table = log.kinds()
     known = {n: frozenset(f.name for f in log.dataclasses.fields(c) if f.init) for n, c in table.items()}
 
-    @functools.wraps(real)
     def checked(state: Any, event: Any) -> Any:
         new, effects = real(state, event)
-        for s in new.subjects.values():
-            if s is not state.subjects.get(s.id):
-                _, kind, data = log.row(s)
-                if kind not in table:
-                    table.update(log.kinds())
-                    known[kind] = frozenset(f.name for f in log.dataclasses.fields(table[kind]) if f.init)
-                assert log.decode(table[kind], data, known[kind]) == s
+        for s in model.diff_subjects(state.subjects, new.subjects)[0]:
+            _, kind, data = log.row(s)
+            if kind not in table:
+                table.update(log.kinds())
+                known[kind] = frozenset(f.name for f in log.dataclasses.fields(table[kind]) if f.init)
+            assert log.decode(table[kind], data, known[kind]) == s
         if new.defects is not state.defects:
             assert json.loads(json.dumps(dict(new.defects))) == new.defects
         return new, effects

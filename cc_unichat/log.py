@@ -8,8 +8,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .model import Effect, Event, Run, State, Subject, Undo, Wait, until
-from .reduce import quiet_alive, reduce
+from .model import Effect, Event, Run, State, Subject, Undo, Wait, diff_subjects, until
+from .reduce import reduce
 
 SCHEMA = """
 pragma journal_mode = wal; pragma synchronous = normal;
@@ -127,7 +127,8 @@ def load_state(
     if bad := next(((k, i) for i, k, _ in rows if k not in table), None):
         raise StateError(f"saved state cannot load {bad[0]} ({bad[1]}): unknown subject class")
     subjects = {id: decode(table[kind], data, current[kind], moved.get(kind, ()), id) for id, kind, data in rows}
-    return State(MappingProxyType(subjects), seq, MappingProxyType(defects)), saved, current, moved
+    dls = tuple(sorted((s.wait.deadline, id) for id, s in subjects.items() if s.wait and s.wait.deadline is not None))
+    return State(MappingProxyType(subjects), seq, MappingProxyType(defects), dls), saved, current, moved
 
 
 def owned(state: State, effects: Sequence[Effect]) -> dict[str, tuple[str, State]]:
@@ -190,20 +191,16 @@ class Log:
         *,
         full: bool = False,
         refresh: Mapping[str, Mapping[str, str]] | None = None,
-        only: str | None = None,
     ) -> None:
         if full:
             self.db.execute("delete from subjects")
             self.db.execute("delete from state where key like 'sent:%'")
         if full or after.subjects is not before.subjects:
-            bsub, bget, asub = before.subjects, before.subjects.get, after.subjects
-            if only is not None and not full:
-                changed = [s] if (s := asub.get(only)) is not None and s is not bget(only) else []
-            else:
-                changed = list(asub.values()) if full else [s for k, s in asub.items() if s is not bget(k)]
+            bsub, asub = before.subjects, after.subjects
+            changed, dropped = (list(asub.values()), False) if full else diff_subjects(bsub, asub)
             if changed:
                 self.db.executemany(UPSERT_SUB, [row(s) for s in changed])
-            if not full and only is None and len(bsub) - len(asub) + sum(s.id not in bsub for s in changed):
+            if dropped:
                 self.db.executemany("delete from subjects where id = ?", [(i,) for i in bsub.keys() - asub.keys()])
         meta = [("seq", json.dumps(after.seq))]
         if full or refresh is not None or not before.seq:
@@ -276,14 +273,12 @@ class Log:
         self.db.execute("begin immediate")
         with self.db:
             seq = self.db.execute("insert into events values(null,?,?,?,?)", (at, kind, subject, encoded)).lastrowid
-            ev = Event(seq, at, kind, subject, json.loads(encoded))
-            after, effects = reduce(state, ev)
+            after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
             box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
             self.db.executemany("insert into outbox values(?,?,?)", [(i, e.kind, json.dumps(e.data)) for i, e in box])
             self.db.execute("delete from outbox where id = ?", (done,))
             self.db.execute("delete from inbox where id = ?", (queued,))
-            only = subject if quiet_alive(state, after, ev, effects) else None
-            self.persist(state, after, projected(began) if (began := owned(after, effects)) else {}, only=only)
+            self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
         return after, box
 
     def pending(self, kind: str = "%") -> Outbox:
