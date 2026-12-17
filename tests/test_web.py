@@ -8326,6 +8326,7 @@ async def test_drive_shell_drops_removed_decision_from_waiting_count_after_undo(
                 "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
                 "const readCachedDrive = () => null, writeCachedDrive = () => {}, stopSwitchTimer = () => {};",
                 "const syncDriveHash = () => {}, markStalePages = () => {}, maybeReload = () => false;",
+                "const retireRemovedDecisionNav = () => {};",
                 "const markPaint = () => {}, prefetchWaitingPages = () => {}, connectStream = () => {};",
                 "const resolveUnknownItem = async () => null, applyUndoConflict = () => false;",
                 "const changeOf = () => null, citationOf = () => null, laneAliasHref = () => null;",
@@ -20857,3 +20858,196 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             {"open": lane_route, "mode": mode},
             {"open": cite_route, "mode": mode},
         ], (name, res)
+
+
+def test_drive_shell_invalidates_navigation_when_originating_decision_is_rejected() -> None:
+    site = (web.SITE / "drive-shell.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    story = Story()
+    story.at = 1_700_000_500.0
+    story("owner.said", "web/cedar", text="Cedar inventory")
+    drive = f"ask-{story.state.seq}"
+    story("judge.answered", drive, question="route", lane="lane-cedar", channel=None)
+    story("task", drive, brief="Audit stock index", needs={"node": "work"})
+    story("decide", drive, doc=QUESTION | {"title": "Rotate backup token?"})
+    dec_a, post_a = f"dec-{story.state.seq}", f"post-{story.state.seq}"
+    story.at += 1.0
+    story("decide", drive, doc=QUESTION | {"title": "Trim archive index?"})
+    dec_b = f"dec-{story.state.seq}"
+    v0 = web.project(story.state, story.at, drive=drive)
+    assert [q["id"] for q in v0["queue"]] == [dec_a, dec_b]
+    fp0, seq0 = web.fingerprints(v0), story.state.seq
+
+    story("task", drive, brief="Refresh stock metrics", needs={"node": "work"})
+    v_stay = web.project(story.state, story.at, drive=drive)
+    delta_stay, seq_stay = web.diff_view(fp0, web.fingerprints(v_stay), v_stay), story.state.seq
+
+    story("effect.failed", "9.0", kind="publish", error="SlackRefused('bad')", refused={"post": post_a})
+    assert story.state[dec_a].open and pages.rejected(story.state, story.state[dec_a])
+    v_removed = web.project(story.state, story.at, drive=drive)
+    delta_removed, seq_removed = web.diff_view(fp0, web.fingerprints(v_removed), v_removed), story.state.seq
+    assert dec_a not in v_removed["decisions"] and dec_b in v_removed["decisions"]
+    assert [q["id"] for q in v_removed["queue"]] == [dec_b]
+    assert delta_removed["decisions"] == {dec_a: None}
+
+    fns = (
+        "withDrive",
+        "readRoute",
+        "applyView",
+        "hasAskDraft",
+        "maybeReload",
+        "decisionOf",
+        "changeOf",
+        "queueTargetId",
+        "pinClosedSlot",
+        "openQueueItems",
+        "visibleQueueItems",
+        "openApprovalOf",
+        "isClassicChangeRoute",
+        "activeDecisionContext",
+        "citedItemId",
+        "laneAliasBaseFromView",
+        "laneAliasHref",
+        "classicViewUrl",
+        "invalidateEvidenceNav",
+        "cancelDeferredClassic",
+        "retireRemovedDecisionNav",
+        "openClassicRoute",
+        "openEvidenceRoute",
+        "handleStreamMessage",
+    )
+    script = "\n".join(
+        [
+            f"const drive = {json.dumps(drive)}, decA = {json.dumps(dec_a)}, decB = {json.dumps(dec_b)};",
+            f"const v0 = {json.dumps(v0, default=sorted)}, seq0 = {seq0};",
+            f"const deltaStay = {json.dumps(delta_stay, default=sorted)}, seqStay = {seq_stay};",
+            f"const deltaRemoved = {json.dumps(delta_removed, default=sorted)}, seqRemoved = {seq_removed};",
+            "const VIEW_MAPS = new Set(['pages', 'tasks', 'asks', 'decisions', 'changes', 'citations', 'links']);",
+            "const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);",
+            "const DRIVE_NAV_PAGES = new Set(['now', 'agents', 'history']);",
+            "const isUnsupportedRoute = (r) => ['lane', 'priority', 'project'].includes(r.page)"
+            " || DRIVE_NAV_PAGES.has(r.page);",
+            "const citationOf = () => null;",
+            "const history = { state: null, replaceState() {} };",
+            "const document = { querySelectorAll: () => [], activeElement: null };",
+            "const pageAssets = '';",
+            "const readCachedDrive = () => null, writeCachedDrive = () => {}, stopSwitchTimer = () => {};",
+            "const syncDriveHash = () => {}, markStalePages = () => {}, render = () => {};",
+            "const markPaint = () => {}, prefetchWaitingPages = () => {}, recheckDecision = () => {};",
+            "const reconcileDecisionReceipt = () => false, savePreviewHandoffState = () => {};",
+            "const hideCitation = () => {}, toggleCitation = () => {};",
+            "const canUndo = () => false, hasProblemReceipt = () => false;",
+            "let view = null, route = null, stream = null, streamDrive = null, knownDrives = [];",
+            "let switchSeq = 0, switching = null, refreshing = false, staleAsOf = null, focusId = null;",
+            "let reloadPending = false, reloading = false, deferredClassic = null;",
+            "let evidenceNavSeq = 0, evidenceNavOrigin = null;",
+            "let decisionGen = 0, streamMsgGen = 0, lastStreamSeq = 0;",
+            "let fetchedItems, decisionSeenGen, receipts, inFlight, answeredSlots, askDrafts, resolvedLaneAliases;",
+            "let assigned, replaced, pendingResolve, location;",
+            "const isPending = (k) => inFlight.has(k) || UNRESOLVED_PHASES.has(receipts.get(k)?.phase);",
+            "const hasUnresolved = () => inFlight.size > 0"
+            " || [...receipts.values()].some((r) => UNRESOLVED_PHASES.has(r.phase));",
+            "const isEditing = () => hasAskDraft();",
+            "const laneAliasBase = (id) => (id"
+            " ? (laneAliasBaseFromView(view, id) ?? resolvedLaneAliases.get(id) ?? null) : null);",
+            "const resolveUnknownItem = () => new Promise((r) => { pendingResolve = r; });",
+            *(fn(name) for name in fns),
+            "async function runCase({ hash, withDraft, delta, seq, resolveBeforeUpdate }) {",
+            "  view = null; stream = null; streamDrive = null; knownDrives = [];",
+            "  switchSeq = 0; switching = null; refreshing = false; staleAsOf = null; focusId = null;",
+            "  reloadPending = false; reloading = false; deferredClassic = null;",
+            "  evidenceNavSeq = 0; evidenceNavOrigin = null; decisionGen = 0; streamMsgGen = 0; lastStreamSeq = 0;",
+            "  fetchedItems = new Map(); decisionSeenGen = new Map(); receipts = new Map();",
+            "  inFlight = new Set(); answeredSlots = new Map(); askDrafts = new Map();",
+            "  resolvedLaneAliases = new Map(); assigned = []; replaced = []; pendingResolve = null;",
+            "  location = { pathname: '/', hash, assign(u) { assigned.push(u); },"
+            " replace(u) { replaced.push(u); }, reload() {} };",
+            "  route = readRoute(hash);",
+            "  handleStreamMessage(0, { view: v0, history: [], seq: seq0 });",
+            "  const initial = activeDecisionContext()?.item?.id ?? null;",
+            "  if (withDraft) askDrafts.set(decA, 'Check backup window');",
+            "  openEvidenceRoute('#/item/lane-birch');",
+            "  const finishLookup = async () => {",
+            "    pendingResolve({ kind: 'lane', base: '#/lane/lane-birch' });",
+            "    await Promise.resolve();",
+            "    await Promise.resolve();",
+            "  };",
+            "  if (resolveBeforeUpdate) await finishLookup();",
+            "  const pausedBeforeUpdate = deferredClassic?.href ?? null;",
+            "  handleStreamMessage(0, { view: delta, seq });",
+            "  if (!resolveBeforeUpdate) await finishLookup();",
+            "  const ctx = activeDecisionContext();",
+            "  return {",
+            "    initial,",
+            "    pausedBeforeUpdate,",
+            "    active: ctx?.item?.id ?? null,",
+            "    missing: ctx?.missingItem ?? null,",
+            "    assigned,",
+            "    replaced,",
+            "    deferred: deferredClassic?.href ?? null,",
+            "    hash: location.hash,",
+            "    reloading,",
+            "  };",
+            "}",
+            "(async () => {",
+            "  const queueHash = `#/queue?drive=${drive}`;",
+            "  const namedHash = `#/queue/${decA}?drive=${drive}`;",
+            "  const removed = { delta: deltaRemoved, seq: seqRemoved };",
+            "  const stayed = { delta: deltaStay, seq: seqStay };",
+            "  console.log(JSON.stringify({",
+            "    untargetedNoDraft: await runCase({ ...removed, hash: queueHash, withDraft: false }),",
+            "    untargetedDraft: await runCase({ ...removed, hash: queueHash, withDraft: true }),",
+            "    pausedThenRemoved: await runCase({",
+            "      ...removed, hash: queueHash, withDraft: true, resolveBeforeUpdate: true,",
+            "    }),",
+            "    namedQueue: await runCase({ ...removed, hash: namedHash, withDraft: false }),",
+            "    ordinary: await runCase({ ...stayed, hash: queueHash, withDraft: false }),",
+            "  }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    queue_hash = f"#/queue?drive={drive}"
+    named_hash = f"#/queue/{dec_a}?drive={drive}"
+    for key, before in (
+        ("untargetedNoDraft", None),
+        ("untargetedDraft", None),
+        ("pausedThenRemoved", "#/lane/lane-birch"),
+    ):
+        assert got[key] == {
+            "initial": dec_a,
+            "pausedBeforeUpdate": before,
+            "active": dec_b,
+            "missing": None,
+            "assigned": [],
+            "replaced": [],
+            "deferred": None,
+            "hash": queue_hash,
+            "reloading": False,
+        }, (key, got[key])
+    assert got["namedQueue"] == {
+        "initial": dec_a,
+        "pausedBeforeUpdate": None,
+        "active": None,
+        "missing": dec_a,
+        "assigned": [],
+        "replaced": [],
+        "deferred": None,
+        "hash": named_hash,
+        "reloading": False,
+    }, got["namedQueue"]
+    assert got["ordinary"] == {
+        "initial": dec_a,
+        "pausedBeforeUpdate": None,
+        "active": dec_a,
+        "missing": None,
+        "assigned": ["/#/lane/lane-birch"],
+        "replaced": [],
+        "deferred": None,
+        "hash": queue_hash,
+        "reloading": True,
+    }, got["ordinary"]

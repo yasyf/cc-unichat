@@ -229,6 +229,7 @@ let reloadPending = false;
 let reloading = false;
 let deferredClassic = null;
 let evidenceNavSeq = 0;
+let evidenceNavOrigin = null;
 let undoTimer = null;
 let ccPageModulePromise = null;
 let kindsModulePromise = null;
@@ -990,8 +991,13 @@ function applyPendingPreviewRestore(ctx) {
   restorePreviewScroll(ctx);
 }
 
-function cancelDeferredClassic() {
+function invalidateEvidenceNav() {
   evidenceNavSeq += 1;
+  evidenceNavOrigin = null;
+}
+
+function cancelDeferredClassic() {
+  invalidateEvidenceNav();
   const prev = deferredClassic;
   deferredClassic = null;
   if (prev?.returnHash && location.hash !== prev.returnHash) {
@@ -999,10 +1005,17 @@ function cancelDeferredClassic() {
   }
 }
 
-function openClassicRoute(hashHref, replace = false, returnHash = deferredClassic?.returnHash ?? null) {
+function retireRemovedDecisionNav() {
+  if (!evidenceNavOrigin && !deferredClassic?.originId) return;
+  const activeDecId = activeDecisionContext()?.item?.id ?? null;
+  if (evidenceNavOrigin && activeDecId !== evidenceNavOrigin) invalidateEvidenceNav();
+  if (deferredClassic?.originId && activeDecId !== deferredClassic.originId) cancelDeferredClassic();
+}
+
+function openClassicRoute(hashHref, replace = false, returnHash = deferredClassic?.returnHash ?? null, originId = null) {
   if (!hashHref?.startsWith('#/')) return false;
   if (hasUnresolved() || hasAskDraft()) {
-    deferredClassic = { href: hashHref, replace: replace || Boolean(returnHash), returnHash };
+    deferredClassic = { href: hashHref, replace: replace || Boolean(returnHash), returnHash, originId };
     return false;
   }
   if (!replace) savePreviewHandoffState();
@@ -1019,6 +1032,7 @@ function openClassicRoute(hashHref, replace = false, returnHash = deferredClassi
 function openEvidenceRoute(href, trigger = null) {
   if (typeof href !== 'string') return;
   const navSeq = ++evidenceNavSeq;
+  evidenceNavOrigin = null;
   if (!href.startsWith('#/')) {
     try {
       const url = new URL(href);
@@ -1035,23 +1049,26 @@ function openEvidenceRoute(href, trigger = null) {
     return;
   }
   hideCitation(true);
+  const originId = activeDecisionContext()?.item?.id ?? null;
   const parsed = readRoute(href);
   const alias = laneAliasHref(parsed);
   if (alias) {
-    if (!openClassicRoute(alias)) render();
+    if (!openClassicRoute(alias, false, deferredClassic?.returnHash ?? null, originId)) render();
     return;
   }
   if (isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed)) {
-    if (!openClassicRoute(href)) render();
+    if (!openClassicRoute(href, false, deferredClassic?.returnHash ?? null, originId)) render();
     return;
   }
   if (parsed.page === 'item' && parsed.id && !decisionOf(parsed.id) && !changeOf(parsed.id) && !/^(?:dec-|page-|[\w.-]+\/[\w.-]+#\d+)/i.test(parsed.id)) {
     const seqAtStart = switchSeq;
+    evidenceNavOrigin = originId;
     resolveUnknownItem(parsed.id).then((resolved) => {
       if (switchSeq !== seqAtStart || evidenceNavSeq !== navSeq || reloading) return;
+      evidenceNavOrigin = null;
       if (resolved?.kind === 'lane') {
         const target = parsed.params.size ? `${resolved.base}?${parsed.params}` : resolved.base;
-        if (!openClassicRoute(target)) render();
+        if (!openClassicRoute(target, false, deferredClassic?.returnHash ?? null, originId)) render();
       } else if (resolved?.kind === 'citation') {
         toggleCitation(trigger, parsed.id);
       } else {
@@ -1715,7 +1732,7 @@ function wireCcPage(el) {
     if (!id) return;
     e.preventDefault();
     e.stopPropagation();
-    evidenceNavSeq += 1;
+    invalidateEvidenceNav();
     toggleCitation(btn, id);
   }, true);
 }
@@ -2340,6 +2357,7 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
     }
   }
   markStalePages(message.view, isSnapshot);
+  retireRemovedDecisionNav();
   if (maybeReload()) return;
   render();
   for (const id of toRecheck) recheckDecision(id);
@@ -2360,6 +2378,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   prev?.close();
   stopSwitchTimer();
   switchSeq += 1;
+  evidenceNavOrigin = null;
   lastStreamSeq = 0;
   const mySeq = switchSeq;
   fetchedItems.clear();
@@ -2492,7 +2511,7 @@ function mountShell() {
 }
 
 window.addEventListener('hashchange', () => {
-  evidenceNavSeq += 1;
+  invalidateEvidenceNav();
   clearPendingPreviewRestore(pendingPreviewRestore, true);
   closeSwitcher(false);
   hideCitation(true);
@@ -2599,7 +2618,7 @@ document.addEventListener('focusout', (event) => {
 });
 
 function switchDrive(targetDrive) {
-  evidenceNavSeq += 1;
+  invalidateEvidenceNav();
   deferredClassic = null;
   hideCitation(true);
   rememberDrive(targetDrive);
@@ -2640,14 +2659,14 @@ document.addEventListener('click', (event) => {
   const cite = event.target.closest('.cite-link[data-cite-id]');
   if (cite) {
     event.preventDefault();
-    evidenceNavSeq += 1;
+    invalidateEvidenceNav();
     toggleCitation(cite, cite.dataset.citeId);
     return;
   }
   const leadCiteBtn = event.target.closest('[data-lead-cite]');
   if (leadCiteBtn) {
     event.preventDefault();
-    evidenceNavSeq += 1;
+    invalidateEvidenceNav();
     const decId = leadCiteBtn.dataset.decId;
     const citeId = leadCiteBtn.dataset.leadCite;
     const dec = decisionOf(decId);
@@ -2682,7 +2701,7 @@ document.addEventListener('click', (event) => {
     return;
   }
   if (event.target.closest('[data-handoff-new-tab]')) {
-    evidenceNavSeq += 1;
+    invalidateEvidenceNav();
     setTimeout(() => { cancelDeferredClassic(); render(); }, 0);
     return;
   }
