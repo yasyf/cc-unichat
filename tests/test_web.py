@@ -17824,3 +17824,463 @@ async def test_drive_shell_drops_focus_when_answer_or_next_target_changes(
 
     assert got["nextUnchanged"] == {"sameNode": True}
     assert dec3 in got["hashAfterUnchangedNext"]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_withdrawn_view_and_practice_undo_after_external_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    orig_served = web.served
+    reason = "Replaced by nightly rotation"
+    results: dict[str, Any] = {}
+
+    for name, width, height, mobile in (("phone390", 390, 844, True), ("desktop1280", 1280, 720, False)):
+        now = time.time()
+        daemon = Daemon(Log(tmp_path / f"{name}.db"), {}, now=lambda: now)
+        daemon.submit("owner.said", "web/d1", {"text": "Harbor archive"})
+        d1 = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-harbor", "channel": None})
+        daemon.submit("task", d1, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+        daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Keep weekly archive?"}})
+        dec1 = f"dec-{daemon.state.seq}"
+        daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Prune cold snapshots?"}})
+        dec2 = f"dec-{daemon.state.seq}"
+        daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Trim old logs?"}})
+        dec3 = f"dec-{daemon.state.seq}"
+
+        daemon.submit("owner.said", "web/d2", {"text": "Solo inbox"})
+        d2 = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", d2, {"question": "route", "lane": "lane-solo", "channel": None})
+        daemon.submit("task", d2, {"brief": "Single queued call", "needs": {"node": "work"}})
+        daemon.submit("decide", d2, {"doc": QUESTION | {"title": "Rotate nightly key?"}})
+        solo = f"dec-{daemon.state.seq}"
+
+        daemon.submit("owner.said", "web/d3", {"text": "Relay failover"})
+        d3 = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", d3, {"question": "route", "lane": "lane-relay", "channel": None})
+        daemon.submit("task", d3, {"brief": "Standby relay handoff", "needs": {"node": "work"}})
+        daemon.submit("decide", d3, {"doc": QUESTION | {"title": "Switch primary relay?"}})
+        rel1 = f"dec-{daemon.state.seq}"
+        daemon.submit("decide", d3, {"doc": QUESTION | {"title": "Drain standby relay?"}})
+        rel2 = f"dec-{daemon.state.seq}"
+        daemon.submit("decide", d3, {"doc": QUESTION | {"title": "Flush replay buffer?"}})
+        rel3 = f"dec-{daemon.state.seq}"
+
+        def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+            if path == "/test/applet.html":
+                return 200, picture.response(200, b"<!doctype html><p>preview</p>", "text/html")
+            return orig_served(path, token, accept)
+
+        monkeypatch.setattr(web, "served", wrapped_served)
+        channel = web.Web(daemon)
+        acts: list[dict[str, Any]] = []
+        stream_hits = 0
+        orig_act, orig_stream = channel.act, channel.stream
+
+        async def tracked_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+            acts.append(dict(body))
+            return await orig_act(body, allowed)
+
+        async def tracked_stream(*args: Any, **kwargs: Any) -> Any:
+            nonlocal stream_hits
+            stream_hits += 1
+            return await orig_stream(*args, **kwargs)
+
+        monkeypatch.setattr(channel, "act", tracked_act)
+        monkeypatch.setattr(channel, "stream", tracked_stream)
+        server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+        base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        snap_js = """(() => {
+          const practiceBtn = document.querySelector('[data-preview-mode="practice"]');
+          const choices = [...document.querySelectorAll('.preview-choice')];
+          const active = document.activeElement;
+          const card = document.querySelector('.applet-preview') ?? document.querySelector('.ds-card');
+          return {
+            hash: location.hash,
+            state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+            question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+            emptyCard: Boolean(document.querySelector('.ds-empty-card')),
+            navHidden: Boolean(document.querySelector('#ds-nav')?.hidden),
+            navCount: document.querySelector('.ds-nav-count')?.textContent?.trim() ?? '',
+            navHrefs: [...document.querySelectorAll('.ds-nav-list a')].map((a) => a.getAttribute('href') ?? ''),
+            answeredFold: Boolean(document.querySelector('.ds-answered-fold')),
+            metaPos: document.querySelector('.ds-meta-pos')?.textContent?.trim() ?? '',
+            exploreHint: document.querySelector('.ds-explore-hint')?.textContent?.trim() ?? '',
+            pickBtns: document.querySelectorAll('[data-answer]:not([disabled])').length,
+            badge: document.querySelector('.applet-answer-head .applet-badge')?.textContent?.trim() ?? '',
+            note: document.querySelector('.applet-answer-note')?.textContent?.trim() ?? '',
+            receipt: document.querySelector('[data-key^="receipt-"]')?.textContent?.trim() ?? '',
+            practiceDisabled: Boolean(practiceBtn?.disabled),
+            practicePressed: practiceBtn?.getAttribute('aria-pressed') ?? '',
+            practicePicks: document.querySelectorAll('[data-practice-pick]').length,
+            practiceBanner: document.querySelector('.practice-banner')?.textContent?.trim() ?? '',
+            recordedTag: document.querySelector('.recorded-tag')?.textContent?.trim() ?? '',
+            allChoicesDisabled: choices.length > 0 && choices.every((b) => b.disabled),
+            cardText: card?.textContent ?? '',
+            activeAnswer: active?.getAttribute?.('data-answer') ?? '',
+            activePractice: active?.getAttribute?.('data-practice-pick') ?? '',
+            activeTag: active?.tagName ?? '',
+            activeKey: active?.getAttribute?.('data-key') ?? '',
+            activeNavId: active?.closest?.('.ds-nav-list > li[data-key^="nav-"]')?.dataset.key?.slice(4) ?? '',
+            activeOpt: active?.getAttribute?.('data-opt-label') ?? '',
+            activeInCard: Boolean(active && card?.contains(active)),
+          };
+        })()"""
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        cache_key = f"ccu:drive-shell:v1:live:{d1}"
+
+        async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+            target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+
+            async def wait_js(expr: str, label: str, timeout: float = 8.0) -> None:
+                end = time.monotonic() + timeout
+                while time.monotonic() < end:
+                    if await devtools.evaluate(expr, session):
+                        return
+                    await asyncio.sleep(0.02)
+                raise AssertionError(f"timeout:{label}")
+
+            async def open_page(target_url: str) -> None:
+                blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+                await devtools.loaded(blank["loaderId"])
+                loaded = await devtools.call("Page.navigate", {"url": target_url}, session)
+                await devtools.loaded(loaded["loaderId"])
+                await devtools.evaluate("window.__ccuReady()", session)
+
+            async def click(sel: str) -> None:
+                found = await devtools.evaluate(
+                    f"(() => {{ const el = document.querySelector({json.dumps(sel)}); if (!el) return false;"
+                    f" el.scrollIntoView({{ block: 'center', inline: 'center' }}); return true; }})()",
+                    session,
+                )
+                assert found, f"missing:{sel}"
+                await devtools.evaluate(raf2, session)
+                x, y = await devtools.evaluate(
+                    f"(() => {{ const r = document.querySelector({json.dumps(sel)}).getBoundingClientRect();"
+                    f" return [r.left + r.width / 2, r.top + r.height / 2]; }})()",
+                    session,
+                )
+                for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                    at = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+                    await devtools.call("Input.dispatchMouseEvent", at, session)
+                await devtools.evaluate(raf2, session)
+
+            async def press_key(key: str, code: str, vk: int) -> None:
+                for kind in ("keyDown", "keyUp"):
+                    ev = {"type": kind, "key": key, "code": code, "text": key, "windowsVirtualKeyCode": vk}
+                    await devtools.call("Input.dispatchKeyEvent", ev, session)
+                await devtools.evaluate(raf2, session)
+
+            async def tab_to(sel: str, limit: int = 20) -> None:
+                match_js = f"Boolean(document.activeElement?.matches?.({json.dumps(sel)}))"
+                for _ in range(limit):
+                    if await devtools.evaluate(match_js, session):
+                        return
+                    for kind in ("rawKeyDown", "keyUp"):
+                        ev = {
+                            "type": kind,
+                            "key": "Tab",
+                            "code": "Tab",
+                            "windowsVirtualKeyCode": 9,
+                            "nativeVirtualKeyCode": 9,
+                        }
+                        await devtools.call("Input.dispatchKeyEvent", ev, session)
+                    await devtools.evaluate(raf2, session)
+                raise AssertionError(f"tab-missing:{sel}")
+
+            await open_page(url)
+            await wait_js("Boolean(document.querySelector('.ds-opt-select'))", f"{name}-implicit-open")
+            await click('.ds-opt-select[data-opt-label="No"]')
+            implicit_before = await devtools.evaluate(snap_js, session)
+
+            daemon.submit(
+                "say",
+                d1,
+                {
+                    "doc": {"title": reason, "blocks": [{"kind": "text", "text": "No longer needed."}]},
+                    "withdraws": dec1,
+                },
+            )
+            await wait_js(
+                "document.querySelector('.ds-state')?.textContent?.includes('2 waiting on you')", f"{name}-implicit-wd"
+            )
+            await devtools.evaluate(raf2, session)
+            implicit_after = await devtools.evaluate(snap_js, session)
+
+            await press_key("j", "KeyJ", 74)
+            await wait_js(
+                "document.querySelector('.ds-question')?.textContent?.trim() === 'Prune cold snapshots?'",
+                f"{name}-j-two",
+            )
+            await devtools.evaluate(raf2, session)
+            j_two_after = await devtools.evaluate(snap_js, session)
+
+            await open_page(f"{base}?shell=drive&clearCache=1#/queue?drive={d2}&applet=auto")
+            await wait_js("Boolean(document.querySelector('.ds-opt-select'))", f"{name}-solo-open")
+            await tab_to(f'.ds-nav-list li[data-key="nav-{solo}"] a.ds-nav-item')
+            daemon.submit(
+                "say",
+                d2,
+                {
+                    "doc": {"title": reason, "blocks": [{"kind": "text", "text": "No longer needed."}]},
+                    "withdraws": solo,
+                },
+            )
+            await wait_js(
+                "document.querySelector('.ds-state')?.textContent?.includes('Nothing waits on you')", f"{name}-solo-wd"
+            )
+            await devtools.evaluate(raf2, session)
+            solo_after = await devtools.evaluate(snap_js, session)
+
+            focus_url = f"{base}?shell=drive#/queue?drive={d1}&focus={dec2}&applet=/test/applet.html"
+            await open_page(f"{base}?shell=drive&clearCache=1#/queue?drive={d1}&focus={dec2}&applet=/test/applet.html")
+            await wait_js("Boolean(document.querySelector('[data-preview-mode=\"practice\"]'))", f"{name}-focus-open")
+            await click('[data-preview-mode="practice"]')
+            await click(f'[data-practice-pick="{dec2}"][data-value="Yes"]')
+            stale_cache = await devtools.evaluate(f"localStorage.getItem({json.dumps(cache_key)})", session)
+            assert stale_cache, f"{name}-missing-cache"
+            focus_before = await devtools.evaluate(snap_js, session)
+
+            daemon.submit(
+                "say",
+                d1,
+                {
+                    "doc": {"title": reason, "blocks": [{"kind": "text", "text": "No longer needed."}]},
+                    "withdraws": dec2,
+                },
+            )
+            await wait_js(
+                "document.querySelector('.ds-state')?.textContent?.includes('1 waiting on you')", f"{name}-focus-wd"
+            )
+            await devtools.evaluate(raf2, session)
+            await click('[data-preview-mode="practice"]')
+            await press_key("u", "KeyU", 85)
+            focus_after = await devtools.evaluate(snap_js, session)
+
+            await devtools.evaluate(
+                f"localStorage.setItem({json.dumps(cache_key)}, {json.dumps(stale_cache)})", session
+            )
+            streams_before_reload = stream_hits
+            await open_page(focus_url)
+            await wait_js(
+                "!document.querySelector('.ds-state-refresh')"
+                " && document.querySelector('.ds-state')?.textContent?.includes('1 waiting on you')",
+                f"{name}-reload",
+            )
+            await devtools.evaluate(raf2, session)
+            focus_reload = await devtools.evaluate(snap_js, session)
+            reload_streams = stream_hits - streams_before_reload
+
+            await press_key("j", "KeyJ", 74)
+            await wait_js(
+                "document.querySelector('.ds-question')?.textContent?.trim() === 'Trim old logs?'", f"{name}-j-one"
+            )
+            await devtools.evaluate(raf2, session)
+            j_one_after = await devtools.evaluate(snap_js, session)
+
+            await open_page(f"{base}?shell=drive&clearCache=1#/queue?drive={d3}&applet=auto")
+            await wait_js("Boolean(document.querySelector('.ds-opt-select'))", f"{name}-relay-open")
+            await tab_to(f'.ds-nav-list li[data-key="nav-{rel1}"] a.ds-nav-item')
+            daemon.submit(
+                "say",
+                d3,
+                {
+                    "doc": {"title": reason, "blocks": [{"kind": "text", "text": "No longer needed."}]},
+                    "withdraws": rel1,
+                },
+            )
+            await wait_js(
+                "document.querySelector('.ds-state')?.textContent?.includes('2 waiting on you')", f"{name}-relay-wd1"
+            )
+            await devtools.evaluate(raf2, session)
+            relay_focus_moved = await devtools.evaluate(snap_js, session)
+
+            await press_key("j", "KeyJ", 74)
+            await wait_js(
+                "document.querySelector('.ds-question')?.textContent?.trim() === 'Drain standby relay?'",
+                f"{name}-relay-j2",
+            )
+            await devtools.evaluate(raf2, session)
+            relay_j2 = await devtools.evaluate(snap_js, session)
+
+            await tab_to(f'.ds-nav-list li[data-key="nav-{rel3}"] a.ds-nav-item')
+            daemon.submit(
+                "say",
+                d3,
+                {
+                    "doc": {"title": reason, "blocks": [{"kind": "text", "text": "No longer needed."}]},
+                    "withdraws": rel2,
+                },
+            )
+            await wait_js(
+                "document.querySelector('.ds-state')?.textContent?.includes('1 waiting on you')", f"{name}-relay-wd2"
+            )
+            await devtools.evaluate(raf2, session)
+            relay_other_link = await devtools.evaluate(snap_js, session)
+
+            await press_key("j", "KeyJ", 74)
+            await wait_js(
+                "document.querySelector('.ds-question')?.textContent?.trim() === 'Flush replay buffer?'",
+                f"{name}-relay-j1",
+            )
+            await devtools.evaluate(raf2, session)
+            relay_j1 = await devtools.evaluate(snap_js, session)
+
+            await open_page(
+                f"{base}?shell=drive&clearCache=1#/queue/{dec3}?drive={d1}&applet=/test/applet.html&practice=1"
+            )
+            await wait_js(
+                f"Boolean(document.querySelector('[data-practice-pick=\"{dec3}\"]'))", f"{name}-practice-open"
+            )
+            await click(f'[data-practice-pick="{dec3}"][data-value="Yes"]')
+            practice_before = await devtools.evaluate(snap_js, session)
+
+            daemon.submit("decision.answered", dec3, {"answer": "No"})
+            await wait_js(
+                "Boolean(document.querySelector('.recorded-tag'))"
+                " && document.querySelector('.ds-state')?.textContent?.includes('Nothing waits on you')",
+                f"{name}-external-ans",
+            )
+            await devtools.evaluate(raf2, session)
+            undo_open = reduce.undo_until(daemon.state, dec3) is not None
+            practice_external = await devtools.evaluate(snap_js, session)
+
+            await press_key("u", "KeyU", 85)
+            await wait_js("!document.querySelector('.practice-banner')", f"{name}-practice-undo")
+            await press_key("u", "KeyU", 85)
+            practice_after_u = await devtools.evaluate(snap_js, session)
+
+            results[name] = {
+                "dec1": dec1,
+                "dec2": dec2,
+                "dec3": dec3,
+                "solo": solo,
+                "rel1": rel1,
+                "rel2": rel2,
+                "rel3": rel3,
+                "implicit_before": implicit_before,
+                "implicit_after": implicit_after,
+                "j_two_after": j_two_after,
+                "solo_after": solo_after,
+                "focus_before": focus_before,
+                "focus_after": focus_after,
+                "focus_reload": focus_reload,
+                "j_one_after": j_one_after,
+                "relay_focus_moved": relay_focus_moved,
+                "relay_j2": relay_j2,
+                "relay_other_link": relay_other_link,
+                "relay_j1": relay_j1,
+                "reload_streams": reload_streams,
+                "practice_before": practice_before,
+                "practice_external": practice_external,
+                "practice_after_u": practice_after_u,
+                "undo_open": undo_open,
+                "acts": list(acts),
+                "dec3_open": daemon.state[dec3].open,
+                "dec3_answer": pages.answer_label(daemon.state[dec3]),
+            }
+            return json.dumps(results[name]), b""
+
+        monkeypatch.setattr(picture, "drive", drive)
+        try:
+            await picture.capture(
+                f"{base}?shell=drive&clearCache=1#/queue?drive={d1}&applet=auto",
+                tmp_path / f"withdraw-{name}",
+                size=(width, height),
+            )
+        finally:
+            server.close()
+            if channel.timer:
+                channel.timer.cancel()
+            if daemon.timer:
+                daemon.timer.cancel()
+            for task in daemon.running:
+                task.cancel()
+            daemon.log.db.close()
+
+    for name in ("phone390", "desktop1280"):
+        got = results[name]
+        dec1, dec2, dec3 = got["dec1"], got["dec2"], got["dec3"]
+        solo, rel1, rel2, rel3 = got["solo"], got["rel1"], got["rel2"], got["rel3"]
+        assert got["acts"] == [], (name, got["acts"])
+
+        assert got["implicit_before"]["question"] == "Keep weekly archive?"
+        assert got["implicit_before"]["metaPos"] == "Decision 1 of 3"
+        assert got["implicit_before"]["navCount"] == "3" and len(got["implicit_before"]["navHrefs"]) == 3
+
+        imp = got["implicit_after"]
+        assert imp["question"] == "Keep weekly archive?" and imp["emptyCard"] is False
+        assert imp["metaPos"] == "Closed decision" and reason in imp["receipt"]
+        assert imp["exploreHint"] == "Closed · exploring only" and imp["pickBtns"] == 0
+        assert "2 waiting on you" in imp["state"] and imp["navCount"] == "2" and len(imp["navHrefs"]) == 2
+        assert all(dec1 not in href for href in imp["navHrefs"]) and imp["answeredFold"] is False
+        assert imp["activeOpt"] == "No" and imp["activeKey"] != f"receipt-{dec1}"
+
+        assert got["j_two_after"]["question"] == "Prune cold snapshots?"
+        assert got["j_two_after"]["metaPos"] == "Decision 1 of 2"
+        assert dec2 in got["j_two_after"]["hash"]
+
+        solo_snap = got["solo_after"]
+        assert solo_snap["question"] == "Rotate nightly key?" and solo_snap["emptyCard"] is False
+        assert solo_snap["metaPos"] == "Closed decision" and reason in solo_snap["receipt"]
+        assert "Nothing waits on you" in solo_snap["state"] and solo_snap["navHidden"] is True
+        assert solo_snap["navHrefs"] == [] and solo_snap["pickBtns"] == 0 and solo_snap["answeredFold"] is False
+        assert solo_snap["activeKey"] == f"receipt-{solo}" and solo_snap["activeInCard"] is True
+        assert solo_snap["activeTag"] != "BODY"
+
+        assert got["focus_before"]["question"] == "Prune cold snapshots?"
+        assert got["focus_before"]["metaPos"] == "Decision 1 of 2"
+        assert got["focus_before"]["navCount"] == "2" and len(got["focus_before"]["navHrefs"]) == 2
+        assert "Practice pick · Yes" in got["focus_before"]["practiceBanner"]
+        assert got["focus_before"]["practicePicks"] == 2
+        assert got["reload_streams"] >= 1
+
+        for phase in ("focus_after", "focus_reload"):
+            snap = got[phase]
+            assert snap["question"] == "Prune cold snapshots?"
+            assert "1 waiting on you" in snap["state"]
+            assert "refreshing…" not in snap["state"] and "last seen" not in snap["state"]
+            assert snap["navCount"] == "1" and len(snap["navHrefs"]) == 1
+            assert all(dec2 not in href for href in snap["navHrefs"]) and snap["answeredFold"] is False
+            assert snap["metaPos"] == "Closed decision" and snap["badge"] == "Closed decision"
+            assert reason in snap["note"] and reason in snap["receipt"]
+            assert "Answered" not in snap["cardText"]
+            assert snap["practiceDisabled"] is True and snap["practicePressed"] == "false"
+            assert snap["practicePicks"] == 0 and snap["practiceBanner"] == ""
+            assert snap["allChoicesDisabled"] is True
+            assert snap["activeAnswer"] == "" and snap["activePractice"] == ""
+
+        assert got["j_one_after"]["question"] == "Trim old logs?"
+        assert got["j_one_after"]["metaPos"] == "Decision 1 of 1"
+        assert dec3 in got["j_one_after"]["hash"]
+
+        assert got["relay_focus_moved"]["question"] == "Switch primary relay?"
+        assert got["relay_focus_moved"]["activeKey"] == f"receipt-{rel1}"
+        assert got["relay_focus_moved"]["activeInCard"] is True
+        assert got["relay_j2"]["question"] == "Drain standby relay?" and rel2 in got["relay_j2"]["hash"]
+        assert got["relay_other_link"]["question"] == "Drain standby relay?"
+        assert got["relay_other_link"]["activeNavId"] == rel3
+        assert got["relay_j1"]["question"] == "Flush replay buffer?" and rel3 in got["relay_j1"]["hash"]
+
+        assert got["undo_open"] is True
+        assert got["practice_before"]["practicePressed"] == "true"
+        assert "Practice pick · Yes" in got["practice_before"]["practiceBanner"]
+        assert got["practice_external"]["practiceDisabled"] is False
+        assert got["practice_external"]["practicePressed"] == "true"
+        assert "Practice pick · Yes" in got["practice_external"]["practiceBanner"]
+        assert got["practice_external"]["recordedTag"] == "Real recorded answer"
+        assert got["practice_after_u"]["practiceBanner"] == ""
+        assert got["practice_after_u"]["practicePressed"] == "true"
+        assert got["practice_after_u"]["recordedTag"] == "Real recorded answer"
+        assert got["dec3_open"] is False and got["dec3_answer"] == "No"
