@@ -19354,3 +19354,367 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
         assert sg["hasFold"] is False
         assert sg["diffText"] == "Confirm cedar bench delivery window."
         assert sg["overflow"] <= 1
+
+
+@pytest.mark.anyio
+async def test_drive_shell_contextual_lead_evidence_and_wrapped_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/harbor", {"text": "Harbor beacon schedule"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d1, {"brief": "Calibrate harbor sensors", "needs": {"node": "work"}})
+    daemon.submit(
+        "page",
+        d1,
+        {"title": "Harbor telemetry log", "blocks": [{"kind": "text", "text": "Beacon sensors steady."}]},
+    )
+    ref_page = f"page-{daemon.state.seq}"
+
+    opts = {
+        "kind": "options",
+        "options": [
+            {"label": "Keep warm path", "detail": "Reuse warm harbor cache"},
+            {"label": "Keep cold path", "detail": "Rebuild cold harbor cache"},
+            {"label": "Split schedule", "detail": "Alternate warm and cold windows"},
+            {"label": "Delay sweep", "detail": "Wait for low tide window"},
+            {"label": "Manual override", "detail": "Hold beacon pulse until cleared"},
+        ],
+    }
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Compare harbor cache timings",
+                "blocks": [
+                    {
+                        "kind": "text",
+                        "text": (
+                            "## Warm cache\n"
+                            "**4ms**\n"
+                            "Compare [beacon log](https://example.invalid/warm-log)\n"
+                            "Verify {ruling-c1|frost\nthreshold} before opening roof vents."
+                        ),
+                    },
+                    {
+                        "kind": "text",
+                        "text": (
+                            "## Warm cache\n"
+                            "4ms\n"
+                            "Compare **[beacon log](https://example.invalid/warm-log)**\n"
+                            "Compare [beacon log](https://example.invalid/cold-log)"
+                        ),
+                    },
+                    {"kind": "text", "text": "## Cold cache\n4ms\nCold-cache pump note."},
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_headings = f"dec-{daemon.state.seq}"
+
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Compare bare warm lead against cold section",
+                "blocks": [
+                    {"kind": "text", "text": "**4ms**"},
+                    {"kind": "text", "text": "## Cold cache\n4ms"},
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_bare_lead = f"dec-{daemon.state.seq}"
+
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Review authored thermal cache",
+                "blocks": [
+                    {
+                        "kind": "text",
+                        "text": (
+                            "Check {ruling-c1|frost\nthreshold} and "
+                            f"{{{ref_page}|harbor\ntelemetry log}}.\n"
+                            "## Warm cache\n"
+                            "**4ms**"
+                        ),
+                    },
+                    {"kind": "text", "text": "## Cold cache"},
+                    {"kind": "text", "text": "4ms"},
+                    {"kind": "text", "text": "## Links"},
+                    {"kind": "text", "text": "Inspect [sensor report](https://example.invalid/cold-report)"},
+                    {"kind": "text", "text": "Inspect [sensor report](https://example.invalid/warm-report)"},
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_authored = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_authored,
+        {
+            "page": f"page-{dec_authored}",
+            "title": "Review authored thermal cache",
+            "summary": "Authored thermal summary.",
+            "blocks": [
+                {"kind": "text", "text": "## Warm cache"},
+                {"kind": "text", "text": "4ms"},
+                {"kind": "text", "text": "## Links"},
+                {"kind": "text", "text": "Inspect [sensor report](https://example.invalid/warm-report)"},
+            ],
+        },
+    )
+
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-c1",
+                wait=None,
+                words="Frost guard opens louvers above 3 C.",
+                scope="harbor-frost",
+                at=1_700_000_301.0,
+                source="note-c1",
+            ),
+        )
+    )
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_contextual(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        results: dict[str, Any] = {}
+        for width, height, mobile in ((390, 844, True), (1280, 720, False)):
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+
+            async def click_sel(sel: str, label: str) -> None:
+                x, y = await _cdp_hit(devtools, session, f"document.querySelector({json.dumps(sel)})", label)
+                await _cdp_click(devtools, session, x, y)
+
+            async def click_inline(sel: str, label: str) -> None:
+                expr = f"""(async () => {{
+                  const el = document.querySelector({json.dumps(sel)});
+                  if (!el) return null;
+                  const r0 = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                  if (!r0 || r0.width <= 0 || r0.height <= 0) return null;
+                  if (r0.top < 72 || r0.bottom > window.innerHeight - 72) {{
+                    el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                    await {raf2};
+                  }}
+                  const r = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                  if (!r || r.width <= 0 || r.height <= 0) return null;
+                  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                  const hit = document.elementFromPoint(x, y);
+                  if (!hit || !el.contains(hit)) return null;
+                  return [x, y];
+                }})()"""
+                x, y = await _cdp_poll(devtools, session, expr, f"inline-hit:{label}")
+                await _cdp_click(devtools, session, float(x), float(y))
+
+            async def go(dec_id: str) -> None:
+                target_url = f"{base}?shell=drive&clearCache=1&case={dec_id}#/queue/{dec_id}?drive={d1}"
+                nav = await devtools.call("Page.navigate", {"url": target_url}, session)
+                if loader := nav.get("loaderId"):
+                    await devtools.loaded(loader)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f'Boolean(document.querySelector(\'[data-key="card-{dec_id}"]\'))',
+                    f"card-{width}-{dec_id}",
+                )
+                await devtools.evaluate(raf2, session)
+
+            await go(dec_headings)
+            await devtools.evaluate(
+                """(() => {
+                  const inp = document.querySelector('.ds-option-filter');
+                  inp.value = 'low tide';
+                  inp.dispatchEvent(new Event('input', { bubbles: true }));
+                })()""",
+                session,
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                '(document.querySelector(".ds-opt-row.focused .ds-opt-label")?.textContent ?? "") === "Delay sweep"',
+                f"filter-focus-{width}",
+            )
+            await click_sel(".ds-detail-fold > summary", f"open-headings-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"fold-headings-{width}",
+            )
+            await click_inline('.ds-detail-body button.cite-link[data-cite-id="ruling-c1"]', f"cite-c1-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                '(document.querySelector("#cite-popover:not([hidden])")?.textContent ?? "").includes("above 3 C")',
+                f"popover-c1-{width}",
+            )
+            headings = await devtools.evaluate(
+                """(() => {
+                  const cite = document.querySelector('.ds-detail-body button[data-cite-id="ruling-c1"]');
+                  return {
+                    diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                    bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                    citeText: cite?.textContent ?? '',
+                    popoverText: document.querySelector('#cite-popover')?.textContent ?? '',
+                    focusedOpt: document.querySelector('.ds-opt-row.focused .ds-opt-label')?.textContent ?? '',
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                  };
+                })()""",
+                session,
+            )
+
+            await go(dec_bare_lead)
+            await click_sel(".ds-detail-fold > summary", f"open-bare-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"fold-bare-{width}",
+            )
+            bare_lead = await devtools.evaluate(
+                """(() => ({
+                  diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                  bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                  overflow: document.documentElement.scrollWidth - window.innerWidth,
+                }))()""",
+                session,
+            )
+
+            await go(dec_authored)
+            await click_sel(".ds-detail-fold > summary", f"open-authored-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open) && '
+                '(document.querySelector("#ds-cc-page")?.shadowRoot?.textContent ?? "")'
+                '.includes("Authored thermal summary.")',
+                f"authored-rows-{width}",
+            )
+            await click_inline('.ds-diff button[data-lead-cite="ruling-c1"]', f"lead-cite-c1-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(\'.ds-lead-cite[data-lead-cite-id="ruling-c1"]\'))',
+                f"lead-cite-open-{width}",
+            )
+            await devtools.evaluate(raf2, session)
+            authored = await devtools.evaluate(
+                """(() => {
+                  const link = document.querySelector('.ds-diff a.ds-evidence-link');
+                  const leadCite = document.querySelector('.ds-diff button[data-lead-cite="ruling-c1"]');
+                  const root = document.querySelector('#ds-cc-page')?.shadowRoot;
+                  return {
+                    diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                    leadCiteText: leadCite?.textContent ?? '',
+                    leadCiteOpen: Boolean(document.querySelector('.ds-lead-cite[data-lead-cite-id="ruling-c1"]')),
+                    leadLinkText: link?.textContent ?? '',
+                    leadLinkHref: link?.getAttribute('href') ?? '',
+                    bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                    shadowText: root?.textContent ?? '',
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                  };
+                })()""",
+                session,
+            )
+
+            results[str(width)] = {"headings": headings, "bareLead": bare_lead, "authored": authored}
+            await devtools.call("Target.closeTarget", {"targetId": tab})
+
+        return json.dumps(results), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_contextual)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_headings}?drive={d1}",
+            tmp_path / "contextual-lead",
+            size=(1280, 720),
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for width in ("390", "1280"):
+        w = got[width]
+
+        hd = w["headings"]
+        assert hd["diffText"] == "Warm cache"
+        assert hd["bodyText"].count("4ms") == 2
+        assert hd["bodyText"].count("Compare beacon log") == 2
+        assert hd["bodyText"].count("Verify frost threshold before opening roof vents.") == 1
+        assert hd["bodyText"].count("Cold cache") == 1
+        assert hd["bodyText"].count("Cold-cache pump note.") == 1
+        assert "{" not in hd["bodyText"] and "}" not in hd["bodyText"]
+        assert hd["citeText"] == "frost threshold"
+        assert "above 3 C" in hd["popoverText"]
+        assert hd["focusedOpt"] == "Delay sweep"
+        assert hd["overflow"] <= 1
+
+        bl = w["bareLead"]
+        assert bl["diffText"] == "4ms"
+        assert bl["bodyText"].count("Cold cache") == 1
+        assert bl["bodyText"].count("4ms") == 1
+        assert bl["overflow"] <= 1
+
+        au = w["authored"]
+        assert au["diffText"] == "Check frost threshold and harbor telemetry log."
+        assert "{" not in au["diffText"] and "}" not in au["diffText"]
+        assert au["leadCiteText"] == "frost threshold"
+        assert au["leadCiteOpen"] is True
+        assert au["leadLinkText"] == "harbor telemetry log"
+        assert ref_page in au["leadLinkHref"]
+        assert au["bodyText"].count("Cold cache") == 1
+        assert au["bodyText"].count("4ms") == 1
+        assert "Warm cache" not in au["bodyText"]
+        assert au["bodyText"].count("Links") == 1
+        assert au["bodyText"].count("Inspect sensor report") == 1
+        assert au["shadowText"].count("Authored thermal summary.") == 1
+        assert au["shadowText"].count("Warm cache") == 1
+        assert au["shadowText"].count("4ms") == 1
+        assert au["shadowText"].count("Inspect sensor report") == 1
+        assert au["overflow"] <= 1
