@@ -932,6 +932,10 @@
         {
           "kind": "text",
           "text": "Replay tests ran 500 simulated app terminations mid-batch. The local journal file recovered every committed record in sequence order with 1.4 ms median write overhead."
+        },
+        {
+          "kind": "text",
+          "text": "Evidence: [WAL crash-recovery benchmark](#/item/task-5019) · [Replay verification run](#/item/run-5019) · [Harbor sync ask](#/item/ask-501) · [Payload compression decision](#/item/dec-5008)."
         }
       ],
       "rows": {}
@@ -948,6 +952,66 @@
         }
       ],
       "rows": {}
+    },
+    "task-5019": {
+      "kind": "task",
+      "id": "task-5019",
+      "ask": "ask-501",
+      "lane": "lane-harbor",
+      "rank": 1,
+      "open": true,
+      "outcome": null,
+      "role": "implement",
+      "title": "WAL crash-recovery benchmark",
+      "brief": "Run 500 forced app-termination replay trials against the local journal file and staging table prototypes and compare write overhead and duplicate counts.",
+      "runs": ["run-5019"],
+      "status": "working",
+      "reason": null,
+      "progress": "Running checksum replay checks",
+      "attempts": []
+    },
+    "run-5019": {
+      "kind": "run",
+      "id": "run-5019",
+      "role": "implement",
+      "about": "task-5019",
+      "host": "local",
+      "outcome": null,
+      "dollars": 24.5,
+      "started": 1797458000,
+      "finished": null,
+      "produced": [],
+      "model": "sonnet",
+      "lane": "lane-harbor",
+      "label": "Implementer",
+      "progress": "Running checksum replay checks",
+      "summary": "Offline replay verification",
+      "result": "Completed 500 forced kill replays with 0 lost batches, 0 duplicate rows, and 1.4 ms median append latency on the local journal file.",
+      "live": true,
+      "status": "working",
+      "ask": "ask-501",
+      "for_title": "Harbor sync"
+    },
+    "ask-501": {
+      "kind": "ask",
+      "id": "ask-501",
+      "lane": "lane-harbor",
+      "about": null,
+      "words": "Keep mobile and regional sync reliable across offline gaps and archive bucket moves.",
+      "deliverable": "Offline-resilient sync with safe archive bucket migration.",
+      "open": true,
+      "progress": "Verifying WAL replay checksums",
+      "pages": [],
+      "has_work": true,
+      "his": true,
+      "title": "Harbor sync",
+      "status": "waiting on you",
+      "reason": null,
+      "posts": [],
+      "on": ["dec-5011", "dec-5012", "dec-5013"],
+      "tasks": ["task-5019"],
+      "changes": [],
+      "decisions": ["dec-5011", "dec-5012", "dec-5013", "dec-5008"]
     }
   }
 }

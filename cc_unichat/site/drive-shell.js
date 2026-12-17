@@ -52,11 +52,16 @@ function withDrive(href, drive) {
   return `#${path}?${params}`;
 }
 
-function readRoute() {
-  const [path, query = ''] = (location.hash.slice(1) || '/queue').split('?');
+function parseRoute(hashStr) {
+  const raw = String(hashStr || '').replace(/^#/, '') || '/queue';
+  const [path, query = ''] = raw.split('?');
   const [, page = 'queue', ...rest] = path.split('/');
-  return { page, id: decodeURIComponent(rest.join('/')), params: new URLSearchParams(query) };
+  let id = rest.join('/');
+  try { id = decodeURIComponent(id); } catch {}
+  return { page, id, params: new URLSearchParams(query) };
 }
+
+const readRoute = () => parseRoute(location.hash);
 
 function normalizeShellUrl() {
   const search = new URLSearchParams(location.search);
@@ -75,9 +80,12 @@ normalizeShellUrl();
 const searchParams = new URLSearchParams(location.search);
 const fixtureName = searchParams.get('fixture');
 const isFixture = Boolean(fixtureName);
+const isFixtureItemMode = document.documentElement.dataset.shell === 'fixture-item';
 const configuredDelay = searchParams.has('delay') ? Math.max(0, Number(searchParams.get('delay')) || 0) : null;
 const configuredInitialDelay = searchParams.has('initialDelay') ? Math.max(0, Number(searchParams.get('initialDelay')) || 0) : 0;
 const slackRaceTarget = searchParams.get('slackRace') || '';
+const staleFetchTarget = searchParams.get('staleFetch') || '';
+const shouldStaleFetch = (id) => staleFetchTarget === 'all' || staleFetchTarget === '1' || staleFetchTarget === id;
 const CACHE_PREFIX = `ccu:drive-shell:v1:${isFixture ? `fixture:${fixtureName}` : 'live'}:`;
 const DRIVE_KEY = isFixture ? `ccu:drive-shell:last:${fixtureName}` : 'ccu:drive';
 
@@ -212,9 +220,16 @@ let undoTimer = null;
 let ccPageModulePromise = null;
 let kindsModulePromise = null;
 let visualsModulePromise = null;
+let ccPageUnavailable = false;
+let fixtureItemReady = false;
+let nextFetchToken = 0;
+let decisionGen = 0;
+let snapshotGen = 0;
 
 const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const fetchedItems = new Map();
+const fetchToken = new Map();
+const decisionSeenGen = new Map();
 const receipts = new Map();
 const answeredSlots = new Map();
 const decisionUi = new Map();
@@ -353,6 +368,8 @@ function activeDecisionContext() {
       focusId = decId;
       return { item: { id: decId, kind: 'change', title: ch.title, change: ch.id, options: app?.options ?? ['Merge', 'Hold'] }, index: -1, total: list.length, fromQueue: false };
     }
+    if (isUnsupportedItemId(route.id)) return { unsupportedItem: route.id };
+    if (fetchedItems.get(route.id) === false) return { missingItem: route.id };
     return { loadingItem: route.id };
   }
   if (route.page === 'page' && route.id?.startsWith('page-dec-')) {
@@ -367,6 +384,7 @@ function activeDecisionContext() {
       focusId = dec.id;
       return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false, expandPage: true };
     }
+    if (fetchedItems.get(did) === false) return { missingItem: did };
     return { loadingItem: did };
   }
   const requested = route.page === 'queue' ? (route.id || route.params.get('focus')) : route.params.get('focus');
@@ -387,6 +405,78 @@ function decisionHref(id) {
 function itemDecisionHref(id) {
   const drive = view?.drive ?? streamDrive ?? '';
   return withDrive(`#/item/${encodeURIComponent(id)}`, drive);
+}
+
+const UNSUPPORTED_ITEM_ID = /^(?:task|run|ask|ruling|rec)-/i;
+
+function safeHref(target) {
+  const href = view?.links?.[target] ?? target;
+  if (typeof href !== 'string') return null;
+  if (href.startsWith('#/')) return href;
+  try {
+    const url = new URL(href);
+    if (url.protocol === 'https:' && !/(^|\.)slack\.com$/i.test(url.hostname)) return url.href;
+  } catch {}
+  return null;
+}
+
+function isUnsupportedItemId(id) {
+  if (!id) return false;
+  if (view?.decisions?.[id] || view?.changes?.[id] || view?.queue?.some((q) => q.id === id || q.change === id)) return false;
+  const fetched = fetchedItems.get(id);
+  if (fetched && typeof fetched === 'object') return fetched.kind !== 'decision' && fetched.kind !== 'change';
+  if (UNSUPPORTED_ITEM_ID.test(id) || id.startsWith('page-')) return true;
+  return Boolean(view && (view.asks?.[id] || view.tasks?.[id] || view.runs?.some((r) => r.id === id) || view.citations?.[id] || view.pages?.[id]));
+}
+
+function isUnsupportedRoute(r) {
+  if (!r) return false;
+  if (r.page === 'queue') return false;
+  if (r.page === 'page') return !r.id?.startsWith('page-dec-');
+  if (r.page === 'item') return Boolean(r.id) && isUnsupportedItemId(r.id);
+  return true;
+}
+
+function classicViewUrl(hashHref) {
+  const url = new URL(location.href);
+  url.searchParams.delete('shell');
+  url.searchParams.delete('clearCache');
+  const raw = String(hashHref || '#/queue').replace(/^#/, '');
+  const [path, query = ''] = raw.split('?');
+  const params = new URLSearchParams(query);
+  params.delete('shell');
+  const drive = params.get('drive') ?? view?.drive ?? streamDrive ?? route.params.get('drive');
+  if (drive != null && !params.has('drive')) params.set('drive', drive);
+  url.hash = `#${path.startsWith('/') ? path : `/${path}`}${params.size ? `?${params}` : ''}`;
+  return url.href;
+}
+
+function driveShellUrl(hashHref) {
+  const url = new URL(location.href);
+  url.searchParams.set('shell', 'drive');
+  url.searchParams.delete('clearCache');
+  url.hash = hashHref.startsWith('#') ? hashHref : `#${hashHref}`;
+  return url.href;
+}
+
+function openClassicRoute(hashHref, replace = false) {
+  const target = classicViewUrl(hashHref);
+  if (replace) location.replace(target);
+  else location.assign(target);
+}
+
+function openEvidenceRoute(target) {
+  const href = safeHref(target);
+  if (!href) return;
+  if (!href.startsWith('#/')) {
+    window.open(href, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  if (isUnsupportedRoute(parseRoute(href))) {
+    openClassicRoute(href, false);
+    return;
+  }
+  location.hash = href;
 }
 
 function renderHeader() {
@@ -556,11 +646,50 @@ function receiptHtml(decId, decision) {
   return `<div class="ds-receipt" data-key="receipt-${esc(decId)}" role="status"></div>`;
 }
 
+function renderEvidenceLink(rawHref, label) {
+  const safe = safeHref(rawHref);
+  if (!safe) return esc(label);
+  if (!safe.startsWith('#/')) {
+    return `<a class="ds-evidence-link" href="${esc(safe)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`;
+  }
+  const href = isUnsupportedRoute(parseRoute(safe)) ? classicViewUrl(safe) : (isFixtureItemMode ? driveShellUrl(safe) : safe);
+  return `<a class="ds-evidence-link" href="${esc(href)}">${esc(label)}</a>`;
+}
+
+function renderInline(text) {
+  const tokens = [];
+  const hold = (html) => { tokens.push(html); return `\u0000${tokens.length - 1}\u0000`; };
+  const marked = String(text ?? '').replace(
+    /`([^`\n]+)`|\{([^{}|\s]+)\|([^{}]+)\}|\[([^\]]+)\]\(([^\s)]+)\)/g,
+    (_, code, target, words, label, href) => {
+      if (code != null) return hold(`<code>${esc(code)}</code>`);
+      if (target != null) {
+        const raw = target.startsWith('https://') || target.startsWith('#/') ? target : `#/item/${encodeURIComponent(target)}`;
+        return hold(renderEvidenceLink(view?.links?.[target] ?? raw, words));
+      }
+      return hold(renderEvidenceLink(href, label));
+    },
+  );
+  return esc(marked)
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/__([^_]+)__/g, '<strong>$1</strong>')
+    .replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[Number(n)] ?? '');
+}
+
 function renderFallbackBlocks(blocks) {
   return (blocks ?? []).map((b) => {
-    if (b.kind === 'text' && b.text) return `<p>${esc(plainLabel(b.text))}</p>`;
+    if (b.kind === 'text' && b.text) {
+      return String(b.text)
+        .split(/\r?\n\r?\n+/)
+        .filter((p) => p.trim())
+        .map((p) => `<p>${renderInline(p.trim()).replace(/\r?\n/g, '<br>')}</p>`)
+        .join('');
+    }
     if (b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)) {
-      return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(plainLabel(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+      return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => {
+        const cells = Array.isArray(r) ? r : (r?.cells ?? []);
+        return `<tr>${cells.map((cell) => `<td>${renderInline(typeof cell === 'object' ? cell?.text : cell)}</td>`).join('')}</tr>`;
+      }).join('')}</tbody></table></div>`;
     }
     if (b.kind === 'visual' && b.caption) return `<p class="muted">${esc(b.caption)}</p>`;
     return '';
@@ -717,7 +846,7 @@ function renderDecisionCard(ctx) {
   }
   const hasDetails = Boolean(meta.extraBlocks.length || decPage?.summary || decPage?.blocks?.length);
   const detailsHtml = hasDetails
-    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${!isFixture && decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}</div></details></section>`
+    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${!isFixture && !ccPageUnavailable && decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}</div></details></section>`
     : '';
 
   const relatedQuestions = Object.values(view?.asks ?? {}).filter((a) => a && a.about === item.id);
@@ -810,7 +939,10 @@ async function syncLiveCcPage() {
     };
     el.doc = { title: cleanLabel(page.title, 'Decision'), ...(page.summary ? { summary: page.summary } : {}), blocks };
     el.updateRows(page.rows);
-  } catch {}
+  } catch {
+    ccPageUnavailable = true;
+    if (view) render();
+  }
 }
 
 function renderKeysDialog() {
@@ -843,7 +975,18 @@ function render() {
     return;
   }
   const ctx = activeDecisionContext();
+  if (ctx?.unsupportedItem) {
+    openClassicRoute(location.hash, true);
+    return;
+  }
   renderNav(ctx);
+  if (ctx?.missingItem) {
+    const backHref = withDrive('#/queue', view.drive ?? streamDrive ?? '');
+    main.innerHTML = `<section class="ds-empty-card"><h1 class="ds-empty-title">Decision not available</h1><p class="ds-empty-note">This decision is no longer in the live view.</p><div class="ds-empty-actions"><a class="ds-pick-btn" href="${esc(backHref)}">Back to ${esc(driveLabel(view.drive))}</a></div></section>`;
+    markPaint('namedFeedbackMs');
+    markPaint('usableRowsMs');
+    return;
+  }
   if (ctx?.loadingItem) {
     if (fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null) {
       fetchItem(ctx.loadingItem);
@@ -993,12 +1136,32 @@ function openFixtureStream(drive, about, onMessage, delayMs) {
 }
 
 const fixtureListeners = new Set();
+const pendingStaleFetches = new Map();
+
+function findFixtureSubject(id) {
+  for (const [driveId, snap] of Object.entries(fixtureRuntime.snapshots ?? {})) {
+    const v = snap.view;
+    if (v?.decisions?.[id]) return { kind: 'decision', driveId, data: v.decisions[id], snap };
+    if (v?.tasks?.[id]) return { kind: 'task', driveId, data: v.tasks[id], snap };
+    const run = (v?.runs ?? []).find((r) => r.id === id);
+    if (run) return { kind: 'run', driveId, data: run, snap };
+    if (v?.asks?.[id]) return { kind: 'ask', driveId, data: v.asks[id], snap };
+    if (v?.pages?.[id]) return { kind: 'page', driveId, data: v.pages[id], snap };
+  }
+  return null;
+}
 
 async function fixtureFetchItem(id) {
+  if (pendingStaleFetches.has(id)) {
+    const entry = pendingStaleFetches.get(id);
+    pendingStaleFetches.delete(id);
+    await new Promise((r) => setTimeout(r, entry.delayMs));
+    return structuredClone(entry.row);
+  }
   const data = await loadFixtureData();
   if (data.items[id]) return structuredClone(data.items[id]);
-  const found = findFixtureDecision(id);
-  if (found) return { kind: 'decision', ...structuredClone(found.dec) };
+  const found = findFixtureSubject(id);
+  if (found) return { kind: found.kind, ...structuredClone(found.data) };
   return null;
 }
 
@@ -1013,6 +1176,9 @@ async function fixtureAct(body) {
     const nowSec = Math.floor(Date.now() / 1000);
     const shouldRace = slackRaceTarget === 'all' || slackRaceTarget === '1' || slackRaceTarget === id;
     if (dec.open) {
+      if (shouldStaleFetch(id)) {
+        pendingStaleFetches.set(id, { row: { kind: 'decision', ...structuredClone(dec) }, delayMs: 550 });
+      }
       let winner = body.value;
       if (shouldRace) {
         winner = (dec.options ?? []).find((o) => o !== body.value) ?? body.value;
@@ -1042,6 +1208,9 @@ async function fixtureAct(body) {
     const found = findFixtureDecision(id);
     if (!found) return { status: 404, json: { error: 'Decision not found.' } };
     const { snap, dec } = found;
+    if (shouldStaleFetch(id)) {
+      pendingStaleFetches.set(id, { row: { kind: 'decision', ...structuredClone(dec) }, delayMs: 550 });
+    }
     dec.open = true;
     dec.answer = null;
     dec.answered_at = null;
@@ -1085,7 +1254,10 @@ async function fixtureAct(body) {
 async function fetchItem(id, force = false) {
   if (!id || (!force && fetchedItems.has(id))) return null;
   const seqAtStart = switchSeq;
-  fetchedItems.set(id, null);
+  const token = ++nextFetchToken;
+  fetchToken.set(id, token);
+  const genAtStart = Math.max(snapshotGen, decisionSeenGen.get(id) ?? 0);
+  if (!fetchedItems.has(id)) fetchedItems.set(id, null);
   try {
     let row = null;
     if (isFixture) {
@@ -1096,24 +1268,42 @@ async function fetchItem(id, force = false) {
       });
       if (res.ok) row = await res.json();
     }
-    if (switchSeq !== seqAtStart) return null;
+    if (switchSeq !== seqAtStart || fetchToken.get(id) !== token) return null;
+    const targetId = row?.id || id;
+    const latestGen = Math.max(snapshotGen, decisionSeenGen.get(id) ?? 0, decisionSeenGen.get(targetId) ?? 0);
+    if (row?.kind === 'decision' && latestGen > genAtStart) {
+      if (fetchedItems.get(id) === null) fetchedItems.delete(id);
+      return null;
+    }
     if (!row) {
+      if (latestGen > genAtStart) {
+        if (fetchedItems.get(id) === null) fetchedItems.delete(id);
+        return null;
+      }
       fetchedItems.set(id, false);
     } else {
       fetchedItems.set(id, row);
+      if (row.id && row.id !== id) fetchedItems.set(row.id, row);
       if (row.kind === 'decision') {
-        if (view?.decisions && id in view.decisions) {
-          view.decisions[id] = { ...view.decisions[id], ...row };
-          if (!row.open && view.queue) view.queue = view.queue.filter((q) => q.id !== id);
+        if (view?.decisions && targetId in view.decisions) {
+          view.decisions[targetId] = { ...view.decisions[targetId], ...row };
+          if (!row.open && view.queue) view.queue = view.queue.filter((q) => q.id !== targetId);
+          writeCachedDrive(view.drive, view);
         }
-        reconcileDecisionReceipt(id, row);
-        if (view) writeCachedDrive(view.drive, view);
+        reconcileDecisionReceipt(targetId, row);
       }
     }
     if (view) render();
     return row;
   } catch {
-    if (switchSeq === seqAtStart) fetchedItems.set(id, false);
+    if (switchSeq === seqAtStart && fetchToken.get(id) === token) {
+      if (Math.max(snapshotGen, decisionSeenGen.get(id) ?? 0) > genAtStart) {
+        if (fetchedItems.get(id) === null) fetchedItems.delete(id);
+      } else {
+        fetchedItems.set(id, false);
+        if (view) render();
+      }
+    }
     return null;
   }
 }
@@ -1291,6 +1481,17 @@ function handleStreamMessage(sourceSeq, message, metric) {
   if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
   const isSnapshot = 'history' in message;
   const next = applyView(isSnapshot ? null : view, message.view);
+  if (isSnapshot) {
+    snapshotGen = ++decisionGen;
+    for (const [fid, fval] of fetchedItems) {
+      if (fval?.kind === 'decision') fetchedItems.delete(fid);
+    }
+  } else if (message.view?.decisions) {
+    for (const did of Object.keys(message.view.decisions)) {
+      decisionSeenGen.set(did, ++decisionGen);
+      if (fetchedItems.get(did)?.kind === 'decision') fetchedItems.delete(did);
+    }
+  }
   stopSwitchTimer();
   switching = null;
   refreshing = false;
@@ -1450,8 +1651,17 @@ function mountShell() {
 }
 
 window.addEventListener('hashchange', () => {
+  if (isFixtureItemMode) {
+    route = readRoute();
+    renderFixtureItem();
+    return;
+  }
   closeSwitcher(false);
   route = readRoute();
+  if (isUnsupportedRoute(route)) {
+    openClassicRoute(location.hash, true);
+    return;
+  }
   if (route.params.has('drive')) {
     const nextDrive = route.params.get('drive');
     if (nextDrive !== streamDrive) {
@@ -1464,6 +1674,10 @@ window.addEventListener('hashchange', () => {
     syncDriveHash(streamDrive);
   }
   render();
+});
+
+document.addEventListener('cc-open', (event) => {
+  if (!isFixtureItemMode) openEvidenceRoute(event.detail?.route);
 });
 
 document.addEventListener('click', (event) => {
@@ -1619,6 +1833,7 @@ document.addEventListener('submit', async (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (isFixtureItemMode) return;
   const origin = event.composedPath?.()[0] ?? event.target;
   const inSwitcher = origin instanceof Element && origin.closest('.ds-switcher');
   if (inSwitcher && $('.ds-switcher')?.open) {
@@ -1720,12 +1935,93 @@ for (const dialog of document.querySelectorAll('dialog')) {
   });
 }
 
+async function renderFixtureItem() {
+  if (route.page === 'queue') {
+    location.replace(driveShellUrl(location.hash));
+    return;
+  }
+  const data = await loadFixtureData();
+  const id = route.id;
+  const found = findFixtureSubject(id);
+  const item = data.items[id] ? structuredClone(data.items[id]) : (found ? { kind: found.kind, ...structuredClone(found.data) } : null);
+  if (item && (item.kind === 'decision' || item.kind === 'change')) {
+    location.replace(driveShellUrl(location.hash));
+    return;
+  }
+  const driveId = route.params.get('drive') ?? found?.driveId ?? item?.ask ?? data.defaultDrive ?? '';
+  const snap = data.snapshots[driveId] ?? found?.snap ?? data.snapshots[data.defaultDrive];
+  const driveTitle = cleanLabel(snap?.view?.drive_title, 'Drive');
+  const backUrl = driveShellUrl(withDrive('#/queue', driveId));
+
+  $('#ds-header').innerHTML = `<div class="ds-header-inner">
+    <div class="ds-header-left"><a class="ds-secondary-btn" href="${esc(backUrl)}">← Back to ${esc(driveTitle)}</a></div>
+    <div class="ds-header-right"><p class="ds-state" role="status"><span class="ds-state-refresh">Item view</span></p></div>
+  </div>`;
+
+  const main = $('#main');
+  if (!item) {
+    document.title = 'Item unavailable';
+    main.innerHTML = `<section class="ds-empty-card"><h1 class="ds-empty-title">This item is no longer in the live view.</h1><div class="ds-empty-actions"><a class="ds-pick-btn" href="${esc(backUrl)}">Back to ${esc(driveTitle)}</a></div></section>`;
+    fixtureItemReady = true;
+    return;
+  }
+
+  const kindLabel = { task: 'Task', run: 'Run', ask: 'Ask', page: 'Page', decision: 'Decision', change: 'Pull request' }[item.kind] ?? 'Item';
+  const title = cleanLabel(item.title || item.summary || item.deliverable || item.words, kindLabel);
+  document.title = title;
+
+  const relatedRow = (relId, fallbackKind) => {
+    const rel = data.items[relId] ?? findFixtureSubject(relId)?.data;
+    const relKind = rel?.kind ?? findFixtureSubject(relId)?.kind ?? fallbackKind;
+    if (!rel) return '';
+    const relLabel = cleanLabel(rel.title || rel.summary || rel.deliverable, fallbackKind);
+    const kindText = { task: 'Task', run: 'Run', ask: 'Ask', decision: 'Decision', page: 'Page' }[relKind] ?? fallbackKind;
+    const href = relKind === 'decision'
+      ? driveShellUrl(withDrive(`#/queue/${encodeURIComponent(relId)}`, driveId))
+      : withDrive(`#/item/${encodeURIComponent(relId)}`, driveId);
+    return `<a class="ds-related-link" href="${esc(href)}"><span>${esc(relLabel)}</span><span class="ds-related-kind">${esc(kindText)} ↗</span></a>`;
+  };
+
+  let bodyHtml = '';
+  if (item.kind === 'task') {
+    const runsHtml = (item.runs ?? []).map((rid) => relatedRow(rid, 'Run')).filter(Boolean).join('');
+    const askHtml = item.ask ? relatedRow(item.ask, 'Ask') : '';
+    bodyHtml = `<div class="ds-item-meta">${item.status ? `<span class="ds-item-status">${esc(item.status)}</span>` : ''}${item.role ? `<span>${esc(item.role)}</span>` : ''}${item.progress ? `<span>${esc(item.progress)}</span>` : ''}</div>
+      ${item.brief ? `<details class="ds-detail-fold" open><summary>Full brief</summary><div class="ds-detail-body"><p>${esc(item.brief)}</p></div></details>` : ''}
+      ${runsHtml ? `<section class="ds-related-section"><span class="eyebrow">Runs</span><div class="ds-related-list">${runsHtml}</div></section>` : ''}
+      ${askHtml ? `<section class="ds-related-section"><span class="eyebrow">The original ask</span><div class="ds-related-list">${askHtml}</div></section>` : ''}`;
+  } else if (item.kind === 'run') {
+    const linksHtml = [item.about ? relatedRow(item.about, 'Task') : '', item.ask && item.ask !== item.about ? relatedRow(item.ask, 'Ask') : ''].filter(Boolean).join('');
+    bodyHtml = `<div class="ds-item-meta">${item.status ? `<span class="ds-item-status">${esc(item.status)}</span>` : ''}${item.label ? `<span>${esc(item.label)}</span>` : ''}${item.model ? `<span>${esc(item.model)}</span>` : ''}${item.dollars ? `<span>${esc(money(item.dollars))}</span>` : ''}</div>
+      ${item.progress ? `<p class="ds-diff">${esc(item.progress)}</p>` : ''}
+      ${item.result ? `<details class="ds-detail-fold" open><summary>Run summary</summary><div class="ds-detail-body"><p>${esc(item.result)}</p></div></details>` : ''}
+      ${linksHtml ? `<section class="ds-related-section"><span class="eyebrow">Related</span><div class="ds-related-list">${linksHtml}</div></section>` : ''}`;
+  } else if (item.kind === 'ask') {
+    const decsHtml = (item.on ?? []).map((did) => relatedRow(did, 'Decision')).filter(Boolean).join('');
+    const tasksHtml = (item.tasks ?? []).map((tid) => relatedRow(tid, 'Task')).filter(Boolean).join('');
+    bodyHtml = `<div class="ds-item-meta">${item.status ? `<span class="ds-item-status">${esc(item.status)}</span>` : ''}${item.progress ? `<span>${esc(item.progress)}</span>` : ''}</div>
+      ${item.deliverable ? `<p class="ds-diff">${esc(item.deliverable)}</p>` : ''}
+      ${item.words ? `<details class="ds-detail-fold"><summary>Original ask</summary><div class="ds-detail-body"><p>${esc(item.words)}</p></div></details>` : ''}
+      ${decsHtml ? `<section class="ds-related-section"><span class="eyebrow">Waiting on you</span><div class="ds-related-list">${decsHtml}</div></section>` : ''}
+      ${tasksHtml ? `<section class="ds-related-section"><span class="eyebrow">Tasks</span><div class="ds-related-list">${tasksHtml}</div></section>` : ''}`;
+  } else if (item.kind === 'page') {
+    bodyHtml = `${item.summary ? `<p class="ds-diff">${esc(plainLabel(item.summary))}</p>` : ''}<div class="ds-detail-body">${renderFallbackBlocks(item.blocks)}</div>`;
+  }
+
+  main.innerHTML = `<article class="ds-card item-page" data-key="item-${esc(id)}">
+    <div class="ds-meta"><span class="eyebrow">${esc(kindLabel)}</span></div>
+    <h1 class="ds-question">${esc(title)}</h1>
+    ${bodyHtml}
+  </article>`;
+  fixtureItemReady = true;
+}
+
 window.__ccuReady = async () => {
   const raf = () => new Promise((r) => requestAnimationFrame(r));
   const end = performance.now() + 8000;
   for (;;) {
     await raf();
-    if ((view || switching) && document.fonts.status === 'loaded') {
+    if ((isFixtureItemMode ? fixtureItemReady : (view || switching)) && document.fonts.status === 'loaded') {
       await raf();
       break;
     }
@@ -1735,9 +2031,18 @@ window.__ccuReady = async () => {
   e.dataset.drawn = `${e.scrollWidth}x${e.scrollHeight}`;
 };
 
-mountShell();
-if (!location.hash || location.hash === '#main') {
-  history.replaceState(null, '', '#/queue');
-  route = readRoute();
+if (isFixtureItemMode) {
+  mountShell();
+  $('#ds-nav').hidden = true;
+  $('#ds-body').classList.add('ds-body-single');
+  renderFixtureItem();
+} else if (isUnsupportedRoute(route)) {
+  openClassicRoute(location.hash, true);
+} else {
+  mountShell();
+  if (!location.hash || location.hash === '#main') {
+    history.replaceState(null, '', '#/queue');
+    route = readRoute();
+  }
+  connectStream();
 }
-connectStream();

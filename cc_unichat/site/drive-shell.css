@@ -1,10 +1,12 @@
-html[data-shell="drive"] body {
+html[data-shell="drive"] body,
+html[data-shell="fixture-item"] body {
   background: var(--bg);
   color: var(--ink);
   overflow-x: clip;
 }
 
-html[data-shell="drive"] .app-shell {
+html[data-shell="drive"] .app-shell,
+html[data-shell="fixture-item"] .app-shell {
   display: none;
 }
 
@@ -783,6 +785,71 @@ html[data-shell="drive"] .app-shell {
   font-size: 13px;
   line-height: 1.55;
   color: #424e46;
+}
+
+.ds-evidence-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.ds-evidence-link:hover {
+  text-decoration-thickness: 2px;
+}
+
+.ds-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.ds-item-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: #edf3ee;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ds-related-section {
+  display: grid;
+  gap: 8px;
+}
+
+.ds-related-list {
+  display: grid;
+  gap: 8px;
+}
+
+.ds-related-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--ink);
+  text-decoration: none;
+  font-size: 13.5px;
+}
+
+.ds-related-link:hover {
+  border-color: var(--accent);
+}
+
+.ds-related-kind {
+  color: var(--muted);
+  font-size: 12px;
+  flex-shrink: 0;
 }
 
 .ds-table-wrap {
