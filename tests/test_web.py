@@ -23555,11 +23555,13 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
             "let pendingPreviewRestore = null, deferredClassic = null;",
             "const knownDrives = [",
             "  { id: 'ask-birch', title: 'Birch archive' },",
+            "  { id: 'ask-cedar', title: 'Cedar index' },",
             "  { id: 'ask-maple', title: 'Maple ledger' },",
             "];",
             "let view = { drive: 'ask-birch', drive_title: 'Birch archive', drives: knownDrives,",
             "  queue: [], decisions: {}, changes: {}, pages: {}, asks: {}, citations: {},",
             "  links: {}, lanes: [], priorities: [] };",
+            "const cedarSnap = { ...view, drive: 'ask-cedar', drive_title: 'Cedar index' };",
             "const mapleSnap = { drive: 'ask-maple', drive_title: 'Maple ledger', drives: knownDrives,",
             "  queue: [], decisions: {}, changes: {}, pages: {}, asks: {}, links: {}, lanes: [], priorities: [],",
             "  citations: {",
@@ -23639,7 +23641,8 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
             "    this.url = url; this.listeners = {}; probeUrls.push(url);",
             "    const plan = nextPlan(probePlans, url);",
             "    queueMicrotask(() => {",
-            "      const out = plan ? plan() : { type: 'message', view: mapleSnap };",
+            "      const fallbackView = url === '/stream?drive=ask-cedar' ? cedarSnap : mapleSnap;",
+            "      const out = plan ? plan() : { type: 'message', view: fallbackView };",
             "      if (out.type === 'error') (this.listeners.error ?? []).forEach((cb) => cb());",
             "      else {",
             "        const data = JSON.stringify({ view: out.view });",
@@ -23689,20 +23692,31 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
             "  nav('#/item/ruling-902?drive=ask-birch');",
             "  await tick();",
             "  const immediateRecovered = snap('ruling-902');",
+            "  const probeFailedStart = probeUrls.length;",
             "  probePlans['/stream?about=ruling-903'] = [() => ({ type: 'error' })];",
+            "  probePlans['/stream?drive=ask-cedar'] = [() => ({ type: 'error' })];",
+            "  probePlans['/stream?drive=ask-maple'] = [",
+            "    () => ({ type: 'message', view: { ...mapleSnap, citations: {} } }),",
+            "  ];",
             "  nav('#/item/ruling-903?drive=ask-birch');",
             "  await tick();",
-            "  const probeFailed = snap('ruling-903');",
+            "  const probeFailed = { ...snap('ruling-903'), probes: probeUrls.slice(probeFailedStart) };",
             "  nav('#/queue?drive=ask-birch');",
             "  nav('#/item/ruling-903?drive=ask-birch');",
             "  await tick();",
             "  const probeRecovered = snap('ruling-903');",
+            "  const server500ProbeStart = probeUrls.length;",
             "  fetchPlans['ruling-904'] = [",
             "    () => Promise.resolve({ ok: false, status: 500, json: async () => ({}) }),",
             "  ];",
+            "  probePlans['/stream?about=ruling-904'] = [() => ({ type: 'error' })];",
+            "  probePlans['/stream?drive=ask-cedar'] = [() => ({ type: 'error' })];",
             "  nav('#/item/ruling-904?drive=ask-birch');",
             "  await tick();",
-            "  const server500Recovered = snap('ruling-904');",
+            "  const server500Recovered = {",
+            "    ...snap('ruling-904'),",
+            "    probes: probeUrls.slice(server500ProbeStart),",
+            "  };",
             "  fetchPlans['ruling-905'] = [",
             "    () => Promise.resolve({ ok: false, status: 500, json: async () => ({}) }),",
             "  ];",
@@ -23754,7 +23768,13 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
     assert got["immediateRecovered"]["count"] == 2
 
     assert 'data-failed-item="ruling-903"' in got["probeFailed"]["html"]
+    assert "data-missing-item" not in got["probeFailed"]["html"]
     assert got["probeFailed"]["cached"] == "error" and got["probeFailed"]["count"] == 1
+    assert got["probeFailed"]["probes"] == [
+        "/stream?about=ruling-903",
+        "/stream?drive=ask-cedar",
+        "/stream?drive=ask-maple",
+    ]
     assert 'data-citation-id="ruling-903"' in got["probeRecovered"]["html"]
     assert "Verify digest parity on return." in got["probeRecovered"]["html"]
     assert got["probeRecovered"]["count"] == 2
@@ -23764,6 +23784,11 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
     assert "data-failed-item" not in got["server500Recovered"]["html"]
     assert "data-missing-item" not in got["server500Recovered"]["html"]
     assert got["server500Recovered"].get("cached") is None and got["server500Recovered"]["count"] == 1
+    assert got["server500Recovered"]["probes"] == [
+        "/stream?about=ruling-904",
+        "/stream?drive=ask-cedar",
+        "/stream?drive=ask-maple",
+    ]
 
     assert 'data-failed-item="ruling-905"' in got["server500Failed"]["html"]
     assert 'data-retry-item="ruling-905"' in got["server500Failed"]["html"]

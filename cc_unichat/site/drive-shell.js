@@ -738,21 +738,25 @@ async function resolveUnknownItem(id) {
     if (cite) { resolvedCitations.set(id, { cite, drive: d.id }); return { kind: 'citation', cite, drive: d.id }; }
   }
 
+  let probeFailed = false;
   const aboutView = await probeStreamSnapshot({ about: id });
-  if (!aboutView) return { kind: 'error' };
-  const alias = laneAliasBaseFromView(aboutView, id);
-  if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
-  if (aboutView.citations?.[id]) {
-    resolvedCitations.set(id, { cite: aboutView.citations[id], drive: aboutView.drive });
-    return { kind: 'citation', cite: aboutView.citations[id], drive: aboutView.drive };
+  if (aboutView) {
+    const alias = laneAliasBaseFromView(aboutView, id);
+    if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
+    if (aboutView.citations?.[id]) {
+      resolvedCitations.set(id, { cite: aboutView.citations[id], drive: aboutView.drive });
+      return { kind: 'citation', cite: aboutView.citations[id], drive: aboutView.drive };
+    }
+  } else {
+    probeFailed = true;
   }
 
-  const seen = new Set([view?.drive, aboutView.drive].filter((d) => d != null));
-  for (const d of view?.drives ?? aboutView.drives ?? knownDrives) {
+  const seen = new Set([view?.drive, aboutView?.drive].filter((d) => d != null));
+  for (const d of view?.drives ?? aboutView?.drives ?? knownDrives) {
     if (seen.has(d.id)) continue;
     seen.add(d.id);
     const snap = await probeStreamSnapshot({ drive: d.id });
-    if (!snap) return { kind: 'error' };
+    if (!snap) { probeFailed = true; continue; }
     const alias = laneAliasBaseFromView(snap, id);
     if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
     if (snap.citations?.[id]) {
@@ -760,7 +764,7 @@ async function resolveUnknownItem(id) {
       return { kind: 'citation', cite: snap.citations[id], drive: d.id };
     }
   }
-  return null;
+  return probeFailed ? { kind: 'error' } : null;
 }
 
 function classicViewUrl(hashHref) {
