@@ -10766,11 +10766,17 @@ async def test_drive_shell_moves_answered_row_out_of_waiting_and_keeps_receipt_a
       const afterReopen = snap();
 
       const undoBox = tap('[data-undo="dec-5013"]');
-      await waitFor(() => Boolean(document.querySelector('.ds-nav-list li[data-key="nav-dec-5013"]'))
+      await waitFor(() => Boolean(document.querySelector('[data-answer="dec-5013"]'))
         && (document.querySelector('[data-key="receipt-dec-5013"]')?.textContent ?? '').includes('Undone'), 'undo');
       await raf2();
+      const onUndo = snap();
+      await waitFor(
+        () => (document.querySelector('.ds-card .ds-meta')?.textContent ?? '').toLowerCase().includes('waiting'),
+        'undo-refresh',
+      );
+      await raf2();
       document.documentElement.dataset.probe = JSON.stringify({
-        afterPick, afterSwitchBack, afterReopen, afterUndo: snap(),
+        afterPick, afterSwitchBack, afterReopen, onUndo, afterUndo: snap(),
         boxes: { answeredSummaryBox, answeredLinkBox, undoBox },
       });
     })()"""
@@ -10800,12 +10806,14 @@ async def test_drive_shell_moves_answered_row_out_of_waiting_and_keeps_receipt_a
             assert "✓ Saved · Keep single lease check" in got[key]["receipt"]
             assert got[key]["hasUndo"] is True
         assert got["afterReopen"]["answeredOpen"] is True
-        assert got["afterUndo"]["waitingCount"] == "3"
-        assert "nav-dec-5013" in got["afterUndo"]["waitingKeys"]
-        assert got["afterUndo"]["answeredCount"] == "1"
+        for key in ("onUndo", "afterUndo"):
+            assert got[key]["waitingCount"] == "3"
+            assert len(got[key]["waitingKeys"]) == 3 and "nav-dec-5013" in got[key]["waitingKeys"]
+            assert got[key]["answeredCount"] == "1"
+            assert "Decision 1 of 3" in got[key]["cardMeta"]
+            assert "✓ Undone" in got[key]["receipt"] and got[key]["hasPick"] is True
+            assert got[key]["overflowX"] is False
         assert "waiting" in got["afterUndo"]["cardMeta"].lower()
-        assert "✓ Undone" in got["afterUndo"]["receipt"] and got["afterUndo"]["hasPick"] is True
-        assert got["afterUndo"]["overflowX"] is False
         if width <= 720:
             assert all(box["height"] >= 44 for box in got["boxes"].values())
 
