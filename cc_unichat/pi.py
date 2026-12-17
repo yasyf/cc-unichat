@@ -79,16 +79,25 @@ def local_ext(spec: str) -> bool:
 
 
 def home_rel(path: Path) -> str:
-    return "~" if path == (h := Path.home()) else f"~/{path.relative_to(h)}" if path.is_relative_to(h) else str(path)
+    h = Path.home()
+    return f"~/{path.relative_to(h)}" if path.is_relative_to(h) else str(path)
+
+
+def install_hint(pi_cfg: Mapping[str, Any]) -> str:
+    return f"; run: {h}" if (h := str(pi_cfg.get("install") or "").strip()) else ""
 
 
 def resolve_extensions(profile: Mapping[str, Any]) -> tuple[str, ...]:
     pi_cfg = PROFILES.get("pi") or {}
-    hint = f"; run: {h}" if (h := str(pi_cfg.get("install") or "").strip()) else ""
+    hint = install_hint(pi_cfg)
     if not (raw := str(pi_cfg.get("bridge") or "").strip()):
         raise FileNotFoundError(f"missing [pi].bridge setting{hint}")
     if not ((bridge := Path(raw).expanduser()) / BRIDGE_ENTRY).is_file():
         raise FileNotFoundError(f"invalid [pi].bridge {home_rel(bridge)} (missing {BRIDGE_ENTRY}){hint}")
+    if not (rev := str(pi_cfg.get("bridge_rev") or "").strip()):
+        raise FileNotFoundError(f"missing [pi].bridge_rev setting{hint}")
+    if (got := head.read_text().strip() if (head := bridge / ".git" / "HEAD").is_file() else "<missing>") != rev:
+        raise FileNotFoundError(f"invalid [pi].bridge {home_rel(bridge)} (HEAD {got}, expected {rev}){hint}")
     cfg = (pi_cfg.get("extensions") or ()) if (r := profile.get("pi_extensions")) is None else r
     items = [s for e in (*cfg, os.environ.get("PI_CC_EXTENSION", "")) if (s := str(e).strip())]
     return tuple(dict.fromkeys((str(bridge), *(str(Path(s).expanduser()) if local_ext(s) else s for s in items))))
@@ -118,8 +127,7 @@ def prepare_home(
     agent_dir, sess_dir, pi_cfg = home / "agents" / role, home / "sessions", PROFILES.get("pi") or {}
     bridge, *rest = resolve_extensions(profile)
     if missing := [home_rel(p) for e in rest if local_ext(e) and not (p := Path(e)).exists()]:
-        hint = f"; run: {h}" if (h := str(pi_cfg.get("install") or "").strip()) else ""
-        raise FileNotFoundError(f"missing pi extension {', '.join(missing)}{hint}")
+        raise FileNotFoundError(f"missing pi extension {', '.join(missing)}{install_hint(pi_cfg)}")
     sess_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     exp, servers = pi_cfg.get("exposure", "direct"), {}
     if profile.get("pi_mcp", pi_cfg.get("mcp", True)):

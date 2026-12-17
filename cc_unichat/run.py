@@ -944,8 +944,8 @@ async def start_pi_resident(
     provider, model_id = pi.resolve_model(data["role"], profile, bound.model)
     mcp = bool(profile.get("pi_mcp", PROFILES.get("pi", {}).get("mcp", True)))
     exts, sys_rules = pi.resolve_extensions(profile), role_rules(data["role"], rules)
-    extra_args, pi_env = profile.get("args", ()), PROFILES["pi"].get("env", {})
-    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, mcp, list(exts), list(extra_args), pi_env)
+    extra_args, pi_env, rev = profile.get("args", ()), PROFILES["pi"].get("env", {}), PROFILES["pi"].get("bridge_rev")
+    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, mcp, list(exts), list(extra_args), pi_env, rev)
 
     def started_out(pid: Any, model: Any, sid: Any) -> Outcome:
         info = {"stream": str(stream), "pid": pid, "host": "local", "model": model, "session": sid}
@@ -1173,7 +1173,10 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         resume, events_only, sent = prior.session if prior else None, False, None
         if owner and prior is not None:
             sent_run, prior_sent = SENT.get(data["about"], (None, {}))
-            resume, events_only, sent = (resume, True, prior_sent) if sent_run == prior.id else (None, False, None)
+            if sent_run == prior.id:
+                events_only, sent = True, prior_sent
+            else:
+                resume = None
         current, body = await prepare_prompt(
             state, data, bound, events_only=events_only, prior_sent=sent, read_limit=read
         )
