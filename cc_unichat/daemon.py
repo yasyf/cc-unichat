@@ -6,7 +6,7 @@ import re
 import socket
 import time
 from collections.abc import Callable, Mapping
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, suppress
 from dataclasses import asdict
 from itertools import takewhile
 from pathlib import Path
@@ -469,16 +469,20 @@ class Daemon:
         return reply
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        request = json.loads(await reader.readline())
-        if request["kind"] in ("show", "log", "spend"):
-            fd = writer.get_extra_info("socket").fileno()
-            try:
-                with socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-                    probe.send(b"", socket.MSG_DONTWAIT)
-            except OSError:
-                writer.close()
-                return
-        reply = await self.respond(request)
-        writer.write(json.dumps(reply, default=sorted).encode() + b"\n")
-        await writer.drain()
-        writer.close()
+        try:
+            request = json.loads(await reader.readline())
+            if request["kind"] in ("show", "log", "spend"):
+                fd = writer.get_extra_info("socket").fileno()
+                try:
+                    with socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                        probe.send(b"", socket.MSG_DONTWAIT)
+                except OSError:
+                    return
+            reply = await self.respond(request)
+            with suppress(ConnectionError):
+                writer.write(json.dumps(reply, default=sorted).encode() + b"\n")
+                await writer.drain()
+        finally:
+            writer.close()
+            with suppress(ConnectionError):
+                await writer.wait_closed()
