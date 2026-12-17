@@ -4111,7 +4111,10 @@ function connectStream(drive, about = routeAbout()) {
       const ct = u.about && fetchedOf(u.about, 'task');
       if (ct?.run_rows) {
         const j = ct.run_rows.findIndex((r) => r.id === u.id);
-        if (j >= 0) ct.run_rows[j] = u;
+        if (j >= 0) {
+          ct.dollars = (ct.dollars ?? 0) + (u.dollars ?? 0) - (ct.run_rows[j].dollars ?? 0);
+          ct.run_rows[j] = u;
+        }
       }
     }
     const runClosed = Boolean(

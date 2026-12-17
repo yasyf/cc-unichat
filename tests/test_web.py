@@ -9261,8 +9261,22 @@ async def test_slim_stream_renders_ask_totals_open_pr_failed_review_and_late_usa
     rec = Record(id="speed/N1", wait=None, kind="note", path="n1.md", title="Cold load", status="open", run=old_ok)
     daemon.state = daemon.state.put(rec)
 
+    daemon.submit("lane.asked", "lane-speed", {"text": "Check cold cache", "parent": drive})
+    closed_ask = f"ask-{daemon.state.seq}"
+    daemon.submit("task", closed_ask, {"brief": "Closed ask brief", "role": "builder"})
+    closed_task, closed_lost = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
+    daemon.submit("run.started", closed_lost, {"host": "local", "stream": "/s/clost.jsonl", "pid": 10})
+    daemon.submit("run.ended", closed_lost, {"outcome": "lost", "dollars": 1.00, "result": "Lost."})
+    closed_run = next(r.id for r in daemon.state.live(Run) if r.about == closed_task)
+    daemon.submit("run.started", closed_run, {"host": "local", "stream": "/s/closed.jsonl", "pid": 11})
+    daemon.submit("run.alive", closed_run, {"dollars": 0.40})
+    daemon.submit("run.ended", closed_run, {"outcome": "ok", "result": "Closed ask result."})
+    daemon.submit("say", closed_ask, {"doc": {"blocks": [{"kind": "text", "text": "Done."}]}, "done": True})
+    daemon.submit("post.published", f"post-{daemon.state.seq}", {"ref": "web/closed-done", "drawn": "h"})
+    assert not daemon.state[closed_ask].open
+
     channel = web.Web(daemon)
-    api_runs_reqs, item_done_reqs = 0, 0
+    api_runs_reqs, item_done_reqs, closed_task_reqs = 0, 0, 0
     real_today_runs, real_item_row, real_served = web.today_runs, web.item_row, web.served
 
     def counted_today_runs(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
@@ -9271,9 +9285,11 @@ async def test_slim_stream_renders_ask_totals_open_pr_failed_review_and_late_usa
         return real_today_runs(*args, **kwargs)
 
     def counted_item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
-        nonlocal item_done_reqs
+        nonlocal item_done_reqs, closed_task_reqs
         if id == today_done:
             item_done_reqs += 1
+        if id == closed_task:
+            closed_task_reqs += 1
         return real_item_row(state, id, at, log)
 
     def hook_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
@@ -9282,6 +9298,11 @@ async def test_slim_stream_renders_ask_totals_open_pr_failed_review_and_late_usa
                 "run.usage",
                 today_done,
                 {"dollars": 1.25, "tokens": {"opus/input": 600, "opus/output": 140}},
+            )
+            daemon.submit(
+                "run.usage",
+                closed_run,
+                {"dollars": 1.65, "tokens": {"opus/input": 700, "opus/output": 160}},
             )
             channel.flush()
             return 200, web.response(200, b"{}")
@@ -9294,7 +9315,8 @@ async def test_slim_stream_renders_ask_totals_open_pr_failed_review_and_late_usa
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
     wait_js = f"""(async () => {{
-      const drive = {json.dumps(drive)}, pr = {json.dumps(PR)}, todayDone = {json.dumps(today_done)};
+      const drive = {json.dumps(drive)}, pr = {json.dumps(PR)};
+      const todayDone = {json.dumps(today_done)}, closedAsk = {json.dumps(closed_ask)};
       const go = async (h) => {{
         await new Promise((r) => {{
           window.addEventListener("hashchange", r, {{ once: true }});
@@ -9308,6 +9330,8 @@ async def test_slim_stream_renders_ask_totals_open_pr_failed_review_and_late_usa
       }});
       await window.__ccuReady();
       const askText = document.querySelector("#cc-page-ask-tasks")?.shadowRoot?.textContent ?? "";
+      await go(`#/item/${{closedAsk}}?drive=${{drive}}`);
+      const closedAskBefore = document.querySelector("#cc-page-ask-tasks")?.shadowRoot?.textContent ?? "";
       await go(`#/item/${{encodeURIComponent(pr)}}?drive=${{drive}}`);
       const reviewEl = document.querySelector(".inline-review");
       const reviewHtml = reviewEl?.innerHTML ?? "";
@@ -9323,8 +9347,11 @@ async def test_slim_stream_renders_ask_totals_open_pr_failed_review_and_late_usa
       await go(`#/agents?drive=${{drive}}`);
       const agentsAfter = document.getElementById("screen")?.textContent ?? "";
       const todayRowAfter = document.querySelector(`[data-key="run-row-${{todayDone}}"]`)?.textContent ?? "";
+      await go(`#/item/${{closedAsk}}?drive=${{drive}}`);
+      const closedAskAfter = document.querySelector("#cc-page-ask-tasks")?.shadowRoot?.textContent ?? "";
       document.documentElement.dataset.probe = JSON.stringify({{
-        askText, reviewHtml, reviewText, agentsBefore, todayRowBefore, runBefore, runAfter, agentsAfter, todayRowAfter,
+        askText, closedAskBefore, closedAskAfter, reviewHtml, reviewText,
+        agentsBefore, todayRowBefore, runBefore, runAfter, agentsAfter, todayRowAfter,
       }});
     }})()"""
     try:
@@ -9345,17 +9372,19 @@ async def test_slim_stream_renders_ask_totals_open_pr_failed_review_and_late_usa
     got = json.loads(html.unescape(match[1]))
     assert "$10.75" in got["askText"] and "total spend" in got["askText"]
     assert "$10.00" in got["askText"] and "Cold load" in got["askText"]
+    assert "$1.40" in got["closedAskBefore"]
+    assert "$2.65" in got["closedAskAfter"] and "$1.40" not in got["closedAskAfter"]
     assert f'data-key="chip-{review_run}"' in got["reviewHtml"]
     assert f'data-key="chip-{today_done}"' not in got["reviewHtml"]
     assert f'data-key="chip-{today_fail}"' not in got["reviewHtml"]
     assert "Lint error in app.js" in got["reviewText"] and "$0.75" in got["reviewText"]
     assert "box-rv1" in got["reviewText"] and "claude-sonnet-4-6" in got["reviewText"]
-    assert "$3.50 today" in got["agentsBefore"] and "$0.25" in got["todayRowBefore"]
+    assert "$4.90 today" in got["agentsBefore"] and "$0.25" in got["todayRowBefore"]
     assert "$0.25" in got["runBefore"] and "Today result." in got["runBefore"]
     assert "$1.25" in got["runAfter"] and "600" in got["runAfter"] and "140" in got["runAfter"]
     assert "Today result." in got["runAfter"]
-    assert "$4.50 today" in got["agentsAfter"] and "$1.25" in got["todayRowAfter"]
-    assert api_runs_reqs == 1 and item_done_reqs == 1
+    assert "$7.15 today" in got["agentsAfter"] and "$1.25" in got["todayRowAfter"]
+    assert api_runs_reqs == 1 and item_done_reqs == 1 and closed_task_reqs == 1
 
 
 @pytest.mark.anyio
