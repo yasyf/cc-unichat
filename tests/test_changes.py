@@ -27,6 +27,7 @@ from tests import test_intake
 from tests.test_reduce import Story, refusal, routed
 
 H1, H2, H3 = "1" * 40, "2" * 40, "3" * 40
+CAPTURE = picture.capture
 PR = "o/r#7"
 APPROVAL = f"{PR}@1111111"
 CARD = f"post-{APPROVAL}.6"
@@ -2767,6 +2768,24 @@ async def test_chrome_gets_its_devtools_pipes_on_fds_3_and_4_after_spawnllms_cor
     monkeypatch.setenv("CHROME", str(fake_chrome))
     with pytest.raises(picture.PictureError, match="^heard Target.createTarget on fd 3$"):
         await picture.capture("http://127.0.0.1/test", tmp_path / "profile")
+
+
+@pytest.mark.anyio
+async def test_a_chrome_that_never_answers_is_killed_when_the_capture_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_chrome, pid = tmp_path / "chrome", tmp_path / "pid"
+    fake_chrome.write_text(
+        f"#!{sys.executable}\nimport os, time\nopen({str(pid)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+    )
+    fake_chrome.chmod(0o755)
+    monkeypatch.setenv("CHROME", str(fake_chrome))
+    monkeypatch.setattr(picture, "CHROME_SECONDS", 0.5)
+    with pytest.raises(picture.PictureError, match="^Chrome took over 0.5 s"):
+        async with asyncio.timeout(5):
+            await CAPTURE("http://127.0.0.1/test", tmp_path / "profile")
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
 
 
 @pytest.mark.anyio

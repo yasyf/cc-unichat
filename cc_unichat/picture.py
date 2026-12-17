@@ -323,11 +323,9 @@ async def capture(
             except EOFError:
                 out, err = await comm
                 raise PictureError(tail(out, err) or f"Chrome exited {process.returncode}") from None
-            finally:
-                if process.returncode is None:
-                    with contextlib.suppress(EOFError):
-                        await devtools.call("Browser.close")
-                    await comm
+            with contextlib.suppress(EOFError):
+                await devtools.call("Browser.close")
+            await comm
             return drawn
     except TimeoutError:
         raise PictureError(f"Chrome took over {CHROME_SECONDS} s to draw {url}") from None
