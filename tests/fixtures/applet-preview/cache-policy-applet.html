@@ -18,41 +18,43 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }
     * { box-sizing: border-box; }
-    body { margin: 0; padding: 14px; color: var(--ink); background: #fff; font-size: 13px; line-height: 1.45; }
-    .head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; margin-bottom: 10px; }
+    body { margin: 0; padding: 10px 12px; color: var(--ink); background: #fff; font-size: 12.5px; line-height: 1.38; }
+    .head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 10px; margin-bottom: 6px; }
     .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
-    h1 { margin: 0; font-size: 16px; font-weight: 600; }
-    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); margin-bottom: 12px; }
-    .presets { display: flex; flex-wrap: wrap; gap: 6px; }
-    .preset { padding: 5px 10px; border: 1px solid #d4ddd5; border-radius: 999px; background: #fff; color: var(--ink); font: inherit; font-size: 12px; cursor: pointer; min-height: 32px; }
+    h1 { margin: 0; font-size: 15px; font-weight: 600; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); margin-bottom: 8px; }
+    .presets { display: flex; flex-wrap: wrap; gap: 5px; }
+    .preset { padding: 4px 9px; border: 1px solid #d4ddd5; border-radius: 999px; background: #fff; color: var(--ink); font: inherit; font-size: 11.5px; cursor: pointer; min-height: 30px; }
     .preset[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-    .slider-wrap { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); flex: 1 1 190px; }
-    .slider-wrap input { flex: 1; accent-color: var(--accent); min-width: 90px; }
+    .slider-wrap { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--muted); flex: 1 1 180px; }
+    .slider-wrap input { flex: 1; accent-color: var(--accent); min-width: 80px; }
     .slider-wrap strong { color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
-    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
-    .card { display: grid; gap: 6px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; align-content: start; }
+    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 8px; }
+    .card { display: grid; gap: 5px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; background: #fff; align-content: start; }
     .card.recommended { border-color: #9dc5b0; background: #f6fbf8; }
     .card.practice-active { border: 2px dashed #c2851a; background: #fffdf4; }
     .card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
-    .card h2 { margin: 0; font-size: 13.5px; font-weight: 600; }
-    .pill { padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600; white-space: nowrap; }
+    .card h2 { margin: 0; font-size: 12.5px; font-weight: 600; }
+    .pill { padding: 1px 6px; border-radius: 999px; font-size: 9.5px; font-weight: 600; white-space: nowrap; }
     .pill.rec { background: var(--accent-soft); color: var(--accent); }
     .pill.prac { background: var(--amber-soft); color: var(--amber); }
-    .metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 2px 0; }
-    .metric { padding: 6px 8px; border-radius: 7px; background: var(--panel); }
-    .metric span { display: block; font-size: 10px; color: var(--muted); }
-    .metric strong { font-size: 14px; font-variant-numeric: tabular-nums; }
-    .note { margin: 0; font-size: 12px; color: var(--muted); }
-    .try-btn { padding: 6px 10px; border: 1px dashed #cfa049; border-radius: 8px; background: #fffaf0; color: var(--amber); font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; min-height: 36px; text-align: center; }
+    .metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+    .metric { padding: 4px 7px; border-radius: 6px; background: var(--panel); }
+    .metric span { display: block; font-size: 9.5px; color: var(--muted); }
+    .metric strong { font-size: 13px; font-variant-numeric: tabular-nums; }
+    .note { margin: 0; font-size: 11px; color: var(--muted); }
+    .try-btn { padding: 5px 8px; border: 1px dashed #cfa049; border-radius: 7px; background: #fffaf0; color: var(--amber); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; min-height: 32px; text-align: center; }
     .try-btn:hover { background: var(--amber-soft); }
     .try-btn:focus-visible, .preset:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    .chart-box { padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fcfdfb; }
-    .chart-box header { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; font-size: 11.5px; color: var(--muted); }
+    .chart-box { padding: 6px 10px; border: 1px solid var(--line); border-radius: 9px; background: #fcfdfb; }
+    .chart-box header { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 3px; font-size: 11px; color: var(--muted); }
     .chart-box svg { display: block; width: 100%; max-width: 680px; height: auto; }
-    .practice-status { margin-top: 10px; padding: 7px 10px; border-radius: 8px; border: 1px dashed #d4a34a; background: var(--amber-soft); color: var(--amber); font-size: 12px; }
+    .practice-status { margin-top: 8px; padding: 6px 9px; border-radius: 7px; border: 1px dashed #d4a34a; background: var(--amber-soft); color: var(--amber); font-size: 11.5px; }
+    .content-flow { display: flex; flex-direction: column; gap: 8px; }
     @media (max-width: 640px) {
-      body { padding: 10px; }
-      .grid { grid-template-columns: 1fr; }
+      body { padding: 8px; }
+      .content-flow { flex-direction: column-reverse; }
+      .grid { grid-template-columns: 1fr; margin-bottom: 0; }
     }
   </style>
 </head>
@@ -75,13 +77,15 @@
       <strong id="ram-value">8 GB</strong>
     </label>
   </div>
-  <div id="cards" class="grid"></div>
-  <div class="chart-box">
-    <header>
-      <strong>Projected active-session hit rate</strong>
-      <span id="chart-caption">Lunch spike · 8 GB cap</span>
-    </header>
-    <svg id="chart" viewBox="0 0 680 78" role="img" aria-label="Hit rate comparison chart"></svg>
+  <div class="content-flow">
+    <div id="cards" class="grid"></div>
+    <div class="chart-box">
+      <header>
+        <strong>Projected active-session hit rate</strong>
+        <span id="chart-caption">Lunch spike · 8 GB cap</span>
+      </header>
+      <svg id="chart" viewBox="0 0 680 78" role="img" aria-label="Hit rate comparison chart"></svg>
+    </div>
   </div>
   <div id="practice-status" class="practice-status" role="status" hidden></div>
 

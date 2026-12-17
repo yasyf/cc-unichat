@@ -9397,7 +9397,7 @@ async def test_applet_preview_slack_race_shows_pending_confirmation_never_saved_
             "const patch = (s, h) => { patched[s] = h; };",
             "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
             "const inline = (t) => esc(t), docPage = () => '', thread = () => '';",
-            "const focusCard = () => '';",
+            "const focusCard = () => '', subject = () => null, refresh = () => {};",
             "const queueSlots = () => view.queue;",
             "let releaseItem;",
             "const itemGate = new Promise((r) => { releaseItem = r; });",

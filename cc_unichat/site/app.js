@@ -1665,7 +1665,7 @@ function answer(card, label, head) {
 // A custom block's frame runs code we did not write, so its taps are dropped; the frames drawing the
 // drive's own kinds run kinds.js, so a tap from one of them answers as a tap on the card would.
 addEventListener('message', (e) => {
-  if (appletPreview.handleAppletMessage(e, previewStore, () => renderPage())) return;
+  if (typeof appletPreview !== 'undefined' && appletPreview.handleAppletMessage(e, previewStore, () => renderPage())) return;
   const msg = e.data;
   if (msg?.type !== 'cc-ui:answer' || typeof msg.id !== 'string') return;
   const page = [...document.querySelectorAll('cc-page')].find((el) => el.shadowRoot?.querySelector(`iframe[data-cc-frame="${CSS.escape(msg.id)}"]`)?.contentWindow === e.source);
@@ -3804,7 +3804,7 @@ document.addEventListener('click', (event) => {
   if (cite) { event.preventDefault(); toggleCitation(cite, cite.dataset.citeId); return; }
   if (citeState.id && !event.target.closest('#cite-popover')) hideCitation(true);
   if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main').focus(); return; }
-  if (appletPreview.handleAppletClick(event, previewStore, () => renderPage())) return;
+  if (typeof appletPreview !== 'undefined' && appletPreview.handleAppletClick(event, previewStore, () => renderPage())) return;
   const answer = event.target.closest('[data-answer]');
   if (answer) { act(`answer:${answer.dataset.answer}`, answer.dataset.value, { receiptId: answer.dataset.answer, label: answer.dataset.value, answer: true, head: answer.dataset.head, confirm: answer.dataset.confirm === '1' }); return; }
   const undo = event.target.closest('[data-undo]');
@@ -3871,7 +3871,7 @@ document.addEventListener('change', (event) => {
 });
 
 document.addEventListener('input', (event) => {
-  if (appletPreview.handleAppletInput(event, previewStore)) return;
+  if (typeof appletPreview !== 'undefined' && appletPreview.handleAppletInput(event, previewStore)) return;
   const form = event.target.closest('[data-ask]');
   if (form) {
     drafts.set(form.dataset.ask || 'general', event.target.value);
