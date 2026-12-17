@@ -22833,14 +22833,21 @@ async def test_drive_shell_binds_keyboard_undo_and_space_at_phone_width(
         await press(" ", "Space", " ", 32)
         await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(undo_sel)}))", "pick-seq6")
         seq6 = daemon.state[dec1].answer_seq
-        daemon.submit("decision.undone", dec1, {"source": "slack"})
-        daemon.submit("decision.answered", dec1, {"answer": "Nightly snap", "source": "slack"})
-        if channel.timer:
-            channel.timer.cancel()
-            channel.timer = None
-        seq7 = daemon.state[dec1].answer_seq
+        channel.flush()
+        cache_key = f"ccu:drive-shell:v1:live:{d1}"
+        await _cdp_poll(
+            devtools,
+            session,
+            (
+                f"JSON.parse(localStorage.getItem({json.dumps(cache_key)}) || 'null')"
+                f"?.view?.decisions?.[{json.dumps(dec1)}]?.answer_seq === {json.dumps(seq6)}"
+                f" && document.querySelector({json.dumps(undo_sel)})?.dataset.answerSeq === {json.dumps(str(seq6))}"
+            ),
+            "pick-seq6-streamed",
+        )
         await devtools.evaluate(
             f"""(async () => {{
+              await window.__ccuReady();
               const btn = document.querySelector({json.dumps(undo_sel)});
               btn.scrollIntoView({{ block: 'center', inline: 'nearest' }});
               document.activeElement?.blur?.();
@@ -22848,6 +22855,12 @@ async def test_drive_shell_binds_keyboard_undo_and_space_at_phone_width(
             }})()""",
             session,
         )
+        daemon.submit("decision.undone", dec1, {"source": "slack"})
+        daemon.submit("decision.answered", dec1, {"answer": "Nightly snap", "source": "slack"})
+        if channel.timer:
+            channel.timer.cancel()
+            channel.timer = None
+        seq7 = daemon.state[dec1].answer_seq
         await press("u", "KeyU", "u", 85)
         await _cdp_poll(
             devtools,
