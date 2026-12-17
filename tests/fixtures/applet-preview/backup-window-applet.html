@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nightly Backup Window Explorer</title>
+  <style>
+    :root { --ink:#222b29; --muted:#66726d; --line:#e2e8e2; --panel:#f7f9f6; --accent:#266b5c; --amber:#8c5a0d; --amber-soft:#fef3d6; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    * { box-sizing:border-box; }
+    body { margin:0; padding:12px; color:var(--ink); background:#fff; font-size:13px; line-height:1.4; }
+    .eyebrow { display:block; font-size:10px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; color:var(--accent); }
+    h1 { margin:2px 0 8px; font-size:15px; font-weight:600; }
+    .bar { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:var(--panel); margin-bottom:10px; font-size:12px; color:var(--muted); }
+    .bar input { flex:1; min-width:100px; accent-color:var(--accent); }
+    .bar strong { color:var(--ink); font-variant-numeric:tabular-nums; }
+    .cards { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin-bottom:10px; }
+    .card { padding:10px; border:1px solid var(--line); border-radius:10px; display:grid; gap:6px; align-content:start; }
+    .card.rec { border-color:#9dc5b0; background:#f6fbf8; }
+    .card h2 { margin:0; font-size:13px; font-weight:600; }
+    .card p { margin:0; font-size:12px; color:var(--muted); }
+    .try-btn { padding:6px 9px; border:1px dashed #cfa049; border-radius:8px; background:#fffaf0; color:var(--amber); font:inherit; font-size:11px; font-weight:600; cursor:pointer; min-height:34px; }
+    .try-btn:hover { background:var(--amber-soft); }
+    .timeline { padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:#fcfdfb; }
+    .timeline svg { display:block; width:100%; height:auto; }
+    .practice-status { margin-top:8px; padding:7px 10px; border-radius:8px; border:1px dashed #d4a34a; background:var(--amber-soft); color:var(--amber); font-size:12px; }
+    @media (max-width:640px) { body { padding:10px; } .cards { grid-template-columns:1fr; } }
+  </style>
+</head>
+<body>
+  <span class="eyebrow">Recommended · 02:00 UTC maintenance window</span>
+  <h1>Compare replica snapshot impact across regional load</h1>
+  <label class="bar"><span>EU morning share</span><input id="eu-share" type="range" min="15" max="65" step="5" value="35" aria-label="European morning traffic share"><strong id="eu-val">35%</strong></label>
+  <div id="cards" class="cards"></div>
+  <div class="timeline"><svg id="svg" viewBox="0 0 560 72" role="img" aria-label="UTC traffic overlap timeline"></svg></div>
+  <div id="practice-status" class="practice-status" role="status" hidden></div>
+  <script>
+    const OPTIONS = [
+      { label: '02:00 UTC maintenance window', rec: true, hour: 2, pause: '6 min standby pause', detail: 'Shortest run during combined US/EU trough.' },
+      { label: '04:00 UTC rolling snapshot', rec: false, hour: 4, pause: 'Zero pause', detail: 'Rotates replicas one by one over 28 minutes.' },
+      { label: 'Continuous incremental', rec: false, hour: -1, pause: 'Zero pause', detail: 'Streams WAL continuously (+14% steady write I/O).' },
+    ];
+    let euShare = 35, practicePick = '';
+    const loadAt = (h) => h === 2 ? Math.round(14 + euShare * 0.25) : h === 4 ? Math.round(12 + euShare * 0.55) : Math.round(28 + euShare * 0.15);
+    const render = () => {
+      document.getElementById('eu-val').textContent = `${euShare}%`;
+      document.getElementById('cards').innerHTML = OPTIONS.map((o) => `<article class="card ${o.rec ? 'rec' : ''}"><h2>${o.label}</h2><p><strong>${o.pause}</strong> · ~${loadAt(o.hour)}% peak load</p><p>${o.detail}</p><button type="button" class="try-btn" data-practice="${o.label}">${practicePick === o.label ? 'Practice pick (not sent)' : 'Try practice pick'}</button></article>`).join('');
+      const w2 = loadAt(2) * 3.8, w4 = loadAt(4) * 3.8;
+      document.getElementById('svg').innerHTML = `<text x="0" y="18" font-size="11" fill="#222b29">02:00 UTC</text><rect x="85" y="7" width="380" height="14" rx="7" fill="#edf1ec"/><rect x="85" y="7" width="${Math.round(w2)}" height="14" rx="7" fill="#266b5c"/><text x="475" y="18" font-size="11" font-weight="600" fill="#222b29">${loadAt(2)}% load</text><text x="0" y="50" font-size="11" fill="#222b29">04:00 UTC</text><rect x="85" y="39" width="380" height="14" rx="7" fill="#edf1ec"/><rect x="85" y="39" width="${Math.round(w4)}" height="14" rx="7" fill="#7d9d8f"/><text x="475" y="50" font-size="11" font-weight="600" fill="#222b29">${loadAt(4)}% load</text>`;
+      const status = document.getElementById('practice-status');
+      status.hidden = !practicePick;
+      if (practicePick) status.textContent = `Practice pick inside applet: "${practicePick}" — isolated, never sent to ccu.`;
+    };
+    document.addEventListener('click', (event) => {
+      const btn = event.target.closest('[data-practice]');
+      if (btn) { practicePick = btn.dataset.practice; render(); }
+    });
+    document.getElementById('eu-share').addEventListener('input', (event) => { euShare = Number(event.target.value); render(); });
+    render();
+  </script>
+</body>
+</html>
