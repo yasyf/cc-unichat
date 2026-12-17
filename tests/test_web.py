@@ -19354,3 +19354,225 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
         assert sg["hasFold"] is False
         assert sg["diffText"] == "Confirm cedar bench delivery window."
         assert sg["overflow"] <= 1
+
+
+@pytest.mark.anyio
+async def test_drive_shell_phone_plain_and_applet_leads_show_final_words_without_duplication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    tail_words = "before the glaze soak starts."
+    opening = (
+        "Slowing the bisque ramp across the quartz inversion band keeps tall stoneware pitchers "
+        "from cracking along the foot ring while holding studio electricity use below the evening "
+        "tariff tier, even when both upper kiln shelves carry thick porcelain platters that trap "
+        "residual moisture through the middle witness cones and require an extra venting pause "
+        f"{tail_words}"
+    )
+    extra_note = "Thermocouple logs from the lower shelf stay within four degrees of target."
+    opts = {"kind": "options", "options": [{"label": "Gentle ramp"}, {"label": "Standard ramp"}]}
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/kiln", {"text": "Pottery studio kiln schedule"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-kiln", "channel": None})
+    daemon.submit("task", d1, {"brief": "Compare bisque firing ramp rates", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Slow the bisque ramp across quartz inversion?",
+                "blocks": [
+                    {"kind": "text", "text": opening},
+                    {"kind": "text", "text": extra_note},
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_id = f"dec-{daemon.state.seq}"
+
+    orig_served = web.served
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/applet.html":
+            return 200, picture.response(200, b"<!doctype html><p>preview</p>", "text/html")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_phone_lead(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        results: dict[str, Any] = {}
+        for width, height, mobile in ((390, 844, True), (1280, 720, False)):
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+
+            async def click_sel(sel: str, label: str) -> None:
+                x, y = await _cdp_hit(devtools, session, f"document.querySelector({json.dumps(sel)})", label)
+                await _cdp_click(devtools, session, x, y)
+
+            async def go(target_url: str, ready_sel: str, label: str) -> None:
+                nav = await devtools.call("Page.navigate", {"url": target_url}, session)
+                if loader := nav.get("loaderId"):
+                    await devtools.loaded(loader)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f"Boolean(document.querySelector({json.dumps(ready_sel)}))",
+                    label,
+                )
+                await devtools.evaluate(raf2, session)
+
+            async def measure(sel: str, body_sel: str) -> dict[str, Any]:
+                expr = f"""(async () => {{
+                  const p = document.querySelector({json.dumps(sel)});
+                  if (!p) return null;
+                  p.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                  await {raf2};
+                  const pr = p.getBoundingClientRect();
+                  const cs = getComputedStyle(p);
+                  const lh = parseFloat(cs.lineHeight);
+                  const tail = {json.dumps(tail_words)};
+                  const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+                  let node = null;
+                  let idx = -1;
+                  for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {{
+                    const pos = cur.nodeValue.lastIndexOf(tail);
+                    if (pos !== -1) {{ node = cur; idx = pos; }}
+                  }}
+                  if (!node) return null;
+                  const range = document.createRange();
+                  range.setStart(node, idx);
+                  range.setEnd(node, idx + tail.length);
+                  const rects = [...range.getClientRects()];
+                  const last = rects[rects.length - 1];
+                  const tailInside = rects.length > 0 && rects.every((r) => (
+                    r.width > 0 && r.height > 0
+                    && r.left >= 0 && r.right <= window.innerWidth + 0.5
+                    && r.left >= pr.left - 1 && r.right <= pr.right + 1
+                    && r.top >= pr.top - 1 && r.bottom <= pr.bottom + 1
+                  ));
+                  const hit = last
+                    ? document.elementFromPoint(last.left + last.width / 2, last.top + last.height / 2)
+                    : null;
+                  return {{
+                    diffText: p.textContent ?? '',
+                    unclipped: p.scrollHeight <= p.clientHeight + 1,
+                    overflowY: cs.overflowY,
+                    lineClamp: cs.webkitLineClamp,
+                    tailLine: last ? Math.floor((last.top - pr.top + 2) / lh) + 1 : 0,
+                    tailInside,
+                    tailHit: Boolean(hit && p.contains(hit)),
+                    overflowX: document.documentElement.scrollWidth - window.innerWidth,
+                    mainText: document.querySelector('#main')?.textContent ?? '',
+                    bodyText: document.querySelector({json.dumps(body_sel)})?.textContent ?? '',
+                  }};
+                }})()"""
+                return await devtools.evaluate(expr, session)
+
+            await go(
+                f"{base}?shell=drive&clearCache=1&case=ordinary-{width}#/queue/{dec_id}?drive={d1}",
+                f'[data-key="card-{dec_id}"]',
+                f"ordinary-{width}",
+            )
+            ordinary_before = await measure(".ds-lead .ds-diff", ".ds-detail-body")
+            await click_sel(".ds-detail-fold > summary", f"open-ordinary-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"ordinary-fold-open-{width}",
+            )
+            ordinary_after = await measure(".ds-lead .ds-diff", ".ds-detail-body")
+
+            applet_url = (
+                f"{base}?shell=drive&clearCache=1&case=applet-{width}"
+                f"#/queue/{dec_id}?drive={d1}&applet=/test/applet.html"
+            )
+            await go(applet_url, "details.preview-original", f"applet-{width}")
+            await click_sel(".preview-original > summary", f"open-applet-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector("details.preview-original")?.open)',
+                f"applet-orig-open-{width}",
+            )
+            applet = await measure(".preview-original-body .ds-diff", ".preview-original-body")
+
+            results[str(width)] = {
+                "ordinaryBefore": ordinary_before,
+                "ordinaryAfter": ordinary_after,
+                "applet": applet,
+            }
+            await devtools.call("Target.closeTarget", {"targetId": tab})
+
+        return json.dumps(results), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_phone_lead)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={d1}",
+            tmp_path / "phone-lead-complete",
+            size=(1280, 720),
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for width, min_tail_line in (("390", 5), ("1280", 2)):
+        w = got[width]
+        for case_name in ("ordinaryBefore", "ordinaryAfter", "applet"):
+            m = w[case_name]
+            assert m["diffText"] == opening, (width, case_name)
+            assert m["unclipped"] is True, (width, case_name, m)
+            assert m["overflowY"] == "visible", (width, case_name, m)
+            assert m["lineClamp"] == "none", (width, case_name, m)
+            assert m["tailLine"] >= min_tail_line, (width, case_name, m)
+            assert m["tailInside"] is True, (width, case_name, m)
+            assert m["tailHit"] is True, (width, case_name, m)
+            assert m["overflowX"] <= 1, (width, case_name, m)
+            assert m["mainText"].count(opening) == 1, (width, case_name)
+            assert m["mainText"].count(tail_words) == 1, (width, case_name)
+
+        oa = w["ordinaryAfter"]
+        assert opening not in oa["bodyText"]
+        assert tail_words not in oa["bodyText"]
+        assert extra_note in oa["bodyText"]
+
+        ap = w["applet"]
+        assert ap["bodyText"].count(opening) == 1
+        assert extra_note in ap["bodyText"]
