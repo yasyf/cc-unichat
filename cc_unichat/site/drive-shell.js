@@ -248,6 +248,7 @@ const fetchedItems = new Map();
 const itemFetchSeq = new Map();
 const itemFetchControllers = new Map();
 const stalePages = new Set();
+const pendingBoundPages = new Set();
 const resolvedCitations = new Map();
 const resolvedLaneAliases = new Map();
 const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
@@ -2164,6 +2165,7 @@ async function fetchItem(id, force = false) {
   const controller = new AbortController();
   itemFetchControllers.set(id, controller);
   itemFetchSeq.set(id, myFetch);
+  if (id.startsWith('page-')) pendingBoundPages.delete(id);
   if (!fetchedItems.get(id)) fetchedItems.set(id, null);
   try {
     let row = null;
@@ -2187,6 +2189,7 @@ async function fetchItem(id, force = false) {
     if (!row) {
       const resolved = await resolveUnknownItem(id);
       if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
+      if (id.startsWith('page-')) pendingBoundPages.delete(id);
       if (resolved) {
         fetchedItems.delete(id);
         if (resolved.kind === 'citation' && !route.params.has('drive') && resolved.drive && resolved.drive !== view?.drive) {
@@ -2198,6 +2201,9 @@ async function fetchItem(id, force = false) {
       }
     } else {
       fetchedItems.set(id, row);
+      if (id.startsWith('page-') && pendingBoundPages.delete(id) && row.kind === 'page' && !view?.pages?.[id]?.rows && hasBoundRows(row)) {
+        stalePages.add(id);
+      }
       if (row.kind === 'decision') reconcileDecisionReceipt(id, row);
     }
     if (itemFetchSeq.get(id) === myFetch) itemFetchSeq.delete(id);
@@ -2206,6 +2212,7 @@ async function fetchItem(id, force = false) {
     return row;
   } catch {
     if (switchSeq === seqAtStart && itemFetchSeq.get(id) === myFetch) {
+      if (id.startsWith('page-')) pendingBoundPages.delete(id);
       if (!fetchedItems.get(id)) fetchedItems.set(id, false);
       itemFetchSeq.delete(id);
       restorePreviewScroll();
@@ -2453,6 +2460,7 @@ function markStalePages(patch, isSnapshot) {
     if (val === null || val?.rows) {
       fetchedItems.delete(pid);
       stalePages.delete(pid);
+      pendingBoundPages.delete(pid);
     } else if (fetchedItems.get(pid) === false) {
       fetchedItems.delete(pid);
     } else if (fetchedItems.has(pid)) {
@@ -2464,6 +2472,8 @@ function markStalePages(patch, isSnapshot) {
     if (!pid.startsWith('page-') || view?.pages?.[pid]?.rows) continue;
     if ((item === null && isSnapshot) || (item?.kind === 'page' && (isSnapshot || hasBoundRows(item)))) {
       stalePages.add(pid);
+    } else if (item === null) {
+      pendingBoundPages.add(pid);
     }
   }
 }
@@ -2589,6 +2599,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   }
   itemFetchSeq.clear();
   stalePages.clear();
+  pendingBoundPages.clear();
   resolvedCitations.clear();
   hideCitation(true);
   streamDrive = drive;

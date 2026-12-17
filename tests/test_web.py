@@ -25439,3 +25439,291 @@ async def test_drive_shell_lets_unchanged_evidence_finish_during_stream_updates(
     assert result["afterLoad"]["detailOpen"] is True
     assert "Synthetic maple cadence evidence note." in result["afterLoad"]["evidenceText"]
     assert result["afterLoad"]["answer"] == "Keep"
+
+
+@pytest.mark.anyio
+async def test_drive_shell_refreshes_bound_evidence_changed_during_first_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_340.0)
+    daemon.submit("owner.said", "web/birch", {"text": "Birch sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-birch", "channel": None})
+    daemon.submit("task", d1, {"brief": "Check birch ledger", "needs": {"node": "work"}})
+    task_id = next(t.id for t in daemon.state.of(Task) if t.ask == d1)
+    run_id = next(r.id for r in daemon.state.of(Run) if r.about == task_id)
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep birch schedule?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Hold"}]}],
+            }
+        },
+    )
+    dec = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec,
+        {
+            "page": f"page-{dec}",
+            "title": "Keep birch schedule?",
+            "blocks": [
+                {"kind": "text", "text": "Synthetic birch bound cadence note."},
+                {"kind": "tasks", "scope": f"ask:{d1}"},
+            ],
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    hold_first = True
+    open_reads = 0
+    peak_reads = 0
+    total_reads = 0
+    completed_reads = 0
+    aborted_reads = 0
+    read_started = asyncio.Event()
+    release_first = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal open_reads, peak_reads, total_reads, completed_reads, aborted_reads
+        try:
+            raw = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        head = raw.decode("latin-1").split("\r\n")
+        method, target, _ = head[0].split(" ", 2)
+        path, _, _ = target.partition("?")
+        if method == "GET" and path == f"/api/item/page-{dec}":
+            open_reads += 1
+            total_reads += 1
+            peak_reads = max(peak_reads, open_reads)
+            try:
+                out = web.item_row(daemon.state, f"page-{dec}", daemon.now(), daemon.log)
+                if hold_first:
+                    read_started.set()
+                    eof = asyncio.create_task(reader.read(1))
+                    rel = asyncio.create_task(release_first.wait())
+                    done_wait = asyncio.create_task(finish.wait())
+                    try:
+                        done, _ = await asyncio.wait({eof, rel, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+                        if eof in done or done_wait in done:
+                            if eof in done:
+                                aborted_reads += 1
+                            writer.close()
+                            return
+                    finally:
+                        for task in (eof, rel, done_wait):
+                            task.cancel()
+                        if eof.done() and not eof.cancelled():
+                            eof.exception()
+                body = json.dumps(out, default=sorted).encode() if out else b""
+                writer.write(web.response(200 if out else 404, body))
+                await writer.drain()
+                completed_reads += 1
+                writer.close()
+                return
+            finally:
+                open_reads -= 1
+        replay = asyncio.StreamReader()
+        replay.feed_data(raw)
+
+        async def pump() -> None:
+            try:
+                while chunk := await reader.read(65536):
+                    replay.feed_data(chunk)
+            except ConnectionError:
+                pass
+            finally:
+                replay.feed_eof()
+
+        pumper = asyncio.create_task(pump())
+        try:
+            await channel.handle(replay, writer, True)
+        finally:
+            pumper.cancel()
+            await asyncio.gather(pumper, return_exceptions=True)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = """window.__es = { messages: 0 };
+      const NativeEventSource = window.EventSource;
+      window.EventSource = class extends NativeEventSource {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener('message', () => { window.__es.messages += 1; });
+        }
+      };
+      window.__fetches = { itemAborts: 0, actCompleted: 0 };
+      const NativeFetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input?.url ?? '';
+        const isItem = url.includes('/api/item/');
+        const isAct = url.includes('/act');
+        if (init?.signal && isItem) {
+          init.signal.addEventListener('abort', () => { window.__fetches.itemAborts += 1; });
+        }
+        return NativeFetch(input, init).then((res) => {
+          if (isAct) window.__fetches.actCompleted += 1;
+          return res;
+        });
+      };"""
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    result: dict[str, Any] = {}
+
+    async def drive(
+        devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object
+    ) -> tuple[str, bytes]:
+        nonlocal hold_first
+        tab_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        tab = (await devtools.call("Target.attachToTarget", {"targetId": tab_target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=tab)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session=tab)
+        await devtools.call("Page.bringToFront", {}, session=tab)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": False},
+            session=tab,
+        )
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session=tab)
+        nav = await devtools.call("Page.navigate", {"url": url}, session=tab)
+        await devtools.loaded(nav["loaderId"])
+        await asyncio.wait_for(read_started.wait(), timeout=6.0)
+        await _cdp_poll(
+            devtools,
+            tab,
+            f"Boolean(document.querySelector('[data-answer=\"{dec}\"]:not([disabled])'))",
+            "ready",
+        )
+
+        msgs_before = await devtools.evaluate("window.__es.messages", tab)
+        daemon.submit("run.ended", run_id, {"outcome": "ok", "dollars": 0.12, "result": "Birch ledger passed"})
+        daemon.submit("task", d1, {"brief": "Verify birch replica", "needs": {"node": "work"}})
+        channel.flush()
+        await _cdp_poll(devtools, tab, f"window.__es.messages > {msgs_before}", "bound-update")
+        await devtools.evaluate(raf2, tab)
+        msgs_at_release = await devtools.evaluate("window.__es.messages", tab)
+
+        result["duringFirstRead"] = {
+            "openReads": open_reads,
+            "peakReads": peak_reads,
+            "totalReads": total_reads,
+            "abortedReads": aborted_reads,
+            "itemAborts": await devtools.evaluate("window.__fetches.itemAborts", tab),
+        }
+
+        hold_first = False
+        release_first.set()
+        await _cdp_poll(
+            devtools,
+            tab,
+            "Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            "fold-ready",
+        )
+        await devtools.evaluate(
+            "(() => { const d = document.querySelector('.ds-detail-fold');"
+            " if (d && !d.open) d.querySelector(':scope > summary')?.click(); return true; })()",
+            tab,
+        )
+        await _cdp_poll(devtools, tab, "document.querySelector('.ds-detail-fold')?.open === true", "fold-open")
+        await _cdp_poll(
+            devtools,
+            tab,
+            "document.querySelector('#ds-cc-page')?.shadowRoot"
+            "?.querySelector('.cc-ring')?.getAttribute('aria-label') === '1 of 2 tasks done'"
+            " && (document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+            ".includes('Verify birch replica')",
+            "bound-refreshed-before-pick",
+        )
+        result["beforePick"] = {
+            "messagesDeltaAfterRelease": (await devtools.evaluate("window.__es.messages", tab)) - msgs_at_release,
+            "totalReads": total_reads,
+            "completedReads": completed_reads,
+            "abortedReads": aborted_reads,
+            "itemAborts": await devtools.evaluate("window.__fetches.itemAborts", tab),
+            "detailOpen": await devtools.evaluate("Boolean(document.querySelector('.ds-detail-fold')?.open)", tab),
+            "ringLabel": await devtools.evaluate(
+                "document.querySelector('#ds-cc-page')?.shadowRoot"
+                "?.querySelector('.cc-ring')?.getAttribute('aria-label') ?? ''",
+                tab,
+            ),
+            "evidenceText": await devtools.evaluate(
+                "document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? ''", tab
+            ),
+        }
+
+        await devtools.evaluate(f"document.querySelector('[data-answer=\"{dec}\"]')?.click(); true", tab)
+        await _cdp_poll(devtools, tab, "window.__fetches.actCompleted === 1", "pick-saved")
+        result["afterPick"] = {
+            "openReads": open_reads,
+            "totalReads": total_reads,
+            "completedReads": completed_reads,
+            "abortedReads": aborted_reads,
+            "fetches": await devtools.evaluate("({...window.__fetches})", tab),
+            "answer": daemon.state[dec].answer,
+        }
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec}?drive={d1}",
+            tmp_path / "bound-evidence-first-read-refresh",
+            size=(1280, 720),
+        )
+    finally:
+        finish.set()
+        release_first.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert result["duringFirstRead"] == {
+        "openReads": 1,
+        "peakReads": 1,
+        "totalReads": 1,
+        "abortedReads": 0,
+        "itemAborts": 0,
+    }
+    assert result["beforePick"]["messagesDeltaAfterRelease"] == 0
+    assert result["beforePick"]["totalReads"] == 2
+    assert result["beforePick"]["completedReads"] == 2
+    assert result["beforePick"]["abortedReads"] == 0
+    assert result["beforePick"]["itemAborts"] == 0
+    assert result["beforePick"]["detailOpen"] is True
+    assert result["beforePick"]["ringLabel"] == "1 of 2 tasks done"
+    assert "Synthetic birch bound cadence note." in result["beforePick"]["evidenceText"]
+    assert "Verify birch replica" in result["beforePick"]["evidenceText"]
+    assert result["afterPick"] == {
+        "openReads": 0,
+        "totalReads": 2,
+        "completedReads": 2,
+        "abortedReads": 0,
+        "fetches": {"itemAborts": 0, "actCompleted": 1},
+        "answer": "Keep",
+    }
