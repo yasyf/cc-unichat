@@ -932,7 +932,11 @@ def daemon_started(state: State, event: Event) -> Result:
     filled, seen, has_seen = d.get("answered_at", {}), set(d.get("following", ())), "following" in d
     stopping = set(d.get("stopping", ()))
     updates: list[Subject] = [replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live]
-    updates += [replace(state[id], answered_at=at) for id, at in filled.items()]
+    seqs = d.get("answer_seq", {})
+    fills = (state[id] for id in filled | seqs)
+    updates += [
+        replace(x, answered_at=filled.get(x.id, x.answered_at), answer_seq=seqs.get(x.id, x.answer_seq)) for x in fills
+    ]
     effects = [Effect("run.check", {"run": r.id}) for r in live if r.stream is not None]
     effects += [follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen]
     effects += [

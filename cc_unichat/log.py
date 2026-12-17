@@ -182,6 +182,11 @@ class Log:
         query = f"select subject, at, max(seq) from events where kind = ? and subject in ({marks}) group by subject"
         return {subject: at for subject, at, _ in self.db.execute(query, (kind, *subjects))}
 
+    def seq_at(self, kind: str, ats: Mapping[str, float | None]) -> dict[str, int]:
+        marks = ", ".join("?" * len(ats))
+        query = f"select subject, at, max(seq) from events where kind = ? and subject in ({marks}) group by subject, at"
+        return {subject: seq for subject, at, seq in self.db.execute(query, (kind, *ats)) if at == ats[subject]}
+
     def persist(
         self,
         before: State,
