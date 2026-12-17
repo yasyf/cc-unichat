@@ -19291,3 +19291,209 @@ async def test_drive_shell_drops_focused_link_on_href_change_and_keeps_unchanged
         assert row["changed"]["activeTag"] == "BODY"
         assert row["hashAfterChanged"] == row["changed"]["hashBeforeEnter"]
         assert row["afterUnchanged"] == expected_hash
+
+
+@pytest.mark.anyio
+async def test_drive_shell_drops_nav_focus_when_destination_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = [1_700_000_610.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "web/d1", {"text": "Birch telemetry"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-birch", "channel": None})
+    daemon.submit("task", d1, {"brief": "Telemetry retention check", "needs": {"node": "work"}})
+    now[0] += 1.0
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Rotate telemetry key?"}})
+    dec_a = f"dec-{daemon.state.seq}"
+    now[0] += 1.0
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Archive cold spans?"}})
+    dec_b = f"dec-{daemon.state.seq}"
+    now[0] += 1.0
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Compress daily logs?"}})
+    dec_done = f"dec-{daemon.state.seq}"
+    daemon.submit("decision.answered", dec_done, {"answer": "Yes", "source": "web"})
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    orig_served = web.served
+    streams: list[asyncio.StreamWriter] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/nav-applet.html":
+            return 200, picture.response(200, b"<!doctype html><html><body>Preview applet</body></html>", "text/html")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_focus(devtools: picture.DevTools, _url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+
+        async def send_key(key: str, code: str, text: str, vk: int) -> None:
+            for kind in ("keyDown", "keyUp"):
+                ev = {"type": kind, "key": key, "code": code, "text": text, "windowsVirtualKeyCode": vk}
+                await devtools.call("Input.dispatchKeyEvent", ev, session)
+
+        async def check_nav(
+            width: int,
+            height: int,
+            mobile: bool,
+            hash_path: str,
+            selector: str,
+            tag: str,
+            expected_next: str,
+            *,
+            open_answered: bool = False,
+        ) -> dict[str, Any]:
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            target = f"{base}?shell=drive&clearCache=1&vp={tag}{hash_path}"
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": target}, session))["loaderId"])
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+            if open_answered:
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    'Boolean(document.querySelector(".ds-answered-fold > summary"))',
+                    f"{tag}-answered-fold",
+                )
+                await devtools.evaluate('document.querySelector(".ds-answered-fold > summary").click()', session)
+            sel_js = json.dumps(selector)
+            next_card_js = json.dumps(f'[data-key="card-{expected_next}"]')
+            fold_cond = 'Boolean(document.querySelector(".ds-answered-fold")?.open) && ' if open_answered else ""
+            await _cdp_poll(
+                devtools,
+                session,
+                (
+                    f'{fold_cond}Boolean(document.querySelector("iframe.applet-frame")) '
+                    f'&& (document.querySelector({sel_js})?.getAttribute("href") ?? "").includes("applet=")'
+                ),
+                f"{tag}-applet-nav",
+            )
+            prep = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const el = document.querySelector({sel_js});
+                  el.focus({{ preventScroll: true }});
+                  window.__oldNav = el;
+                  return {{
+                    focused: document.activeElement === el,
+                    hrefBefore: el.getAttribute('href'),
+                    keyBefore: el.getAttribute('data-key'),
+                  }};
+                }})()""",
+                session,
+            )
+            await send_key("j", "KeyJ", "j", 74)
+            await _cdp_poll(
+                devtools,
+                session,
+                (
+                    f"location.hash.includes({json.dumps(expected_next)}) "
+                    f"&& Boolean(document.querySelector({next_card_js})) "
+                    f'&& !(document.querySelector({sel_js})?.getAttribute("href") ?? "").includes("applet=")'
+                ),
+                f"{tag}-moved-next",
+            )
+            after_j = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const el = document.querySelector({sel_js});
+                  return {{
+                    stillOnLink: document.activeElement === el,
+                    oldConnected: Boolean(window.__oldNav?.isConnected),
+                    activeTag: document.activeElement?.tagName ?? null,
+                    hrefAfter: el?.getAttribute('href') ?? null,
+                    keyAfter: el?.getAttribute('data-key') ?? null,
+                    hashAfterJ: location.hash,
+                  }};
+                }})()""",
+                session,
+            )
+            await send_key("Enter", "Enter", "\r", 13)
+            await asyncio.sleep(0.1)
+            after_enter = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  return {{
+                    hashAfterEnter: location.hash,
+                    cardAfterEnter: document.querySelector('.ds-card')?.getAttribute('data-key') ?? null,
+                  }};
+                }})()""",
+                session,
+            )
+            return prep | after_j | after_enter
+
+        waiting_sel = f'.ds-nav-list li[data-key="nav-{dec_a}"] a'
+        answered_sel = ".ds-answered-list a.ds-nav-item"
+        waiting_hash = f"#/queue/{dec_a}?drive={d1}&applet=/test/nav-applet.html"
+        answered_hash = f"#/item/{dec_done}?drive={d1}&applet=/test/nav-applet.html"
+        desktop_waiting = await check_nav(1280, 720, False, waiting_hash, waiting_sel, "w1280", dec_b)
+        phone_waiting = await check_nav(390, 844, True, waiting_hash, waiting_sel, "w390", dec_b)
+        desktop_answered = await check_nav(
+            1280, 720, False, answered_hash, answered_sel, "a1280", dec_a, open_answered=True
+        )
+        return (
+            json.dumps(
+                {
+                    "desktopWaiting": desktop_waiting,
+                    "phoneWaiting": phone_waiting,
+                    "desktopAnswered": desktop_answered,
+                }
+            ),
+            b"",
+        )
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_focus)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_a}?drive={d1}&applet=/test/nav-applet.html",
+            tmp_path / "nav-dest-focus",
+            size=(1280, 720),
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for name, kind, item_id, expected_next in (
+        ("desktopWaiting", "nav-link", dec_a, dec_b),
+        ("phoneWaiting", "nav-link", dec_a, dec_b),
+        ("desktopAnswered", "answered-link", dec_done, dec_a),
+    ):
+        res = got[name]
+        assert res["focused"] is True, (name, res)
+        assert "applet=" in res["hrefBefore"] and "applet=" not in res["hrefAfter"], (name, res)
+        assert res["keyBefore"] == json.dumps([kind, item_id, res["hrefBefore"]], separators=(",", ":")), (name, res)
+        assert res["keyAfter"] == json.dumps([kind, item_id, res["hrefAfter"]], separators=(",", ":")), (name, res)
+        assert res["stillOnLink"] is False and res["oldConnected"] is False and res["activeTag"] == "BODY", (name, res)
+        assert res["hashAfterEnter"] == res["hashAfterJ"] and expected_next in res["hashAfterEnter"], (name, res)
+        assert res["cardAfterEnter"] == f"card-{expected_next}", (name, res)
