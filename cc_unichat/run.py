@@ -1615,11 +1615,11 @@ class Host:
 
     async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
         why = f"lost: local process {pid} is gone" if pid else "lost: local process missing"
-        return closed(stream, run.id, info[2], why=why)
+        return closed(stream, run.id, info[2], why=why, paid=info[5], head=info[0])
 
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
         with open(stream, "rb") as spool, watched(spool) as wake:
-            return await appended(spool, run, offset, wake)
+            return await appended(spool, run, offset, wake, head=head)
 
     async def stop(self, run: Run, stream: Path, head: Mapping[str, Any], state: State) -> dict[str, Any] | None:
         if await ours(run.pid, stream):
@@ -1919,10 +1919,10 @@ async def appended(
     stream: Path | None = None,
     start_at: int = 0,
 ) -> Outcome | None:
-    is_pi = bool(head and head.get("driver") == pi.DRIVER)
+    is_pi = (h := head or {}).get("driver") == pi.DRIVER
     loop, tr, paid = asyncio.get_running_loop(), pi.Translator() if is_pi else codex.Translator(), {}
     emit, reported, since, start = PROGRESS.get(), run.progress, loop.time(), max(offset, start_at)
-    pos, held = start_at, b""
+    pos, held, resident = start_at, b"", is_pi and isinstance(h.get("resident"), str)
     result = at = exited = progress = None
     consumed, sent_consumed = set(), set(run.inbox[: run.read])
     if head:
@@ -1933,7 +1933,7 @@ async def appended(
         for line in lines:
             pos += len(line) + 1
             raw_ev = parse_json(line.removesuffix(b"\r"))
-            if is_pi and (s := pi.consumed_seq(raw_ev, run.id)) is not None:
+            if resident and (s := pi.consumed_seq(raw_ev, run.id)) is not None:
                 consumed.add(s)
             event = tr.translate(raw_ev)
             if event.get("type") == "assistant" and event["message"].get("usage"):
@@ -1941,18 +1941,18 @@ async def appended(
             match event.get("type"):
                 case "result":
                     result = event
-                    if is_pi:
+                    if resident:
                         exited = {"type": "ccu.exit", "code": 1 if event.get("is_error") else 0}
                         break
                 case "ccu.head":
                     at = event.get("head")
                 case "ccu.exit":
                     exited = event
-                    if is_pi:
+                    if resident:
                         break
                 case _ if pos > start:
                     progress = summary(event) or progress
-        if not exited and is_pi and stream is not None:
+        if not exited and resident and stream is not None:
             tail = pi.span_lines(stream)[1]
             if tail and tail[-1].get("type") == "ccu.exit":
                 exited = tail[-1]
@@ -1960,7 +1960,7 @@ async def appended(
             ex = dict({"head": at} | exited if at else exited)
             if consumed:
                 ex["consumed"] = sorted(consumed)
-            if done := ended_from(run, (head or {}, 0, result, ex, None, paid, pos, None), stream or Path(spool.name)):
+            if done := ended_from(run, (h, 0, result, ex, None, paid, pos, None), stream or Path(spool.name)):
                 return done
         fresh_consumed = consumed - sent_consumed
         dirty = bool(fresh_consumed) or (bool(progress) and progress != reported)
@@ -2014,7 +2014,7 @@ def inspect_stream(stream: Path, *, seen: set[str] | None = None) -> Spool:
     first, sep, rest = raw.partition(b"\n")
     head = parse_json(first) if sep else {}
     skip, is_pi = len(first) + 1 if sep else len(raw), head.get("driver") == pi.DRIVER
-    if is_pi and isinstance(head.get("resident"), str):
+    if resident := is_pi and isinstance(head.get("resident"), str):
         _, raw_events, size = pi.span_lines(stream, head=head, rest=rest)
     elif sep:
         raw_events, size = [head, *(parse_json(line) for line in rest.splitlines())], len(raw)
@@ -2030,7 +2030,7 @@ def inspect_stream(stream: Path, *, seen: set[str] | None = None) -> Spool:
     rev = list(reversed(events))
     result = next((e for e in rev if e.get("type") == "result"), None)
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
-    if exited is None and is_pi and result is not None:
+    if exited is None and resident and result is not None:
         exited = {"type": "ccu.exit", "code": 1 if result.get("is_error") else 0}
     if exited is not None:
         exited = dict(exited)

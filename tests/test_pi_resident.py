@@ -1187,6 +1187,7 @@ async def test_resident_and_oneshot_pi_lanes_pass_extensions_and_copy_tool_daemo
         d.submit("task", ask_id, {"brief": "oneshot check", "role": "find"})
         r_one = await wait_until(lambda: next((x for x in d.state.of(Run) if x.role == "find" and not x.open), None))
         assert r_one.outcome == "ok" and r_one.driver == pi.DRIVER
+        assert "oneshot ok" in (r_one.result or "")
 
         launches = [
             row
@@ -1205,6 +1206,59 @@ async def test_resident_and_oneshot_pi_lanes_pass_extensions_and_copy_tool_daemo
             assert "subagents" not in (agent_dir / "settings.json").read_text()
     finally:
         await cleanup_daemon(d, home, lane_id)
+
+
+@pytest.mark.anyio
+async def test_oneshot_pi_follow_and_inspect_wait_for_head_and_exit(tmp_path: Path) -> None:
+    stream = tmp_path / "oneshot.jsonl"
+    head = {"type": "ccu.start", "host": "local", "driver": pi.DRIVER}
+    settled = [
+        head,
+        {"type": "session", "id": "sid-oneshot"},
+        {"type": "agent_start"},
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "claude-haiku-5-5",
+                "responseId": "r1",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": "done work"}],
+                "usage": {"input": 100, "output": 20, "cacheRead": 0, "cacheWrite": 0},
+            },
+        },
+        {"type": "agent_end"},
+        {"type": "agent_settled", "aborted": False},
+    ]
+    stream.write_text("".join(json.dumps(ev) + "\n" for ev in settled))
+    info = run.inspect_stream(stream)
+    assert info[2] is not None and info[3] is None
+
+    r = Run(id="run-1", wait=None, role="find", about="task-1", stream=str(stream), driver=pi.DRIVER)
+    task = asyncio.create_task(run.LOCAL_HOST.follow(r, stream, head, 0, State().put(r)))
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    with stream.open("a") as out:
+        out.write(json.dumps({"type": "ccu.head", "head": "abc123def"}) + "\n")
+        out.write(json.dumps({"type": "ccu.exit", "code": 0}) + "\n")
+    outcome = await asyncio.wait_for(task, 2.0)
+    assert outcome is not None
+    kind, subject, data = outcome
+    assert (kind, subject, data["outcome"], data["head"], data["result"], data["session"]) == (
+        "run.ended",
+        "run-1",
+        "ok",
+        "abc123def",
+        "done work",
+        "sid-oneshot",
+    )
+    assert data["scoped"] is True and data["dollars"] > 0
+
+    crash = tmp_path / "crash.jsonl"
+    crash.write_text("".join(json.dumps(ev) + "\n" for ev in settled[:4]))
+    c_info = run.inspect_stream(crash)
+    _, _, c_data = await run.LOCAL_HOST.missing(r, crash, c_info, "1.0", 99999, State().put(r))
+    assert c_data["outcome"] == "lost" and c_data["scoped"] is True and c_data["dollars"] > 0
 
 
 @pytest.mark.anyio
