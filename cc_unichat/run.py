@@ -45,7 +45,7 @@ KEYS: dict[str, float] = {}
 RENEWING: dict[str, asyncio.Task[None]] = {}
 REFRESHING: dict[Path, asyncio.Lock] = {}
 RENEW, RENEW_TIMEOUT = PROFILES["hosts"]["renew_before"], 120.0
-REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT = 300.0, 30.0
+REMOTE_CONFIG_TTL, REMOTE_CONFIG_TIMEOUT, HOLD_CHECK_TIMEOUT = 300.0, 30.0, 10.0
 ATTACHING: dict[str, asyncio.Task[Outcome]] = {}
 PROGRESS: ContextVar[Callable[[str, Mapping[str, Any]], bool] | None] = ContextVar("progress", default=None)
 CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=None)
@@ -198,11 +198,7 @@ def projection(state: State, about: str) -> dict[str, Any]:
         for t in tasks
     ]
     slim = [{"id": r.id, "role": r.role, "outcome": r.outcome, "dollars": r.dollars} for r in runs]
-    holds = [
-        {"id": h.id, "why": h.why, "frees": spend.clock(state, h.wait.deadline)}
-        for h in state.live(Hold)
-        if h.wait.deadline is not None
-    ]
+    holds = spend.open_holds(state)
     out |= {"open": rows, "tasks": told, "runs": slim} | ({"holds": holds} if holds else {})
     out |= {"caps": lane_caps(state, subject)} if is_lane else {}
     n = subject.needs if (is_task := isinstance(subject, Task)) else {}
@@ -718,19 +714,67 @@ async def cleanup_checkouts(id: str, gate: Path) -> None:
             await output("git", "-C", str(target.clone), "worktree", "prune")
 
 
-def quota_hold(text: str) -> dict[str, Any]:
-    m = re.search(r"\bfreesAt\s+(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))", text)
-    if "start_window_exhausted" not in text or not m:
-        return {}
+def parse_iso(value: Any) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
     try:
-        until = datetime.fromisoformat(m[1]).timestamp()
+        dt = datetime.fromisoformat(value)
     except ValueError:
+        return None
+    return dt.timestamp() if dt.tzinfo is not None else None
+
+
+def usable_capacity(text: str | Mapping[str, Any]) -> bool:
+    raw = parse_json(text) if isinstance(text, str) else text
+    cost = raw.get("nextStartDollars")
+    ok = raw.get("ok") is not False and raw.get("canStart") is True
+    return ok and type(cost) in (int, float) and math.isfinite(cost) and cost >= 0
+
+
+def limits_wake(raw: Mapping[str, Any]) -> dict[str, Any]:
+    if raw.get("ok") is False:
         return {}
+    full = raw.get("startWindowFull") if isinstance(raw.get("startWindowFull"), Mapping) else {}
+    if (until := parse_iso(full.get("freesAt") or raw.get("freesAt") or raw.get("nextStartAt"))) is None:
+        return {}
+    win = full.get("window") if full.get("window") in ("minute", "hour", "day") else ""
+    lim = f"limit {n}" if type(n := full.get("limit")) is int and n > 0 else ""
+    detail = ", ".join(filter(None, (win, lim)))
+    return {"until": until} | ({"why": f"Box start limit ({detail})"} if detail else {})
+
+
+@executor("hold.check")
+async def hold_check(id: str, effect: Effect, state: State) -> Outcome | None:
+    h = state.subjects.get(hid := effect.data["hold"])
+    if not (isinstance(h, Hold) and h.open and h.wait.deadline == effect.data.get("deadline") and state.hold_waiters):
+        return None
+    try:
+        code, said = await asyncio.wait_for(
+            spawned("boat", "limits", "--json", "--no-update", stdin=""), HOLD_CHECK_TIMEOUT
+        )
+    except (OSError, TimeoutError, UnicodeDecodeError):
+        return None
+    if code != 0:
+        return None
+    raw = parse_json(said)
+    if usable_capacity(raw):
+        return "hold.released", hid, {"deadline": h.wait.deadline}
+    if h.check == h.wait.deadline and (wake := limits_wake(raw)):
+        return "hold.updated", hid, {"deadline": h.wait.deadline, **wake}
+    return None
+
+
+def quota_hold(text: str) -> dict[str, Any]:
+    if "start_window_exhausted" not in text:
+        return {}
+    m = re.search(r"\bfreesAt\s+(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:\d{2}))", text)
+    until = parse_iso(m[1]) if m else None
     w = re.search(r"\b(?:(minute|hour|day)\s+start window|window\s+(minute|hour|day))\b", text)
     win = (w[1] or w[2]) if w else ""
     lim = f"limit {lm[1]}" if (lm := re.search(r"\blimit\s+(\d+)\b", text)) else ""
     detail = ", ".join(filter(None, (win, lim)))
-    return {"hold": {"until": until, "why": f"Box start limit ({detail})" if detail else "Box start limit"}}
+    why = f"Box start limit ({detail})" if detail else "Box start limit"
+    return {"hold": {"why": why} | ({"until": until} if until is not None else {})}
 
 
 async def claim_box(step: str, **extra: Any) -> dict[str, Any]:

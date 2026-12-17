@@ -428,15 +428,41 @@ def summary(state: State, at: float, runs: list[Run] | None = None) -> dict[str,
     return out | {"meta_share": meta / total if total else 0.0, **hosts(state, at)}
 
 
+def hold_until(hold: model.Hold) -> float | None:
+    due = hold.wait.deadline if hold.wait else None
+    return None if due is None or hold.check == due else due
+
+
+def open_holds(state: State) -> list[dict[str, Any]]:
+    if not (isinstance(h := state.subjects.get(host.HOLD_BOX), model.Hold) and h.open):
+        return []
+    due = hold_until(h)
+    return [{"id": h.id, "why": h.why, "until": due, "frees": clock(state, due) if due is not None else "unknown"}]
+
+
+def task_hold(state: State, task: Task) -> dict[str, Any] | None:
+    if not task.open or not (rows := open_holds(state)):
+        return None
+    ids = set(task.wait.until)
+    for i in task.wait.until:
+        if isinstance(r := state.subjects.get(i), Run) and r.open and r.held is not None:
+            ids |= r.wait.until
+    return rows[0] if rows[0]["id"] in ids else None
+
+
 def hosts(state: State, at: float) -> dict[str, Any]:
-    (start, end), runs = bounds(at, zone := budget(state).zone), spent(state, at, zone)
-    loc = [
-        {"run": r.id, "role": r.role, "about": r.about, "started": r.started, "finished": r.finished}
-        for r in state.of(Run)
-        if local(r) and r.started is not None and r.started < end and (r.finished or end) >= start
-    ]
-    rel = sum(1 for r in runs if r.finished is not None and r.stream and host.holds(r))
-    return {"released": rel, "held": sorted(r.id for r in state.live(Run) if r.held is not None), "local": loc}
+    start, end = bounds(at, budget(state).zone)
+    loc, rel, held = [], 0, []
+    for r in state.of(Run):
+        if local(r) and r.started is not None and r.started < end and (r.finished or end) >= start:
+            loc.append({"run": r.id, "role": r.role, "about": r.about, "started": r.started, "finished": r.finished})
+        if r.finished is not None and start <= r.finished < end and r.stream and host.holds(r):
+            rel += 1
+        if r.open and r.held is not None:
+            held.append(r.id)
+    holds = open_holds(state)
+    waiting = sorted({*held, *(state.hold_waiters if holds else ())})
+    return {"released": rel, "held": waiting, "local": loc} | ({"holds": holds} if holds else {})
 
 
 def age(started: float | None, at: float) -> str:
@@ -465,6 +491,7 @@ def live(state: State, at: float) -> str:
         tail = f"  {box}" if box else ""
         runs.append(f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  {age(r.started, at)}{tail}")
     gens = host.generations(state)
+
     def why_held(r: Run) -> str:
         ids = r.wait.until if r.wait else ()
         return "spend" if BUDGET in ids else "quota" if host.HOLD_BOX in ids else "slot"
@@ -476,11 +503,7 @@ def live(state: State, at: float) -> str:
         f"  {r.id}  {r.role}  {r.lane or lane_of(state, r.id) or '-'}  held ({why_held(r)}, {r.about})"
         for r in sorted((r for r in state.live(Run) if r.held is not None), key=lambda r: run_order(state, gens, r))
     ]
-    holds = [
-        f"  {h.id}  {h.why}, frees {clock(state, h.wait.deadline)}"
-        for h in sorted(state.live(model.Hold), key=lambda h: h.id)
-        if h.wait.deadline is not None
-    ]
+    holds = [f"  {r['id']}  {r['why']}, frees {r['frees']}" for r in open_holds(state)]
     blocked = [
         f"  {t.id}  {t.role}  {t.lane}  blocked by {', '.join(f'{k} ({v})' for k, v in blk.items())}"
         for t in sorted(state.live(Task), key=lambda t: seq(t.id))
@@ -515,4 +538,8 @@ def brief(out: Mapping[str, Any], top: int = 10) -> str:
     sections = ((f"By lane ({len(by['lane'])})", "lane", top), ("By role", "role", None), ("By model", "model", None))
     rows = [s for title, k, n in sections for s in (f"{title}:", *ranked(by[k], n))]
     tail = [f"Per merged change: {usd(out['per_merged_change'])}", f"Per answered ask: {usd(out['per_answered_ask'])}"]
-    return "\n".join([*head, *rows, *tail, f"Meta share: {out['meta_share']:.0%}"])
+    holds = [f"  {h['id']}  {h['why']}, frees {h['frees']}" for h in out.get("holds") or ()]
+    extra = ([f"Holds ({len(holds)}):", *holds] if holds else []) + (
+        [f"Held ({len(hs)}): {', '.join(hs)}"] if (hs := out.get("held") or ()) else []
+    )
+    return "\n".join([*head, *rows, *tail, f"Meta share: {out['meta_share']:.0%}", *extra])
