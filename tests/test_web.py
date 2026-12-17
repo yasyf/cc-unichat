@@ -16015,3 +16015,156 @@ async def test_drive_shell_marks_active_counts_last_seen_across_disconnect_and_r
         assert "last seen" not in got["fresh"]["state"] and "refreshing…" not in got["fresh"]["state"]
         assert got["fresh"]["es"]["messages"] == 2
 
+
+@pytest.mark.anyio
+async def test_drive_shell_withdrawn_preview_card_drops_from_waiting_shows_closed_reason_and_disables_practice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_400.0
+    orig_served = web.served
+    reason = "Replaced by nightly rotation"
+    results: dict[str, Any] = {}
+
+    for name, width, height, mobile in (("phone390", 390, 844, True), ("desktop1280", 1280, 720, False)):
+        daemon = Daemon(Log(tmp_path / f"{name}.db"), {}, now=lambda: now)
+        daemon.submit("owner.said", "web/d1", {"text": "Harbor archive"})
+        d1 = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-harbor", "channel": None})
+        daemon.submit("task", d1, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+        daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Keep weekly archive?"}})
+        daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Prune cold snapshots?"}})
+        dec2 = f"dec-{daemon.state.seq}"
+        daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Trim old logs?"}})
+
+        def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+            if path == "/test/applet.html":
+                return 200, picture.response(200, b"<!doctype html><p>preview</p>", "text/html")
+            return orig_served(path, token, accept)
+
+        monkeypatch.setattr(web, "served", wrapped_served)
+        channel = web.Web(daemon)
+        server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+        base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        snap_js = f"""(() => {{
+          const practiceBtn = document.querySelector('[data-preview-mode="practice"]');
+          const choices = [...document.querySelectorAll('.preview-choice')];
+          return {{
+            state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+            navCount: document.querySelector('.ds-nav-count')?.textContent?.trim() ?? '',
+            navHrefs: [...document.querySelectorAll('.ds-nav-list a')].map((a) => a.getAttribute('href') ?? ''),
+            answeredFold: Boolean(document.querySelector('.ds-answered-fold')),
+            metaPos: document.querySelector('.ds-meta-pos')?.textContent?.trim() ?? '',
+            badge: document.querySelector('.applet-answer-head .applet-badge')?.textContent?.trim() ?? '',
+            note: document.querySelector('.applet-answer-note')?.textContent?.trim() ?? '',
+            receipt: document.querySelector('[data-key="receipt-{dec2}"]')?.textContent?.trim() ?? '',
+            practiceDisabled: Boolean(practiceBtn?.disabled),
+            practicePressed: practiceBtn?.getAttribute('aria-pressed') ?? '',
+            practicePicks: document.querySelectorAll('[data-practice-pick]').length,
+            practiceBanner: Boolean(document.querySelector('.practice-banner')),
+            allChoicesDisabled: choices.length > 0 && choices.every((b) => b.disabled),
+            cardText: document.querySelector('.applet-preview')?.textContent ?? '',
+          }};
+        }})()"""
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        reload_url = f"{base}?shell=drive#/queue/{dec2}?drive={d1}&applet=/test/applet.html"
+
+        async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+            target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+
+            async def wait_js(expr: str, label: str, timeout: float = 8.0) -> None:
+                end = time.monotonic() + timeout
+                while time.monotonic() < end:
+                    if await devtools.evaluate(expr, session):
+                        return
+                    await asyncio.sleep(0.02)
+                raise AssertionError(f"timeout:{label}")
+
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+            await devtools.evaluate("window.__ccuReady()", session)
+            await wait_js("Boolean(document.querySelector('[data-preview-mode=\"practice\"]'))", f"{name}-open")
+            await devtools.evaluate("document.querySelector('[data-preview-mode=\"practice\"]').click()", session)
+            await devtools.evaluate(raf2, session)
+            await devtools.evaluate(
+                f"document.querySelector('[data-practice-pick=\"{dec2}\"][data-value=\"Yes\"]').click()", session
+            )
+            await devtools.evaluate(raf2, session)
+            before = await devtools.evaluate(snap_js, session)
+
+            daemon.submit(
+                "say",
+                d1,
+                {
+                    "doc": {"title": reason, "blocks": [{"kind": "text", "text": "No longer needed."}]},
+                    "withdraws": dec2,
+                },
+            )
+            await wait_js(
+                "document.querySelector('.ds-state')?.textContent?.includes('2 waiting on you')", f"{name}-wd"
+            )
+            await devtools.evaluate(raf2, session)
+            await devtools.evaluate(
+                "document.querySelector('[data-preview-mode=\"practice\"]')?.dispatchEvent("
+                "new MouseEvent('click', { bubbles: true }))",
+                session,
+            )
+            await devtools.evaluate(raf2, session)
+            after_stream = await devtools.evaluate(snap_js, session)
+
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": "about:blank"}, session))["loaderId"])
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": reload_url}, session))["loaderId"])
+            await devtools.evaluate("window.__ccuReady()", session)
+            await wait_js("Boolean(document.querySelector('.applet-answer-note'))", f"{name}-reload")
+            await devtools.evaluate(raf2, session)
+            after_reload = await devtools.evaluate(snap_js, session)
+
+            results[name] = {"before": before, "after_stream": after_stream, "after_reload": after_reload, "dec2": dec2}
+            return json.dumps(results[name]), b""
+
+        monkeypatch.setattr(picture, "drive", drive)
+        try:
+            await picture.capture(
+                f"{base}?shell=drive&clearCache=1#/queue/{dec2}?drive={d1}&applet=/test/applet.html",
+                tmp_path / f"withdraw-{name}",
+                size=(width, height),
+            )
+        finally:
+            server.close()
+            if channel.timer:
+                channel.timer.cancel()
+            if daemon.timer:
+                daemon.timer.cancel()
+            for task in daemon.running:
+                task.cancel()
+            daemon.log.db.close()
+
+    for name in ("phone390", "desktop1280"):
+        got, dec2 = results[name], results[name]["dec2"]
+        assert got["before"]["metaPos"] == "Decision 2 of 3"
+        assert got["before"]["navCount"] == "3" and len(got["before"]["navHrefs"]) == 3
+        assert got["before"]["practiceBanner"] is True and got["before"]["practicePicks"] == 2
+
+        for phase in ("after_stream", "after_reload"):
+            snap = got[phase]
+            assert "2 waiting on you" in snap["state"], (name, phase, snap)
+            assert snap["navCount"] == "2" and len(snap["navHrefs"]) == 2
+            assert all(dec2 not in href for href in snap["navHrefs"])
+            assert snap["answeredFold"] is False
+            assert snap["metaPos"] == "Closed decision"
+            assert snap["badge"] == "Closed decision"
+            assert reason in snap["note"] and reason in snap["receipt"]
+            assert "Answered" not in snap["cardText"]
+            assert snap["practiceDisabled"] is True and snap["practicePressed"] == "false"
+            assert snap["practicePicks"] == 0 and snap["practiceBanner"] is False
+            assert snap["allChoicesDisabled"] is True
+
+

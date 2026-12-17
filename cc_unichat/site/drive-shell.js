@@ -422,7 +422,10 @@ function visibleQueueItems() {
   const merged = [...open];
   const activeId = queueTargetId() || focusId;
   const kept = [...answeredSlots.entries()]
-    .filter(([id, s]) => !openIds.has(id) && s.drive === view.drive && (id === activeId || canUndo(decisionOf(id)) || receipts.has(id) || inFlight.has(id)))
+    .filter(([id, s]) => {
+      const dec = decisionOf(id);
+      return !openIds.has(id) && s.drive === view.drive && !(dec && !dec.open && !dec.answer) && (id === activeId || canUndo(dec) || receipts.has(id) || inFlight.has(id));
+    })
     .sort(([, a], [, b]) => a.index - b.index);
   for (const [, s] of kept) merged.splice(Math.min(s.index, merged.length), 0, s.item);
   return merged;
@@ -1114,11 +1117,12 @@ function renderDecisionCard(ctx, skipPreview = false) {
   const recordedAnswer = dec
     ? (!dec.open ? (dec.answer ?? null) : null)
     : (rec?.phase === 'conflict' ? rec.recorded : (rec?.phase === 'saved' ? rec.label : null));
+  const withdrawn = Boolean(closed && !recordedAnswer);
 
   const title = change ? formatPrTitle(change.title || item.title) : cleanLabel(dec?.title || item.title, 'Decision');
   const posParts = [];
   if (index >= 0 && total > 0) posParts.push(`<span class="ds-meta-pos">${change ? 'PR' : 'Decision'} ${index + 1} of ${total}</span>`);
-  else posParts.push(`<span class="ds-meta-pos">${closed ? 'Answered decision' : (change ? 'PR approval' : 'Decision')}</span>`);
+  else posParts.push(`<span class="ds-meta-pos">${closed ? (withdrawn ? 'Closed decision' : 'Answered decision') : (change ? 'PR approval' : 'Decision')}</span>`);
   if (options.length) posParts.push(`<span>${options.length} ${options.length === 1 ? 'option' : 'options'}</span>`);
   if (item.since != null) posParts.push(`<span>waiting ${esc(relative(item.since))}</span>`);
 
@@ -1271,7 +1275,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
         ${pickControlsHtml}
         <button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button>
       </div>
-      <span class="ds-explore-hint">${closed ? 'Answered · exploring only' : (options.length > 9 ? 'Explore with ↑↓ or filter · deliberate Pick commits' : 'Explore with ↑↓ or tap · deliberate Pick commits')}</span>
+      <span class="ds-explore-hint">${closed ? (withdrawn ? 'Closed · exploring only' : 'Answered · exploring only') : (options.length > 9 ? 'Explore with ↑↓ or filter · deliberate Pick commits' : 'Explore with ↑↓ or tap · deliberate Pick commits')}</span>
     </div>
     ${askFormHtml}
   </article>${detailsHtml}${questionsHtml}`;
@@ -1914,7 +1918,7 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
     const targetId = queueTargetId() || focusId;
     if (targetId && !nextOpenIds.has(targetId)) {
       const dec = next.decisions?.[targetId] ?? fetchedItems.get(targetId);
-      if (dec && !dec.open) pinClosedSlot(targetId, prevList, next.drive);
+      if (dec && !dec.open && dec.answer) pinClosedSlot(targetId, prevList, next.drive);
     }
   }
   view = next;
@@ -1964,7 +1968,8 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   const queuedIds = new Set((view?.queue ?? []).map((q) => q.id));
   for (const [id, slot] of [...answeredSlots]) {
     if (isPending(id)) continue;
-    if (queuedIds.has(id) || (slot.drive === view.drive && isDroppedDecision(id) && isCaughtUp(id))) {
+    const dec = decisionOf(id);
+    if (queuedIds.has(id) || (dec && !dec.open && !dec.answer) || (slot.drive === view.drive && isDroppedDecision(id) && isCaughtUp(id))) {
       answeredSlots.delete(id);
     }
   }
@@ -2154,7 +2159,7 @@ window.addEventListener('pageshow', (event) => {
 });
 
 window.addEventListener('message', (event) => {
-  appletPreview.handleAppletMessage(event, previewStore, () => render());
+  appletPreview.handleAppletMessage(event, previewStore, () => render(), (id) => Boolean(decisionOf(id) && !decisionOf(id).open));
 });
 
 document.addEventListener('cc-open', (event) => {
@@ -2232,7 +2237,7 @@ document.addEventListener('click', (event) => {
     setTimeout(() => { cancelDeferredClassic(); render(); }, 0);
     return;
   }
-  if (appletPreview.handleAppletClick(event, previewStore, () => render())) return;
+  if (appletPreview.handleAppletClick(event, previewStore, () => render(), (id) => Boolean(decisionOf(id) && !decisionOf(id).open))) return;
 
   const inspect = event.target.closest('[data-inspect-opt]');
   if (inspect) {
@@ -2480,9 +2485,9 @@ document.addEventListener('keydown', (event) => {
   }
   if (event.key === 'u') {
     const ctx = activeDecisionContext();
-    const preview = ctx?.item ? activeAppletPreview(ctx.item.id) : null;
-    if (appletPreview.handleAppletKeydown(event, { item: ctx?.item, preview, store: previewStore, route, onUpdate: () => render(), allowDigitPractice: false })) return;
     const dec = ctx?.item ? decisionOf(ctx.item.id) : null;
+    const preview = ctx?.item ? activeAppletPreview(ctx.item.id) : null;
+    if (appletPreview.handleAppletKeydown(event, { item: ctx?.item, preview, store: previewStore, route, closed: Boolean(dec && !dec.open), onUpdate: () => render(), allowDigitPractice: false })) return;
     if (ctx?.item && canUndo(dec)) { event.preventDefault(); submitUndo(ctx.item.id, dec?.answer_seq); }
   }
 });
