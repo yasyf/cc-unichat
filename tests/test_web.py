@@ -7355,6 +7355,97 @@ async def test_digit_pressed_on_a_decision_map_leaves_it_unanswered(
     assert got["acts"] == [f"key:{dec}"]
 
 
+@pytest.mark.anyio
+async def test_digit_pressed_in_an_image_lightbox_leaves_it_unanswered_until_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    pixel = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Roll back?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    dec = f"dec-{daemon.state.seq}"
+    daemon.submit("page", dec, {"title": "Roll back?", "blocks": [{"kind": "image", "src": pixel, "alt": "Errors"}]})
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    setup = """(async () => {
+      window.raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      window.inPage = (sel) =>
+        [...document.querySelectorAll("cc-page")].map((p) => p.shadowRoot?.querySelector(sel)).find(Boolean);
+      window.until = async (sel) => { let el; while (!(el = inPage(sel))) await raf2(); return el; };
+      await window.__ccuReady();
+      window.acts = [];
+      window.statuses = [];
+      const origFetch = window.fetch;
+      window.fetch = async (...args) => {
+        if (String(args[0]) !== "/act") return origFetch(...args);
+        acts.push(JSON.parse(args[1].body).action);
+        const res = await origFetch(...args);
+        statuses.push(res.status);
+        return res;
+      };
+    })()"""
+    close = 'until("dialog.cc-lightbox[open] .cc-lightbox-close")'
+    digit = {"key": "1", "code": "Digit1", "text": "1", "windowsVirtualKeyCode": 49}
+    escape = {"key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}
+    steps = {
+        "open": (f'(await until(".cc-image-trigger")).click(), {close}', digit),
+        "escape": (close, escape),
+        "closed": ('document.querySelector("[data-command=keys]")', digit),
+    }
+    focus = """(async () => {
+      const el = await (%s);
+      el.focus();
+      let at = document.activeElement;
+      while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
+      return at === el;
+    })()"""
+    after = """(async () => {
+      await raf2();
+      while (statuses.length < acts.length) await raf2();
+      return [acts.length, Boolean(inPage("dialog.cc-lightbox[open]"))];
+    })()"""
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+        await devtools.evaluate(setup, session)
+        seen = {}
+        for name, (find, key) in steps.items():
+            focused = await devtools.evaluate(focus % find, session)
+            for kind in ("keyDown", "keyUp"):
+                await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
+            seen[name] = [focused, *await devtools.evaluate(after, session)]
+        return json.dumps({"seen": seen, "acts": await devtools.evaluate("acts", session)}), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        probe, _ = await picture.capture(f"{base}#/item/{dec}", tmp_path / "lightbox-digit", size=(1280, 720))
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(probe)
+    assert got["seen"] == {"open": [True, 0, True], "escape": [True, 0, False], "closed": [True, 1, False]}
+    assert got["acts"] == [f"key:{dec}"]
+    assert daemon.state[dec].open is False and daemon.state[dec].answer == "Yes"
+
+
 def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
     site = (web.SITE / "app.js").read_text()
     helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]
