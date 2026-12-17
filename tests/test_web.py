@@ -9166,8 +9166,9 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
         [
             "const now = 1_700_000_100, future = now + 600;",
             "Date.now = () => now * 1000;",
-            "let view = { drive: 'ask-1', queue: [], pages: {}, changes: {",
-            "  'o/r#1': { id: 'o/r#1', title: 'Fix bug', head: 'h1', status: 'open', options: ['Hold', 'Merge'] },",
+            "let view = { drive: 'ask-1', queue: [], pages: {}, asks: {}, tasks: {}, runs: [], changes: {",
+            "  'o/r#1': { id: 'o/r#1', title: 'Fix bug', head: 'h1', status: 'open',",
+            "    approval: 'dec-2', options: ['Hold', 'Merge'] },",
             "}, decisions: {",
             "  'dec-1': { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10, answered_at: now - 5,",
             "    undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] },",
@@ -9177,13 +9178,17 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
             "let lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 }, focusId = 'dec-1';",
             "let focusIndex = 0, goKey = 0, undoneCalls = 0;",
-            "const receipts = new Map(), drafts = new Map(), patched = {}, posts = [];",
-            "const citeState = { id: null }, Element = Object;",
+            "const receipts = new Map(), drafts = new Map(), docs = new Map(), patched = {}, posts = [];",
+            "const citeState = { id: null }, Element = Object, CSS = { escape: (s) => String(s) };",
             "const document = { activeElement: null, querySelectorAll: () => [] };",
             "const patch = (s, h) => { patched[s] = h; };",
             "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: 'tok' } : null);",
             "const inline = (t) => esc(t), token = (s) => String(s), queueSlots = () => [];",
-            "const fetchItem = () => Promise.resolve(), pageDecisionId = () => null;",
+            "const humanizeRow = () => {}, humanizePageRows = () => {}, pageDecisionId = () => null;",
+            "const isPrimaryDecision = () => false, link = (_h, t) => t, runChip = () => '';",
+            "const thread = () => '', relatedItems = () => '';",
+            "const subject = (id) => (id === 'o/r#1' ? { kind: 'Pull request', title: 'Fix bug',",
+            "  data: view.changes['o/r#1'] } : null);",
             "const openComposer = () => {}, isQueuePage = () => true, step = () => {};",
             "const prStatus = () => ({ status: 'waiting', tone: 'neutral' });",
             "const parsePrBody = () => ({ media: [], diagrams: [], sections: {}, risk: '' });",
@@ -9191,26 +9196,64 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             "const prStack = () => null, prKey = (c) => c.id;",
             "const undone = () => { undoneCalls += 1; };",
             "const focusedItem = { id: 'dec-1', kind: 'decision', options: ['Yes', 'No'] };",
+            "const prQueueItem = { id: 'dec-2', kind: 'change', change: 'o/r#1', title: 'Fix bug',",
+            "  why: 'waiting on you', rank: 2, runs: [], options: ['Hold', 'Merge'] };",
             "const currentActionItem = () => focusedItem;",
             "const render = () => { renderReceipt(); };",
             "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
             "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
             *(
                 fn(n)
-                for n in ("formatWhen", "answeredText", "actionReceipt", "choices", "renderReceipt", "prCardBlock")
+                for n in (
+                    "formatWhen",
+                    "answeredText",
+                    "actionReceipt",
+                    "choices",
+                    "renderReceipt",
+                    "prCardBlock",
+                    "prCardPage",
+                    "renderHostedCard",
+                    "focusCard",
+                    "itemHTML",
+                )
             ),
+            fn("fetchItem", async_=True),
+            "const pendingFetches = [], rawFetchItem = fetchItem;",
+            "fetchItem = (...args) => { const p = rawFetchItem(...args); pendingFetches.push(p); return p; };",
             fn("act", async_=True),
             f"const onClick = {click_fn};",
             f"const onKey = {key_fn};",
-            "const queue = [];",
-            "globalThis.fetch = async (_url, opts) => {",
+            "const queue = [], itemQueue = [], serverDecisions = {};",
+            "const resp = (status, data) => ({ status, ok: status >= 200 && status < 300, json: async () => data });",
+            "globalThis.fetch = async (url, opts = {}) => {",
+            "  const u = String(url);",
+            "  if (u.startsWith('/api/item/')) {",
+            "    const id = decodeURIComponent(u.slice('/api/item/'.length));",
+            "    const next = itemQueue.length ? itemQueue.shift() : null;",
+            "    if (next) return typeof next === 'function' ? await next(id) : next;",
+            "    const row = serverDecisions[id];",
+            "    return row ? resp(200, { kind: 'decision', ...row }) : resp(404, { error: 'missing' });",
+            "  }",
             "  const body = JSON.parse(opts.body);",
             "  posts.push(body);",
             "  const next = queue.shift();",
             "  return typeof next === 'function' ? await next(body) : next;",
             "};",
-            "const resp = (status, data) => ({ status, json: async () => data });",
             "const tick = () => new Promise((r) => setTimeout(r, 0));",
+            "const drainFetches = () => Promise.all(pendingFetches.splice(0));",
+            "const snapPrHosts = () => {",
+            "  const queueHtml = focusCard(prQueueItem);",
+            "  const queueDoc = docs.get('pr-focus-dec-2').blocks[0];",
+            "  route = { page: 'item', id: 'o/r#1', params: new URLSearchParams() };",
+            "  const itemHtml = itemHTML();",
+            "  const itemDoc = docs.get('pr-item-o/r#1').blocks[0];",
+            "  route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "  const hostedHtml = renderHostedCard({ kind: 'pr', id: 'o/r#1', card: 'dec-2',",
+            "    title: 'Fix bug', head: 'h1', status: 'open', options: ['Hold', 'Merge'] });",
+            "  const hostedDoc = docs.get('pr-host-o/r#1').blocks[0];",
+            "  return { queue: { html: queueHtml, doc: queueDoc }, item: { html: itemHtml, doc: itemDoc },",
+            "    hosted: { html: hostedHtml, doc: hostedDoc } };",
+            "};",
             "(async () => {",
             "  const initialChoices = choices(focusedItem);",
             "  let releaseHeld;",
@@ -9223,19 +9266,57 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             "  const btn = { dataset: { undo: 'dec-1', answerSeq: '10' } };",
             "  onClick({ target: { closest: (sel) => (sel === '[data-undo]' ? btn : null) } });",
             "  const heldBody = await heldReady;",
-            "  view.decisions['dec-1'] = { ...view.decisions['dec-1'], answer: 'No', answer_seq: 12, picked: ['No'] };",
+            "  view.decisions['dec-1'] = { ...view.decisions['dec-1'], answer: 'No', answer_seq: 12,",
+            "    answered_at: now - 2, undo_until: future + 5, picked: ['No'] };",
+            "  serverDecisions['dec-1'] = view.decisions['dec-1'];",
             "  releaseHeld();",
             "  await tick();",
+            "  await drainFetches();",
             "  const afterWinner409 = {",
             "    choices: choices(focusedItem), footer: patched['#receipt'], undoneCalls, dec: view.decisions['dec-1'],",
             "  };",
             "  receipts.clear();",
             "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10,",
             "    answered_at: now - 5, undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] };",
+            "  let releaseStale409, releaseStaleItem;",
+            "  const stale409Ready = new Promise((r) => {",
+            "    queue.push(() => new Promise((res) => {",
+            "      releaseStale409 = () => res(resp(409, { error: 'Answer changed', answer: 'No', answer_seq: 12 }));",
+            "      r();",
+            "    }));",
+            "  });",
+            "  const staleItemReady = new Promise((r) => {",
+            "    itemQueue.push(() => new Promise((res) => {",
+            "      releaseStaleItem = () => res(resp(200, { kind: 'decision', id: 'dec-1', open: false,",
+            "        answer: 'Yes', answer_seq: 16, answered_at: now - 1, undo_until: future + 30,",
+            "        picked: ['Yes'], options: ['Yes', 'No'] }));",
+            "      r();",
+            "    }));",
+            "  });",
+            "  const pendingStale409 = act('undo:dec-1', '',",
+            "    { receiptId: 'dec-1', label: 'Undo', undo: true, answerSeq: 10 });",
+            "  await stale409Ready;",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 16,",
+            "    answered_at: now - 1, undo_until: future + 30, picked: ['Yes'], options: ['Yes', 'No'] };",
+            "  releaseStale409();",
+            "  await pendingStale409;",
+            "  await staleItemReady;",
+            "  const stale409Immediate = { dec: view.decisions['dec-1'], choices: choices(focusedItem) };",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: true, answer: null, answer_seq: null,",
+            "    answered_at: null, undo_until: null, picked: [], options: ['Yes', 'No'] };",
+            "  releaseStaleItem();",
+            "  await drainFetches();",
+            "  const staleItemVsStream = { dec: view.decisions['dec-1'], choices: choices(focusedItem) };",
+            "  receipts.clear();",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10,",
+            "    answered_at: now - 5, undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] };",
+            "  serverDecisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 14,",
+            "    answered_at: now - 1, undo_until: future + 10, picked: ['Yes'], options: ['Yes', 'No'] };",
             "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 };",
             "  queue.push(resp(409, { error: 'Answer changed', answer: 'Yes', answer_seq: 14 }));",
             "  const sameLabelOk = await act('undo:dec-1', '',",
             "    { receiptId: 'dec-1', label: 'Undo', undo: true, answerSeq: 10 });",
+            "  await drainFetches();",
             "  const afterSameLabel409 = {",
             "    ok: sameLabelOk, choices: choices(focusedItem), dec: view.decisions['dec-1'],",
             "  };",
@@ -9243,9 +9324,12 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 };",
             "  renderReceipt();",
             "  const supersededFooter = { footer: patched['#receipt'], lastAnswer };",
+            "  serverDecisions['dec-1'] = { id: 'dec-1', open: true, answer: null, answer_seq: null,",
+            "    answered_at: null, undo_until: null, picked: [], options: ['Yes', 'No'] };",
             "  queue.push(resp(409, { error: 'Already open', answer: null, answer_seq: null }));",
             "  onKey({ key: 'u', target: { closest: () => null }, preventDefault() {} });",
             "  await tick();",
+            "  await drainFetches();",
             "  const afterOpen409 = { choices: choices(focusedItem), undoneCalls, dec: view.decisions['dec-1'] };",
             "  receipts.clear();",
             "  queue.push(resp(200, { seq: 18 }), resp(200, { seq: 19 }));",
@@ -9265,15 +9349,64 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             "  const afterSupersededReconcile = {",
             "    reconciledSuperseded, receiptLeft: receipts.has('dec-1'), choices: choices(focusedItem),",
             "  };",
+            "  receipts.clear();",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10,",
+            "    answered_at: now - 5, undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] };",
+            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 };",
+            "  let rejectDrop;",
+            "  const dropReady = new Promise((r) => {",
+            "    queue.push(() => new Promise((_res, rej) => {",
+            "      rejectDrop = () => rej(new TypeError('Failed to fetch')); r();",
+            "    }));",
+            "  });",
+            "  const pendingDrop = act('undo:dec-1', '',",
+            "    { receiptId: 'dec-1', label: 'Undo', undo: true, answerSeq: 10 });",
+            "  await dropReady;",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'No', answer_seq: 12,",
+            "    answered_at: now - 1, undo_until: future + 5, picked: ['No'], options: ['Yes', 'No'] };",
+            "  rejectDrop();",
+            "  const droppedFirstOk = await pendingDrop;",
+            "  const droppedStreamFirst = {",
+            "    ok: droppedFirstOk, receiptLeft: receipts.has('dec-1'), unresolved: hasUnresolved(),",
+            "    uncertain: receipts.get('dec-1')?.uncertain ?? '',",
+            "    receipt: actionReceipt('dec-1'), footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  receipts.clear();",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10,",
+            "    answered_at: now - 5, undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] };",
+            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 };",
+            "  queue.push(() => Promise.reject(new TypeError('Failed to fetch')));",
+            "  const droppedAfterOk = await act('undo:dec-1', '',",
+            "    { receiptId: 'dec-1', label: 'Undo', undo: true, answerSeq: 10 });",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'No', answer_seq: 12,",
+            "    answered_at: now - 1, undo_until: future + 5, picked: ['No'], options: ['Yes', 'No'] };",
+            "  const reconciledDropped = reconcileReceipt('dec-1', view.decisions['dec-1']);",
+            "  const droppedStreamAfter = {",
+            "    ok: droppedAfterOk, reconciledDropped, receiptLeft: receipts.has('dec-1'),",
+            "    unresolved: hasUnresolved(), uncertain: receipts.get('dec-1')?.uncertain ?? '',",
+            "    receipt: actionReceipt('dec-1'), footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  receipts.clear();",
+            "  serverDecisions['dec-2'] = { id: 'dec-2', open: false, answer: 'Hold', answer_seq: 22,",
+            "    answered_at: now - 1, undo_until: future + 20, picked: ['Hold'],",
+            "    options: ['Hold', 'Merge'], change: 'o/r#1' };",
             "  queue.push(resp(409, { error: 'Answer changed', answer: 'Hold', answer_seq: 22 }));",
             "  await act('undo:dec-2', '', { receiptId: 'dec-2', label: 'Undo', undo: true, answerSeq: 20 });",
+            "  await drainFetches();",
             "  const prWinner = prCardBlock(view.changes['o/r#1'], view.decisions['dec-2']);",
+            "  const prHostsWinner = snapPrHosts();",
+            "  serverDecisions['dec-2'] = { id: 'dec-2', open: true, answer: null, answer_seq: null,",
+            "    answered_at: null, undo_until: null, picked: [], options: ['Hold', 'Merge'], change: 'o/r#1' };",
             "  queue.push(resp(409, { error: 'Already open', answer: null, answer_seq: null }));",
             "  await act('undo:dec-2', '', { receiptId: 'dec-2', label: 'Undo', undo: true, answerSeq: 22 });",
+            "  await drainFetches();",
             "  const prOpen = prCardBlock(view.changes['o/r#1'], view.decisions['dec-2']);",
+            "  const prHostsOpen = snapPrHosts();",
             "  console.log(JSON.stringify({",
-            "    initialChoices, heldBody, posts, afterWinner409, afterSameLabel409, supersededFooter,",
-            "    afterOpen409, afterOptimisticAnswer, afterOptimisticUndo, afterSupersededReconcile, prWinner, prOpen,",
+            "    initialChoices, heldBody, posts, afterWinner409, stale409Immediate, staleItemVsStream,",
+            "    afterSameLabel409, supersededFooter, afterOpen409, afterOptimisticAnswer, afterOptimisticUndo,",
+            "    afterSupersededReconcile, droppedStreamFirst, droppedStreamAfter,",
+            "    prWinner, prHostsWinner, prOpen, prHostsOpen,",
             "  }));",
             "})().catch((e) => { console.error(e); process.exit(1); });",
         ]
@@ -9294,8 +9427,11 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
     ] == [
         ("undo:dec-1", "", 10),
         ("undo:dec-1", "", 10),
+        ("undo:dec-1", "", 10),
         ("key:dec-1", "u", 14),
         ("key:dec-1", "u", 18),
+        ("undo:dec-1", "", 10),
+        ("undo:dec-1", "", 10),
         ("undo:dec-1", "", 10),
         ("undo:dec-2", "", 20),
         ("undo:dec-2", "", 22),
@@ -9303,13 +9439,27 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
 
     w409 = got["afterWinner409"]
     assert w409["undoneCalls"] == 0 and w409["dec"]["answer"] == "No" and w409["dec"]["answer_seq"] == 12
+    assert w409["dec"]["answered_at"] == 1_700_000_098 and w409["dec"]["undo_until"] == 1_700_000_705
     assert "Undone" not in w409["choices"] and "Answer changed" in w409["choices"]
     assert 'data-undo="dec-1" data-answer-seq="12"' in w409["choices"]
     assert btns(w409["choices"]) == [("Yes", False, True), ("No", True, True)]
     assert "Answer changed" in w409["footer"] and "data-undo=" not in w409["footer"]
 
+    stale_imm = got["stale409Immediate"]
+    assert stale_imm["dec"]["answer"] == "Yes" and stale_imm["dec"]["answer_seq"] == 16
+    assert stale_imm["dec"]["answered_at"] == 1_700_000_099 and stale_imm["dec"]["undo_until"] == 1_700_000_730
+    assert "Answer changed" in stale_imm["choices"] and 'data-undo="dec-1" data-answer-seq="16"' in stale_imm["choices"]
+    assert btns(stale_imm["choices"]) == [("Yes", True, True), ("No", False, True)]
+
+    stale_item = got["staleItemVsStream"]
+    assert stale_item["dec"]["open"] is True and stale_item["dec"]["answer"] is None
+    assert stale_item["dec"]["answer_seq"] is None
+    assert "Answer changed" in stale_item["choices"] and "data-undo=" not in stale_item["choices"]
+    assert btns(stale_item["choices"]) == [("Yes", False, False), ("No", False, False)]
+
     same = got["afterSameLabel409"]
     assert same["ok"] is False and same["dec"]["answer"] == "Yes" and same["dec"]["answer_seq"] == 14
+    assert same["dec"]["answered_at"] == 1_700_000_099 and same["dec"]["undo_until"] == 1_700_000_710
     assert "Undone" not in same["choices"] and "Answer changed" in same["choices"]
     assert 'data-undo="dec-1" data-answer-seq="14"' in same["choices"]
     assert btns(same["choices"]) == [("Yes", True, True), ("No", False, True)]
@@ -9329,5 +9479,29 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
     assert sup["reconciledSuperseded"] is True and sup["receiptLeft"] is False
     assert "Undone" not in sup["choices"] and 'data-undo="dec-1" data-answer-seq="22"' in sup["choices"]
 
-    assert got["prWinner"]["answered"] == {"label": "Hold", "head": "h1", "error": "Answer changed"}
+    drop_first = got["droppedStreamFirst"]
+    assert drop_first["ok"] is False and drop_first["receiptLeft"] is True and drop_first["unresolved"] is True
+    assert "Connection dropped before confirmation" in drop_first["uncertain"]
+    assert "Connection dropped before confirmation" in drop_first["receipt"]
+    assert "Connection dropped before confirmation" in drop_first["footer"]
+
+    drop_after = got["droppedStreamAfter"]
+    assert drop_after["ok"] is False and drop_after["reconciledDropped"] is False
+    assert drop_after["receiptLeft"] is True and drop_after["unresolved"] is True
+    assert "Connection dropped before confirmation" in drop_after["uncertain"]
+    assert "Connection dropped before confirmation" in drop_after["receipt"]
+    assert "Connection dropped before confirmation" in drop_after["footer"]
+
+    expected_pr_answered = {"label": "Hold", "at": 1_700_000_099, "head": "h1"}
+    assert got["prWinner"]["answered"] == expected_pr_answered and "error" not in got["prWinner"]["answered"]
+    for host in got["prHostsWinner"].values():
+        assert host["doc"]["answered"] == expected_pr_answered and "error" not in host["doc"]["answered"]
+        assert host["doc"]["options"] == ["Hold", "Merge"]
+        assert 'class="item-receipt action-error"' in host["html"] and "Answer changed" in host["html"]
+        assert 'data-undo="dec-2" data-answer-seq="22"' in host["html"]
+
     assert "answered" not in got["prOpen"]
+    for host in got["prHostsOpen"].values():
+        assert "answered" not in host["doc"]
+        assert 'class="item-receipt action-error"' in host["html"] and "Already open" in host["html"]
+        assert 'data-undo="dec-2"' not in host["html"]
