@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import re
 import sqlite3
 import time
 import warnings
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -1597,49 +1596,9 @@ def test_events_secondary_indexes_are_idempotent_and_used_by_log_and_web_query_p
 
 @pytest.mark.anyio
 async def test_cli_saved_subjects_survive_restart_under_changed_handler(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    cli_daemon: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "config.toml").write_text('owner = "U1"\n')
-    monkeypatch.setattr(cli, "HOME", tmp_path)
-    monkeypatch.setattr(cli, "EXECUTORS", {})
-    monkeypatch.setattr(cli.changes, "REPOS", {})
-    monkeypatch.setattr(cli.cci, "drives", set)
-    monkeypatch.setattr(cli.intake, "SOCKET", tmp_path / "slack.sock")
-    monkeypatch.setattr(cli.intake, "subscriber", lambda *_: lambda *_: asyncio.sleep(0))
-    monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
-
-    @contextlib.asynccontextmanager
-    async def served() -> AsyncIterator[None]:
-        ready = asyncio.Event()
-        live: list[Daemon] = []
-
-        async def on_webhook(daemon: Daemon, *_: Any) -> contextlib.AbstractAsyncContextManager[None]:
-            live.append(daemon)
-            ready.set()
-            return contextlib.nullcontext()
-
-        monkeypatch.setattr(cli.webhook, "listen", on_webhook)
-        task = asyncio.create_task(cli.serve())
-        try:
-            await asyncio.wait_for(ready.wait(), 5.0)
-            yield
-        finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-            for d in live:
-                for t in (pending := list(d.running)):
-                    t.cancel()
-                await asyncio.gather(*pending, return_exceptions=True)
-                if d.timer:
-                    d.timer.cancel()
-                d.log.db.close()
-
-    async def ccu(*args: str) -> bytes:
-        res = await asyncio.to_thread(CliRunner().invoke, cli.main, list(args))
-        assert res.exit_code == 0, res.output
-        return res.stdout_bytes
-
+    served, ccu = cli_daemon
     async with served():
         await ccu("lane", "lane-a", "--fresh")
         s1 = json.loads(await ccu("ruling", "lane-a", "first rule", "--source", "ask-1"))["seq"]
