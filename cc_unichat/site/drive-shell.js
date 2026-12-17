@@ -227,6 +227,8 @@ let kindsModulePromise = null;
 let visualsModulePromise = null;
 let decisionGen = 0;
 let itemFetchGen = 0;
+let streamMsgGen = 0;
+let lastStreamSeq = 0;
 
 const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const fetchedItems = new Map();
@@ -308,9 +310,9 @@ function markPaint(field, metric = activeMetric) {
 }
 
 function decisionOf(id) {
-  const d = view?.decisions?.[id];
   const f = fetchedItems.get(id);
-  return d ?? (f && f.kind === 'decision' ? f : null);
+  if (f && f.kind === 'decision') return f;
+  return view?.decisions?.[id] ?? null;
 }
 
 function changeOf(id) {
@@ -502,7 +504,7 @@ function activeAppletPreview(id) {
 }
 
 const isUnsupportedRoute = (r) => (
-  ['lane', 'priority', 'project'].includes(r.page)
+  ['lane', 'priority', 'project', 'now', 'agents', 'history'].includes(r.page)
   || (r.page === 'item' && /^(?:task|run|ask)-|^page-(?!dec-)/i.test(r.id))
   || (r.page === 'page' && !r.id?.startsWith('page-dec-'))
 );
@@ -882,9 +884,10 @@ function renderNav(ctx) {
 
 function receiptHtml(decId, decision) {
   const rec = receiptFor(decId, decision);
-  const undoBtn = canUndo(decision)
-    ? `<button type="button" class="text-button" data-undo="${esc(decId)}"${isPending(decId) ? ' disabled' : ''}>Undo</button>`
-    : '';
+  const undoButton = (label = 'Undo') => (canUndo(decision)
+    ? `<button type="button" class="text-button" data-undo="${esc(decId)}"${isPending(decId) ? ' disabled' : ''}>${esc(label)}</button>`
+    : '');
+  const undoBtn = undoButton();
   if (rec) {
     if (rec.phase === 'saving') {
       return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>Saving “${esc(rec.label)}”…</span></div>`;
@@ -914,7 +917,7 @@ function receiptHtml(decId, decision) {
     }
     if (rec.phase === 'conflict') {
       const when = rec.answeredAt ? ` · ${esc(clock(rec.answeredAt, view?.zone))}` : '';
-      return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status"><span>Already answered: “${esc(rec.recorded)}”${when} — your tap “${esc(rec.label)}” was not saved</span><span class="ds-receipt-actions">${undoBtn}</span></div>`;
+      return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status"><span>Already answered: “${esc(rec.recorded)}”${when} — your tap “${esc(rec.label)}” was not saved</span><span class="ds-receipt-actions">${undoButton(`Undo “${rec.recorded}”`)}</span></div>`;
     }
     if (rec.phase === 'closed') {
       return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status"><span>${esc(rec.closed || 'Closed')} — your tap “${esc(rec.label)}” was not saved</span></div>`;
@@ -1410,7 +1413,7 @@ function scheduleUndoExpiry() {
   const nowMs = Date.now();
   const now = nowMs / 1000;
   let next = Infinity;
-  for (const d of Object.values(view.decisions ?? {})) {
+  for (const d of [...Object.values(view.decisions ?? {}), ...fetchedItems.values()]) {
     if (d?.undo_until != null && d.undo_until > now && d.undo_until < next) next = d.undo_until;
   }
   if (next === Infinity) return;
@@ -1474,6 +1477,8 @@ async function fetchItem(id, force = false) {
   if (!id || (!force && fetchedItems.has(id))) return null;
   const seqAtStart = switchSeq;
   const genAtStart = decisionSeenGen.get(id) ?? 0;
+  const msgGenAtStart = streamMsgGen;
+  const actSeqAtStart = receipts.get(id)?.actSeq ?? 0;
   const myFetch = ++itemFetchGen;
   itemFetchSeq.set(id, myFetch);
   if (!fetchedItems.get(id)) fetchedItems.set(id, null);
@@ -1484,7 +1489,14 @@ async function fetchItem(id, force = false) {
     });
     if (res.ok) row = await res.json();
     if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
-    if (row?.kind === 'decision' && (decisionSeenGen.get(id) ?? 0) > genAtStart) {
+    const staleDecision = row?.kind === 'decision' && (
+      (decisionSeenGen.get(id) ?? 0) > genAtStart
+      || (view?.decisions && id in view.decisions && (
+        (actSeqAtStart && lastStreamSeq >= actSeqAtStart)
+        || (!actSeqAtStart && streamMsgGen > msgGenAtStart)
+      ))
+    );
+    if (staleDecision) {
       if (fetchedItems.get(id) === null) fetchedItems.delete(id);
       return null;
     }
@@ -1502,17 +1514,7 @@ async function fetchItem(id, force = false) {
       }
     } else {
       fetchedItems.set(id, row);
-      if (row.kind === 'decision') {
-        if (view?.decisions && id in view.decisions) {
-          if (!row.open && view.queue) {
-            if (id === (queueTargetId() || focusId)) pinClosedSlot(id, visibleQueueItems(), view.drive);
-            view.queue = view.queue.filter((q) => q.id !== id);
-          }
-          view.decisions[id] = { ...view.decisions[id], ...row };
-        }
-        reconcileDecisionReceipt(id, row);
-        if (view) writeCachedDrive(view.drive, view);
-      }
+      if (row.kind === 'decision') reconcileDecisionReceipt(id, row);
     }
     if (maybeReload()) return row;
     if (view) render();
@@ -1530,6 +1532,7 @@ async function recheckDecision(decId) {
   rec.checkFailed = false;
   render();
   const genBefore = decisionSeenGen.get(decId) ?? 0;
+  const msgGenBefore = streamMsgGen;
   const row = await fetchItem(decId, true);
   if (receipts.get(decId) !== rec) return row;
   rec.checking = false;
@@ -1541,7 +1544,7 @@ async function recheckDecision(decId) {
     rec.checkedOpen = true;
     rec.checkFailed = false;
     rec.checkedAt = Date.now();
-  } else if ((decisionSeenGen.get(decId) ?? 0) > genBefore && decisionOf(decId)) {
+  } else if (((decisionSeenGen.get(decId) ?? 0) > genBefore || streamMsgGen > msgGenBefore) && decisionOf(decId)) {
     if (!reconcileDecisionReceipt(decId, decisionOf(decId))) {
       rec.checkedOpen = true;
       rec.checkFailed = false;
@@ -1593,7 +1596,13 @@ async function submitAnswer(decId, label, head) {
       if (!maybeReload()) render();
       return false;
     }
+    rec.actSeq = Number(payload?.seq) || 0;
     if (!reconcileDecisionReceipt(decId, decisionOf(decId))) {
+      if (rec.actSeq && lastStreamSeq >= rec.actSeq && view?.decisions?.[decId]) {
+        receipts.delete(decId);
+        if (!maybeReload()) render();
+        return false;
+      }
       rec.phase = 'confirming';
       rec.checking = false;
       rec.checkFailed = false;
@@ -1632,7 +1641,13 @@ async function submitUndo(decId) {
       if (!maybeReload()) render();
       return false;
     }
+    rec.actSeq = Number(payload?.seq) || 0;
     if (!reconcileDecisionReceipt(decId, decisionOf(decId))) {
+      if (rec.actSeq && lastStreamSeq >= rec.actSeq && view?.decisions?.[decId]) {
+        receipts.delete(decId);
+        if (!maybeReload()) render();
+        return false;
+      }
       rec.phase = 'confirming';
       rec.checking = false;
       rec.checkFailed = false;
@@ -1729,11 +1744,14 @@ function markStalePages(patch, isSnapshot) {
   }
 }
 
-function handleStreamMessage(sourceSeq, message, metric) {
+function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   if (sourceSeq !== switchSeq) return;
   if (!('history' in message) && !view) return;
   if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
   const isSnapshot = 'history' in message;
+  const frameSeq = Number(message.seq ?? lastEventId) || 0;
+  if (frameSeq > lastStreamSeq) lastStreamSeq = frameSeq;
+  streamMsgGen += 1;
   const prevView = view;
   const prevList = prevView ? visibleQueueItems() : [];
   const next = applyView(isSnapshot ? null : view, message.view);
@@ -1755,9 +1773,10 @@ function handleStreamMessage(sourceSeq, message, metric) {
     }
   }
   view = next;
-  for (const q of view?.queue ?? []) {
-    if (!isPending(q.id)) {
-      answeredSlots.delete(q.id);
+  for (const [id, item] of [...fetchedItems]) {
+    if (item && item.kind === 'decision' && view.decisions && id in view.decisions) {
+      const rec = receipts.get(id);
+      if (!rec?.actSeq || !frameSeq || frameSeq >= rec.actSeq) fetchedItems.delete(id);
     }
   }
   if (metric && !metric.to) metric.to = view.drive;
@@ -1768,17 +1787,16 @@ function handleStreamMessage(sourceSeq, message, metric) {
   if (!unresolvedItem) syncDriveHash(view.drive);
   writeCachedDrive(view.drive, view);
   const toRecheck = [];
-  const toFetch = [];
-  if (Array.isArray(message.view?.queue)) {
-    for (const q of message.view.queue) {
-      if (!(q.id in (message.view?.decisions ?? {})) && view.decisions?.[q.id] && !view.decisions[q.id].open) {
-        toFetch.push(q.id);
-      }
-    }
-  }
   for (const [id, rec] of receipts) {
     const dec = view.decisions?.[id];
-    if (dec && reconcileDecisionReceipt(id, dec)) continue;
+    const caughtUp = !rec.actSeq || !frameSeq || frameSeq >= rec.actSeq;
+    if (dec && caughtUp) {
+      if (reconcileDecisionReceipt(id, dec)) continue;
+      if (rec.actSeq && rec.phase === 'confirming' && !inFlight.has(id)) {
+        receipts.delete(id);
+        continue;
+      }
+    }
     if (isSnapshot && ['confirming', 'uncertain'].includes(rec.phase)) {
       if (dec && rec.phase === 'uncertain') {
         rec.checking = false;
@@ -1790,11 +1808,15 @@ function handleStreamMessage(sourceSeq, message, metric) {
       }
     }
   }
+  for (const q of view?.queue ?? []) {
+    if (!isPending(q.id)) {
+      answeredSlots.delete(q.id);
+    }
+  }
   markStalePages(message.view, isSnapshot);
   if (maybeReload()) return;
   render();
   for (const id of toRecheck) recheckDecision(id);
-  for (const id of toFetch) fetchItem(id, true);
   markPaint('firstRefreshMs', metric);
   prefetchWaitingPages();
 }
@@ -1812,6 +1834,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   prev?.close();
   stopSwitchTimer();
   switchSeq += 1;
+  lastStreamSeq = 0;
   const mySeq = switchSeq;
   fetchedItems.clear();
   stalePages.clear();
@@ -1856,7 +1879,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   }
   if (reloading) return;
 
-  const onMessage = (message) => {
+  const onMessage = (message, lastEventId = '') => {
     if (mySeq !== switchSeq) return;
     if (remember && message.view?.drive != null) {
       remember = false;
@@ -1868,7 +1891,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
       }
       rememberDrive(message.view.drive);
     }
-    handleStreamMessage(mySeq, message, metric);
+    handleStreamMessage(mySeq, message, metric, lastEventId);
   };
 
   const qs = new URLSearchParams();
@@ -1878,7 +1901,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   stream = source;
   source.addEventListener('message', (event) => {
     if (mySeq !== switchSeq) return;
-    onMessage(JSON.parse(event.data));
+    onMessage(JSON.parse(event.data), event.lastEventId);
   });
 }
 

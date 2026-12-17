@@ -12656,6 +12656,233 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
 
 
 @pytest.mark.anyio
+async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_hands_off_nav_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]}],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_stream = web.served, channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    hold_get, get_started, release_get = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    probe_html = (
+        f'<!doctype html><html><body style="margin:0">'
+        f'<iframe id="app" src="/?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}" '
+        f'style="width:1280px;height:720px;border:0"></iframe></body></html>'
+    ).encode()
+
+    class ReplayReader:
+        def __init__(self, prefix: bytes, inner: asyncio.StreamReader) -> None:
+            self.buf, self.inner = prefix, inner
+
+        async def readuntil(self, sep: bytes = b"\n") -> bytes:
+            if self.buf:
+                out, self.buf = self.buf, b""
+                return out
+            return await self.inner.readuntil(sep)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        first = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if first.startswith(f"GET /api/item/{dec1} ") and hold_get.is_set() and not release_get.is_set():
+            stale = json.dumps(web.item_row(daemon.state, dec1, daemon.now(), daemon.log), default=sorted).encode()
+            get_started.set()
+            await release_get.wait()
+            writer.write(picture.response(200, stale))
+            await writer.drain()
+            writer.close()
+            return
+        await channel.handle(ReplayReader(head, reader), writer, True)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/hold-get":
+            get_started.clear()
+            release_get.clear()
+            hold_get.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/get-started":
+            return 200, picture.response(200, b"1" if get_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-get":
+            hold_get.clear()
+            release_get.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/bare-undo-flush":
+            daemon.submit("decision.undone", dec1, {"source": "slack"})
+            channel.flush()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/slack-win-b":
+            daemon.submit("decision.answered", dec1, {"answer": "Allow overlap", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/flush":
+            channel.flush()
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "COALESCE", 60.0)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const d1 = {json.dumps(d1)}, dec1 = {json.dumps(dec1)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const snap = () => ({{
+        receipt: doc().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+        undoLabel: doc().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.textContent?.trim() ?? null,
+        hasPick: Boolean(doc().querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)),
+        recorded: [...doc().querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+        state: doc().querySelector('.ds-state')?.textContent?.trim() ?? '',
+      }});
+
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`)), 'init');
+
+      // D1: confirming GET returns answered, then bare Slack Undo within the same single flush
+      doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(() => (doc()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Saved'), 'd1-get-saved');
+      await fetch('/test/bare-undo-flush');
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'd1-restored');
+      await raf2();
+      const afterFastGetUndo = snap();
+
+      // D2: confirming GET held while bare Slack Undo + single flush arrive, then stale GET resolves
+      await fetch('/test/hold-get');
+      doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(async () => (await (await fetch('/test/get-started')).text()) === '1', 'd2-get-held');
+      await fetch('/test/bare-undo-flush');
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'd2-restored');
+      await fetch('/test/release-get');
+      await new Promise((r) => setTimeout(r, 150));
+      await raf2();
+      const cached = JSON.parse(win().localStorage.getItem(`ccu:drive-shell:v1:live:${{d1}}`) || 'null');
+      const afterHeldGetUndo = {{ ...snap(), cachedOpen: cached?.view?.decisions?.[dec1]?.open ?? null }};
+
+      // W1: losing tap shows Undo explicitly tied to winning B, never hidden while u still targets B
+      await fetch('/test/slack-win-b');
+      doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(() => (
+        (doc()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Already answered')
+        && Boolean(doc()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`))
+      ), 'w1-conflict');
+      await fetch('/test/flush');
+      await raf2();
+      const conflictSnap = snap();
+
+      doc().body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'w1-key-u-undone');
+      await fetch('/test/flush');
+      await raf2();
+      const afterKeyU = snap();
+
+      // Nav routes: #/now, #/agents, #/history hand off to classic instead of showing first decision Picks
+      const navRoutes = {{}};
+      for (const name of ['now', 'agents', 'history']) {{
+        frame.src = `/?shell=drive#/${{name}}?drive=${{d1}}`;
+        await waitFor(() => (
+          win().location.search === ''
+          && doc()?.querySelector('#navigation a.nav-link.active')?.getAttribute('href')?.split('?')[0] === `#/${{name}}`
+        ), `nav-${{name}}`);
+        await raf2();
+        navRoutes[name] = {{
+          search: win().location.search,
+          shell: doc()?.documentElement?.dataset?.shell ?? null,
+          hashPath: win().location.hash.split('?')[0],
+          activeHref: doc()?.querySelector('#navigation a.nav-link.active')?.getAttribute('href')?.split('?')[0] ?? '',
+          hasPick: Boolean(doc()?.querySelector('.ds-pick-btn, [data-answer]')),
+        }};
+      }}
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        afterFastGetUndo, afterHeldGetUndo, conflictSnap, afterKeyU, navRoutes,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "preview-matrix-fixes", size=(1280, 720), wait=wait_js)
+    finally:
+        release_get.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    for snap in (got["afterFastGetUndo"], got["afterHeldGetUndo"]):
+        assert snap["hasPick"] is True and snap["recorded"] == [] and snap["undoLabel"] is None
+        assert "Saved" not in snap["receipt"] and "1 waiting on you" in snap["state"]
+    assert got["afterHeldGetUndo"]["cachedOpen"] is True
+
+    conflict = got["conflictSnap"]
+    assert "Already answered: “Allow overlap”" in conflict["receipt"] and "Keep single" in conflict["receipt"]
+    assert "Saved" not in conflict["receipt"]
+    assert conflict["undoLabel"] == "Undo “Allow overlap”"
+    assert got["afterKeyU"]["hasPick"] is True and "Undone" in got["afterKeyU"]["receipt"]
+    assert daemon.state[dec1].open is True and daemon.state[dec1].answer is None
+
+    for name in ("now", "agents", "history"):
+        assert got["navRoutes"][name] == {
+            "search": "",
+            "shell": None,
+            "hashPath": f"#/{name}",
+            "activeHref": f"#/{name}",
+            "hasPick": False,
+        }
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("n", [1, 1000])
 async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction(n: int, tmp_path: Path) -> None:
     retry_brief, secret, tok = "Rebuild parser index", "ghp_1234567890abcdef", {"opus/input": 100}
