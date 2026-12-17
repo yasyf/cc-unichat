@@ -1125,13 +1125,6 @@ html[data-shell="drive"] .app-shell {
     font-size: 12px;
   }
 
-  .ds-diff:not(:has(a, button)) {
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-
   .ds-rec-banner {
     font-size: 12px;
     padding: 6px 9px;
