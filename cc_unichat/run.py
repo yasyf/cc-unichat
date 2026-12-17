@@ -18,7 +18,7 @@ import tomllib
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import aclosing, contextmanager, suppress
+from contextlib import aclosing, closing, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime
@@ -77,8 +77,12 @@ def warm_run(state: State, about: str, now: float, *, cursor: bool = False, sinc
     return None if not ok or (cursor and (r.released or f"release-{r.id}" in state.subjects)) else r
 
 
-def task_row(state: State, t: Task) -> dict[str, Any]:
-    r = next((r for r in reversed(list(state.live(Run))) if r.about == t.id and r.role != "judge"), None)
+def live_runs(state: State) -> dict[str, Run]:
+    return {r.about: r for r in state.live(Run) if r.role != "judge"}
+
+
+def task_row(state: State, t: Task, runs: Mapping[str, Run] | None = None) -> dict[str, Any]:
+    r = (live_runs(state) if runs is None else runs).get(t.id)
     blk = hosts.blocked_by(state, t) if r is None else {}
     idle = "blocked" if blk else "held" if hosts.HOLD_BOX in t.wait.until else "queued"
     st = ("held" if r.held is not None else "running") if r else idle
@@ -90,22 +94,25 @@ def task_row(state: State, t: Task) -> dict[str, Any]:
     return row | ({"lands": spend.clock(state, eta)} if (eta := reduce.task_eta(t.needs)) is not None else {})
 
 
-def ask_facts(state: State, ask: object) -> dict[str, Any]:
+def ask_facts(state: State, ask: object, runs: Mapping[str, Run] | None = None) -> dict[str, Any]:
     if not (isinstance(ask, Ask) and (ask.source == ask.id or ask.source not in state.subjects)):
         return {}
     live = sorted(reduce.live_tasks(state, ask), key=lambda t: seq(t.id))
+    runs = live_runs(state) if runs is None and live else runs
     last: dict[str, Any] | None = None
     if pub := [p for p in reduce.updates_for(state, ask) if p.ref]:
         last = {"post": (p := pub[-1]).id, "at": spend.clock(state, p.at), "summary": flat(p.doc)[:200]}
         last |= {"lands": spend.clock(state, p.lands)} if p.lands is not None else {}
-    return {"running": [task_row(state, t) for t in live], "last_told": last}
+    return {"running": [task_row(state, t, runs) for t in live], "last_told": last}
 
 
 def short_row(item: Mapping[str, Any]) -> dict[str, Any]:
     return {k: item[k] for k in ROW_FIELDS if item.get(k) is not None}
 
 
-def open_row(state: State, s: Subject, show_run: bool, summaries: Mapping[str, AskSummary]) -> dict[str, Any]:
+def open_row(
+    state: State, s: Subject, live: Mapping[str, Run] | None, summaries: Mapping[str, AskSummary]
+) -> dict[str, Any]:
     raw: dict[str, Any] = {"id": s.id, "kind": type(s).__name__.lower(), "title": s.title or None}
     match s:
         case Ask():
@@ -119,7 +126,7 @@ def open_row(state: State, s: Subject, show_run: bool, summaries: Mapping[str, A
             raw |= {"checks": s.verdict or repo(s.repo).gate(s)}
         case Record():
             raw |= {"status": s.status}
-    return short_row(raw) | (ask_facts(state, s) if show_run else {})
+    return short_row(raw) | (ask_facts(state, s, live) if live is not None else {})
 
 
 def subject_row(s: Subject) -> dict[str, Any]:
@@ -170,13 +177,15 @@ def projection(state: State, about: str) -> dict[str, Any]:
     fresh = [r for r in state.of(Run) if r.about in live_tasks and r.role != "judge" and r.finished is not None]
     unseen = {r.about for r in fresh if last is None or r.finished > after}
     tasks = [t for t in all_tasks if t.open or t.id in unseen]
-    runs = [r for r in state.of(Run) if r.about in {t.id for t in tasks if t.open} and r.role != "judge"]
+    open_tasks = {t.id for t in tasks if t.open}
+    runs = [r for r in state.of(Run) if r.about in open_tasks and r.role != "judge"]
     scopes, rulings = ruling_scopes(state, subject, seen, lane), list(state.of(Ruling))
     sup = {s for r in rulings if (s := r.supersedes) and s != r.id and re.fullmatch(r"ruling-[0-9]+", s)}
     applying = [r for r in rulings if r.id not in sup and (r.scope in scopes or r.scope not in state.subjects)]
     out = {"subject": subject_row(subject), "lineage": [subject_row(s) for s in line[1:]]}
-    is_lane, summaries = isinstance(subject, Lane), ask_summaries(state, runs_by(state))
-    rows = [open_row(state, s, is_lane, summaries) for s in work if s.id not in seen and not isinstance(s, Task | Run)]
+    live = live_runs(state) if (is_lane := isinstance(subject, Lane)) else None
+    summaries = ask_summaries(state, runs_by(state))
+    rows = [open_row(state, s, live, summaries) for s in work if s.id not in seen and not isinstance(s, Task | Run)]
     gens = hosts.generations(state)
     told = [
         {"id": t.id, "role": t.role, "title": t.title or t.brief[:160], "outcome": t.outcome}
@@ -425,7 +434,7 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
         runs, named = {x.id for x in state.of(Run) if x.about == task.id}, set(CHANGE_ID.findall(task.brief))
         live_for = {f"{c.home or c.repo}#{c.number}" for c in state.live(Change)}
         changes = [
-            open_row(state, c, False, {})
+            open_row(state, c, None, {})
             for c in state.of(Change)
             if c.run in runs
             or (c.id in named and (c.open or c.id not in live_for))
@@ -444,6 +453,62 @@ def returned(state: State, event: Event, log: Log | None = None) -> dict[str, An
     return {}
 
 
+def prompt_inputs(state: State, data: Mapping[str, Any], resumed: bool) -> tuple[list[dict[str, Any]], str | None, str]:
+    from .cli import usage
+
+    _ = state.running_about
+    run, raw = state[data["run"]], data.get("events", [])
+    seqs = [*raw, *(s for s in run.inbox[run.read :] if s not in raw)]
+    events: list[dict[str, Any]] = []
+    if seqs and (path := HOME / "log.db").is_file():
+        with closing((log := Log(path, readonly=True)).db):
+            evs = log.events(seqs)
+            clean = [
+                {k: v for k, v in e.data.items() if k not in DROP} if e.kind == "run.ended" else e.data for e in evs
+            ]
+            events = [asdict(e) | {"data": d} | returned(state, e, log) for e, d in zip(evs, clean)]
+    posting = config.text("voice/turn.md").strip() if data["role"] in ROLES else None
+    side = (
+        f"{told('side')}\n\n<usage>\n{usage(*PROFILES['role']['side']['verbs'])}\n</usage>"
+        if data["role"] == "side" and not resumed
+        else ""
+    )
+    return events, posting, side
+
+
+def prompt_body(
+    state: State,
+    data: Mapping[str, Any],
+    events: list[dict[str, Any]],
+    posting: str | None,
+    side: str,
+    resumed: bool = False,
+    *,
+    changed: Mapping[str, Any] | None = None,
+    notes: Mapping[str, str] | None = None,
+    proj: Mapping[str, Any] | None = None,
+) -> bytes:
+    about = data["about"]
+    if resumed:
+        ended = [r for r in state.of(Run) if r.about == about and r.finished]
+        ctx = max(ended, key=lambda r: r.finished).context if ended else 0
+        tail: dict[str, Any] = ({"changed": changed} if changed else {}) | {"session": {"context": ctx}}
+    else:
+        cold = (
+            {"role": side, "ask": about}
+            if data["role"] == "side"
+            else {"projection": projection(state, about) if proj is None else proj}
+        )
+        tail = cold | ({"notes": notes} if notes else {})
+    lane = isinstance(state.subjects.get(about), Lane)
+    goals, live = (deliverable_items(state, about), live_runs(state)) if lane else ([], {})
+    running = [task_row(state, t, live) for t in state.live(Task) if t.lane == about and t.id in live] if lane else []
+    now = {"now": spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z"), "events": events}
+    now |= {"posting": posting} if posting is not None else {}
+    head = ({"deliverables": goals} if goals else {}) | now | ({"running": running} if running else {})
+    return json.dumps(head | tail, default=sorted).encode()
+
+
 def prompt(
     state: State,
     data: Mapping[str, Any],
@@ -452,30 +517,7 @@ def prompt(
     changed: Mapping[str, Any] | None = None,
     notes: Mapping[str, str] | None = None,
 ) -> bytes:
-    from .cli import usage
-
-    log, run = Log(HOME / "log.db"), state[data["run"]]
-    inbox = [s for s in run.inbox[run.read :] if s not in data.get("events", [])]
-    evs = log.events([*data.get("events", []), *inbox])
-    clean = [{k: v for k, v in e.data.items() if k not in DROP} if e.kind == "run.ended" else e.data for e in evs]
-    events = [asdict(e) | {"data": d} | returned(state, e, log) for e, d in zip(evs, clean)]
-    log.db.close()
-    about, ended = data["about"], [r for r in state.of(Run) if r.about == data["about"] and r.finished]
-    ctx = max(ended, key=lambda r: r.finished).context if ended else 0
-    resumed_body = ({"changed": changed} if changed else {}) | {"session": {"context": ctx}}
-    cold: dict[str, Any] = (
-        {"role": f"{told('side')}\n\n<usage>\n{usage(*PROFILES['role']['side']['verbs'])}\n</usage>", "ask": about}
-        if data["role"] == "side"
-        else {"projection": projection(state, about)}
-    )
-    cold |= {"notes": notes} if notes else {}
-    lane = isinstance(state.subjects.get(about), Lane)
-    goals = deliverable_items(state, about) if lane else []
-    running = [row for t in state.live(Task) if lane and t.lane == about and "run" in (row := task_row(state, t))]
-    now = {"now": spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z"), "events": events}
-    now |= {"posting": config.text("voice/turn.md").strip()} if data["role"] in ROLES else {}
-    head = ({"deliverables": goals} if goals else {}) | now | ({"running": running} if running else {})
-    return json.dumps(head | (resumed_body if resumed else cold), default=sorted).encode()
+    return prompt_body(state, data, *prompt_inputs(state, data, resumed), resumed, changed=changed, notes=notes)
 
 
 JOB_PY = (
@@ -833,7 +875,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 aid = None if fresh else (data.get("agent_id") or task.needs.get("agent_id"))
                 if not aid and resuming and (r := warm_run(state, task.id, time.time(), cursor=True)):
                     aid = r.session
-                text, env = prompt(state, data).decode(), None
+                inputs = prompt_inputs(state, data, False)
+                text, env = (await asyncio.to_thread(prompt_body, state, data, *inputs)).decode(), None
                 if aid:
                     note = "\n\n".join(filter(None, (worker_rules(data["role"]), text)))
                     guard_stopped(state, cur)
@@ -879,20 +922,23 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         owner = data["role"] == "owner"
         since = bound.curated if owner and bound else 0.0
         prior = warm_run(state, data["about"], time.time(), since=since) if resuming and not sprite else None
-        resume, events_only, changed = prior.session if prior else None, False, None
-        if owner:
-            current = projection(state, data["about"])
-            if prior is not None:
-                sent_run, sent = SENT.get(data["about"], (None, {}))
-                if sent_run == prior.id:
-                    changed, events_only = projection_diff(sent, current), True
-                else:
-                    resume = None
-            if not gate.exists():
-                SENT[data["about"]] = (data["run"], current)
+        resume, events_only, sent = prior.session if prior else None, False, None
+        if owner and prior is not None:
+            sent_run, prior_sent = SENT.get(data["about"], (None, {}))
+            if sent_run == prior.id:
+                events_only, sent = True, prior_sent
+            else:
+                resume = None
         cold = owner and not events_only and bound and bound.context
         notes = await context.notes_for(bound.context, bound.id) if cold else None
-        body = prompt(state, data, resumed=events_only, changed=changed, notes=notes)
+        inputs = prompt_inputs(state, data, events_only)
+
+        def render() -> tuple[dict[str, Any] | None, bytes]:
+            cur_proj = projection(state, data["about"]) if owner else None
+            diff = projection_diff(sent, cur_proj) if events_only and sent is not None and cur_proj else None
+            return cur_proj, prompt_body(state, data, *inputs, events_only, changed=diff, notes=notes, proj=cur_proj)
+
+        current, body = await asyncio.to_thread(render)
         picked, root = bound.model if bound else None, not (bound and bound.parent)
         found = await kept(state, data["about"]) if sprite and not head and not fresh else None
         resume = found["session"] if found and not found["step"] else resume
@@ -940,6 +986,8 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         rec = ref_out if node == "work" and trees else None
         if not gate.exists():
             guard_stopped(state, cur)
+            if owner and current is not None:
+                SENT[data["about"]] = (data["run"], current)
         pid = detach(argv, stream, lead + body, gate, None if sprite else local, trees, rec)
     except Exception as error:
         ws = {r.workspace for r in state.of(Run) if r.about == data["about"] and r.id != data["run"] and r.workspace}
