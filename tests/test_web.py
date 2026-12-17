@@ -5513,7 +5513,7 @@ def test_browser_remembers_initial_drive_and_switcher_choice_across_reorders() -
             "const localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null),",
             "  setItem: (k, v) => { store.set(k, String(v)); }, removeItem: (k) => { store.delete(k); } };",
             "let view = null, moments = [], older = null, historyRange = null, onClick = null;",
-            "let lastHash = '#/queue', route = null, warmed = true, esMsg = null;",
+            "let lastHash = '#/queue', route = null, warmed = true, esMsg = null, focusId = null, focusIndex = 0;",
             "const location = { hash: '#/queue' }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
             "const citeState = { id: null }, receipts = new Map(), urls = [];",
             "const lastRunProgress = new Map(), lastTaskProgress = new Map();",
@@ -5527,7 +5527,7 @@ def test_browser_remembers_initial_drive_and_switcher_choice_across_reorders() -
             "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
             "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
             "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
-            *(fn(n) for n in ("readRoute", "driveSwitcherHTML")),
+            *(fn(n) for n in ("readRoute", "driveSwitcherHTML", "isQueuePage")),
             "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
             f"document.addEventListener('click'{click_fn}",
             "const open = (hash, replies) => {",
@@ -5977,7 +5977,7 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
             "const syncCcPage = (el, doc, rows) => { lastDrawn = { el: el?.id, doc, rows }; };",
             "const renderChrome = () => {}, renderDocs = () => {}, renderMap = () => {}, renderContext = () => {};",
             "const setConnection = () => {}, notify = () => {}, hideCitation = () => {}, reviewOpenItem = () => {};",
-            "const shouldShowMap = () => false, filteredQueue = () => [], queueHTML = () => '', filters = () => '';",
+            "const shouldShowMap = () => false, filteredQueue = () => [], queueSlots = () => [], queueHTML = () => '', filters = () => '';",
             "const scopeAsks = () => [], collectionName = (id) => id, projectFor = () => null;",
             "const projectLanesHTML = () => '', askSummaryHTML = () => '';",
             "const nowHTML = () => '', agentsHTML = () => '', historyHTML = () => '';",
@@ -6023,6 +6023,7 @@ async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_page
                     "pageLabel",
                     "askLeadPage",
                     "scopeHTML",
+                    "isQueuePage",
                     "subject",
                     "guessKind",
                     "itemHTML",
@@ -6249,7 +6250,7 @@ async def test_uncertain_answer_receipt_reconciles_from_stream_without_resubmitt
             f"Date.now = () => {int((now + 1) * 1000)};",
             f"const dCommit = {json.dumps(d_commit)};",
             "let view = null, moments = [], older = null, historyRange = null;",
-            "let lastHash = '#/queue', lastAnswer = null, warmed = true;",
+            "let lastHash = '#/queue', lastAnswer = null, warmed = true, focusId = null, focusIndex = 0;",
             "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
             "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
             "const CSS = { escape: (s) => String(s) };",
@@ -6289,6 +6290,7 @@ async def test_uncertain_answer_receipt_reconciles_from_stream_without_resubmitt
                 for n in (
                     "token",
                     "readRoute",
+                    "isQueuePage",
                     "formatWhen",
                     "answeredText",
                     "actionReceipt",
@@ -8643,7 +8645,18 @@ async def test_pending_and_uncertain_answer_slots_survive_reconnect_snapshot(tmp
             "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
             "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
             "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
-            *(fn(n) for n in ("readRoute", "projectFor", "queueMatches", "filteredQueue", "queueSlots", "focused")),
+            *(
+                fn(n)
+                for n in (
+                    "readRoute",
+                    "isQueuePage",
+                    "projectFor",
+                    "queueMatches",
+                    "filteredQueue",
+                    "queueSlots",
+                    "focused",
+                )
+            ),
             "const render = () => { focused(); };",
             fn("fetchItem", async_=True),
             fn("act", async_=True),
@@ -11317,6 +11330,127 @@ async def test_drive_shell_keeps_focused_decision_when_slack_answers_first(
     assert got["answerBtns"] == 0
     assert daemon.state[dec_focused].answer == "Keep single"
     assert daemon.state[dec_first].open is True and daemon.state[dec_first].answer is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("width", [390, 1280])
+@pytest.mark.parametrize("mode", ["queue", "lane", "last"])
+async def test_classic_queue_keeps_withdrawn_focused_decision_against_key_and_tap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, width: int
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = [1_700_000_100.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Work item", "needs": {"node": "work"}})
+
+    def decide(title: str) -> str:
+        now[0] += 1.0
+        daemon.submit("decide", d1, {"doc": QUESTION | {"title": title}})
+        return f"dec-{daemon.state.seq}"
+
+    first, second = decide("Compact cold index?"), decide("Rotate backup digest?")
+    a, b = (second, first) if mode == "last" else (first, second)
+    start = {"queue": "#/queue", "lane": "#/lane/lane-one", "last": f"#/queue/{a}"}[mode] + f"?drive={d1}"
+
+    channel, writes = web.Web(daemon), []
+    orig_act = channel.act
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        writes.append(body["action"])
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    card = "document.querySelector('.queue-layout [data-key^=\"card-\"]')?.dataset.key ?? null"
+    look = f"""(() => {{
+      const el = document.querySelector('.queue-layout [data-key^="card-"]');
+      return {{
+        card: el?.dataset.key ?? null,
+        position: el?.querySelector('.card-position')?.textContent.replace(/\\s+/g, '') ?? null,
+        closed: Boolean(el?.querySelector('.answered')),
+        waiting: Boolean(el?.querySelector('.card-reason:not([hidden])')),
+        rail: (document.querySelector('[data-key="rail-{a}"] .row-why')?.textContent ?? '').startsWith('Closed'),
+      }};
+    }})()"""
+    mobile, held = width < 600, "2/2" if mode == "last" else "1/2"
+
+    def withdraw(dec: str) -> None:
+        daemon.submit(
+            "say", d1, {"doc": {"title": "Not needed", "blocks": [{"kind": "text", "text": "x"}]}, "withdraws": dec}
+        )
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+        metrics = {"width": width, "height": 844, "deviceScaleFactor": 1, "mobile": mobile}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": mobile}, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+        await devtools.evaluate("window.__ccuReady()", session)
+
+        async def press(key: str, code: str, vk: int) -> None:
+            for kind in ("keyDown", "keyUp"):
+                at = {"type": kind, "key": key, "code": code, "text": key, "windowsVirtualKeyCode": vk}
+                await devtools.call("Input.dispatchKeyEvent", at, session)
+            await asyncio.sleep(0.2)
+
+        x, y = await _cdp_hit(
+            devtools, session, f'document.querySelector(\'[data-answer="{a}"][data-value="Yes"]\')', "a"
+        )
+        steps, c = [], ""
+        for dec, position, label in ((a, held, "a"), (b, "1/1", "empty"), (None, held, "c")):
+            if dec:
+                withdraw(dec)
+            else:
+                c = decide("Purge stale mirrors?")
+            channel.flush()
+            shown = f"(() => {{ const v = {look}; return v.card === 'card-{a}' && v.closed && v.position === '{position}'; }})()"
+            await _cdp_poll(devtools, session, shown, label)
+            await press("1", "Digit1", 49)
+            await (_cdp_touch if mobile else _cdp_click)(devtools, session, x, y)
+            await asyncio.sleep(0.2)
+            steps.append(await devtools.evaluate(look, session) | {"writes": list(writes)})
+        await press(*(("k", "KeyK", 75) if mode == "last" else ("j", "KeyJ", 74)))
+        await _cdp_poll(devtools, session, f"{card} === 'card-{c}'", "next")
+        await press("1", "Digit1", 49)
+        end = time.monotonic() + 8.0
+        while daemon.state[c].answer is None and time.monotonic() < end:
+            await asyncio.sleep(0.05)
+        return json.dumps({"steps": steps, "c": c}), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive)
+        probe, _ = await picture.capture(f"{base}{start}", tmp_path / "withdrawn", size=(width, 844))
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got, shown = json.loads(probe), {"card": f"card-{a}", "closed": True, "waiting": False, "writes": []}
+    assert got["steps"] == [
+        shown | {"position": held, "rail": True},
+        shown | {"position": "1/1", "rail": False},
+        shown | {"position": held, "rail": True},
+    ]
+    assert writes == [f"key:{got['c']}"]
+    assert [daemon.state[d].answer for d in (a, b, got["c"])] == [None, None, "Yes"]
 
 
 @pytest.mark.anyio
