@@ -291,7 +291,7 @@ def decide(ask: str, doc: Any, item: str | None, replaces: str | None, apart: bo
     click.echo(json.dumps(said | {"decision": replaces or f"dec-{said['seq']}"}, default=sorted))
 
 
-@main.command(context_settings={"ignore_unknown_options": True})
+@main.command(context_settings={"allow_interspersed_args": False})
 @click.option("--ref", help="The branch or commit you pushed; the machine checks it out first.")
 @click.option("--repo", help="The repository as owner/repo; defaults to the task's repo or the box checkout.")
 @click.option("--follow", "task", metavar="TASK", help="Follow a box job started earlier instead of a new one.")
@@ -308,11 +308,14 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
     url = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
     repo = repo or (m[1] if (m := re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)) else None)
     body = {"command": shell_command(command)} | ({"ref": ref} if ref else {}) | ({"repo": repo} if repo else {})
-    lines, url = 0, f"{os.environ['CCU_URL'].rstrip('/')}/box"
-    with httpx.Client(transport=httpx.HTTPTransport(retries=BOX_CONNECTS), timeout=None) as client:
+    base, who = os.environ.get("CCU_URL"), {"run": r} if (r := os.environ.get("CCU_RUN")) else {}
+    lines, url = 0, f"{base.rstrip('/')}/box" if base else "http://localhost/box"
+    via = httpx.HTTPTransport(retries=BOX_CONNECTS, **({} if base else {"uds": str(HOME / "ccu.sock")}))
+    with httpx.Client(transport=via, timeout=None) as client:
         for _ in range(BOX_RECONNECTS):
             try:
-                with client.stream("POST", url, json=body if task is None else {"task": task, "lines": lines}) as reply:
+                payload = (body if task is None else {"task": task, "lines": lines}) | ({} if base else who)
+                with client.stream("POST", url, json=payload) as reply:
                     said = reply.iter_lines()
                     if reply.status_code != 200:
                         raise click.ClickException(f"ccu box: {''.join(said)}")

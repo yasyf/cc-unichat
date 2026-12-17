@@ -13,10 +13,13 @@ import httpx
 import pytest
 from click.testing import CliRunner
 
-from cc_unichat import run
+from cc_unichat import cli, hosts, run
 from cc_unichat.changes import PRE_PUSH, identities, push_guard
 from cc_unichat.cli import main
-from cc_unichat.model import Event, Run, State, Wait
+from cc_unichat.daemon import Daemon
+from cc_unichat.effects import Outcome
+from cc_unichat.log import Log
+from cc_unichat.model import Ask, Effect, Event, Lane, Run, State, Task, Wait, until
 from cc_unichat.reduce import reduce
 
 SEED = (
@@ -219,3 +222,63 @@ def test_ccu_box_says_why_the_daemon_refused_it(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr(httpx.Client, "stream", lambda *_, **__: Reply(403, ['{"refused": "invalid --ref"}']))
     result = CliRunner().invoke(main, ["box", "--ref", "dev", "--", "make"])
     assert result.exit_code == 1 and "invalid --ref" in result.output
+
+
+@pytest.mark.anyio
+async def test_local_operator_ccu_box_uses_ccu_sock_when_ccu_url_is_unset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    stream = tmp_path / "box-job.jsonl"
+
+    async def start_job(id: str, effect: Effect, state: State) -> Outcome:
+        out = [json.dumps({"type": "job.out", "text": "built ok"}), json.dumps({"type": "result", "exit": 3})]
+        stream.write_text("\n".join(out) + "\n")
+        daemon.submit("run.started", effect.data["run"], {"host": "bx_1", "stream": str(stream), "pid": 1})
+        return "run.ended", effect.data["run"], {"outcome": "failed"}
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome:
+        return "run.alive", effect.data["run"], {}
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {"run.start": start_job, "run.follow": noop, "run.release": noop})
+    daemon.state = State().put(
+        Lane(id="lane-meta", wait=until("ask-1"), channel="C1"),
+        Ask(id="ask-1", wait=until("task-88242"), words="run box", source="C1/1", lane="lane-meta"),
+        Task(
+            id="task-88242",
+            wait=until("run-88242"),
+            ask="ask-1",
+            lane="lane-meta",
+            brief="operator session",
+            role="operator",
+            repo="yasyf/cc-unichat",
+        ),
+        Run(
+            id="run-88242",
+            wait=Wait(deadline=1e12),
+            role="operator",
+            about="task-88242",
+            lane="lane-meta",
+            host="local",
+        ),
+    )
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            result = await asyncio.to_thread(
+                CliRunner().invoke, main, ["box", "--ref", "main", "--", "pytest", "-q"], env={"CCU_RUN": "run-88242"}
+            )
+            missing = await asyncio.to_thread(CliRunner().invoke, main, ["box", "--", "pytest", "-q"], env={})
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        await asyncio.gather(*list(daemon.running), return_exceptions=True)
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+    assert result.exit_code == 3 and result.stdout == "built ok\n" and "ccu box --follow task-" in result.stderr
+    jobs = [t for t in daemon.state.of(Task) if t.role == hosts.JOB]
+    assert len(jobs) == 1 and jobs[0].repo == "yasyf/cc-unichat" and jobs[0].ask == "ask-1"
+    assert jobs[0].needs == {"command": "pytest -q", "ref": "main", "host": hosts.BOX, "follow": "run-88242"}
+    assert missing.exit_code == 1 and "no open local run" in missing.output
