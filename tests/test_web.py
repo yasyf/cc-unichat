@@ -16015,3 +16015,287 @@ async def test_drive_shell_marks_active_counts_last_seen_across_disconnect_and_r
         assert "last seen" not in got["fresh"]["state"] and "refreshing…" not in got["fresh"]["state"]
         assert got["fresh"]["es"]["messages"] == 2
 
+
+@pytest.mark.anyio
+async def test_drive_shell_drops_focus_when_answer_or_next_target_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = [1_700_000_310.0]
+
+    def doc_with(options: list[str], recommended: str) -> dict[str, Any]:
+        return {
+            "title": "Choose cache eviction rule?",
+            "blocks": [
+                {"kind": "text", "text": "Select how stale entries leave the local cache."},
+                {
+                    "kind": "options",
+                    "recommended": recommended,
+                    "options": [{"label": opt} for opt in options],
+                },
+            ],
+        }
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "web/d1", {"text": "Cedar cache"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d1, {"brief": "Cache eviction policy", "needs": {"node": "work"}})
+    now[0] += 1.0
+    daemon.submit("decide", d1, {"doc": doc_with(["Hourly sweep", "Size cap", "Manual flush"], "Hourly sweep")})
+    dec1 = f"dec-{daemon.state.seq}"
+    now[0] += 1.0
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Compact cold index?"}})
+    dec2 = f"dec-{daemon.state.seq}"
+    now[0] += 1.0
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Rotate backup digest?"}})
+    dec3 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    orig_act = channel.act
+    streams: list[asyncio.StreamWriter] = []
+    writes: list[dict[str, Any]] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        writes.append(dict(body))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_focus(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+        metrics = {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+        await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+
+        async def send_enter() -> None:
+            for kind in ("keyDown", "keyUp"):
+                key = {"type": kind, "key": "Enter", "code": "Enter", "text": "\r", "windowsVirtualKeyCode": 13}
+                await devtools.call("Input.dispatchKeyEvent", key, session)
+
+        await devtools.evaluate(
+            f"""(async () => {{
+              document.querySelector('.ds-opt-select[data-opt-label="Size cap"]').click();
+              await {raf2};
+              const btn = document.querySelector('[data-answer="{dec1}"][data-value="Size cap"]');
+              btn.focus({{ preventScroll: true }});
+              window.__oldPick = btn;
+              return document.activeElement === btn;
+            }})()""",
+            session,
+        )
+        daemon.submit(
+            "decide",
+            d1,
+            {"replaces": dec1, "doc": doc_with(["Hourly sweep", "Manual flush"], "Hourly sweep")},
+        )
+        channel.flush()
+        await _cdp_poll(
+            devtools,
+            session,
+            f'document.querySelector(\'[data-answer="{dec1}"]\')?.dataset.value === "Hourly sweep"',
+            "pick-replaced",
+        )
+        pick_changed_before_enter = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              const btn = document.querySelector('[data-answer="{dec1}"]');
+              return {{
+                stillOnPick: document.activeElement === btn,
+                oldConnected: window.__oldPick.isConnected,
+                activeTag: document.activeElement?.tagName ?? null,
+              }};
+            }})()""",
+            session,
+        )
+        await send_enter()
+        await asyncio.sleep(0.1)
+        await devtools.evaluate(raf2, session)
+        writes_after_changed_pick = len(writes)
+        dec1_open_after_changed_pick = daemon.state[dec1].open
+
+        await devtools.evaluate(
+            f"""(async () => {{
+              document.querySelector('.ds-opt-select[data-opt-label="Manual flush"]').click();
+              await {raf2};
+              const btn = document.querySelector('[data-answer="{dec1}"][data-value="Manual flush"]');
+              btn.focus({{ preventScroll: true }});
+              window.__keptPick = btn;
+              return document.activeElement === btn;
+            }})()""",
+            session,
+        )
+        daemon.submit(
+            "decide",
+            d1,
+            {"replaces": dec1, "doc": doc_with(["Hourly sweep", "Manual flush", "Off-peak drain"], "Hourly sweep")},
+        )
+        channel.flush()
+        await _cdp_poll(
+            devtools,
+            session,
+            "Boolean(document.querySelector('.ds-opt-select[data-opt-label=\"Off-peak drain\"]'))",
+            "pick-unchanged-update",
+        )
+        pick_unchanged_before_enter = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              return {{
+                sameNode: document.activeElement === window.__keptPick,
+                value: document.activeElement?.dataset?.value ?? null,
+              }};
+            }})()""",
+            session,
+        )
+        await send_enter()
+        await _cdp_poll(
+            devtools,
+            session,
+            f'(document.querySelector(\'[data-key="receipt-{dec1}"]\')?.textContent ?? "").includes("Saved")',
+            "pick-unchanged-saved",
+        )
+        await _cdp_poll(
+            devtools,
+            session,
+            f'(document.querySelector("a.ds-pick-btn")?.getAttribute("href") ?? "").includes("{dec2}")',
+            "next-dec2",
+        )
+
+        hash_before_changed_next = await devtools.evaluate(
+            """(async () => {
+              const link = document.querySelector("a.ds-pick-btn");
+              link.focus({ preventScroll: true });
+              window.__oldNext = link;
+              return location.hash;
+            })()""",
+            session,
+        )
+        daemon.submit("decision.answered", dec2, {"answer": "Yes", "source": "slack"})
+        channel.flush()
+        await _cdp_poll(
+            devtools,
+            session,
+            f'(document.querySelector("a.ds-pick-btn")?.getAttribute("href") ?? "").includes("{dec3}")',
+            "next-dec3",
+        )
+        next_changed_before_enter = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              const link = document.querySelector("a.ds-pick-btn");
+              return {{
+                stillOnLink: document.activeElement === link,
+                oldConnected: window.__oldNext.isConnected,
+                activeTag: document.activeElement?.tagName ?? null,
+              }};
+            }})()""",
+            session,
+        )
+        await send_enter()
+        await asyncio.sleep(0.1)
+        hash_after_changed_next = await devtools.evaluate(
+            f"(async () => {{ await {raf2}; return location.hash; }})()", session
+        )
+
+        await devtools.evaluate(
+            """(() => {
+              const link = document.querySelector("a.ds-pick-btn");
+              link.focus({ preventScroll: true });
+              window.__keptNext = link;
+              return document.activeElement === link;
+            })()""",
+            session,
+        )
+        now[0] += 1.0
+        daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Verify snapshot checksum?"}})
+        channel.flush()
+        await _cdp_poll(
+            devtools,
+            session,
+            'document.querySelector(".ds-nav-count")?.textContent?.trim() === "2"',
+            "next-unchanged-update",
+        )
+        next_unchanged_before_enter = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              return {{ sameNode: document.activeElement === window.__keptNext }};
+            }})()""",
+            session,
+        )
+        await send_enter()
+        await _cdp_poll(
+            devtools,
+            session,
+            f'location.hash.includes("{dec3}") && Boolean(document.querySelector(\'[data-key="card-{dec3}"]\'))',
+            "next-unchanged-navigated",
+        )
+        hash_after_unchanged_next = await devtools.evaluate("location.hash", session)
+
+        return (
+            json.dumps(
+                {
+                    "pickChanged": pick_changed_before_enter,
+                    "writesAfterChangedPick": writes_after_changed_pick,
+                    "dec1OpenAfterChangedPick": dec1_open_after_changed_pick,
+                    "pickUnchanged": pick_unchanged_before_enter,
+                    "nextChanged": next_changed_before_enter,
+                    "hashBeforeChangedNext": hash_before_changed_next,
+                    "hashAfterChangedNext": hash_after_changed_next,
+                    "nextUnchanged": next_unchanged_before_enter,
+                    "hashAfterUnchangedNext": hash_after_unchanged_next,
+                }
+            ),
+            b"",
+        )
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_focus)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}", tmp_path / "answer-focus", size=(1280, 720)
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    assert got["pickChanged"] == {"stillOnPick": False, "oldConnected": False, "activeTag": "BODY"}
+    assert got["writesAfterChangedPick"] == 0
+    assert got["dec1OpenAfterChangedPick"] is True
+
+    assert got["pickUnchanged"] == {"sameNode": True, "value": "Manual flush"}
+    assert daemon.state[dec1].open is False and daemon.state[dec1].answer == "Manual flush"
+    assert [w["value"] for w in writes] == ["Manual flush"]
+
+    assert got["nextChanged"] == {"stillOnLink": False, "oldConnected": False, "activeTag": "BODY"}
+    assert got["hashAfterChangedNext"] == got["hashBeforeChangedNext"]
+
+    assert got["nextUnchanged"] == {"sameNode": True}
+    assert dec3 in got["hashAfterUnchangedNext"]

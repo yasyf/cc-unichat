@@ -165,7 +165,8 @@ export function renderAppletPreview({
         : explored
           ? '<span class="explored-tag">Practice pick in applet</span>'
           : '';
-    return `<button type="button" class="${cls}" ${actionAttr}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${showKbd ? `<kbd>${i + 1}</kbd>` : ''}</span>${badge}${rec ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
+    const choiceKey = JSON.stringify([practiceOn ? 'practice-choice' : 'real-choice', decId, label, practiceOn ? '' : headAttr]);
+    return `<button type="button" class="${cls}" data-key="${esc(choiceKey)}" ${actionAttr}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${showKbd ? `<kbd>${i + 1}</kbd>` : ''}</span>${badge}${rec ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
   };
 
   const filterRaw = store?.filters?.get(decId) ?? '';
@@ -182,7 +183,7 @@ export function renderAppletPreview({
     if (!spotlight.length && options.length) addSpot(options[0]);
     const allButtons = options.map((label, i) => {
       const hidden = filterQuery && !label.toLowerCase().includes(filterQuery) ? ' hidden' : '';
-      return `<div class="preview-drawer-item" data-option-label="${esc(label.toLowerCase())}"${hidden}>${choiceButton(label, i)}</div>`;
+      return `<div class="preview-drawer-item" data-key="${esc(JSON.stringify(['drawer-item', decId, label]))}" data-option-label="${esc(label.toLowerCase())}"${hidden}>${choiceButton(label, i)}</div>`;
     }).join('');
     controlsHTML = `<div class="preview-spotlight">${spotlight.map((label) => choiceButton(label, options.indexOf(label))).join('')}</div><details class="preview-option-drawer" data-key="preview-drawer-${esc(decId)}"><summary class="preview-drawer-toggle">Choose from all ${options.length} options</summary><div class="preview-drawer-body"><div class="preview-filter-wrap"><label class="sr-only" for="filter-${token(decId)}">Filter options</label><input id="filter-${token(decId)}" class="preview-filter" type="search" placeholder="Filter ${options.length} options…" data-preview-filter="${esc(decId)}" value="${esc(filterRaw)}"></div><div class="preview-choices preview-drawer-list">${allButtons}</div></div></details>`;
   }
@@ -191,7 +192,7 @@ export function renderAppletPreview({
     ? `<p class="superseded-note" role="status">Recorded choice is <strong>${esc(superseded.recorded)}</strong> (answered earlier; your tap “${esc(superseded.attempted)}” did not overwrite it).</p>`
     : '';
   const practiceBanner = practicePick
-    ? `<div class="practice-banner" role="status"><strong>Practice pick · ${esc(practicePick.label)}</strong> — ${practicePick.source === 'applet' ? 'selected inside applet, ' : 'local only, '}never sent to ccu. <button type="button" class="text-button" data-practice-clear="${esc(decId)}">Clear practice pick</button></div>`
+    ? `<div class="practice-banner" role="status"><strong>Practice pick · ${esc(practicePick.label)}</strong> — ${practicePick.source === 'applet' ? 'selected inside applet, ' : 'local only, '}never sent to ccu. <button type="button" class="text-button" data-key="${esc(JSON.stringify(['practice-clear', decId, practicePick.label]))}" data-practice-clear="${esc(decId)}">Clear practice pick</button></div>`
     : '';
   const original = originalHtml
     ? `<details class="preview-original" data-key="preview-orig-${esc(decId)}"><summary>Original card details</summary><div class="preview-original-body">${originalHtml}</div></details>`

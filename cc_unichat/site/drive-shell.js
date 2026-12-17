@@ -2,6 +2,7 @@ import * as appletPreview from './applet-preview.js';
 
 const $ = (selector, host = document) => host.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const controlKey = (...parts) => JSON.stringify(parts);
 
 function plainLabel(text) {
   const first = String(text ?? '').split(/\r?\n/).find((line) => line.trim()) ?? '';
@@ -355,7 +356,9 @@ function uiFor(decId, options, recommended) {
     st = { focused: initial, filter: '', showAll: false, compared: new Set(), askOpen: false };
     decisionUi.set(decId, st);
   }
-  if (options.length && (!st.focused || !options.includes(st.focused))) {
+  if (!options.length) {
+    st.focused = null;
+  } else if (!st.focused || !options.includes(st.focused)) {
     st.focused = recommended && options.includes(recommended) ? recommended : options[0];
   }
   return st;
@@ -957,8 +960,10 @@ function renderNav(ctx) {
 function receiptHtml(decId, decision) {
   const rec = receiptFor(decId, decision);
   const undoSeq = Number.isInteger(decision?.answer_seq) ? ` data-answer-seq="${decision.answer_seq}"` : '';
+  const undoKey = controlKey('undo', decId, decision?.answer_seq ?? rec?.answerSeq ?? '', decision?.answer ?? rec?.recorded ?? '');
+  const recheckKey = controlKey('receipt-recheck', decId);
   const undoButton = (label = 'Undo') => (canUndo(decision)
-    ? `<button type="button" class="text-button" data-undo="${esc(decId)}"${undoSeq}${isPending(decId) ? ' disabled' : ''}>${esc(label)}</button>`
+    ? `<button type="button" class="text-button" data-key="${esc(undoKey)}" data-undo="${esc(decId)}"${undoSeq}${isPending(decId) ? ' disabled' : ''}>${esc(label)}</button>`
     : '');
   const undoBtn = undoButton();
   if (rec) {
@@ -967,7 +972,7 @@ function receiptHtml(decId, decision) {
     }
     if (rec.phase === 'confirming') {
       const recheckBtn = !rec.checking && rec.checkFailed
-        ? `<span class="ds-receipt-actions"><button type="button" class="text-button" data-recheck="${esc(decId)}">Recheck status</button></span>`
+        ? `<span class="ds-receipt-actions"><button type="button" class="text-button" data-key="${esc(recheckKey)}" data-recheck="${esc(decId)}">Recheck status</button></span>`
         : '';
       return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>Confirming “${esc(rec.label)}”… waiting for authoritative state</span>${recheckBtn}</div>`;
     }
@@ -979,7 +984,7 @@ function receiptHtml(decId, decision) {
         : rec.checkedOpen
           ? `Confirmation uncertain for ${subject} — daemon still shows this decision ${rec.undo ? 'answered' : 'open'}${when}; no automatic retry sent.`
           : `Confirmation uncertain for ${subject} — could not reach daemon to verify; no automatic retry sent.`;
-      const recheckBtn = `<button type="button" class="text-button" data-recheck="${esc(decId)}"${rec.checking ? ' disabled' : ''}>${rec.checking ? 'Checking…' : 'Recheck status'}</button>`;
+      const recheckBtn = `<button type="button" class="text-button" data-key="${esc(recheckKey)}" data-recheck="${esc(decId)}"${rec.checking ? ' disabled' : ''}>${rec.checking ? 'Checking…' : 'Recheck status'}</button>`;
       return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>${esc(detail)}</span><span class="ds-receipt-actions">${recheckBtn}</span></div>`;
     }
     if (rec.phase === 'undoing') {
@@ -1093,7 +1098,7 @@ function renderComparisonPane(options, st, meta, recordedAnswer) {
   }).join('');
 
   const clearCompare = marked.length >= 2
-    ? `<button type="button" class="text-button" data-clear-compare="1">Clear compare</button>`
+    ? `<button type="button" class="text-button" data-key="clear-compare" data-clear-compare="1">Clear compare</button>`
     : '';
   return `<aside class="ds-compare-pane" aria-label="Option comparison">
     <div class="ds-compare-head"><span class="eyebrow">${esc(heading)}</span>${clearCompare}</div>
@@ -1125,6 +1130,11 @@ function renderDecisionCard(ctx, skipPreview = false) {
   const headAttr = change?.head ? ` data-head="${esc(change.head)}"` : '';
   const openQueue = openQueueItems();
   const nextWaiting = openQueue.find((qItem) => qItem.id !== item.id);
+  const nextHref = nextWaiting ? decisionHref(nextWaiting.id) : '';
+  const nextLinkHtml = nextWaiting
+    ? `<a class="ds-pick-btn" data-key="${esc(controlKey('next', nextWaiting.id, nextHref))}" href="${esc(nextHref)}">Next waiting decision →</a>`
+    : '';
+  const askToggleHtml = `<button type="button" class="ds-secondary-btn" data-key="${esc(controlKey('toggle-ask', item.id))}" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button>`;
   const leadLine = change?.sections?.summary || meta.leadText;
   const askReceipt = receipts.get(`ask:${item.id}`);
   const askFormHtml = st.askOpen
@@ -1149,7 +1159,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
   if (preview) {
     const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
     const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
-    const footerHtml = `<div class="ds-preview-footer">${closed && nextWaiting ? `<a class="ds-pick-btn" href="${esc(decisionHref(nextWaiting.id))}">Next waiting decision →</a>` : ''}<button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button></div>${askFormHtml}${questionsHtml}`;
+    const footerHtml = `<div class="ds-preview-footer">${closed ? nextLinkHtml : ''}${askToggleHtml}</div>${askFormHtml}${questionsHtml}`;
     return appletPreview.renderAppletPreview({
       item,
       decision: dec,
@@ -1198,10 +1208,10 @@ function renderDecisionCard(ctx, skipPreview = false) {
 
   const filterBarHtml = isLarge
     ? `<div class="ds-filter-bar">
-        <input type="search" class="ds-option-filter" data-opt-filter="${esc(item.id)}" value="${esc(st.filter)}" placeholder="Filter ${options.length} options by keyword…" aria-label="Filter options">
-        <button type="button" class="ds-toggle-all" data-toggle-all="${esc(item.id)}" aria-expanded="${st.showAll || Boolean(q)}">${q ? 'Clear filter' : (st.showAll ? 'Show top 2' : `All ${options.length} options`)}</button>
+        <input type="search" class="ds-option-filter" data-key="${esc(controlKey('opt-filter', item.id))}" data-opt-filter="${esc(item.id)}" value="${esc(st.filter)}" placeholder="Filter ${options.length} options by keyword…" aria-label="Filter options">
+        <button type="button" class="ds-toggle-all" data-key="${esc(controlKey('toggle-all', item.id))}" data-toggle-all="${esc(item.id)}" aria-expanded="${st.showAll || Boolean(q)}">${q ? 'Clear filter' : (st.showAll ? 'Show top 2' : `All ${options.length} options`)}</button>
       </div>
-      <div class="ds-filter-note"><span>${q ? `Showing ${visibleOptions.length} of ${options.length} · exploring never answers` : (st.showAll ? `Showing all ${options.length} options · click a row to compare` : `Showing top ${visibleOptions.length} of ${options.length} · exploring never answers`)}</span>${q ? `<button type="button" class="text-button" data-clear-filter="${esc(item.id)}">Show all ${options.length}</button>` : ''}</div>`
+      <div class="ds-filter-note"><span>${q ? `Showing ${visibleOptions.length} of ${options.length} · exploring never answers` : (st.showAll ? `Showing all ${options.length} options · click a row to compare` : `Showing top ${visibleOptions.length} of ${options.length} · exploring never answers`)}</span>${q ? `<button type="button" class="text-button" data-key="${esc(controlKey('clear-filter', item.id))}" data-clear-filter="${esc(item.id)}">Show all ${options.length}</button>` : ''}</div>`
     : '';
 
   const optRowsHtml = visibleOptions.length
@@ -1215,30 +1225,30 @@ function renderDecisionCard(ctx, skipPreview = false) {
         isRecorded ? '<span class="ds-pill picked">Recorded</span>' : '',
         isRec ? '<span class="ds-pill rec">Recommended</span>' : '',
       ].filter(Boolean).join(' ');
-      return `<div class="ds-opt-row ${isRec ? 'recommended' : ''} ${isFocused ? 'focused' : ''} ${isRecorded ? 'recorded' : ''}">
-        <button type="button" class="ds-opt-select" data-inspect-opt="${esc(item.id)}" data-opt-label="${esc(label)}" aria-pressed="${isFocused}">
+      return `<div class="ds-opt-row ${isRec ? 'recommended' : ''} ${isFocused ? 'focused' : ''} ${isRecorded ? 'recorded' : ''}" data-key="${esc(controlKey('opt-row', item.id, label))}">
+        <button type="button" class="ds-opt-select" data-key="${esc(controlKey('opt-select', item.id, label))}" data-inspect-opt="${esc(item.id)}" data-opt-label="${esc(label)}" aria-pressed="${isFocused}">
           <span class="ds-opt-head"><span class="ds-opt-label">${esc(label)}</span>${pills}</span>
           ${info?.detail ? `<span class="ds-opt-sub">${esc(plainLabel(info.detail))}</span>` : ''}
         </button>
-        ${options.length > 2 ? `<button type="button" class="ds-opt-compare" data-compare-opt="${esc(item.id)}" data-opt-label="${esc(label)}" aria-pressed="${isCompared}">${isCompared ? 'Comparing' : 'Compare'}</button>` : ''}
+        ${options.length > 2 ? `<button type="button" class="ds-opt-compare" data-key="${esc(controlKey('opt-compare', item.id, label))}" data-compare-opt="${esc(item.id)}" data-opt-label="${esc(label)}" aria-pressed="${isCompared}">${isCompared ? 'Comparing' : 'Compare'}</button>` : ''}
       </div>`;
     }).join('')
-    : `<p class="ds-loading-note">No options match “${esc(st.filter)}”. <button type="button" class="text-button" data-clear-filter="${esc(item.id)}">Show all ${options.length} options</button></p>`;
+    : `<p class="ds-loading-note" data-key="${esc(controlKey('opt-empty', item.id))}">No options match “${esc(st.filter)}”. <button type="button" class="text-button" data-key="${esc(controlKey('clear-filter-empty', item.id))}" data-clear-filter="${esc(item.id)}">Show all ${options.length} options</button></p>`;
 
   const focusedLabel = st.focused || options[0] || '';
 
   let pickControlsHtml = '';
   if (closed) {
-    pickControlsHtml = `${nextWaiting ? `<a class="ds-pick-btn" href="${esc(decisionHref(nextWaiting.id))}">Next waiting decision →</a>` : ''}`;
+    pickControlsHtml = nextLinkHtml;
   } else if (rec?.phase === 'uncertain') {
-    pickControlsHtml = `<button type="button" class="ds-pick-btn" data-recheck="${esc(item.id)}"${rec.checking ? ' disabled' : ''}>${rec.checking ? 'Checking status…' : 'Recheck status'}</button>`;
+    pickControlsHtml = `<button type="button" class="ds-pick-btn" data-key="${esc(controlKey('recheck', item.id))}" data-recheck="${esc(item.id)}"${rec.checking ? ' disabled' : ''}>${rec.checking ? 'Checking status…' : 'Recheck status'}</button>`;
   } else if (focusedLabel) {
     const busyLabel = rec?.phase === 'confirming' ? 'Confirming…' : rec?.phase === 'undoing' ? 'Undoing…' : 'Saving…';
-    pickControlsHtml = `<button type="button" class="ds-pick-btn" data-answer="${esc(item.id)}" data-value="${esc(focusedLabel)}"${headAttr}${busy ? ' disabled' : ''}>${busy ? busyLabel : `Pick “${esc(focusedLabel)}”`}</button>`;
+    pickControlsHtml = `<button type="button" class="ds-pick-btn" data-key="${esc(controlKey('pick', item.id, focusedLabel, change?.head ?? ''))}" data-answer="${esc(item.id)}" data-value="${esc(focusedLabel)}"${headAttr}${busy ? ' disabled' : ''}>${busy ? busyLabel : `Pick “${esc(focusedLabel)}”`}</button>`;
   }
 
   const prInfoHtml = change
-    ? `<div class="ds-pr-checks">${change.verdict ? `<span class="ds-pr-badge ${change.verdict === 'green' ? 'pass' : change.verdict === 'red' ? 'fail' : ''}">${esc(change.verdict === 'green' ? 'Checks passing' : change.verdict === 'red' ? 'Checks failing' : 'Checks pending')}</span>` : ''}${change.url ? `<a class="text-button" href="${esc(change.url)}" target="_blank" rel="noopener noreferrer">View PR ↗</a>` : ''}</div>`
+    ? `<div class="ds-pr-checks">${change.verdict ? `<span class="ds-pr-badge ${change.verdict === 'green' ? 'pass' : change.verdict === 'red' ? 'fail' : ''}">${esc(change.verdict === 'green' ? 'Checks passing' : change.verdict === 'red' ? 'Checks failing' : 'Checks pending')}</span>` : ''}${change.url ? `<a class="text-button" data-key="${esc(controlKey('pr-url', item.id, change.url))}" href="${esc(change.url)}" target="_blank" rel="noopener noreferrer">View PR ↗</a>` : ''}</div>`
     : '';
 
   const recBanner = meta.recommended
@@ -1269,7 +1279,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     <div class="ds-pick-bar">
       <div class="ds-pick-primary">
         ${pickControlsHtml}
-        <button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button>
+        ${askToggleHtml}
       </div>
       <span class="ds-explore-hint">${closed ? 'Answered · exploring only' : (options.length > 9 ? 'Explore with ↑↓ or filter · deliberate Pick commits' : 'Explore with ↑↓ or tap · deliberate Pick commits')}</span>
     </div>
@@ -1281,7 +1291,7 @@ function renderLoadingMain() {
   const dest = switching?.title || 'Selected drive';
   const secs = switching?.elapsedSec ?? 0;
   const backBtn = switching?.fromDrive
-    ? `<button type="button" class="ds-secondary-btn" data-switch-back="${esc(switching.fromDrive)}">Back to ${esc(switching.fromTitle || 'previous drive')}</button>`
+    ? `<button type="button" class="ds-secondary-btn" data-key="${esc(controlKey('switch-back', switching.fromDrive))}" data-switch-back="${esc(switching.fromDrive)}">Back to ${esc(switching.fromTitle || 'previous drive')}</button>`
     : '';
   return `<section class="ds-loading-card" data-loading-drive="${esc(switching?.drive ?? '')}" role="status" aria-live="polite">
     <h1 class="ds-loading-title">${secs >= 1 ? `Still opening ${esc(dest)} · ${secs} s…` : `Opening ${esc(dest)}…`}</h1>
@@ -1292,7 +1302,7 @@ function renderLoadingMain() {
       <div class="ds-skeleton" style="width: 48%"></div>
     </div>
     <div class="ds-loading-actions">
-      <button type="button" class="ds-secondary-btn" data-retry-stream="1">Retry</button>
+      <button type="button" class="ds-secondary-btn" data-key="retry-stream" data-retry-stream="1">Retry</button>
       ${backBtn}
     </div>
   </section>`;
@@ -1306,8 +1316,9 @@ function renderEmptyDriveMain() {
     .map((d) => ({ id: d.id, title: driveLabel(d.id, view.drives), count: cachedQueueCount(d.id) }))
     .sort((a, b) => (b.count ?? -1) - (a.count ?? -1));
   const jump = others.find((d) => (d.count ?? 0) > 0) ?? others[0] ?? null;
+  const jumpHref = jump ? withDrive('#/queue', jump.id) : '';
   const jumpHtml = jump
-    ? `<a class="ds-pick-btn drive-link" href="${esc(withDrive('#/queue', jump.id))}" data-drive="${esc(jump.id)}">${esc(jump.title)}${jump.count ? ` · ${waitingCountLabel(jump.count, false)}` : ''} →</a>`
+    ? `<a class="ds-pick-btn drive-link" data-key="${esc(controlKey('jump-drive', jump.id, jumpHref))}" href="${esc(jumpHref)}" data-drive="${esc(jump.id)}">${esc(jump.title)}${jump.count ? ` · ${waitingCountLabel(jump.count, false)}` : ''} →</a>`
     : '';
   return `<section class="ds-empty-card">
     <h1 class="ds-empty-title">Nothing waits on you in ${esc(title)}</h1>
