@@ -3307,7 +3307,7 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
     site = (web.SITE / "app.js").read_text()
     assert "const canUndo = (decision) => decision?.undo_until != null" in site
     assert "const undoButton = canUndo(decision)" in site
-    assert "canUndo(decisionOf(x))" in site
+    assert "canUndo(decisionOf(id))" in site
 
     if daemon.timer:
         daemon.timer.cancel()
