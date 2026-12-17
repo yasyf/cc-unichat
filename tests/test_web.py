@@ -9256,3 +9256,58 @@ async def test_applet_preview_slack_race_shows_pending_confirmation_never_saved_
     assert "04:00 UTC rolling snapshot" in settled["html"] and "superseded-note" in settled["html"]
     assert daemon.state[dec_id].answer == "04:00 UTC rolling snapshot"
 
+
+def test_ordinary_card_omits_preview_superseded_note_after_slack_race() -> None:
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    opts = ["Yes", "No"]
+    doc = {"title": "Ship fix?", "blocks": [{"kind": "options", "options": [{"label": o} for o in opts]}]}
+    script = "\n".join(
+        [
+            f"const openDec = {{ id: 'dec-1', open: true, options: {json.dumps(opts)}, doc: {json.dumps(doc)} }};",
+            "const closedDec = { ...openDec, open: false, answer: 'No', picked: ['No'] };",
+            "const item = { id: 'dec-1', kind: 'decision', options: openDec.options, title: openDec.doc.title };",
+            "let view = { drive: 'd1', queue: [item], decisions: { 'dec-1': openDec }, changes: {}, pages: {} };",
+            "let route = { page: 'item', id: 'dec-1', params: new URLSearchParams('drive=d1') };",
+            "let lastAnswer = null, focusId = 'dec-1', focusIndex = 0;",
+            "const location = { href: 'http://127.0.0.1/index.html#/item/dec-1?drive=d1',",
+            "  origin: 'http://127.0.0.1', hash: '#/item/dec-1?drive=d1' };",
+            "const receipts = new Map(), docs = new Map();",
+            "const $ = () => ({ content: 'tok' }), inline = (t) => esc(t), answeredText = (a) => a;",
+            "const docPage = () => '', thread = () => '', focusCard = () => '';",
+            "const queueSlots = () => view.queue, render = () => {}, fetchItem = () => {};",
+            "globalThis.fetch = async () => new Response(JSON.stringify({ seq: 1 }), { status: 200 });",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            *(fn(n) for n in ("token", "actionReceipt", "choices", "exitPreviewHref", "decisionPreviewHTML")),
+            fn("act", async_=True),
+            "(async () => {",
+            "  await act('answer:dec-1', 'Yes', { receiptId: 'dec-1', label: 'Yes', answer: true });",
+            "  view.decisions['dec-1'] = closedDec;",
+            "  reconcileReceipt('dec-1', closedDec);",
+            "  const ordinary = { superseded: supersededAnswers.has('dec-1'), lastAnswer, html: choices(item) };",
+            "  view.decisions['dec-1'] = openDec;",
+            "  route = { page: 'item', id: 'dec-1',",
+            "    params: new URLSearchParams('drive=d1&applet=./cache-policy-applet.html') };",
+            "  await act('answer:dec-1', 'Yes', { receiptId: 'dec-1', label: 'Yes', answer: true, confirm: true });",
+            "  view.decisions['dec-1'] = closedDec;",
+            "  reconcileReceipt('dec-1', closedDec);",
+            "  console.log(JSON.stringify({",
+            "    ordinary,",
+            "    previewHtml: decisionPreviewHTML(item, appletPreviewFor('dec-1')),",
+            "    ordinaryAfterPreview: choices(item),",
+            "  }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert got["ordinary"]["superseded"] is False
+    assert got["ordinary"]["lastAnswer"] == {"id": "dec-1", "label": "Yes"}
+    assert "superseded-note" not in got["ordinary"]["html"]
+    assert "superseded-note" in got["previewHtml"]
+    assert "superseded-note" not in got["ordinaryAfterPreview"]
+
