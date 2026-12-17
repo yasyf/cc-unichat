@@ -225,6 +225,7 @@ let reloadPending = false;
 let reloading = false;
 let undoTimer = null;
 let pendingFocus = null;
+let steppedPick = null;
 let focusRaf = 0;
 let ccPageModulePromise = null;
 let kindsModulePromise = null;
@@ -793,7 +794,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
 
   const preview = !skipPreview && !change ? activeAppletPreview(item.id) : null;
   if (preview) {
-    const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
+    const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question" tabindex="-1">${esc(title)}</h1></div>`;
     const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${!isFixture && decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
     const footerHtml = `<div class="ds-preview-footer">${closed && nextWaiting ? `<a class="ds-pick-btn" href="${esc(decisionHref(nextWaiting.id))}">Next waiting decision →</a>` : ''}<button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button></div>${askFormHtml}${questionsHtml}`;
     return appletPreview.renderAppletPreview({
@@ -898,7 +899,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
 
   return `<article class="ds-card" data-key="card-${esc(item.id)}">
     <div class="ds-meta"><div>${posParts.join(' · ')}</div></div>
-    <h1 class="ds-question">${esc(title)}</h1>
+    <h1 class="ds-question" tabindex="-1">${esc(title)}</h1>
     <div class="ds-lead">
       ${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}
       ${prInfoHtml}
@@ -1008,6 +1009,46 @@ function visibleFocusable(host, selectors) {
   return null;
 }
 
+function focusSteppedDecision(main, decId) {
+  const head = $('.ds-header')?.getBoundingClientRect().bottom ?? 0;
+  const vh = window.innerHeight;
+  const topMin = head + 8;
+  const botMax = vh - 8;
+  const title = $('.ds-question', main);
+  const pick = visibleFocusable(main, [`[data-answer="${CSS.escape(decId)}"]`]);
+  if (!title) {
+    steppedPick = null;
+    if (!pick) return;
+    pick.focus({ preventScroll: true });
+    const r = pick.getBoundingClientRect();
+    if (r.top < topMin || r.bottom > botMax) pick.scrollIntoView({ block: 'center', inline: 'nearest' });
+    return;
+  }
+  let tr = title.getBoundingClientRect();
+  if (tr.top < topMin || tr.bottom > botMax) {
+    const ar = (title.closest('.ds-preview-head, .ds-card') ?? title).getBoundingClientRect();
+    const delta = tr.bottom - (ar.top - topMin) <= botMax ? ar.top - topMin : tr.top - topMin;
+    window.scrollTo(0, Math.max(0, window.scrollY + delta));
+    tr = title.getBoundingClientRect();
+  }
+  if (pick) {
+    let pr = pick.getBoundingClientRect();
+    const need = pr.bottom - botMax;
+    if (need > 0 && tr.top - need >= topMin) {
+      window.scrollBy(0, need);
+      tr = title.getBoundingClientRect();
+      pr = pick.getBoundingClientRect();
+    }
+    if (tr.top >= head && tr.bottom <= vh && pr.top >= head && pr.bottom <= vh) {
+      pick.focus({ preventScroll: true });
+      steppedPick = { decId, el: pick };
+      return;
+    }
+  }
+  steppedPick = null;
+  title.focus({ preventScroll: true });
+}
+
 function restoreActionFocus(main, ctx) {
   if (!pendingFocus) return;
   const decId = ctx?.item?.id;
@@ -1027,8 +1068,13 @@ function restoreActionFocus(main, ctx) {
     pendingFocus = null;
     const active = document.activeElement;
     if (active && active !== document.body && active !== document.documentElement && !main.contains(active)) return;
+    if (target.kind === 'step') {
+      focusSteppedDecision(main, decId);
+      return;
+    }
+    steppedPick = null;
     const id = CSS.escape(decId);
-    const wantOpen = target.kind === 'step' || (target.kind === 'undo' ? cur?.phase !== 'error' : (target.kind === 'answer' && cur?.phase === 'error'));
+    const wantOpen = target.kind === 'undo' ? cur?.phase !== 'error' : (target.kind === 'answer' && cur?.phase === 'error');
     const selectors = wantOpen
       ? [...(target.value ? [`[data-answer="${id}"][data-value="${CSS.escape(target.value)}"]`] : []), `[data-answer="${id}"]`]
       : [`[data-undo="${id}"]`, 'a.ds-pick-btn', `[data-toggle-ask="${id}"]`];
@@ -1811,6 +1857,9 @@ window.addEventListener('hashchange', () => {
 
 window.addEventListener('message', (event) => {
   appletPreview.handleAppletMessage(event, previewStore, () => render());
+  if (event.data?.type === 'ccu:applet-height' && steppedPick && steppedPick.decId === focusId && document.activeElement === steppedPick.el) {
+    focusSteppedDecision($('#main'), steppedPick.decId);
+  }
 });
 
 document.addEventListener('cc-open', (event) => openEvidenceRoute(event.detail?.route));

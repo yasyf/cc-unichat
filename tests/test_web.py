@@ -10735,11 +10735,17 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
       const check = (sel) => {
         const el = document.activeElement;
         const r = el?.getBoundingClientRect();
+        const tr = document.querySelector('#main h1.ds-question')?.getBoundingClientRect();
         const head = document.querySelector('.ds-header')?.getBoundingClientRect().bottom ?? 0;
+        const cs = el ? getComputedStyle(el) : null;
         return {
           ok: Boolean(el?.matches(sel) && !el.disabled),
+          tabIndex: el?.getAttribute('tabindex'),
+          ring: Boolean(cs && cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) >= 2),
           top: r ? Math.round(r.top) : -1,
           bottom: r ? Math.round(r.bottom) : -1,
+          titleTop: tr ? Math.round(tr.top) : -1,
+          titleBottom: tr ? Math.round(tr.bottom) : -1,
           head: Math.round(head),
           vh: window.innerHeight,
         };
@@ -10761,13 +10767,47 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
       await raf2();
       const afterUndo = check(pickSel);
 
+      const tallStyle = document.createElement('style');
+      tallStyle.textContent = '.applet-frame { height: 960px !important; }';
+      document.head.append(tallStyle);
+      const tallSteps = [];
+      for (const [k, expectId] of [['j', 'dec-43'], ['k', 'dec-42']]) {
+        window.scrollTo(0, 700);
+        await raf2();
+        const writesBefore = window.__fixtureWrites.length;
+        const id = await step(k);
+        const pr = document.querySelector(`button[data-answer="${id}"]`)?.getBoundingClientRect();
+        const titleEl = document.querySelector('#main h1.ds-question');
+        const nextControl = document.querySelector('#main button, #main a[href], #main input');
+        tallSteps.push({
+          ...check('#main h1.ds-question'),
+          id,
+          expectId,
+          pickBottom: pr ? Math.round(pr.bottom) : -1,
+          naturalOrder: Boolean(
+            titleEl && nextControl
+            && (titleEl.compareDocumentPosition(nextControl) & Node.DOCUMENT_POSITION_FOLLOWING)
+          ),
+          unsubmitted: window.__fixtureWrites.length === writesBefore
+            && !receipt(id)
+            && Boolean(document.querySelector(`.ds-nav-list li[data-key="nav-${id}"]`)),
+        });
+      }
+      tallStyle.remove();
+      window.scrollTo(0, 0);
+      await raf2();
+
       const stepFocuses = [];
       const checkStep = async (k, undoId) => {
         if (undoId) document.querySelector(`button[data-undo="${undoId}"]`).focus();
         const writesBefore = window.__fixtureWrites.length;
         const id = await step(k);
+        const pr = document.querySelector(`button[data-answer="${id}"]`)?.getBoundingClientRect();
         stepFocuses.push({
-          ...check(`button[data-answer="${id}"]`),
+          ...check(`button[data-answer="${id}"], #main h1.ds-question`),
+          pickedFocus: Boolean(document.activeElement?.matches(`button[data-answer="${id}"]`)),
+          titleFocus: Boolean(document.activeElement?.matches('#main h1.ds-question')),
+          pickBottom: pr ? Math.round(pr.bottom) : -1,
           unsubmitted: window.__fixtureWrites.length === writesBefore
             && !receipt(id)
             && Boolean(document.querySelector(`.ds-nav-list li[data-key="nav-${id}"]`)),
@@ -10817,6 +10857,7 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
         afterAnswer,
         afterUndo,
         afterReopen,
+        tallSteps,
         stepFocuses,
         steps: { twoJ, twoK, oneJ, oneK, emptyJ, emptyK, emptySameHash },
       });
@@ -10826,9 +10867,22 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
         for name, size in (("phone", (390, 844)), ("desktop", (1200, 900))):
             dom, _ = await picture.capture(url, tmp_path / name, size=size, wait=wait)
             got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
-            for step in (got["afterAnswer"], got["afterUndo"], got["afterReopen"], *got["stepFocuses"]):
+            for step in (got["afterAnswer"], got["afterUndo"], got["afterReopen"], *got["stepFocuses"], *got["tallSteps"]):
                 assert step["ok"] and step["head"] <= step["top"] < step["bottom"] <= step["vh"], (name, got)
-            assert all(step["unsubmitted"] for step in got["stepFocuses"]), (name, got)
+            for step in got["stepFocuses"]:
+                assert step["ring"] and step["unsubmitted"], (name, got)
+                assert step["head"] <= step["titleTop"] < step["titleBottom"] <= step["vh"], (name, got)
+                assert (
+                    step["pickedFocus"]
+                    if step["pickBottom"] <= step["vh"]
+                    else (step["titleFocus"] and step["tabIndex"] == "-1")
+                ), (name, got)
+                if name == "desktop":
+                    assert step["pickedFocus"], (name, got)
+            assert len(got["tallSteps"]) == 2, (name, got)
+            for step in got["tallSteps"]:
+                assert step["id"] == step["expectId"] and step["ring"] and step["unsubmitted"], (name, got)
+                assert step["tabIndex"] == "-1" and step["naturalOrder"] and step["pickBottom"] > step["vh"], (name, got)
             assert got["steps"] == {
                 "twoJ": "dec-43",
                 "twoK": "dec-44",

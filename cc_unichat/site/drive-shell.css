@@ -359,6 +359,12 @@ html[data-shell="drive"] .app-shell {
   overflow-wrap: anywhere;
 }
 
+.ds-question:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 4px;
+}
+
 .ds-lead {
   display: grid;
   gap: 6px;
