@@ -120,6 +120,19 @@ const pruneAnsweredSlots = () => {
     if (!viewing && fetchedOf(id, 'decision')) fetchedItems.delete(id);
   }
 };
+const pruneChoiceNotices = (rendered = null) => {
+  if (!choiceNotices.size) return;
+  if (!view) { choiceNotices.clear(); return; }
+  for (const id of [...choiceNotices.keys()]) {
+    const decision = decisionOf(id);
+    const receipt = typeof receipts !== 'undefined' ? receipts.get(id) : null;
+    const reopened = Boolean(receipt?.undone);
+    const pending = Boolean(receipt && !receipt.error && !reopened);
+    const closed = !reopened && decision && !decision.open;
+    const gone = !decision && !view.queue?.some((q) => q.id === id);
+    if (closed || pending || gone || (rendered && !rendered.has(id))) choiceNotices.delete(id);
+  }
+};
 const scheduleUndoExpiry = () => {
   clearTimeout(undoTimer);
   undoTimer = null;
@@ -1414,7 +1427,10 @@ async function fetchItem(id, force = false, expectedDecision = null) {
       headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content },
     });
     if (!res.ok) {
-      if (!expectedDecision) fetchedItems.set(id, false);
+      if (!expectedDecision) {
+        fetchedItems.set(id, false);
+        if (res.status === 404 && !view?.decisions?.[id]) choiceNotices.delete(id);
+      }
     } else {
       const row = await res.json();
       if (row.kind === 'run' || row.kind === 'ask' || row.kind === 'task') humanizeRow(row);
@@ -1432,6 +1448,11 @@ async function fetchItem(id, force = false, expectedDecision = null) {
       }
       if (row.kind === 'decision' && (!expectedDecision || updatedView)) {
         reconciled = reconcileReceipt(row.id ?? id, row) || (Boolean(row.id && row.id !== id) && reconcileReceipt(id, row));
+        if (!row.open) {
+          for (const cid of row.id && row.id !== id ? [id, row.id] : [id]) {
+            if (!(typeof receipts !== 'undefined' && receipts.get(cid)?.undone)) choiceNotices.delete(cid);
+          }
+        }
       }
       if (row.kind === 'ask' && route.page === 'item' && (route.id === id || route.id === row.id)) {
         for (const tid of row.tasks ?? []) if (!taskOf(tid)) fetchItem(tid);
@@ -3322,6 +3343,8 @@ function renderPage() {
   patch('#screen', html);
   renderDocs($('#screen'));
   renderCcPages();
+  const screen = $('#screen');
+  pruneChoiceNotices(screen?.querySelectorAll ? new Set([...screen.querySelectorAll('.decision-actions[data-key^="choices-"]')].map((el) => el.getAttribute('data-key').slice(8))) : null);
   renderMap();
   renderContext();
 }
@@ -3519,8 +3542,10 @@ function renderReceipt() {
 function render() {
   if (!view) return;
   pruneAnsweredSlots();
+  pruneChoiceNotices();
   const named = route.page === 'queue' ? route.id : route.params.get('focus');
   if (named && !queueSlots().some((q) => q.id === named)) {
+    choiceNotices.clear();
     history.replaceState(null, '', lastHash = itemHref(named));
     route = readRoute();
     syncDriveHash(view.drive);
@@ -3717,6 +3742,8 @@ window.addEventListener('hashchange', () => {
   $('#mobile-sheet').close();
   for (const el of document.querySelectorAll('.drive-switcher[open]')) el.open = false;
   scrolls.set(lastHash, window.scrollY);
+  const prevPage = route.page;
+  const prevId = route.id;
   route = readRoute();
   lastHash = location.hash;
   routeFromCustom = pendingCustomHash !== null && location.hash === pendingCustomHash;
@@ -3725,6 +3752,7 @@ window.addEventListener('hashchange', () => {
   focusIndex = 0;
   mapSelected = null;
   historyLimit = 60;
+  if (route.page !== prevPage || (route.page !== 'queue' && route.id !== prevId)) choiceNotices.clear();
   if (route.params.has('drive')) {
     if (route.params.get('drive') !== streamDrive) return connectStream(route.params.get('drive'), routeAbout());
   } else if (route.id && (!view ? streamDrive === null : !inView(route.page, route.id))) {
@@ -4064,6 +4092,7 @@ function connectStream(drive, about = routeAbout()) {
   streamDrive = drive;
   if (prev || hadView) {
     view = null;
+    choiceNotices.clear();
     scheduleUndoExpiry();
     headingNameSet = null;
     switching = true;
@@ -4099,6 +4128,8 @@ function connectStream(drive, about = routeAbout()) {
       rememberDrive(next.drive);
     }
     switching = false;
+    const prevDrive = view?.drive;
+    const prevDecisions = view?.decisions;
     const shown = isQueuePage() && view?.drive === next.drive ? view.queue.find((q) => q.id === focusId) : null;
     const gone = shown && !next.queue.some((q) => q.id === shown.id) && next.decisions[shown.id];
     if (gone && !gone.open && !gone.answer && !answeredSlots.has(shown.id)) answeredSlots.set(shown.id, { item: shown, index: focusIndex, drive: next.drive });
@@ -4120,6 +4151,14 @@ function connectStream(drive, about = routeAbout()) {
     for (const [id, r] of receipts) {
       if (id in view.decisions && view.decisions[id] !== r.stale) reconcileReceipt(id, view.decisions[id]);
       else if (r.decision && !r.pending && !r.error) fetchItem(id, true);
+    }
+    if (prevDrive != null && prevDrive !== view.drive) choiceNotices.clear();
+    else if (choiceNotices.size) {
+      for (const id of [...choiceNotices.keys()]) {
+        const d = view.decisions?.[id];
+        const reopened = Boolean(receipts.get(id)?.undone);
+        if (d ? (!reopened && !d.open) : Boolean(prevDecisions && id in prevDecisions)) choiceNotices.delete(id);
+      }
     }
     if (maybeReload()) return;
     for (const q of view.queue) {

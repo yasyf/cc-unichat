@@ -19744,6 +19744,7 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
             dec_id: str,
             first_q: str,
             next_q: str,
+            extra_q: str,
             note: str,
             evidence_note: str,
         ) -> dict[str, Any]:
@@ -19817,6 +19818,11 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
                 "open": daemon.state[dec_id].open,
                 "answer": daemon.state[dec_id].answer,
             }
+            assert after_changed_enter == {"writes": 0, "open": True, "answer": None}, (
+                tag,
+                after_replace,
+                after_changed_enter,
+            )
 
             await tab_to(yes_sel, f"{tag}-evidence")
             focused_positive = await devtools.evaluate(
@@ -19855,6 +19861,32 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
                 }})()""",
                 session,
             )
+
+            now[0] += 1.0
+            daemon.submit("decide", drive_id, {"doc": doc_with(extra_q, note)})
+            extra_id = f"dec-{daemon.state.seq}"
+            channel.flush()
+            await _cdp_poll(
+                devtools,
+                session,
+                (
+                    f"Boolean(document.querySelector('[data-key=\"rail-{extra_id}\"]')) "
+                    f"&& document.querySelector('[data-key=\"card-{dec_id}\"] .card-position')"
+                    "?.textContent?.replace(/\\s+/g, '') === '1/2'"
+                ),
+                f"{tag}-unchanged-redraw",
+            )
+            after_unchanged = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const btn = document.querySelector({json.dumps(yes_sel)});
+                  return {{
+                    stillOnYes: document.activeElement === btn,
+                    sameNode: btn === window.__sameYes && Boolean(window.__sameYes?.isConnected),
+                  }};
+                }})()""",
+                session,
+            )
             await send_enter()
             await _cdp_poll(
                 devtools,
@@ -19866,7 +19898,7 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
                 ),
                 f"{tag}-saved",
             )
-            after_evidence_enter = {
+            after_unchanged_enter = {
                 "writes": len(writes) - base_writes,
                 "open": daemon.state[dec_id].open,
                 "answer": pages.answer_label(daemon.state[dec_id]) if daemon.state[dec_id].answer else None,
@@ -19877,7 +19909,8 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
                 "afterChangedEnter": after_changed_enter,
                 "focusedPositive": focused_positive,
                 "afterEvidence": after_evidence,
-                "afterEvidenceEnter": after_evidence_enter,
+                "afterUnchanged": after_unchanged,
+                "afterUnchangedEnter": after_unchanged_enter,
             }
 
         w390 = await check_width(
@@ -19888,6 +19921,7 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
             dec390,
             "Water north meadow at dawn?",
             "Drain north meadow cistern now?",
+            "Check south meadow gate?",
             "Confirm the morning valve schedule.",
             "Updated dawn moisture reading for the north valve.",
         )
@@ -19899,6 +19933,7 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
             dec1280,
             "Prune east orchard row today?",
             "Clear east orchard brush today?",
+            "Check west orchard fence?",
             "Confirm the morning pruning plan.",
             "Updated morning pruning note for the east row.",
         )
@@ -19936,8 +19971,231 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
         assert res["afterChangedEnter"] == {"writes": 0, "open": True, "answer": None}, (tag, res)
         assert res["focusedPositive"] is True, (tag, res)
         assert res["afterEvidence"] == {"stillOnYes": True, "sameNode": True}, (tag, res)
-        assert res["afterEvidenceEnter"] == {"writes": 1, "open": False, "answer": "Yes"}, (tag, res)
+        assert res["afterUnchanged"] == {"stillOnYes": True, "sameNode": True}, (tag, res)
+        assert res["afterUnchangedEnter"] == {"writes": 1, "open": False, "answer": "Yes"}, (tag, res)
     assert [(w["action"], w["value"]) for w in writes] == [
         (f"answer:{dec390}", "Yes"),
         (f"answer:{dec1280}", "Yes"),
     ]
+
+
+def test_classic_choice_notices_prune_on_leave_and_closure() -> None:
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    hash_fn = site.split("window.addEventListener('hashchange'", 1)[1].split("\ndocument.addEventListener", 1)[0]
+    script = "\n".join(
+        [
+            "let view = null, moments = [], older = null, historyRange = null;",
+            "let lastHash = '#/queue?drive=ask-1', lastAnswer = null, warmed = true;",
+            "let focusId = null, focusIndex = 0, mapSelected = null, historyLimit = 60;",
+            "let pendingCustomHash = null, routeFromCustom = false, onHash = null;",
+            "let activeKey = null, activeSectionKey = null;",
+            "const sources = [], patched = {}, drafts = new Map(), receipts = new Map();",
+            "const docs = new Map(), scrolls = new Map();",
+            "const lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const location = { hash: lastHash };",
+            "const history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const window = { addEventListener(_k, f) { onHash = f; }, scrollY: 0, scrollTo() {} };",
+            "const CSS = { escape: (s) => String(s) };",
+            "class Element {}",
+            "const makeActive = () => Object.assign(new Element(), {",
+            "  closest: (s) => (s === '.choices[data-key]' && activeKey ? {",
+            "    getAttribute: () => activeKey,",
+            "    closest: (p) => (p === '.decision-actions[data-key]' && activeSectionKey",
+            "      ? { getAttribute: () => activeSectionKey } : null),",
+            "  } : null),",
+            "});",
+            "const document = {",
+            "  title: '',",
+            "  get activeElement() { return activeKey ? makeActive() : null; },",
+            "  querySelectorAll: () => [],",
+            "};",
+            "const stubEl = {",
+            "  querySelectorAll: () => [], classList: { toggle() {} },",
+            "  hidden: false, open: false, close() {},",
+            "};",
+            "const screenEl = {",
+            "  querySelectorAll(sel) {",
+            "    if (sel !== '.decision-actions[data-key^=\"choices-\"]') return [];",
+            "    return [...(patched['#screen'] ?? '').matchAll(/data-key=\"(choices-[^\"]+)\"/g)]",
+            "      .map(([, k]) => ({ getAttribute: () => k }));",
+            "  },",
+            "};",
+            "const $ = (s) => (s === '#screen' ? screenEl",
+            "  : s === 'meta[name=ccu-token]' ? { content: 'tok' }",
+            "  : s.startsWith('[data-key=\"card-') ? null : stubEl);",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const setConnection = () => {}, notify = () => {}, reviewOpenItem = () => {}, hideCitation = () => {};",
+            "const mergeMoments = () => [], humanizeMoments = (m) => m, inline = (t) => esc(t);",
+            "const renderChrome = () => {}, renderDocs = () => {}, renderCcPages = () => {};",
+            "const renderMap = () => {}, renderContext = () => {}, renderReceipt = () => {};",
+            "const shouldShowMap = () => false, filters = () => '', driveSwitcherHTML = () => '';",
+            "const icon = () => '', link = (_h, t) => t, answeredText = () => '', pageDecisionId = () => null;",
+            "const subject = (id) => (decisionOf(id)",
+            "  ? { kind: 'Decision', title: decisionOf(id).title, data: decisionOf(id) } : null);",
+            "const guessKind = () => 'Item', scopeAsks = () => [], nowHTML = () => '<p>Now</p>';",
+            "const currentActionItem = () => (route.page === 'queue' ? focused() : null);",
+            "const queueHTML = () => { const cur = focused(); return cur ? choices(cur) : ''; };",
+            "const itemHTML = () => {",
+            "  const d = decisionOf(route.id);",
+            "  return d ? choices({ id: route.id, kind: 'decision', title: d.title, options: d.options }) : '';",
+            "};",
+            "class EventSource {",
+            "  constructor(u) { this.url = u; this.h = {}; sources.push(this); }",
+            "  addEventListener(k, f) { (this.h[k] ??= []).push(f); }",
+            "  emit(k, e) { for (const f of this.h[k] ?? []) f(e); }",
+            "  close() {}",
+            "}",
+            "const itemResponses = new Map();",
+            "globalThis.fetch = async (u) => {",
+            "  const id = decodeURIComponent(String(u).split('/api/item/')[1] ?? '');",
+            "  const r = itemResponses.get(id) ?? { status: 404, ok: false };",
+            "  return { status: r.status, ok: r.ok, json: async () => r.body };",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "readRoute",
+                    "projectFor",
+                    "queueMatches",
+                    "filteredQueue",
+                    "queueSlots",
+                    "focused",
+                    "isQueuePage",
+                    "actionReceipt",
+                    "choices",
+                    "renderPage",
+                    "render",
+                )
+            ),
+            fn("fetchItem", async_=True),
+            "let route = readRoute();",
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            f"window.addEventListener('hashchange'{hash_fn}",
+            "const NOTICE = 'Question or choices updated — review before answering.';",
+            "const mkDec = (id, title, open = true, extra = {}) => ({",
+            "  id, open, title, options: ['Yes', 'No'], ...extra,",
+            "  doc: { title, blocks: [{ kind: 'options', options: [{ label: 'Yes' }, { label: 'No' }] }] },",
+            "});",
+            "const mkItem = (id, title) => ({ id, kind: 'decision', title, options: ['Yes', 'No'], priorities: [] });",
+            "const keyOf = (h) => h.match(/class=\"choices\" data-key=\"([^\"]+)\"/)?.[1] ?? null;",
+            "const hasNotice = (h) => h.includes(NOTICE);",
+            "(async () => {",
+            "  connectStream('ask-1', '');",
+            "  const emit = (payload) => sources.at(-1).emit('message', { data: JSON.stringify(payload) });",
+            "  const base = {",
+            "    drive: 'ask-1', drive_title: 'Meadow',",
+            "    drives: [{ id: 'ask-1', title: 'Meadow' }, { id: 'ask-2', title: 'Orchard' }],",
+            "    projects: [], nav: [], runs: [], asks: {}, tasks: {}, changes: {}, pages: {}, listed: [],",
+            "    decisions: {",
+            "      'dec-a': mkDec('dec-a', 'Open north gate?'),",
+            "      'dec-b': mkDec('dec-b', 'Open south gate?'),",
+            "    },",
+            "    queue: [mkItem('dec-a', 'Open north gate?'), mkItem('dec-b', 'Open south gate?')],",
+            "  };",
+            "  emit({ view: base, history: [], more: null });",
+            "  const k1 = keyOf(patched['#screen']);",
+            "  activeKey = k1; activeSectionKey = 'choices-dec-a';",
+            "  emit({ view: {",
+            "    decisions: { 'dec-a': mkDec('dec-a', 'Close north gate?') },",
+            "    queue: [mkItem('dec-a', 'Close north gate?'), mkItem('dec-b', 'Open south gate?')],",
+            "  } });",
+            "  activeKey = null; activeSectionKey = null;",
+            "  const k2 = keyOf(patched['#screen']);",
+            "  const noticeHtml = patched['#screen'];",
+            "  const afterChange = { has: choiceNotices.get('dec-a') === k2, shown: hasNotice(noticeHtml) };",
+            "  emit({ view: {",
+            "    decisions: { 'dec-c': mkDec('dec-c', 'Open east gate?') },",
+            "    queue: [",
+            "      mkItem('dec-a', 'Close north gate?'),",
+            "      mkItem('dec-b', 'Open south gate?'),",
+            "      mkItem('dec-c', 'Open east gate?'),",
+            "    ],",
+            "  } });",
+            "  const afterUnchanged = {",
+            "    has: choiceNotices.get('dec-a') === k2,",
+            "    shown: hasNotice(patched['#screen']),",
+            "    sameHtml: patched['#screen'] === noticeHtml,",
+            "  };",
+            "  location.hash = '#/queue/dec-b?drive=ask-1'; onHash();",
+            "  const afterSwitchAway = choiceNotices.has('dec-a');",
+            "  location.hash = '#/queue/dec-a?drive=ask-1'; onHash();",
+            "  const afterSwitchBack = { has: choiceNotices.has('dec-a'), shown: hasNotice(patched['#screen']) };",
+            "  activeKey = k2; activeSectionKey = 'choices-dec-a';",
+            "  emit({ view: {",
+            "    decisions: { 'dec-a': mkDec('dec-a', 'Lock north gate?') },",
+            "    queue: [mkItem('dec-a', 'Lock north gate?'), mkItem('dec-b', 'Open south gate?')],",
+            "  } });",
+            "  activeKey = null; activeSectionKey = null;",
+            "  const k3 = keyOf(patched['#screen']);",
+            "  location.hash = '#/item/dec-a?drive=ask-1'; onHash();",
+            "  const afterItemRoute = { has: choiceNotices.has('dec-a'), shown: hasNotice(patched['#screen']) };",
+            "  location.hash = '#/queue?drive=ask-1'; onHash();",
+            "  activeKey = k3; activeSectionKey = 'choices-dec-a';",
+            "  emit({ view: {",
+            "    decisions: { 'dec-a': mkDec('dec-a', 'Seal north gate?') },",
+            "    queue: [mkItem('dec-a', 'Seal north gate?'), mkItem('dec-b', 'Open south gate?')],",
+            "  } });",
+            "  activeKey = null; activeSectionKey = null;",
+            "  const k4 = keyOf(patched['#screen']);",
+            "  emit({ view: {",
+            "    decisions: { 'dec-a': mkDec('dec-a', 'Seal north gate?', false, { answer: 'Yes' }) },",
+            "    queue: [mkItem('dec-b', 'Open south gate?')],",
+            "  } });",
+            "  const afterClosed = choiceNotices.has('dec-a');",
+            "  emit({ view: {",
+            "    decisions: { 'dec-a': mkDec('dec-a', 'Seal north gate?', true) },",
+            "    queue: [mkItem('dec-a', 'Seal north gate?'), mkItem('dec-b', 'Open south gate?')],",
+            "  } });",
+            "  focusId = 'dec-a'; render();",
+            "  const afterReopened = { has: choiceNotices.has('dec-a'), shown: hasNotice(patched['#screen']) };",
+            "  activeKey = k4; activeSectionKey = 'choices-dec-a';",
+            "  emit({ view: {",
+            "    decisions: { 'dec-a': mkDec('dec-a', 'Latch north gate?') },",
+            "    queue: [mkItem('dec-a', 'Latch north gate?'), mkItem('dec-b', 'Open south gate?')],",
+            "  } });",
+            "  activeKey = null; activeSectionKey = null;",
+            "  fetchedItems.set('dec-a', { kind: 'decision', ...mkDec('dec-a', 'Latch north gate?', true) });",
+            "  emit({ view: { decisions: { 'dec-a': null }, queue: [mkItem('dec-b', 'Open south gate?')] } });",
+            "  const afterRemoved = choiceNotices.has('dec-a');",
+            "  choiceNotices.set('dec-x', 'k-x');",
+            "  itemResponses.set('dec-x', { status: 200, ok: true,",
+            "    body: { kind: 'decision', ...mkDec('dec-x', 'Closed x?', false) } });",
+            "  await fetchItem('dec-x', true);",
+            "  const afterFetchClosed = choiceNotices.has('dec-x');",
+            "  choiceNotices.set('dec-y', 'k-y');",
+            "  itemResponses.set('dec-y', { status: 404, ok: false });",
+            "  await fetchItem('dec-y', true);",
+            "  const afterFetch404 = choiceNotices.has('dec-y');",
+            "  choiceNotices.set('dec-b', 'k-b');",
+            "  connectStream('ask-2', '');",
+            "  const afterDriveSwitch = choiceNotices.size;",
+            "  console.log(JSON.stringify({",
+            "    afterChange, afterUnchanged, afterSwitchAway, afterSwitchBack, afterItemRoute,",
+            "    afterClosed, afterReopened, afterRemoved, afterFetchClosed, afterFetch404, afterDriveSwitch,",
+            "  }));",
+            "})();",
+        ]
+    )
+    out = subprocess.run(["bun", "-e", script], capture_output=True, text=True, check=True)
+    got = json.loads(out.stdout)
+    assert got == {
+        "afterChange": {"has": True, "shown": True},
+        "afterUnchanged": {"has": True, "shown": True, "sameHtml": True},
+        "afterSwitchAway": False,
+        "afterSwitchBack": {"has": False, "shown": False},
+        "afterItemRoute": {"has": False, "shown": False},
+        "afterClosed": False,
+        "afterReopened": {"has": False, "shown": False},
+        "afterRemoved": False,
+        "afterFetchClosed": False,
+        "afterFetch404": False,
+        "afterDriveSwitch": 0,
+    }
