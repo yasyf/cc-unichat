@@ -2308,10 +2308,43 @@ document.addEventListener('cc-open', (event) => {
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
 });
 
+const previewPointer = { x: null, y: null, key: null, blocked: null };
+const previewChoiceBtn = (target) => (
+  (target instanceof Element ? target : target?.parentElement)?.closest?.('button.preview-choice[data-answer]') ?? null
+);
+
 document.addEventListener('pointerover', (event) => {
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
   if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
 });
+
+document.addEventListener('pointermove', (event) => {
+  if (event.pointerType === 'touch' || event.buttons) return;
+  const { clientX: x, clientY: y } = event;
+  if (previewPointer.x === x && previewPointer.y === y) return;
+  previewPointer.x = x;
+  previewPointer.y = y;
+  previewPointer.key = previewChoiceBtn(event.target)?.dataset.key ?? null;
+});
+
+document.addEventListener('pointerdown', (event) => {
+  previewPointer.blocked = null;
+  if (event.pointerType === 'touch' || event.button !== 0) return;
+  const btn = previewChoiceBtn(event.target);
+  if (!btn) return;
+  const key = btn.dataset.key || null;
+  if (previewPointer.x === event.clientX && previewPointer.y === event.clientY && previewPointer.key !== key) {
+    previewPointer.blocked = btn;
+  }
+});
+
+document.addEventListener('pointerup', (event) => {
+  if (previewPointer.blocked && previewChoiceBtn(event.target) !== previewPointer.blocked) {
+    previewPointer.blocked = null;
+  }
+});
+
+document.addEventListener('pointercancel', () => { previewPointer.blocked = null; });
 
 document.addEventListener('pointerout', (event) => {
   if (event.target?.closest?.('.cite-link[data-cite-id]')) scheduleHideCitation();
@@ -2473,6 +2506,9 @@ document.addEventListener('click', (event) => {
 
   const pickBtn = event.target.closest('[data-answer]');
   if (pickBtn) {
+    const blocked = event.detail > 0 && previewPointer.blocked === pickBtn;
+    previewPointer.blocked = null;
+    if (blocked) return;
     submitAnswer(pickBtn.dataset.answer, pickBtn.dataset.value, pickBtn.dataset.head || undefined);
     return;
   }

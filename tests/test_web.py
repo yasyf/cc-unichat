@@ -18822,3 +18822,337 @@ async def test_drive_shell_withdrawn_view_and_practice_undo_after_external_answe
         assert got["practice_after_u"]["practicePressed"] == "true"
         assert got["practice_after_u"]["recordedTag"] == "Real recorded answer"
         assert got["dec3_open"] is False and got["dec3_answer"] == "No"
+
+
+@pytest.mark.anyio
+async def test_preview_choice_blocks_stationary_click_after_replacement_and_allows_deliberate_or_stable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    orig_served = web.served
+    applet_html = (
+        b"<!doctype html><script>"
+        b"window.addEventListener('message', (e) => {"
+        b"  if (e.data && e.data.type === 'test:practice')"
+        b"    parent.postMessage({ type: 'ccu:applet-practice', label: e.data.label }, '*');"
+        b"});"
+        b"parent.postMessage({ type: 'test:ready' }, '*');"
+        b"</script>"
+    )
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    results: dict[str, Any] = {}
+
+    def doc_with(title: str, options: list[dict[str, str]], recommended: str) -> dict[str, Any]:
+        return {
+            "title": title,
+            "blocks": [
+                {"kind": "text", "text": "Choose the schedule for this conservatory zone."},
+                {"kind": "options", "recommended": recommended, "options": options},
+            ],
+        }
+
+    for name, width, height, mobile in (("phone390", 390, 844, True), ("desktop1280", 1280, 720, False)):
+        now = [1_700_000_410.0]
+        daemon = Daemon(Log(tmp_path / f"{name}.db"), {}, now=lambda: now[0])
+        daemon.submit("owner.said", "web/d1", {"text": "Greenhouse controls"})
+        d1 = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-greenhouse", "channel": None})
+        daemon.submit("task", d1, {"brief": "Conservatory schedule", "needs": {"node": "work"}})
+
+        now[0] += 1.0
+        daemon.submit(
+            "decide",
+            d1,
+            {
+                "doc": doc_with(
+                    "Pick roof vent schedule?",
+                    [{"label": "Dawn mist"}, {"label": "Noon purge"}, {"label": "Dusk seal"}],
+                    "Dawn mist",
+                )
+            },
+        )
+        dec_reorder = f"dec-{daemon.state.seq}"
+
+        now[0] += 1.0
+        daemon.submit(
+            "decide",
+            d1,
+            {
+                "doc": doc_with(
+                    "Pick soil moisture interval?",
+                    [
+                        {"label": "Every hour", "detail": "Check every hour"},
+                        {"label": "Twice daily"},
+                        {"label": "Manual probe"},
+                    ],
+                    "Every hour",
+                )
+            },
+        )
+        dec_stable = f"dec-{daemon.state.seq}"
+
+        now[0] += 1.0
+        seven_labels = ["Amber low", "Amber mid", "White soft", "White bright", "Cool noon", "Dusk fade", "Night off"]
+        daemon.submit(
+            "decide",
+            d1,
+            {"doc": doc_with("Pick nursery lamp preset?", [{"label": lbl} for lbl in seven_labels], "Amber low")},
+        )
+        dec_seven = f"dec-{daemon.state.seq}"
+
+        def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+            if path == "/test/preview-applet.html":
+                return 200, picture.response(200, applet_html, "text/html")
+            return orig_served(path, token, accept)
+
+        monkeypatch.setattr(web, "served", wrapped_served)
+        monkeypatch.setattr(web, "COALESCE", 0.05)
+        channel = web.Web(daemon)
+        orig_stream, orig_act = channel.stream, channel.act
+        streams: list[asyncio.StreamWriter] = []
+        writes: list[dict[str, Any]] = []
+
+        async def wrapped_stream(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+        ) -> None:
+            streams.append(writer)
+            await orig_stream(reader, writer, after, query)
+
+        async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+            writes.append(dict(body))
+            return await orig_act(body, allowed)
+
+        monkeypatch.setattr(channel, "stream", wrapped_stream)
+        monkeypatch.setattr(channel, "act", wrapped_act)
+        server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+        base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+        async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            await devtools.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                {
+                    "source": (
+                        "window.__appletReady = false;"
+                        "window.addEventListener('message', (e) => {"
+                        "  if (e.data && e.data.type === 'test:ready') window.__appletReady = true;"
+                        "});"
+                    )
+                },
+                session,
+            )
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+
+            async def open_page(target_url: str) -> None:
+                blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+                await devtools.loaded(blank["loaderId"])
+                loaded = await devtools.call("Page.navigate", {"url": target_url}, session)
+                await devtools.loaded(loaded["loaderId"])
+                await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+
+            async def move_to(x: float, y: float) -> None:
+                await devtools.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, session)
+                await devtools.evaluate(raf2, session)
+
+            async def click_at(x: float, y: float) -> None:
+                for kind in ("mousePressed", "mouseReleased"):
+                    ev = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+                    await devtools.call("Input.dispatchMouseEvent", ev, session)
+                await devtools.evaluate(raf2, session)
+
+            async def choice_point(sel: str, x_frac: float = 0.5, scroll: bool = True) -> tuple[float, float]:
+                scroll_js = "el.scrollIntoView({ block: 'center', inline: 'center' });" if scroll else ""
+                x, y = await devtools.evaluate(
+                    f"""(async () => {{
+                      const el = document.querySelector({json.dumps(sel)});
+                      {scroll_js}
+                      await {raf2};
+                      const r = el.getBoundingClientRect();
+                      return [r.left + r.width * {x_frac}, r.top + r.height / 2];
+                    }})()""",
+                    session,
+                )
+                return float(x), float(y)
+
+            def preview_url(dec_id: str) -> str:
+                return f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={d1}&applet=/test/preview-applet.html"
+
+            def hit_choice(x: float, y: float, label: str) -> str:
+                return (
+                    f"document.elementFromPoint({x}, {y})?.closest('button.preview-choice')?.dataset.value"
+                    f" === {json.dumps(label)}"
+                )
+
+            def saved_receipt(dec_id: str) -> str:
+                return (
+                    f'(document.querySelector(\'[data-key="receipt-{dec_id}"]\')?.textContent ?? "")'
+                    '.includes("Saved")'
+                )
+
+            await open_page(url)
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(\'.preview-choice[data-value="Dawn mist"]\'))',
+                f"{name}-reorder-open",
+            )
+            ax, ay = await choice_point('.preview-choice[data-value="Dawn mist"]')
+            await move_to(ax, ay)
+            daemon.submit(
+                "decide",
+                d1,
+                {
+                    "replaces": dec_reorder,
+                    "doc": doc_with(
+                        "Pick roof vent schedule?",
+                        [{"label": "Noon purge"}, {"label": "Dawn mist"}, {"label": "Dusk seal"}],
+                        "Noon purge",
+                    ),
+                },
+            )
+            channel.flush()
+            await _cdp_poll(devtools, session, hit_choice(ax, ay, "Noon purge"), f"{name}-reorder-swapped")
+            await devtools.evaluate(raf2, session)
+            await click_at(ax, ay)
+            await asyncio.sleep(0.1)
+            await devtools.evaluate(raf2, session)
+            reorder_stationary_writes = len(writes)
+            reorder_stationary_open = daemon.state[dec_reorder].open
+
+            await move_to(ax + 14.0, ay)
+            await click_at(ax + 14.0, ay)
+            await _cdp_poll(devtools, session, saved_receipt(dec_reorder), f"{name}-reorder-moved-saved")
+            reorder_after_move_answer = daemon.state[dec_reorder].answer
+
+            await open_page(preview_url(dec_stable))
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(\'.preview-choice[data-value="Every hour"]\'))',
+                f"{name}-stable-open",
+            )
+            sx, sy = await choice_point('.preview-choice[data-value="Every hour"]')
+            await move_to(sx, sy)
+            daemon.submit(
+                "decide",
+                d1,
+                {
+                    "replaces": dec_stable,
+                    "doc": doc_with(
+                        "Pick soil moisture interval?",
+                        [
+                            {"label": "Every hour", "detail": "Check on the hour"},
+                            {"label": "Twice daily"},
+                            {"label": "Manual probe"},
+                        ],
+                        "Every hour",
+                    ),
+                },
+            )
+            channel.flush()
+            await _cdp_poll(
+                devtools,
+                session,
+                "(document.querySelector('.preview-choice[data-value=\"Every hour\"] .choice-detail')"
+                "?.textContent ?? '').includes('Check on the hour')"
+                f" && {hit_choice(sx, sy, 'Every hour')}",
+                f"{name}-stable-redrawn",
+            )
+            await devtools.evaluate(raf2, session)
+            await click_at(sx, sy)
+            await _cdp_poll(devtools, session, saved_receipt(dec_stable), f"{name}-stable-saved")
+            stable_answer = daemon.state[dec_stable].answer
+
+            await open_page(preview_url(dec_seven))
+            await _cdp_poll(
+                devtools,
+                session,
+                "window.__appletReady && document.querySelectorAll('.preview-spotlight .preview-choice').length === 1",
+                f"{name}-seven-open",
+            )
+            qx, qy = await choice_point('.preview-spotlight .preview-choice[data-value="Amber low"]', x_frac=0.25)
+            await move_to(qx, qy)
+            await devtools.evaluate(
+                "document.querySelector('iframe.applet-frame').contentWindow"
+                ".postMessage({ type: 'test:practice', label: 'Cool noon' }, '*')",
+                session,
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelectorAll('.preview-spotlight .preview-choice').length === 2"
+                f" && {hit_choice(qx, qy, 'Cool noon')}",
+                f"{name}-seven-expanded",
+            )
+            await devtools.evaluate(raf2, session)
+            await click_at(qx, qy)
+            await asyncio.sleep(0.1)
+            await devtools.evaluate(raf2, session)
+            spotlight_stationary_writes = len(writes)
+            spotlight_stationary_open = daemon.state[dec_seven].open
+
+            nx, ny = await choice_point(
+                '.preview-spotlight .preview-choice[data-value="Cool noon"]', x_frac=0.7, scroll=False
+            )
+            await move_to(nx, ny)
+            await click_at(nx, ny)
+            await _cdp_poll(devtools, session, saved_receipt(dec_seven), f"{name}-seven-moved-saved")
+            spotlight_after_move_answer = daemon.state[dec_seven].answer
+
+            results[name] = {
+                "decReorder": dec_reorder,
+                "decStable": dec_stable,
+                "decSeven": dec_seven,
+                "reorderStationaryWrites": reorder_stationary_writes,
+                "reorderStationaryOpen": reorder_stationary_open,
+                "reorderAfterMoveAnswer": reorder_after_move_answer,
+                "stableAnswer": stable_answer,
+                "spotlightStationaryWrites": spotlight_stationary_writes,
+                "spotlightStationaryOpen": spotlight_stationary_open,
+                "spotlightAfterMoveAnswer": spotlight_after_move_answer,
+                "writes": [(w["action"], w["value"]) for w in writes],
+            }
+            return json.dumps(results[name]), b""
+
+        monkeypatch.setattr(picture, "drive", drive)
+        try:
+            await picture.capture(
+                f"{base}?shell=drive&clearCache=1#/queue/{dec_reorder}?drive={d1}&applet=/test/preview-applet.html",
+                tmp_path / f"preview-pointer-{name}",
+                size=(width, height),
+            )
+        finally:
+            for s in list(streams):
+                s.close()
+            server.close()
+            if channel.timer:
+                channel.timer.cancel()
+            if daemon.timer:
+                daemon.timer.cancel()
+            for task in daemon.running:
+                task.cancel()
+            daemon.log.db.close()
+
+    for name in ("phone390", "desktop1280"):
+        got = results[name]
+        assert got["reorderStationaryWrites"] == 0, (name, got)
+        assert got["reorderStationaryOpen"] is True, (name, got)
+        assert got["reorderAfterMoveAnswer"] == "Noon purge", (name, got)
+        assert got["stableAnswer"] == "Every hour", (name, got)
+        assert got["spotlightStationaryWrites"] == 2, (name, got)
+        assert got["spotlightStationaryOpen"] is True, (name, got)
+        assert got["spotlightAfterMoveAnswer"] == "Cool noon", (name, got)
+        assert got["writes"] == [
+            (f"answer:{got['decReorder']}", "Noon purge"),
+            (f"answer:{got['decStable']}", "Every hour"),
+            (f"answer:{got['decSeven']}", "Cool noon"),
+        ], (name, got)
