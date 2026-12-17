@@ -9734,7 +9734,8 @@ async def test_uncertain_answer_stays_uncertain_when_recovery_fetch_returns_open
     assert open_fetch["receiptLeft"] is True and open_fetch["unresolved"] is True
     assert "Connection dropped before confirmation" in open_fetch["uncertain"]
     assert "Connection dropped before confirmation" in open_fetch["receipt"]
-    assert "Ship now? · Yes: Connection dropped before confirmation" in open_fetch["footer"]
+    assert "Ship now? · Yes: Connection dropped before confirmation" in open_fetch["receipt"]
+    assert "First drive · Ship now? · Yes: Connection dropped before confirmation" in open_fetch["footer"]
     for text in (open_fetch["receipt"], open_fetch["footer"]):
         assert "Saved" not in text and "✓ Sent" not in text and ">Yes<" not in text and "data-undo=" not in text
     open_btns = re.findall(pattern, open_fetch["choices"])
@@ -9771,7 +9772,7 @@ async def test_uncertain_answer_stays_uncertain_when_recovery_fetch_returns_open
 
 
 @pytest.mark.anyio
-async def test_dropped_answer_warning_wraps_long_unbroken_question_and_pick_at_390(tmp_path: Path) -> None:
+async def test_dropped_answer_warning_wraps_on_screen_readable_with_question_and_pick_at_390(tmp_path: Path) -> None:
     try:
         picture.chrome()
     except picture.PictureError as error:
@@ -9802,7 +9803,10 @@ async def test_dropped_answer_warning_wraps_long_unbroken_question_and_pick_at_3
       }});
       document.documentElement.dataset.probe = JSON.stringify({{
         footer: receipt.textContent.trim(),
+        card: document.querySelector({json.dumps(f'[data-key="receipt-{dec_id}"]')}).textContent.trim(),
         right: receipt.getBoundingClientRect().right,
+        bottom: receipt.getBoundingClientRect().bottom,
+        fontSize: parseFloat(getComputedStyle(receipt.firstElementChild).fontSize),
         scrollWidth: document.documentElement.scrollWidth,
         innerWidth: window.innerWidth,
       }});
@@ -9823,9 +9827,9 @@ async def test_dropped_answer_warning_wraps_long_unbroken_question_and_pick_at_3
     match = re.search(r'data-probe="([^"]*)"', dom)
     assert match is not None
     probed = json.loads(html.unescape(match[1]))
-    assert (
-        probed["footer"] == f"{question} · {pick}: Connection dropped before confirmation — waiting for daemon status."
-    )
+    warning = f"{question} · {pick}: Connection dropped before confirmation — waiting for daemon status."
+    assert probed["footer"] == warning and probed["card"] == warning
+    assert probed["bottom"] <= 844 and probed["fontSize"] >= 12
     assert probed["innerWidth"] == 390 and probed["scrollWidth"] <= 390 and probed["right"] <= 390
 
 

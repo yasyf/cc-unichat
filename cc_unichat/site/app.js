@@ -1920,7 +1920,7 @@ function actionReceipt(id) {
   const undoBtn = receipt?.saved ? ` <button class="text-button" ${undoAttr(id, decisionOf(id), receipt)}>Undo${undoKey(id)}</button>` : '';
   const text = !receipt ? ''
     : receipt.error ? esc(receipt.error)
-      : receipt.uncertain ? esc(receipt.uncertain)
+      : receipt.uncertain ? `${receipt.label && !receipt.undo ? `${receipt.question ? `${esc(receipt.question)} · ` : ''}${esc(receipt.label)}: ` : ''}${esc(receipt.uncertain)}`
         : receipt.pending ? (receipt.undo ? 'Undoing…' : `Sending…${receipt.label ? ` · ${esc(receipt.label)}` : ''}`)
           : receipt.undone ? '✓ Undone'
             : `✓ ${receipt.saved ? 'Saved' : 'Sent'}${receipt.label ? ` · ${esc(receipt.label)}` : ''}${undoBtn}`;
@@ -3469,7 +3469,8 @@ function renderReceipt() {
   const superseded = lastAnswer?.answer_seq != null && decision?.answer_seq != null && decision.answer_seq !== lastAnswer.answer_seq;
   if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && fetchedItems.get(lastAnswer.id) !== null && (!decision || superseded || (!current?.saved && !canUndo(decision)))) lastAnswer = null;
   const named = lastAnswer && namedDecision();
-  const what = lastAnswer && `${lastAnswer.question ? `${esc(lastAnswer.question)} · ` : ''}${esc(lastAnswer.label)}`;
+  const away = lastAnswer && lastAnswer.drive !== view.drive && view.drives.find((d) => d.id === lastAnswer.drive);
+  const what = lastAnswer && `${away ? `${esc(away.id ? headingCase(away.title) : away.title)} · ` : ''}${lastAnswer.question ? `${esc(lastAnswer.question)} · ` : ''}${esc(lastAnswer.label)}`;
   const undo = lastAnswer && (current?.saved || canUndo(decision)) ? `<button ${undoAttr(lastAnswer.id, decision, current)}>Undo <kbd>u</kbd></button>` : '';
   const html = !lastAnswer ? ''
     : current?.error ? `<span class="action-error">${esc(current.error)}</span>`
@@ -3508,6 +3509,7 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
   const staleOpen = isUndo && Boolean(prior?.saved && current?.open);
   const receipt = {
     label,
+    question: (current ?? queued)?.title,
     pending: true,
     decision,
     undo: isUndo,
@@ -3516,7 +3518,7 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
     ...(staleOpen ? { stale: current } : {}),
   };
   receipts.set(id, receipt);
-  if (answer) lastAnswer = { id, label: label || 'Answer sent', answer_seq: null, question: (current ?? queued)?.title, drive: view.drive };
+  if (answer) lastAnswer = { id, label: label || 'Answer sent', answer_seq: null, question: receipt.question, drive: view.drive };
   if (queued && slotIndex >= 0) answeredSlots.set(id, { item: queued, index: slotIndex, drive: view.drive });
   const refresh = () => {
     const ids = new Set();
