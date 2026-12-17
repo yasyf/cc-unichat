@@ -12197,6 +12197,196 @@ async def test_drive_shell_refreshes_displayed_evidence_after_edit_and_bound_row
 
 
 @pytest.mark.anyio
+async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit("owner.said", "web/db", {"text": "Linden ledger"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-linden", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Ledger replay check", "needs": {"node": "work"}})
+    task_b = next(t.id for t in daemon.state.of(Task) if t.ask == d_b)
+    doc_a = {
+        "title": "Keep weekly archive?",
+        "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}],
+    }
+    daemon.submit("decide", d_a, {"doc": doc_a})
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Keep weekly archive?",
+            "blocks": [{"kind": "text", "text": f"Evidence: {{{task_b}|Ledger task}}"}],
+        },
+    )
+    doc_b = {
+        "title": "Prune cold snapshots?",
+        "blocks": [{"kind": "options", "options": [{"label": "Prune"}, {"label": "Retain"}]}],
+    }
+    daemon.submit("decide", d_b, {"doc": doc_b})
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    d_a_streams, hold_b_stream = 0, True
+    result: dict[str, Any] = {}
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        nonlocal d_a_streams, hold_b_stream
+        streams.append(writer)
+        if f"drive={d_a}" in query:
+            d_a_streams += 1
+        if hold_b_stream and f"drive={d_b}" in query:
+            hold_b_stream = False
+            try:
+                await reader.read(1)
+            except ConnectionError:
+                pass
+            return
+        await orig_stream(reader, writer, after, query)
+
+    async def drive_bfcache(
+        devtools: picture.DevTools,
+        url: str,
+        size: tuple[int, int],
+        scale: int,
+        wait: str,
+        clip: picture.Clip | None,
+    ) -> tuple[str, bytes]:
+        target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        metrics = {"width": size[0], "height": size[1], "deviceScaleFactor": scale, "mobile": False}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        nav = await devtools.call("Page.navigate", {"url": url}, session)
+        await devtools.loaded(nav["loaderId"])
+
+        async def poll(expr: str, label: str, timeout: float = 8.0) -> Any:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    if val := await devtools.evaluate(expr, session):
+                        return val
+                except picture.PictureError:
+                    pass
+                await asyncio.sleep(0.05)
+            raise AssertionError(f"timeout:{label}")
+
+        await poll(
+            f"location.search.includes('shell=drive') && Boolean(document.querySelector('[data-answer=\"{dec_a}\"]'))"
+            " && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            "init-shell",
+        )
+        await devtools.evaluate(
+            "(() => { window.__inst = 1; window.__persisted = [];"
+            " window.addEventListener('pageshow', (e) => window.__persisted.push(e.persisted));"
+            " document.querySelector('.ds-detail-fold > summary').click(); return true; })()",
+            session,
+        )
+        cc_link = (
+            "document.querySelector('#ds-cc-page')?.shadowRoot"
+            f"?.querySelector('button.cc-link[data-cc-open=\"#/item/{task_b}\"]')"
+        )
+        await poll(f"Boolean({cc_link})", "evidence-link")
+        await devtools.evaluate(f"{cc_link}.click(); true", session)
+        await poll(
+            "location.search === ''"
+            f" && Boolean(document.querySelector('article.item-page[data-key=\"item-{task_b}\"]'))",
+            "classic-loaded",
+        )
+        await devtools.evaluate("history.back(); true", session)
+        result["restored"] = await poll(
+            "location.search.includes('shell=drive') && window.__inst === 1 && window.__persisted?.includes(true)"
+            " ? { instance: window.__inst, persisted: window.__persisted } : null",
+            "bfcache-restored",
+        )
+        end = time.monotonic() + 8.0
+        while d_a_streams < 2 or d_a not in channel.drives.values():
+            if time.monotonic() >= end:
+                raise AssertionError(f"timeout:stream-reconnected:d_a_streams={d_a_streams}")
+            await asyncio.sleep(0.05)
+
+        daemon.submit("decision.answered", dec_a, {"answer": "Keep", "source": "slack"})
+        channel.flush()
+        result["peer"] = await poll(
+            f"document.querySelector('[data-undo=\"{dec_a}\"]') ?"
+            f" document.querySelector('[data-key=\"receipt-{dec_a}\"]')?.textContent?.trim() : ''",
+            "peer-answer",
+        )
+        await devtools.evaluate(f"document.querySelector('[data-undo=\"{dec_a}\"]').click(); true", session)
+        result["undo"] = await poll(
+            f"document.querySelector('[data-answer=\"{dec_a}\"][data-value=\"Keep\"]:not([disabled])')"
+            f" && (document.querySelector('[data-key=\"receipt-{dec_a}\"]')?.textContent ?? '').includes('Undone')"
+            f" ? document.querySelector('[data-key=\"receipt-{dec_a}\"]')?.textContent?.trim() : ''",
+            "undo-arrived",
+        )
+        result["draft"] = await devtools.evaluate(
+            f"(async () => {{ document.querySelector('[data-toggle-ask=\"{dec_a}\"]').click();"
+            " const b = document.querySelector('#ds-ask-input'); b.value = 'Keep unsent draft';"
+            " b.dispatchEvent(new Event('input', { bubbles: true }));"
+            " window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));"
+            " await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));"
+            " return { instance: window.__inst, draft: document.querySelector('#ds-ask-input')?.value ?? '' }; })()",
+            session,
+        )
+        await devtools.evaluate(
+            f"(() => {{ const sw = document.querySelector('.ds-switcher'); if (sw) sw.open = true;"
+            f" document.querySelector('.drive-link[data-drive=\"{d_b}\"]').click(); return true; }})()",
+            session,
+        )
+        await poll("Boolean(document.querySelector('[data-retry-stream]'))", "retry-shown")
+        await devtools.evaluate("document.querySelector('[data-retry-stream]').click(); true", session)
+        result["switched"] = await poll(
+            "document.querySelector('.ds-question')?.textContent?.includes('Prune cold snapshots?')"
+            " ? document.querySelector('.ds-question').textContent.trim() : ''",
+            "switch-retry",
+        )
+        return "<html></html>", b""
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(picture, "drive", drive_bfcache)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_a}?drive={d_a}",
+            tmp_path / "bfcache-back",
+            size=(1280, 720),
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    assert result["restored"]["instance"] == 1 and True in result["restored"]["persisted"]
+    assert "Recorded" in result["peer"] and "Keep" in result["peer"]
+    assert "Undone" in result["undo"] and daemon.state[dec_a].open is True
+    assert result["draft"] == {"instance": 1, "draft": "Keep unsent draft"}
+    assert result["switched"] == "Prune cold snapshots?"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("n", [1, 1000])
 async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction(n: int, tmp_path: Path) -> None:
     retry_brief, secret, tok = "Rebuild parser index", "ghp_1234567890abcdef", {"opus/input": 100}
