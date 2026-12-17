@@ -11307,15 +11307,20 @@ async def test_drive_shell_blocks_undo_and_handoff_while_held_answer_post_is_in_
         {
             "doc": {
                 "title": "Allow overlap?",
-                "blocks": [
-                    {"kind": "text", "text": "Decide overlap handling."},
-                    {"kind": "text", "text": f"See {{{task1}|Replay benchmark}}"},
-                    {"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]},
-                ],
+                "blocks": [{"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]}],
             }
         },
     )
     dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec1,
+        {
+            "page": f"page-{dec1}",
+            "title": "Allow overlap?",
+            "blocks": [{"kind": "text", "text": f"Evidence: {{{task1}|Replay benchmark}}"}],
+        },
+    )
 
     channel = web.Web(daemon)
     orig_served, orig_act, orig_stream = web.served, channel.act, channel.stream
@@ -11378,7 +11383,7 @@ async def test_drive_shell_blocks_undo_and_handoff_while_held_answer_post_is_in_
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
 
     wait_js = f"""(async () => {{
-      const dec1 = {json.dumps(dec1)}, tabUrl = {json.dumps(tab_url)};
+      const dec1 = {json.dumps(dec1)}, task1 = {json.dumps(task1)}, tabUrl = {json.dumps(tab_url)};
       localStorage.clear();
       const frameA = document.getElementById('tab-a');
       const frameB = document.getElementById('tab-b');
@@ -11386,6 +11391,7 @@ async def test_drive_shell_blocks_undo_and_handoff_while_held_answer_post_is_in_
       frameB.src = tabUrl;
       const docA = () => frameA.contentDocument, winA = () => frameA.contentWindow;
       const docB = () => frameB.contentDocument;
+      const findCcLink = (route) => docA()?.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="${{route}}"]`);
       const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const waitFor = (pred, label, ms = 10000) => new Promise((r, rej) => {{
         const end = performance.now() + ms;
@@ -11407,7 +11413,7 @@ async def test_drive_shell_blocks_undo_and_handoff_while_held_answer_post_is_in_
       ), 'init');
 
       docA().querySelector('.ds-detail-fold > summary').click();
-      await waitFor(() => Boolean(docA()?.querySelector('a.ds-evidence-link')), 'a-evidence-link');
+      await waitFor(() => Boolean(findCcLink(`#/item/${{task1}}`)), 'a-evidence-link');
 
       await fetch('/test/hold-a');
       docA().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
@@ -11432,7 +11438,7 @@ async def test_drive_shell_blocks_undo_and_handoff_while_held_answer_post_is_in_
         acts: await (await fetch('/test/acts')).json(),
       }};
 
-      docA().querySelector('a.ds-evidence-link').click();
+      findCcLink(`#/item/${{task1}}`).click();
       await waitFor(() => Boolean(docA()?.querySelector('[data-deferred-handoff]')) || winA().location.search === '', 'handoff-attempt');
       await raf2();
       await new Promise((r) => setTimeout(r, 50));
