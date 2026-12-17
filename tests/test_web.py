@@ -15203,6 +15203,7 @@ async def test_drive_shell_omits_empty_automatic_fold_and_renders_authored_evide
                         "kind": "text",
                         "text": "Cold archives hold 90 days of hourly dumps. Extra card note on storage quota.",
                     },
+                    {"kind": "text", "text": "Shared compression benchmark note."},
                     {"kind": "options", "options": [{"label": "Use zstd"}, {"label": "Keep raw"}]},
                 ],
             }
@@ -15216,7 +15217,10 @@ async def test_drive_shell_omits_empty_automatic_fold_and_renders_authored_evide
             "page": f"page-{dec_authored}",
             "title": "Compress cold backups?",
             "summary": "Authored compression summary.",
-            "blocks": [{"kind": "text", "text": "Authored benchmark paragraph."}],
+            "blocks": [
+                {"kind": "text", "text": "Authored benchmark paragraph."},
+                {"kind": "text", "text": "Shared compression benchmark note."},
+            ],
         },
     )
 
@@ -15297,8 +15301,10 @@ async def test_drive_shell_omits_empty_automatic_fold_and_renders_authored_evide
     assert got["authored"]["lightText"].count("Cold archives hold 90 days of hourly dumps.") == 1
     assert got["authored"]["lightText"].count("Extra card note on storage quota.") == 1
     assert "Authored compression summary." not in got["authored"]["lightText"]
+    assert "Shared compression benchmark note." not in got["authored"]["lightText"]
     assert got["authored"]["shadowText"].count("Authored compression summary.") == 1
     assert got["authored"]["shadowText"].count("Authored benchmark paragraph.") == 1
+    assert got["authored"]["shadowText"].count("Shared compression benchmark note.") == 1
 
 
 @pytest.mark.anyio

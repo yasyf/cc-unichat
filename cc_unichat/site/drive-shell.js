@@ -1086,9 +1086,11 @@ function renderFallbackBlocks(blocks) {
 const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');
 
 function renderEvidenceBody(meta, decPage, pageId) {
-  const extraHtml = renderFallbackBlocks(meta.extraBlocks);
   const summary = String(decPage?.summary ?? '').trim();
   const detailBlocks = pageDetailBlocks(decPage);
+  const pageTexts = new Set(detailBlocks.filter((b) => b.kind === 'text').map((b) => String(b.text ?? '').trim()).filter(Boolean));
+  if (summary) pageTexts.add(summary);
+  const extraHtml = renderFallbackBlocks(meta.extraBlocks.filter((b) => !(b.kind === 'text' && pageTexts.has(String(b.text ?? '').trim()))));
   const pageHtml = decPage?.rows
     ? (summary || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
     : `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${renderFallbackBlocks(detailBlocks)}`;
