@@ -55,7 +55,7 @@ USAGE |= {"cache_write": "cache_creation_input_tokens"}
 LANE_QUIET = frozenset("pending held run wait asks".split())
 TASK_QUIET = frozenset("criteria spec pending shared_work".split())
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
-ROW_FIELDS = tuple("id kind role status outcome title words supersedes head ready queued checks".split())
+ROW_FIELDS = tuple("id kind role status outcome title words supersedes head ready queued failed checks".split())
 PLUGIN = Path(__file__).with_name("plugin")
 MAC_GIT = "/usr/bin/git"
 GUARD_HINT = "install or select Git 2.54+ (on macOS, check PATH, /usr/bin/git, and xcode-select)"
@@ -122,7 +122,7 @@ def open_row(
         case Decision():
             raw |= {"title": s.title or s.doc.get("title") or None}
         case Change():
-            raw |= {"status": s.status, "head": s.head, "ready": s.ready, "queued": s.queued}
+            raw |= {"status": s.status, "head": s.head, "ready": s.ready, "queued": s.queued, "failed": s.failed}
             raw |= {"checks": s.verdict or repo(s.repo).gate(s)}
         case Record():
             raw |= {"status": s.status}

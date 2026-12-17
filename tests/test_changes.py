@@ -480,9 +480,17 @@ def test_holding_a_queued_change_withdraws_it() -> None:
     assert story.state[PR].queued is None
 
 
-def test_a_failed_landing_wakes_the_lane_and_ready_enqueues_again() -> None:
+def test_a_failed_landing_retries_once_then_wakes_the_lane_unqueued_and_ready_enqueues_again() -> None:
     story = quiet(approved())
+    assert story("change.landing", PR, head=H1, error="Base branch was modified") == [
+        Effect("enqueue", {"change": PR, "head": H1})
+    ]
+    assert story.state[PR].queued == H1
     assert story.kinds(story("change.landing", PR, head=H1, error="evicted")) == ["run.start"]
+    change = story.state[PR]
+    assert (change.queued, change.failed, change.ready, change.approved) == (None, H1, True, H1)
+    story("change.read", PR, asked=H1, **READ | {"head": H1})
+    assert enqueues(story("change.graded", PR, head=H1, read=H1, verdict="green")) == []
     assert enqueues(story("change.reported", PR, ready=True)) == [{"change": PR, "head": H1}]
 
 
@@ -1286,6 +1294,16 @@ async def test_a_repo_with_auto_merge_enables_it_on_a_change_that_is_not_clean(m
     change, calls = approved().state[PR], landing(monkeypatch, "MERGEABLE", "BEHIND", auto=True)
     assert await Repo("o/r", {}).land(change) is None
     assert calls[-1] == ("pr", "merge", change.url, "--auto", "--squash", "--match-head-commit", H1)
+
+
+@pytest.mark.anyio
+async def test_landing_a_draft_marks_it_ready_before_merging(monkeypatch: pytest.MonkeyPatch) -> None:
+    change, calls = approved().state[PR], landing(monkeypatch, "MERGEABLE", "DRAFT", auto=False)
+    assert await Repo("o/r", {}).land(change, admin=True) is None
+    assert calls[1:] == [
+        ("pr", "ready", change.url),
+        ("pr", "merge", change.url, "--admin", "--squash", "--match-head-commit", H1),
+    ]
 
 
 @pytest.mark.anyio

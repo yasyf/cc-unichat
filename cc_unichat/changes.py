@@ -110,6 +110,7 @@ class Change(Subject):
     judging: str | None = None
     judged: float = 0.0
     queued: str | None = None
+    failed: str | None = None
     past: str | None = None
     bypass: str | None = None
     idles: int = 0
@@ -212,6 +213,8 @@ class Repo:
         pr = json.loads(await gh("api", "graphql", "-f", f"query={query}"))["data"]["node"]
         status = "DIRTY" if pr["mergeable"] == "CONFLICTING" else pr["mergeStateStatus"]
         auto = status != "CLEAN" and not admin and pr["repository"]["auto"]
+        if status == "DRAFT":
+            await gh("pr", "ready", change.url)
         if status == "DIRTY" or status == "BEHIND" and not auto:
             return f"It {'conflicts with' if status == 'DIRTY' else 'is behind'} {change.base} and needs a rebase."
         allowed = (m for m in ("squash", "rebase", "merge") if pr["repository"][m])
@@ -481,7 +484,7 @@ def advance(state: State, event: Event, change: Change, effects: list[Effect], t
         elif current and approval.doc != (body := offer(change)):
             state, more = reduce.replace_card(state, event, approval, body)
             effects, updated = [*effects, *more], approval.id
-        if ok and change.verdict == "green" and change.fresh and change.queued != change.head:
+        if ok and change.verdict == "green" and change.fresh and change.head not in (change.queued, change.failed):
             effects = [*effects, Effect("enqueue", {"change": change.id, "head": change.head})]
             change = replace(change, queued=change.head)
         change = replace(change, wait=waited(state, change))
@@ -597,7 +600,8 @@ def apply_report(
     new = [k for k in ("lead", "staging", "stored") if k in data and (seq >= change.head_seq or not getattr(change, k))]
     extra: dict[str, Any] = {k: tuple(data[k]) if k == "stored" else data[k] for k in new}
     if bound and "ready" in data and seq >= change.ready_seq:
-        clear = {"queued": None, "holder": None} if data["ready"] else {"marked": None, "holder": data.get("run")}
+        ready = {"queued": None, "failed": None, "holder": None}
+        clear = ready if data["ready"] else {"marked": None, "holder": data.get("run")}
         extra |= {"ready": data["ready"], "why": "" if data["ready"] else data.get("why", ""), "ready_seq": seq} | clear
         if data["ready"] and data.get("head") == before and not setting(change.repo, "approval", True):
             extra |= {"marked": before}
@@ -750,9 +754,12 @@ def landing(state: State, event: Event) -> Result:
         return state, []
     if not failed:
         return state, [Effect("withdraw", {"change": change.id, "head": head})]
+    if "error" in event.data and change.failed != head:
+        retry = Effect("enqueue", {"change": change.id, "head": head})
+        return advance(state, event, replace(change, failed=head), [retry])
     h = event.data.get("holder")
     held = {"ready": False, "why": event.data.get("held", ""), "queued": None, "ready_seq": event.seq, "holder": h}
-    extra = (held | ({"marked": None} if h == CONFLICT else {})) if "held" in event.data else {}
+    extra = (held | ({"marked": None} if h == CONFLICT else {})) if "held" in event.data else {"queued": None}
     return advance(state, event, replace(change, active=event.at, idles=0, **extra), [], tell=True)
 
 
