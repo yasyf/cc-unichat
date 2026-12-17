@@ -57,7 +57,7 @@ jobs:
           .wheel-smoke/bin/ccu --help
 
   macos:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci-macos-split'
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
     strategy:
       fail-fast: false
