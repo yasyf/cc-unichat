@@ -15633,50 +15633,20 @@ async def test_applet_preview_original_card_lead_page_link_opens_and_returns(
     d_a = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-harbor", "channel": None})
     daemon.submit("task", d_a, {"brief": "Check replica lag", "needs": {"node": "work"}})
-    daemon.submit(
-        "page",
-        d_a,
-        {"title": "Harbor status", "blocks": [{"kind": "text", "text": "Replica lag is steady."}]},
-    )
+    daemon.submit("page", d_a, {"title": "Harbor status", "blocks": [{"kind": "text", "text": "Replica lag is steady."}]})
     status_page = f"page-{daemon.state.seq}"
     lead = f"Check {{{status_page}|Harbor status}} and {{not-a-route|plain note}} before deciding."
-    daemon.submit(
-        "decide",
-        d_a,
-        {
-            "doc": {
-                "title": "Keep nightly sync?",
-                "blocks": [
-                    {"kind": "text", "text": lead},
-                    {"kind": "options", "options": [{"label": "Keep"}, {"label": "Hourly"}]},
-                ],
-            }
-        },
-    )
-    dec_auto = f"dec-{daemon.state.seq}"
-    daemon.submit(
-        "decide",
-        d_a,
-        {
-            "doc": {
-                "title": "Rotate harbor keys?",
-                "blocks": [
-                    {"kind": "text", "text": lead},
-                    {"kind": "options", "options": [{"label": "Rotate"}, {"label": "Hold"}]},
-                ],
-            }
-        },
-    )
-    dec_authored = f"dec-{daemon.state.seq}"
+    for heading, opts in (("Keep nightly sync?", ("Keep", "Hourly")), ("Rotate harbor keys?", ("Rotate", "Hold"))):
+        daemon.submit(
+            "decide",
+            d_a,
+            {"doc": {"title": heading, "blocks": [{"kind": "text", "text": lead}, {"kind": "options", "options": [{"label": o} for o in opts]}]}},
+        )
+    dec_auto, dec_authored = f"dec-{daemon.state.seq - 1}", f"dec-{daemon.state.seq}"
     daemon.submit(
         "page",
         dec_authored,
-        {
-            "page": f"page-{dec_authored}",
-            "title": "Rotate harbor keys?",
-            "summary": "Authored key notes.",
-            "blocks": [{"kind": "text", "text": "Authored benchmark note."}],
-        },
+        {"page": f"page-{dec_authored}", "title": "Rotate harbor keys?", "summary": "Authored key notes.", "blocks": [{"kind": "text", "text": "Authored benchmark note."}]},
     )
 
     channel = web.Web(daemon)
@@ -15693,7 +15663,6 @@ async def test_applet_preview_original_card_lead_page_link_opens_and_returns(
     monkeypatch.setattr(web, "served", wrapped_served)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
-
     wait_js = f"""(async () => {{
       const dA = {json.dumps(d_a)}, decAuto = {json.dumps(dec_auto)}, decAuthored = {json.dumps(dec_authored)};
       const frame = document.getElementById('app');
@@ -15710,17 +15679,14 @@ async def test_applet_preview_original_card_lead_page_link_opens_and_returns(
         tick();
       }});
       const readLead = () => {{
-        const body = doc().querySelector('.preview-original-body');
-        const diffs = [...body.querySelectorAll('.ds-diff')];
-        const links = [...diffs[0].querySelectorAll('a.ds-evidence-link')];
+        const diffs = [...doc().querySelectorAll('.preview-original-body .ds-diff')];
         return {{
           diffCount: diffs.length,
           text: diffs[0].textContent.trim(),
-          links: links.map((a) => ({{ text: a.textContent.trim(), href: a.getAttribute('href') }})),
+          links: [...diffs[0].querySelectorAll('a.ds-evidence-link')].map((a) => ({{ text: a.textContent.trim(), href: a.getAttribute('href') }})),
           cites: diffs[0].querySelectorAll('.cite-link').length,
         }};
       }};
-
       frame.src = `/?shell=drive&clearCache=1#/queue/${{decAuto}}?drive=${{dA}}&applet=/test/harbor-applet.html&practice=1`;
       await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.preview-original > summary') && doc()?.querySelector('.preview-original-body .ds-diff a.ds-evidence-link') && win().performance.getEntriesByType('resource').some((e) => e.name.endsWith(`/api/item/page-${{decAuto}}`) && e.responseEnd > 0), 'auto-lead');
       doc().querySelector('.preview-original > summary').click();
@@ -15741,12 +15707,10 @@ async def test_applet_preview_original_card_lead_page_link_opens_and_returns(
         practice: Boolean(doc().querySelector('.applet-answer-card.practice-mode')),
         leadHref: doc().querySelector('.preview-original-body .ds-diff a.ds-evidence-link')?.getAttribute('href') ?? '',
       }};
-
       win().location.hash = `#/queue/${{decAuthored}}?drive=${{dA}}&applet=/test/harbor-applet.html&practice=1`;
       await waitFor(() => doc()?.querySelector('.ds-question')?.textContent?.includes('Rotate harbor keys?') && (doc()?.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('Authored benchmark note.') && doc()?.querySelector('.preview-original-body .ds-diff a.ds-evidence-link'), 'authored-lead');
       if (!doc().querySelector('.preview-original').open) doc().querySelector('.preview-original > summary').click();
-      const authored = readLead();
-      document.documentElement.dataset.probe = JSON.stringify({{ auto, classic, afterBack, authored }});
+      document.documentElement.dataset.probe = JSON.stringify({{ auto, classic, afterBack, authored: readLead() }});
     }})()"""
 
     try:
@@ -15767,17 +15731,6 @@ async def test_applet_preview_original_card_lead_page_link_opens_and_returns(
         "links": [{"text": "Harbor status", "href": f"/#/page/{status_page}"}],
         "cites": 0,
     }
-    assert got["auto"] == expected_lead
-    assert got["authored"] == expected_lead
-    assert got["classic"] == {
-        "search": "",
-        "hashPath": f"#/page/{status_page}",
-        "heading": "Harbor status",
-        "hasApplet": False,
-        "citeOpen": False,
-    }
-    assert got["afterBack"] == {
-        "shell": "drive",
-        "practice": True,
-        "leadHref": f"/#/page/{status_page}",
-    }
+    assert got["auto"] == expected_lead and got["authored"] == expected_lead
+    assert got["classic"] == {"search": "", "hashPath": f"#/page/{status_page}", "heading": "Harbor status", "hasApplet": False, "citeOpen": False}
+    assert got["afterBack"] == {"shell": "drive", "practice": True, "leadHref": f"/#/page/{status_page}"}
