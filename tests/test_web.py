@@ -7142,6 +7142,82 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
     assert daemon.state[dec_2].open is False and daemon.state[dec_2].answer == "Yes"
 
 
+@pytest.mark.anyio
+async def test_digit_pressed_on_a_decision_map_leaves_it_unanswered(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    arch = {
+        "arch": 1,
+        "name": "logs",
+        "title": "Run logs",
+        "nodes": [
+            {"id": "worker", "kind": "worker", "name": "Worker", "role": "Writes logs"},
+            {"id": "bucket", "kind": "store", "name": "Bucket", "role": "Keeps logs", "medium": "bucket"},
+        ],
+        "edges": [{"from": "worker", "to": "bucket", "label": "copies"}],
+        "stories": [{"id": "copy", "label": "Copy", "steps": [{"from": "worker", "to": "bucket", "say": "Copies"}]}],
+    }
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Where do logs go?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    visual = {"kind": "visual", "visual": "arch", "source": json.dumps(arch)}
+    daemon.submit("decide", "ask-1", {"doc": {**QUESTION, "blocks": [visual, *QUESTION["blocks"]]}})
+    dec = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = """(async () => {
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const find = (sel) =>
+        [...document.querySelectorAll("cc-page")].map((p) => p.shadowRoot?.querySelector(sel)).find(Boolean);
+      const until = async (sel) => { let el; while (!(el = find(sel))) await raf2(); return el; };
+      await window.__ccuReady();
+      const acts = [];
+      const origFetch = window.fetch;
+      window.fetch = (...args) => {
+        if (String(args[0]) === "/act") acts.push(JSON.parse(args[1].body).action);
+        return origFetch(...args);
+      };
+      const press = async (el) => {
+        el.focus();
+        el.dispatchEvent(new KeyboardEvent("keydown", { key: "1", bubbles: true, composed: true, cancelable: true }));
+        await raf2();
+        return acts.length;
+      };
+      const seen = {};
+      seen.chip = await press(await until(".smap .smap-chip"));
+      const opener = await until(".smap .smap-open");
+      seen.opener = await press(opener);
+      opener.click();
+      const dialog = await until("dialog.smap-dialog[open]");
+      seen.dialog = await press(dialog);
+      seen.dialogChip = await press(await until("dialog.smap-dialog[open] .smap-chip"));
+      dialog.close();
+      seen.plain = await press(document.body);
+      document.documentElement.dataset.probe = JSON.stringify({ seen, acts });
+    })()"""
+    try:
+        dom, _ = await picture.capture(f"{base}#/item/{dec}", tmp_path / "map-digit", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    got = json.loads(html.unescape(match[1]))
+    assert got["seen"] == {"chip": 0, "opener": 0, "dialog": 0, "dialogChip": 0, "plain": 1}
+    assert got["acts"] == [f"key:{dec}"]
+
+
 def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
     site = (web.SITE / "app.js").read_text()
     helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]
@@ -7183,49 +7259,6 @@ def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
 
 
 def digit_key_probe(options: list[str], keys: list[str]) -> dict[str, Any]:
-def test_digit_pressed_inside_a_shadow_map_leaves_the_decision_unanswered() -> None:
-    site = (web.SITE / "app.js").read_text()
-    lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
-    key_fn = site.rsplit("document.addEventListener('keydown', ", 1)[1].split("\n});\n", 1)[0] + "\n}"
-    script = "\n".join(
-        [
-            "let view = { drive: 'd1', decisions: {}, changes: {}, pages: {} };",
-            "let lastAnswer = null, goKey = 0;",
-            "let route = { page: 'item', id: 'dec-map', params: new URLSearchParams() };",
-            "const receipts = new Map(), acts = [];",
-            "const $ = () => null;",
-            "const Element = Object;",
-            "const currentActionItem = () => ({ id: 'dec-map', kind: 'decision', options: ['Bucket', 'Disk'] });",
-            "const pageDecisionId = () => null, openComposer = () => {}, isQueuePage = () => false;",
-            "const step = () => {}, undone = () => {};",
-            "const act = (action, value, opts) => { acts.push([action, opts.label]); return Promise.resolve(true); };",
-            "const node = (tag, cls = '') => ({",
-            "  closest: () => null,",
-            "  matches: (sel) => cls !== '' && sel.split(', ').some((s) => s === `.${cls}` || s === `${tag}.${cls}`),",
-            "});",
-            "const dialog = node('dialog', 'smap-dialog');",
-            "const outside = [node('div'), {}, node('cc-page'), node('body'), {}, {}];",
-            "const paths = {",
-            "  chip: [node('button', 'smap-chip'), node('div', 'smap'), ...outside],",
-            "  opener: [node('button', 'smap-open'), node('div', 'smap-glimpse'), node('div', 'smap'), ...outside],",
-            "  dialog: [dialog, ...outside],",
-            "  dialogChip: [node('button', 'smap-chip'), node('div', 'smap'), dialog, ...outside],",
-            "  plain: [node('button', 'cc-btn'), node('section'), ...outside],",
-            "};",
-            lookups,
-            "const seen = {};",
-            "for (const [name, path] of Object.entries(paths)) {",
-            f"  ({key_fn})({{ key: '1', composedPath: () => path, preventDefault() {{}} }});",
-            "  seen[name] = acts.length;",
-            "}",
-            "console.log(JSON.stringify({ seen, acts }));",
-        ]
-    )
-    got = json.loads(subprocess.run(["bun", "-e", script], capture_output=True, text=True, check=True).stdout)
-    assert got["seen"] == {"chip": 0, "opener": 0, "dialog": 0, "dialogChip": 0, "plain": 1}
-    assert got["acts"] == [["key:dec-map", "Bucket"]]
-
-
     site = (web.SITE / "app.js").read_text()
 
     def fn(name: str) -> str:
