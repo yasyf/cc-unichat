@@ -20929,7 +20929,9 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
 
     channel = web.Web(daemon)
     orig_stream = channel.stream
+    orig_act = channel.act
     streams: list[asyncio.StreamWriter] = []
+    act_calls: list[dict[str, Any]] = []
 
     async def wrapped_stream(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
@@ -20937,17 +20939,26 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
         streams.append(writer)
         await orig_stream(reader, writer, after, query)
 
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        act_calls.append(dict(body))
+        if str(body.get("action", "")).startswith("ask:"):
+            return 500, web.response(500, json.dumps({"error": "Ask store unavailable"}).encode())
+        return await orig_act(body, allowed)
+
     monkeypatch.setattr(web, "COALESCE", 0.05)
     monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    seq_after_setup = daemon.state.seq
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
     raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    draft_text = "Verify quarterly rollover"
     lane_route = "#/item/lane-birch"
     cite_route = "#/item/ruling-51"
     cite_sel = f'button.cc-link.cc-cite-link[data-cc-open="{cite_route}"][data-cite-id="ruling-51"]'
     lead_sel = '.ds-lead .ds-diff .cite-link[data-lead-cite="ruling-52"]'
     lead_panel_sel = '.ds-lead .ds-lead-cite[data-lead-cite-id="ruling-52"]'
-    tab_key = {"key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "nativeVirtualKeyCode": 9}
+    hide_sel = f'[data-close-lead-cite="{dec_a}"]'
     enter_key = {
         "key": "Enter",
         "code": "Enter",
@@ -20955,6 +20966,9 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
         "windowsVirtualKeyCode": 13,
         "nativeVirtualKeyCode": 13,
     }
+    esc_key = {"key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27}
+    backspace_key = {"key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8}
+    delete_key = {"key": "Delete", "code": "Delete", "windowsVirtualKeyCode": 46, "nativeVirtualKeyCode": 46}
 
     async def drive_retire_handoff(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
         tab, session = "", ""
@@ -20963,7 +20977,75 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
             for kind in ("keyDown", "keyUp"):
                 await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
 
-        async def click_target(finder: str, label: str) -> None:
+        async def press_tab(reverse: bool = False) -> None:
+            if reverse:
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "rawKeyDown",
+                        "key": "Shift",
+                        "code": "ShiftLeft",
+                        "windowsVirtualKeyCode": 16,
+                        "nativeVirtualKeyCode": 16,
+                        "modifiers": 8,
+                    },
+                    session,
+                )
+            for kind in ("rawKeyDown", "keyUp"):
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": kind,
+                        "key": "Tab",
+                        "code": "Tab",
+                        "windowsVirtualKeyCode": 9,
+                        "nativeVirtualKeyCode": 9,
+                        "modifiers": 8 if reverse else 0,
+                    },
+                    session,
+                )
+            if reverse:
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "keyUp",
+                        "key": "Shift",
+                        "code": "ShiftLeft",
+                        "windowsVirtualKeyCode": 16,
+                        "nativeVirtualKeyCode": 16,
+                        "modifiers": 0,
+                    },
+                    session,
+                )
+
+        async def tab_to(finder: str, label: str, limit: int = 30) -> None:
+            step_expr = f"""(() => {{
+              const target = ({finder});
+              if (!target) return 'missing';
+              let at = document.activeElement;
+              while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
+              if (at === target) return 'hit';
+              const host = (n) => {{
+                let cur = n;
+                while (cur && cur.getRootNode?.() instanceof ShadowRoot) cur = cur.getRootNode().host;
+                return cur;
+              }};
+              const a = host(at), b = host(target);
+              if (!a || a === document.body || a === document.documentElement) return 'forward';
+              const pos = a === b ? at.compareDocumentPosition(target) : a.compareDocumentPosition(b);
+              return (pos & (Node.DOCUMENT_POSITION_PRECEDING | Node.DOCUMENT_POSITION_CONTAINS))
+                ? 'backward' : 'forward';
+            }})()"""
+            for _ in range(limit):
+                state = await devtools.evaluate(step_expr, session)
+                if state == "hit":
+                    return
+                if state == "missing":
+                    raise AssertionError(f"tab-target-missing:{label}")
+                await press_tab(reverse=(state == "backward"))
+            raise AssertionError(f"tab-target-not-reached:{label}")
+
+        async def pointer_target(finder: str, label: str, mobile: bool) -> None:
             expr = f"""(async () => {{
               const deepAt = (x, y) => {{
                 let hit = document.elementFromPoint(x, y);
@@ -20992,7 +21074,79 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
               return pt;
             }})()"""
             x, y = await _cdp_poll(devtools, session, expr, f"hit:{label}")
-            await _cdp_click(devtools, session, float(x), float(y))
+            await (_cdp_touch if mobile else _cdp_click)(devtools, session, float(x), float(y))
+
+        async def activate(finder: str, label: str, mode: str, mobile: bool) -> None:
+            if mode == "pointer":
+                await pointer_target(finder, label, mobile)
+            else:
+                await tab_to(finder, label)
+                await press(enter_key)
+
+        async def type_draft(mode: str, mobile: bool, tag: str) -> None:
+            ask_finder = "document.querySelector('#ds-ask-input')"
+            if mode == "pointer":
+                await pointer_target(ask_finder, f"ask-type:{tag}", mobile)
+            else:
+                await tab_to(ask_finder, f"ask-type:{tag}")
+            await _cdp_poll(devtools, session, "document.activeElement?.id === 'ds-ask-input'", f"ask-focus:{tag}")
+            await devtools.call("Input.insertText", {"text": draft_text}, session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('#ds-ask-input')?.value === {json.dumps(draft_text)}",
+                f"ask-typed:{tag}",
+            )
+
+        async def clear_draft(use_pointer: bool, mobile: bool, tag: str) -> list[str]:
+            ask_finder = "document.querySelector('#ds-ask-input')"
+            if use_pointer:
+                await pointer_target(ask_finder, f"ask-clear:{tag}", mobile)
+            else:
+                await tab_to(ask_finder, f"ask-clear:{tag}")
+            await _cdp_poll(devtools, session, "document.activeElement?.id === 'ds-ask-input'", f"ask-active:{tag}")
+            await devtools.call(
+                "Input.dispatchKeyEvent",
+                {
+                    "type": "rawKeyDown",
+                    "key": "a",
+                    "code": "KeyA",
+                    "windowsVirtualKeyCode": 65,
+                    "nativeVirtualKeyCode": 65,
+                    "commands": ["selectAll"],
+                },
+                session,
+            )
+            await devtools.call(
+                "Input.dispatchKeyEvent",
+                {
+                    "type": "keyUp",
+                    "key": "a",
+                    "code": "KeyA",
+                    "windowsVirtualKeyCode": 65,
+                    "nativeVirtualKeyCode": 65,
+                },
+                session,
+            )
+            await press(backspace_key)
+            for _ in range(40):
+                pos = await devtools.evaluate(
+                    """(() => {
+                      const box = document.querySelector('#ds-ask-input');
+                      return box ? [box.value.length, box.selectionStart ?? 0] : [0, 0];
+                    })()""",
+                    session,
+                )
+                if not pos[0]:
+                    break
+                await press(backspace_key if pos[1] > 0 else delete_key)
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelector('#ds-ask-input')?.value === ''",
+                f"ask-cleared:{tag}",
+            )
+            return await devtools.evaluate("window.__askInputs", session)
 
         async def run_case(
             width: int, height: int, mobile: bool, action: str, mode: str, tag: str
@@ -21007,6 +21161,11 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
             await devtools.call("Page.bringToFront", {}, session)
             metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
             await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call(
+                "Emulation.setTouchEmulationEnabled",
+                {"enabled": True, "maxTouchPoints": 1} if mobile else {"enabled": False},
+                session,
+            )
             target = url.replace("clearCache=1", f"clearCache=1&case={tag}")
             await devtools.loaded((await devtools.call("Page.navigate", {"url": target}, session))["loaderId"])
             await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
@@ -21026,17 +21185,25 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
             await devtools.evaluate(
                 f"""(() => {{
                   window.__citeTrusted = [];
+                  window.__askInputs = [];
+                  window.__escTrusted = 0;
                   window.addEventListener('click', (e) => {{
                     if (!e.isTrusted) return;
                     const hit = e.composedPath?.().find(
-                      (n) => n instanceof Element && n.matches?.('[data-cc-open], [data-lead-cite]')
+                      (n) => n instanceof Element && n.matches?.('[data-cc-open], [data-lead-cite], [data-close-lead-cite]')
                     );
                     if (hit) {{
                       window.__citeTrusted.push({{
-                        target: hit.dataset.ccOpen || hit.dataset.leadCite,
+                        target: hit.dataset.ccOpen || hit.dataset.leadCite || `hide:${{hit.dataset.closeLeadCite}}`,
                         mode: e.detail > 0 ? 'pointer' : 'key',
                       }});
                     }}
+                  }}, true);
+                  window.addEventListener('input', (e) => {{
+                    if (e.isTrusted && e.target?.id === 'ds-ask-input') window.__askInputs.push(e.target.value);
+                  }}, true);
+                  window.addEventListener('keydown', (e) => {{
+                    if (e.isTrusted && e.key === 'Escape') window.__escTrusted += 1;
                   }}, true);
                   const fold = document.querySelector('.ds-detail-fold');
                   if (fold && !fold.open) fold.querySelector('summary')?.click();
@@ -21061,14 +21228,7 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
                 }})()""",
                 f"ready:{tag}",
             )
-            await devtools.evaluate(
-                """(() => {
-                  const box = document.querySelector('#ds-ask-input');
-                  box.value = 'Verify quarterly rollover';
-                  box.dispatchEvent(new Event('input', { bubbles: true }));
-                })()""",
-                session,
-            )
+            await type_draft(mode, mobile, tag)
 
             lane_finder = (
                 "document.querySelector('#ds-cc-page')?.shadowRoot"
@@ -21076,21 +21236,109 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
             )
             cite_finder = f"document.querySelector('#ds-cc-page')?.shadowRoot?.querySelector({json.dumps(cite_sel)})"
             lead_finder = f"document.querySelector({json.dumps(lead_sel)})"
+            hide_finder = f"document.querySelector({json.dumps(hide_sel)})"
+            send_finder = "document.querySelector('[data-ds-ask] button.send-button')"
 
-            if mode == "pointer":
-                await click_target(lane_finder, f"lane:{tag}")
-            else:
-                await devtools.evaluate(
-                    f"""(async () => {{
-                      const el = {lane_finder};
-                      el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
-                      el.focus({{ preventScroll: true }});
-                      await {raf2};
-                    }})()""",
+            before_close = None
+            notice_before_enter = None
+            if action.startswith("close_"):
+                await activate(lead_finder, f"lead-open:{tag}", mode, mobile)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f"""(() => (
+                      (document.querySelector({json.dumps(lead_panel_sel)})?.textContent ?? '')
+                        .includes('Lead rollover policy keeps cold replicas pinned.')
+                    ))()""",
+                    f"lead-opened:{tag}",
+                )
+                await activate(lane_finder, f"lane:{tag}", mode, mobile)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f"""(() => Boolean(
+                      document.querySelector('[data-deferred-handoff]')
+                      && document.querySelector('[data-handoff-new-tab]')?.getAttribute('href') === '/#/lane/lane-birch'
+                      && document.querySelector({json.dumps(lead_panel_sel)})
+                    ))()""",
+                    f"paused:{tag}",
+                )
+                before_close = await devtools.evaluate(
+                    f"""(() => ({{
+                      hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
+                      leadOpen: Boolean(document.querySelector({json.dumps(lead_panel_sel)})),
+                      draft: document.querySelector('#ds-ask-input')?.value ?? null,
+                    }}))()""",
                     session,
                 )
-                await press(enter_key)
+                if action == "close_trigger":
+                    await activate(lead_finder, f"lead-close:{tag}", mode, mobile)
+                elif action == "close_escape":
+                    await press(esc_key)
+                else:
+                    await activate(hide_finder, f"lead-hide:{tag}", mode, mobile)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f"!document.querySelector({json.dumps(lead_panel_sel)})",
+                    f"lead-closed:{tag}",
+                )
+                await devtools.evaluate(raf2, session)
+                mid = await devtools.evaluate(
+                    f"""(() => ({{
+                      hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
+                      newTabHref: document.querySelector('[data-handoff-new-tab]')?.getAttribute('href') ?? null,
+                      leadOpen: Boolean(document.querySelector({json.dumps(lead_panel_sel)})),
+                      draft: document.querySelector('#ds-ask-input')?.value ?? null,
+                    }}))()""",
+                    session,
+                )
+                trusted_before_clear = await devtools.evaluate("window.__citeTrusted", session)
+                esc_trusted = await devtools.evaluate("window.__escTrusted", session)
+                ask_inputs = await clear_draft(mode == "pointer", mobile, tag)
+                await press_tab()
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    """(() => (
+                      location.search === ''
+                      && location.hash.split('?')[0] === '#/lane/lane-birch'
+                      && Boolean(document.querySelector('#screen .scope-page'))
+                    ))()""",
+                    f"close-handoff:{tag}",
+                )
+                after = await devtools.evaluate(
+                    """(() => ({
+                      search: location.search,
+                      hashPath: location.hash.split('?')[0],
+                      shell: document.documentElement.dataset.shell ?? null,
+                      scopePage: Boolean(document.querySelector('#screen .scope-page')),
+                    }))()""",
+                    session,
+                )
+                return {
+                    "beforeClose": before_close,
+                    "mid": mid,
+                    "trusted": trusted_before_clear,
+                    "escTrusted": esc_trusted,
+                    "askInputs": ask_inputs,
+                    "after": after,
+                }
 
+            if action == "problem_receipt":
+                await activate(send_finder, f"ask-send:{tag}", mode, mobile)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    """(() => (
+                      (document.querySelector('.form-receipt.action-error')?.textContent ?? '')
+                        .includes('Ask store unavailable')
+                      && !document.querySelector('[data-ds-ask] button.send-button')?.disabled
+                    ))()""",
+                    f"ask-error:{tag}",
+                )
+
+            await activate(lane_finder, f"lane:{tag}", mode, mobile)
             await _cdp_poll(
                 devtools,
                 session,
@@ -21102,21 +21350,11 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
             )
             await devtools.evaluate(raf2, session)
 
-            notice_before_enter = None
             if action == "supporting":
                 if mode == "pointer":
-                    await click_target(cite_finder, f"cite:{tag}")
+                    await pointer_target(cite_finder, f"cite:{tag}", mobile)
                 else:
-                    await _cdp_poll(devtools, session, f"Boolean({cite_finder})", f"cite-el:{tag}")
-                    await devtools.evaluate(
-                        f"""(async () => {{
-                          const el = {cite_finder};
-                          el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
-                          el.focus({{ preventScroll: true }});
-                          await {raf2};
-                        }})()""",
-                        session,
-                    )
+                    await tab_to(cite_finder, f"cite:{tag}")
                     notice_before_enter = await devtools.evaluate(
                         "Boolean(document.querySelector('[data-deferred-handoff]'))", session
                     )
@@ -21136,17 +21374,9 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
                 )
             elif action == "lead":
                 if mode == "pointer":
-                    await click_target(lead_finder, f"lead:{tag}")
+                    await pointer_target(lead_finder, f"lead:{tag}", mobile)
                 else:
-                    await devtools.evaluate(
-                        f"""(async () => {{
-                          const el = {lead_finder};
-                          el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
-                          el.focus({{ preventScroll: true }});
-                          await {raf2};
-                        }})()""",
-                        session,
-                    )
+                    await tab_to(lead_finder, f"lead:{tag}")
                     notice_before_enter = await devtools.evaluate(
                         "Boolean(document.querySelector('[data-deferred-handoff]'))", session
                     )
@@ -21169,22 +21399,15 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
                 """(() => ({
                   hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
                   draft: document.querySelector('#ds-ask-input')?.value ?? null,
+                  ...(document.querySelector('.form-receipt.action-error')
+                    ? { errorText: document.querySelector('.form-receipt.action-error').textContent.trim() }
+                    : {}),
                 }))()""",
                 session,
             )
 
-            await devtools.evaluate(
-                f"""(async () => {{
-                  const box = document.querySelector('#ds-ask-input');
-                  box.scrollIntoView({{ block: 'center', inline: 'nearest' }});
-                  box.focus({{ preventScroll: true }});
-                  box.value = '';
-                  box.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                  await {raf2};
-                }})()""",
-                session,
-            )
-            await press(tab_key)
+            ask_inputs = await clear_draft(mode == "pointer" and action != "supporting", mobile, tag)
+            await press_tab()
 
             if action == "control":
                 await _cdp_poll(
@@ -21219,12 +21442,18 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
                         draft: document.querySelector('#ds-ask-input')?.value ?? null,
                         popoverOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
                         leadOpen: Boolean(document.querySelector({json.dumps(lead_panel_sel)})),
+                        errorText: document.querySelector('.form-receipt.action-error')?.textContent?.trim() ?? null,
                         trusted: window.__citeTrusted,
                       }};
                     }})()""",
                     session,
                 )
-            return {"mid": mid, "noticeBeforeEnter": notice_before_enter, "after": after}
+            return {
+                "mid": mid,
+                "noticeBeforeEnter": notice_before_enter,
+                "askInputs": ask_inputs,
+                "after": after,
+            }
 
         cases = (
             ("desktop_control", 1280, 720, False, "control", "pointer"),
@@ -21233,6 +21462,12 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
             ("phone_control", 390, 844, True, "control", "key"),
             ("phone_supporting_pointer", 390, 844, True, "supporting", "pointer"),
             ("phone_lead_key", 390, 844, True, "lead", "key"),
+            ("desktop_close_trigger_key", 1280, 720, False, "close_trigger", "key"),
+            ("desktop_close_escape_key", 1280, 720, False, "close_escape", "key"),
+            ("phone_close_trigger_pointer", 390, 844, True, "close_trigger", "pointer"),
+            ("phone_close_hide_pointer", 390, 844, True, "close_hide", "pointer"),
+            ("desktop_problem_receipt_pointer", 1280, 720, False, "problem_receipt", "pointer"),
+            ("phone_problem_receipt_key", 390, 844, True, "problem_receipt", "key"),
         )
         out = {name: await run_case(w, h, mob, act, mode, name) for name, w, h, mob, act, mode in cases}
         return json.dumps(out), b""
@@ -21256,10 +21491,16 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
             task.cancel()
         daemon.log.db.close()
 
+    assert daemon.state.seq == seq_after_setup
+    assert len(act_calls) == 2
+
     got = json.loads(probe)
+    for name, res in got.items():
+        assert draft_text in res["askInputs"] and res["askInputs"][-1] == "", (name, res)
+
     for name in ("desktop_control", "phone_control"):
         res = got[name]
-        assert res["mid"] == {"hasNotice": True, "draft": "Verify quarterly rollover"}, (name, res)
+        assert res["mid"] == {"hasNotice": True, "draft": draft_text}, (name, res)
         assert res["after"] == {
             "search": "",
             "hashPath": "#/lane/lane-birch",
@@ -21274,7 +21515,7 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
         ("phone_lead_key", "lead", "key", "ruling-52"),
     ):
         res = got[name]
-        assert res["mid"] == {"hasNotice": False, "draft": "Verify quarterly rollover"}, (name, res)
+        assert res["mid"] == {"hasNotice": False, "draft": draft_text}, (name, res)
         if mode == "key":
             assert res["noticeBeforeEnter"] is True, (name, res)
         after = res["after"]
@@ -21288,3 +21529,76 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
             {"target": lane_route, "mode": mode},
             {"target": expected_target, "mode": mode},
         ], (name, res)
+
+    for name, mode, expected_trusted, expected_esc in (
+        (
+            "desktop_close_trigger_key",
+            "key",
+            [
+                {"target": "ruling-52", "mode": "key"},
+                {"target": lane_route, "mode": "key"},
+                {"target": "ruling-52", "mode": "key"},
+            ],
+            0,
+        ),
+        (
+            "desktop_close_escape_key",
+            "key",
+            [{"target": "ruling-52", "mode": "key"}, {"target": lane_route, "mode": "key"}],
+            1,
+        ),
+        (
+            "phone_close_trigger_pointer",
+            "pointer",
+            [
+                {"target": "ruling-52", "mode": "pointer"},
+                {"target": lane_route, "mode": "pointer"},
+                {"target": "ruling-52", "mode": "pointer"},
+            ],
+            0,
+        ),
+        (
+            "phone_close_hide_pointer",
+            "pointer",
+            [
+                {"target": "ruling-52", "mode": "pointer"},
+                {"target": lane_route, "mode": "pointer"},
+                {"target": f"hide:{dec_a}", "mode": "pointer"},
+            ],
+            0,
+        ),
+    ):
+        res = got[name]
+        assert res["beforeClose"] == {"hasNotice": True, "leadOpen": True, "draft": draft_text}, (name, res)
+        assert res["mid"] == {
+            "hasNotice": True,
+            "newTabHref": "/#/lane/lane-birch",
+            "leadOpen": False,
+            "draft": draft_text,
+        }, (name, res)
+        assert res["trusted"] == expected_trusted, (name, res)
+        assert res["escTrusted"] == expected_esc, (name, res)
+        assert res["after"] == {
+            "search": "",
+            "hashPath": "#/lane/lane-birch",
+            "shell": None,
+            "scopePage": True,
+        }, (name, res)
+
+    for name, mode in (
+        ("desktop_problem_receipt_pointer", "pointer"),
+        ("phone_problem_receipt_key", "key"),
+    ):
+        res = got[name]
+        assert res["mid"] == {
+            "hasNotice": True,
+            "draft": draft_text,
+            "errorText": "Ask store unavailable",
+        }, (name, res)
+        after = res["after"]
+        assert "shell=drive" in after["search"] and after["shell"] == "drive", (name, res)
+        assert after["hashPath"] == f"#/queue/{dec_a}", (name, res)
+        assert after["hasNotice"] is False, (name, res)
+        assert after["draft"] == "", (name, res)
+        assert after["errorText"] == "Ask store unavailable", (name, res)
+        assert after["trusted"] == [{"target": lane_route, "mode": mode}], (name, res)

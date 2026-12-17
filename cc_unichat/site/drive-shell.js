@@ -284,7 +284,7 @@ function maybeReload() {
   }
   if (deferredClassic) {
     if (hasProblemReceipt()) {
-      cancelDeferredClassic();
+      if (cancelDeferredClassic()) renderHeader();
       return false;
     }
     const next = deferredClassic;
@@ -676,11 +676,12 @@ function scheduleHideCitation() {
 }
 
 function toggleCitation(trigger, id) {
-  if (cancelDeferredClassic()) renderHeader();
   const anchor = trigger && typeof trigger.getBoundingClientRect === 'function' ? trigger : null;
   if (citeState.pinned && citeState.id === id && (!anchor || citeState.trigger === anchor)) {
+    evidenceNavSeq += 1;
     hideCitation(true);
   } else {
+    if (cancelDeferredClassic()) renderHeader();
     citeState.pinned = false;
     showCitation(anchor, id, true);
   }
@@ -2647,14 +2648,16 @@ document.addEventListener('click', (event) => {
   const leadCiteBtn = event.target.closest('[data-lead-cite]');
   if (leadCiteBtn) {
     event.preventDefault();
-    cancelDeferredClassic();
     const decId = leadCiteBtn.dataset.decId;
     const citeId = leadCiteBtn.dataset.leadCite;
     const dec = decisionOf(decId);
     const options = dec?.options ?? (view?.queue?.find((q) => q.id === decId)?.options ?? []);
     const st = uiFor(decId, options, extractOptionMeta(dec, options).recommended);
+    const closing = st.leadCite === citeId;
+    if (closing) evidenceNavSeq += 1;
+    else cancelDeferredClassic();
     hideCitation(true);
-    st.leadCite = st.leadCite === citeId ? null : citeId;
+    st.leadCite = closing ? null : citeId;
     render();
     return;
   }
