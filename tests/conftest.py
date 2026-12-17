@@ -2,18 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import concurrent.futures
 import json
 import os
 import shlex
 import shutil
 import tempfile
-from collections.abc import AsyncIterator
+import threading
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext, suppress
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from click.testing import CliRunner
+
+if TYPE_CHECKING:
+    from cc_unichat import picture
 
 # cc_unichat resolves its state dir (and the daemon socket) and reads its config layers at import, so point both at
 # scratch first: this machine's ~/.config/unichat/ never reaches a test. Scratch and tmp_path live under /tmp: macOS's
@@ -38,6 +43,7 @@ for scratch in (SCRATCH, CONFIG):
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line("markers", "own_chrome: picture.capture launches its own Chrome, as in production")
     if not config.option.basetemp:
         config.option.basetemp = tempfile.mkdtemp(prefix="ccu-", dir="/tmp")
         atexit.register(shutil.rmtree, config.option.basetemp, ignore_errors=True)
@@ -104,6 +110,109 @@ def quiet_meta(monkeypatch: pytest.MonkeyPatch) -> None:
     from cc_unichat import meta
 
     monkeypatch.setattr(meta, "earns", lambda state, defect: False)
+
+
+class SharedChrome:
+    """One Chrome for the session, on its own loop and thread, launched by the first capture that needs it."""
+
+    def __init__(self, launch: Callable[..., Coroutine[Any, Any, tuple[str, bytes]]], profile: Path) -> None:
+        self.launch, self.profile = launch, profile
+        self.loop, self.stop = asyncio.new_event_loop(), asyncio.Event()
+        self.ready: concurrent.futures.Future[picture.DevTools] = concurrent.futures.Future()
+        self.launched: concurrent.futures.Future[tuple[str, bytes]] | None = None
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+
+    async def on[T](self, work: Coroutine[Any, Any, T]) -> T:
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(work, self.loop))
+
+    async def started(self) -> picture.DevTools:
+        from cc_unichat import picture
+
+        async def park(devtools: picture.DevTools, *_: object) -> tuple[str, bytes]:
+            self.ready.set_result(devtools)
+            await self.stop.wait()
+            return "", b""
+
+        with pytest.MonkeyPatch.context() as patch:
+            if (launched := self.launched) is None:
+                patch.setattr(picture, "drive", park)
+                patch.setattr(picture, "CHROME_SECONDS", None)
+                launched = self.launched = asyncio.run_coroutine_threadsafe(
+                    self.launch("about:blank", self.profile), self.loop
+                )
+            done = (asyncio.wrap_future(self.ready), asyncio.wrap_future(launched))
+            await asyncio.wait(done, return_when=asyncio.FIRST_COMPLETED)
+        if not self.ready.done():
+            launched.result()
+        return self.ready.result()
+
+    async def capture(
+        self,
+        url: str,
+        profile: Path,
+        *,
+        size: tuple[int, int] | None = None,
+        scale: int = 1,
+        wait: str = "",
+        clip: picture.Clip | None = None,
+    ) -> tuple[str, bytes]:
+        """picture.capture in a fresh browser context, disposed within 10 s of the capture ending however it ends."""
+        from cc_unichat import picture
+
+        size, devtools = size or (picture.WINDOW, picture.WINDOW), await self.started()
+        context = (await self.on(devtools.call("Target.createBrowserContext")))["browserContextId"]
+        try:
+            async with asyncio.timeout(picture.CHROME_SECONDS):
+                return await picture.drive(Tab(self, devtools, context, size), url, size, scale, wait, clip)
+        except TimeoutError:
+            raise picture.PictureError(f"Chrome took over {picture.CHROME_SECONDS} s to draw {url}") from None
+        finally:
+            async with asyncio.timeout(10):
+                await self.on(devtools.call("Target.disposeBrowserContext", {"browserContextId": context}))
+
+    def close(self) -> None:
+        if self.launched is not None:
+            self.loop.call_soon_threadsafe(self.stop.set)
+            self.launched.result(timeout=30)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+
+
+class Tab:
+    """What a capture's drive sees: the shared Chrome, opening its targets in the capture's own context and size."""
+
+    def __init__(self, chrome: SharedChrome, devtools: picture.DevTools, context: str, size: tuple[int, int]) -> None:
+        self.chrome, self.devtools, self.context, self.size = chrome, devtools, context, size
+
+    async def call(self, method: str, params: dict[str, Any] | None = None, session: str = "") -> dict[str, Any]:
+        if method == "Target.createTarget":
+            params = (params or {}) | {"browserContextId": self.context, "width": self.size[0], "height": self.size[1]}
+        return await self.chrome.on(self.devtools.call(method, params, session))
+
+    async def evaluate(self, expression: str, session: str) -> Any:
+        return await self.chrome.on(self.devtools.evaluate(expression, session))
+
+    async def loaded(self, loader_id: str) -> None:
+        await self.chrome.on(self.devtools.loaded(loader_id))
+
+
+@pytest.fixture(scope="session")
+def session_chrome(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SharedChrome]:
+    from cc_unichat import picture
+
+    chrome = SharedChrome(picture.capture, tmp_path_factory.mktemp("chrome"))
+    yield chrome
+    chrome.close()
+
+
+@pytest.fixture(autouse=True)
+def shared_chrome(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, session_chrome: SharedChrome
+) -> None:
+    """Every capture opens a fresh browser context in the session's one Chrome; an own_chrome test launches its own."""
+    from cc_unichat import picture
+
+    if not request.node.get_closest_marker("own_chrome"):
+        monkeypatch.setattr(picture, "capture", session_chrome.capture)
 
 
 @pytest.fixture

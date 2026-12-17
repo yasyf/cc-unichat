@@ -2692,6 +2692,7 @@ async def test_spawned_failure_carries_bounded_stderr_and_stdout_tail() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.own_chrome
 async def test_failing_subprocess_executors_carry_command_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2752,6 +2753,7 @@ async def test_failing_subprocess_executors_carry_command_output(
 
 
 @pytest.mark.anyio
+@pytest.mark.own_chrome
 async def test_chrome_gets_its_devtools_pipes_on_fds_3_and_4_after_spawnllms_core_has_loaded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
