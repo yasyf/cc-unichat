@@ -16724,7 +16724,10 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
             "blocks": [
                 {
                     "kind": "text",
-                    "text": f"Evidence: {{lane-linden|Linden lane}} · {{{task_a}|Harbor task}}",
+                    "text": (
+                        "Evidence: {lane-linden|Linden lane} · {lane-birch|Birch lane}"
+                        f" · {{lane-alder|Alder lane}} · {{{task_a}|Harbor task}}"
+                    ),
                 }
             ],
         },
@@ -16740,41 +16743,53 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
     daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-linden", "channel": None})
     daemon.submit("task", d_b, {"brief": "Ledger replay check", "needs": {"node": "work"}})
     daemon.submit("decide", d_b, {"doc": QUESTION | {"title": "Rotate ledger key?"}})
+    for slug, title in (("birch", "Birch catalog"), ("alder", "Alder index")):
+        daemon.submit("owner.said", f"web/d-{slug}", {"text": title})
+        did = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", did, {"question": "route", "lane": f"lane-{slug}", "channel": None})
+        daemon.submit("task", did, {"brief": f"{title} pass", "needs": {"node": "work"}})
+        daemon.submit("decide", did, {"doc": QUESTION | {"title": f"Verify {slug} checksum?"}})
 
     channel = web.Web(daemon)
     orig_stream = channel.stream
     streams: list[asyncio.StreamWriter] = []
-    hold_probe, probe_started, release_probe = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    held_lane: str | None = None
+    probe_started, release_probe, probe_closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def wrapped_stream(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
     ) -> None:
         streams.append(writer)
-        if "about=lane-linden" in query and hold_probe.is_set() and not release_probe.is_set():
+        if held_lane and f"about={held_lane}" in query:
             probe_started.set()
             await release_probe.wait()
+            try:
+                await orig_stream(reader, writer, after, query)
+            finally:
+                probe_closed.set()
+            return
         await orig_stream(reader, writer, after, query)
 
-    monkeypatch.setitem(CAPS, 2, 12)
+    monkeypatch.setitem(CAPS, 2, 16)
     monkeypatch.setattr(web, "COALESCE", 0.05)
     monkeypatch.setattr(channel, "stream", wrapped_stream)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
     runs = sum(1 for r in web.project(daemon.state, daemon.now(), d_a)["runs"] if r["live"])
     raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
-    href_a, href_b = "/#/lane/lane-linden", f"/#/item/{task_a}"
+    href_b = f"/#/item/{task_a}"
+    href_c = "/#/lane/lane-birch"
     origin = base.rstrip("/")
+
+    def ckey(*parts: str) -> str:
+        return json.dumps(list(parts), separators=(",", ":"))
 
     def handoff_opened(target_url: str, suffix: str) -> bool:
         return target_url in (f"{origin}{suffix}", f"{origin}{suffix}?drive={d_a}")
 
     async def drive_focus(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
-        nonlocal runs
-        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
-        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
-        await devtools.call("Page.enable", session=session)
-        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
-        await devtools.call("Page.bringToFront", {}, session)
+        nonlocal runs, held_lane
+        tab, session = "", ""
 
         async def send_tab() -> None:
             for kind in ("rawKeyDown", "keyUp"):
@@ -16812,6 +16827,14 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
             raise AssertionError(f"timeout:new-tab:{suffix}")
 
         async def open_at(width: int, height: int, mobile: bool, tag: str = "") -> None:
+            nonlocal tab, session
+            if tab:
+                await devtools.call("Target.closeTarget", {"targetId": tab})
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
             metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
             await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
             target = url.replace("clearCache=1", f"clearCache=1&vp={tag or width}")
@@ -16892,9 +16915,9 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
                 "tabAfter": tab_after,
             }
 
-        async def check_handoff() -> dict[str, Any]:
-            nonlocal runs
-            await open_at(1280, 720, False, "handoff")
+        async def check_handoff(width: int, height: int, mobile: bool, tag: str) -> dict[str, Any]:
+            nonlocal runs, held_lane
+            await open_at(width, height, mobile, tag)
             await devtools.evaluate(
                 f"""(() => {{
                   window.__handoffClicks = [];
@@ -16907,6 +16930,7 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
                 }})()""",
                 session,
             )
+
             async def wait_handoff_links(label: str) -> None:
                 await _cdp_poll(
                     devtools,
@@ -16919,13 +16943,15 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
                         && !document.querySelector('.ds-state-wait.cached, .ds-state-refresh')
                         && document.querySelector('#ds-ask-input')
                         && root?.querySelector('button.cc-link[data-cc-open="#/item/lane-linden"]')
+                        && root?.querySelector('button.cc-link[data-cc-open="#/item/lane-birch"]')
+                        && root?.querySelector('button.cc-link[data-cc-open="#/item/lane-alder"]')
                         && root?.querySelector({json.dumps(f'button.cc-link[data-cc-open="#/item/{task_a}"]')})
                       );
                     }})()""",
                     label,
                 )
 
-            await wait_handoff_links("handoff-links")
+            await wait_handoff_links(f"handoff-links-{tag}")
             await devtools.evaluate(
                 """(() => {
                   const box = document.querySelector('#ds-ask-input');
@@ -16941,6 +16967,13 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
                       .querySelector({json.dumps(f'button.cc-link[data-cc-open="{route}"]')}).click()""",
                     session,
                 )
+
+            def arm_probe(lane: str) -> None:
+                nonlocal held_lane
+                held_lane = lane
+                probe_started.clear()
+                probe_closed.clear()
+                release_probe.clear()
 
             async def focus_handoff(expected_href: str, label: str) -> dict[str, Any]:
                 expr = (
@@ -16964,7 +16997,7 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
                 )
 
             await click_link(f"#/item/{task_a}")
-            r_prep = await focus_handoff(href_b, "handoff-b")
+            r_prep = await focus_handoff(href_b, f"handoff-b-{tag}")
             runs += 1
             daemon.submit("task", d_a, {"brief": f"Background check {runs}", "needs": {"node": "work"}})
             channel.flush()
@@ -16981,23 +17014,61 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
             before = set(await page_targets())
             await send_enter()
             r_opened = await wait_new_tab(before, href_b)
-            await _cdp_poll(devtools, session, "!document.querySelector('[data-deferred-handoff]')", "handoff-cleared")
+            await _cdp_poll(
+                devtools, session, "!document.querySelector('[data-deferred-handoff]')", f"handoff-cleared-{tag}"
+            )
             r_clicks = await devtools.evaluate("window.__handoffClicks.splice(0)", session)
             redraw = r_prep | {"sameNode": r_same, "opened": r_opened, "clicks": r_clicks}
 
-            await wait_handoff_links("handoff-links-ready")
-            hold_probe.set()
+            await wait_handoff_links(f"handoff-links-ready-{tag}")
+            arm_probe("lane-linden")
             await click_link("#/item/lane-linden")
             await asyncio.wait_for(probe_started.wait(), timeout=5.0)
             await click_link(f"#/item/{task_a}")
-            c_prep = await focus_handoff(href_b, "handoff-b-race")
+            s_prep = await focus_handoff(href_b, f"handoff-b-superseded-{tag}")
+            release_probe.set()
+            await asyncio.wait_for(probe_closed.wait(), timeout=5.0)
+            s_after = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const notice = document.querySelector('[data-deferred-handoff]');
+                  const link = document.querySelector('[data-handoff-new-tab]');
+                  return {{
+                    sameNode: document.activeElement === window.__kept,
+                    keptConnected: Boolean(window.__kept?.isConnected),
+                    href: link?.getAttribute('href') ?? null,
+                    noticeKey: notice?.getAttribute('data-key') ?? null,
+                    linkKey: link?.getAttribute('data-key') ?? null,
+                  }};
+                }})()""",
+                session,
+            )
+            before = set(await page_targets())
+            await send_enter()
+            s_opened = await wait_new_tab(before, href_b)
+            await _cdp_poll(
+                devtools,
+                session,
+                "!document.querySelector('[data-deferred-handoff]')",
+                f"handoff-superseded-cleared-{tag}",
+            )
+            s_clicks = await devtools.evaluate("window.__handoffClicks.splice(0)", session)
+            superseded = s_prep | s_after | {"opened": s_opened, "clicks": s_clicks}
+
+            await wait_handoff_links(f"handoff-links-replace-{tag}")
+            await click_link(f"#/item/{task_a}")
+            arm_probe("lane-birch")
+            await click_link("#/item/lane-birch")
+            await asyncio.wait_for(probe_started.wait(), timeout=5.0)
+            c_prep = await focus_handoff(href_b, f"handoff-b-replace-{tag}")
             release_probe.set()
             await _cdp_poll(
                 devtools,
                 session,
-                f"document.querySelector('[data-handoff-new-tab]')?.getAttribute('href') === {json.dumps(href_a)}",
-                "handoff-a-resolved",
+                f"document.querySelector('[data-handoff-new-tab]')?.getAttribute('href') === {json.dumps(href_c)}",
+                f"handoff-c-resolved-{tag}",
             )
+            await asyncio.wait_for(probe_closed.wait(), timeout=5.0)
             c_after = await devtools.evaluate(
                 f"""(async () => {{
                   await {raf2};
@@ -17030,9 +17101,61 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
             )
             target_change = c_prep | c_after | c_post | {"opened": c_opened}
 
-            m_prep = await focus_handoff(href_a, "handoff-a-remove")
+            arm_probe("lane-alder")
+            await click_link("#/item/lane-alder")
+            await asyncio.wait_for(probe_started.wait(), timeout=5.0)
+            d_prep = await devtools.evaluate(
+                """(() => {
+                  const btn = document.querySelector('[data-dismiss-handoff]');
+                  btn.focus({ preventScroll: true });
+                  window.__kept = btn;
+                  return {
+                    focused: document.activeElement === btn,
+                    dismissKey: btn?.getAttribute('data-key') ?? null,
+                  };
+                })()""",
+                session,
+            )
+            await send_enter()
+            await _cdp_poll(
+                devtools, session, "!document.querySelector('[data-deferred-handoff]')", f"handoff-dismissed-{tag}"
+            )
+            release_probe.set()
+            await asyncio.wait_for(probe_closed.wait(), timeout=5.0)
+            d_after = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  return {{
+                    sameNode: document.activeElement === window.__kept,
+                    keptConnected: Boolean(window.__kept?.isConnected),
+                    activeTag: document.activeElement?.tagName ?? null,
+                    noticeShown: Boolean(document.querySelector('[data-deferred-handoff]')),
+                  }};
+                }})()""",
+                session,
+            )
+            before = set(await page_targets())
+            await send_enter()
+            await devtools.evaluate(
+                f"(async () => {{ await {raf2}; await new Promise((r) => setTimeout(r, 150)); }})()",
+                session,
+            )
+            d_opened = [u for tid, u in (await page_targets()).items() if tid not in before]
+            d_post = await devtools.evaluate(
+                """(() => ({
+                  clicks: window.__handoffClicks.splice(0),
+                  noticeAfterEnter: Boolean(document.querySelector('[data-deferred-handoff]')),
+                }))()""",
+                session,
+            )
+            dismissed = d_prep | d_after | d_post | {"opened": d_opened}
+
+            await click_link(f"#/item/{task_a}")
+            m_prep = await focus_handoff(href_b, f"handoff-b-remove-{tag}")
             await devtools.evaluate(f"location.hash = {json.dumps(f'#/queue/{dec2}?drive={d_a}')}", session)
-            await _cdp_poll(devtools, session, "!document.querySelector('[data-deferred-handoff]')", "handoff-removed")
+            await _cdp_poll(
+                devtools, session, "!document.querySelector('[data-deferred-handoff]')", f"handoff-removed-{tag}"
+            )
             m_after = await devtools.evaluate(
                 f"""(async () => {{
                   await {raf2};
@@ -17054,7 +17177,14 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
             m_clicks = await devtools.evaluate("window.__handoffClicks.splice(0)", session)
             removed = m_prep | m_after | {"opened": m_opened, "clicks": m_clicks}
 
-            return {"redraw": redraw, "targetChange": target_change, "removed": removed}
+            held_lane = None
+            return {
+                "redraw": redraw,
+                "superseded": superseded,
+                "targetChange": target_change,
+                "dismissed": dismissed,
+                "removed": removed,
+            }
 
         nav1 = f'.ds-nav-list li[data-key="nav-{dec1}"] a'
         nav2 = f'.ds-nav-list li[data-key="nav-{dec2}"] a'
@@ -17066,7 +17196,7 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
             "waitingRow": await check(nav1, nav2),
             "answeredHeading": await check(".ds-answered-fold > summary", add_decision=True),
         }
-        handoff = await check_handoff()
+        handoff_desktop = await check_handoff(1280, 720, False, "handoff-1280")
         await open_at(390, 844, True)
         phone = {
             "switcher": await check(".ds-switcher > .ds-trigger", nav1, scroll_y=140),
@@ -17075,7 +17205,17 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
             ),
             "waitingRow": await check(nav1, nav2),
         }
-        return json.dumps({"desktop": desktop, "handoff": handoff, "phone": phone}), b""
+        handoff_phone = await check_handoff(390, 844, True, "handoff-390")
+        return (
+            json.dumps(
+                {
+                    "desktop": desktop,
+                    "phone": phone,
+                    "handoff": {"desktop": handoff_desktop, "phone": handoff_phone},
+                }
+            ),
+            b"",
+        )
 
     try:
         monkeypatch.setattr(picture, "drive", drive_focus)
@@ -17083,6 +17223,7 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
             f"{base}?shell=drive&clearCache=1#/queue?drive={d_a}", tmp_path / "focus", size=(1280, 720)
         )
     finally:
+        held_lane = None
         release_probe.set()
         for s in list(streams):
             s.close()
@@ -17110,20 +17251,46 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
             assert res["tabOk"] is True, (name, res["tabAfter"])
         if name in ("switcher", "switcherRow"):
             assert res["y0"] > 0, (name, res)
-    redraw = got["handoff"]["redraw"]
-    assert redraw["focused"] is True and redraw["sameNode"] is True, redraw
-    assert redraw["noticeKey"] == f"deferred-handoff-{href_b}" and redraw["linkKey"] == f"handoff-link-{href_b}", redraw
-    assert any(handoff_opened(u, href_b) for u in redraw["opened"]) and redraw["clicks"] == [href_b], redraw
-    changed = got["handoff"]["targetChange"]
-    assert changed["focused"] is True and changed["sameNode"] is False and changed["focusedNew"] is False, changed
-    assert changed["keptConnected"] is False and changed["activeTag"] == "BODY", changed
-    assert (
-        changed["noticeKey"] == f"deferred-handoff-{href_a}" and changed["linkKey"] == f"handoff-link-{href_a}"
-    ), changed
-    assert changed["opened"] == [] and changed["clicks"] == [] and changed["noticeShown"] is True, changed
-    removed = got["handoff"]["removed"]
-    assert removed["focused"] is True and removed["sameNode"] is False and removed["keptConnected"] is False, removed
-    assert removed["activeTag"] == "BODY" and removed["opened"] == [] and removed["clicks"] == [], removed
+    for vp, handoff in got["handoff"].items():
+        redraw = handoff["redraw"]
+        assert redraw["focused"] is True and redraw["sameNode"] is True, (vp, redraw)
+        assert redraw["noticeKey"] == ckey("deferred-handoff", href_b), (vp, redraw)
+        assert redraw["linkKey"] == ckey("handoff-link", href_b), (vp, redraw)
+        assert any(handoff_opened(u, href_b) for u in redraw["opened"]) and redraw["clicks"] == [href_b], (vp, redraw)
+        superseded = handoff["superseded"]
+        assert superseded["focused"] is True and superseded["sameNode"] is True, (vp, superseded)
+        assert superseded["keptConnected"] is True and superseded["href"] == href_b, (vp, superseded)
+        assert superseded["noticeKey"] == ckey("deferred-handoff", href_b), (vp, superseded)
+        assert superseded["linkKey"] == ckey("handoff-link", href_b), (vp, superseded)
+        assert any(handoff_opened(u, href_b) for u in superseded["opened"]) and superseded["clicks"] == [href_b], (
+            vp,
+            superseded,
+        )
+        changed = handoff["targetChange"]
+        assert changed["focused"] is True and changed["sameNode"] is False and changed["focusedNew"] is False, (
+            vp,
+            changed,
+        )
+        assert changed["keptConnected"] is False and changed["activeTag"] == "BODY", (vp, changed)
+        assert changed["noticeKey"] == ckey("deferred-handoff", href_c), (vp, changed)
+        assert changed["linkKey"] == ckey("handoff-link", href_c), (vp, changed)
+        assert changed["opened"] == [] and changed["clicks"] == [] and changed["noticeShown"] is True, (vp, changed)
+        dismissed = handoff["dismissed"]
+        assert dismissed["focused"] is True and dismissed["dismissKey"] == ckey("handoff-dismiss", href_c), (
+            vp,
+            dismissed,
+        )
+        assert dismissed["sameNode"] is False and dismissed["keptConnected"] is False, (vp, dismissed)
+        assert dismissed["activeTag"] == "BODY" and dismissed["noticeShown"] is False, (vp, dismissed)
+        assert (
+            dismissed["opened"] == [] and dismissed["clicks"] == [] and dismissed["noticeAfterEnter"] is False
+        ), (vp, dismissed)
+        removed = handoff["removed"]
+        assert removed["focused"] is True and removed["sameNode"] is False and removed["keptConnected"] is False, (
+            vp,
+            removed,
+        )
+        assert removed["activeTag"] == "BODY" and removed["opened"] == [] and removed["clicks"] == [], (vp, removed)
 
 
 @pytest.mark.anyio

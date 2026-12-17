@@ -228,6 +228,7 @@ let switcherFilter = '';
 let reloadPending = false;
 let reloading = false;
 let deferredClassic = null;
+let evidenceNavSeq = 0;
 let undoTimer = null;
 let ccPageModulePromise = null;
 let kindsModulePromise = null;
@@ -771,6 +772,7 @@ function syncRoute(hash = location.hash) {
 }
 
 function cancelDeferredClassic() {
+  evidenceNavSeq += 1;
   const prev = deferredClassic;
   deferredClassic = null;
   if (prev?.returnHash && location.hash !== prev.returnHash) {
@@ -796,6 +798,7 @@ function openClassicRoute(hashHref, replace = false, returnHash = deferredClassi
 
 function openEvidenceRoute(href, trigger = null) {
   if (typeof href !== 'string') return;
+  const navSeq = ++evidenceNavSeq;
   if (!href.startsWith('#/')) {
     try {
       const url = new URL(href);
@@ -825,7 +828,7 @@ function openEvidenceRoute(href, trigger = null) {
   if (parsed.page === 'item' && parsed.id && !decisionOf(parsed.id) && !changeOf(parsed.id) && !/^(?:dec-|page-|[\w.-]+\/[\w.-]+#\d+)/i.test(parsed.id)) {
     const seqAtStart = switchSeq;
     resolveUnknownItem(parsed.id).then((resolved) => {
-      if (switchSeq !== seqAtStart) return;
+      if (switchSeq !== seqAtStart || evidenceNavSeq !== navSeq || reloading) return;
       if (resolved?.kind === 'lane') {
         const target = parsed.params.size ? `${resolved.base}?${parsed.params}` : resolved.base;
         if (!openClassicRoute(target)) render();
@@ -849,8 +852,8 @@ function deferredHandoffHtml() {
     : pending
       ? 'your pending action finishes'
       : 'your unsent question draft is sent or cleared';
-  const target = esc(classicViewUrl(deferredClassic.href));
-  return `<div class="ds-receipt pending ds-handoff-notice" data-key="deferred-handoff-${target}" data-deferred-handoff="1" role="status"><span>Paused opening in classic view until ${why}.</span><span class="ds-receipt-actions"><a class="text-button" href="${target}" target="_blank" rel="noopener noreferrer" data-key="handoff-link-${target}" data-handoff-new-tab="1">Open in new tab ↗</a><button type="button" class="text-button" data-dismiss-handoff="1">Dismiss</button></span></div>`;
+  const target = classicViewUrl(deferredClassic.href);
+  return `<div class="ds-receipt pending ds-handoff-notice" data-key="${esc(controlKey('deferred-handoff', target))}" data-deferred-handoff="1" role="status"><span>Paused opening in classic view until ${why}.</span><span class="ds-receipt-actions"><a class="text-button" href="${esc(target)}" target="_blank" rel="noopener noreferrer" data-key="${esc(controlKey('handoff-link', target))}" data-handoff-new-tab="1">Open in new tab ↗</a><button type="button" class="text-button" data-key="${esc(controlKey('handoff-dismiss', target))}" data-dismiss-handoff="1">Dismiss</button></span></div>`;
 }
 
 function syncHeaderOffset() {
@@ -2244,6 +2247,7 @@ function mountShell() {
 }
 
 window.addEventListener('hashchange', () => {
+  evidenceNavSeq += 1;
   closeSwitcher(false);
   hideCitation(true);
   const nextRoute = readRoute();
@@ -2323,6 +2327,7 @@ document.addEventListener('focusout', (event) => {
 });
 
 function switchDrive(targetDrive) {
+  evidenceNavSeq += 1;
   deferredClassic = null;
   hideCitation(true);
   rememberDrive(targetDrive);
@@ -2358,12 +2363,14 @@ document.addEventListener('click', (event) => {
   const cite = event.target.closest('.cite-link[data-cite-id]');
   if (cite) {
     event.preventDefault();
+    evidenceNavSeq += 1;
     toggleCitation(cite, cite.dataset.citeId);
     return;
   }
   const leadCiteBtn = event.target.closest('[data-lead-cite]');
   if (leadCiteBtn) {
     event.preventDefault();
+    evidenceNavSeq += 1;
     const decId = leadCiteBtn.dataset.decId;
     const citeId = leadCiteBtn.dataset.leadCite;
     const dec = decisionOf(decId);
@@ -2398,6 +2405,7 @@ document.addEventListener('click', (event) => {
     return;
   }
   if (event.target.closest('[data-handoff-new-tab]')) {
+    evidenceNavSeq += 1;
     setTimeout(() => { cancelDeferredClassic(); render(); }, 0);
     return;
   }
