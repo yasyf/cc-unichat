@@ -2,7 +2,7 @@ import * as appletPreview from './applet-preview.js';
 
 const $ = (selector, host = document) => host.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const controlKey = (...parts) => JSON.stringify(parts);
+const { controlKey } = appletPreview;
 
 function plainLabel(text) {
   const first = String(text ?? '').split(/\r?\n/).find((line) => line.trim()) ?? '';
@@ -628,7 +628,7 @@ function citationHTML(cite) {
   const where = cite.source || cite.path || '';
   const meta = [when, where].filter(Boolean).join(' · ');
   const gh = cite.url && /^https?:\/\//i.test(cite.url)
-    ? `<a class="cite-ext" href="${esc(cite.url)}" target="_blank" rel="noopener noreferrer">View on GitHub ↗</a>`
+    ? `<a class="cite-ext" data-key="${esc(controlKey('cite-source', cite.id ?? '', cite.url))}" href="${esc(cite.url)}" target="_blank" rel="noopener noreferrer">View on GitHub ↗</a>`
     : '';
   return `<div class="cite-head"><span>${esc(head)}</span>${gh}</div><blockquote class="cite-words">${esc(cite.words || cite.title || cite.id)}</blockquote>${meta ? `<p class="cite-meta">${esc(meta)}</p>` : ''}`;
 }
@@ -1436,12 +1436,14 @@ function renderEmptyDriveMain() {
 
 function renderCitationCard(cite) {
   const backDrive = resolvedCitations.get(cite.id)?.drive ?? view?.drive ?? '';
-  return `<article class="ds-card cite-card" data-key="cite-${esc(cite.id)}" data-citation-id="${esc(cite.id)}">${citationHTML(cite)}<div class="ds-empty-actions"><a class="ds-secondary-btn" href="${esc(withDrive('#/queue', backDrive))}">← Back to drive</a></div></article>`;
+  const backHref = withDrive('#/queue', backDrive);
+  return `<article class="ds-card cite-card" data-key="cite-${esc(cite.id)}" data-citation-id="${esc(cite.id)}">${citationHTML(cite)}<div class="ds-empty-actions"><a class="ds-secondary-btn" data-key="${esc(controlKey('cite-back', cite.id ?? '', backHref))}" href="${esc(backHref)}">← Back to drive</a></div></article>`;
 }
 
 function renderMissingItemMain(id) {
   const backDrive = view?.drive ?? '';
-  return `<section class="ds-empty-card" data-missing-item="${esc(id)}"><h1 class="ds-empty-title">This item is not in this drive</h1><p class="ds-empty-note">Could not find ${esc(id)} in the live view.</p><div class="ds-empty-actions"><a class="ds-secondary-btn" href="${esc(withDrive('#/queue', backDrive))}">← Back to drive</a></div></section>`;
+  const backHref = withDrive('#/queue', backDrive);
+  return `<section class="ds-empty-card" data-missing-item="${esc(id)}"><h1 class="ds-empty-title">This item is not in this drive</h1><p class="ds-empty-note">Could not find ${esc(id)} in the live view.</p><div class="ds-empty-actions"><a class="ds-secondary-btn" data-key="${esc(controlKey('missing-back', id, backHref))}" href="${esc(backHref)}">← Back to drive</a></div></section>`;
 }
 
 function decorateCitations(el) {
