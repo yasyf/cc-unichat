@@ -3369,6 +3369,40 @@ async def test_a_delayed_undo_from_a_second_tab_never_erases_a_newer_answer(tmp_
 
 
 @pytest.mark.anyio
+async def test_an_undoable_answer_saved_without_answer_seq_binds_to_its_answering_event_on_restart(
+    tmp_path: Path,
+) -> None:
+    path, now = tmp_path / "log.db", [1_700_000_000.0]
+    daemon = Daemon(Log(path), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    answering = daemon.submit("decision.answered", "dec-3", {"answer": "Yes", "source": "web"}).seq
+    now[0] += 1.0
+    daemon.submit("decision.answered", "dec-3", {"answer": "No", "source": "web"})
+    row = json.loads(daemon.log.db.execute("select data from subjects where id = 'dec-3'").fetchone()[0])
+    del row["answer_seq"]
+    daemon.log.db.execute("update subjects set data = ? where id = 'dec-3'", (json.dumps(row),))
+    for task in daemon.running:
+        task.cancel()
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()
+
+    restarted = Daemon(Log(path), {}, now=lambda: now[0])
+    assert restarted.state["dec-3"].answer_seq is None
+    restarted.started()
+    seen = web.project(restarted.state, now[0])["decisions"]["dec-3"]["answer_seq"]
+    status, _ = await web.Web(restarted).act({"action": "key:dec-3", "value": "u", "answer_seq": seen}, allowed=True)
+    assert (seen, status, restarted.state["dec-3"].answer) == (answering, 200, None)
+    for task in restarted.running:
+        task.cancel()
+    if restarted.timer:
+        restarted.timer.cancel()
+    restarted.log.db.close()
+
+
+@pytest.mark.anyio
 async def test_stream_sends_only_changed_keys_and_merges_pending_deltas(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -9241,16 +9275,13 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
 
     def btns(html_text: str) -> list[tuple[str, bool, bool]]:
         return [
-            (val, "chosen" in cls.split(), " disabled" in attrs)
-            for cls, val, attrs in re.findall(pattern, html_text)
+            (val, "chosen" in cls.split(), " disabled" in attrs) for cls, val, attrs in re.findall(pattern, html_text)
         ]
 
     assert 'data-undo="dec-1" data-answer-seq="10"' in got["initialChoices"]
     assert got["heldBody"] == {"action": "undo:dec-1", "value": "", "answer_seq": 10}
     assert [
-        (p["action"], p.get("value"), p.get("answer_seq"))
-        for p in got["posts"]
-        if p["action"] != "answer:dec-1"
+        (p["action"], p.get("value"), p.get("answer_seq")) for p in got["posts"] if p["action"] != "answer:dec-1"
     ] == [
         ("undo:dec-1", "", 10),
         ("undo:dec-1", "", 10),
