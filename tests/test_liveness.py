@@ -1223,8 +1223,11 @@ async def test_quiet_lease_renewals_lifecycle_restart_rollback_and_flat_submit_c
     assert log_mod.load_state(d1.log.db)[0]["run-5"].wait.deadline == d0
 
     # Rollback reconciliation writes renewed lease into saved subjects and removes lease:* keys.
+    import sqlite3
+
     rollback_db = tmp_path / "rollback.db"
-    shutil.copyfile(db1, rollback_db)
+    with sqlite3.connect(rollback_db) as dst:
+        d1.log.db.backup(dst)
     rlog = Log(rollback_db)
     try:
         rlog.reconcile_leases()

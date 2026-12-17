@@ -2564,7 +2564,16 @@ async def test_cursor_follower_keeps_one_stream_open_across_many_step_and_alive_
     daemon = _cursor_daemon(tmp_path, now=lambda: now[0])
     alive_events: list[Event] = []
     follow_ids: set[str] = set()
-    alive_signal = asyncio.Event()
+    alive_signal, renew_signal = asyncio.Event(), asyncio.Event()
+    renewed: list[tuple[str, float]] = []
+    real_renew = daemon.log.renew
+
+    def track_renew(rid: str, due: float) -> None:
+        real_renew(rid, due)
+        renewed.append((rid, due))
+        renew_signal.set()
+
+    monkeypatch.setattr(daemon.log, "renew", track_renew)
 
     def watch(_before: State, _after: State, ev: Event) -> None:
         if ev.kind == "run.alive":
@@ -2593,17 +2602,17 @@ async def test_cursor_follower_keeps_one_stream_open_across_many_step_and_alive_
             assert daemon.state[run_id].progress == f"Read f{i}.py"
             assert stream_opens == 1 and live_stream.anext_cancels == 0
 
-        # 3 consecutive 30s ALIVE heartbeat windows (progress unchanged, lease extended).
+        # 3 consecutive 30s ALIVE heartbeat windows (progress unchanged, quiet lease renewal persisted).
         for i in range(1, 4):
-            alive_signal.clear()
-            prev_deadline = daemon.state[run_id].wait.deadline
+            renew_signal.clear()
+            prev_deadline = daemon.log.lease(run_id) or daemon.state[run_id].wait.deadline
             now[0] += 30.0
             t0 = loop.time()
             queue.put_nowait(sse("status", {"status": "RUNNING"}, eid=f"h-{i}"))
-            await asyncio.wait_for(alive_signal.wait(), 2.0)
+            await asyncio.wait_for(renew_signal.wait(), 2.0)
             assert loop.time() - t0 >= 0.05
             assert daemon.state[run_id].progress == "Read f5.py"
-            assert daemon.state[run_id].wait.deadline > prev_deadline
+            assert (daemon.log.lease(run_id) or 0.0) > prev_deadline
             assert stream_opens == 1 and live_stream.anext_cancels == 0
 
         # 2 more STEP windows after ALIVE windows, still on the exact same open stream.
@@ -2625,7 +2634,7 @@ async def test_cursor_follower_keeps_one_stream_open_across_many_step_and_alive_
 
         assert stream_opens == 1 and live_stream.anext_cancels == 0 and live_stream.closed
         assert len(follow_ids) == 1
-        assert len(alive_events) == 10
+        assert len(alive_events) == 7 and len(renewed) == 3
         assert all("offset" not in ev.data for ev in alive_events)
         got = daemon.state[run_id]
         assert not got.open and got.outcome == "ok" and got.result == "Single stream ok"

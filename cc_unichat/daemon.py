@@ -200,31 +200,21 @@ def quiet_alive(state: State, subject: str, data: Mapping[str, Any], at: float) 
         return False
     if reduce.lane_stopped(state, reduce.lane_of_run(state, run)):
         return False
-    if (data.get("progress") or run.progress, data.get("pid", run.pid), data.get("context", run.context)) != (
-        run.progress,
-        run.pid,
-        run.context,
-    ):
+    step, pid, ctx = data.get("progress") or run.progress, data.get("pid", run.pid), data.get("context", run.context)
+    if (step, pid, ctx) != (run.progress, run.pid, run.context):
         return False
     raw_usd, raw_tok = data.get("dollars"), data.get("tokens")
     paid = spend.has_usage(raw_usd, raw_tok)
-    dollars = run.dollars if not paid or raw_usd is None else max(0.0, float(raw_usd))
-    tokens = run.tokens if not paid or raw_tok is None else {k: max(0, v) for k, v in raw_tok.items()}
-    usage = "partial" if spend.has_usage(dollars, tokens) else run.usage
-    if (dollars, tokens, usage, run.session or data.get("session")) != (
-        run.dollars,
-        run.tokens,
-        run.usage,
-        run.session,
-    ):
+    usd = run.dollars if not paid or raw_usd is None else max(0.0, float(raw_usd))
+    tok = run.tokens if not paid or raw_tok is None else {k: max(0, v) for k, v in raw_tok.items()}
+    usage, sid = "partial" if spend.has_usage(usd, tok) else run.usage, run.session or data.get("session")
+    if (usd, tok, usage, sid) != (run.dollars, run.tokens, run.usage, run.session):
         return False
     budget = state.subjects.get(spend.BUDGET)
     if budget and budget.wait and budget.wait.deadline is not None and at >= budget.wait.deadline:
         return False
     hours = getattr(budget, "long_run_hours", None)
-    return not (
-        hours and hours > 0 and not run.warned and run.started is not None and at - run.started >= float(hours) * 3600
-    )
+    return not (hours and hours > 0 and not run.warned and run.started is not None and at - run.started >= hours * 3600)
 
 
 class Daemon:
