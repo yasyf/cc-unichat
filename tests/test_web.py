@@ -6404,18 +6404,15 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
         footerUndo: Boolean(document.querySelector(`#receipt [data-undo="${{decId}}"]`)),
       }});
       await window.__ccuReady();
-      const waiters = [];
-      const nextAct = () => new Promise((r) => waiters.push(r));
+      const statuses = [];
       const origFetch = window.fetch;
       window.fetch = async (...args) => {{
         const res = await origFetch(...args);
-        if (String(args[0]) === "/act" && waiters.length) waiters.shift()(res.status);
+        if (String(args[0]) === "/act") statuses.push(res.status);
         return res;
       }};
-      const first = nextAct();
       document.querySelector(`[data-answer="${{decId}}"][data-value="Yes"]`).click();
-      const status = await first;
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await window.__ccuReady();
       const immediate = snap();
       if (!document.querySelector(".answered")) {{
         await new Promise((r) => {{
@@ -6426,12 +6423,10 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
         }});
       }}
       const settled = snap();
-      const undoWait = nextAct();
       document.querySelector(`[data-key="card-${{decId}}"] [data-undo="${{decId}}"]`).click();
-      const undoStatus = await undoWait;
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await window.__ccuReady();
       const undone = snap();
-      document.documentElement.dataset.probe = JSON.stringify({{ status, undoStatus, immediate, settled, undone }});
+      document.documentElement.dataset.probe = JSON.stringify({{ statuses, immediate, settled, undone }});
     }})()"""
     try:
         dom, _ = await picture.capture(f"{base}#/item/{dec_id}", tmp_path / "saved-tap", size=(1280, 720), wait=wait_js)
@@ -6447,7 +6442,7 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
     match = re.search(r'data-probe="([^"]*)"', dom)
     assert match is not None
     probed = json.loads(html.unescape(match[1]))
-    assert probed["status"] == 200 and probed["undoStatus"] == 200
+    assert probed["statuses"] == [200, 200]
     assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
     imm, settled, undone = probed["immediate"], probed["settled"], probed["undone"]
     assert imm["answered"] == "" and imm["cardUndo"] is True and imm["footerUndo"] is True
@@ -7249,22 +7244,19 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
         cardUndo: Boolean(document.querySelector(`[data-key="card-${{dec1}}"] [data-undo="${{dec1}}"]`)),
       }});
       await window.__ccuReady();
-      const acts = [], waiters = [];
-      const nextAct = () => new Promise((r) => waiters.push(r));
+      const acts = [], statuses = [];
       const origFetch = window.fetch;
       window.fetch = async (...args) => {{
         if (String(args[0]) === "/act") acts.push(JSON.parse(args[1].body).action);
         const res = await origFetch(...args);
-        if (String(args[0]) === "/act" && waiters.length) waiters.shift()(res.status);
+        if (String(args[0]) === "/act") statuses.push(res.status);
         return res;
       }};
       const btn = document.querySelector(`[data-answer="${{dec1}}"][data-value="Yes"]`);
       const rect = btn.getBoundingClientRect();
       const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
-      const ansWait = nextAct();
       btn.click();
-      const ansStatus = await ansWait;
-      await raf2();
+      await window.__ccuReady();
       const immediate = snap();
       await waitDom(() => (
         document.querySelector(`[data-key="card-${{dec1}}"] .answered`)
@@ -7280,22 +7272,18 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
       const actsAfterSecondClick = [...acts];
       document.querySelector('[data-step="1"]').click();
       await waitDom(() => document.querySelector(`[data-key="card-${{dec2}}"]`));
-      const ans2Wait = nextAct();
       document.querySelector(`[data-answer="${{dec2}}"][data-value="Yes"]`).click();
-      const ans2Status = await ans2Wait;
       await waitDom(() => document.querySelector(`[data-key="card-${{dec2}}"] .answered`));
       const railOrder = [...document.querySelectorAll(".queue-rail li")].map((el) => el.dataset.key);
       document.querySelector(`[data-key="rail-${{dec1}}"] a`).click();
       await waitDom(() => document.querySelector(`[data-key="card-${{dec1}}"]`));
-      const undoWait = nextAct();
       document.querySelector(`[data-key="card-${{dec1}}"] [data-undo="${{dec1}}"]`).click();
-      const undoStatus = await undoWait;
-      await raf2();
+      await window.__ccuReady();
       const undoImmediate = snap();
       await waitDom(() => document.querySelector(".nav-count")?.textContent?.trim() === "1");
       const undoSettled = snap();
       document.documentElement.dataset.probe = JSON.stringify({{
-        ansStatus, ans2Status, undoStatus, immediate, settled, hitCard, hitAnswer, dec2InDom,
+        statuses, immediate, settled, hitCard, hitAnswer, dec2InDom,
         actsAfterSecondClick, railOrder, acts, undoImmediate, undoSettled,
       }});
     }})()"""
@@ -7313,7 +7301,7 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
     match = re.search(r'data-probe="([^"]*)"', dom)
     assert match is not None
     got = json.loads(html.unescape(match[1]))
-    assert got["ansStatus"] == 200 and got["ans2Status"] == 200 and got["undoStatus"] == 200
+    assert got["statuses"] == [200, 200, 200]
     assert got["immediate"]["card"] == f"card-{dec_1}" and got["immediate"]["cardUndo"] is True
     assert got["immediate"]["receipt"].startswith("✓ Saved · Yes")
     assert got["settled"]["card"] == f"card-{dec_1}" and got["settled"]["nav"] == "1"
@@ -7566,14 +7554,10 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
       window.until = async (sel) => { let el; while (!(el = inPage(sel))) await raf2(); return el; };
       await window.__ccuReady();
       window.acts = [];
-      window.statuses = [];
       const origFetch = window.fetch;
-      window.fetch = async (...args) => {
-        if (String(args[0]) !== "/act") return origFetch(...args);
-        acts.push(JSON.parse(args[1].body).action);
-        const res = await origFetch(...args);
-        statuses.push(res.status);
-        return res;
+      window.fetch = (...args) => {
+        if (String(args[0]) === "/act") acts.push(JSON.parse(args[1].body).action);
+        return origFetch(...args);
       };
     })()"""
     close = 'until("dialog.cc-lightbox[open] .cc-lightbox-close")'
@@ -7605,8 +7589,7 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
       return at === el;
     })()"""
     after = """(async () => {
-      await raf2();
-      while (statuses.length < acts.length) await raf2();
+      await window.__ccuReady();
       return [acts.length, Boolean(inPage("dialog.cc-lightbox[open]"))];
     })()"""
 
