@@ -12127,6 +12127,276 @@ async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_a
 
 
 @pytest.mark.anyio
+async def test_drive_shell_decision_lead_page_link_opens_classic_and_returns_on_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_262.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit(
+        "page",
+        d_a,
+        {"title": "Archive status", "blocks": [{"kind": "text", "text": "Current replication health."}]},
+    )
+    status_page = f"page-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [
+                    {
+                        "kind": "text",
+                        "text": f"Check {{{status_page}|the status page}} and {{not-a-route|plain note}} before deciding.",
+                    },
+                    {"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]},
+                ],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served = web.served
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, decA = {json.dumps(dec_a)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => {{
+          let ok = false;
+          try {{ ok = Boolean(pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-lead .ds-diff a.ds-evidence-link'), 'lead-link');
+      const leadP = doc().querySelector('.ds-lead .ds-diff');
+      const links = [...leadP.querySelectorAll('a.ds-evidence-link')];
+      const lead = {{
+        text: leadP.textContent.trim(),
+        links: links.map((a) => ({{ text: a.textContent.trim(), href: a.getAttribute('href') }})),
+      }};
+      links[0].click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#cc-page-view') && doc()?.querySelector('#page-heading h1')?.textContent?.includes('Archive status'), 'classic-page');
+      const classic = {{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        heading: doc().querySelector('#page-heading h1')?.textContent?.trim() ?? '',
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn')),
+      }};
+      win().history.back();
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-question')?.textContent?.includes('Keep weekly archive?') && doc()?.querySelector('.ds-lead .ds-diff a.ds-evidence-link'), 'back-decision');
+      const afterBack = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        question: doc().querySelector('.ds-question')?.textContent?.trim() ?? '',
+        leadHref: doc().querySelector('.ds-lead .ds-diff a.ds-evidence-link')?.getAttribute('href') ?? '',
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{ lead, classic, afterBack }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "lead-page-link", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["lead"] == {
+        "text": "Check the status page and plain note before deciding.",
+        "links": [{"text": "the status page", "href": f"/#/page/{status_page}"}],
+    }
+    assert got["classic"] == {
+        "search": "",
+        "hashPath": f"#/page/{status_page}",
+        "heading": "Archive status",
+        "hasPick": False,
+    }
+    assert got["afterBack"] == {
+        "shell": "drive",
+        "question": "Keep weekly archive?",
+        "leadHref": f"/#/page/{status_page}",
+    }
+
+
+@pytest.mark.anyio
+async def test_drive_shell_phone_lead_citation_disclosure_clears_pick_and_undo(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/cedar", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit(
+        "page",
+        d_a,
+        {"title": "Archive status", "blocks": [{"kind": "text", "text": "Current replication health."}]},
+    )
+    status_page = f"page-{daemon.state.seq}"
+    long_ruling = " ".join(
+        f"Retention check {i}: keep archive batches bounded and verifiable before rotating snapshots."
+        for i in range(1, 25)
+    )
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [
+                    {
+                        "kind": "text",
+                        "text": f"Follow {{ruling-9|the batch ceiling ruling}} and {{{status_page}|the status page}}.",
+                    },
+                    {"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]},
+                ],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-9",
+                wait=None,
+                words=long_ruling,
+                scope="cedar-cap",
+                at=1_700_000_100.0,
+                source="note-9",
+            )
+        )
+    )
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const decA = {json.dumps(dec_a)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error(`timeout:${{label}}`)) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      const hitTarget = (el) => {{
+        const r = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return Boolean(hit && el.contains(hit));
+      }};
+      await window.__ccuReady();
+      await waitFor(() => document.querySelector('.ds-lead .ds-diff .cite-link[data-lead-cite="ruling-9"]'), 'lead-cite');
+      const trigger = document.querySelector('.ds-lead .ds-diff .cite-link[data-lead-cite="ruling-9"]');
+      trigger.click();
+      await waitFor(() => document.querySelector('.ds-lead .ds-lead-cite'), 'cite-open');
+      await raf2();
+      const panel = document.querySelector('.ds-lead .ds-lead-cite');
+      const pick = document.querySelector(`.ds-pick-btn[data-answer="${{decA}}"]`);
+      const panelRect = panel.getBoundingClientRect();
+      const pickRect = pick.getBoundingClientRect();
+      const openCheck = {{
+        popoverOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+        expanded: trigger.getAttribute('aria-expanded'),
+        hasStart: panel.textContent.includes('Retention check 1:'),
+        hasEnd: panel.textContent.includes('Retention check 24:'),
+        panelBottom: Math.round(panelRect.bottom),
+        pickTop: Math.round(pickRect.top),
+        pickHit: hitTarget(pick),
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
+        pageHref: document.querySelector('.ds-lead .ds-diff a.ds-evidence-link')?.getAttribute('href') ?? '',
+      }};
+      pick.click();
+      await waitFor(() => document.querySelector(`[data-undo="${{decA}}"]:not([disabled])`), 'undo-ready');
+      await raf2();
+      const panelAfterPick = document.querySelector('.ds-lead .ds-lead-cite');
+      const undo = document.querySelector(`[data-undo="${{decA}}"]`);
+      const panelRect2 = panelAfterPick.getBoundingClientRect();
+      const undoRect = undo.getBoundingClientRect();
+      const undoCheck = {{
+        panelOpen: Boolean(panelAfterPick),
+        panelBottom: Math.round(panelRect2.bottom),
+        undoTop: Math.round(undoRect.top),
+        undoHit: hitTarget(undo),
+      }};
+      undo.click();
+      await waitFor(() => document.querySelector(`.ds-pick-btn[data-answer="${{decA}}"]:not([disabled])`), 'pick-restored');
+      await raf2();
+      document.querySelector(`[data-close-lead-cite="${{decA}}"]`).click();
+      await waitFor(() => !document.querySelector('.ds-lead .ds-lead-cite'), 'cite-closed');
+      const closedCheck = {{
+        expanded: document.querySelector('.ds-lead .ds-diff .cite-link[data-lead-cite="ruling-9"]')?.getAttribute('aria-expanded'),
+        hasPanel: Boolean(document.querySelector('.ds-lead .ds-lead-cite')),
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{ openCheck, undoCheck, closedCheck }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_a}?drive={d_a}",
+            tmp_path / "phone-lead-cite",
+            size=(390, 844),
+            wait=wait_js,
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["openCheck"]["popoverOpen"] is False
+    assert got["openCheck"]["expanded"] == "true"
+    assert got["openCheck"]["hasStart"] is True and got["openCheck"]["hasEnd"] is True
+    assert got["openCheck"]["panelBottom"] <= got["openCheck"]["pickTop"]
+    assert got["openCheck"]["pickHit"] is True
+    assert got["openCheck"]["overflowX"] is False
+    assert got["openCheck"]["pageHref"] == f"/#/page/{status_page}"
+    assert got["undoCheck"]["panelOpen"] is True
+    assert got["undoCheck"]["panelBottom"] <= got["undoCheck"]["undoTop"]
+    assert got["undoCheck"]["undoHit"] is True
+    assert got["closedCheck"] == {"expanded": "false", "hasPanel": False}
+    assert daemon.state[dec_a].open is True
+
+
+@pytest.mark.anyio
 async def test_drive_shell_hands_off_generated_and_direct_collection_links_to_classic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -14270,6 +14540,138 @@ async def test_drive_shell_refreshes_displayed_evidence_after_edit_and_bound_row
     assert "Audit snapshot lock" in got["afterBound"]["text"]
     assert got["afterBound"]["sameEl"] is True and got["afterBound"]["open"] is True
     assert edit_seq_after_edit and daemon.state[page_id].edit == edit_seq_after_edit[0]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_omits_empty_automatic_fold_and_renders_authored_evidence_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Quartz backup schedule"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-quartz", "channel": None})
+    daemon.submit("task", d1, {"brief": "Measure backup ratios", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Rotate snapshot keys?",
+                "blocks": [
+                    {"kind": "text", "text": "Key rotation applies on the next nightly run."},
+                    {"kind": "options", "options": [{"label": "Rotate weekly"}, {"label": "Keep monthly"}]},
+                ],
+            }
+        },
+    )
+    dec_auto = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Compress cold backups?",
+                "blocks": [
+                    {"kind": "text", "text": "Cold archives hold 90 days of hourly dumps."},
+                    {"kind": "text", "text": "Extra card note on storage quota."},
+                    {"kind": "options", "options": [{"label": "Use zstd"}, {"label": "Keep raw"}]},
+                ],
+            }
+        },
+    )
+    dec_authored = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_authored,
+        {
+            "page": f"page-{dec_authored}",
+            "title": "Compress cold backups?",
+            "summary": "Authored compression summary.",
+            "blocks": [{"kind": "text", "text": "Authored benchmark paragraph."}],
+        },
+    )
+
+    fetched: list[str] = []
+    orig_item_row = web.item_row
+
+    def track_item(state: Any, item_id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
+        fetched.append(item_id)
+        return orig_item_row(state, item_id, at, log)
+
+    monkeypatch.setattr(web, "item_row", track_item)
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const autoPage = {json.dumps(f"page-{dec_auto}")}, decAuthored = {json.dumps(dec_authored)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error(`timeout:${{label}}`)) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      await window.__ccuReady();
+      const settled = () => performance.getEntriesByType('resource')
+        .some((e) => e.name.endsWith(`/api/item/${{autoPage}}`) && e.responseEnd > 0);
+      await waitFor(() => (
+        (document.querySelector('.ds-question')?.textContent ?? '').includes('Rotate snapshot keys?')
+        && settled()
+      ), 'auto-settled');
+      await raf2();
+      const auto = {{
+        hasFold: Boolean(document.querySelector('.ds-detail-fold')),
+        hasCcPage: Boolean(document.querySelector('#ds-cc-page')),
+      }};
+      document.querySelector(`.ds-nav-list a[href*="${{decAuthored}}"]`).click();
+      const ccText = () => document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '';
+      await waitFor(() => (
+        (document.querySelector('.ds-question')?.textContent ?? '').includes('Compress cold backups?')
+        && Boolean(document.querySelector('.ds-detail-fold > summary'))
+        && ccText().includes('Authored benchmark paragraph.')
+        && ccText().includes('Authored compression summary.')
+      ), 'authored-settled');
+      document.querySelector('.ds-detail-fold > summary').click();
+      await raf2();
+      const authored = {{
+        open: Boolean(document.querySelector('.ds-detail-fold')?.open),
+        lightText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+        shadowText: ccText(),
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{ auto, authored }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_auto}?drive={d1}",
+            tmp_path / "evidence-body",
+            size=(1280, 720),
+            wait=wait_js,
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert f"page-{dec_auto}" in fetched and f"page-{dec_authored}" in fetched
+    assert got["auto"] == {"hasFold": False, "hasCcPage": False}
+    assert got["authored"]["open"] is True
+    assert got["authored"]["lightText"].count("Extra card note on storage quota.") == 1
+    assert "Cold archives hold 90 days of hourly dumps." not in got["authored"]["lightText"]
+    assert "Authored compression summary." not in got["authored"]["lightText"]
+    assert got["authored"]["shadowText"].count("Authored compression summary.") == 1
+    assert got["authored"]["shadowText"].count("Authored benchmark paragraph.") == 1
 
 
 @pytest.mark.anyio
