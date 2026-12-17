@@ -25175,3 +25175,483 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
     assert "daemon still shows this decision open" in result["uncertainAfterSnapshot"].lower()
     assert "could not reach daemon" not in result["uncertainAfterSnapshot"].lower()
     assert "could not reach daemon to verify" in result["uncertainOnRealFailure"].lower()
+
+
+@pytest.mark.anyio
+@pytest.mark.own_chrome
+async def test_drive_shell_refreshes_outdated_evidence_on_return_with_retry_and_immediate_pick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_330.0)
+    daemon.submit("owner.said", "web/spruce", {"text": "Spruce warehouse"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-spruce", "channel": None})
+    daemon.submit("task", d1, {"brief": "Audit pallet aisle layout", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Choose pallet storage layout?",
+                "blocks": [{"kind": "options", "options": [{"label": "Narrow aisle"}, {"label": "Wide aisle"}]}],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    page1 = f"page-{dec1}"
+    daemon.submit(
+        "page",
+        dec1,
+        {
+            "page": page1,
+            "title": "Choose pallet storage layout?",
+            "summary": "Baseline aisle summary v1",
+            "blocks": [
+                {"kind": "text", "text": "Outdated aisle note v1 before dock audit."},
+                {"kind": "table", "columns": ["Metric", "Value"], "rows": [["Pallet bays", "120 bays"]]},
+            ],
+        },
+    )
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep weekend cold dock?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep dock"}, {"label": "Close dock"}]}],
+            }
+        },
+    )
+    dec2 = f"dec-{daemon.state.seq}"
+    page2 = f"page-{dec2}"
+    daemon.submit(
+        "page",
+        dec2,
+        {
+            "page": page2,
+            "title": "Keep weekend cold dock?",
+            "summary": "Cold dock summary v1",
+            "blocks": [
+                {"kind": "text", "text": "Outdated cold dock note v1."},
+                {"kind": "table", "columns": ["Shift", "Hours"], "rows": [["Saturday", "6 h"]]},
+            ],
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_act = channel.act
+    acts: list[tuple[str, str]] = []
+    page_modes: dict[str, str] = {}
+    read_started = asyncio.Event()
+    release_read = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def wrapped_act(body: Any, allowed: bool) -> tuple[int, bytes]:
+        acts.append((str(body.get("action", "")), str(body.get("value", ""))))
+        return await orig_act(body, allowed)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        head = raw.decode("latin-1").split("\r\n")
+        method, target, _ = head[0].split(" ", 2)
+        path, _, _ = target.partition("?")
+        if method == "GET" and path in page_modes:
+            mode = page_modes[path]
+            if mode == "500":
+                writer.write(web.response(500, b"error", "text/plain"))
+                await writer.drain()
+                writer.close()
+                return
+            if mode == "drop":
+                writer.close()
+                return
+            if mode == "hold":
+                read_started.set()
+                eof = asyncio.create_task(reader.read(1))
+                rel = asyncio.create_task(release_read.wait())
+                done_wait = asyncio.create_task(finish.wait())
+                try:
+                    done, _ = await asyncio.wait({eof, rel, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+                    if eof in done or done_wait in done:
+                        writer.close()
+                        return
+                finally:
+                    for task in (eof, rel, done_wait):
+                        task.cancel()
+                    if eof.done() and not eof.cancelled():
+                        eof.exception()
+            out = web.item_row(daemon.state, path.removeprefix("/api/item/"), daemon.now(), daemon.log)
+            body = json.dumps(out, default=sorted).encode() if out else b""
+            writer.write(web.response(200 if out else 404, body))
+            await writer.drain()
+            writer.close()
+            return
+        replay = asyncio.StreamReader()
+        replay.feed_data(raw)
+
+        async def pump() -> None:
+            try:
+                while chunk := await reader.read(65536):
+                    replay.feed_data(chunk)
+            except ConnectionError:
+                pass
+            finally:
+                replay.feed_eof()
+
+        pumper = asyncio.create_task(pump())
+        try:
+            await channel.handle(replay, writer, True)
+        finally:
+            pumper.cancel()
+            await asyncio.gather(pumper, return_exceptions=True)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = """window.__es = { closes: 0, messages: 0 };
+      const NativeEventSource = window.EventSource;
+      window.EventSource = class extends NativeEventSource {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener('message', () => { window.__es.messages += 1; });
+        }
+        close() {
+          window.__es.closes += 1;
+          return super.close();
+        }
+      };"""
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    result: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, *_: object) -> tuple[str, bytes]:
+        async def wait_js(session: str, expr: str, label: str, timeout: float = 6.0) -> Any:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    if val := await devtools.evaluate(expr, session):
+                        return val
+                except picture.PictureError:
+                    pass
+                await asyncio.sleep(0.03)
+            raise AssertionError(f"timeout:{label}")
+
+        async def open_tab(width: int, height: int, mobile: bool) -> tuple[str, str]:
+            target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile},
+                session,
+            )
+            await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session)
+            return target, session
+
+        def snap_js(dec_id: str, page_id: str) -> str:
+            return f"""(() => ({{
+              detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),
+              hasCcPage: Boolean(document.querySelector('#ds-cc-page')),
+              status: document.querySelector('[data-evidence-status]')?.dataset.evidenceStatus ?? null,
+              retryPresent: Boolean(document.querySelector('[data-retry-evidence="{page_id}"]')),
+              retryDisabled: document.querySelector('[data-retry-evidence="{page_id}"]')?.disabled ?? null,
+              pickDisabled: document.querySelector('[data-answer="{dec_id}"]')?.disabled ?? null,
+              bodyText: document.querySelector('.ds-detail-body')?.textContent?.trim() ?? '',
+              shadowText: document.querySelector('#ds-cc-page')?.shadowRoot?.textContent?.trim() ?? '',
+            }}))()"""
+
+        away_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        tab_target, tab = await open_tab(1280, 720, False)
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}"}, session=tab
+        )
+        await devtools.loaded(nav["loaderId"])
+        await wait_js(
+            tab,
+            f"Boolean(document.querySelector('[data-answer=\"{dec1}\"]:not([disabled])'))"
+            " && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            "dec1-ready",
+        )
+        await devtools.evaluate("document.querySelector('.ds-detail-fold > summary')?.click(); true", tab)
+        await wait_js(
+            tab,
+            "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('120 bays')",
+            "dec1-v1-loaded",
+        )
+
+        # 1. Delayed full-evidence read replaces outdated rows with loading, then renders fresh rows.
+        closes_before = await devtools.evaluate("window.__es.closes", tab)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", "delay-hide")
+        daemon.submit(
+            "page",
+            dec1,
+            {
+                "page": page1,
+                "title": "Choose pallet storage layout?",
+                "summary": "Updated aisle summary v2",
+                "blocks": [
+                    {"kind": "text", "text": "Fresh aisle note v2 after dock audit."},
+                    {"kind": "table", "columns": ["Metric", "Value"], "rows": [["Pallet bays", "185 bays"]]},
+                ],
+            },
+        )
+        read_started.clear()
+        release_read.clear()
+        page_modes[f"/api/item/{page1}"] = "hold"
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        await asyncio.wait_for(read_started.wait(), timeout=6.0)
+        await wait_js(
+            tab,
+            "!document.hidden && !document.querySelector('#main')?.inert"
+            " && document.querySelector('[data-evidence-status]')?.dataset.evidenceStatus === 'loading'",
+            "delay-loading",
+        )
+        await devtools.evaluate(raf2, tab)
+        result["delayedDuringHold"] = await devtools.evaluate(snap_js(dec1, page1), tab)
+
+        page_modes[f"/api/item/{page1}"] = "ok"
+        release_read.set()
+        await wait_js(
+            tab,
+            "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('185 bays')",
+            "delay-loaded",
+        )
+        await devtools.evaluate(raf2, tab)
+        result["delayedAfterLoad"] = await devtools.evaluate(snap_js(dec1, page1), tab)
+
+        # 2. HTTP 500 shows Retry without another tab switch and recovers on click.
+        closes_before = await devtools.evaluate("window.__es.closes", tab)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", "err500-hide")
+        daemon.submit(
+            "page",
+            dec1,
+            {
+                "page": page1,
+                "title": "Choose pallet storage layout?",
+                "summary": "Updated aisle summary v3",
+                "blocks": [
+                    {"kind": "text", "text": "Fresh aisle note v3 after rack check."},
+                    {"kind": "table", "columns": ["Metric", "Value"], "rows": [["Pallet bays", "210 bays"]]},
+                ],
+            },
+        )
+        page_modes[f"/api/item/{page1}"] = "500"
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        await wait_js(
+            tab,
+            "!document.hidden && !document.querySelector('#main')?.inert"
+            f" && Boolean(document.querySelector('[data-retry-evidence=\"{page1}\"]:not([disabled])'))",
+            "err500-retry-ready",
+        )
+        await devtools.evaluate(raf2, tab)
+        result["after500"] = await devtools.evaluate(snap_js(dec1, page1), tab)
+
+        page_modes[f"/api/item/{page1}"] = "ok"
+        await devtools.evaluate(f"document.querySelector('[data-retry-evidence=\"{page1}\"]')?.click(); true", tab)
+        await wait_js(
+            tab,
+            "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('210 bays')",
+            "err500-recovered",
+        )
+        await devtools.evaluate(raf2, tab)
+        result["recovered500"] = await devtools.evaluate(snap_js(dec1, page1), tab)
+
+        # 3. Dropped connection clears stale rows, offers Retry without another tab switch, and recovers on click.
+        closes_before = await devtools.evaluate("window.__es.closes", tab)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", "drop-hide")
+        daemon.submit(
+            "page",
+            dec1,
+            {
+                "page": page1,
+                "title": "Choose pallet storage layout?",
+                "summary": "Updated aisle summary v4",
+                "blocks": [
+                    {"kind": "text", "text": "Fresh aisle note v4 after safety review."},
+                    {"kind": "table", "columns": ["Metric", "Value"], "rows": [["Pallet bays", "240 bays"]]},
+                ],
+            },
+        )
+        page_modes[f"/api/item/{page1}"] = "drop"
+        await devtools.call("Target.activateTarget", {"targetId": tab_target})
+        await wait_js(
+            tab,
+            "!document.hidden && !document.querySelector('#main')?.inert"
+            f" && Boolean(document.querySelector('[data-retry-evidence=\"{page1}\"]:not([disabled])'))",
+            "drop-retry-ready",
+        )
+        await devtools.evaluate(raf2, tab)
+        result["afterDrop"] = await devtools.evaluate(snap_js(dec1, page1), tab)
+
+        page_modes[f"/api/item/{page1}"] = "ok"
+        await devtools.evaluate(f"document.querySelector('[data-retry-evidence=\"{page1}\"]')?.click(); true", tab)
+        await wait_js(
+            tab,
+            "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('240 bays')",
+            "drop-recovered",
+        )
+        await devtools.evaluate(raf2, tab)
+        result["recoveredDrop"] = await devtools.evaluate(snap_js(dec1, page1), tab)
+
+        # 4. At 390, Pick works immediately on fresh metadata while full evidence read is still held.
+        phone_target, phone = await open_tab(390, 844, True)
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive&clearCache=1#/queue/{dec2}?drive={d1}"}, session=phone
+        )
+        await devtools.loaded(nav["loaderId"])
+        await wait_js(
+            phone,
+            f'Boolean(document.querySelector(\'[data-answer="{dec2}"][data-value="Keep dock"]:not([disabled])\'))'
+            " && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            "phone-dec2-ready",
+        )
+        await devtools.evaluate("document.querySelector('.ds-detail-fold > summary')?.click(); true", phone)
+        await wait_js(
+            phone,
+            "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('6 h')",
+            "phone-v1-loaded",
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", phone)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(phone, f"document.hidden === true && window.__es.closes > {closes_before}", "phone-hide")
+        daemon.submit(
+            "page",
+            dec2,
+            {
+                "page": page2,
+                "title": "Keep weekend cold dock?",
+                "summary": "Cold dock summary v2",
+                "blocks": [
+                    {"kind": "text", "text": "Fresh cold dock note v2."},
+                    {"kind": "table", "columns": ["Shift", "Hours"], "rows": [["Saturday", "9 h"]]},
+                ],
+            },
+        )
+        read_started.clear()
+        release_read.clear()
+        page_modes[f"/api/item/{page2}"] = "hold"
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await asyncio.wait_for(read_started.wait(), timeout=6.0)
+        await wait_js(
+            phone,
+            "!document.hidden && !document.querySelector('#main')?.inert"
+            " && document.querySelector('[data-evidence-status]')?.dataset.evidenceStatus === 'loading'"
+            f' && Boolean(document.querySelector(\'[data-answer="{dec2}"]'
+            '[data-value="Keep dock"]:not([disabled])\'))',
+            "phone-held-ready-for-pick",
+        )
+        await devtools.evaluate(raf2, phone)
+        result["phoneBeforePick"] = await devtools.evaluate(snap_js(dec2, page2), phone)
+
+        await devtools.evaluate(
+            f'document.querySelector(\'[data-answer="{dec2}"][data-value="Keep dock"]\')?.click(); true', phone
+        )
+        await wait_js(
+            phone,
+            f"(document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent ?? '').includes('Keep dock')"
+            f" && /(Saved|Recorded)/.test(document.querySelector('[data-key=\"receipt-{dec2}\"]')?.textContent ?? '')",
+            "phone-immediate-pick-saved",
+        )
+        await devtools.evaluate(raf2, phone)
+        result["phonePickWhileHeld"] = {
+            "hasCcPage": await devtools.evaluate("Boolean(document.querySelector('#ds-cc-page'))", phone),
+            "acts": list(acts),
+            "answer": daemon.state[dec2].answer,
+            "open": daemon.state[dec2].open,
+        }
+
+        page_modes[f"/api/item/{page2}"] = "ok"
+        release_read.set()
+        await wait_js(
+            phone,
+            "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('9 h')",
+            "phone-evidence-loaded",
+        )
+        await devtools.evaluate(raf2, phone)
+        result["phoneAfterRelease"] = await devtools.evaluate(snap_js(dec2, page2), phone)
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}",
+            tmp_path / "evidence-return-refresh",
+            size=(1280, 720),
+        )
+    finally:
+        finish.set()
+        release_read.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    held = result["delayedDuringHold"]
+    assert held["detailOpen"] is True and held["hasCcPage"] is False and held["status"] == "loading"
+    assert held["pickDisabled"] is False
+    assert "Updated aisle summary v2" in held["bodyText"] and "Loading updated evidence" in held["bodyText"]
+    assert "Outdated aisle note v1" not in held["bodyText"] and "120 bays" not in held["bodyText"]
+
+    loaded = result["delayedAfterLoad"]
+    assert loaded["detailOpen"] is True and loaded["hasCcPage"] is True and loaded["status"] is None
+    assert "Updated aisle summary v2" in loaded["shadowText"] and "Fresh aisle note v2" in loaded["shadowText"]
+    assert "185 bays" in loaded["shadowText"] and "120 bays" not in loaded["shadowText"]
+
+    err500 = result["after500"]
+    assert err500["detailOpen"] is True and err500["hasCcPage"] is False and err500["status"] == "error"
+    assert err500["retryPresent"] is True and err500["retryDisabled"] is False and err500["pickDisabled"] is False
+    assert "Updated aisle summary v3" in err500["bodyText"] and "Could not load full evidence" in err500["bodyText"]
+    assert "Fresh aisle note v2" not in err500["bodyText"] and "185 bays" not in err500["bodyText"]
+
+    rec500 = result["recovered500"]
+    assert rec500["detailOpen"] is True and rec500["hasCcPage"] is True and rec500["retryPresent"] is False
+    assert "Updated aisle summary v3" in rec500["shadowText"] and "Fresh aisle note v3" in rec500["shadowText"]
+    assert "210 bays" in rec500["shadowText"] and "185 bays" not in rec500["shadowText"]
+
+    dropped = result["afterDrop"]
+    assert dropped["detailOpen"] is True and dropped["hasCcPage"] is False and dropped["status"] == "error"
+    assert dropped["retryPresent"] is True and dropped["retryDisabled"] is False and dropped["pickDisabled"] is False
+    assert "Updated aisle summary v4" in dropped["bodyText"] and "Could not load full evidence" in dropped["bodyText"]
+    assert "Fresh aisle note v3" not in dropped["bodyText"] and "210 bays" not in dropped["bodyText"]
+
+    recdrop = result["recoveredDrop"]
+    assert recdrop["detailOpen"] is True and recdrop["hasCcPage"] is True and recdrop["retryPresent"] is False
+    assert "Updated aisle summary v4" in recdrop["shadowText"] and "Fresh aisle note v4" in recdrop["shadowText"]
+    assert "240 bays" in recdrop["shadowText"] and "210 bays" not in recdrop["shadowText"]
+
+    pb = result["phoneBeforePick"]
+    assert pb["detailOpen"] is True and pb["hasCcPage"] is False and pb["status"] == "loading"
+    assert pb["pickDisabled"] is False
+    assert "Cold dock summary v2" in pb["bodyText"] and "Loading updated evidence" in pb["bodyText"]
+    assert "Outdated cold dock note v1." not in pb["bodyText"] and "6 h" not in pb["bodyText"]
+
+    assert result["phonePickWhileHeld"] == {
+        "hasCcPage": False,
+        "acts": [(f"answer:{dec2}", "Keep dock")],
+        "answer": "Keep dock",
+        "open": False,
+    }
+    pr = result["phoneAfterRelease"]
+    assert pr["detailOpen"] is True and pr["hasCcPage"] is True and pr["status"] is None
+    assert "Cold dock summary v2" in pr["shadowText"] and "Fresh cold dock note v2." in pr["shadowText"]
+    assert "9 h" in pr["shadowText"] and "6 h" not in pr["shadowText"]
+    assert acts == [(f"answer:{dec2}", "Keep dock")]

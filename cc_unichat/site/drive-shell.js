@@ -248,6 +248,7 @@ const fetchedItems = new Map();
 const itemFetchSeq = new Map();
 const itemFetchControllers = new Map();
 const stalePages = new Set();
+const returnRefreshPages = new Set();
 const resolvedCitations = new Map();
 const resolvedLaneAliases = new Map();
 const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
@@ -1514,9 +1515,18 @@ function renderEvidenceBody(meta, decPage, pageId) {
   const pageTexts = new Set(detailBlocks.filter((b) => b.kind === 'text').map((b) => String(b.text ?? '').trim()).filter(Boolean));
   if (summary) pageTexts.add(summary);
   const extraHtml = renderFallbackBlocks(meta.extraBlocks.filter((b) => !(b.kind === 'text' && pageTexts.has(String(b.text ?? '').trim()))));
-  const pageHtml = decPage?.rows
-    ? (summary || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
-    : `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${renderFallbackBlocks(detailBlocks)}`;
+  let pageHtml;
+  if (decPage?.rows) {
+    pageHtml = summary || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '';
+  } else if (decPage && returnRefreshPages.has(pageId)) {
+    const failed = fetchedItems.get(pageId) === false;
+    const statusHtml = failed
+      ? `<div class="ds-evidence-status" data-key="evidence-error-${esc(pageId)}" data-evidence-status="error" role="status" aria-live="polite"><p class="ds-loading-note">Could not load full evidence.</p><div class="ds-loading-actions"><button type="button" class="ds-secondary-btn" data-key="retry-evidence-${esc(pageId)}" data-retry-evidence="${esc(pageId)}">Retry</button></div></div>`
+      : `<div class="ds-evidence-status" data-key="evidence-loading-${esc(pageId)}" data-evidence-status="loading" role="status" aria-live="polite"><p class="ds-loading-note">Loading updated evidence…</p><div class="ds-skeleton-group" aria-hidden="true"><div class="ds-skeleton" style="width:72%"></div><div class="ds-skeleton" style="width:90%"></div></div></div>`;
+    pageHtml = `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${statusHtml}`;
+  } else {
+    pageHtml = `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${renderFallbackBlocks(detailBlocks)}`;
+  }
   return `${extraHtml}${pageHtml}`;
 }
 
@@ -1606,6 +1616,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
   const pageId = `page-${item.id}`;
   const decPage = pageOf(pageId);
+  if (decPage?.rows) returnRefreshPages.delete(pageId);
   if (!controlsLocked() && decPage && !view?.pages?.[pageId]?.rows) {
     if (stalePages.has(pageId)) {
       stalePages.delete(pageId);
@@ -2185,7 +2196,7 @@ async function fetchItem(id, force = false) {
       return null;
     }
     if (!row) {
-      const resolved = await resolveUnknownItem(id);
+      const resolved = res.status === 404 && !view?.pages?.[id] ? await resolveUnknownItem(id) : null;
       if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
       if (resolved) {
         fetchedItems.delete(id);
@@ -2208,6 +2219,7 @@ async function fetchItem(id, force = false) {
     if (switchSeq === seqAtStart && itemFetchSeq.get(id) === myFetch) {
       if (!fetchedItems.get(id)) fetchedItems.set(id, false);
       itemFetchSeq.delete(id);
+      if (view && !reloading && id.startsWith('page-') && fetchedItems.get(id) === false) render();
       restorePreviewScroll();
     }
     return null;
@@ -2447,21 +2459,46 @@ const BOUND_ROW_KEYS = ['tasks', 'runs', 'changes', 'decisions', 'asks', 'citati
 const hasBoundRows = (page) => Boolean(
   page?.rows && (page.blocks ?? []).some((b) => b.kind !== 'cards' && Object.hasOwn(page.rows, b.id))
 );
+const pageMetaKey = (p) => (
+  p ? JSON.stringify([p.edit ?? null, p.summary ?? '', p.title ?? '', Boolean(p.has_blocks), p.glance ?? null]) : ''
+);
 
-function markStalePages(patch, isSnapshot) {
+function markStalePages(patch, isSnapshot, prevView = null) {
   for (const [pid, val] of Object.entries(patch?.pages ?? {})) {
+    const item = fetchedItems.get(pid);
     if (val === null || val?.rows) {
       fetchedItems.delete(pid);
       stalePages.delete(pid);
-    } else if (fetchedItems.get(pid) === false) {
+      returnRefreshPages.delete(pid);
+    } else if (
+      isSnapshot
+      && item
+      && item.kind === 'page'
+      && (pageMetaKey(prevView?.pages?.[pid]) !== pageMetaKey(val) || hasBoundRows(item))
+    ) {
+      fetchedItems.delete(pid);
+      stalePages.delete(pid);
+      returnRefreshPages.add(pid);
+    } else if (item === false) {
       fetchedItems.delete(pid);
     } else if (fetchedItems.has(pid)) {
       stalePages.add(pid);
     }
   }
+  if (isSnapshot) {
+    for (const pid of [...returnRefreshPages]) {
+      if (!view?.pages?.[pid] || view.pages[pid].rows) returnRefreshPages.delete(pid);
+    }
+  }
   if (!isSnapshot && !BOUND_ROW_KEYS.some((k) => k in (patch ?? {}))) return;
-  for (const [pid, item] of fetchedItems) {
+  for (const [pid, item] of [...fetchedItems]) {
     if (!pid.startsWith('page-') || view?.pages?.[pid]?.rows) continue;
+    if (isSnapshot && !view?.pages?.[pid]) {
+      fetchedItems.delete(pid);
+      stalePages.delete(pid);
+      returnRefreshPages.delete(pid);
+      continue;
+    }
     if (item === null || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) stalePages.add(pid);
   }
 }
@@ -2555,7 +2592,7 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
       answeredSlots.delete(id);
     }
   }
-  markStalePages(message.view, isSnapshot);
+  markStalePages(message.view, isSnapshot, prevView);
   if (maybeReload()) return;
   render();
   for (const id of toRecheck) recheckDecision(id);
@@ -2583,6 +2620,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
     }
   } else {
     fetchedItems.clear();
+    returnRefreshPages.clear();
     resolvedLaneAliases.clear();
   }
   itemFetchSeq.clear();
@@ -3174,6 +3212,18 @@ document.addEventListener('click', (event) => {
   const recheckBtn = event.target.closest('[data-recheck]');
   if (recheckBtn) {
     recheckDecision(recheckBtn.dataset.recheck);
+    return;
+  }
+
+  const retryEvidence = event.target.closest('[data-retry-evidence]');
+  if (retryEvidence) {
+    const pid = retryEvidence.dataset.retryEvidence;
+    if (pid) {
+      stalePages.delete(pid);
+      fetchedItems.delete(pid);
+      fetchItem(pid, true);
+      render();
+    }
     return;
   }
 
