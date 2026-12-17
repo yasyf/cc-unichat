@@ -11307,14 +11307,19 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
     task_b = next(t.id for t in daemon.state.of(Task) if t.ask == d_b)
     doc_a = {
         "title": "Keep weekly archive?",
-        "blocks": [
-            {"kind": "text", "text": "Decide archive retention."},
-            {"kind": "text", "text": f"See {{{task_b}|Ledger task}}"},
-            {"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]},
-        ],
+        "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}],
     }
     daemon.submit("decide", d_a, {"doc": doc_a})
     dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Keep weekly archive?",
+            "blocks": [{"kind": "text", "text": f"Evidence: {{{task_b}|Ledger task}}"}],
+        },
+    )
     doc_b = {
         "title": "Prune cold snapshots?",
         "blocks": [{"kind": "options", "options": [{"label": "Prune"}, {"label": "Retain"}]}],
@@ -11382,10 +11387,15 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
             " document.querySelector('.ds-detail-fold > summary').click(); return true; })()",
             session,
         )
-        await poll("Boolean(document.querySelector('a.ds-evidence-link'))", "evidence-link")
-        await devtools.evaluate("document.querySelector('a.ds-evidence-link').click(); true", session)
+        cc_link = (
+            "document.querySelector('#ds-cc-page')?.shadowRoot"
+            f"?.querySelector('button.cc-link[data-cc-open=\"#/item/{task_b}\"]')"
+        )
+        await poll(f"Boolean({cc_link})", "evidence-link")
+        await devtools.evaluate(f"{cc_link}.click(); true", session)
         await poll(
-            f"location.search === '' && Boolean(document.querySelector('article.item-page[data-key=\"item-{task_b}\"]'))",
+            "location.search === ''"
+            f" && Boolean(document.querySelector('article.item-page[data-key=\"item-{task_b}\"]'))",
             "classic-loaded",
         )
         await devtools.evaluate("history.back(); true", session)
