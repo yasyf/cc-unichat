@@ -254,7 +254,7 @@ def configured(state: State, event: Event) -> Result:
     lane = replace(
         old,
         model=data.get("model") or old.model,
-        driver=(pi.DRIVER if pi.is_pi_model(m) else "") if (m := data.get("model")) else old.driver,
+        driver=(pi.DRIVER if pi.is_pi_model(m) else None) if (m := data.get("model")) else old.driver,
         context=new_ctx or old.context,
         indexed=old.indexed if same_ctx else None,
         channel=data.get("channel") or old.channel,
