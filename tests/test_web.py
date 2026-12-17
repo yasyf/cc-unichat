@@ -20625,6 +20625,7 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
         "windowsVirtualKeyCode": 13,
         "nativeVirtualKeyCode": 13,
     }
+    esc_key = {"key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27}
 
     async def drive_supporting_order(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
         nonlocal held_lane
@@ -20634,7 +20635,7 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             for kind in ("keyDown", "keyUp"):
                 await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
 
-        async def click_shadow_link(route: str, label: str) -> None:
+        async def shadow_link_point(route: str, label: str) -> tuple[float, float]:
             expr = f"""(async () => {{
               const deepAt = (x, y) => {{
                 let hit = document.elementFromPoint(x, y);
@@ -20664,10 +20665,14 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
               return pt;
             }})()"""
             x, y = await _cdp_poll(devtools, session, expr, f"shadow-hit:{label}")
-            await _cdp_click(devtools, session, float(x), float(y))
+            return float(x), float(y)
+
+        async def click_shadow_link(route: str, label: str) -> None:
+            x, y = await shadow_link_point(route, label)
+            await _cdp_click(devtools, session, x, y)
 
         async def run_case(
-            width: int, height: int, mobile: bool, with_draft: bool, mode: str, tag: str
+            width: int, height: int, mobile: bool, with_draft: bool, mode: str, dismiss: bool, tag: str
         ) -> dict[str, Any]:
             nonlocal tab, session, held_lane
             if tab:
@@ -20697,6 +20702,7 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             await devtools.evaluate(
                 f"""(() => {{
                   window.__citeTrusted = [];
+                  window.__citeInspect = [];
                   window.addEventListener('click', (e) => {{
                     if (!e.isTrusted) return;
                     const hit = e.composedPath?.().find((n) => n instanceof Element && n.matches?.('[data-cc-open]'));
@@ -20704,6 +20710,15 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                       window.__citeTrusted.push({{ open: hit.dataset.ccOpen, mode: e.detail > 0 ? 'pointer' : 'key' }});
                     }}
                   }}, true);
+                  for (const kind of ['pointerover', 'focusin']) {{
+                    window.addEventListener(kind, (e) => {{
+                      if (!e.isTrusted) return;
+                      const hit = e.composedPath?.().find(
+                        (n) => n instanceof Element && n.matches?.('.cc-cite-link[data-cc-open]'),
+                      );
+                      if (hit) window.__citeInspect.push({{ open: hit.dataset.ccOpen, kind }});
+                    }}, true);
+                  }}
                   const fold = document.querySelector('.ds-detail-fold');
                   if (fold && !fold.open) fold.querySelector('summary')?.click();
                   if ({json.dumps(with_draft)}) {{
@@ -20747,7 +20762,7 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             probe_closed.clear()
             release_probe.clear()
 
-            if mode == "pointer":
+            if mode in ("pointer", "hover"):
                 await click_shadow_link(lane_route, f"lane:{tag}")
             else:
                 await devtools.evaluate(
@@ -20765,6 +20780,16 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
 
             if mode == "pointer":
                 await click_shadow_link(cite_route, f"cite:{tag}")
+                cite_check = (
+                    f"window.__citeTrusted.some((e) => e.open === {json.dumps(cite_route)} && e.mode === 'pointer')"
+                )
+            elif mode == "hover":
+                x, y = await shadow_link_point(cite_route, f"cite:{tag}")
+                await devtools.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, session)
+                cite_check = (
+                    "window.__citeInspect.some("
+                    f"(e) => e.open === {json.dumps(cite_route)} && e.kind === 'pointerover')"
+                )
             else:
                 await press(tab_key)
                 active_expr = (
@@ -20772,20 +20797,37 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                     f" === {json.dumps(cite_route)}"
                 )
                 await _cdp_poll(devtools, session, active_expr, f"tab-cite:{tag}")
-                await press(enter_key)
+                if mode == "key":
+                    await press(enter_key)
+                    cite_check = (
+                        f"window.__citeTrusted.some((e) => e.open === {json.dumps(cite_route)} && e.mode === 'key')"
+                    )
+                else:
+                    cite_check = (
+                        f"window.__citeInspect.some((e) => e.open === {json.dumps(cite_route)} && e.kind === 'focusin')"
+                    )
 
             await _cdp_poll(
                 devtools,
                 session,
                 f"""(() => (
-                  window.__citeTrusted.some(
-                    (e) => e.open === {json.dumps(cite_route)} && e.mode === {json.dumps(mode)}
-                  )
+                  {cite_check}
                   && (document.querySelector('#cite-popover:not([hidden])')?.textContent ?? '')
                     .includes('Keep monthly ledger snapshots bounded')
                 ))()""",
                 f"cite-open:{tag}",
             )
+            if dismiss:
+                if mode == "hover":
+                    await devtools.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 4, "y": 4}, session)
+                else:
+                    await press(esc_key)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    "(() => !document.querySelector('#cite-popover:not([hidden])'))()",
+                    f"cite-closed:{tag}",
+                )
             await devtools.evaluate(raf2, session)
 
             release_probe.set()
@@ -20810,12 +20852,19 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             )
 
         cases = (
-            ("desktop_no_draft_pointer", 1280, 720, False, False, "pointer"),
-            ("desktop_draft_key", 1280, 720, False, True, "key"),
-            ("phone_no_draft_key", 390, 844, True, False, "key"),
-            ("phone_draft_pointer", 390, 844, True, True, "pointer"),
+            ("desktop_no_draft_pointer", 1280, 720, False, False, "pointer", False),
+            ("desktop_draft_key", 1280, 720, False, True, "key", False),
+            ("phone_no_draft_key", 390, 844, True, False, "key", False),
+            ("phone_draft_pointer", 390, 844, True, True, "pointer", False),
+            ("desktop_no_draft_hover", 1280, 720, False, False, "hover", False),
+            ("desktop_draft_hover_dismiss", 1280, 720, False, True, "hover", True),
+            ("phone_no_draft_tab", 390, 844, True, False, "tab", False),
+            ("desktop_draft_tab_dismiss", 1280, 720, False, True, "tab", True),
         )
-        out = {name: await run_case(w, h, mob, draft, mode, name) for name, w, h, mob, draft, mode in cases}
+        out = {
+            name: await run_case(w, h, mob, draft, mode, dismiss, name)
+            for name, w, h, mob, draft, mode, dismiss in cases
+        }
         return json.dumps(out), b""
 
     try:
@@ -20840,20 +20889,26 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
         daemon.log.db.close()
 
     got = json.loads(probe)
-    for name, with_draft, mode in (
-        ("desktop_no_draft_pointer", False, "pointer"),
-        ("desktop_draft_key", True, "key"),
-        ("phone_no_draft_key", False, "key"),
-        ("phone_draft_pointer", True, "pointer"),
+    for name, with_draft, mode, dismiss in (
+        ("desktop_no_draft_pointer", False, "pointer", False),
+        ("desktop_draft_key", True, "key", False),
+        ("phone_no_draft_key", False, "key", False),
+        ("phone_draft_pointer", True, "pointer", False),
+        ("desktop_no_draft_hover", False, "hover", False),
+        ("desktop_draft_hover_dismiss", True, "hover", True),
+        ("phone_no_draft_tab", False, "tab", False),
+        ("desktop_draft_tab_dismiss", True, "tab", True),
     ):
         res = got[name]
         assert "shell=drive" in res["search"] and res["shell"] == "drive", (name, res)
         assert res["hashPath"] == f"#/queue/{dec_a}", (name, res)
-        assert res["popoverOpen"] is True, (name, res)
-        assert "Keep monthly ledger snapshots bounded before rotation." in res["popoverText"], (name, res)
+        assert res["popoverOpen"] is (not dismiss), (name, res)
+        if not dismiss:
+            assert "Keep monthly ledger snapshots bounded before rotation." in res["popoverText"], (name, res)
         assert res["hasNotice"] is False, (name, res)
         assert res["draft"] == ("Check monthly ledger retention" if with_draft else None), (name, res)
-        assert res["trusted"] == [
-            {"open": lane_route, "mode": mode},
-            {"open": cite_route, "mode": mode},
-        ], (name, res)
+        if mode in ("pointer", "key"):
+            expected_trusted = [{"open": lane_route, "mode": mode}, {"open": cite_route, "mode": mode}]
+        else:
+            expected_trusted = [{"open": lane_route, "mode": "pointer" if mode == "hover" else "key"}]
+        assert res["trusted"] == expected_trusted, (name, res)
