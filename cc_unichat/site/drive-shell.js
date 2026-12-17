@@ -10,7 +10,6 @@ const MD_LINK = /(!?)\[([^\][]+)\]\(([^)\r\n]*)\)/g;
 const INLINE_TOKEN = /\{([^{}|\s]+)\|([^{}]+)\}|(!?)\[([^\][]+)\]\(([^)\r\n]*)\)/g;
 const CODE_SPAN = /`([^`]+)`/g;
 const HEADING_RE = /^\s*(#{1,6})\s+\S/;
-const BARE_VALUE = /^(?:[<>]=?|[+\-~≤≥≈])?\s*[$€£¥]?\d(?:[.,:]\d|[\d/\-–—×x%+]|\s+(?=[\d/\-–—×x]))*(?:\s*[A-Za-z°µμ%]+(?:\/[A-Za-z]+)*)?$/;
 
 function maskCode(text, code = []) {
   return String(text ?? '').replace(CODE_SPAN, (_, inner) => {
@@ -75,30 +74,60 @@ function lineIdentity(line) {
   return plainInline(marked, code).replace(/\u0000(\d+)\u0000/g, (_, n) => refs[Number(n)] ?? '');
 }
 
-const headingPath = (stack) => stack.map((h) => h.key).join('\u0004');
+function makeHeadingIntern() {
+  const ids = new Map();
+  return (parentId, level, key) => {
+    const raw = `${parentId}\u0004${level}\u0004${key}`;
+    let id = ids.get(raw);
+    if (id == null) {
+      id = ids.size + 1;
+      ids.set(raw, id);
+    }
+    return id;
+  };
+}
 
-function annotateLines(text, startStack = [], startProse = '') {
+function describeBlock(text, startStack = [], intern = null) {
+  const lines = textLines(text);
+  if (!lines.length) return null;
   let stack = startStack;
-  let prose = startProse;
-  const entries = [];
-  for (const line of textLines(text)) {
+  let entryHeading = stack.length ? stack[stack.length - 1].id : 0;
+  const parts = [];
+  const levels = [];
+  let firstLevel = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     const key = lineIdentity(line);
     const m = line.match(HEADING_RE);
     const level = m ? m[1].length : 0;
-    const isHeading = level > 0;
-    if (isHeading) {
-      stack = [...stack.filter((h) => h.level < level), { level, key }];
-      prose = '';
+    if (level > 0) {
+      stack = stack.filter((h) => h.level < level);
+      const parentId = stack.length ? stack[stack.length - 1].id : 0;
+      if (i === 0) {
+        entryHeading = parentId;
+        firstLevel = level;
+      }
+      const id = intern ? intern(parentId, level, key) : 0;
+      stack = [...stack, { level, id }];
+      levels.push(level);
+      parts.push(`h${level}\u0002${key}`);
+    } else {
+      parts.push(`l\u0002${key}`);
     }
-    const heading = headingPath(stack);
-    const bare = !isHeading && BARE_VALUE.test(key);
-    const ctx = bare
-      ? `${heading}\u0003v\u0003${prose}\u0003${key}`
-      : `${heading}\u0003${isHeading ? 'h' : 'l'}\u0003${key}`;
-    if (!isHeading && !bare) prose = key;
-    entries.push({ line, key, heading, level, isHeading, ctx });
   }
-  return { entries, stack, prose };
+  const contentKey = parts.join('\n');
+  return {
+    lines,
+    stack,
+    entryHeading,
+    endHeading: stack.length ? stack[stack.length - 1].id : 0,
+    contentKey,
+    blockKey: `${entryHeading}\u0003${contentKey}`,
+    isHeading: lines.length === 1 && firstLevel > 0,
+    startsHeading: firstLevel > 0,
+    level: lines.length === 1 ? firstLevel : 0,
+    levels,
+  };
 }
 
 const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;
@@ -455,9 +484,10 @@ function extractOptionMeta(decision, options) {
   const optBlock = blocks.find((b) => b.kind === 'options');
   const recommended = optBlock?.recommended ?? null;
   const reason = optBlock?.reason ?? '';
+  const intern = makeHeadingIntern();
   const leadBlock = blocks.find((b) => b.kind === 'text' && textLines(b.text).length) ?? null;
-  const leadAnnotated = leadBlock ? annotateLines(leadBlock.text) : { entries: [], stack: [], prose: '' };
-  const leadText = leadAnnotated.entries[0]?.line ?? '';
+  const leadInfo = leadBlock ? describeBlock(leadBlock.text, [], intern) : null;
+  const leadText = leadInfo?.lines[0] ?? '';
   const byLabel = new Map();
   for (const o of optBlock?.options ?? []) {
     if (o && typeof o === 'object' && o.label) byLabel.set(o.label, o);
@@ -474,89 +504,43 @@ function extractOptionMeta(decision, options) {
       }
     }
   }
-  const leadKeys = new Set(leadAnnotated.entries.length ? [leadAnnotated.entries[0].ctx] : []);
   const extraBlocks = [];
-  for (let i = 1; i < leadAnnotated.entries.length; i += 1) {
-    const entry = leadAnnotated.entries[i];
-    if (leadKeys.has(entry.ctx) && (!entry.isHeading || entry.heading === leadAnnotated.entries[i - 1].heading)) continue;
-    leadKeys.add(entry.ctx);
-    extraBlocks.push({
-      kind: 'text',
-      text: entry.line,
-      fromLead: true,
-      level: entry.level,
-      isHeading: entry.isHeading,
-      startsHeading: entry.isHeading,
-      levels: entry.isHeading ? [entry.level] : [],
-      ctx: entry.ctx,
-    });
-  }
-  let seenLead = !leadBlock;
-  let headingStack = leadAnnotated.stack;
-  let prose = leadAnnotated.prose;
-  let emittedHeading = headingPath(leadAnnotated.stack);
-  let pendingHeadings = [];
-  const flushPending = (into) => {
-    for (const h of pendingHeadings) {
-      if (h.heading !== emittedHeading && !emittedHeading.startsWith(`${h.heading}\u0004`)) {
-        if (into?.length) {
-          into.push(h);
-        } else {
-          extraBlocks.push({
-            kind: 'text',
-            text: h.line,
-            level: h.level,
-            isHeading: true,
-            startsHeading: true,
-            levels: [h.level],
-            blockKey: h.ctx,
-          });
-        }
-        emittedHeading = h.heading;
-      }
-    }
-    pendingHeadings = [];
-  };
+  let headingStack = [];
+  let sawNonLeadHeading = false;
   for (const b of blocks) {
     if (b === optBlock) continue;
     if (b === leadBlock) {
-      seenLead = true;
-      prose = leadAnnotated.prose;
+      if (leadInfo.lines.length > 1) {
+        extraBlocks.push({ kind: 'text', text: leadInfo.lines.slice(1).join('\n'), leadSource: leadBlock.text });
+      }
+      headingStack = leadInfo.stack;
       continue;
     }
     if (b.kind === 'text') {
-      const annotated = annotateLines(b.text, headingStack, prose);
-      if (!annotated.entries.length) continue;
-      headingStack = annotated.stack;
-      prose = annotated.prose;
-      const kept = [];
-      for (const e of annotated.entries) {
-        if (seenLead && leadKeys.has(e.ctx)) {
-          if (e.isHeading) pendingHeadings = [...pendingHeadings.filter((h) => h.level < e.level), e];
-          continue;
-        }
-        if (e.isHeading) pendingHeadings = pendingHeadings.filter((h) => h.level < e.level);
-        if (pendingHeadings.length) flushPending(kept);
-        kept.push(e);
-        emittedHeading = e.heading;
-      }
-      if (!kept.length) continue;
-      extraBlocks.push({
-        kind: 'text',
-        text: kept.map((e) => e.line).join('\n'),
-        level: kept.length === 1 && kept[0].isHeading ? kept[0].level : 0,
-        isHeading: kept.length === 1 && kept[0].isHeading,
-        startsHeading: kept[0].isHeading,
-        levels: kept.filter((e) => e.isHeading).map((e) => e.level),
-        blockKey: kept.map((e) => e.ctx).join('\n'),
-      });
+      const info = describeBlock(b.text, headingStack, intern);
+      if (!info) continue;
+      const sameHeading = leadInfo && (
+        info.entryHeading === leadInfo.entryHeading
+        || (!sawNonLeadHeading && info.entryHeading === leadInfo.endHeading)
+      );
+      headingStack = info.stack;
+      if (sameHeading && info.contentKey === leadInfo.contentKey) continue;
+      if (info.levels.length) sawNonLeadHeading = true;
+      extraBlocks.push({ kind: 'text', text: b.text });
       continue;
     }
-    if (seenLead) prose = '';
-    if (pendingHeadings.length) flushPending(null);
     extraBlocks.push(b);
   }
-  return { recommended, reason, leadText, byLabel, tableFacts, extraBlocks };
+  return {
+    recommended,
+    reason,
+    leadText,
+    leadBlockText: leadBlock?.text ?? '',
+    leadHasTail: Boolean(leadInfo && leadInfo.lines.length > 1),
+    byLabel,
+    tableFacts,
+    extraBlocks,
+  };
 }
 
 function queueTargetId() {
@@ -1528,34 +1512,37 @@ function renderFallbackBlocks(blocks) {
 const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');
 
 function renderEvidenceBody(meta, decPage, pageId) {
-  const summaryAnnotated = annotateLines(decPage?.summary);
-  const summaryLines = summaryAnnotated.entries.map((e) => e.line);
+  const intern = makeHeadingIntern();
+  const summaryInfo = describeBlock(decPage?.summary, [], intern);
+  const summaryLines = summaryInfo?.lines ?? [];
   const detailBlocks = pageDetailBlocks(decPage);
-  const pageLineKeys = new Set(summaryAnnotated.entries.map((e) => e.ctx));
-  const pageBlockKeys = new Set(
-    summaryAnnotated.entries.length
-      ? [summaryAnnotated.entries.map((e) => e.ctx).join('\n'), ...summaryAnnotated.entries.map((e) => e.ctx)]
-      : [],
-  );
+  const pageBlockKeys = new Set(summaryInfo ? [summaryInfo.blockKey] : []);
   let pageStack = [];
-  let pageProse = summaryAnnotated.prose;
   for (const b of detailBlocks) {
+    if (b.kind !== 'text') continue;
+    const info = describeBlock(b.text, pageStack, intern);
+    if (!info) continue;
+    pageStack = info.stack;
+    pageBlockKeys.add(info.blockKey);
+  }
+  let cardStack = [];
+  if (meta.leadBlockText && !meta.leadHasTail) {
+    const leadInfo = describeBlock(meta.leadBlockText, [], intern);
+    if (leadInfo) cardStack = leadInfo.stack;
+  }
+  const items = [];
+  const keepExtra = [];
+  for (const b of meta.extraBlocks) {
     if (b.kind !== 'text') {
-      pageProse = '';
+      items.push({ block: b, info: null });
+      keepExtra.push(true);
       continue;
     }
-    const annotated = annotateLines(b.text, pageStack, pageProse);
-    pageStack = annotated.stack;
-    pageProse = annotated.prose;
-    if (!annotated.entries.length) continue;
-    pageBlockKeys.add(annotated.entries.map((e) => e.ctx).join('\n'));
-    for (const e of annotated.entries) pageLineKeys.add(e.ctx);
+    const info = describeBlock(b.leadSource ?? b.text, cardStack, intern);
+    if (info) cardStack = info.stack;
+    items.push({ block: b, info });
+    keepExtra.push(Boolean(info) && !pageBlockKeys.has(info.blockKey));
   }
-  const keepExtra = meta.extraBlocks.map((b) => {
-    if (b.kind !== 'text') return true;
-    if (b.fromLead) return !pageLineKeys.has(b.ctx);
-    return Boolean(b.blockKey) && !pageBlockKeys.has(b.blockKey);
-  });
   const active = [];
   const flushActive = () => {
     for (const h of active) {
@@ -1565,14 +1552,15 @@ function renderEvidenceBody(meta, decPage, pageId) {
       }
     }
   };
-  for (let i = 0; i < meta.extraBlocks.length; i += 1) {
-    const b = meta.extraBlocks[i];
+  for (let i = 0; i < items.length; i += 1) {
+    const { block: b, info } = items[i];
     if (b.kind !== 'text') {
       flushActive();
       continue;
     }
-    if (b.isHeading) {
-      const level = b.level;
+    if (!info) continue;
+    if (info.isHeading) {
+      const level = info.level;
       while (active.length && active[active.length - 1].level >= level) active.pop();
       if (keepExtra[i]) {
         flushActive();
@@ -1582,14 +1570,14 @@ function renderEvidenceBody(meta, decPage, pageId) {
       }
       continue;
     }
-    if (keepExtra[i] && !b.startsHeading) flushActive();
-    for (const level of b.levels ?? []) {
+    if (keepExtra[i] && !info.startsHeading) flushActive();
+    for (const level of info.levels) {
       while (active.length && active[active.length - 1].level >= level) active.pop();
       if (keepExtra[i]) flushActive();
       active.push({ level, index: -1 });
     }
   }
-  const extraHtml = renderFallbackBlocks(meta.extraBlocks.filter((_, i) => keepExtra[i]));
+  const extraHtml = renderFallbackBlocks(items.filter((_, i) => keepExtra[i]).map((x) => x.block));
   const pageHtml = decPage?.rows
     ? (summaryLines.length || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
     : `${summaryLines.map((line) => `<p><strong>${renderInline(line)}</strong></p>`).join('')}${renderFallbackBlocks(detailBlocks)}`;

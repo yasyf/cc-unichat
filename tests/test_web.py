@@ -24007,8 +24007,8 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
         tl = w["threeLines"]
         assert tl["diffLeadCites"] == ["ruling-m1"]
         assert tl["leadCiteOpen"] is True
-        assert tl["bodyCites"] == ["ruling-m2", "ruling-m3", "ruling-m4", "ruling-m5"]
-        assert tl["bodyText"].count("Compare frost guard threshold alongside night vent cap.") == 1
+        assert tl["bodyCites"] == ["ruling-m2", "ruling-m3", "ruling-m4", "ruling-m2", "ruling-m3", "ruling-m5"]
+        assert tl["bodyText"].count("Compare frost guard threshold alongside night vent cap.") == 2
         assert tl["bodyText"].count("Distinct glazing seal note after vent comparison.") == 1
         assert tl["bodyText"].count("Warm cache") == 1
         assert tl["bodyText"].count("Cold cache") == 1
@@ -24023,27 +24023,27 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
         br = w["beforeRows"]
         assert br["open"] is True and br["hasCcPage"] is False
         assert br["mainText"].count("Pick compost turning cadence.") == 1
-        assert br["bodyCites"] == ["ruling-m2", "ruling-m4", "ruling-m6"]
+        assert br["bodyCites"] == ["ruling-m2", "ruling-m2", "ruling-m4", "ruling-m6", "ruling-m6"]
         assert "55 C" in br["summaryPopover"]
-        assert br["bodyText"].count("Shared aeration target: frost guard threshold.") == 2
+        assert br["bodyText"].count("Shared aeration target: frost guard threshold.") == 3
         assert br["bodyText"].count("Distinct tail note on soil moisture.") == 1
         assert br["bodyText"].count("Distinct following note on compost aeration.") == 1
         assert br["bodyText"].count("Distinct card note on bay temperature.") == 1
         assert br["bodyText"].count("Second bay observation on airflow.") == 1
-        assert br["bodyText"].count("Authored compost summary per compost core standard.") == 1
+        assert br["bodyText"].count("Authored compost summary per compost core standard.") == 2
         assert br["bodyText"].count("Second summary line on moisture retention.") == 1
         assert br["overflow"] <= 1
 
         ar = w["afterRows"]
         assert ar["open"] is True
         assert ar["mainText"].count("Pick compost turning cadence.") == 1
-        assert ar["bodyCites"] == ["ruling-m4"]
-        assert ar["bodyText"].count("Shared aeration target: frost guard threshold.") == 1
+        assert ar["bodyCites"] == ["ruling-m2", "ruling-m2", "ruling-m4", "ruling-m6"]
+        assert ar["bodyText"].count("Shared aeration target: frost guard threshold.") == 3
         assert ar["bodyText"].count("Distinct tail note on soil moisture.") == 1
         assert ar["bodyText"].count("Distinct following note on compost aeration.") == 1
         assert ar["bodyText"].count("Distinct card note on bay temperature.") == 1
         assert ar["bodyText"].count("Second bay observation on airflow.") == 1
-        assert "Authored compost summary" not in ar["bodyText"]
+        assert ar["bodyText"].count("Authored compost summary per compost core standard.") == 1
         assert "Second summary line on moisture retention." not in ar["bodyText"]
         assert ar["shadowText"].count("Authored compost summary per compost core standard.") == 1
         assert ar["shadowText"].count("Second summary line on moisture retention.") == 1
@@ -24462,8 +24462,9 @@ async def test_drive_shell_contextual_lead_evidence_and_wrapped_refs(
 
         hd = w["headings"]
         assert hd["diffText"] == "Warm cache"
-        assert hd["bodyText"].count("4ms") == 2
-        assert hd["bodyText"].count("Compare beacon log") == 2
+        assert hd["bodyText"].count("Warm cache") == 1
+        assert hd["bodyText"].count("4ms") == 3
+        assert hd["bodyText"].count("Compare beacon log") == 3
         assert hd["bodyText"].count("Verify frost threshold before opening roof vents.") == 1
         assert hd["bodyText"].count("Cold cache") == 1
         assert hd["bodyText"].count("Cold-cache pump note.") == 1
@@ -24486,9 +24487,9 @@ async def test_drive_shell_contextual_lead_evidence_and_wrapped_refs(
         assert au["leadCiteOpen"] is True
         assert au["leadLinkText"] == "harbor telemetry log"
         assert ref_page in au["leadLinkHref"]
+        assert au["bodyText"].count("Warm cache") == 1
         assert au["bodyText"].count("Cold cache") == 1
-        assert au["bodyText"].count("4ms") == 1
-        assert "Warm cache" not in au["bodyText"]
+        assert au["bodyText"].count("4ms") == 2
         assert au["bodyText"].count("Links") == 1
         assert au["bodyText"].count("Inspect sensor report") == 1
         assert au["shadowText"].count("Authored thermal summary.") == 1
@@ -24684,6 +24685,8 @@ console.log(JSON.stringify({
     assert got["restoreExtraTexts"] == [
         "4 ms",
         "## Cold cache\n8 ms",
+        "## Warm cache",
+        "4 ms",
         "## Cold cache\n9 ms",
         "## Warm cache",
         "6 ms",
@@ -24753,8 +24756,7 @@ const authoredHtml = renderEvidenceBody(
   {
     summary: '',
     blocks: [
-      { kind: 'text', text: 'Warm cache, milliseconds' },
-      { kind: 'text', text: '4' },
+      { kind: 'text', text: 'Warm cache, milliseconds\\n4' },
     ],
     rows: [{ id: 'r1' }],
   },
@@ -24774,12 +24776,60 @@ const repeatMeta = extractOptionMeta(
   },
   opts,
 );
+const renderOriginal = (texts) => {
+  const m = extractOptionMeta(
+    {
+      doc: {
+        blocks: [
+          ...texts.map((text) => ({ kind: 'text', text })),
+          { kind: 'options', options: opts.map((label) => ({ label })) },
+        ],
+      },
+    },
+    opts,
+  );
+  const evidenceHtml = renderEvidenceBody(m, null, 'page-dec-case');
+  const originalHtml = `${m.leadText ? `<p class="ds-diff">${esc(plainLabel(m.leadText))}</p>` : ''}${evidenceHtml}`;
+  return { leadText: m.leadText, extraTexts: m.extraBlocks.map((b) => b.text), evidenceHtml, originalHtml };
+};
+const unitSplit = renderOriginal(['Warm cache\\n4\\nms', 'Cold cache\\n4\\nms']);
+const bulletPair = renderOriginal(['Warm cache\\n- 4', 'Cold cache\\n- 4']);
+const numberedPair = renderOriginal(['Warm cache\\n1. 4', 'Cold cache\\n1. 4']);
+const plusMinusPair = renderOriginal(['Warm cache\\n4 ± 1 ms', 'Cold cache\\n4 ± 1 ms']);
+const sciPair = renderOriginal(['Warm cache\\n4e3', 'Cold cache\\n4e3']);
+const headingNumPair = renderOriginal(['Warm cache\\n## 4', 'Cold cache\\n## 4']);
+const shorterUnit = renderOriginal(['Warm cache\\n4\\nmilliseconds', '4\\nmilliseconds']);
+const exactRepeat = renderOriginal([
+  'Warm cache\\n**4**\\nms\\nPer {ruling-1|latency budget} and [log](https://example.invalid/a)',
+  'Warm cache\\n4\\nms\\nPer {ruling-1|latency budget} and [log](https://example.invalid/a)',
+  'Warm cache\\n4\\nms\\nPer {ruling-2|latency budget} and [log](https://example.invalid/a)',
+  'Warm cache\\n4\\nms\\nPer {ruling-1|latency budget} and [log](https://example.invalid/b)',
+]);
+const deepIntern = makeHeadingIntern();
+let deepStack = [];
+for (let lvl = 1; lvl <= 6; lvl += 1) {
+  deepStack = describeBlock(`${'#'.repeat(lvl)} ${'heading '.repeat(12)}${lvl}`, deepStack, deepIntern).stack;
+}
+let maxLeafKeyLen = 0;
+for (let i = 0; i < 200; i += 1) {
+  const info = describeBlock(`Cold cache\\n${i}\\nms`, deepStack, deepIntern);
+  maxLeafKeyLen = Math.max(maxLeafKeyLen, info.blockKey.length);
+}
 console.log(JSON.stringify({
   leadText: meta.leadText,
   extraTexts: meta.extraBlocks.map((b) => b.text),
   plainHtml,
   authoredHtml,
   repeatTexts: repeatMeta.extraBlocks.map((b) => b.text),
+  unitSplit,
+  bulletPair,
+  numberedPair,
+  plusMinusPair,
+  sciPair,
+  headingNumPair,
+  shorterUnit,
+  exactRepeat,
+  maxLeafKeyLen,
 }));
 """,
         ]
@@ -24793,3 +24843,17 @@ console.log(JSON.stringify({
         '<p>Cold cache, seconds</p><p>4</p><cc-page id="ds-cc-page" headless data-page-id="page-dec-cache"></cc-page>'
     )
     assert got["repeatTexts"] == ["**4**", "Cold cache, seconds", "4"]
+    assert got["unitSplit"]["evidenceHtml"] == "<p>4</p><p>ms</p><p>Cold cache</p><p>4</p><p>ms</p>"
+    assert got["unitSplit"]["originalHtml"] == (
+        '<p class="ds-diff">Warm cache</p><p>4</p><p>ms</p><p>Cold cache</p><p>4</p><p>ms</p>'
+    )
+    assert got["bulletPair"]["evidenceHtml"] == "<p>- 4</p><p>Cold cache</p><p>- 4</p>"
+    assert got["numberedPair"]["evidenceHtml"] == "<p>1. 4</p><p>Cold cache</p><p>1. 4</p>"
+    assert got["plusMinusPair"]["evidenceHtml"] == "<p>4 ± 1 ms</p><p>Cold cache</p><p>4 ± 1 ms</p>"
+    assert got["sciPair"]["evidenceHtml"] == "<p>4e3</p><p>Cold cache</p><p>4e3</p>"
+    assert got["headingNumPair"]["evidenceHtml"] == "<p>4</p><p>Cold cache</p><p>4</p>"
+    assert got["shorterUnit"]["evidenceHtml"] == "<p>4</p><p>milliseconds</p><p>4</p><p>milliseconds</p>"
+    assert len(got["exactRepeat"]["extraTexts"]) == 3
+    assert got["exactRepeat"]["evidenceHtml"].count("<p>Warm cache</p>") == 2
+    assert got["exactRepeat"]["evidenceHtml"].count("<p>4</p><p>ms</p>") == 3
+    assert got["maxLeafKeyLen"] < 64
