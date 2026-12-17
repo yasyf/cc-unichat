@@ -5308,7 +5308,7 @@ async def test_dashboard_scopes_streams_to_one_drive_with_switcher_and_fallbacks
     assert "Across drives" not in got["outBand"] and "<strong>2</strong> decisions" in got["outBand"]
     assert f'href="#/item/{inc_ask}?drive="' in got["outBand"] and "Payments outage" in got["outBand"]
     assert got["kept"] == f"#/item/{t_new}?drive={d_new}"
-    assert got["urls"] == [f"/stream?about={t_old}", f"/stream?about={dec_old}"]
+    assert got["urls"] == [f"/stream?about={t_old}&slim=1", f"/stream?about={dec_old}&slim=1"]
 
 
 def test_unscoped_landing_prefers_drive_with_pending_owner_decisions() -> None:
@@ -5367,14 +5367,14 @@ def test_browser_remembers_initial_drive_and_switcher_choice_across_reorders() -
 
     story("task", d_b, brief="Newer work on B", needs={"node": "work"})
     after = {
-        "/stream": web.project(story.state, story.at),
-        f"/stream?drive={d_a}": web.project(story.state, story.at, drive=d_a),
-        f"/stream?drive={d_b}": web.project(story.state, story.at, drive=d_b),
-        f"/stream?drive={d_closed}": web.project(story.state, story.at, drive=d_closed),
-        "/stream?drive=": web.project(story.state, story.at, drive=""),
-        f"/stream?about={dec_b}": web.project(story.state, story.at, about=dec_b),
+        "/stream?slim=1": web.project(story.state, story.at),
+        f"/stream?drive={d_a}&slim=1": web.project(story.state, story.at, drive=d_a),
+        f"/stream?drive={d_b}&slim=1": web.project(story.state, story.at, drive=d_b),
+        f"/stream?drive={d_closed}&slim=1": web.project(story.state, story.at, drive=d_closed),
+        "/stream?drive=&slim=1": web.project(story.state, story.at, drive=""),
+        f"/stream?about={dec_b}&slim=1": web.project(story.state, story.at, about=dec_b),
     }
-    assert after["/stream"]["drive"] == d_b and after[f"/stream?drive={d_a}"]["drive"] == d_a
+    assert after["/stream?slim=1"]["drive"] == d_b and after[f"/stream?drive={d_a}&slim=1"]["drive"] == d_a
 
     site = (web.SITE / "app.js").read_text()
 
@@ -5421,7 +5421,7 @@ def test_browser_remembers_initial_drive_and_switcher_choice_across_reorders() -
             "  }",
             "  return { url, hash: location.hash, saved: localStorage.getItem('ccu:drive'), drive: view.drive };",
             "};",
-            "const visit1 = open('#/queue', { '/stream': first });",
+            "const visit1 = open('#/queue', { '/stream?slim=1': first });",
             "const switcher = driveSwitcherHTML();",
             "const visit2 = open('#/queue', after);",
             "const explicitDrive = open(`#/now?drive=${dB}`, after);",
@@ -5442,29 +5442,34 @@ def test_browser_remembers_initial_drive_and_switcher_choice_across_reorders() -
     )
     got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
     assert f'data-drive="{d_b}"' in got["switcher"] and 'data-drive=""' in got["switcher"]
-    assert got["visit1"] == {"url": "/stream", "hash": f"#/queue?drive={d_a}", "saved": d_a, "drive": d_a}
-    assert got["visit2"] == {"url": f"/stream?drive={d_a}", "hash": f"#/queue?drive={d_a}", "saved": d_a, "drive": d_a}
+    assert got["visit1"] == {"url": "/stream?slim=1", "hash": f"#/queue?drive={d_a}", "saved": d_a, "drive": d_a}
+    assert got["visit2"] == {
+        "url": f"/stream?drive={d_a}&slim=1",
+        "hash": f"#/queue?drive={d_a}",
+        "saved": d_a,
+        "drive": d_a,
+    }
     assert got["explicitDrive"] == {
-        "url": f"/stream?drive={d_b}",
+        "url": f"/stream?drive={d_b}&slim=1",
         "hash": f"#/now?drive={d_b}",
         "saved": d_a,
         "drive": d_b,
     }
     assert got["explicitItem"] == {
-        "url": f"/stream?about={dec_b}",
+        "url": f"/stream?about={dec_b}&slim=1",
         "hash": f"#/item/{dec_b}?drive={d_b}",
         "saved": d_a,
         "drive": d_b,
     }
-    assert got["afterExplicit"]["url"] == f"/stream?drive={d_a}"
+    assert got["afterExplicit"]["url"] == f"/stream?drive={d_a}&slim=1"
     assert got["afterSwitchB"] == {
-        "url": f"/stream?drive={d_b}",
+        "url": f"/stream?drive={d_b}&slim=1",
         "hash": f"#/queue?drive={d_b}",
         "saved": d_b,
         "drive": d_b,
     }
-    assert got["explicitOut"] == {"url": "/stream?drive=", "hash": "#/queue?drive=", "saved": None, "drive": ""}
-    want_live = {"url": "/stream", "hash": f"#/queue?drive={d_b}", "saved": d_b, "drive": d_b}
+    assert got["explicitOut"] == {"url": "/stream?drive=&slim=1", "hash": "#/queue?drive=", "saved": None, "drive": ""}
+    want_live = {"url": "/stream?slim=1", "hash": f"#/queue?drive={d_b}", "saved": d_b, "drive": d_b}
     assert got["afterSwitchOut"] == want_live
     assert got["rememberedEmpty"] == want_live
     assert got["rememberedClosed"] == want_live
@@ -5667,7 +5672,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
 
     got = json.loads(stdout.decode())
     assert got["streamsBeforeSwitch"] == []
-    assert got["streamUrls"] == ["/stream?drive="]
+    assert got["streamUrls"] == ["/stream?drive=&slim=1"]
     assert "Where the money goes" not in got["sidebar"] and "nav-page-group" not in got["sidebar"]
     assert all(pid not in got["sidebar"] for pid in other_pages)
     assert (
@@ -6991,7 +6996,7 @@ async def test_drive_switch_shows_destination_loading_and_retires_old_stream(tmp
     )
     got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
     assert got["loading"]["closed0"] is True and got["loading"]["viewNull"] is True
-    assert got["loading"]["urls"] == [f"/stream?drive={d1}", f"/stream?drive={d2}"]
+    assert got["loading"]["urls"] == [f"/stream?drive={d1}&slim=1", f"/stream?drive={d2}&slim=1"]
     assert "First drive" not in got["loading"]["head"] + got["loading"]["screen"] + got["loading"]["title"]
     assert "Second drive" in got["loading"]["head"] and "Second drive" in got["loading"]["screen"]
     assert "Loading…" in got["loading"]["screen"] and "Connecting" in got["loading"]["conn"]
@@ -8713,7 +8718,7 @@ async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_o
         await asyncio.Event().wait()
         raise AssertionError
 
-    day1, day2 = 1_700_000_100.0, 1_700_000_100.0 + 86_400.0
+    day1, day2 = 1_700_035_100.0, 1_700_035_300.0
     now = [day1]
     execs = dict.fromkeys(("run.start", "judge", "title", "publish", "react"), hang)
     daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: now[0])
@@ -8732,10 +8737,11 @@ async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_o
         {"outcome": "lost", "dollars": 8.0, "tokens": {"opus/input": 100}, "result": "Old ok result."},
     )
     retry_run = next(r.id for r in daemon.state.live(Run) if r.about == multi_task)
+    now[0] = day1 + 10.0
+    daemon.submit("run.started", retry_run, {"host": "local", "stream": "/s/retry.jsonl", "pid": 2})
     daemon.submit("say", drive, {"doc": {"blocks": [{"kind": "text", "text": f"See {{{old_ok}|old run}}"}]}})
 
     now[0] = day2
-    daemon.submit("run.started", retry_run, {"host": "local", "stream": "/s/retry.jsonl", "pid": 2})
     daemon.submit("run.ended", retry_run, {"outcome": "ok", "dollars": 2.0, "result": "Built index."})
 
     today_brief = "Today done brief\nFull today detail."

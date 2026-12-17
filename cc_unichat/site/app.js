@@ -4033,9 +4033,10 @@ function connectStream(drive, about = routeAbout()) {
     switching = true;
     renderLoading(drive);
   }
-  const qs = new URLSearchParams({ slim: '1' });
+  const qs = new URLSearchParams();
   if (drive !== null) qs.set('drive', drive);
   if (about) qs.set('about', about);
+  qs.set('slim', '1');
   const source = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
   stream = source;
   source.addEventListener('open', () => {
