@@ -9193,3 +9193,115 @@ async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_r
     assert got["backCached"]["trigger"] == "Harbor sync" and got["backCached"]["lastMetric"]["cached"] is True
     assert daemon.state[dec2].open is True
 
+
+@pytest.mark.anyio
+async def test_drive_shell_keeps_focused_decision_when_slack_answers_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_100.0)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Store offline write batches?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": "Local journal file",
+                        "options": [{"label": "Local journal file"}, {"label": "Staging table"}],
+                    }
+                ],
+            }
+        },
+    )
+    dec_first = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": "Keep single",
+                        "options": [{"label": "Keep single"}, {"label": "Allow overlap"}],
+                    }
+                ],
+            }
+        },
+    )
+    dec_focused = f"dec-{daemon.state.seq}"
+
+    channel, orig_served = web.Web(daemon), web.served
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/slack-first":
+            daemon.submit("decision.answered", dec_focused, {"answer": "Keep single", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait = f"""(async () => {{
+      const decFirst = {json.dumps(dec_first)}, decFocused = {json.dumps(dec_focused)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred) => new Promise((r, rej) => {{
+        const end = performance.now() + 4000;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      await window.__ccuReady();
+      await waitFor(() => Boolean(document.querySelector(`[data-inspect-opt="${{decFocused}}"]`)));
+      document.querySelector(`[data-inspect-opt="${{decFocused}}"][data-opt-label="Allow overlap"]`).click();
+      await raf2();
+      await fetch('/test/slack-first');
+      await waitFor(() => document.querySelector('.ds-state')?.textContent?.includes('1 waiting on you'));
+      await raf2();
+      const afterSlack = {{
+        card: document.querySelector('.ds-card')?.dataset.key ?? null,
+        question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+        receipt: document.querySelector(`[data-key="receipt-${{decFocused}}"]`)?.textContent?.trim() ?? '',
+        recorded: [...document.querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+        answerBtns: document.querySelectorAll('[data-answer]').length,
+      }};
+      document.querySelector('.ds-pick-btn')?.click();
+      await waitFor(() => document.querySelector('.ds-card')?.dataset.key === `card-${{decFirst}}`);
+      await new Promise((r) => setTimeout(r, 80));
+      document.documentElement.dataset.probe = JSON.stringify({{ afterSlack }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive#/queue/{dec_focused}?drive={d1}", tmp_path / "slack_first", size=(390, 844), wait=wait
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))["afterSlack"]
+    assert got["card"] == f"card-{dec_focused}"
+    assert got["question"] == "Allow overlap?"
+    assert "Recorded · Keep single" in got["receipt"] and "Saved" not in got["receipt"]
+    assert got["recorded"] == ["Keep single"]
+    assert got["answerBtns"] == 0
+    assert daemon.state[dec_focused].answer == "Keep single"
+    assert daemon.state[dec_first].open is True and daemon.state[dec_first].answer is None
