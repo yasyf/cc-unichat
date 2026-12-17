@@ -9193,3 +9193,287 @@ async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_r
     assert got["backCached"]["trigger"] == "Harbor sync" and got["backCached"]["lastMetric"]["cached"] is True
     assert daemon.state[dec2].open is True
 
+
+def test_applet_preview_sandbox_practice_isolation_and_eleven_option_guard() -> None:
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    opts3 = ["Sliding TTL with LRU", "Fixed TTL window", "Adaptive frequency cap"]
+    opts11 = [
+        "3 days hot",
+        "7 days hot",
+        "14 days hot",
+        "21 days hot",
+        "30 days hot",
+        "45 days warm",
+        "60 days warm",
+        "90 days warm",
+        "120 days cold",
+        "180 days cold archive",
+        "365 days cold archive",
+    ]
+    dec42 = {
+        "id": "dec-42",
+        "open": True,
+        "title": "Choose session cache eviction policy",
+        "options": opts3,
+        "doc": {
+            "title": "Choose session cache eviction policy",
+            "blocks": [{"kind": "options", "recommended": opts3[0], "options": [{"label": o} for o in opts3]}],
+        },
+    }
+    dec43 = {
+        "id": "dec-43",
+        "open": True,
+        "title": "Pick default log retention schedule",
+        "options": opts11,
+        "doc": {
+            "title": "Pick default log retention schedule",
+            "blocks": [{"kind": "options", "recommended": "90 days warm", "options": [{"label": o} for o in opts11]}],
+        },
+    }
+    key_fn = site.rsplit("document.addEventListener('keydown', ", 1)[1].split("\n});\n", 1)[0] + "\n}"
+    hash42 = "#/item/dec-42?drive=ask-1&applet=./cache-policy-applet.html"
+    script = "\n".join(
+        [
+            f"const dec42 = {json.dumps(dec42)}, dec43 = {json.dumps(dec43)};",
+            "let view = {",
+            "  drive: 'ask-1', changes: {}, pages: {}, asks: {},",
+            "  queue: [",
+            "    { id: 'dec-42', kind: 'decision', options: dec42.options, title: dec42.title },",
+            "    { id: 'dec-43', kind: 'decision', options: dec43.options, title: dec43.title },",
+            "  ],",
+            "  decisions: { 'dec-42': dec42, 'dec-43': dec43 },",
+            "};",
+            "let route = {",
+            "  page: 'item', id: 'dec-42',",
+            "  params: new URLSearchParams('drive=ask-1&applet=./cache-policy-applet.html'),",
+            "};",
+            "let lastAnswer = null, goKey = 0, focusIndex = 0;",
+            f"const location = {{ href: 'http://127.0.0.1:8765/index.html{hash42}',",
+            f"  origin: 'http://127.0.0.1:8765', hash: {json.dumps(hash42)} }};",
+            "const receipts = new Map(), docs = new Map(), acts = [];",
+            "const Element = Object, $ = () => null;",
+            "const inline = (t) => esc(t), docPage = () => '', thread = () => '', answeredText = () => '';",
+            "const focusCard = () => '<card/>', isQueuePage = () => route.page === 'queue';",
+            "const focused = () => view.queue.find((q) => q.id === route.id) ?? view.queue[0];",
+            "const pageDecisionId = () => null, openComposer = () => {}, step = () => {};",
+            "const undone = () => {}, renderPage = () => {};",
+            "const act = (action, value, opts) => {",
+            "  acts.push({ action, value, confirm: Boolean(opts?.confirm) }); return Promise.resolve(true);",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "token",
+                    "focusHref",
+                    "queueHref",
+                    "actionReceipt",
+                    "exitPreviewHref",
+                    "decisionPreviewHTML",
+                    "currentActionItem",
+                )
+            ),
+            "const urls = {",
+            "  https: parseAppletUrl('https://private.example/applets/cache/'),",
+            "  sameOrigin: parseAppletUrl('./cache-policy-applet.html'),",
+            "  js: parseAppletUrl('javascript:alert(1)'),",
+            "  data: parseAppletUrl('data:text/html,<script>1</script>'),",
+            "  httpRemote: parseAppletUrl('http://example.com/applet.html'),",
+            "  creds: parseAppletUrl('https://user:pass@private.example/a'),",
+            "};",
+            "const liveHtml = decisionPreviewHTML(view.queue[0], urls.sameOrigin);",
+            "const refusedHtml = decisionPreviewHTML(view.queue[0], urls.js);",
+            "setPracticeMode('dec-42', true);",
+            f"({key_fn})({{ key: '2', target: {{ closest: () => null }}, preventDefault() {{}} }});",
+            "const practiceHtml = decisionPreviewHTML(view.queue[0], urls.sameOrigin);",
+            "const practicePick = practicePicks.get('dec-42');",
+            "const actsAfterPracticeKey = [...acts];",
+            "route = {",
+            "  page: 'queue', id: 'dec-42',",
+            "  params: new URLSearchParams('drive=ask-1&applet=./cache-policy-applet.html&practice=1'),",
+            "};",
+            "const switchedHref = focusHref('dec-43');",
+            "const filteredHref = queueHref({ show: 'decisions' });",
+            "route = {",
+            "  page: 'item', id: 'dec-43',",
+            "  params: new URLSearchParams('drive=ask-1&applet=./retention-applet.html'),",
+            "};",
+            "const elevenHtml = decisionPreviewHTML(view.queue[1], parseAppletUrl('./retention-applet.html'));",
+            "for (const k of ['1', '0', '1', '1']) {",
+            f"  ({key_fn})({{ key: k, target: {{ closest: () => null }}, preventDefault() {{}} }});",
+            "}",
+            "const actsAfterElevenDigits = [...acts];",
+            "console.log(JSON.stringify({",
+            "  urls, liveHtml, refusedHtml, practiceHtml, practicePick, actsAfterPracticeKey,",
+            "  switchedHref, filteredHref, elevenHtml, actsAfterElevenDigits,",
+            "}));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert got["urls"]["https"]["sandbox"] == "allow-scripts allow-same-origin allow-forms"
+    assert got["urls"]["https"]["sameOrigin"] is False
+    assert got["urls"]["sameOrigin"]["sandbox"] == "allow-scripts"
+    assert got["urls"]["sameOrigin"]["sameOrigin"] is True
+    for bad in ("js", "data", "httpRemote", "creds"):
+        assert "error" in got["urls"][bad] and "url" not in got["urls"][bad]
+    assert 'sandbox="allow-scripts"' in got["liveHtml"] and 'referrerpolicy="no-referrer"' in got["liveHtml"]
+    assert 'data-confirm="1"' in got["liveHtml"]
+    assert "applet-refused" in got["refusedHtml"] and "<iframe" not in got["refusedHtml"]
+    assert got["practicePick"] == {"label": "Fixed TTL window", "source": "host"}
+    assert got["actsAfterPracticeKey"] == []
+    assert "Practice pick · Fixed TTL window" in got["practiceHtml"] and "never sent to ccu" in got["practiceHtml"]
+    assert "data-answer=" not in got["practiceHtml"] and "data-practice-pick=" in got["practiceHtml"]
+    assert "applet=" not in got["switchedHref"] and "practice=" not in got["switchedHref"]
+    assert "applet=" not in got["filteredHref"] and "practice=" not in got["filteredHref"]
+    assert got["actsAfterElevenDigits"] == []
+    assert "<kbd>" not in got["elevenHtml"]
+    assert "Choose from all 11 options" in got["elevenHtml"]
+    assert 'data-value="180 days cold archive"' in got["elevenHtml"]
+    assert 'data-value="365 days cold archive"' in got["elevenHtml"]
+
+
+@pytest.mark.anyio
+async def test_applet_preview_slack_race_shows_pending_confirmation_never_saved_for_losing_choice(
+    tmp_path: Path,
+) -> None:
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/1", {"text": "Backup timing rollout"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", drive, {"brief": "Work item", "needs": {"node": "work"}})
+    backup_doc = {
+        "title": "Select nightly backup window",
+        "blocks": [
+            {
+                "kind": "options",
+                "recommended": "02:00 UTC maintenance window",
+                "options": [
+                    {"label": "02:00 UTC maintenance window"},
+                    {"label": "04:00 UTC rolling snapshot"},
+                    {"label": "Continuous incremental"},
+                ],
+            }
+        ],
+    }
+    daemon.submit("decide", drive, {"doc": backup_doc})
+    dec_id = f"dec-{daemon.state.seq}"
+    view0 = web.project(daemon.state, now, drive)
+    # Slack answers BEFORE the web tap arrives, while the browser still holds view0.
+    daemon.submit("decision.answered", dec_id, {"answer": "04:00 UTC rolling snapshot", "source": "slack"})
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    hash_race = f"#/item/{dec_id}?drive={drive}&applet=./backup-window-applet.html"
+    script = "\n".join(
+        [
+            f"const port = {port}, ccuToken = {json.dumps(channel.token)}, decId = {json.dumps(dec_id)};",
+            f"const view0 = {json.dumps(view0, default=sorted)};",
+            "let view = view0, moments = [], lastAnswer = null, focusId = decId, focusIndex = 0;",
+            "let route = {",
+            "  page: 'item', id: decId,",
+            f"  params: new URLSearchParams('drive={drive}&applet=./backup-window-applet.html'),",
+            "};",
+            f"const location = {{ href: 'http://127.0.0.1:{port}/index.html{hash_race}',",
+            f"  origin: 'http://127.0.0.1:{port}', hash: {json.dumps(hash_race)} }};",
+            "const receipts = new Map(), docs = new Map(), patched = {};",
+            "const CSS = { escape: (s) => String(s) };",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
+            "const inline = (t) => esc(t), docPage = () => '', thread = () => '';",
+            "const focusCard = () => '', maybeReload = () => false;",
+            "const queueSlots = () => view.queue;",
+            "let releaseItem;",
+            "const itemGate = new Promise((r) => { releaseItem = r; });",
+            "let itemFetchStarted;",
+            "const itemStarted = new Promise((r) => { itemFetchStarted = r; });",
+            "const rawFetch = globalThis.fetch;",
+            "let actStatus = 0;",
+            "globalThis.fetch = async (u, o = {}) => {",
+            "  const p = String(u);",
+            "  const hdrs = { ...(o.headers ?? {}), ...(p === '/act' ? { Origin: `http://127.0.0.1:${port}` } : {}) };",
+            "  if (p.startsWith('/api/item/')) { itemFetchStarted(); await itemGate; }",
+            "  const res = await rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "  if (p === '/act') actStatus = res.status;",
+            "  return res;",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "token",
+                    "formatWhen",
+                    "answeredText",
+                    "actionReceipt",
+                    "exitPreviewHref",
+                    "decisionPreviewHTML",
+                    "renderReceipt",
+                )
+            ),
+            "const render = () => { renderReceipt(); };",
+            fn("fetchItem", async_=True),
+            fn("act", async_=True),
+            "(async () => {",
+            "  const preview = appletPreviewFor(decId);",
+            "  const ok = await act(`answer:${decId}`, '02:00 UTC maintenance window', {",
+            "    receiptId: decId, label: '02:00 UTC maintenance window', answer: true, confirm: true,",
+            "  });",
+            "  await itemStarted;",
+            "  const pending = {",
+            "    ok, actStatus,",
+            "    receipt: actionReceipt(decId),",
+            "    footer: patched['#receipt'] ?? '',",
+            "    html: decisionPreviewHTML(view.queue[0], preview),",
+            "  };",
+            "  releaseItem();",
+            "  while (receipts.has(decId)) await new Promise((r) => setTimeout(r, 10));",
+            "  const settled = {",
+            "    receipt: actionReceipt(decId),",
+            "    footer: patched['#receipt'] ?? '',",
+            "    html: decisionPreviewHTML(view.queue[0], preview),",
+            "    recorded: decisionOf(decId)?.answer ?? null,",
+            "  };",
+            "  console.log(JSON.stringify({ pending, settled }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, stderr.decode()
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(stdout.decode())
+    pending, settled = got["pending"], got["settled"]
+    assert pending["ok"] is True and pending["actStatus"] == 200
+    assert "Pending confirmation" in pending["receipt"] and "Saved" not in pending["receipt"]
+    assert "Pending confirmation" in pending["footer"] and "Saved" not in pending["footer"]
+    assert "Saved" not in pending["html"] and " chosen" not in pending["html"]
+    assert settled["recorded"] == "04:00 UTC rolling snapshot"
+    assert "Saved" not in settled["receipt"] and "Saved" not in settled["footer"]
+    assert "04:00 UTC rolling snapshot" in settled["html"] and "superseded-note" in settled["html"]
+    assert daemon.state[dec_id].answer == "04:00 UTC rolling snapshot"
+

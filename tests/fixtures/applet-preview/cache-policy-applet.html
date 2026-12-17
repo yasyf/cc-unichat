@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Session Cache Eviction Explorer</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #222b29;
+      --muted: #66726d;
+      --line: #e2e8e2;
+      --panel: #f7f9f6;
+      --accent: #266b5c;
+      --accent-soft: #eaf4ee;
+      --amber: #8c5a0d;
+      --amber-soft: #fef3d6;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 14px; color: var(--ink); background: #fff; font-size: 13px; line-height: 1.45; }
+    .head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; margin-bottom: 10px; }
+    .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
+    h1 { margin: 0; font-size: 16px; font-weight: 600; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); margin-bottom: 12px; }
+    .presets { display: flex; flex-wrap: wrap; gap: 6px; }
+    .preset { padding: 5px 10px; border: 1px solid #d4ddd5; border-radius: 999px; background: #fff; color: var(--ink); font: inherit; font-size: 12px; cursor: pointer; min-height: 32px; }
+    .preset[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    .slider-wrap { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); flex: 1 1 190px; }
+    .slider-wrap input { flex: 1; accent-color: var(--accent); min-width: 90px; }
+    .slider-wrap strong { color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+    .card { display: grid; gap: 6px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff; align-content: start; }
+    .card.recommended { border-color: #9dc5b0; background: #f6fbf8; }
+    .card.practice-active { border: 2px dashed #c2851a; background: #fffdf4; }
+    .card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
+    .card h2 { margin: 0; font-size: 13.5px; font-weight: 600; }
+    .pill { padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600; white-space: nowrap; }
+    .pill.rec { background: var(--accent-soft); color: var(--accent); }
+    .pill.prac { background: var(--amber-soft); color: var(--amber); }
+    .metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 2px 0; }
+    .metric { padding: 6px 8px; border-radius: 7px; background: var(--panel); }
+    .metric span { display: block; font-size: 10px; color: var(--muted); }
+    .metric strong { font-size: 14px; font-variant-numeric: tabular-nums; }
+    .note { margin: 0; font-size: 12px; color: var(--muted); }
+    .try-btn { padding: 6px 10px; border: 1px dashed #cfa049; border-radius: 8px; background: #fffaf0; color: var(--amber); font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; min-height: 36px; text-align: center; }
+    .try-btn:hover { background: var(--amber-soft); }
+    .try-btn:focus-visible, .preset:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .chart-box { padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fcfdfb; }
+    .chart-box header { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 4px; font-size: 11.5px; color: var(--muted); }
+    .chart-box svg { display: block; width: 100%; max-width: 680px; height: auto; }
+    .practice-status { margin-top: 10px; padding: 7px 10px; border-radius: 8px; border: 1px dashed #d4a34a; background: var(--amber-soft); color: var(--amber); font-size: 12px; }
+    @media (max-width: 640px) {
+      body { padding: 10px; }
+      .grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="head">
+    <div>
+      <span class="eyebrow">Recommended · Sliding TTL with LRU</span>
+      <h1>Compare eviction policies under live load</h1>
+    </div>
+  </div>
+  <div class="controls" role="region" aria-label="Traffic simulator">
+    <div class="presets" role="group" aria-label="Traffic pattern">
+      <button type="button" class="preset" data-workload="steady" aria-pressed="false">Steady</button>
+      <button type="button" class="preset" data-workload="lunch" aria-pressed="true">Lunch spike</button>
+      <button type="button" class="preset" data-workload="bot" aria-pressed="false">Bot crawl</button>
+    </div>
+    <label class="slider-wrap">
+      <span>RAM cap</span>
+      <input id="ram-slider" type="range" min="4" max="16" step="2" value="8" aria-label="Memory ceiling in gigabytes">
+      <strong id="ram-value">8 GB</strong>
+    </label>
+  </div>
+  <div id="cards" class="grid"></div>
+  <div class="chart-box">
+    <header>
+      <strong>Projected active-session hit rate</strong>
+      <span id="chart-caption">Lunch spike · 8 GB cap</span>
+    </header>
+    <svg id="chart" viewBox="0 0 680 78" role="img" aria-label="Hit rate comparison chart"></svg>
+  </div>
+  <div id="practice-status" class="practice-status" role="status" hidden></div>
+
+  <script>
+    const OPTIONS = [
+      {
+        label: 'Sliding TTL with LRU',
+        recommended: true,
+        baseHit: { steady: 96, lunch: 93, bot: 87 },
+        reauth: { steady: '0.4%', lunch: '1.1%', bot: '2.8%' },
+        note: 'Refreshes active sessions on read; evicts idle entries first at the cap.',
+      },
+      {
+        label: 'Fixed TTL window',
+        recommended: false,
+        baseHit: { steady: 89, lunch: 81, bot: 82 },
+        reauth: { steady: '4.2%', lunch: '9.5%', bot: '7.1%' },
+        note: 'Drops sessions on a hard 30m timer even while users are mid-checkout.',
+      },
+      {
+        label: 'Adaptive frequency cap',
+        recommended: false,
+        baseHit: { steady: 95, lunch: 91, bot: 92 },
+        reauth: { steady: '0.5%', lunch: '1.6%', bot: '1.4%' },
+        note: 'Resists one-shot bots best, at +180 MB sketch RAM and extra tuning.',
+      },
+    ];
+
+    let workload = 'lunch';
+    let ramGb = 8;
+    let practicePick = '';
+
+    // Verify sandbox isolation quietly without failing.
+    let isolated = true;
+    try {
+      void window.parent.document.querySelector('meta[name=ccu-token]');
+      isolated = false;
+    } catch {
+      isolated = true;
+    }
+    window.__sandboxIsolated = isolated;
+
+    const hitFor = (opt) => {
+      const bonus = (ramGb - 8) * (opt.label === 'Fixed TTL window' ? 0.4 : 0.9);
+      return Math.max(55, Math.min(99, Math.round(opt.baseHit[workload] + bonus)));
+    };
+
+    const render = () => {
+      document.getElementById('ram-value').textContent = `${ramGb} GB`;
+      const labels = { steady: 'Steady traffic', lunch: 'Lunch spike', bot: 'Bot crawl' };
+      document.getElementById('chart-caption').textContent = `${labels[workload]} · ${ramGb} GB cap`;
+      for (const btn of document.querySelectorAll('.preset')) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.workload === workload));
+      }
+      const cards = document.getElementById('cards');
+      cards.innerHTML = OPTIONS.map((opt) => {
+        const hit = hitFor(opt);
+        const picked = practicePick === opt.label;
+        return `<article class="card ${opt.recommended ? 'recommended' : ''} ${picked ? 'practice-active' : ''}">
+          <div class="card-top">
+            <h2>${opt.label}</h2>
+            ${picked ? '<span class="pill prac">Practice</span>' : opt.recommended ? '<span class="pill rec">Recommended</span>' : ''}
+          </div>
+          <div class="metrics">
+            <div class="metric"><span>Hit rate</span><strong>${hit}%</strong></div>
+            <div class="metric"><span>Forced re-auth</span><strong>${opt.reauth[workload]}</strong></div>
+          </div>
+          <p class="note">${opt.note}</p>
+          <button type="button" class="try-btn" data-practice="${opt.label}">${picked ? 'Practice pick active (not sent)' : 'Try practice pick'}</button>
+        </article>`;
+      }).join('');
+
+      const svg = document.getElementById('chart');
+      const rows = OPTIONS.map((opt, idx) => {
+        const hit = hitFor(opt);
+        const y = 4 + idx * 25;
+        const w = Math.round((hit / 100) * 440);
+        const fill = practicePick === opt.label ? '#c2851a' : opt.recommended ? '#266b5c' : '#89a397';
+        return `<text x="0" y="${y + 13}" font-size="11.5" fill="#222b29">${opt.label}</text>
+          <rect x="172" y="${y + 2}" width="440" height="13" rx="6.5" fill="#edf1ec"/>
+          <rect x="172" y="${y + 2}" width="${w}" height="13" rx="6.5" fill="${fill}"/>
+          <text x="622" y="${y + 13}" font-size="11.5" font-weight="600" fill="#222b29">${hit}%</text>`;
+      }).join('');
+      svg.innerHTML = rows;
+
+      const status = document.getElementById('practice-status');
+      if (practicePick) {
+        status.hidden = false;
+        status.textContent = `Practice pick inside applet: "${practicePick}" — isolated, never sent to ccu. Use the dashboard controls below to record a real answer.`;
+      } else {
+        status.hidden = true;
+      }
+    };
+
+    document.addEventListener('click', (event) => {
+      const preset = event.target.closest('[data-workload]');
+      if (preset) { workload = preset.dataset.workload; render(); return; }
+      const btn = event.target.closest('[data-practice]');
+      if (btn) {
+        practicePick = btn.dataset.practice;
+        render();
+        window.parent?.postMessage({ type: 'ccu:applet-practice', label: practicePick }, '*');
+      }
+    });
+
+    document.getElementById('ram-slider').addEventListener('input', (event) => {
+      ramGb = Number(event.target.value);
+      render();
+    });
+
+    render();
+  </script>
+</body>
+</html>
