@@ -9025,6 +9025,8 @@ async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_o
         pre_last_runs = web.today_runs(daemon.state, day2, drive)
         daemon.submit("budget.configured", BUDGET, {**low, "ceilings": {"0": 100.0, "1": 100.0, "2": 100.0}})
         daemon.submit("run.ended", held_run, {"outcome": "ok", "dollars": 0.40, "result": "Finished after unhold."})
+        if coord_run := daemon.state["lane-speed"].run:
+            daemon.submit("run.ended", coord_run, {"outcome": "ok", "dollars": 0.0, "result": "Noted."})
         channel.flush()
         delta_slim2, delta_old2 = await frames(r_slim), await frames(r_old)
         assert delta_slim2["view"]["runs"][held_run] is None
