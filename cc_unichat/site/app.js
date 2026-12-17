@@ -3874,7 +3874,8 @@ document.addEventListener('keydown', (event) => {
   const curReceipt = item && receipts.get(item.id);
   const curDecision = item && decisionOf(item.id);
   const head = item?.change && changeOf(item.change)?.head;
-  if (!item || (item.change && !head) || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;
+  const card = event.composedPath?.().find((n) => n.dataset?.key?.startsWith('card-'))?.dataset.key.slice(5);
+  if (!item || (card && card !== item.id && card !== item.change) || (item.change && !head) || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;
   if (event.key === 'a' && item.kind === 'change' || /^[1-9]$/.test(event.key) && item.options?.length <= 9 && item.options[Number(event.key) - 1]) {
     event.preventDefault();
     act(`key:${item.id}`, event.key, { receiptId: item.id, label: event.key === 'a' ? 'Merge' : item.options[Number(event.key) - 1], answer: true, head });
