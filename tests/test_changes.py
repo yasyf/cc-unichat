@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import suppress
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -2921,3 +2922,77 @@ async def test_a_merged_change_with_missed_closure_closes_once_and_ignores_late_
     ]
     post_reads = [c[-1] for c in calls[post_land:] if c[:2] == ("api", "graphql") and "mergeStateStatus" not in c[-1]]
     assert len(calls[post_land:]) == len(post_reads) == 1 and f'node(id: "{story.state[FREE].node}")' in post_reads[0]
+
+
+def refuse_merge(monkeypatch: pytest.MonkeyPatch, status: str, error: str) -> list[tuple[str, ...]]:
+    calls = landing(monkeypatch, "MERGEABLE", status, auto=False)
+    base = changes.gh
+
+    async def fake_gh(*argv: str) -> str:
+        if argv[:2] == ("pr", "merge"):
+            calls.append(argv)
+            raise RuntimeError(f"gh pr merge {argv[2]}: GraphQL: {error}")
+        return await base(*argv)
+
+    monkeypatch.setattr(changes, "gh", fake_gh)
+    return calls
+
+
+@pytest.mark.anyio
+async def test_landing_a_draft_never_marks_it_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    change, calls = approved().state[PR], refuse_merge(monkeypatch, "DRAFT", "Pull Request is still a draft")
+    with suppress(RuntimeError):
+        await Repo("o/r", {}).land(change, admin=True)
+    assert not any(c[:2] == ("pr", "ready") or "mutation" in " ".join(c).lower() for c in calls)
+
+
+@pytest.mark.parametrize(
+    ("free", "error"),
+    [(False, "Base branch was modified"), (True, "Pull Request is still a draft")],
+    ids=["approved", "no-approval"],
+)
+def test_a_refused_landing_waits_for_a_fresh_ready_without_reenqueueing(free: bool, error: str) -> None:
+    if free:
+        story, pr, kind = free_story(), FREE, "no approval"
+        story("change.reported", pr, run="run-4", head=H1)
+        read(story, H1, pr, checks={"ci": "success"})
+        grade(story, H1, kind=kind, verdict="green", pr=pr)
+        assert enqueues(story("change.reported", pr, run="run-4", head=H1, ready=True)) == [{"change": pr, "head": H1}]
+        quiet(story)
+    else:
+        story, pr, kind = quiet(approved()), PR, None
+    assert story.kinds(story("change.landing", pr, head=H1, error=error)) == ["run.start"]
+    change = story.state[pr]
+    assert change.ready is True and (change.marked if free else change.approved) == H1
+    assert enqueues(read(story, H1, pr, checks={"ci": "success"})) == []
+    assert enqueues(grade(story, H1, kind=kind, verdict="green", pr=pr)) == []
+    assert (deadline := story.state[pr].wait.deadline) is not None
+    story.at = deadline
+    assert enqueues(story("deadline.fired", pr, deadline=deadline)) == []
+    ready = {"run": "run-4", "head": H1} if free else {}
+    assert enqueues(story("change.reported", pr, ready=True, **ready)) == [{"change": pr, "head": H1}]
+
+
+class RefusedLandingQueued(AssertionError):
+    why = "a refused direct merge leaves the change queued at its head with no reason on it"
+
+
+@pytest.mark.anyio
+@pytest.mark.xfail(strict=True, raises=RefusedLandingQueued, reason=RefusedLandingQueued.why)
+async def test_a_refused_landing_is_not_left_queued_and_says_why(monkeypatch: pytest.MonkeyPatch) -> None:
+    error, story = "Base branch was modified", quiet(approved())
+    [enqueue] = [e for e in story.effects if e.kind == "enqueue"]
+    assert (enqueue.data["change"], enqueue.data["head"]) == (PR, H1)
+    refuse_merge(monkeypatch, "CLEAN", error)
+    before = (run.open_row(story.state, story.state[PR], None, {}), run.subject_row(story.state[PR]))
+    outcome = await changes.enqueuing("1.0", enqueue, story.state)
+    assert outcome[:2] == ("change.landing", PR) and error in str(outcome[2])
+    assert story.kinds(story(*outcome[:2], **outcome[2])) == ["run.start"]
+    change = story.state[PR]
+    assert (change.ready, change.approved) == (True, H1)
+    after = (run.open_row(story.state, change, None, {}), run.subject_row(change))
+    exposed = [{k: v for k, v in a.items() if b.get(k) != v} for b, a in zip(before, after, strict=True)]
+    text = json.dumps(exposed, default=str)
+    queued = (change.queued, after[0].get("queued"), after[1].get("queued"))
+    if any(q is not None for q in queued) or H1 not in text or error not in text:
+        raise RefusedLandingQueued(f"queued={change.queued!r} exposed={exposed!r}")
