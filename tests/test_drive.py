@@ -8559,3 +8559,48 @@ async def test_remote_claim_interrupted_before_reply_replays_same_step_across_re
         assert not (restarted.log.pending() or s.defects or dangling(s) or stalled(s))
     finally:
         await close(restarted)
+
+
+class WrongReviewHost(AssertionError): ...
+
+
+@pytest.mark.xfail(strict=True, raises=WrongReviewHost, reason="default review of local work dispatches remotely")
+@pytest.mark.parametrize(
+    ("kinds", "item", "worker_role"),
+    [
+        pytest.param(None, {"worker": "research"}, "research", id="local-research"),
+        pytest.param(
+            {"shell": {"worker": "job", "host": "box"}},
+            {"kind": "shell", "host": "local", "command": "echo ok"},
+            hosts.JOB,
+            id="local-job-overrides-box-kind",
+        ),
+    ],
+)
+def test_default_review_of_local_work_dispatches_locally(
+    monkeypatch: pytest.MonkeyPatch, kinds: dict[str, Any] | None, item: dict[str, Any], worker_role: str
+) -> None:
+    monkeypatch.setitem(hosts.PROFILES["role"], "research", hosts.PROFILES["role"]["research"] | {"host": "local"})
+    monkeypatch.setitem(hosts.PROFILES["role"], "review", hosts.PROFILES["role"]["review"] | {"host": "remote"})
+    base = {"id": "work", "brief": "Produce local evidence", "criteria": [{"text": "Evidence verified"}]}
+    defn = {"deliverable": "Review local work", "items": [base | item]} | ({"kinds": kinds} if kinds else {})
+    story = setup_lane_story()
+    start_effs = story("drive.started", "lane-a", drive=defn)
+    wid = f"task-{story.state.seq}.work"
+    rev_id, work_task = f"{wid}.review", story.state[wid]
+    assert work_task.role == worker_role and work_task.needs["children"] == [rev_id]
+    if worker_role == hosts.JOB:
+        assert work_task.needs["host"] == "local" and story.state[work_task.ask].kinds["shell"]["host"] == "box"
+    [work_start] = [e for e in start_effs if e.kind == "run.start" and e.data["about"] == wid]
+    work_run = story.state[work_start.data["run"]]
+    assert hosts.host(work_run) == "local" and not hosts.boxed(work_task)
+    end_effs = story("run.ended", work_run.id, outcome="ok", result="local evidence ready")
+    assert not story.state[wid].open and story.state[wid].outcome == "ok"
+    rev_task = story.state[rev_id]
+    assert rev_task.open and rev_task.after == (wid,)
+    [rev_start] = [e for e in end_effs if e.kind == "run.start" and e.data["about"] == rev_id]
+    rev_run = story.state[rev_start.data["run"]]
+    assert rev_start.data["role"] == rev_task.role == rev_run.role and rev_run.open and rev_run.held is None
+    rev_host = hosts.host(rev_run)
+    if rev_host != "local" or hosts.boxed(rev_task):
+        raise WrongReviewHost(f"review {rev_id} ({rev_task.role}) dispatched to {rev_host!r}")
