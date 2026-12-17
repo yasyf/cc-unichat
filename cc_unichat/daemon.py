@@ -359,7 +359,15 @@ class Daemon:
         retitling = sum(1 for _, e in pending if e.kind == "title" and e.data.get("stale"))
         missing = [d.id for d in self.state.of(Decision) if d.answer is not None and d.answered_at is None]
         answered_at = self.log.last_at("decision.answered", missing)
-        pairs = (("titling", titling), ("retitling", retitling), ("answered_at", answered_at), ("stopping", stopping))
+        unbound = [d for d in self.state.of(Decision) if d.answer is not None and d.answer_seq is None]
+        answer_seq = self.log.seq_at("decision.answered", {d.id: answered_at.get(d.id, d.answered_at) for d in unbound})
+        pairs = (
+            ("titling", titling),
+            ("retitling", retitling),
+            ("answered_at", answered_at),
+            ("stopping", stopping),
+            ("answer_seq", answer_seq),
+        )
         extra = {k: v for k, v in pairs if v}
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
         runs = {r.id for r in state.live(Run) if not r.lapses and not reduce.task_stopped(state, r)}
