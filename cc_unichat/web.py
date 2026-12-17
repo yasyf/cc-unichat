@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote
 
-from . import config, context, effects, hosts, pages, prcard, spend, webhook
+from . import config, context, effects, hosts, pages, prcard, reduce, spend, webhook
 from . import run as runner
 from .changes import APPROVE, PR_ID, Approval, Change, change_id, resolve_change, spawned
 from .daemon import STARTING, Daemon
@@ -670,6 +670,10 @@ class Web:
             if event.subject == task or (isinstance(moved, Run) and moved.about == task):
                 woke.set()
         if not self.streams:
+            return
+        if reduce.quiet_alive(before, after, event) and (
+            not isinstance(moved, Run) or moved.tokens == before[event.subject].tokens
+        ):
             return
         m = moment(event, after, lane_names(after))
         was = before.subjects.get(m["subject"]) if m and m["kind"] in ("merged", "run.ended") else None
