@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -91,6 +91,18 @@ printf '%s\\n' "$*" >> "$FAKE_LOG/uv"
 
 def result(fixture: Path) -> dict:
     return json.loads(fixture.read_text().splitlines()[-1])
+
+
+def prompt(
+    state: State,
+    data: Mapping[str, Any],
+    resumed: bool = False,
+    *,
+    changed: Mapping[str, Any] | None = None,
+    notes: Mapping[str, str] | None = None,
+) -> bytes:
+    inputs = run.prompt_inputs(state, data, resumed)
+    return run.prompt_body(state, data, *inputs, resumed, changed=changed, notes=notes)
 
 
 def fake_agent(name: str, stream_var: str) -> str:
@@ -2430,7 +2442,7 @@ def test_the_side_chat_is_told_the_block_format_of_its_say_since_its_first_call_
 ) -> None:
     monkeypatch.setattr(run, "HOME", tmp_path)
     state = State().put(Run(id="run-6", wait=None, role="side", about="ask-5"))
-    body = json.loads(run.prompt(state, {"run": "run-6", "role": "side", "about": "ask-5", "events": []}))["role"]
+    body = json.loads(prompt(state, {"run": "run-6", "role": "side", "about": "ask-5", "events": []}))["role"]
     flat = " ".join(body.split())
     assert 'Each block is {"kind": ..., ...}: text {"text"}' in flat and "{target|words}" in flat
 
@@ -2443,7 +2455,7 @@ def test_a_side_chat_is_told_the_ask_its_say_answers(tmp_path: Path, monkeypatch
     state, _ = log.append(state, 0.0, "owner.said", "C1/2.0", {"text": "and this", "channel": "C1"})
     state, outbox = log.append(state, 0.0, "judge.answered", "ask-3", {"question": "route", "lane": "lane-a"})
     [side] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
-    ask = json.loads(run.prompt(state, side))["ask"]
+    ask = json.loads(prompt(state, side))["ask"]
     assert (ask, state[ask].front, side["role"]) == ("ask-3", side["run"], "side")
 
 
@@ -2470,7 +2482,7 @@ def test_a_turn_resumes_only_while_the_cache_is_warm_and_always_gets_the_project
     assert (r := warm_run(gpt, "lane-a", 100.0 + codex.WARM - 1)) and r.session == "s-1"
     assert warm_run(gpt, "lane-a", 100.0 + codex.WARM + 1) is None
     assert warm_run(state.put(Run(**{**ended.__dict__, "outcome": "failed"})), "lane-a", 101.0) is None
-    turn = json.loads(run.prompt(state, {"run": "run-2", "role": "owner", "about": "lane-a", "events": []}))
+    turn = json.loads(prompt(state, {"run": "run-2", "role": "owner", "about": "lane-a", "events": []}))
     assert turn["events"] == [] and turn["projection"]["subject"]["id"] == "lane-a"
     assert command("owner", "s-1", True)[0][-3:] == ["resume", "s-1", "-"]
 
@@ -2489,7 +2501,7 @@ def test_a_cold_turn_is_handed_the_events_it_wakes_for_not_their_numbers(
     ):
         state, outbox = log.append(state, 0.0, kind, subject, data)
     [turn] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
-    [answered] = json.loads(run.prompt(state, turn))["events"]
+    [answered] = json.loads(prompt(state, turn))["events"]
     assert (answered["kind"], answered["subject"], answered["data"]) == ("decision.answered", "dec-3", {"answer": "b"})
     assert "returned" not in answered
 
@@ -2517,7 +2529,7 @@ def test_a_returned_post_carries_its_return_reasons_in_the_lanes_prompt(
     refusal = {"kind": "publish", "error": "SlackRefused('channel_not_found')", "refused": {"post": post}}
     state, outbox = log.append(state, 0.0, "effect.failed", "9.0", refusal)
     [again] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
-    [refused] = json.loads(run.prompt(state, again))["events"]
+    [refused] = json.loads(prompt(state, again))["events"]
     assert (refused["kind"], refused["doc"]) == ("effect.failed", said)
     assert "SlackRefused('channel_not_found')" in refused["returned"][0]
 
@@ -2545,7 +2557,7 @@ def test_a_lost_post_without_refusal_carries_its_return_reason_and_doc_in_the_la
             state, float(n) * 30.0, "deadline.fired", post, {"deadline": state[post].wait.deadline}
         )
     [again] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
-    [lost] = json.loads(run.prompt(state, again))["events"]
+    [lost] = json.loads(prompt(state, again))["events"]
     assert (lost["kind"], lost["subject"], lost["doc"]) == ("deadline.fired", post, said)
     assert lost["returned"] == [f"it could not be delivered after {reduce.PUBLISH_TRIES} tries"]
 
@@ -2577,7 +2589,7 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
     refusal = {"kind": "publish", "error": "SlackRefused('invalid_blocks')", "refused": {"post": bad_post}}
     state, outbox = log.append(state, 1.2, "effect.failed", "9.0", refusal)
     [again] = [effect.data for _, effect in outbox if effect.kind == "run.start"]
-    events = json.loads(run.prompt(state, again))["events"]
+    events = json.loads(prompt(state, again))["events"]
     by_seq = {e["seq"]: e for e in events}
     assert "returned" not in by_seq[5] and "doc" not in by_seq[5]
     assert "returned" not in by_seq[advice_seq] and "doc" not in by_seq[advice_seq]
@@ -2594,7 +2606,7 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
     state, outbox = log.append(state, 1.7, "effect.failed", "10.0", bad_edit)
     fail_seq = state.seq
     [dec_turn] = [e.data for _, e in outbox if e.kind == "run.start" and e.data["run"] == state["lane-a"].run]
-    [refused_edit] = json.loads(run.prompt(state, dec_turn))["events"]
+    [refused_edit] = json.loads(prompt(state, dec_turn))["events"]
     assert refused_edit["doc"] == revised
     assert refused_edit["returned"] == ["it could not be updated: SlackRefused('invalid_blocks')"]
     assert run.returned(state, Event(99, 2.0, "deadline.fired", card_id, {"deadline": 30.0})) == {
@@ -2603,7 +2615,7 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
     }
 
     state, _ = log.append(state, 1.8, "post.published", card_id, {"ref": "https://s/archives/C1/p9"})
-    [after_late_pub] = json.loads(run.prompt(state, dec_turn))["events"]
+    [after_late_pub] = json.loads(prompt(state, dec_turn))["events"]
     assert after_late_pub["seq"] == fail_seq and "returned" not in after_late_pub and "doc" not in after_late_pub
 
     state, _ = log.append(state, 1.9, "decide", "ask-1", {"doc": {**card_doc, "title": "Ship v3?"}, "replaces": dec_id})
@@ -2614,7 +2626,7 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
     assert run.returned(state, Event(fail2_seq, 2.0, "effect.failed", "11.0", bad_edit)) == {}
     state, outbox = log.append(state, 2.3, "run.ended", dec_turn["run"], {"outcome": "ok"})
     [post_answer_turn] = [e.data for _, e in outbox if e.kind == "run.start" and e.data["run"] == state["lane-a"].run]
-    by_seq2 = {e["seq"]: e for e in json.loads(run.prompt(state, post_answer_turn))["events"]}
+    by_seq2 = {e["seq"]: e for e in json.loads(prompt(state, post_answer_turn))["events"]}
     assert "returned" not in by_seq2[fail2_seq] and "doc" not in by_seq2[fail2_seq]
 
     state, _ = log.append(state, 2.4, "decide", "ask-1", {"doc": card_doc})
@@ -2625,7 +2637,7 @@ def test_forward_advice_and_already_sent_posts_are_never_marked_returned_in_prom
     state, _ = log.append(state, 2.6, "post.published", unsent_card, {"ref": "https://s/archives/C1/p10"})
     state, outbox = log.append(state, 2.7, "run.ended", post_answer_turn["run"], {"outcome": "ok"})
     [late_card_turn] = [e.data for _, e in outbox if e.kind == "run.start" and e.data["run"] == state["lane-a"].run]
-    by_seq3 = {e["seq"]: e for e in json.loads(run.prompt(state, late_card_turn))["events"]}
+    by_seq3 = {e["seq"]: e for e in json.loads(prompt(state, late_card_turn))["events"]}
     assert (
         state[unsent_dec].open and "returned" not in by_seq3[unsent_fail_seq] and "doc" not in by_seq3[unsent_fail_seq]
     )
@@ -2660,7 +2672,7 @@ def test_a_tell_sent_before_the_coordinator_starts_reaches_its_first_prompt_once
     state, _ = log.append(state, 0.0, "tell", side, {"run": side, "text": "he overruled the card"})
     assert state[lead["run"]].stream is None
 
-    told = [e for e in json.loads(run.prompt(state, lead))["events"] if e["kind"] == "tell"]
+    told = [e for e in json.loads(prompt(state, lead))["events"] if e["kind"] == "tell"]
     assert [e["data"]["text"] for e in told] == ["he overruled the card"]
     started = {"stream": "/s/2.jsonl", "pid": 7, "host": "local", "read": len(state[lead["run"]].inbox)}
     state, _ = log.append(state, 0.0, "run.started", lead["run"], started)
@@ -3414,15 +3426,15 @@ async def test_curated_brief_fresh_restart_and_context_meter(tmp_path: Path, mon
     assert warm_run(state, "lane-a", 110.0, since=lane.curated) is None
     assert (r := warm_run(state, "lane-a", 110.0, since=80.0)) and r.session == "s-1"
     wake = {"run": "run-1", "role": "owner", "about": "lane-a", "events": []}
-    resumed = json.loads(run.prompt(state, wake, resumed=True))
+    resumed = json.loads(prompt(state, wake, resumed=True))
     posting = config.text("voice/turn.md").strip()
     assert resumed.pop("now") and resumed == {"events": [], "posting": posting, "session": {"context": 84213}}
-    assert "posting" not in json.loads(run.prompt(state, wake | {"role": "builder"}, resumed=True))
-    assert json.loads(run.prompt(state, wake | {"role": "side"}, resumed=True))["posting"] == posting
-    restarted = json.loads(run.prompt(state, wake, resumed=False))
+    assert "posting" not in json.loads(prompt(state, wake | {"role": "builder"}, resumed=True))
+    assert json.loads(prompt(state, wake | {"role": "side"}, resumed=True))["posting"] == posting
+    restarted = json.loads(prompt(state, wake, resumed=False))
     assert restarted["projection"]["brief"] == "Goal: ship" and "brief" not in restarted["projection"]["subject"]
     bare = state.put(Lane(id="lane-b", wait=until("run-9"), channel="C1"))
-    empty = json.loads(run.prompt(bare, {"run": "run-1", "role": "owner", "about": "lane-b", "events": []}))
+    empty = json.loads(prompt(bare, {"run": "run-1", "role": "owner", "about": "lane-b", "events": []}))
     assert "brief" not in empty["projection"]
 
 
@@ -4159,9 +4171,9 @@ def test_parent_child_lane_family_rulings_travel_to_coordinators_and_tasks_only(
     assert ruling_ids("lane-other") == ["ruling-1", "ruling-3", "ruling-8"]
     assert ruling_ids("task-6") == ["ruling-1", "ruling-3", "ruling-8"]
 
-    owner_body = json.loads(run.prompt(state, {"run": "run-10", "role": "owner", "about": "lane-parent"}))
-    task_body = json.loads(run.prompt(state, {"run": "run-11", "role": "builder", "about": "task-2"}))
-    other_body = json.loads(run.prompt(state, {"run": "run-12", "role": "builder", "about": "task-6"}))
+    owner_body = json.loads(prompt(state, {"run": "run-10", "role": "owner", "about": "lane-parent"}))
+    task_body = json.loads(prompt(state, {"run": "run-11", "role": "builder", "about": "task-2"}))
+    other_body = json.loads(prompt(state, {"run": "run-12", "role": "builder", "about": "task-6"}))
     assert [r["id"] for r in owner_body["projection"]["rulings"]] == ruling_ids("lane-parent")
     assert [r["id"] for r in task_body["projection"]["rulings"]] == ruling_ids("task-2")
     assert [r["id"] for r in other_body["projection"]["rulings"]] == ruling_ids("task-6")
@@ -4265,9 +4277,9 @@ def test_superseded_event_rulings_are_omitted_from_projections_while_history_and
     assert [r["id"] for r in run.projection(state, "lane-b")["rulings"]] == want_b
     assert [r["id"] for r in run.projection(state, "task-2")["rulings"]] == want_b
 
-    owner_body = json.loads(run.prompt(state, {"run": "run-10", "role": "owner", "about": "lane-a"}))
-    task_a_body = json.loads(run.prompt(state, {"run": "run-11", "role": "implement", "about": "task-1"}))
-    task_b_body = json.loads(run.prompt(state, {"run": "run-12", "role": "builder", "about": "task-2"}))
+    owner_body = json.loads(prompt(state, {"run": "run-10", "role": "owner", "about": "lane-a"}))
+    task_a_body = json.loads(prompt(state, {"run": "run-11", "role": "implement", "about": "task-1"}))
+    task_b_body = json.loads(prompt(state, {"run": "run-12", "role": "builder", "about": "task-2"}))
     assert [r["id"] for r in owner_body["projection"]["rulings"]] == want_a
     assert [r["id"] for r in task_a_body["projection"]["rulings"]] == want_a
     assert [r["id"] for r in task_b_body["projection"]["rulings"]] == want_b
@@ -4317,7 +4329,7 @@ def test_preexisting_ruling_history_omits_superseded_rulings_across_log_replay_a
         for old_id in (r_direct_1, r_chain_1, r_chain_2):
             assert old_id in candidate.subjects
         assert [r["id"] for r in run.projection(candidate, "lane-a")["rulings"]] == want
-        prompted = json.loads(run.prompt(candidate, start_eff.data))
+        prompted = json.loads(prompt(candidate, start_eff.data))
         assert [r["id"] for r in prompted["projection"]["rulings"]] == want
     assert [r["id"] for r in sent_proj["rulings"]] == want
 
@@ -4395,9 +4407,9 @@ def test_a_cold_owner_wake_carries_its_lane_notes_and_a_warm_one_does_not(
     state = State().put(Lane(id="lane-a", wait=OWNER, channel="C1"), owner)
     notes = {"read": "abc123", "text": "# Notes\nwaiting on task-9"}
     wake = {"run": owner.id, "role": "owner", "about": "lane-a"}
-    cold = json.loads(run.prompt(state, wake, notes=notes))
+    cold = json.loads(prompt(state, wake, notes=notes))
     assert cold["notes"] == notes and "projection" in cold
-    warm = json.loads(run.prompt(state, wake, resumed=True, notes=notes))
+    warm = json.loads(prompt(state, wake, resumed=True, notes=notes))
     assert "notes" not in warm and "projection" not in warm
 
 
@@ -4461,7 +4473,7 @@ def test_every_lane_turn_shows_each_live_run_with_its_start_and_latest_step_even
     assert not reduce.owner_ask(state, ask)
     wake = {"run": "run-owner", "about": "lane-a", "role": "owner", "events": []}
 
-    body = json.loads(run.prompt(state, wake, resumed=True))
+    body = json.loads(prompt(state, wake, resumed=True))
     assert body["running"] == [
         {
             "task": "task-3",
@@ -4483,9 +4495,9 @@ def test_every_lane_turn_shows_each_live_run_with_its_start_and_latest_step_even
             "started": "Wed 12:33 PM PST",
         },
     ]
-    assert json.loads(run.prompt(state, wake))["running"] == body["running"]
+    assert json.loads(prompt(state, wake))["running"] == body["running"]
     task_turn = {"run": "run-3", "about": "task-3", "role": "implement", "events": []}
-    assert "running" not in json.loads(run.prompt(state, task_turn))
+    assert "running" not in json.loads(prompt(state, task_turn))
 
 
 def test_cursor_summary_keeps_actions_while_steps_keeps_calls_names_mcp_and_dedupes(tmp_path: Path) -> None:
@@ -5193,7 +5205,7 @@ def test_cold_projection_carries_only_ledger_lines_since_last_brief_while_show_k
     assert "first decision" not in json.dumps(task_proj, default=sorted)
 
     cold = json.loads(
-        run.prompt(story.state, {"run": owner_run, "role": "owner", "about": "lane-a", "events": []}, resumed=False)
+        prompt(story.state, {"run": owner_run, "role": "owner", "about": "lane-a", "events": []}, resumed=False)
     )
     assert cold["projection"]["brief"] == "Summarized phase 1"
     assert cold["projection"]["ledger"] == ["third decision"]
@@ -5336,12 +5348,12 @@ def test_task_return_prompt_names_run_and_task_ids_and_owner_prompt_points_to_cc
         log.db.close()
 
     [turn] = [effect for _, effect in outbox if effect.kind == "run.start"]
-    resumed = json.loads(run.prompt(state, turn.data, resumed=True))
+    resumed = json.loads(prompt(state, turn.data, resumed=True))
     [ended] = resumed["events"]
     assert ended["subject"] == "run-5" and ended["task"] == "task-5"
     assert ended["data"] == {"outcome": "ok"}
 
-    cold = json.loads(run.prompt(state, turn.data, resumed=False))
+    cold = json.loads(prompt(state, turn.data, resumed=False))
     [cold_ended] = cold["events"]
     assert cold_ended["subject"] == "run-5" and cold_ended["task"] == "task-5"
     assert cold_ended["data"] == {"outcome": "ok"}
@@ -5505,7 +5517,7 @@ def test_oversized_fan_in_dependency_evidence_hands_off_ccu_show_references(
         )
         state = state.put(fan_in, fan_run, small, small_run, small_down, small_down_run)
 
-        raw = run.prompt(state, {"run": fan_run.id, "about": fan_in.id, "role": "research", "events": []}).decode()
+        raw = prompt(state, {"run": fan_run.id, "about": fan_in.id, "role": "research", "events": []}).decode()
         proj = json.loads(raw)["projection"]
         assert len(raw) < 50_000
         assert len(proj["evidence"]) == 21
@@ -5534,7 +5546,7 @@ def test_oversized_fan_in_dependency_evidence_hands_off_ccu_show_references(
                 assert shown["id"] == rid and shown["result"] == want
 
         small_proj = json.loads(
-            run.prompt(
+            prompt(
                 state, {"run": small_down_run.id, "about": small_down.id, "role": "research", "events": []}
             ).decode()
         )["projection"]
@@ -5693,8 +5705,8 @@ def test_returned_carries_task_outcome_and_its_changes_short_rows(
 
     live_state = live_state.put(replace(live_state["o/r#99"], wait=None, status="merged", verdict="green"))
     [turn] = [effect for _, effect in outbox if effect.kind == "run.start"]
-    [cold_ev] = json.loads(run.prompt(live_state, turn.data, resumed=False))["events"]
-    [warm_ev] = json.loads(run.prompt(live_state, turn.data, resumed=True))["events"]
+    [cold_ev] = json.loads(prompt(live_state, turn.data, resumed=False))["events"]
+    [warm_ev] = json.loads(prompt(live_state, turn.data, resumed=True))["events"]
     for ev in (cold_ev, warm_ev):
         assert ev["task"] == "task-5" and ev["outcome"] == "ok"
         assert ev["changes"] == [
@@ -7821,7 +7833,7 @@ async def test_owner_prompt_builds_once_off_loop_without_blocking_reads_or_scann
             proj_calls.clear()
             blocked_calls[0] = 0
             wake = {"run": owner_run, "about": "lane-a", "role": "owner", "events": []}
-            warm_direct = json.loads(run.prompt(server.state, wake, resumed=True))
+            warm_direct = json.loads(prompt(server.state, wake, resumed=True))
             assert proj_calls == [] and blocked_calls[0] == 0
             assert [r["task"] for r in warm_direct["running"]] == [running_task]
 
