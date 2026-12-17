@@ -12666,6 +12666,7 @@ async def test_drive_shell_phone_packs_decision_card_below_nav(tmp_path: Path) -
     daemon.submit("owner.said", "web/d1", {"text": "Harbor archive"})
     d1 = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d1, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
     daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Keep weekly archive?"}})
 
     channel = web.Web(daemon)
