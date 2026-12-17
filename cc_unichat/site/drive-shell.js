@@ -958,7 +958,7 @@ function renderNav(ctx) {
 function receiptHtml(decId, decision) {
   const rec = receiptFor(decId, decision);
   const undoSeq = Number.isInteger(decision?.answer_seq) ? ` data-answer-seq="${decision.answer_seq}"` : '';
-  const undoKey = controlKey('undo', decId, decision?.answer_seq ?? rec?.answerSeq ?? '', decision?.answer ?? rec?.recorded ?? '');
+  const undoKey = controlKey('undo', decId, decision?.answer_seq ?? rec?.answerSeq ?? '');
   const recheckKey = controlKey('receipt-recheck', decId);
   const undoButton = (label = 'Undo') => (canUndo(decision)
     ? `<button type="button" class="text-button" data-key="${esc(undoKey)}" data-undo="${esc(decId)}"${undoSeq}${isPending(decId) ? ' disabled' : ''}>${esc(label)}</button>`
