@@ -467,11 +467,13 @@ function activeDecisionContext() {
     return { item: direct, index: list.indexOf(direct), total: list.length, fromQueue: true };
   }
   if (requested) {
-    const dec = decisionOf(requested);
+    const dec = view.decisions?.[requested] ? decisionOf(requested) : null;
     if (dec) {
       focusId = dec.id;
       return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false };
     }
+    focusId = null;
+    return { missingItem: requested };
   }
   const picked = list.find((q) => q.id === focusId) ?? list[0] ?? null;
   if (!picked) {

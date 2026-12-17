@@ -13706,6 +13706,84 @@ async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_clas
 
 
 @pytest.mark.anyio
+async def test_drive_shell_wrong_drive_queue_link_never_shows_another_decisions_picks(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_285.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit("decide", d_a, {"doc": QUESTION | {"title": "Keep weekly archive?"}})
+    dec_a = f"dec-{daemon.state.seq}"
+
+    daemon.submit("owner.said", "web/db", {"text": "Linden ledger"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-linden", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Ledger replay check", "needs": {"node": "work"}})
+    daemon.submit("decide", d_b, {"doc": QUESTION | {"title": "Prune cold snapshots?"}})
+    dec_b = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const decA = {json.dumps(dec_a)};
+      const waitFor = (pred) => new Promise((r, rej) => {{
+        const end = performance.now() + 4000;
+        const tick = () => (pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick));
+        tick();
+      }});
+      await window.__ccuReady();
+      const missing = {{
+        id: document.querySelector('[data-missing-item]')?.dataset.missingItem ?? null,
+        title: document.querySelector('.ds-empty-title')?.textContent?.trim() ?? '',
+        hasCard: Boolean(document.querySelector('.ds-card')),
+        picks: document.querySelectorAll('[data-answer], .ds-pick-btn').length,
+        selectedDrive: document.querySelector('.drive-link.selected')?.dataset.drive ?? null,
+        selectedNav: Boolean(document.querySelector('.ds-nav-item.selected')),
+      }};
+      document.querySelector('[data-missing-item] a.ds-secondary-btn').click();
+      await waitFor(() => Boolean(document.querySelector(`[data-answer="${{decA}}"]`)));
+      const afterBack = {{
+        question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+        answer: document.querySelector('[data-answer]')?.dataset.answer ?? null,
+        hasMissing: Boolean(document.querySelector('[data-missing-item]')),
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{ missing, afterBack }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_b}?drive={d_a}", tmp_path / "wrong-drive", size=(1280, 720), wait=wait_js
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["missing"] == {
+        "id": dec_b,
+        "title": "This item is not in this drive",
+        "hasCard": False,
+        "picks": 0,
+        "selectedDrive": d_a,
+        "selectedNav": False,
+    }
+    assert got["afterBack"] == {"question": "Keep weekly archive?", "answer": dec_a, "hasMissing": False}
+    assert daemon.state[dec_a].open and daemon.state[dec_a].answer is None
+    assert daemon.state[dec_b].open and daemon.state[dec_b].answer is None
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("n", [1, 1000])
 async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction(n: int, tmp_path: Path) -> None:
     retry_brief, secret, tok = "Rebuild parser index", "ghp_1234567890abcdef", {"opus/input": 100}
