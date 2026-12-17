@@ -3684,6 +3684,9 @@ async def test_api_steps_and_item_redact_tokens_and_query_secrets(tmp_path: Path
                 ]
             ),
             "safe": "task-123456789012345 ask-123456789012345 sk-123456789",
+            "header": "X-Ccu-Token: headerplaceholder0123",
+            "page": '<meta name="ccu-token" content="metaplaceholder4567">',
+            "code": (code := '{"X-Ccu-Token": token} <meta name="ccu-token" content="{{token}}">'),
         }
     )
     stream.write_text(
@@ -3743,6 +3746,8 @@ async def test_api_steps_and_item_redact_tokens_and_query_secrets(tmp_path: Path
         )
         assert inner["tokens"] == " ".join(["…"] * 10)
         assert inner["safe"] == "task-123456789012345 ask-123456789012345 sk-123456789"
+        assert (inner["header"], inner["page"]) == ("X-Ccu-Token: …", '<meta name="ccu-token" content="…">')
+        assert inner["code"] == code
 
         item_status, item_body = await get("/api/item/run-2")
         assert item_status == b"HTTP/1.1 200 OK"

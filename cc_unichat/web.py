@@ -45,7 +45,8 @@ CUSTOM = "Not recorded: custom frames may not send write actions."
 UNDONE = "Undo did not apply: the answer changed or this tab is out of date. Save drafts, then reload to see it."
 SLIM_RUN_DROPS = frozenset("attach outcome result progress has_steps summary task_title held ask".split())
 SECRET = re.compile(
-    r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=)[^&\s\"'\\]+)"
+    r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=|(?:x-ccu-token\\*[\"']?:\s*"
+    r"\\*[\"']?|name=\\*[\"']ccu-token\\*[\"']\s+content=\\*[\"'])(?=[\w-]{16}))[^&\s\"'\\]+)"
     r"|(?:(?<![\w-])|(?<=\\[nrt]))(?:gh[posur]_|github_pat_|sk-|xox[bp]-|xapp-)[A-Za-z0-9_-]{10,}"
 )
 
