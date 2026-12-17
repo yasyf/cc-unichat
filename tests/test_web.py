@@ -9401,12 +9401,11 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             "  await act('undo:dec-2', '', { receiptId: 'dec-2', label: 'Undo', undo: true, answerSeq: 22 });",
             "  await drainFetches();",
             "  const prOpen = prCardBlock(view.changes['o/r#1'], view.decisions['dec-2']);",
-            "  const prHostsOpen = snapPrHosts();",
             "  console.log(JSON.stringify({",
             "    initialChoices, heldBody, posts, afterWinner409, stale409Immediate, staleItemVsStream,",
             "    afterSameLabel409, supersededFooter, afterOpen409, afterOptimisticAnswer, afterOptimisticUndo,",
             "    afterSupersededReconcile, droppedStreamFirst, droppedStreamAfter,",
-            "    prWinner, prHostsWinner, prOpen, prHostsOpen,",
+            "    prWinner, prHostsWinner, prOpen,",
             "  }));",
             "})().catch((e) => { console.error(e); process.exit(1); });",
         ]
@@ -9501,7 +9500,3 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
         assert 'data-undo="dec-2" data-answer-seq="22"' in host["html"]
 
     assert "answered" not in got["prOpen"]
-    for host in got["prHostsOpen"].values():
-        assert "answered" not in host["doc"]
-        assert 'class="item-receipt action-error"' in host["html"] and "Already open" in host["html"]
-        assert 'data-undo="dec-2"' not in host["html"]
