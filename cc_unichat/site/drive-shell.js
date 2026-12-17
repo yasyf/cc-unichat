@@ -222,7 +222,6 @@ let switchTimer = null;
 let refreshing = false;
 let staleAsOf = null;
 let focusId = null;
-let navSelectedId = null;
 let switcherFilter = '';
 let reloadPending = false;
 let reloading = false;
@@ -906,7 +905,6 @@ function renderNav(ctx) {
   if (switching || !view) {
     nav.hidden = true;
     appletPreview.patchDom(nav, '');
-    navSelectedId = null;
     body.classList.add('ds-body-single');
     return;
   }
@@ -915,7 +913,6 @@ function renderNav(ctx) {
   if (!list.length && !answered.length) {
     nav.hidden = true;
     appletPreview.patchDom(nav, '');
-    navSelectedId = null;
     body.classList.add('ds-body-single');
     return;
   }
@@ -947,12 +944,19 @@ function renderNav(ctx) {
 
   const openCount = openQueueItems().length;
   appletPreview.patchDom(nav, `${list.length ? `<div class="ds-nav-head" data-key="nav-head"><span class="eyebrow">Waiting on you</span><span class="ds-nav-count">${openCount}</span></div><ol class="ds-nav-list" data-key="nav-list">${rowsHtml}</ol>` : ''}${answeredHtml}`);
-  const selectedId = ctx?.item?.id ?? null;
-  const selectedChip = $('.ds-nav-item.selected', nav);
-  if (selectedChip && selectedId !== navSelectedId && window.innerWidth <= 720) {
-    selectedChip.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  const navList = window.innerWidth <= 720 ? $('.ds-nav-list', nav) : null;
+  if (navList && navList.scrollWidth > navList.clientWidth) {
+    const selectedChip = $('.ds-nav-item.selected', navList);
+    if (selectedChip) {
+      const rowRect = navList.getBoundingClientRect();
+      const chipRect = selectedChip.getBoundingClientRect();
+      if (chipRect.left < rowRect.left || chipRect.width >= rowRect.width) {
+        navList.scrollLeft = Math.max(0, Math.floor(navList.scrollLeft + chipRect.left - rowRect.left));
+      } else if (chipRect.right > rowRect.right) {
+        navList.scrollLeft = Math.ceil(navList.scrollLeft + chipRect.right - rowRect.right);
+      }
+    }
   }
-  navSelectedId = selectedId;
 }
 
 function receiptHtml(decId, decision) {
