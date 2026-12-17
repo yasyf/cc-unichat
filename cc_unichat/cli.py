@@ -226,6 +226,8 @@ async def serve() -> None:
     finally:
         pre.cancel()
         await asyncio.gather(pre, return_exceptions=True)
+        if running.ready:
+            running.log.reconcile_leases(running.state)
 
 
 @main.command()

@@ -187,6 +187,46 @@ def start_prep(state: State, data: Mapping[str, Any]) -> str | None:
     return "claim" if h == "remote" else "checkout" if h == "local" and p.get("checkout") else None
 
 
+def quiet_alive(state: State, subject: str, data: Mapping[str, Any], at: float) -> bool:
+    if "offset" in data or "frame" in data or data.get("ledger"):
+        return False
+    run = state.subjects.get(subject)
+    if not (isinstance(run, Run) and run.open and run.held is None and run.lapses == 0):
+        return False
+    if run.wait.deadline is None or run.wait.until or run.wait.owner:
+        return False
+    about = state.subjects.get(run.about)
+    if (isinstance(about, Task) and not about.open) or hosts.run_fenced(state, run):
+        return False
+    if reduce.lane_stopped(state, reduce.lane_of_run(state, run)):
+        return False
+    if (data.get("progress") or run.progress, data.get("pid", run.pid), data.get("context", run.context)) != (
+        run.progress,
+        run.pid,
+        run.context,
+    ):
+        return False
+    raw_usd, raw_tok = data.get("dollars"), data.get("tokens")
+    paid = spend.has_usage(raw_usd, raw_tok)
+    dollars = run.dollars if not paid or raw_usd is None else max(0.0, float(raw_usd))
+    tokens = run.tokens if not paid or raw_tok is None else {k: max(0, v) for k, v in raw_tok.items()}
+    usage = "partial" if spend.has_usage(dollars, tokens) else run.usage
+    if (dollars, tokens, usage, run.session or data.get("session")) != (
+        run.dollars,
+        run.tokens,
+        run.usage,
+        run.session,
+    ):
+        return False
+    budget = state.subjects.get(spend.BUDGET)
+    if budget and budget.wait and budget.wait.deadline is not None and at >= budget.wait.deadline:
+        return False
+    hours = getattr(budget, "long_run_hours", None)
+    return not (
+        hours and hours > 0 and not run.warned and run.started is not None and at - run.started >= float(hours) * 3600
+    )
+
+
 class Daemon:
     def __init__(
         self,
@@ -225,6 +265,10 @@ class Daemon:
     ) -> State:
         if not self.ready:
             raise RuntimeError(STARTING)
+        if kind == "run.alive" and done is None and queued is None:
+            if quiet_alive(self.state, subject, data, at := self.now()):
+                self.log.renew(subject, at + reduce.RUN_LEASE)
+                return self.state
         if done is None and kind not in ("deadline.fired", "daemon.started", "host.woke"):
             self.drain()
         return self.append(kind, subject, data, done, queued)
@@ -334,8 +378,17 @@ class Daemon:
 
     def drain(self) -> None:
         for deadline, id in clock.deadlines(self.state):
-            if deadline <= self.now() and id not in self.publishing.values():
-                self.submit("deadline.fired", id, {"deadline": deadline})
+            if deadline > (now := self.now()):
+                break
+            if id in self.publishing.values():
+                continue
+            sub = self.state.subjects.get(id)
+            if isinstance(sub, Run) and sub.open and sub.wait.deadline == deadline:
+                if sub.held is None and sub.lapses == 0 and not reduce.task_stopped(self.state, sub):
+                    if (renewed := self.log.lease(id)) is not None and renewed > now:
+                        self.state = self.log.apply_lease(self.state, sub, renewed)
+                        continue
+            self.submit("deadline.fired", id, {"deadline": deadline})
 
     def fire(self) -> None:
         self.drain()
