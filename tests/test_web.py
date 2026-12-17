@@ -10173,6 +10173,21 @@ async def test_drive_shell_moves_answered_row_out_of_waiting_and_keeps_receipt_a
         const tick = () => pred() ? r() : performance.now() > end ? rej(new Error(label)) : requestAnimationFrame(tick);
         tick();
       });
+      const tap = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) throw new Error(`missing ${sel}`);
+        const rect = el.getBoundingClientRect();
+        if (
+          getComputedStyle(el).visibility === 'hidden'
+          || rect.width <= 0
+          || rect.height <= 0
+          || (el.checkVisibility && !el.checkVisibility())
+        ) {
+          throw new Error(`hidden ${sel}`);
+        }
+        el.click();
+        return { width: Math.round(rect.width), height: Math.round(rect.height) };
+      };
       const snap = () => ({
         waitingCount: document.querySelector('.ds-nav-count')?.textContent?.trim() ?? null,
         waitingKeys: [...document.querySelectorAll('.ds-nav-list li')].map((li) => li.dataset.key),
@@ -10184,10 +10199,11 @@ async def test_drive_shell_moves_answered_row_out_of_waiting_and_keeps_receipt_a
         receipt: document.querySelector('.ds-receipt')?.textContent?.trim() ?? '',
         hasUndo: Boolean(document.querySelector('[data-undo="dec-5013"]')),
         hasPick: Boolean(document.querySelector('[data-answer="dec-5013"]')),
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
       });
       await window.__ccuReady();
       await waitFor(() => Boolean(document.querySelector('[data-answer="dec-5013"]')), 'ready');
-      document.querySelector('[data-answer="dec-5013"]').click();
+      tap('[data-answer="dec-5013"]');
       await waitFor(
         () => (document.querySelector('[data-key="receipt-dec-5013"]')?.textContent ?? '').includes('Saved'),
         'saved',
@@ -10196,16 +10212,16 @@ async def test_drive_shell_moves_answered_row_out_of_waiting_and_keeps_receipt_a
       await raf2();
       const afterPick = snap();
 
-      document.querySelector('.ds-switcher .drive-trigger').click();
+      tap('.ds-switcher .drive-trigger');
       await raf2();
-      document.querySelector('.drive-link[data-drive="ask-502"]').click();
+      tap('.drive-link[data-drive="ask-502"]');
       await waitFor(
         () => (document.querySelector('.ds-question')?.textContent ?? '').includes('Meridian billing'),
         'ask-502',
       );
-      document.querySelector('.ds-switcher .drive-trigger').click();
+      tap('.ds-switcher .drive-trigger');
       await raf2();
-      document.querySelector('.drive-link[data-drive="ask-501"]').click();
+      tap('.drive-link[data-drive="ask-501"]');
       await waitFor(
         () => (document.querySelector('.ds-switcher .drive-current')?.textContent ?? '').includes('Harbor sync')
           && !(document.querySelector('.ds-state')?.textContent ?? '').includes('refreshing'),
@@ -10214,43 +10230,51 @@ async def test_drive_shell_moves_answered_row_out_of_waiting_and_keeps_receipt_a
       await raf2();
       const afterSwitchBack = snap();
 
-      document.querySelector('.ds-answered-fold > summary').click();
+      const answeredSummaryBox = tap('.ds-answered-fold > summary');
       await raf2();
-      document.querySelector('.ds-answered-list a[href*="dec-5013"]').click();
+      const answeredLinkBox = tap('.ds-answered-list a[href*="dec-5013"]');
       await waitFor(() => document.querySelector('.ds-card')?.dataset.key === 'card-dec-5013', 'reopen');
       await raf2();
       const afterReopen = snap();
 
-      document.querySelector('[data-undo="dec-5013"]').click();
+      const undoBox = tap('[data-undo="dec-5013"]');
       await waitFor(() => Boolean(document.querySelector('.ds-nav-list li[data-key="nav-dec-5013"]'))
         && (document.querySelector('[data-key="receipt-dec-5013"]')?.textContent ?? '').includes('Undone'), 'undo');
       await raf2();
       document.documentElement.dataset.probe = JSON.stringify({
         afterPick, afterSwitchBack, afterReopen, afterUndo: snap(),
+        boxes: { answeredSummaryBox, answeredLinkBox, undoBox },
       });
     })()"""
+    runs: dict[int, dict[str, Any]] = {}
     try:
-        dom, _ = await picture.capture(
-            f"{base}?shell=drive&fixture=preview&staleFetch=dec-5013&clearCache=1#/queue/dec-5013?drive=ask-501",
-            tmp_path / "grouping",
-            size=(1280, 800),
-            wait=wait_js,
-        )
+        for size in ((390, 844), (1280, 800)):
+            dom, _ = await picture.capture(
+                f"{base}?shell=drive&fixture=preview&staleFetch=dec-5013&clearCache=1#/queue/dec-5013?drive=ask-501",
+                tmp_path / f"grouping-{size[0]}",
+                size=size,
+                wait=wait_js,
+            )
+            runs[size[0]] = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
     finally:
         server.close()
 
-    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
-    for key in ("afterPick", "afterSwitchBack", "afterReopen"):
-        assert got[key]["waitingCount"] == "2"
-        assert got[key]["waitingKeys"] == ["nav-dec-5011", "nav-dec-5012"]
-        assert got[key]["answeredCount"] == "2"
-        assert any("dec-5013" in href for href in got[key]["answeredHrefs"])
-    for key in ("afterPick", "afterReopen"):
-        assert got[key]["cardKey"] == "card-dec-5013"
-        assert "✓ Saved · Keep single lease check" in got[key]["receipt"]
-        assert got[key]["hasUndo"] is True
-    assert got["afterReopen"]["answeredOpen"] is True
-    assert got["afterUndo"]["waitingCount"] == "3"
-    assert "nav-dec-5013" in got["afterUndo"]["waitingKeys"]
-    assert got["afterUndo"]["answeredCount"] == "1"
-    assert "✓ Undone" in got["afterUndo"]["receipt"] and got["afterUndo"]["hasPick"] is True
+    for width, got in runs.items():
+        for key in ("afterPick", "afterSwitchBack", "afterReopen"):
+            assert got[key]["waitingCount"] == "2"
+            assert got[key]["waitingKeys"] == ["nav-dec-5011", "nav-dec-5012"]
+            assert got[key]["answeredCount"] == "2"
+            assert any("dec-5013" in href for href in got[key]["answeredHrefs"])
+            assert got[key]["overflowX"] is False
+        for key in ("afterPick", "afterReopen"):
+            assert got[key]["cardKey"] == "card-dec-5013"
+            assert "✓ Saved · Keep single lease check" in got[key]["receipt"]
+            assert got[key]["hasUndo"] is True
+        assert got["afterReopen"]["answeredOpen"] is True
+        assert got["afterUndo"]["waitingCount"] == "3"
+        assert "nav-dec-5013" in got["afterUndo"]["waitingKeys"]
+        assert got["afterUndo"]["answeredCount"] == "1"
+        assert "✓ Undone" in got["afterUndo"]["receipt"] and got["afterUndo"]["hasPick"] is True
+        assert got["afterUndo"]["overflowX"] is False
+        if width <= 720:
+            assert all(box["height"] >= 44 for box in got["boxes"].values())
