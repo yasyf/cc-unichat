@@ -8948,3 +8948,81 @@ async def test_regular_dashboard_slack_race_shows_pending_confirmation_never_sav
         {"value": "Yes", "chosen": False, "disabled": True},
         {"value": "No", "chosen": True, "disabled": True},
     ]
+
+
+@pytest.mark.anyio
+async def test_applet_preview_restores_keyboard_focus_after_answer_and_undo(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    repo = Path(__file__).parent.parent.resolve()
+    server = await asyncio.start_server(picture.served(repo), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = """(async () => {
+      const q = (s) => document.querySelector(s);
+      const waitFor = (pred) => new Promise((r, rej) => {
+        const end = performance.now() + 4000;
+        const tick = () => (pred() ? r()
+          : performance.now() > end ? rej(new Error("timeout")) : requestAnimationFrame(tick));
+        tick();
+      });
+      const snap = () => {
+        const el = document.activeElement;
+        const r = el?.getBoundingClientRect?.();
+        const topSafe = window.innerWidth <= 720 ? (q(".sidebar")?.getBoundingClientRect().bottom ?? 0) : 0;
+        return {
+          tag: el?.tagName ?? null,
+          undo: el?.dataset?.undo ?? null,
+          answer: el?.dataset?.answer ?? null,
+          value: el?.dataset?.value ?? null,
+          disabled: Boolean(el?.disabled),
+          inScreen: Boolean(el && document.getElementById("screen")?.contains(el)),
+          inViewport: Boolean(r && r.width > 0 && r.height > 0 && r.top >= topSafe && r.bottom <= window.innerHeight),
+        };
+      };
+      await window.__ccuReady();
+      const pick = q('[data-answer="dec-42"][data-value="Sliding TTL with LRU"]');
+      pick.focus();
+      pick.click();
+      await waitFor(() => q('#screen [data-undo="dec-42"]') && !q('[data-key="receipt-dec-42"]')?.textContent?.trim());
+      await window.__ccuReady();
+      const afterAnswer = snap();
+      document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "u", bubbles: true, cancelable: true }));
+      await waitFor(() => !q('[data-undo="dec-42"]') && !q('[data-key="receipt-dec-42"]')?.textContent?.trim()
+        && !q('[data-answer="dec-42"]')?.disabled);
+      await window.__ccuReady();
+      const afterUndo = snap();
+      document.documentElement.dataset.probe = JSON.stringify({ afterAnswer, afterUndo });
+    })()"""
+    try:
+        url = (
+            f"{base}tests/fixtures/applet-preview/index.html?delay=40"
+            "#/item/dec-42?drive=ask-1&applet=./cache-policy-applet.html"
+        )
+        dom, _ = await picture.capture(url, tmp_path / "applet-focus", size=(390, 844), wait=wait_js)
+    finally:
+        server.close()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    got = json.loads(html.unescape(match[1]))
+    assert got["afterAnswer"] == {
+        "tag": "BUTTON",
+        "undo": "dec-42",
+        "answer": None,
+        "value": None,
+        "disabled": False,
+        "inScreen": True,
+        "inViewport": True,
+    }
+    assert got["afterUndo"] == {
+        "tag": "BUTTON",
+        "undo": None,
+        "answer": "dec-42",
+        "value": "Sliding TTL with LRU",
+        "disabled": False,
+        "inScreen": True,
+        "inViewport": True,
+    }
