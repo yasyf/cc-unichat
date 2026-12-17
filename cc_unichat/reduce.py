@@ -806,7 +806,7 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             return deliver(state, run.lane, event, wake=False), []
         case "owner":
             ln = state[run.lane]
-            sid = ln.session if ln.stopped is not None else (run.session or ln.session)
+            sid = (run.session or ln.session) if ln.stopped is None and resident_lane(ln, run) else ln.session
             state = state.put(replace(ln, run=None, session=sid))
             if lane_stopped(state, run.lane):
                 return state, []
@@ -950,7 +950,8 @@ def started(state: State, event: Event) -> Result:
     state = state.put(run)
     if run.role == "owner" and not ls and isinstance(ln := state.subjects.get(run.lane or ""), Lane):
         driver = data["driver"] if "driver" in data else ln.driver
-        if (sid := run.session or ln.session) != ln.session or driver != ln.driver:
+        sid = (run.session or ln.session) if resident_lane(ln, run) else ln.session
+        if sid != ln.session or driver != ln.driver:
             state = state.put(replace(ln, session=sid, driver=driver))
     if ls:
         state, told = notify_cleanup(state, event, lid)
@@ -1509,7 +1510,7 @@ def stop_lane(state: State, event: Event) -> Result:
                 effects.append(changes.read(s)) if s.queued else updates.append(replace(s, wait=None))
             case _ if getattr(s, "lane", None) == lane_id and type(s).__name__ in ("Curation", "Idle"):
                 updates.append(replace(s, wait=None))
-    if (prev_session or prev_driver == pi.DRIVER or resident_lane(lane, owner_run)) and not stopping_owner:
+    if (prev_driver == pi.DRIVER or resident_lane(lane, owner_run)) and not stopping_owner:
         effects.append(Effect("lane.stop", {"lane": lane_id, "session": prev_session}))
     state = state.put(*updates)
     for did in undo_decs:

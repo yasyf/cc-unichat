@@ -88,18 +88,8 @@ def resolve_extensions(profile: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(exts)
 
 
-def config_fingerprint(
-    provider: str | None,
-    model: str,
-    effort: str,
-    rules: str,
-    *,
-    mcp: bool,
-    exts: Sequence[str] = (),
-    extra: Sequence[str] = (),
-) -> str:
-    raw = json.dumps([provider, model, effort, rules, mcp, list(exts), list(extra)], ensure_ascii=False).encode()
-    return hashlib.sha256(raw).hexdigest()
+def config_fingerprint(*parts: Any) -> str:
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
 
 
 def write_atomic(path: Path, data: str | bytes, *, mode: int = 0o600) -> None:
@@ -120,8 +110,8 @@ def prepare_home(
     home: Path, role: str, profile: Mapping[str, Any], verbs: Sequence[str], *, python: str = sys.executable
 ) -> tuple[Path, Path]:
     agent_dir, sess_dir = home / "agents" / role, home / "sessions"
-    agent_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    sess_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for d in (agent_dir, sess_dir):
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
     want_cfg = json.dumps({"cacheWarming": "off", "quietStartup": True}, indent=2) + "\n"
     if not (sf := agent_dir / "settings.json").is_file() or sf.read_text() != want_cfg:
         sf.write_text(want_cfg)
@@ -161,15 +151,12 @@ def pi_argv(
     extra: Sequence[str] = (),
 ) -> list[str]:
     base_flags = tuple((PROFILES.get("pi") or {}).get("args", DEFAULT_FLAGS))
+    mcp_flag = ("-e", "builtin:mcp") if mcp else ("--no-mcp",)
     cmd = [resolve_binary(), "--mode", mode, *base_flags, *(["--provider", provider] if provider else [])]
-    mcp_flag = ["-e", "builtin:mcp"] if mcp else ["--no-mcp"]
     cmd += ["--model", model, "--thinking", effort, "--no-extensions", *mcp_flag]
-    for ext in extensions:
-        cmd += ["-e", ext]
-    cmd += ["--append-system-prompt", str(sys_file)] if sys_file is not None else []
-    cmd += ["--session-dir", str(session_dir)] if session_dir else []
-    cmd += ["--session-id", session_id] if session_id else []
-    return [*cmd, *(["--session", resume] if resume else []), *extra]
+    cmd += [a for ext in extensions for a in ("-e", ext)]
+    pairs = (("--append-system-prompt", sys_file), ("--session-dir", session_dir), ("--session-id", session_id))
+    return [*cmd, *(a for flag, val in (*pairs, ("--session", resume)) if val for a in (flag, str(val))), *extra]
 
 
 def argv(
@@ -274,12 +261,17 @@ def iter_ndjson(raw: bytes) -> Iterator[dict[str, Any]]:
             yield parse_json(line)
 
 
-def span_lines(stream: Path, *, limit: int | None = None) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
-    if not stream.is_file():
-        return {}, [], 0
-    raw = stream.read_bytes()
-    first, sep, rest = raw.partition(b"\n")
-    head = parse_json(first.removesuffix(b"\r")) if sep and first else {}
+def span_lines(
+    stream: Path, *, limit: int | None = None, head: dict[str, Any] | None = None, rest: bytes | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+    if head is None:
+        if not stream.is_file():
+            return {}, [], 0
+        raw = stream.read_bytes()
+        first, sep, rest = raw.partition(b"\n")
+        head = parse_json(first.removesuffix(b"\r")) if sep and first else {}
+    else:
+        raw = b""
     if head.get("driver") == DRIVER and isinstance(res := head.get("resident"), str):
         base, events, ended, size = int(head.get("offset", 0)), [head], False, 0
         if (rp := Path(res)).is_file():
@@ -389,18 +381,9 @@ async def deliver_message(
     meta: Mapping[str, str] | None = None,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    frame: dict[str, Any] = {
-        "v": PROTOCOL_VERSION,
-        "type": "message.deliver",
-        "id": f"ccu-{uuid.uuid4().hex[:12]}",
-        "source": "ccu",
-        "session_id": session_id,
-        "subject_id": subject_id,
-        "seq": seq,
-        "event_type": event_type,
-        "deliver_as": deliver_as,
-        "content": content,
-    }
+    frame: dict[str, Any] = {"v": PROTOCOL_VERSION, "type": "message.deliver", "id": f"ccu-{uuid.uuid4().hex[:12]}"}
+    frame |= {"source": "ccu", "session_id": session_id, "subject_id": subject_id, "seq": seq}
+    frame |= {"event_type": event_type, "deliver_as": deliver_as, "content": content}
     if meta:
         frame["meta"] = {str(k): str(v) for k, v in meta.items()}
     return await deliver_call(sock, frame, timeout=timeout)
@@ -409,15 +392,13 @@ async def deliver_message(
 def fifo_write(fifo: Path | str, payload: Mapping[str, Any]) -> bool:
     try:
         fd = os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            os.write(fd, json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
+            return True
+        finally:
+            os.close(fd)
     except OSError:
         return False
-    try:
-        os.write(fd, json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
-        return True
-    except OSError:
-        return False
-    finally:
-        os.close(fd)
 
 
 def _err_tail(out_file: Path, fallback: str) -> str:
@@ -440,9 +421,9 @@ async def wait_registry(
         if stopped and (why := stopped()):
             raise RuntimeError(why)
         if out_file.is_file():
-            for ev in iter_ndjson(out_file.read_bytes()):
-                if ev.get("type") == "ccu.exit":
-                    raise RuntimeError(_err_tail(out_file, f"resident pi exited ({ev.get('code')})"))
+            evs = iter_ndjson(out_file.read_bytes())
+            if ex := next((e for e in evs if e.get("type") == "ccu.exit"), None):
+                raise RuntimeError(_err_tail(out_file, f"resident pi exited ({ex.get('code')})"))
         if pgid is not None and not pid_alive(pgid):
             raise RuntimeError(_err_tail(out_file, f"resident pi process {pgid} exited before registering"))
         if (reg := read_registry(session_id)) and entry_alive(reg):
@@ -462,11 +443,10 @@ async def terminate_resident(
     started = reg.get("pid_started_ms") if isinstance(reg, Mapping) else None
     pi_pid = reg.get("pid") if isinstance(reg, Mapping) and pid_alive(reg.get("pid"), started) else None
     pgid = meta.get("pgid") if isinstance(meta.get("pgid"), int) and pid_alive(meta.get("pgid")) else None
-    if isinstance(pi_pid, int):
-        with suppress(ProcessLookupError, PermissionError):
+    with suppress(ProcessLookupError, PermissionError):
+        if isinstance(pi_pid, int):
             os.kill(pi_pid, signal.SIGTERM)
-    elif isinstance(pgid, int):
-        with suppress(ProcessLookupError, PermissionError):
+        elif isinstance(pgid, int):
             os.killpg(pgid, signal.SIGTERM)
     deadline, step = asyncio.get_running_loop().time() + timeout, 0.02
     while asyncio.get_running_loop().time() < deadline:
@@ -475,12 +455,10 @@ async def terminate_resident(
             break
         await effects.wait(step)
         step = min(step * 1.5, 0.1)
-    if isinstance(pi_pid, int) and pid_alive(pi_pid, started):
-        with suppress(ProcessLookupError, PermissionError):
-            os.kill(pi_pid, signal.SIGKILL)
-    if isinstance(pgid, int) and pid_alive(pgid):
-        with suppress(ProcessLookupError, PermissionError):
-            os.killpg(pgid, signal.SIGKILL)
+    for target, fn, st in ((pi_pid, os.kill, started), (pgid, os.killpg, None)):
+        if isinstance(target, int) and pid_alive(target, st):
+            with suppress(ProcessLookupError, PermissionError):
+                fn(target, signal.SIGKILL)
     if isinstance(sid := (reg.get("id") if isinstance(reg, Mapping) else None) or meta.get("session"), str) and sid:
         remove_stale_registry(sid)
 
@@ -489,14 +467,8 @@ def normalize_usage(u: Mapping[str, Any]) -> dict[str, Any]:
     inp, out = int(u.get("input") or 0), int(u.get("output") or 0)
     cr, cw, cw1 = int(u.get("cacheRead") or 0), int(u.get("cacheWrite") or 0), int(u.get("cacheWrite1h") or 0)
     cc = {"ephemeral_5m_input_tokens": max(0, cw - cw1), "ephemeral_1h_input_tokens": cw1}
-    return {
-        "input_tokens": inp,
-        "output_tokens": out,
-        "cache_read_input_tokens": cr,
-        "cache_creation_input_tokens": cw,
-        "cache_write_input_tokens": cw,
-        "cache_creation": cc,
-    }
+    base = {"input_tokens": inp, "output_tokens": out, "cache_read_input_tokens": cr}
+    return base | {"cache_creation_input_tokens": cw, "cache_write_input_tokens": cw, "cache_creation": cc}
 
 
 def tool_name(name: str) -> str:
@@ -528,15 +500,9 @@ class Translator:
         self.usage: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0, 0])
 
     def _add_usage(self, model: str, u: Mapping[str, Any]) -> dict[str, Any]:
-        norm = normalize_usage(u)
-        cc = norm["cache_creation"]
-        vals = (
-            norm["input_tokens"],
-            norm["cache_read_input_tokens"],
-            cc["ephemeral_5m_input_tokens"],
-            cc["ephemeral_1h_input_tokens"],
-            norm["output_tokens"],
-        )
+        n, cc = (norm := normalize_usage(u)), norm["cache_creation"]
+        vals = (n["input_tokens"], n["cache_read_input_tokens"], cc["ephemeral_5m_input_tokens"])
+        vals = (*vals, cc["ephemeral_1h_input_tokens"], n["output_tokens"])
         if model and any(vals):
             for i, v in enumerate(vals):
                 self.usage[model][i] += v
@@ -546,32 +512,16 @@ class Translator:
         mu: dict[str, dict[str, Any]] = {}
         for m, (inp, cr, cw5, cw1, out) in self.usage.items():
             cw = cw5 + cw1
-            u = {
-                "input_tokens": inp,
-                "output_tokens": out,
-                "cache_read_input_tokens": cr,
-                "cache_write_input_tokens": cw,
-                "cache_creation": {"ephemeral_5m_input_tokens": cw5, "ephemeral_1h_input_tokens": cw1},
-            }
-            mu[m] = {
-                "inputTokens": inp,
-                "outputTokens": out,
-                "cacheReadInputTokens": cr,
-                "cacheCreationInputTokens": cw,
-                "costUSD": price(m, u, self.prices),
-            }
+            cc = {"ephemeral_5m_input_tokens": cw5, "ephemeral_1h_input_tokens": cw1}
+            u = {"input_tokens": inp, "output_tokens": out, "cache_read_input_tokens": cr}
+            u |= {"cache_write_input_tokens": cw, "cache_creation": cc}
+            row = {"inputTokens": inp, "outputTokens": out, "cacheReadInputTokens": cr}
+            mu[m] = row | {"cacheCreationInputTokens": cw, "costUSD": price(m, u, self.prices)}
         return mu
 
     def _result(self, failed: bool, text: str) -> dict[str, Any]:
-        return {
-            "type": "result",
-            "subtype": "error" if failed else "success",
-            "is_error": failed,
-            "session_id": self.session,
-            "result": text,
-            "modelUsage": self._model_usage(),
-            "scoped": True,
-        }
+        head = {"type": "result", "subtype": "error" if failed else "success", "is_error": failed}
+        return head | {"session_id": self.session, "result": text, "modelUsage": self._model_usage(), "scoped": True}
 
     def translate(self, event: Mapping[str, Any]) -> Mapping[str, Any]:
         if (kind := event.get("type")) in QUIET:
@@ -620,13 +570,9 @@ class Translator:
                         out_msg["usage"] = self._add_usage(model, u)
                     return {"type": "assistant", "message": out_msg}
                 if role == "toolResult":
-                    item = {
-                        "type": "tool_result",
-                        "tool_use_id": msg["toolCallId"],
-                        "is_error": bool(msg.get("isError")),
-                        "content": content_text(msg.get("content")),
-                    }
-                    return {"type": "user", "message": {"content": [item]}}
+                    item = {"type": "tool_result", "tool_use_id": msg["toolCallId"]}
+                    body = item | {"is_error": bool(msg.get("isError")), "content": content_text(msg.get("content"))}
+                    return {"type": "user", "message": {"content": [body]}}
                 return {}
             case "compaction_end":
                 res = event.get("result")

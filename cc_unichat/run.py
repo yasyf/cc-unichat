@@ -53,7 +53,7 @@ CURRENT: ContextVar[Callable[[], State] | None] = ContextVar("current", default=
 CCU, DROP = "git+https://github.com/yasyf/cc-unichat.git", frozenset("tokens dollars session offset result".split())
 USAGE = {"input": "input_tokens", "output": "output_tokens", "cache_read": "cache_read_input_tokens"}
 USAGE |= {"cache_write": "cache_creation_input_tokens"}
-LANE_QUIET = frozenset("pending held run wait asks".split())
+LANE_QUIET = frozenset("pending held run wait asks session driver".split())
 TASK_QUIET = frozenset("criteria spec pending shared_work".split())
 ITEM_QUIET, RUN_QUIET = frozenset({"wait"}), frozenset({"wait", "dollars"})
 ROW_FIELDS = tuple("id kind role status outcome title words supersedes head ready queued checks".split())
@@ -943,7 +943,7 @@ async def start_pi_resident(
     mcp = bool(profile.get("pi_mcp", PROFILES.get("pi", {}).get("mcp", True)))
     exts, sys_rules = pi.resolve_extensions(profile), role_rules(data["role"], rules)
     extra_args = profile.get("args", ())
-    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, mcp=mcp, exts=exts, extra=extra_args)
+    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, mcp, list(exts), list(extra_args))
 
     def started_out(pid: Any, model: Any, sid: Any) -> Outcome:
         info = {"stream": str(stream), "pid": pid, "host": "local", "model": model, "session": sid}
@@ -1087,7 +1087,11 @@ async def start_pi_resident(
 async def start(id: str, effect: Effect, state: State) -> Outcome:
     data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
     gate, head, cur = stream.with_suffix(".pid"), header(stream)[0], state[data["run"]]
-    started_before = gate.exists() or bool(head.get("agent_id")) or pi.span_started(stream, data["run"])
+    started_before = (
+        gate.exists()
+        or bool(head.get("agent_id"))
+        or (head.get("driver") == pi.DRIVER and pi.span_started(stream, data["run"]))
+    )
     if not started_before and (not cur.open or reduce.task_stopped(state, cur)):
         extra = reduce.stopped_outcome(state, cur) or {"outcome": "stopped", "result": "stopped before start"}
         return "run.ended", data["run"], extra
@@ -1097,7 +1101,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     if data["role"] == JOB:
         return await start_job(id, data, state, stream, gate, head)
     profile = PROFILES["role"][data["role"]]
-    read = int(head["read"]) if "read" in head else len(cur.inbox)
+    read = len(cur.inbox)
     bound = lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
     found: tuple[str, dict[str, Any]] | None = None
     try:
@@ -1152,7 +1156,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                             guard_stopped(state, cur)
                             res = await client.create(full, model=model, env=env, name=run_name, agent_id=want)
                     aid, rid, url = res["agent"]["id"], res["run"]["id"], res["agent"].get("url")
-                head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:{aid}", "agent_id": aid, "read": read}
+                head = {"type": "ccu.start", "driver": CURSOR, "host": f"{CURSOR}:{aid}", "agent_id": aid}
                 head |= {"run_id": rid, "url": url, "model": profile["model"]} | ({"env": env} if env else {})
                 write_private(stream, json.dumps(head) + "\n")
             started = {"stream": str(stream), "pid": None, "host": head["host"], "model": head["model"], "read": read}
@@ -1181,14 +1185,15 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
         argv, lead = command(data["role"], resume, not sprite, picked, rules, root=root, fork=fork, effort=effort)
         if not sprite:
-            head = {"type": "ccu.start", "host": "local", "read": read}
+            head = {"type": "ccu.start", "host": "local"}
+            head |= {"driver": pi.DRIVER} if pi.is_pi(data["role"], profile, picked) else {}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
             head |= {"base": codex.token_usage(HOME / "codex", fork)} if fork else {}
         elif found:
-            ws_head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
-            head = ws_head | {"read": read, "step": found["step"] or step}
+            head = {"type": "ccu.start", "host": found["host"], "workspace": found["workspace"], "kept": True}
+            head["step"] = found["step"] or step
         elif not head:
-            head = await claim_box(step) | {"read": read}
+            head = await claim_box(step)
         if not gate.exists():
             guard_stopped(state, cur)
             write_private(stream, json.dumps(head) + "\n")
@@ -1234,29 +1239,16 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         held = quota_hold(str(error)) if profile["host"] == "remote" and not found and "workspace" not in head else {}
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"} | held
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
-    drv = (
-        pi.DRIVER
-        if pi.is_pi(data["role"], profile, picked)
-        else "codex"
-        if codex.is_codex(profile["model"])
-        else "claude"
-    )
-    started = {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
-    return "run.started", data["run"], started | ({} if sprite else {"driver": drv})
-
-
-class StreamTranslator:
-    def __init__(self) -> None:
-        self.codex = codex.Translator()
-        self.pi = pi.Translator()
-
-    def translate(self, event: Mapping[str, Any]) -> Mapping[str, Any]:
-        return self.codex.translate(self.pi.translate(event))
+    if not sprite and pi.is_pi(data["role"], profile, picked):
+        extra |= {"driver": pi.DRIVER}
+    return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
 
 
 def summary(event: Mapping[str, Any]) -> str | None:
-    if event.get("type") in ("item.completed", "message_end"):
-        event = StreamTranslator().translate(event)
+    if event.get("type") == "item.completed":
+        event = codex.Translator().translate(event)
+    elif event.get("type") == "message_end":
+        event = pi.Translator().translate(event)
     match event.get("type"):
         case "assistant":
             for block in event["message"]["content"]:
@@ -1358,7 +1350,8 @@ def step_output(raw: Any) -> str:
 
 def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
     calls: dict[str, dict[str, Any]] = {}
-    tr, said = StreamTranslator(), []
+    head, raw_events, _ = pi.span_lines(stream)
+    tr, said = pi.Translator() if head.get("driver") == pi.DRIVER else codex.Translator(), []
 
     def note(text: str) -> None:
         if body := text.strip():
@@ -1367,7 +1360,7 @@ def steps(stream: Path, after: int = 0, size: int = 50) -> dict[str, Any]:
             row = {"id": (id := f"note-{len(calls)}"), "tool": "note", "description": head, "title": head, "ok": True}
             calls[id] = row | extra
 
-    for e in (tr.translate(raw) for raw in pi.span_lines(stream)[1]):
+    for e in (tr.translate(raw) for raw in raw_events):
         if e.get("type") == "cursor.assistant":
             said.append(e.get("text") or "")
         for b in c if isinstance(c := (e.get("message") or {}).get("content"), list) else ():
@@ -1434,9 +1427,8 @@ def ending(
         if code is not None and stream and (never := silent(stream)):
             return {"outcome": "unstarted", "offset": offset, "result": f"unstarted: {never}"}
         out: dict[str, Any] = {"outcome": "lost", "offset": offset} | ({"result": why} if why else {})
-        if paid:
-            out |= spent(paid) | {"scoped": True}
-        if head:
+        if head and head.get("driver") == pi.DRIVER:
+            out |= (spent(paid) | {"scoped": True}) if paid else {}
             out |= {k: v for k in ("session", "model") if (v := head.get(k))}
         return out
     if result.get("unstarted"):
@@ -1456,8 +1448,8 @@ def ending(
 
 
 def review_verdict(stream: Path, end: int) -> str | None:
-    _, events, _ = pi.span_lines(stream, limit=end)
-    tr = StreamTranslator()
+    head, events, _ = pi.span_lines(stream, limit=end)
+    tr = pi.Translator() if head.get("driver") == pi.DRIVER else codex.Translator()
     translated = [tr.translate(raw) for raw in events]
     for ev in reversed(translated):
         if ev.get("type") != "assistant" or ev.get("parent_tool_use_id") or ev.get("isSidechain") or ev.get("isMeta"):
@@ -1620,7 +1612,7 @@ class Host:
 
     async def missing(self, run: Run, stream: Path, info: Spool, id: str, pid: int | None, state: State) -> Outcome:
         why = f"lost: local process {pid} is gone" if pid else "lost: local process missing"
-        return closed(stream, run.id, info[2], why=why, paid=info[5], head=info[0])
+        return closed(stream, run.id, info[2], why=why)
 
     async def follow(self, run: Run, stream: Path, head: dict[str, Any], offset: int, state: State) -> Outcome | None:
         with open(stream, "rb") as spool, watched(spool) as wake:
@@ -1885,7 +1877,7 @@ LOCAL_HOST, BOX_HOST, CURSOR_HOST, PI_HOST = Host(), BoxHost(), CursorHost(), Pi
 
 
 def host_driver(head: Mapping[str, Any]) -> Host:
-    if head.get("driver") == pi.DRIVER:
+    if head.get("driver") == pi.DRIVER and "resident" in head:
         return PI_HOST
     return CURSOR_HOST if head.get("driver") == CURSOR else BOX_HOST if "step" in head else LOCAL_HOST
 
@@ -1924,11 +1916,11 @@ async def appended(
     stream: Path | None = None,
     start_at: int = 0,
 ) -> Outcome | None:
-    loop, tr, paid = asyncio.get_running_loop(), StreamTranslator(), {}
+    is_pi = bool(head and head.get("driver") == pi.DRIVER)
+    loop, tr, paid = asyncio.get_running_loop(), pi.Translator() if is_pi else codex.Translator(), {}
     emit, reported, since, start = PROGRESS.get(), run.progress, loop.time(), max(offset, start_at)
     pos, held = start_at, b""
     result = at = exited = progress = None
-    is_pi = bool(head and head.get("driver") == pi.DRIVER)
     consumed, sent_consumed = set(), set(run.inbox[: run.read])
     if head:
         tr.translate(head)
@@ -1953,7 +1945,8 @@ async def appended(
                     at = event.get("head")
                 case "ccu.exit":
                     exited = event
-                    break
+                    if is_pi:
+                        break
                 case _ if pos > start:
                     progress = summary(event) or progress
         if not exited and is_pi and stream is not None:
@@ -2014,19 +2007,27 @@ def living(pid: int | None) -> bool:
 def inspect_stream(stream: Path, *, seen: set[str] | None = None) -> Spool:
     if not stream.is_file():
         return {}, 0, None, None, None, {}, 0, None
-    head, raw_events, size = pi.span_lines(stream)
-    skip = len(stream.read_bytes().partition(b"\n")[0]) + 1 if head else size
-    tr, consumed = StreamTranslator(), set()
-    run_id = str(head.get("run") or "") if head.get("driver") == pi.DRIVER else ""
+    raw = stream.read_bytes()
+    first, sep, rest = raw.partition(b"\n")
+    head = parse_json(first) if sep else {}
+    skip, is_pi = len(first) + 1 if sep else len(raw), head.get("driver") == pi.DRIVER
+    if is_pi and isinstance(head.get("resident"), str):
+        _, raw_events, size = pi.span_lines(stream, head=head, rest=rest)
+    elif sep:
+        raw_events, size = [head, *(parse_json(line) for line in rest.splitlines())], len(raw)
+    else:
+        raw_events, size = [parse_json(line) for line in raw.splitlines()], len(raw)
+    tr, consumed = pi.Translator() if is_pi else codex.Translator(), set()
+    run_id = str(head.get("run") or "") if is_pi else ""
     events = []
-    for raw in raw_events:
-        if run_id and (s := pi.consumed_seq(raw, run_id)) is not None:
+    for ev in raw_events:
+        if run_id and (s := pi.consumed_seq(ev, run_id)) is not None:
             consumed.add(s)
-        events.append(tr.translate(raw))
+        events.append(tr.translate(ev))
     rev = list(reversed(events))
     result = next((e for e in rev if e.get("type") == "result"), None)
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
-    if exited is None and head.get("driver") == pi.DRIVER and result is not None:
+    if exited is None and is_pi and result is not None:
         exited = {"type": "ccu.exit", "code": 1 if result.get("is_error") else 0}
     if exited is not None:
         exited = dict(exited)
@@ -2089,45 +2090,30 @@ async def check(id: str, effect: Effect, state: State) -> Outcome:
 
 @executor("run.steer")
 async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
-    d = effect.data
-    run = state.subjects.get(d["run"])
+    run = state.subjects.get(effect.data["run"])
     if not isinstance(run, Run) or not run.open or not run.stream:
         return None
-    lock = STEERING.setdefault(run.id, asyncio.Lock())
-    async with lock:
-        if not run.open:
+    async with STEERING.setdefault(run.id, asyncio.Lock()):
+        info = inspect_stream(Path(run.stream))
+        if info[3] is not None or not (pending := list(run.inbox[run.read :])):
             return None
-        stream = Path(run.stream)
-        info = inspect_stream(stream)
-        if info[3] is not None:
-            return None
-        head = info[0]
-        sid = str(head.get("session") or run.session or "")
+        sid = str(info[0].get("session") or run.session or "")
         reg = pi.read_registry(sid)
         if not reg or not pi.entry_alive(reg):
             return None
         ping = await pi.health_ping(reg["deliver_socket"], timeout=5.0)
         if not ping.get("ok") or ping.get("idle"):
             return None
-        pending = list(run.inbox[run.read :])
-        if not pending:
-            return None
         events = {ev["seq"]: ev for ev in load_events(state, pending)}
         now = spend.clock(state, time.time(), "%a %b %-d, %-I:%M %p %Z")
         for s in pending:
             if (ev := events.get(s)) is None:
                 break
-            payload = json.dumps({"now": now, "events": [ev]}, default=sorted)
             mode = "steer" if s in run.wakes else "follow_up"
+            payload = json.dumps({"now": now, "events": [ev]}, default=sorted)
             ack = await pi.deliver_message(
-                reg["deliver_socket"],
-                session_id=sid,
-                subject_id=f"{run.id}:inbox",
-                seq=s,
-                content=payload,
-                deliver_as=mode,
-                event_type=mode,
-                meta={"run": run.id, "seq": str(s)},
+                reg["deliver_socket"], session_id=sid, subject_id=f"{run.id}:inbox", seq=s,
+                content=payload, deliver_as=mode, event_type=mode, meta={"run": run.id, "seq": str(s)},
             )
             if ack.get("type") != "message.ack" or not ack.get("ok") or ack.get("idle"):
                 break
@@ -2136,12 +2122,10 @@ async def steer_run(id: str, effect: Effect, state: State) -> Outcome | None:
 
 @executor("lane.stop")
 async def stop_lane_resident(id: str, effect: Effect, state: State) -> Outcome | None:
-    d = effect.data
-    lane_id = str(d.get("lane") or "")
+    lane_id = str(effect.data.get("lane") or "")
     meta = pi.read_meta(HOME, lane_id) if lane_id else {}
-    sid = d.get("session") or meta.get("session")
-    reg = pi.read_registry(str(sid)) if sid else None
-    await pi.terminate_resident(reg, meta)
+    sid = effect.data.get("session") or meta.get("session")
+    await pi.terminate_resident(pi.read_registry(str(sid)) if sid else None, meta)
     if lane_id:
         pi.remove_meta(HOME, lane_id)
     return None
