@@ -159,7 +159,7 @@ function writeCachedDrive(driveId, nextView) {
 }
 
 function cachedQueueCount(driveId) {
-  if (view && view.drive === driveId) return (view.queue ?? []).length;
+  if (view && view.drive === driveId) return openQueueItems().length;
   const cached = readCachedDrive(driveId);
   return cached?.view?.queue ? cached.view.queue.length : null;
 }
@@ -393,9 +393,30 @@ function pinClosedSlot(id, prevList, drive) {
   if (idx >= 0) answeredSlots.set(id, { item: prevList[idx], index: idx, drive });
 }
 
+function openQueueItems() {
+  if (!view) return [];
+  const open = (view.queue ?? []).filter((q) => decisionOf(q.id)?.open !== false);
+  const openIds = new Set(open.map((q) => q.id));
+  const restored = [];
+  for (const [id, f] of fetchedItems) {
+    if (f?.kind !== 'decision' || !f.open || openIds.has(id)) continue;
+    const slot = answeredSlots.get(id);
+    if (slot?.drive === view.drive) restored.push(slot);
+    else if (view.decisions && id in view.decisions) {
+      restored.push({
+        item: { id: f.id, kind: f.change ? 'change' : 'decision', title: f.title, options: f.options, change: f.change },
+        index: open.length + restored.length,
+      });
+    } else continue;
+    openIds.add(id);
+  }
+  for (const s of restored.sort((a, b) => a.index - b.index)) open.splice(Math.min(s.index, open.length), 0, s.item);
+  return open;
+}
+
 function visibleQueueItems() {
   if (!view) return [];
-  const open = view.queue ?? [];
+  const open = openQueueItems();
   const openIds = new Set(open.map((q) => q.id));
   const merged = [...open];
   const activeId = queueTargetId() || focusId;
@@ -816,7 +837,7 @@ function renderHeader() {
     const secs = switching.elapsedSec;
     stateHtml = `<span class="ds-state-refresh">${secs >= 1 ? `Still opening ${esc(switching.title)} · ${secs} s…` : `Opening ${esc(switching.title)}…`}</span>`;
   } else if (view) {
-    const qItems = view.queue ?? [];
+    const qItems = openQueueItems();
     const decCount = qItems.filter((i) => i.kind !== 'change').length;
     const prCount = qItems.filter((i) => i.kind === 'change').length;
     const liveRuns = (view.runs ?? []).filter((r) => r.live).length;
@@ -908,7 +929,7 @@ function renderNav(ctx) {
     }).join('')}</div></details>`
     : '';
 
-  const openCount = (view.queue ?? []).length;
+  const openCount = openQueueItems().length;
   nav.innerHTML = `${list.length ? `<div class="ds-nav-head"><span class="eyebrow">Waiting on you</span><span class="ds-nav-count">${openCount}</span></div><ol class="ds-nav-list">${rowsHtml}</ol>` : ''}${answeredHtml}`;
   const selectedChip = $('.ds-nav-item.selected', nav);
   if (selectedChip && window.innerWidth <= 720) {
@@ -1085,7 +1106,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
   if (item.since != null) posParts.push(`<span>waiting ${esc(relative(item.since))}</span>`);
 
   const headAttr = change?.head ? ` data-head="${esc(change.head)}"` : '';
-  const openQueue = view?.queue ?? [];
+  const openQueue = openQueueItems();
   const nextWaiting = openQueue.find((qItem) => qItem.id !== item.id);
   const leadLine = change?.sections?.summary || meta.leadText;
   const askReceipt = receipts.get(`ask:${item.id}`);
