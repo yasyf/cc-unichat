@@ -1,0 +1,2461 @@
+import * as appletPreview from './applet-preview.js';
+
+const $ = (selector, host = document) => host.querySelector(selector);
+const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function plainLabel(text) {
+  const first = String(text ?? '').split(/\r?\n/).find((line) => line.trim()) ?? '';
+  return first
+    .replace(/\{[^|{}]+\|([^{}]+)\}/g, '$1')
+    .replace(/!?\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s*#+\s*/, '')
+    .replace(/(^|\s)#+\s+/g, '$1')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/`/g, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/(^|[^\w])\*([^*\n]+)\*(?!\w)/g, '$1$2')
+    .replace(/\*\*/g, '')
+    .replace(/[\u00A0\u202F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;
+const cleanLabel = (text, fallback) => {
+  const clean = plainLabel(text);
+  return !clean || RAW_ID.test(clean) ? fallback : clean;
+};
+
+const money = (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n ?? 0);
+const clock = (at, tz) => new Date(at * 1000).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', ...(tz ? { timeZone: tz } : {}) }).replace(/\u202f/g, ' ');
+const clockMs = (ms, tz) => clock(ms / 1000, tz);
+
+function relative(at) {
+  if (at == null) return '';
+  const minutes = Math.max(0, Math.floor((Date.now() / 1000 - at) / 60));
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h`;
+  return `${Math.floor(minutes / 1440)}d`;
+}
+
+function formatPrTitle(raw) {
+  const text = cleanLabel(raw, 'Pull request');
+  const m = text.match(/^(?:fix|feat|chore|docs|refactor|test|perf|build|ci|revert|style)(?:\([^)\n]+\))?!?:\s+([\s\S]+)$/i);
+  const body = m ? m[1] : text;
+  return /^[a-z]/.test(body) ? body[0].toUpperCase() + body.slice(1) : body;
+}
+
+function withDrive(href, drive) {
+  const [path, query = ''] = href.slice(1).split('?');
+  const params = new URLSearchParams(query);
+  params.set('drive', drive);
+  return `#${path}?${params}`;
+}
+
+function readRoute(hash = location.hash) {
+  const [path, query = ''] = (hash.slice(1) || '/queue').split('?');
+  const [, page = 'queue', ...rest] = path.split('/');
+  let id = rest.join('/');
+  try { id = decodeURIComponent(id); } catch {}
+  return { page, id, params: new URLSearchParams(query) };
+}
+
+function normalizeShellUrl() {
+  const search = new URLSearchParams(location.search);
+  const parsed = readRoute();
+  let changed = false;
+  if (search.get('shell') !== 'drive' && parsed.params.get('shell') === 'drive') {
+    search.set('shell', 'drive');
+    parsed.params.delete('shell');
+    changed = true;
+  }
+  for (const key of ['applet', 'practice']) {
+    if (search.has(key)) {
+      if (!parsed.params.has(key)) parsed.params.set(key, search.get(key));
+      search.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) {
+    const hashPath = `#/${parsed.page}${parsed.id ? `/${encodeURIComponent(parsed.id)}` : ''}`;
+    const nextHash = `${hashPath}${parsed.params.size ? `?${parsed.params}` : ''}`;
+    history.replaceState(null, '', `${location.pathname}${search.size ? `?${search}` : ''}${nextHash}`);
+  }
+}
+
+normalizeShellUrl();
+
+const CACHE_PREFIX = 'ccu:drive-shell:v1:live:';
+const DRIVE_KEY = 'ccu:drive';
+
+if (new URLSearchParams(location.search).get('clearCache') === '1') {
+  try {
+    for (const k of Object.keys(localStorage)) {
+      if (k.startsWith(CACHE_PREFIX)) localStorage.removeItem(k);
+    }
+  } catch {}
+}
+
+const savedDrive = () => { try { return localStorage.getItem(DRIVE_KEY) || null; } catch { return null; } };
+const rememberDrive = (drive) => {
+  try {
+    if (drive) localStorage.setItem(DRIVE_KEY, drive);
+    else localStorage.removeItem(DRIVE_KEY);
+  } catch {}
+};
+
+function slimView(v) {
+  if (!v) return null;
+  const slimAsks = {};
+  for (const [id, a] of Object.entries(v.asks ?? {})) {
+    if (!a) continue;
+    slimAsks[id] = { id: a.id, about: a.about, words: a.words, title: a.title, status: a.status, open: a.open, posts: a.posts ?? [] };
+  }
+  return {
+    drive: v.drive,
+    drive_title: v.drive_title,
+    drives: v.drives ?? [],
+    zone: v.zone,
+    queue: v.queue ?? [],
+    decisions: v.decisions ?? {},
+    changes: v.changes ?? {},
+    asks: slimAsks,
+    runs: (v.runs ?? []).filter((r) => r && (r.live || r.status === 'held')).map((r) => ({ id: r.id, live: Boolean(r.live), status: r.status })),
+    cost: v.cost ? { day: v.cost.day, dollars: v.cost.dollars } : { dollars: 0 },
+    pages: Object.fromEntries(Object.entries(v.pages ?? {}).map(([id, p]) => [id, p ? { id: p.id, title: p.title, summary: p.summary, has_blocks: p.has_blocks } : p])),
+    lanes: (v.lanes ?? []).map((l) => ({ id: l.id, rank: l.rank, kind: l.kind })),
+    priorities: (v.priorities ?? []).map((p) => ({ id: p.id, rank: p.rank, kind: p.kind })),
+    citations: v.citations ?? {},
+    links: v.links ?? {},
+  };
+}
+
+const driveCache = new Map();
+
+function readCachedDrive(driveId) {
+  if (driveId == null) return null;
+  if (driveCache.has(driveId)) return driveCache.get(driveId);
+  try {
+    const raw = localStorage.getItem(`${CACHE_PREFIX}${driveId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed?.view && parsed.view.drive === driveId) {
+      driveCache.set(driveId, parsed);
+      return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+function writeCachedDrive(driveId, nextView) {
+  if (driveId == null || !nextView) return;
+  const entry = { view: slimView(nextView), cachedAt: Date.now() };
+  driveCache.set(driveId, entry);
+  try {
+    localStorage.setItem(`${CACHE_PREFIX}${driveId}`, JSON.stringify(entry));
+  } catch {}
+}
+
+function cachedQueueCount(driveId) {
+  if (view && view.drive === driveId) return (view.queue ?? []).length;
+  const cached = readCachedDrive(driveId);
+  return cached?.view?.queue ? cached.view.queue.length : null;
+}
+
+const VIEW_MAPS = new Set(['pages', 'tasks', 'asks', 'decisions', 'changes', 'citations', 'links']);
+
+function applyView(current, patch) {
+  if (!patch) return current;
+  const next = current ? { ...current } : {};
+  if ('runs' in patch) {
+    if (Array.isArray(patch.runs)) {
+      next.runs = patch.runs;
+    } else {
+      const seen = new Set();
+      const merged = [];
+      for (const r of current?.runs ?? []) {
+        if (Object.hasOwn(patch.runs, r.id)) {
+          seen.add(r.id);
+          if (patch.runs[r.id] !== null) merged.push(patch.runs[r.id]);
+        } else {
+          merged.push(r);
+        }
+      }
+      for (const [id, u] of Object.entries(patch.runs)) {
+        if (!seen.has(id) && u !== null) merged.push(u);
+      }
+      next.runs = merged;
+    }
+  }
+  for (const key of VIEW_MAPS) {
+    if (!(key in patch)) continue;
+    const merged = current ? { ...current[key] } : {};
+    for (const [id, val] of Object.entries(patch[key])) {
+      if (val === null) delete merged[id];
+      else merged[id] = val;
+    }
+    next[key] = merged;
+  }
+  for (const [key, val] of Object.entries(patch)) {
+    if (key === 'runs' || VIEW_MAPS.has(key)) continue;
+    next[key] = val;
+  }
+  return next;
+}
+
+let view = null;
+let route = readRoute();
+let routeHash = location.hash || '#/queue';
+let stream = null;
+let streamDrive = null;
+let knownDrives = [];
+let switchSeq = 0;
+let switching = null;
+let switchTimer = null;
+let refreshing = false;
+let staleAsOf = null;
+let focusId = null;
+let switcherFilter = '';
+let reloadPending = false;
+let reloading = false;
+let deferredClassic = null;
+let undoTimer = null;
+let ccPageModulePromise = null;
+let kindsModulePromise = null;
+let visualsModulePromise = null;
+let decisionGen = 0;
+let itemFetchGen = 0;
+let streamMsgGen = 0;
+let lastStreamSeq = 0;
+
+const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
+const fetchedItems = new Map();
+const itemFetchSeq = new Map();
+const stalePages = new Set();
+const resolvedCitations = new Map();
+const resolvedLaneAliases = new Map();
+const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
+const decisionSeenGen = new Map();
+const receipts = new Map();
+const inFlight = new Set();
+const answeredSlots = new Map();
+const decisionUi = new Map();
+const askDrafts = new Map();
+const previewStore = appletPreview.createPreviewStore();
+const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);
+const isPending = (key) => inFlight.has(key) || UNRESOLVED_PHASES.has(receipts.get(key)?.phase);
+
+function hasAskDraft() {
+  if ([...askDrafts.values()].some((v) => String(v ?? '').trim())) return true;
+  return [...document.querySelectorAll('[data-ds-ask] textarea')].some((el) => el.value.trim());
+}
+
+function isEditing() {
+  if (hasAskDraft()) return true;
+  let el = document.activeElement;
+  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+  return Boolean(el?.matches?.('input, textarea, [contenteditable="true"]') || el?.isContentEditable);
+}
+
+const hasUnresolved = () => inFlight.size > 0 || [...receipts.values()].some((r) => UNRESOLVED_PHASES.has(r.phase));
+const hasProblemReceipt = () => [...receipts.values()].some((r) => ['error', 'conflict', 'closed'].includes(r.phase) || Boolean(r.error));
+
+function maybeReload() {
+  if (reloading || hasUnresolved() || isEditing()) return false;
+  if (reloadPending) {
+    reloading = true;
+    stream?.close();
+    location.reload();
+    return true;
+  }
+  if (deferredClassic) {
+    if (hasProblemReceipt()) {
+      cancelDeferredClassic();
+      return false;
+    }
+    const next = deferredClassic;
+    deferredClassic = null;
+    return openClassicRoute(next.href, next.replace);
+  }
+  return false;
+}
+
+const metrics = [];
+window.__ccuShellMetrics = metrics;
+let activeMetric = null;
+
+function startMetric(kind, from, to, cached) {
+  const rec = {
+    kind,
+    from: from ?? null,
+    to: to ?? null,
+    cached: Boolean(cached),
+    startedAt: performance.now(),
+    namedFeedbackMs: null,
+    usableRowsMs: null,
+    firstRefreshMs: null,
+  };
+  metrics.push(rec);
+  activeMetric = rec;
+  return rec;
+}
+
+function markPaint(field, metric = activeMetric) {
+  if (!metric || metric[field] != null) return;
+  requestAnimationFrame(() => {
+    if (metric[field] == null) metric[field] = Math.round((performance.now() - metric.startedAt) * 10) / 10;
+  });
+}
+
+function decisionOf(id) {
+  const f = fetchedItems.get(id);
+  if (f && f.kind === 'decision') return f;
+  return view?.decisions?.[id] ?? null;
+}
+
+function changeOf(id) {
+  const c = view?.changes?.[id];
+  const f = fetchedItems.get(id);
+  return c ?? (f && f.kind === 'change' ? f : null);
+}
+
+function pageOf(id) {
+  const p = view?.pages?.[id];
+  const f = fetchedItems.get(id);
+  return p && f && f.kind === 'page' ? { ...f, ...p } : (f && f.kind === 'page' ? f : p ?? null);
+}
+
+const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
+const answerSeqOf = (value) => (Number.isInteger(value) ? value : (typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : null));
+
+function driveLabel(driveId, drives = view?.drives ?? knownDrives) {
+  if (driveId == null) return 'Loading drive';
+  const found = drives.find((d) => d.id === driveId);
+  if (found) return cleanLabel(found.title, driveId ? 'Selected drive' : 'Outside drives');
+  if (driveId === view?.drive && view?.drive_title) return cleanLabel(view.drive_title, 'Selected drive');
+  return driveId ? 'Selected drive' : 'Outside drives';
+}
+
+function visibleDrives(drives = view?.drives ?? knownDrives, activeId = switching ? switching.drive : view?.drive) {
+  const real = drives.filter((d) => d.id);
+  if (real.length && activeId !== '') return real;
+  return drives;
+}
+
+function uiFor(decId, options, recommended) {
+  let st = decisionUi.get(decId);
+  if (!st) {
+    const initial = recommended && options.includes(recommended) ? recommended : (options[0] ?? null);
+    st = { focused: initial, filter: '', showAll: false, compared: new Set(), askOpen: false };
+    decisionUi.set(decId, st);
+  }
+  if (options.length && (!st.focused || !options.includes(st.focused))) {
+    st.focused = recommended && options.includes(recommended) ? recommended : options[0];
+  }
+  return st;
+}
+
+function extractOptionMeta(decision, options) {
+  const blocks = decision?.doc?.blocks ?? [];
+  const optBlock = blocks.find((b) => b.kind === 'options');
+  const recommended = optBlock?.recommended ?? null;
+  const reason = optBlock?.reason ?? '';
+  const leadText = blocks.find((b) => b.kind === 'text' && String(b.text ?? '').trim())?.text ?? '';
+  const byLabel = new Map();
+  for (const o of optBlock?.options ?? []) {
+    if (o && typeof o === 'object' && o.label) byLabel.set(o.label, o);
+  }
+  const tableFacts = new Map();
+  const tableBlock = blocks.find((b) => b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows) && b.columns.length >= 2);
+  if (tableBlock) {
+    const cols = tableBlock.columns.slice(1);
+    for (const row of tableBlock.rows) {
+      const cell0 = plainLabel(row[0]);
+      const match = options.find((lbl) => plainLabel(lbl).toLowerCase() === cell0.toLowerCase());
+      if (match) {
+        tableFacts.set(match, cols.map((col, idx) => ({ col: plainLabel(col), val: plainLabel(row[idx + 1]) })).filter((x) => x.col && x.val));
+      }
+    }
+  }
+  const extraBlocks = blocks.filter((b) => b !== optBlock && b.text !== leadText);
+  return { recommended, reason, leadText, byLabel, tableFacts, extraBlocks };
+}
+
+function queueTargetId() {
+  return route.page === 'queue' ? (route.id || route.params.get('focus')) : route.params.get('focus');
+}
+
+function pinClosedSlot(id, prevList, drive) {
+  if (!id || answeredSlots.has(id)) return;
+  const idx = prevList.findIndex((q) => q.id === id);
+  if (idx >= 0) answeredSlots.set(id, { item: prevList[idx], index: idx, drive });
+}
+
+function visibleQueueItems() {
+  if (!view) return [];
+  const open = view.queue ?? [];
+  const openIds = new Set(open.map((q) => q.id));
+  const merged = [...open];
+  const activeId = queueTargetId() || focusId;
+  const kept = [...answeredSlots.entries()]
+    .filter(([id, s]) => !openIds.has(id) && s.drive === view.drive && (id === activeId || canUndo(decisionOf(id)) || receipts.has(id) || inFlight.has(id)))
+    .sort(([, a], [, b]) => a.index - b.index);
+  for (const [, s] of kept) merged.splice(Math.min(s.index, merged.length), 0, s.item);
+  return merged;
+}
+
+function openApprovalOf(ch) {
+  if (!ch?.approval || ['merged', 'closed'].includes(ch.status)) return null;
+  const app = decisionOf(ch.approval);
+  return app?.open ? app : null;
+}
+
+function isClassicChangeRoute(r) {
+  if (r?.page !== 'item' || !r.id || visibleQueueItems().some((q) => q.id === r.id || q.change === r.id)) return false;
+  const ch = changeOf(r.id);
+  return Boolean(ch && !openApprovalOf(ch));
+}
+
+function activeDecisionContext() {
+  if (!view || isUnsupportedRoute(route) || laneAliasHref(route) || isClassicChangeRoute(route)) return null;
+  const list = visibleQueueItems();
+  if ((route.page === 'page' || route.page === 'item') && route.id?.startsWith('page-dec-')) {
+    const did = route.id.slice(5);
+    const fromList = list.find((q) => q.id === did);
+    if (fromList) {
+      focusId = fromList.id;
+      return { item: fromList, index: list.indexOf(fromList), total: list.length, fromQueue: true, expandPage: true };
+    }
+    const dec = decisionOf(did);
+    if (dec) {
+      focusId = dec.id;
+      return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false, expandPage: true };
+    }
+    if (fetchedItems.get(did) === false) return { missingItem: route.id };
+    return { loadingItem: did };
+  }
+  if (route.page === 'item' && route.id) {
+    const fromList = list.find((q) => q.id === route.id || q.change === route.id);
+    if (fromList) {
+      focusId = fromList.id;
+      return { item: fromList, index: list.indexOf(fromList), total: list.length, fromQueue: true };
+    }
+    const dec = decisionOf(route.id);
+    if (dec) {
+      focusId = dec.id;
+      return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false };
+    }
+    const ch = changeOf(route.id);
+    if (ch) {
+      const app = openApprovalOf(ch);
+      if (app) {
+        focusId = app.id;
+        return { item: { id: app.id, kind: 'change', title: ch.title, change: ch.id, options: app.options }, index: -1, total: list.length, fromQueue: false };
+      }
+      return null;
+    }
+    const cite = citationOf(route.id);
+    if (cite) return { citation: cite };
+    if (fetchedItems.get(route.id) === false) return { missingItem: route.id };
+    return { loadingItem: route.id };
+  }
+  const requested = queueTargetId();
+  const direct = requested ? list.find((q) => q.id === requested) : null;
+  if (direct) {
+    focusId = direct.id;
+    return { item: direct, index: list.indexOf(direct), total: list.length, fromQueue: true };
+  }
+  if (requested) {
+    const dec = decisionOf(requested);
+    if (dec) {
+      focusId = dec.id;
+      return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false };
+    }
+    focusId = null;
+    return { missingItem: requested };
+  }
+  const picked = list.find((q) => q.id === focusId) ?? list[0] ?? null;
+  if (!picked) {
+    focusId = null;
+    return null;
+  }
+  focusId = picked.id;
+  return { item: picked, index: list.indexOf(picked), total: list.length, fromQueue: true };
+}
+
+function previewParamsFor(id, baseParams) {
+  const rawApplet = route.params.get('applet');
+  if (!rawApplet) return baseParams;
+  const dec = decisionOf(id);
+  const q = view?.queue?.find((item) => item.id === id);
+  const ownApplet = dec?.applet || q?.applet || null;
+  if (rawApplet === 'auto') baseParams.set('applet', 'auto');
+  else if (ownApplet) baseParams.set('applet', ownApplet);
+  else if (route.id === id) baseParams.set('applet', rawApplet);
+  const practice = route.params.get('practice');
+  if (baseParams.has('applet') && (practice === '1' || practice === 'true')) baseParams.set('practice', practice);
+  return baseParams;
+}
+
+function decisionHref(id) {
+  const drive = view?.drive ?? streamDrive ?? '';
+  const params = previewParamsFor(id, new URLSearchParams({ drive }));
+  return `#/queue/${encodeURIComponent(id)}?${params}`;
+}
+
+function itemDecisionHref(id) {
+  const drive = view?.drive ?? streamDrive ?? '';
+  const params = previewParamsFor(id, new URLSearchParams({ drive }));
+  return `#/item/${encodeURIComponent(id)}?${params}`;
+}
+
+function activeAppletPreview(id) {
+  if (!id) return null;
+  return appletPreview.appletPreviewFor(id, route, {
+    decisionOf,
+    pageOf,
+    queue: visibleQueueItems(),
+    activeId: id,
+  });
+}
+
+const DRIVE_NAV_PAGES = new Set(['now', 'agents', 'history']);
+
+const isUnsupportedRoute = (r) => (
+  ['lane', 'priority', 'project'].includes(r.page) || DRIVE_NAV_PAGES.has(r.page)
+  || (r.page === 'item' && /^(?:task|run|ask)-|^page-(?!dec-)/i.test(r.id))
+  || (r.page === 'page' && !r.id?.startsWith('page-dec-'))
+);
+
+const citationOf = (id) => (id ? (view?.citations?.[id] ?? resolvedCitations.get(id)?.cite ?? null) : null);
+
+function citedItemId(routeStr) {
+  if (!routeStr?.startsWith('#/item/')) return null;
+  const parsed = readRoute(routeStr);
+  return parsed.page === 'item' && parsed.id && citationOf(parsed.id) ? parsed.id : null;
+}
+
+function laneAliasBaseFromView(v, id) {
+  if (!v || !id) return null;
+  const linked = v.links?.[id];
+  if (linked && /^#\/(?:lane|priority)\//.test(linked)) return linked.split('?')[0];
+  if ((v.priorities ?? []).some((p) => p?.id === id)) return `#/priority/${encodeURIComponent(id)}`;
+  const ln = (v.lanes ?? []).find((l) => l?.id === id);
+  if (ln) return `#/${ln.kind === 'priority' || ln.rank < 2 ? 'priority' : 'lane'}/${encodeURIComponent(id)}`;
+  return null;
+}
+
+const laneAliasBase = (id) => (id ? (laneAliasBaseFromView(view, id) ?? resolvedLaneAliases.get(id) ?? null) : null);
+
+function laneAliasHref(r) {
+  if (r?.page !== 'item' || !r.id) return null;
+  const base = laneAliasBase(r.id);
+  if (!base) return null;
+  return r.params?.size ? `${base}?${r.params}` : base;
+}
+
+function citePopover() {
+  let pop = $('#cite-popover');
+  if (!pop) {
+    pop = document.createElement('div');
+    pop.id = 'cite-popover';
+    pop.className = 'cite-pop';
+    pop.setAttribute('role', 'dialog');
+    pop.hidden = true;
+    pop.addEventListener('pointerenter', () => clearTimeout(citeState.timer));
+    pop.addEventListener('pointerleave', () => scheduleHideCitation());
+    document.body.appendChild(pop);
+  }
+  return pop;
+}
+
+function citationHTML(cite) {
+  const head = cite.kind === 'ruling'
+    ? (cite.scope ? `Your ruling · ${cite.scope}` : 'Your ruling')
+    : [cite.kind, cite.status].filter(Boolean).join(' · ');
+  const when = cite.at ? new Date(cite.at * 1000).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : '';
+  const where = cite.source || cite.path || '';
+  const meta = [when, where].filter(Boolean).join(' · ');
+  const gh = cite.url && /^https?:\/\//i.test(cite.url)
+    ? `<a class="cite-ext" href="${esc(cite.url)}" target="_blank" rel="noopener noreferrer">View on GitHub ↗</a>`
+    : '';
+  return `<div class="cite-head"><span>${esc(head)}</span>${gh}</div><blockquote class="cite-words">${esc(cite.words || cite.title || cite.id)}</blockquote>${meta ? `<p class="cite-meta">${esc(meta)}</p>` : ''}`;
+}
+
+function showCitation(trigger, id, pin = false) {
+  const cite = citationOf(id);
+  if (!cite) return;
+  clearTimeout(citeState.timer);
+  const pop = citePopover();
+  pop.innerHTML = citationHTML(cite);
+  pop.hidden = false;
+  const anchor = trigger && typeof trigger.getBoundingClientRect === 'function' ? trigger : null;
+  const r = anchor ? anchor.getBoundingClientRect() : { left: 24, top: 72, bottom: 72 };
+  const pw = Math.min(360, window.innerWidth - 24);
+  pop.style.width = `${pw}px`;
+  const ph = pop.offsetHeight || 120;
+  const left = Math.max(12, Math.min(r.left, window.innerWidth - pw - 12));
+  const below = r.bottom + 8 + ph <= window.innerHeight - 12;
+  const top = below ? r.bottom + 8 : Math.max(12, r.top - ph - 8);
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+  citeState.trigger = anchor;
+  citeState.id = id;
+  citeState.pinned = pin || citeState.pinned;
+}
+
+function hideCitation(force = false) {
+  clearTimeout(citeState.timer);
+  if (!force && citeState.pinned) return;
+  const pop = $('#cite-popover');
+  if (pop) pop.hidden = true;
+  citeState.trigger = null;
+  citeState.id = null;
+  citeState.pinned = false;
+}
+
+function scheduleHideCitation() {
+  if (citeState.pinned) return;
+  clearTimeout(citeState.timer);
+  citeState.timer = setTimeout(() => hideCitation(false), 180);
+}
+
+function toggleCitation(trigger, id) {
+  const anchor = trigger && typeof trigger.getBoundingClientRect === 'function' ? trigger : null;
+  if (citeState.pinned && citeState.id === id && (!anchor || citeState.trigger === anchor)) {
+    hideCitation(true);
+  } else {
+    citeState.pinned = false;
+    showCitation(anchor, id, true);
+  }
+}
+
+function probeStreamSnapshot(params) {
+  return new Promise((resolve) => {
+    const qs = new URLSearchParams(params);
+    const source = new EventSource(`/stream?${qs}`);
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      source.close();
+      resolve(v);
+    };
+    const timer = setTimeout(() => finish(null), 4000);
+    source.addEventListener('message', (event) => {
+      try {
+        finish(JSON.parse(event.data)?.view ?? null);
+      } catch {
+        finish(null);
+      }
+    });
+    source.addEventListener('error', () => finish(null));
+  });
+}
+
+async function resolveUnknownItem(id) {
+  if (!id) return null;
+  const existingCite = citationOf(id);
+  if (existingCite) return { kind: 'citation', cite: existingCite, drive: resolvedCitations.get(id)?.drive ?? view?.drive ?? null };
+  const existingAlias = laneAliasBase(id);
+  if (existingAlias) return { kind: 'lane', base: existingAlias };
+
+  for (const d of view?.drives ?? knownDrives) {
+    const cached = readCachedDrive(d.id)?.view;
+    if (!cached) continue;
+    const alias = laneAliasBaseFromView(cached, id);
+    if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
+    const cite = cached.citations?.[id];
+    if (cite) { resolvedCitations.set(id, { cite, drive: d.id }); return { kind: 'citation', cite, drive: d.id }; }
+  }
+
+  const aboutView = await probeStreamSnapshot({ about: id });
+  if (aboutView) {
+    const alias = laneAliasBaseFromView(aboutView, id);
+    if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
+    if (aboutView.citations?.[id]) {
+      resolvedCitations.set(id, { cite: aboutView.citations[id], drive: aboutView.drive });
+      return { kind: 'citation', cite: aboutView.citations[id], drive: aboutView.drive };
+    }
+  }
+
+  const seen = new Set([view?.drive, aboutView?.drive].filter((d) => d != null));
+  for (const d of view?.drives ?? aboutView?.drives ?? knownDrives) {
+    if (seen.has(d.id)) continue;
+    seen.add(d.id);
+    const snap = await probeStreamSnapshot({ drive: d.id });
+    if (!snap) continue;
+    const alias = laneAliasBaseFromView(snap, id);
+    if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
+    if (snap.citations?.[id]) {
+      resolvedCitations.set(id, { cite: snap.citations[id], drive: d.id });
+      return { kind: 'citation', cite: snap.citations[id], drive: d.id };
+    }
+  }
+  return null;
+}
+
+function classicViewUrl(hashHref) {
+  const parsed = readRoute(hashHref);
+  const drive = switching ? switching.drive : (view?.drive ?? streamDrive);
+  const href = DRIVE_NAV_PAGES.has(parsed.page) && !parsed.params.has('drive') && drive != null
+    ? withDrive(hashHref, drive)
+    : hashHref;
+  return `${location.pathname}${href}`;
+}
+
+function syncRoute(hash = location.hash) {
+  route = readRoute(hash);
+  routeHash = hash || '#/queue';
+}
+
+function cancelDeferredClassic() {
+  const prev = deferredClassic;
+  deferredClassic = null;
+  if (prev?.returnHash && location.hash !== prev.returnHash) {
+    history.replaceState(null, '', prev.returnHash);
+  }
+}
+
+function openClassicRoute(hashHref, replace = false, returnHash = deferredClassic?.returnHash ?? null) {
+  if (!hashHref?.startsWith('#/')) return false;
+  if (hasUnresolved() || hasAskDraft()) {
+    deferredClassic = { href: hashHref, replace: replace || Boolean(returnHash), returnHash };
+    return false;
+  }
+  deferredClassic = null;
+  reloading = true;
+  stream?.close();
+  stream = null;
+  const target = classicViewUrl(hashHref);
+  if (replace) location.replace(target);
+  else location.assign(target);
+  return true;
+}
+
+function openEvidenceRoute(href, trigger = null) {
+  if (typeof href !== 'string') return;
+  if (!href.startsWith('#/')) {
+    try {
+      const url = new URL(href);
+      if (url.protocol === 'https:' && !/(^|\.)slack\.com$/i.test(url.hostname)) window.open(url.href, '_blank', 'noopener,noreferrer');
+    } catch {}
+    return;
+  }
+  const citeId = citedItemId(href);
+  if (citeId) {
+    const anchor = trigger?.tagName === 'CC-PAGE'
+      ? trigger.shadowRoot?.querySelector(`[data-cc-open="${CSS.escape(href)}"]`) ?? trigger
+      : trigger;
+    toggleCitation(anchor, citeId);
+    return;
+  }
+  hideCitation(true);
+  const parsed = readRoute(href);
+  const alias = laneAliasHref(parsed);
+  if (alias) {
+    if (!openClassicRoute(alias)) render();
+    return;
+  }
+  if (isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed)) {
+    if (!openClassicRoute(href)) render();
+    return;
+  }
+  if (parsed.page === 'item' && parsed.id && !decisionOf(parsed.id) && !changeOf(parsed.id) && !/^(?:dec-|page-|[\w.-]+\/[\w.-]+#\d+)/i.test(parsed.id)) {
+    const seqAtStart = switchSeq;
+    resolveUnknownItem(parsed.id).then((resolved) => {
+      if (switchSeq !== seqAtStart) return;
+      if (resolved?.kind === 'lane') {
+        const target = parsed.params.size ? `${resolved.base}?${parsed.params}` : resolved.base;
+        if (!openClassicRoute(target)) render();
+      } else if (resolved?.kind === 'citation') {
+        toggleCitation(trigger, parsed.id);
+      } else {
+        location.hash = href;
+      }
+    });
+    return;
+  }
+  location.hash = href;
+}
+
+function deferredHandoffHtml() {
+  if (!deferredClassic) return '';
+  const pending = hasUnresolved();
+  const draft = hasAskDraft();
+  const why = pending && draft
+    ? 'your pending action finishes and your question draft is sent or cleared'
+    : pending
+      ? 'your pending action finishes'
+      : 'your unsent question draft is sent or cleared';
+  return `<div class="ds-receipt pending ds-handoff-notice" data-deferred-handoff="1" role="status"><span>Paused opening in classic view until ${why}.</span><span class="ds-receipt-actions"><a class="text-button" href="${esc(classicViewUrl(deferredClassic.href))}" target="_blank" rel="noopener noreferrer" data-handoff-new-tab="1">Open in new tab ↗</a><button type="button" class="text-button" data-dismiss-handoff="1">Dismiss</button></span></div>`;
+}
+
+function renderHeader() {
+  const activeId = switching ? switching.drive : (view?.drive ?? streamDrive);
+  const title = switching ? switching.title : driveLabel(activeId);
+  const drives = visibleDrives(view?.drives ?? knownDrives, activeId);
+  const q = switcherFilter.trim().toLowerCase();
+  const filteredDrives = q ? drives.filter((d) => driveLabel(d.id, drives).toLowerCase().includes(q)) : drives;
+  const switcherOpen = $('.ds-switcher')?.open ?? false;
+  const optionsHtml = filteredDrives.length
+    ? filteredDrives.map((d) => {
+      const label = driveLabel(d.id, drives);
+      const active = activeId != null && d.id === activeId;
+      const cnt = cachedQueueCount(d.id);
+      const badge = cnt == null ? '' : `<span class="ds-drive-badge${cnt === 0 ? ' zero' : ''}">${cnt === 0 ? '0 waiting' : `${cnt} waiting`}</span>`;
+      return `<a href="${esc(withDrive('#/queue', d.id))}" class="collection-link drive-link ${active ? 'selected' : ''}" data-drive="${esc(d.id)}"${active ? ' aria-current="true"' : ''}><span class="project-symbol" aria-hidden="true"></span><span class="ds-drive-label">${esc(label)}</span>${badge}</a>`;
+    }).join('')
+    : '<p class="ds-switcher-empty">No matching drives.</p>';
+
+  let stateHtml = '';
+  if (switching) {
+    const secs = switching.elapsedSec;
+    stateHtml = `<span class="ds-state-refresh">${secs >= 1 ? `Still opening ${esc(switching.title)} · ${secs} s…` : `Opening ${esc(switching.title)}…`}</span>`;
+  } else if (view) {
+    const qItems = view.queue ?? [];
+    const decCount = qItems.filter((i) => i.kind !== 'change').length;
+    const prCount = qItems.filter((i) => i.kind === 'change').length;
+    const liveRuns = (view.runs ?? []).filter((r) => r.live).length;
+    const dollars = view.cost?.dollars ?? 0;
+    const parts = [];
+    if (decCount) parts.push(`<span class="ds-state-wait">${decCount} waiting on you</span>`);
+    else if (!prCount) parts.push('<span class="ds-state-wait">Nothing waits on you</span>');
+    if (prCount) parts.push(`<span class="ds-state-wait">${prCount} ${prCount === 1 ? 'PR' : 'PRs'} to approve</span>`);
+    parts.push(`<span class="ds-state-runs">${liveRuns} running</span>`);
+    if (dollars > 0) parts.push(`<span class="ds-state-cost">${esc(money(dollars))} today</span>`);
+    if (refreshing && staleAsOf) parts.push(`<span class="ds-state-refresh">as of ${esc(clockMs(staleAsOf, view.zone))} · refreshing…</span>`);
+    stateHtml = parts.join('<span class="ds-sep" aria-hidden="true">·</span>');
+  } else {
+    stateHtml = '<span class="ds-state-refresh">Connecting…</span>';
+  }
+
+  const host = $('#ds-header');
+  const prevFilterFocused = document.activeElement?.classList?.contains('ds-switcher-filter');
+  const prevSelStart = prevFilterFocused ? document.activeElement.selectionStart : null;
+  host.innerHTML = `<div class="ds-header-inner">
+    <div class="ds-header-left">
+      <details class="drive-switcher ds-switcher" data-key="drive-switcher"${switcherOpen ? ' open' : ''}>
+        <summary class="drive-trigger ds-trigger" aria-label="Switch drive: ${esc(title)}">
+          <span class="project-symbol" aria-hidden="true"></span>
+          <span class="drive-current">${esc(title)}</span>
+          <span class="drive-caret" aria-hidden="true">▾</span>
+        </summary>
+        <div class="drive-menu ds-menu" role="region" aria-label="Drives">
+          <input type="search" class="ds-switcher-filter" value="${esc(switcherFilter)}" placeholder="Find a drive…" aria-label="Find a drive">
+          <div class="ds-switcher-list">${optionsHtml}</div>
+        </div>
+      </details>
+    </div>
+    <div class="ds-header-right">
+      <p class="ds-state" role="status" aria-live="polite">${stateHtml}</p>
+      <button type="button" class="ds-keys-btn" data-command="keys" aria-label="Keyboard shortcuts" title="Keyboard shortcuts"><kbd>?</kbd></button>
+    </div>
+  </div>${deferredHandoffHtml()}`;
+  if (prevFilterFocused) {
+    const inp = $('.ds-switcher-filter', host);
+    if (inp) {
+      inp.focus();
+      if (prevSelStart != null) inp.setSelectionRange(prevSelStart, prevSelStart);
+    }
+  }
+  document.title = title;
+}
+
+function renderNav(ctx) {
+  const nav = $('#ds-nav');
+  const body = $('#ds-body');
+  if (switching || !view) {
+    nav.hidden = true;
+    nav.innerHTML = '';
+    body.classList.add('ds-body-single');
+    return;
+  }
+  const list = visibleQueueItems();
+  const answered = Object.values(view.decisions ?? {}).filter((d) => d && !d.open && d.answer && !list.some((q) => q.id === d.id));
+  if (!list.length && !answered.length) {
+    nav.hidden = true;
+    nav.innerHTML = '';
+    body.classList.add('ds-body-single');
+    return;
+  }
+  nav.hidden = false;
+  body.classList.remove('ds-body-single');
+  const rowsHtml = list.map((q) => {
+    const dec = decisionOf(q.id);
+    const rec = receiptFor(q.id, dec);
+    const selected = ctx?.item?.id === q.id;
+    const title = q.kind === 'change' ? formatPrTitle(q.title) : cleanLabel(q.title, 'Decision');
+    const optCount = (q.options ?? dec?.options ?? []).length;
+    let meta = q.kind === 'change' ? 'PR approval' : `${optCount} ${optCount === 1 ? 'option' : 'options'}`;
+    let metaCls = '';
+    if (rec?.phase === 'saving') { meta = 'Saving…'; }
+    else if (rec?.phase === 'confirming') { meta = 'Confirming…'; }
+    else if (rec?.phase === 'uncertain') { meta = rec.checking ? 'Checking status…' : 'Status uncertain'; }
+    else if (rec?.phase === 'undoing') { meta = 'Undoing…'; }
+    else if (rec?.phase === 'conflict') { meta = `Recorded: ${rec.recorded}`; metaCls = 'answered'; }
+    else if (dec && !dec.open && dec.answer) { meta = `Answered: ${dec.answer}`; metaCls = 'answered'; }
+    return `<li data-key="nav-${esc(q.id)}"><a href="${esc(decisionHref(q.id))}" class="ds-nav-item ${selected ? 'selected' : ''}"${selected ? ' aria-current="true"' : ''}><span class="ds-nav-title">${esc(title)}</span><span class="ds-nav-meta ${metaCls}">${esc(meta)}</span></a></li>`;
+  }).join('');
+
+  const answeredHtml = answered.length
+    ? `<details class="ds-answered-fold" data-key="ds-answered"><summary><span>Answered</span><span>${answered.length}</span></summary><div class="ds-answered-list">${answered.map((d) => {
+      const selected = ctx?.item?.id === d.id;
+      return `<a href="${esc(itemDecisionHref(d.id))}" class="ds-nav-item ${selected ? 'selected' : ''}"${selected ? ' aria-current="true"' : ''}><span class="ds-nav-title">${esc(cleanLabel(d.title, 'Decision'))}</span><span class="ds-nav-meta answered">${esc(d.answer)}</span></a>`;
+    }).join('')}</div></details>`
+    : '';
+
+  const openCount = (view.queue ?? []).length;
+  nav.innerHTML = `${list.length ? `<div class="ds-nav-head"><span class="eyebrow">Waiting on you</span><span class="ds-nav-count">${openCount}</span></div><ol class="ds-nav-list">${rowsHtml}</ol>` : ''}${answeredHtml}`;
+  const selectedChip = $('.ds-nav-item.selected', nav);
+  if (selectedChip && window.innerWidth <= 720) {
+    selectedChip.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }
+}
+
+function receiptHtml(decId, decision) {
+  const rec = receiptFor(decId, decision);
+  const undoSeq = Number.isInteger(decision?.answer_seq) ? ` data-answer-seq="${decision.answer_seq}"` : '';
+  const undoButton = (label = 'Undo') => (canUndo(decision)
+    ? `<button type="button" class="text-button" data-undo="${esc(decId)}"${undoSeq}${isPending(decId) ? ' disabled' : ''}>${esc(label)}</button>`
+    : '');
+  const undoBtn = undoButton();
+  if (rec) {
+    if (rec.phase === 'saving') {
+      return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>Saving “${esc(rec.label)}”…</span></div>`;
+    }
+    if (rec.phase === 'confirming') {
+      const recheckBtn = !rec.checking && rec.checkFailed
+        ? `<span class="ds-receipt-actions"><button type="button" class="text-button" data-recheck="${esc(decId)}">Recheck status</button></span>`
+        : '';
+      return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>Confirming “${esc(rec.label)}”… waiting for authoritative state</span>${recheckBtn}</div>`;
+    }
+    if (rec.phase === 'uncertain') {
+      const subject = rec.undo ? 'Undo' : `“${rec.label}”`;
+      const when = rec.checkedAt ? ` (${clockMs(rec.checkedAt, view?.zone)})` : '';
+      const detail = rec.checking
+        ? `Confirmation uncertain for ${subject} — checking authoritative status…`
+        : rec.checkedOpen
+          ? `Confirmation uncertain for ${subject} — daemon still shows this decision ${rec.undo ? 'answered' : 'open'}${when}; no automatic retry sent.`
+          : `Confirmation uncertain for ${subject} — could not reach daemon to verify; no automatic retry sent.`;
+      const recheckBtn = `<button type="button" class="text-button" data-recheck="${esc(decId)}"${rec.checking ? ' disabled' : ''}>${rec.checking ? 'Checking…' : 'Recheck status'}</button>`;
+      return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>${esc(detail)}</span><span class="ds-receipt-actions">${recheckBtn}</span></div>`;
+    }
+    if (rec.phase === 'undoing') {
+      return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>Undoing…</span></div>`;
+    }
+    if (rec.phase === 'error') {
+      return `<div class="ds-receipt error" data-key="receipt-${esc(decId)}" role="status"><span>Not saved: ${esc(rec.error)}</span></div>`;
+    }
+    if (rec.phase === 'conflict') {
+      const when = rec.answeredAt ? ` · ${esc(clock(rec.answeredAt, view?.zone))}` : '';
+      const detail = rec.undo
+        ? `Already answered: “${esc(rec.recorded)}”${when} — Undo was not applied`
+        : `Already answered: “${esc(rec.recorded)}”${when} — your tap “${esc(rec.label)}” was not saved`;
+      const seqOk = rec.answerSeq == null || decision?.answer_seq === rec.answerSeq;
+      return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status"><span>${detail}</span><span class="ds-receipt-actions">${seqOk ? undoButton(`Undo “${rec.recorded}”`) : ''}</span></div>`;
+    }
+    if (rec.phase === 'closed') {
+      const detail = rec.undo
+        ? `${esc(rec.closed || 'Closed')} — Undo was not applied`
+        : `${esc(rec.closed || 'Closed')} — your tap “${esc(rec.label)}” was not saved`;
+      return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status"><span>${detail}</span></div>`;
+    }
+    if (rec.phase === 'saved') {
+      const when = rec.answeredAt ? ` · ${esc(clock(rec.answeredAt, view?.zone))}` : '';
+      return `<div class="ds-receipt saved" data-key="receipt-${esc(decId)}" role="status"><span>✓ Saved · ${esc(rec.label)}${when}</span><span class="ds-receipt-actions">${undoBtn}</span></div>`;
+    }
+    if (rec.phase === 'undone') {
+      return `<div class="ds-receipt saved" data-key="receipt-${esc(decId)}" role="status"><span>✓ Undone</span></div>`;
+    }
+  }
+  if (decision && !decision.open) {
+    if (decision.answer) {
+      const when = decision.answered_at ? ` · ${esc(clock(decision.answered_at, view?.zone))}` : '';
+      return `<div class="ds-receipt saved" data-key="receipt-${esc(decId)}" role="status"><span>Recorded · ${esc(decision.answer)}${when}</span><span class="ds-receipt-actions">${undoBtn}</span></div>`;
+    }
+    if (decision.closed) {
+      return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status"><span>${esc(decision.closed)}</span></div>`;
+    }
+  }
+  return `<div class="ds-receipt" data-key="receipt-${esc(decId)}" role="status"></div>`;
+}
+
+function renderInline(text) {
+  const tokens = [];
+  const marked = String(text ?? '').replace(/\{([^{}|\s]+)\|([^{}]+)\}/g, (_, target, words) => {
+    const label = plainLabel(words);
+    if (citationOf(target)) {
+      tokens.push(`<button type="button" class="cite-link" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(label)}</button>`);
+      return `\u0000${tokens.length - 1}\u0000`;
+    }
+    const raw = view?.links?.[target] ?? laneAliasBase(target) ?? (RAW_ID.test(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
+    const parsed = raw.startsWith('#/') ? readRoute(raw) : null;
+    const html = parsed
+      ? `<a class="ds-evidence-link" href="${esc(isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed) ? classicViewUrl(raw) : raw)}">${esc(label)}</a>`
+      : esc(label);
+    tokens.push(html);
+    return `\u0000${tokens.length - 1}\u0000`;
+  });
+  return esc(plainLabel(marked)).replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[Number(n)] ?? '');
+}
+
+function renderFallbackBlocks(blocks) {
+  return (blocks ?? []).map((b) => {
+    if (b.kind === 'text' && b.text) return `<p>${renderInline(b.text)}</p>`;
+    if (b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)) {
+      return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(plainLabel(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+    }
+    if (b.kind === 'visual' && b.caption) return `<p class="muted">${esc(b.caption)}</p>`;
+    return '';
+  }).filter(Boolean).join('');
+}
+
+function renderComparisonPane(options, st, meta, recordedAnswer) {
+  const { recommended, byLabel, tableFacts } = meta;
+  let shown;
+  let heading;
+  const marked = [...st.compared].filter((lbl) => options.includes(lbl));
+  if (marked.length >= 2) {
+    shown = marked.slice(0, 3);
+    heading = `Comparing ${shown.length} of ${options.length}`;
+  } else {
+    const primary = st.focused ?? options[0];
+    const partner = primary !== recordedAnswer && recordedAnswer && options.includes(recordedAnswer)
+      ? recordedAnswer
+      : primary !== recommended && recommended && options.includes(recommended)
+        ? recommended
+        : options.find((lbl) => lbl !== primary) ?? null;
+    shown = partner ? [primary, partner] : [primary].filter(Boolean);
+    heading = partner ? 'Compare side by side' : 'Option detail';
+  }
+
+  const cards = shown.map((label) => {
+    const info = byLabel.get(label);
+    const facts = (tableFacts.get(label) ?? []).slice(0, 3);
+    const isFocused = label === st.focused;
+    const isRec = label === recommended;
+    const isRecorded = recordedAnswer === label;
+    const pills = [
+      isRecorded ? '<span class="ds-pill picked">Recorded</span>' : '',
+      isRec ? '<span class="ds-pill rec">Recommended</span>' : '',
+    ].filter(Boolean).join(' ');
+    const factsHtml = facts.length
+      ? `<dl class="ds-compare-facts">${facts.map((f) => `<div><dt>${esc(f.col)}</dt><dd>${esc(f.val)}</dd></div>`).join('')}</dl>`
+      : '';
+    return `<div class="ds-compare-card ${isFocused ? 'focused' : ''}">
+      <div class="ds-opt-head"><span class="ds-compare-title">${esc(label)}</span>${pills}</div>
+      ${info?.detail ? `<p class="ds-compare-detail">${esc(plainLabel(info.detail))}</p>` : ''}
+      ${info?.cost ? `<p class="ds-compare-cost"><strong>Trade-off:</strong> ${esc(plainLabel(info.cost))}</p>` : ''}
+      ${factsHtml}
+    </div>`;
+  }).join('');
+
+  const clearCompare = marked.length >= 2
+    ? `<button type="button" class="text-button" data-clear-compare="1">Clear compare</button>`
+    : '';
+  return `<aside class="ds-compare-pane" aria-label="Option comparison">
+    <div class="ds-compare-head"><span class="eyebrow">${esc(heading)}</span>${clearCompare}</div>
+    <div class="ds-compare-grid">${cards}</div>
+  </aside>`;
+}
+
+function renderDecisionCard(ctx, skipPreview = false) {
+  const { item, index, total, expandPage } = ctx;
+  const dec = decisionOf(item.id);
+  const change = item.change ? changeOf(item.change) : null;
+  const options = item.options?.length ? item.options : (dec?.options ?? []);
+  const meta = extractOptionMeta(dec, options);
+  const st = uiFor(item.id, options, meta.recommended);
+  const rec = receiptFor(item.id, dec);
+  const busy = isPending(item.id);
+  const closed = Boolean(dec ? !dec.open : (rec?.phase === 'saved' || rec?.phase === 'conflict' || rec?.phase === 'closed'));
+  const recordedAnswer = dec
+    ? (!dec.open ? (dec.answer ?? null) : null)
+    : (rec?.phase === 'conflict' ? rec.recorded : (rec?.phase === 'saved' ? rec.label : null));
+
+  const title = change ? formatPrTitle(change.title || item.title) : cleanLabel(dec?.title || item.title, 'Decision');
+  const posParts = [];
+  if (index >= 0 && total > 0) posParts.push(`<span class="ds-meta-pos">${change ? 'PR' : 'Decision'} ${index + 1} of ${total}</span>`);
+  else posParts.push(`<span class="ds-meta-pos">${closed ? 'Answered decision' : (change ? 'PR approval' : 'Decision')}</span>`);
+  if (options.length) posParts.push(`<span>${options.length} ${options.length === 1 ? 'option' : 'options'}</span>`);
+  if (item.since != null) posParts.push(`<span>waiting ${esc(relative(item.since))}</span>`);
+
+  const headAttr = change?.head ? ` data-head="${esc(change.head)}"` : '';
+  const openQueue = view?.queue ?? [];
+  const nextWaiting = openQueue.find((qItem) => qItem.id !== item.id);
+  const leadLine = change?.sections?.summary || meta.leadText;
+  const askReceipt = receipts.get(`ask:${item.id}`);
+  const askFormHtml = st.askOpen
+    ? `<div class="ds-ask-fold"><form class="ask-form" data-ds-ask="${esc(item.id)}"><label class="sr-only" for="ds-ask-input">Ask about this decision</label><textarea id="ds-ask-input" name="question" rows="2" placeholder="Ask a question without closing this decision…" required>${esc(askDrafts.get(item.id) ?? '')}</textarea><div class="composer-bottom"><span>Keeps this decision open</span><button type="submit" class="send-button"${askReceipt?.phase === 'saving' ? ' disabled' : ''}>${askReceipt?.phase === 'saving' ? 'Sending…' : 'Send question'}</button></div>${askReceipt?.error ? `<div class="form-receipt action-error" role="status">${esc(askReceipt.error)}</div>` : askReceipt?.sent ? '<div class="form-receipt" role="status">✓ Question sent</div>' : ''}</form></div>`
+    : '';
+  const pageId = `page-${item.id}`;
+  const decPage = pageOf(pageId);
+  if (decPage && !view?.pages?.[pageId]?.rows) {
+    if (stalePages.has(pageId)) {
+      stalePages.delete(pageId);
+      fetchItem(pageId, true);
+    } else if (!decPage.rows && fetchedItems.get(pageId) !== false && fetchedItems.get(pageId) !== null) {
+      fetchItem(pageId);
+    }
+  }
+  const relatedQuestions = Object.values(view?.asks ?? {}).filter((a) => a && a.about === item.id);
+  const questionsHtml = relatedQuestions.length
+    ? `<section class="ds-details"><details class="ds-detail-fold" open><summary>Questions on this decision (${relatedQuestions.length})</summary><div class="ds-detail-body">${relatedQuestions.map((a) => `<p><strong>You:</strong> ${esc(plainLabel(a.words))}</p>`).join('')}</div></details></section>`
+    : '';
+
+  const preview = !skipPreview && !change ? activeAppletPreview(item.id) : null;
+  if (preview) {
+    const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
+    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
+    const footerHtml = `<div class="ds-preview-footer">${closed && nextWaiting ? `<a class="ds-pick-btn" href="${esc(decisionHref(nextWaiting.id))}">Next waiting decision →</a>` : ''}<button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button></div>${askFormHtml}${questionsHtml}`;
+    return appletPreview.renderAppletPreview({
+      item,
+      decision: dec,
+      preview,
+      store: previewStore,
+      route,
+      busy,
+      closed,
+      recordedAnswer,
+      picked: closed ? dec?.picked : null,
+      superseded: rec?.phase === 'conflict' && !rec.undo ? { attempted: rec.label, recorded: rec.recorded } : null,
+      receiptHtml: receiptHtml(item.id, dec),
+      allowDigitHints: false,
+      inline: renderInline,
+      headAttr,
+      headerHtml,
+      fallbackHtml: preview.error ? renderDecisionCard(ctx, true) : '',
+      originalHtml: originalBody,
+      footerHtml,
+      driveKey: view?.drive ?? '',
+    });
+  }
+
+  const q = st.filter.trim().toLowerCase();
+  const isLarge = options.length > 4;
+  let visibleOptions;
+  if (q) {
+    visibleOptions = options.filter((label) => {
+      const info = meta.byLabel.get(label);
+      const hay = `${label} ${info?.detail ?? ''} ${info?.cost ?? ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  } else if (isLarge && !st.showAll) {
+    const lead = [];
+    if (recordedAnswer && options.includes(recordedAnswer)) lead.push(recordedAnswer);
+    if (meta.recommended && options.includes(meta.recommended) && !lead.includes(meta.recommended)) lead.push(meta.recommended);
+    for (const lbl of options) {
+      if (lead.length >= 2) break;
+      if (!lead.includes(lbl)) lead.push(lbl);
+    }
+    if (st.focused && options.includes(st.focused) && !lead.includes(st.focused)) lead.push(st.focused);
+    visibleOptions = lead;
+  } else {
+    visibleOptions = options;
+  }
+
+  const filterBarHtml = isLarge
+    ? `<div class="ds-filter-bar">
+        <input type="search" class="ds-option-filter" data-opt-filter="${esc(item.id)}" value="${esc(st.filter)}" placeholder="Filter ${options.length} options by keyword…" aria-label="Filter options">
+        <button type="button" class="ds-toggle-all" data-toggle-all="${esc(item.id)}" aria-expanded="${st.showAll || Boolean(q)}">${q ? 'Clear filter' : (st.showAll ? 'Show top 2' : `All ${options.length} options`)}</button>
+      </div>
+      <div class="ds-filter-note"><span>${q ? `Showing ${visibleOptions.length} of ${options.length} · exploring never answers` : (st.showAll ? `Showing all ${options.length} options · click a row to compare` : `Showing top ${visibleOptions.length} of ${options.length} · exploring never answers`)}</span>${q ? `<button type="button" class="text-button" data-clear-filter="${esc(item.id)}">Show all ${options.length}</button>` : ''}</div>`
+    : '';
+
+  const optRowsHtml = visibleOptions.length
+    ? visibleOptions.map((label) => {
+      const info = meta.byLabel.get(label);
+      const isFocused = label === st.focused;
+      const isRec = label === meta.recommended;
+      const isRecorded = recordedAnswer === label;
+      const isCompared = st.compared.has(label);
+      const pills = [
+        isRecorded ? '<span class="ds-pill picked">Recorded</span>' : '',
+        isRec ? '<span class="ds-pill rec">Recommended</span>' : '',
+      ].filter(Boolean).join(' ');
+      return `<div class="ds-opt-row ${isRec ? 'recommended' : ''} ${isFocused ? 'focused' : ''} ${isRecorded ? 'recorded' : ''}">
+        <button type="button" class="ds-opt-select" data-inspect-opt="${esc(item.id)}" data-opt-label="${esc(label)}" aria-pressed="${isFocused}">
+          <span class="ds-opt-head"><span class="ds-opt-label">${esc(label)}</span>${pills}</span>
+          ${info?.detail ? `<span class="ds-opt-sub">${esc(plainLabel(info.detail))}</span>` : ''}
+        </button>
+        ${options.length > 2 ? `<button type="button" class="ds-opt-compare" data-compare-opt="${esc(item.id)}" data-opt-label="${esc(label)}" aria-pressed="${isCompared}">${isCompared ? 'Comparing' : 'Compare'}</button>` : ''}
+      </div>`;
+    }).join('')
+    : `<p class="ds-loading-note">No options match “${esc(st.filter)}”. <button type="button" class="text-button" data-clear-filter="${esc(item.id)}">Show all ${options.length} options</button></p>`;
+
+  const focusedLabel = st.focused || options[0] || '';
+
+  let pickControlsHtml = '';
+  if (closed) {
+    pickControlsHtml = `${nextWaiting ? `<a class="ds-pick-btn" href="${esc(decisionHref(nextWaiting.id))}">Next waiting decision →</a>` : ''}`;
+  } else if (rec?.phase === 'uncertain') {
+    pickControlsHtml = `<button type="button" class="ds-pick-btn" data-recheck="${esc(item.id)}"${rec.checking ? ' disabled' : ''}>${rec.checking ? 'Checking status…' : 'Recheck status'}</button>`;
+  } else if (focusedLabel) {
+    const busyLabel = rec?.phase === 'confirming' ? 'Confirming…' : rec?.phase === 'undoing' ? 'Undoing…' : 'Saving…';
+    pickControlsHtml = `<button type="button" class="ds-pick-btn" data-answer="${esc(item.id)}" data-value="${esc(focusedLabel)}"${headAttr}${busy ? ' disabled' : ''}>${busy ? busyLabel : `Pick “${esc(focusedLabel)}”`}</button>`;
+  }
+
+  const prInfoHtml = change
+    ? `<div class="ds-pr-checks">${change.verdict ? `<span class="ds-pr-badge ${change.verdict === 'green' ? 'pass' : change.verdict === 'red' ? 'fail' : ''}">${esc(change.verdict === 'green' ? 'Checks passing' : change.verdict === 'red' ? 'Checks failing' : 'Checks pending')}</span>` : ''}${change.url ? `<a class="text-button" href="${esc(change.url)}" target="_blank" rel="noopener noreferrer">View PR ↗</a>` : ''}</div>`
+    : '';
+
+  const recBanner = meta.recommended
+    ? `<div class="ds-rec-banner"><strong>Recommended:</strong> ${esc(meta.recommended)}${meta.reason ? ` — ${esc(plainLabel(meta.reason))}` : ''}</div>`
+    : '';
+
+  const hasDetails = Boolean(meta.extraBlocks.length || decPage?.summary || decPage?.blocks?.length);
+  const detailsHtml = hasDetails
+    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}</div></details></section>`
+    : '';
+
+  return `<article class="ds-card" data-key="card-${esc(item.id)}">
+    <div class="ds-meta"><div>${posParts.join(' · ')}</div></div>
+    <h1 class="ds-question">${esc(title)}</h1>
+    <div class="ds-lead">
+      ${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}
+      ${prInfoHtml}
+      ${recBanner}
+    </div>
+    ${receiptHtml(item.id, dec)}
+    <div class="ds-workbench">
+      <div class="ds-options-pane">
+        ${filterBarHtml}
+        <div class="ds-opt-list" role="group" aria-label="Options">${optRowsHtml}</div>
+      </div>
+      ${renderComparisonPane(options, st, meta, recordedAnswer)}
+    </div>
+    <div class="ds-pick-bar">
+      <div class="ds-pick-primary">
+        ${pickControlsHtml}
+        <button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button>
+      </div>
+      <span class="ds-explore-hint">${closed ? 'Answered · exploring only' : (options.length > 9 ? 'Explore with ↑↓ or filter · deliberate Pick commits' : 'Explore with ↑↓ or tap · deliberate Pick commits')}</span>
+    </div>
+    ${askFormHtml}
+  </article>${detailsHtml}${questionsHtml}`;
+}
+
+function renderLoadingMain() {
+  const dest = switching?.title || 'Selected drive';
+  const secs = switching?.elapsedSec ?? 0;
+  const backBtn = switching?.fromDrive
+    ? `<button type="button" class="ds-secondary-btn" data-switch-back="${esc(switching.fromDrive)}">Back to ${esc(switching.fromTitle || 'previous drive')}</button>`
+    : '';
+  return `<section class="ds-loading-card" data-loading-drive="${esc(switching?.drive ?? '')}" role="status" aria-live="polite">
+    <h1 class="ds-loading-title">${secs >= 1 ? `Still opening ${esc(dest)} · ${secs} s…` : `Opening ${esc(dest)}…`}</h1>
+    <p class="ds-loading-note">Loading this drive’s waiting decisions. No rows or actions from any other drive are shown.</p>
+    <div class="ds-skeleton-group" aria-hidden="true">
+      <div class="ds-skeleton" style="width: 62%"></div>
+      <div class="ds-skeleton" style="width: 88%"></div>
+      <div class="ds-skeleton" style="width: 48%"></div>
+    </div>
+    <div class="ds-loading-actions">
+      <button type="button" class="ds-secondary-btn" data-retry-stream="1">Retry</button>
+      ${backBtn}
+    </div>
+  </section>`;
+}
+
+function renderEmptyDriveMain() {
+  const title = driveLabel(view.drive);
+  const liveRuns = (view.runs ?? []).filter((r) => r.live).length;
+  const others = visibleDrives(view.drives, view.drive)
+    .filter((d) => d.id && d.id !== view.drive)
+    .map((d) => ({ id: d.id, title: driveLabel(d.id, view.drives), count: cachedQueueCount(d.id) }))
+    .sort((a, b) => (b.count ?? -1) - (a.count ?? -1));
+  const jump = others.find((d) => (d.count ?? 0) > 0) ?? others[0] ?? null;
+  const jumpHtml = jump
+    ? `<a class="ds-pick-btn drive-link" href="${esc(withDrive('#/queue', jump.id))}" data-drive="${esc(jump.id)}">${esc(jump.title)}${jump.count ? ` · ${jump.count} waiting` : ''} →</a>`
+    : '';
+  return `<section class="ds-empty-card">
+    <h1 class="ds-empty-title">Nothing waits on you in ${esc(title)}</h1>
+    <p class="ds-empty-note">${liveRuns ? `${liveRuns} active ${liveRuns === 1 ? 'agent is' : 'agents are'} working in this drive.` : 'No decisions or pull requests currently need your call in this drive.'}</p>
+    <div class="ds-empty-actions">${jumpHtml}</div>
+  </section>`;
+}
+
+function renderCitationCard(cite) {
+  const backDrive = resolvedCitations.get(cite.id)?.drive ?? view?.drive ?? '';
+  return `<article class="ds-card cite-card" data-key="cite-${esc(cite.id)}" data-citation-id="${esc(cite.id)}">${citationHTML(cite)}<div class="ds-empty-actions"><a class="ds-secondary-btn" href="${esc(withDrive('#/queue', backDrive))}">← Back to drive</a></div></article>`;
+}
+
+function renderMissingItemMain(id) {
+  const backDrive = view?.drive ?? '';
+  return `<section class="ds-empty-card" data-missing-item="${esc(id)}"><h1 class="ds-empty-title">This item is not in this drive</h1><p class="ds-empty-note">Could not find ${esc(id)} in the live view.</p><div class="ds-empty-actions"><a class="ds-secondary-btn" href="${esc(withDrive('#/queue', backDrive))}">← Back to drive</a></div></section>`;
+}
+
+function decorateCitations(el) {
+  const root = el?.shadowRoot;
+  if (!root) return;
+  if (!root.querySelector('style[data-ccu-cite]')) {
+    const style = document.createElement('style');
+    style.dataset.ccuCite = '1';
+    style.textContent = '.cc-cite-link{text-decoration:underline dotted var(--accent,#2f6feb)!important;text-underline-offset:3px;cursor:help;}';
+    root.appendChild(style);
+  }
+  for (const btn of root.querySelectorAll('button.cc-link[data-cc-open^="#/item/"]')) {
+    const id = citedItemId(btn.dataset.ccOpen);
+    if (id) {
+      btn.classList.add('cc-cite-link');
+      btn.dataset.citeId = id;
+      btn.setAttribute('aria-haspopup', 'dialog');
+    } else {
+      btn.classList.remove('cc-cite-link');
+      delete btn.dataset.citeId;
+      btn.removeAttribute('aria-haspopup');
+    }
+  }
+}
+
+function wireCcPage(el) {
+  if (!el || el._dsWired || !el.shadowRoot) return;
+  el._dsWired = true;
+  const root = el.shadowRoot;
+  root.addEventListener('pointerover', (e) => {
+    const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
+    if (btn && !citeState.pinned) showCitation(btn, btn.dataset.citeId, false);
+  });
+  root.addEventListener('pointerout', (e) => {
+    if (e.target?.closest?.('.cc-cite-link[data-cite-id]')) scheduleHideCitation();
+  });
+  root.addEventListener('focusin', (e) => {
+    const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
+    if (btn && !citeState.pinned) showCitation(btn, btn.dataset.citeId, false);
+  });
+  root.addEventListener('focusout', (e) => {
+    if (e.target?.closest?.('.cc-cite-link[data-cite-id]')) scheduleHideCitation();
+  });
+  root.addEventListener('click', (e) => {
+    const btn = e.target?.closest?.('[data-cc-open]');
+    const id = btn && (btn.dataset.citeId || citedItemId(btn.dataset.ccOpen));
+    if (!id) return;
+    e.preventDefault();
+    e.stopPropagation();
+    toggleCitation(btn, id);
+  }, true);
+}
+
+async function syncLiveCcPage() {
+  const el = $('#ds-cc-page');
+  if (!el) return;
+  const pageId = el.dataset.pageId;
+  const page = pageOf(pageId);
+  if (!page?.rows) return;
+  try {
+    await (ccPageModulePromise ??= import('./node_modules/cc-ui/dist/cc-page.js'));
+    const { hosted } = await (kindsModulePromise ??= import('./kinds.js'));
+    if ($('#ds-cc-page') !== el || el.dataset.pageId !== pageId) return;
+    const latest = pageOf(pageId);
+    if (!latest?.rows) return;
+    wireCcPage(el);
+    const blocks = (latest.blocks ?? []).filter((b) => b.kind !== 'cards').map(hosted);
+    el.visualRenderer = async (fig, kind, source) => {
+      const { draw } = await (visualsModulePromise ??= import('./visuals.js'));
+      const frame = document.createElement('div');
+      await draw(frame, kind, source);
+      fig.replaceChildren(frame);
+    };
+    const doc = { title: cleanLabel(latest.title, 'Decision'), ...(latest.summary ? { summary: latest.summary } : {}), blocks };
+    const docKey = JSON.stringify([pageId, doc]);
+    el.now = Date.now();
+    if (el._docKey !== docKey) {
+      el._docKey = docKey;
+      el.doc = doc;
+    }
+    el.updateRows(latest.rows);
+    decorateCitations(el);
+  } catch {}
+}
+
+function renderKeysDialog() {
+  const host = $('#keys-content');
+  if (!host) return;
+  const rows = [
+    ['s / ⌘K', 'Open the drive switcher'],
+    ['j / k', 'Next or previous waiting decision'],
+    ['↑ / ↓', 'Explore options (never commits)'],
+    ['/', 'Filter options on a large decision'],
+    ['u', 'Undo a confirmed answer within its window'],
+    ['Esc', 'Close switcher or dialog'],
+    ['?', 'Show keyboard shortcuts'],
+  ];
+  host.innerHTML = `<dl class="shortcut-list">${rows.map(([k, d]) => `<div><dt><kbd>${esc(k)}</kbd></dt><dd>${esc(d)}</dd></div>`).join('')}</dl>`;
+}
+
+function render() {
+  const classicHref = laneAliasHref(route) || (isClassicChangeRoute(route) ? location.hash : null);
+  if (classicHref && openClassicRoute(classicHref, true)) return;
+  renderHeader();
+  const main = $('#main');
+  if (switching) {
+    renderNav(null);
+    appletPreview.patchDom(main, renderLoadingMain());
+    markPaint('namedFeedbackMs');
+    return;
+  }
+  if (!view) {
+    renderNav(null);
+    appletPreview.patchDom(main, renderLoadingMain());
+    return;
+  }
+  const ctx = activeDecisionContext();
+  renderNav(ctx);
+  if (ctx?.citation) {
+    appletPreview.patchDom(main, renderCitationCard(ctx.citation));
+    markPaint('namedFeedbackMs');
+    markPaint('usableRowsMs');
+    scheduleUndoExpiry();
+    return;
+  }
+  if (ctx?.missingItem) {
+    appletPreview.patchDom(main, renderMissingItemMain(ctx.missingItem));
+    markPaint('namedFeedbackMs');
+    markPaint('usableRowsMs');
+    scheduleUndoExpiry();
+    return;
+  }
+  if (ctx?.loadingItem) {
+    if (fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null) {
+      fetchItem(ctx.loadingItem);
+    }
+    appletPreview.patchDom(main, '<section class="ds-loading-card" role="status"><h1 class="ds-loading-title">Opening decision…</h1><div class="ds-skeleton-group" aria-hidden="true"><div class="ds-skeleton" style="width:70%"></div><div class="ds-skeleton" style="width:90%"></div></div></section>');
+    return;
+  }
+  const activeFilter = document.activeElement?.matches?.('.ds-option-filter') ? document.activeElement.dataset.optFilter : null;
+  const selStart = activeFilter ? document.activeElement.selectionStart : null;
+  appletPreview.patchDom(main, ctx ? renderDecisionCard(ctx) : renderEmptyDriveMain());
+  if (activeFilter) {
+    const inp = $(`.ds-option-filter[data-opt-filter="${CSS.escape(activeFilter)}"]`, main);
+    if (inp) {
+      inp.focus();
+      if (selStart != null) inp.setSelectionRange(selStart, selStart);
+    }
+  }
+  const optList = $('.ds-opt-list', main);
+  const focusedRow = optList && ($('.ds-opt-row.recorded', optList) || $('.ds-opt-row.focused', optList));
+  if (optList && focusedRow && optList.scrollHeight > optList.clientHeight) {
+    const top = focusedRow.offsetTop;
+    const bottom = top + focusedRow.offsetHeight;
+    if (top < optList.scrollTop) optList.scrollTop = top;
+    else if (bottom > optList.scrollTop + optList.clientHeight) optList.scrollTop = bottom - optList.clientHeight;
+  }
+  markPaint('namedFeedbackMs');
+  markPaint('usableRowsMs');
+  syncLiveCcPage();
+  scheduleUndoExpiry();
+}
+
+function scheduleUndoExpiry() {
+  clearTimeout(undoTimer);
+  undoTimer = null;
+  if (!view) return;
+  const nowMs = Date.now();
+  const now = nowMs / 1000;
+  let next = Infinity;
+  for (const d of [...Object.values(view.decisions ?? {}), ...fetchedItems.values()]) {
+    if (d?.undo_until != null && d.undo_until > now && d.undo_until < next) next = d.undo_until;
+  }
+  if (next === Infinity) return;
+  undoTimer = setTimeout(() => { undoTimer = null; if (view) render(); }, Math.max(1, Math.ceil(next * 1000) - nowMs));
+}
+
+function isStaleReceipt(rec, dec) {
+  if (!rec || !dec) return false;
+  const decSeq = answerSeqOf(dec.answer_seq);
+  const sameSeq = rec.answerSeq == null || decSeq == null || decSeq === rec.answerSeq;
+  if (rec.phase === 'saved') return Boolean(dec.open) || dec.answer !== rec.label || !sameSeq;
+  if (rec.phase === 'conflict') {
+    const behind = rec.undo && rec.answerSeq != null && (
+      (decSeq != null && decSeq < rec.answerSeq)
+      || (dec === view?.decisions?.[dec.id] && lastStreamSeq < rec.answerSeq)
+    );
+    if (behind) return false;
+    return Boolean(dec.open) || dec.answer !== rec.recorded || !sameSeq;
+  }
+  if (rec.phase === 'closed') return Boolean(dec.open) || Boolean(dec.answer) || dec.closed !== rec.closed;
+  if (rec.phase === 'undone') return !dec.open;
+  return false;
+}
+
+function receiptFor(decId, dec) {
+  const rec = receipts.get(decId);
+  return rec && !isStaleReceipt(rec, dec) ? rec : null;
+}
+
+function reconcileDecisionReceipt(decId, dec) {
+  const rec = receipts.get(decId);
+  if (!rec || !dec || inFlight.has(decId)) return false;
+  if (isStaleReceipt(rec, dec)) {
+    receipts.delete(decId);
+    return true;
+  }
+  if (
+    rec.phase === 'conflict'
+    && rec.answeredAt == null
+    && !dec.open
+    && dec.answer === rec.recorded
+    && (rec.answerSeq == null || dec.answer_seq === rec.answerSeq)
+    && (dec.answered_at ?? dec.closed_at) != null
+  ) {
+    rec.answeredAt = dec.answered_at ?? dec.closed_at;
+    return true;
+  }
+  if (rec.undo && ['undoing', 'confirming', 'uncertain'].includes(rec.phase)) {
+    if (dec.open) {
+      rec.phase = 'undone';
+      rec.checking = false;
+      return true;
+    }
+    if (!rec.actSeq && !dec.open && dec.answer && rec.answerSeq != null && dec.answer_seq != null && dec.answer_seq !== rec.answerSeq) {
+      rec.phase = 'conflict';
+      rec.recorded = dec.answer;
+      rec.answerSeq = dec.answer_seq;
+      rec.answeredAt = dec.answered_at ?? dec.closed_at ?? null;
+      rec.checking = false;
+      return true;
+    }
+    if (!dec.open && dec.closed) {
+      rec.phase = 'closed';
+      rec.closed = dec.closed;
+      rec.checking = false;
+      return true;
+    }
+    return false;
+  }
+  if (!rec.undo && ['saving', 'confirming', 'uncertain'].includes(rec.phase)) {
+    if (!dec.open) {
+      rec.checking = false;
+      if (dec.answer) {
+        rec.answerSeq = answerSeqOf(dec.answer_seq);
+        if (dec.answer === rec.label) {
+          rec.phase = 'saved';
+          rec.answeredAt = dec.answered_at ?? dec.closed_at ?? null;
+        } else {
+          rec.phase = 'conflict';
+          rec.recorded = dec.answer;
+          rec.answeredAt = dec.answered_at ?? dec.closed_at ?? null;
+        }
+        return true;
+      }
+      if (dec.closed) {
+        rec.phase = 'closed';
+        rec.closed = dec.closed;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function fetchItem(id, force = false) {
+  if (!id || (!force && fetchedItems.has(id))) return null;
+  const seqAtStart = switchSeq;
+  const genAtStart = decisionSeenGen.get(id) ?? 0;
+  const msgGenAtStart = streamMsgGen;
+  const actSeqAtStart = receipts.get(id)?.actSeq ?? 0;
+  const myFetch = ++itemFetchGen;
+  itemFetchSeq.set(id, myFetch);
+  if (!fetchedItems.get(id)) fetchedItems.set(id, null);
+  try {
+    let row = null;
+    const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
+      headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
+    });
+    if (res.ok) row = await res.json();
+    if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
+    const staleDecision = row?.kind === 'decision' && (
+      (decisionSeenGen.get(id) ?? 0) > genAtStart
+      || (view?.decisions && id in view.decisions && (
+        (actSeqAtStart && lastStreamSeq >= actSeqAtStart)
+        || (!actSeqAtStart && streamMsgGen > msgGenAtStart)
+      ))
+    );
+    if (staleDecision) {
+      if (fetchedItems.get(id) === null) fetchedItems.delete(id);
+      return null;
+    }
+    if (!row) {
+      const resolved = await resolveUnknownItem(id);
+      if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
+      if (resolved) {
+        fetchedItems.delete(id);
+        if (resolved.kind === 'citation' && !route.params.has('drive') && resolved.drive && resolved.drive !== view?.drive) {
+          connectStream(resolved.drive, '', false);
+          return null;
+        }
+      } else {
+        fetchedItems.set(id, false);
+      }
+    } else {
+      fetchedItems.set(id, row);
+      if (row.kind === 'decision') reconcileDecisionReceipt(id, row);
+    }
+    if (maybeReload()) return row;
+    if (view) render();
+    return row;
+  } catch {
+    if (switchSeq === seqAtStart && itemFetchSeq.get(id) === myFetch && !fetchedItems.get(id)) fetchedItems.set(id, false);
+    return null;
+  }
+}
+
+async function recheckDecision(decId) {
+  const rec = receipts.get(decId);
+  if (!rec || !['confirming', 'uncertain'].includes(rec.phase) || rec.checking) return null;
+  rec.checking = true;
+  rec.checkFailed = false;
+  render();
+  const genBefore = decisionSeenGen.get(decId) ?? 0;
+  const msgGenBefore = streamMsgGen;
+  const row = await fetchItem(decId, true);
+  if (receipts.get(decId) !== rec) return row;
+  rec.checking = false;
+  if (!['confirming', 'uncertain'].includes(rec.phase)) {
+    maybeReload();
+    return row;
+  }
+  if (row?.kind === 'decision') {
+    rec.checkedOpen = true;
+    rec.checkFailed = false;
+    rec.checkedAt = Date.now();
+  } else if (((decisionSeenGen.get(decId) ?? 0) > genBefore || streamMsgGen > msgGenBefore) && decisionOf(decId)) {
+    if (!reconcileDecisionReceipt(decId, decisionOf(decId))) {
+      rec.checkedOpen = true;
+      rec.checkFailed = false;
+      rec.checkedAt = Date.now();
+    }
+  } else {
+    rec.checkFailed = true;
+  }
+  if (!maybeReload()) render();
+  return row;
+}
+
+function prefetchWaitingPages() {
+  if (!view) return;
+  const targets = (view.queue ?? []).slice(0, 5).map((q) => `page-${q.id}`).filter((pid) => view.pages?.[pid] && !view.pages[pid].rows && !fetchedItems.has(pid));
+  for (const pid of targets) fetchItem(pid);
+}
+
+async function postAct(key, body) {
+  inFlight.add(key);
+  try {
+    const res = await fetch('/act', {
+      method: 'POST',
+      headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, payload: await res.json().catch(() => ({})) };
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
+async function submitAnswer(decId, label, head) {
+  if (!decId || !label) return false;
+  const dec = decisionOf(decId);
+  if (isPending(decId)) return false;
+  if (dec && !dec.open) return false;
+
+  pinClosedSlot(decId, visibleQueueItems(), view?.drive);
+  const rec = { phase: 'saving', label, decision: true };
+  receipts.set(decId, rec);
+  render();
+
+  try {
+    const { status, payload } = await postAct(decId, { action: `answer:${decId}`, value: label, head });
+    if (status !== 200) {
+      rec.phase = 'error';
+      rec.error = payload?.error || `HTTP ${status}`;
+      if (!maybeReload()) render();
+      return false;
+    }
+    rec.actSeq = Number(payload?.seq) || 0;
+    if (!reconcileDecisionReceipt(decId, decisionOf(decId))) {
+      if (rec.actSeq && lastStreamSeq >= rec.actSeq && view?.decisions?.[decId]) {
+        receipts.delete(decId);
+        if (!maybeReload()) render();
+        return false;
+      }
+      rec.phase = 'confirming';
+      rec.checking = false;
+      rec.checkFailed = false;
+      render();
+      recheckDecision(decId);
+    } else if (!maybeReload()) {
+      render();
+    }
+    return rec.phase !== 'conflict' && rec.phase !== 'closed';
+  } catch {
+    if (reconcileDecisionReceipt(decId, decisionOf(decId))) {
+      if (!maybeReload()) render();
+      return rec.phase === 'saved';
+    }
+    rec.phase = 'uncertain';
+    rec.checking = false;
+    rec.checkedOpen = false;
+    rec.checkFailed = false;
+    rec.checkedAt = null;
+    recheckDecision(decId);
+    return false;
+  }
+}
+
+function applyUndoConflict(decId, rec, payload) {
+  const existing = decisionOf(decId);
+  const currentAnswer = typeof payload.answer === 'string' && payload.answer ? payload.answer : null;
+  const currentSeq = answerSeqOf(payload.answer_seq);
+  const existingSeq = answerSeqOf(existing?.answer_seq);
+  if (!currentAnswer) {
+    receipts.delete(decId);
+    return !existing?.open;
+  }
+  const useExisting = Boolean(
+    existing && !existing.open && existing.answer
+    && existingSeq != null && currentSeq != null && existingSeq >= currentSeq
+  );
+  rec.phase = 'conflict';
+  rec.recorded = useExisting ? existing.answer : currentAnswer;
+  rec.answerSeq = useExisting ? existingSeq : currentSeq;
+  rec.answeredAt = useExisting ? (existing.answered_at ?? existing.closed_at ?? null) : null;
+  if (!useExisting && currentSeq != null) rec.actSeq = currentSeq;
+  return !useExisting;
+}
+
+async function submitUndo(decId, capturedSeq) {
+  if (!decId || isPending(decId)) return;
+  const answerSeq = answerSeqOf(capturedSeq);
+  const rec = { phase: 'undoing', label: 'Undo', decision: true, undo: true, answerSeq };
+  receipts.set(decId, rec);
+  render();
+  try {
+    const { status, payload } = await postAct(decId, { action: `undo:${decId}`, value: '', answer_seq: answerSeq });
+    if (status === 409 && payload && Object.hasOwn(payload, 'answer')) {
+      const needsFetch = applyUndoConflict(decId, rec, payload);
+      if (!maybeReload()) {
+        render();
+        if (needsFetch) fetchItem(decId, true);
+      }
+      return;
+    }
+    if (status !== 200) {
+      rec.phase = 'error';
+      rec.error = payload?.error || `HTTP ${status}`;
+      if (!maybeReload()) render();
+      return;
+    }
+    rec.actSeq = Number(payload?.seq) || 0;
+    if (!reconcileDecisionReceipt(decId, decisionOf(decId))) {
+      if (rec.actSeq && lastStreamSeq >= rec.actSeq && view?.decisions?.[decId]) {
+        receipts.delete(decId);
+        if (!maybeReload()) render();
+        return;
+      }
+      rec.phase = 'confirming';
+      rec.checking = false;
+      rec.checkFailed = false;
+      render();
+      recheckDecision(decId);
+    } else if (!maybeReload()) {
+      render();
+    }
+  } catch {
+    if (reconcileDecisionReceipt(decId, decisionOf(decId))) {
+      if (!maybeReload()) render();
+      return;
+    }
+    rec.phase = 'uncertain';
+    rec.checking = false;
+    rec.checkedOpen = false;
+    rec.checkFailed = false;
+    rec.checkedAt = null;
+    recheckDecision(decId);
+  }
+}
+
+async function submitAsk(decId, text) {
+  const key = `ask:${decId}`;
+  if (isPending(key)) return false;
+  receipts.set(key, { phase: 'saving' });
+  render();
+  try {
+    const action = `ask:${crypto.randomUUID()}:${decId}`;
+    const { status, payload } = await postAct(key, { action, value: text });
+    if (status !== 200) {
+      receipts.set(key, { error: payload?.error || `HTTP ${status}` });
+      render();
+      return false;
+    }
+    if ((askDrafts.get(decId) ?? '').trim() === text) askDrafts.delete(decId);
+    const box = $(`[data-ds-ask="${CSS.escape(decId)}"] textarea`);
+    if (box && box.value.trim() === text) {
+      box.value = '';
+      if ((reloadPending || deferredClassic) && document.activeElement === box) box.blur();
+    }
+    receipts.set(key, { sent: true });
+    if (!maybeReload()) render();
+    return true;
+  } catch {
+    receipts.set(key, { error: 'Could not send question right now.' });
+    render();
+    return false;
+  }
+}
+
+function stopSwitchTimer() {
+  if (switchTimer != null) {
+    clearInterval(switchTimer);
+    switchTimer = null;
+  }
+}
+
+function syncDriveHash(drive) {
+  if (drive == null || route.params.get('drive') === drive || deferredClassic?.returnHash) return;
+  const next = withDrive(location.hash || '#/queue', drive);
+  history.replaceState(null, '', next);
+  syncRoute();
+}
+
+function routeAbout() {
+  return ['item', 'page', 'queue'].includes(route.page) ? (route.id || '') : '';
+}
+
+const BOUND_ROW_KEYS = ['tasks', 'runs', 'changes', 'decisions', 'asks', 'citations', 'cost', 'lanes'];
+
+const hasBoundRows = (page) => Boolean(
+  page?.rows && (page.blocks ?? []).some((b) => b.kind !== 'cards' && Object.hasOwn(page.rows, b.id))
+);
+
+function markStalePages(patch, isSnapshot) {
+  for (const [pid, val] of Object.entries(patch?.pages ?? {})) {
+    if (val === null || val?.rows) {
+      fetchedItems.delete(pid);
+      stalePages.delete(pid);
+    } else if (fetchedItems.get(pid) === false) {
+      fetchedItems.delete(pid);
+    } else if (fetchedItems.has(pid)) {
+      stalePages.add(pid);
+    }
+  }
+  if (!isSnapshot && !BOUND_ROW_KEYS.some((k) => k in (patch ?? {}))) return;
+  for (const [pid, item] of fetchedItems) {
+    if (!pid.startsWith('page-') || view?.pages?.[pid]?.rows) continue;
+    if (item === false && isSnapshot) fetchedItems.delete(pid);
+    else if (item === null || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) stalePages.add(pid);
+  }
+}
+
+function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
+  if (sourceSeq !== switchSeq) return;
+  if (!('history' in message) && !view) return;
+  if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
+  const isSnapshot = 'history' in message;
+  const frameSeq = Number(message.seq ?? lastEventId) || 0;
+  if (frameSeq > lastStreamSeq) lastStreamSeq = frameSeq;
+  streamMsgGen += 1;
+  const prevView = view;
+  const prevList = prevView ? visibleQueueItems() : [];
+  const next = applyView(isSnapshot ? null : view, message.view);
+  if (message.view?.decisions) {
+    for (const [did, val] of Object.entries(message.view.decisions)) {
+      if (val != null) decisionSeenGen.set(did, ++decisionGen);
+    }
+  }
+  stopSwitchTimer();
+  switching = null;
+  refreshing = false;
+  staleAsOf = null;
+  if (prevView && next && prevView.drive === next.drive) {
+    const nextOpenIds = new Set((next.queue ?? []).map((q) => q.id));
+    const targetId = queueTargetId() || focusId;
+    if (targetId && !nextOpenIds.has(targetId)) {
+      const dec = next.decisions?.[targetId] ?? fetchedItems.get(targetId);
+      if (dec && !dec.open) pinClosedSlot(targetId, prevList, next.drive);
+    }
+  }
+  view = next;
+  for (const [id, item] of [...fetchedItems]) {
+    if (item && item.kind === 'decision' && view.decisions && id in view.decisions) {
+      const rec = receipts.get(id);
+      if (!rec?.actSeq || !frameSeq || frameSeq >= rec.actSeq) fetchedItems.delete(id);
+    }
+  }
+  if (metric && !metric.to) metric.to = view.drive;
+  if (view.drives) knownDrives = view.drives;
+  streamDrive = view.drive;
+  const unresolvedItem = !route.params.has('drive') && route.page === 'item' && route.id
+    && !decisionOf(route.id) && !changeOf(route.id) && !citationOf(route.id) && !laneAliasHref(route);
+  if (!unresolvedItem) syncDriveHash(view.drive);
+  writeCachedDrive(view.drive, view);
+  const toRecheck = [];
+  for (const [id, rec] of receipts) {
+    const dec = view.decisions?.[id];
+    const caughtUp = !rec.actSeq || !frameSeq || frameSeq >= rec.actSeq;
+    if (dec && caughtUp) {
+      if (reconcileDecisionReceipt(id, dec)) continue;
+      if (rec.actSeq && rec.phase === 'confirming' && !inFlight.has(id)) {
+        receipts.delete(id);
+        continue;
+      }
+    }
+    if (isSnapshot && ['confirming', 'uncertain'].includes(rec.phase)) {
+      if (dec && rec.phase === 'uncertain') {
+        rec.checking = false;
+        rec.checkedOpen = true;
+        rec.checkFailed = false;
+        rec.checkedAt = Date.now();
+      } else if (!rec.checking) {
+        toRecheck.push(id);
+      }
+    }
+  }
+  for (const q of view?.queue ?? []) {
+    if (!isPending(q.id)) {
+      answeredSlots.delete(q.id);
+    }
+  }
+  markStalePages(message.view, isSnapshot);
+  if (maybeReload()) return;
+  render();
+  for (const id of toRecheck) recheckDecision(id);
+  markPaint('firstRefreshMs', metric);
+  prefetchWaitingPages();
+}
+
+function connectStream(drive, about = routeAbout(), isSwitch = false) {
+  let remember = (drive === undefined || drive === null) && !route.params.has('drive') && !about;
+  if (drive === undefined) drive = route.params.has('drive') ? route.params.get('drive') : about ? null : savedDrive();
+
+  const fromDrive = view?.drive ?? streamDrive;
+  const fromTitle = fromDrive != null ? driveLabel(fromDrive) : null;
+  if (view?.drives) knownDrives = view.drives;
+
+  const prev = stream;
+  stream = null;
+  prev?.close();
+  stopSwitchTimer();
+  switchSeq += 1;
+  lastStreamSeq = 0;
+  const mySeq = switchSeq;
+  fetchedItems.clear();
+  stalePages.clear();
+  resolvedCitations.clear();
+  resolvedLaneAliases.clear();
+  hideCitation(true);
+  streamDrive = drive;
+
+  const cached = drive != null ? readCachedDrive(drive) : null;
+  const metric = startMetric(isSwitch ? 'switch' : 'initial', fromDrive, drive, Boolean(cached));
+
+  if (cached) {
+    switching = null;
+    view = structuredClone(cached.view);
+    if (view.drives) knownDrives = view.drives;
+    refreshing = true;
+    staleAsOf = cached.cachedAt;
+    render();
+  } else if (isSwitch || prev || view) {
+    view = null;
+    refreshing = false;
+    staleAsOf = null;
+    switching = {
+      drive,
+      title: driveLabel(drive),
+      fromDrive,
+      fromTitle,
+      startedAt: performance.now(),
+      elapsedSec: 0,
+    };
+    render();
+    switchTimer = setInterval(() => {
+      if (!switching || switchSeq !== mySeq) { stopSwitchTimer(); return; }
+      const nextSec = Math.floor((performance.now() - switching.startedAt) / 1000);
+      if (nextSec !== switching.elapsedSec) {
+        switching.elapsedSec = nextSec;
+        render();
+      }
+    }, 250);
+  } else {
+    render();
+  }
+  if (reloading) return;
+
+  const onMessage = (message, lastEventId = '') => {
+    if (mySeq !== switchSeq) return;
+    if (remember && message.view?.drive != null) {
+      remember = false;
+      if (drive && !message.view.drives?.some((d) => d.id && d.id === message.view.drive)) {
+        rememberDrive('');
+        stream?.close();
+        stream = null;
+        return connectStream(null, '', false);
+      }
+      rememberDrive(message.view.drive);
+    }
+    handleStreamMessage(mySeq, message, metric, lastEventId);
+  };
+
+  const qs = new URLSearchParams();
+  if (drive !== null) qs.set('drive', drive);
+  if (about) qs.set('about', about);
+  const source = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
+  stream = source;
+  source.addEventListener('message', (event) => {
+    if (mySeq !== switchSeq) return;
+    onMessage(JSON.parse(event.data), event.lastEventId);
+  });
+}
+
+function stepDecision(delta) {
+  const list = visibleQueueItems();
+  if (list.length < 2) return;
+  const idx = list.findIndex((q) => q.id === focusId);
+  const next = list[Math.max(0, Math.min(list.length - 1, (idx === -1 ? 0 : idx) + delta))];
+  if (next && next.id !== focusId) location.hash = decisionHref(next.id);
+}
+
+function moveFocusedOption(delta) {
+  const ctx = activeDecisionContext();
+  if (!ctx?.item) return;
+  const dec = decisionOf(ctx.item.id);
+  const options = ctx.item.options?.length ? ctx.item.options : (dec?.options ?? []);
+  if (!options.length) return;
+  const meta = extractOptionMeta(dec, options);
+  const st = uiFor(ctx.item.id, options, meta.recommended);
+  const shown = [...document.querySelectorAll('.ds-opt-select[data-opt-label]')].map((el) => el.dataset.optLabel);
+  const list = shown.length ? shown : options;
+  const cur = list.indexOf(st.focused);
+  const nextIdx = cur === -1 ? 0 : Math.max(0, Math.min(list.length - 1, cur + delta));
+  st.focused = list[nextIdx];
+  render();
+}
+
+function openSwitcher() {
+  const details = $('.ds-switcher');
+  if (!details) return;
+  details.open = true;
+  const inp = $('.ds-switcher-filter', details);
+  if (inp) { inp.focus(); inp.select(); }
+}
+
+function closeSwitcher(restoreFocus = false) {
+  const details = $('.ds-switcher');
+  if (!details) return;
+  details.open = false;
+  switcherFilter = '';
+  if (restoreFocus) $('.ds-trigger', details)?.focus();
+}
+
+function mountShell() {
+  const existing = $('.app-shell');
+  const root = document.createElement('div');
+  root.className = 'ds-shell';
+  root.innerHTML = '<header class="ds-header" id="ds-header"></header><div class="ds-body" id="ds-body"><nav class="ds-nav" id="ds-nav" aria-label="Waiting decisions"></nav><main class="ds-main" id="main" tabindex="-1"></main></div>';
+  if (existing) existing.replaceWith(root);
+  else document.body.prepend(root);
+  renderKeysDialog();
+}
+
+window.addEventListener('hashchange', () => {
+  closeSwitcher(false);
+  hideCitation(true);
+  const nextRoute = readRoute();
+  const aliasHref = laneAliasHref(nextRoute);
+  if (aliasHref) {
+    if (!openClassicRoute(aliasHref, true, deferredClassic?.returnHash || routeHash)) render();
+    return;
+  }
+  if (isUnsupportedRoute(nextRoute) || isClassicChangeRoute(nextRoute)) {
+    if (!openClassicRoute(location.hash, true, deferredClassic?.returnHash || routeHash)) render();
+    return;
+  }
+  deferredClassic = null;
+  syncRoute();
+  if (route.params.has('drive')) {
+    const nextDrive = route.params.get('drive');
+    if (nextDrive !== streamDrive) {
+      focusId = route.page === 'queue' ? (route.id || null) : route.params.get('focus');
+      return connectStream(nextDrive, routeAbout(), true);
+    }
+  } else if (route.id && view && !view.decisions?.[route.id] && !view.pages?.[route.id] && !view.changes?.[route.id] && !citationOf(route.id)) {
+    return connectStream(null, route.id, true);
+  } else if (streamDrive != null) {
+    syncDriveHash(streamDrive);
+  }
+  render();
+});
+
+window.addEventListener('pageshow', (event) => {
+  if (!event.persisted || !reloading) return;
+  reloading = false;
+  syncRoute();
+  connectStream(streamDrive ?? undefined, routeAbout(), false);
+});
+
+window.addEventListener('message', (event) => {
+  appletPreview.handleAppletMessage(event, previewStore, () => render());
+});
+
+document.addEventListener('cc-open', (event) => {
+  openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
+});
+
+document.addEventListener('pointerover', (event) => {
+  const cite = event.target?.closest?.('.cite-link[data-cite-id]');
+  if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
+});
+
+document.addEventListener('pointerout', (event) => {
+  if (event.target?.closest?.('.cite-link[data-cite-id]')) scheduleHideCitation();
+});
+
+document.addEventListener('focusin', (event) => {
+  const cite = event.target?.closest?.('.cite-link[data-cite-id]');
+  if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
+});
+
+document.addEventListener('focusout', (event) => {
+  if (event.target?.closest?.('.cite-link[data-cite-id]')) scheduleHideCitation();
+});
+
+function switchDrive(targetDrive) {
+  deferredClassic = null;
+  hideCitation(true);
+  rememberDrive(targetDrive);
+  switcherFilter = '';
+  closeSwitcher(false);
+  const nextHash = withDrive('#/queue', targetDrive);
+  if (location.hash !== nextHash) location.hash = nextHash;
+  syncRoute();
+  if (targetDrive !== streamDrive) {
+    focusId = null;
+    connectStream(targetDrive, '', true);
+  } else {
+    render();
+  }
+}
+
+document.addEventListener('click', (event) => {
+  const driveLink = event.target.closest('.drive-link[data-drive]');
+  if (driveLink) {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    event.preventDefault();
+    switchDrive(driveLink.dataset.drive);
+    return;
+  }
+  if (!event.target.closest('.ds-switcher')) closeSwitcher(false);
+  const cite = event.target.closest('.cite-link[data-cite-id]');
+  if (cite) {
+    event.preventDefault();
+    toggleCitation(cite, cite.dataset.citeId);
+    return;
+  }
+  const evidenceLink = event.target.closest('a.ds-evidence-link[href]');
+  if (evidenceLink) {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    const hash = evidenceLink.hash;
+    if (hash.startsWith('#/')) {
+      event.preventDefault();
+      openEvidenceRoute(hash, evidenceLink);
+      return;
+    }
+  }
+  if (citeState.id && !event.target.closest('#cite-popover')) hideCitation(true);
+  if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main')?.focus(); return; }
+  if (event.target.closest('[data-dismiss-handoff]')) {
+    cancelDeferredClassic();
+    render();
+    return;
+  }
+  if (event.target.closest('[data-handoff-new-tab]')) {
+    setTimeout(() => { cancelDeferredClassic(); render(); }, 0);
+    return;
+  }
+  if (appletPreview.handleAppletClick(event, previewStore, () => render())) return;
+
+  const inspect = event.target.closest('[data-inspect-opt]');
+  if (inspect) {
+    const id = inspect.dataset.inspectOpt;
+    const dec = decisionOf(id);
+    const options = dec?.options ?? (view?.queue?.find((q) => q.id === id)?.options ?? []);
+    const st = uiFor(id, options, extractOptionMeta(dec, options).recommended);
+    st.focused = inspect.dataset.optLabel;
+    render();
+    return;
+  }
+
+  const cmp = event.target.closest('[data-compare-opt]');
+  if (cmp) {
+    const id = cmp.dataset.compareOpt;
+    const label = cmp.dataset.optLabel;
+    const dec = decisionOf(id);
+    const options = dec?.options ?? (view?.queue?.find((q) => q.id === id)?.options ?? []);
+    const st = uiFor(id, options, extractOptionMeta(dec, options).recommended);
+    if (st.compared.has(label)) st.compared.delete(label);
+    else {
+      if (st.compared.size >= 3) st.compared.delete([...st.compared][0]);
+      st.compared.add(label);
+    }
+    st.focused = label;
+    render();
+    return;
+  }
+
+  if (event.target.closest('[data-clear-compare]')) {
+    const ctx = activeDecisionContext();
+    if (ctx?.item && decisionUi.has(ctx.item.id)) {
+      decisionUi.get(ctx.item.id).compared.clear();
+      render();
+    }
+    return;
+  }
+
+  const toggleAll = event.target.closest('[data-toggle-all]');
+  if (toggleAll) {
+    const id = toggleAll.dataset.toggleAll;
+    const dec = decisionOf(id);
+    const options = dec?.options ?? (view?.queue?.find((q) => q.id === id)?.options ?? []);
+    const st = uiFor(id, options, extractOptionMeta(dec, options).recommended);
+    if (st.filter) { st.filter = ''; st.showAll = true; }
+    else st.showAll = !st.showAll;
+    render();
+    return;
+  }
+
+  const clearFilter = event.target.closest('[data-clear-filter]');
+  if (clearFilter) {
+    const id = clearFilter.dataset.clearFilter;
+    const st = decisionUi.get(id);
+    if (st) { st.filter = ''; st.showAll = true; render(); }
+    return;
+  }
+
+  const pickBtn = event.target.closest('[data-answer]');
+  if (pickBtn) {
+    submitAnswer(pickBtn.dataset.answer, pickBtn.dataset.value, pickBtn.dataset.head || undefined);
+    return;
+  }
+
+  const undoBtn = event.target.closest('[data-undo]');
+  if (undoBtn) {
+    submitUndo(undoBtn.dataset.undo, undoBtn.dataset.answerSeq);
+    return;
+  }
+
+  const recheckBtn = event.target.closest('[data-recheck]');
+  if (recheckBtn) {
+    recheckDecision(recheckBtn.dataset.recheck);
+    return;
+  }
+
+  const toggleAsk = event.target.closest('[data-toggle-ask]');
+  if (toggleAsk) {
+    const id = toggleAsk.dataset.toggleAsk;
+    const dec = decisionOf(id);
+    const options = dec?.options ?? [];
+    const st = uiFor(id, options, extractOptionMeta(dec, options).recommended);
+    st.askOpen = !st.askOpen;
+    render();
+    if (st.askOpen) $('#ds-ask-input')?.focus();
+    return;
+  }
+
+  const back = event.target.closest('[data-switch-back]');
+  if (back) {
+    switchDrive(back.dataset.switchBack);
+    return;
+  }
+
+  if (event.target.closest('[data-retry-stream]')) {
+    connectStream(streamDrive, routeAbout(), true);
+    return;
+  }
+
+  const cmd = event.target.closest('[data-command]');
+  if (cmd) {
+    if (cmd.dataset.command === 'keys') $('#keys-dialog')?.showModal();
+    if (cmd.dataset.command === 'close-dialog') cmd.closest('dialog')?.close();
+  }
+});
+
+document.addEventListener('input', (event) => {
+  if (appletPreview.handleAppletInput(event, previewStore)) return;
+  if (event.target.matches('.ds-switcher-filter')) {
+    switcherFilter = event.target.value;
+    renderHeader();
+    return;
+  }
+  if (event.target.matches('.ds-option-filter')) {
+    const id = event.target.dataset.optFilter;
+    const dec = decisionOf(id);
+    const options = dec?.options ?? (view?.queue?.find((q) => q.id === id)?.options ?? []);
+    const st = uiFor(id, options, extractOptionMeta(dec, options).recommended);
+    st.filter = event.target.value;
+    if (st.filter.trim()) {
+      const q = st.filter.trim().toLowerCase();
+      const firstMatch = options.find((lbl) => {
+        const info = extractOptionMeta(dec, options).byLabel.get(lbl);
+        return `${lbl} ${info?.detail ?? ''} ${info?.cost ?? ''}`.toLowerCase().includes(q);
+      });
+      if (firstMatch) st.focused = firstMatch;
+    }
+    render();
+    return;
+  }
+  const askForm = event.target.closest('[data-ds-ask]');
+  if (askForm) {
+    const value = event.target.value;
+    if (value.trim()) askDrafts.set(askForm.dataset.dsAsk, value);
+    else askDrafts.delete(askForm.dataset.dsAsk);
+    maybeReload();
+  }
+});
+
+document.addEventListener('focusout', () => {
+  if (reloadPending || deferredClassic) queueMicrotask(maybeReload);
+});
+
+document.addEventListener('submit', async (event) => {
+  const form = event.target.closest('[data-ds-ask]');
+  if (!form) return;
+  event.preventDefault();
+  const text = $('textarea', form)?.value?.trim();
+  if (!text) return;
+  await submitAsk(form.dataset.dsAsk, text);
+});
+
+document.addEventListener('keydown', (event) => {
+  const origin = event.composedPath?.()[0] ?? event.target;
+  const inSwitcher = origin instanceof Element && origin.closest('.ds-switcher');
+  if (inSwitcher && $('.ds-switcher')?.open) {
+    if (event.key === 'Escape') { event.preventDefault(); closeSwitcher(true); return; }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const links = [...document.querySelectorAll('.ds-switcher .drive-link')];
+      if (!links.length) return;
+      const idx = links.indexOf(document.activeElement);
+      const next = event.key === 'ArrowDown'
+        ? links[idx < 0 ? 0 : (idx + 1) % links.length]
+        : links[idx <= 0 ? links.length - 1 : idx - 1];
+      next?.focus();
+      return;
+    }
+    if (event.key === 'Enter' && origin.matches('.ds-switcher-filter')) {
+      event.preventDefault();
+      $('.ds-switcher .drive-link')?.click();
+      return;
+    }
+    return;
+  }
+
+  if (origin instanceof Element && origin.matches('.ds-option-filter')) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      const id = origin.dataset.optFilter;
+      const st = decisionUi.get(id);
+      if (st?.filter) { st.filter = ''; render(); }
+      else origin.blur();
+      return;
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      moveFocusedOption(event.key === 'ArrowDown' ? 1 : -1);
+      return;
+    }
+    if (event.key === 'Enter') {
+      // Exploring and committing stay distinct: Enter in the filter box moves focus to the labeled Pick button.
+      event.preventDefault();
+      $('.ds-pick-btn')?.focus();
+      return;
+    }
+    return;
+  }
+
+  if (event.key === 'Escape' && citeState.id) {
+    event.preventDefault();
+    hideCitation(true);
+    return;
+  }
+
+  const editable = origin instanceof Element && origin.closest('input, textarea, select, [contenteditable="true"]');
+  if (editable) {
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      const form = editable.closest('form');
+      if (form) { event.preventDefault(); form.requestSubmit(); }
+    }
+    return;
+  }
+
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault();
+    openSwitcher();
+    return;
+  }
+  if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+  if ($('dialog[open]') || event.composedPath?.().some((n) => n.matches?.('dialog[open]'))) return;
+
+  // Never bind digits to answer shortcuts (protects >9-option decisions and separates exploring from committing).
+  if (/^[0-9]$/.test(event.key)) return;
+
+  if (event.key === '?') { event.preventDefault(); $('#keys-dialog')?.showModal(); return; }
+  if (event.key === 's') { event.preventDefault(); openSwitcher(); return; }
+  if (event.key === 'Escape' && switching?.fromDrive) {
+    event.preventDefault();
+    switchDrive(switching.fromDrive);
+    return;
+  }
+  if (event.key === 'r' && switching) {
+    event.preventDefault();
+    connectStream(streamDrive, routeAbout(), true);
+    return;
+  }
+  if (!view) return;
+  if (event.key === 'j' || event.key === 'k') { event.preventDefault(); stepDecision(event.key === 'j' ? 1 : -1); return; }
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); moveFocusedOption(event.key === 'ArrowDown' ? 1 : -1); return; }
+  if (event.key === '/') {
+    const inp = $('.ds-option-filter');
+    if (inp) { event.preventDefault(); inp.focus(); inp.select(); }
+    return;
+  }
+  if (event.key === 'u') {
+    const ctx = activeDecisionContext();
+    const preview = ctx?.item ? activeAppletPreview(ctx.item.id) : null;
+    if (appletPreview.handleAppletKeydown(event, { item: ctx?.item, preview, store: previewStore, route, onUpdate: () => render(), allowDigitPractice: false })) return;
+    const dec = ctx?.item ? decisionOf(ctx.item.id) : null;
+    if (ctx?.item && canUndo(dec)) { event.preventDefault(); submitUndo(ctx.item.id, dec?.answer_seq); }
+  }
+});
+
+for (const dialog of document.querySelectorAll('dialog')) {
+  dialog.addEventListener('click', (event) => {
+    if (event.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+  });
+}
+
+window.__ccuReady = async () => {
+  const raf = () => new Promise((r) => requestAnimationFrame(r));
+  const end = performance.now() + 8000;
+  for (;;) {
+    await raf();
+    if ((view || switching) && !inFlight.size && document.fonts.status === 'loaded') {
+      await raf();
+      break;
+    }
+    if (performance.now() >= end) break;
+  }
+  const e = document.documentElement;
+  e.dataset.drawn = `${e.scrollWidth}x${e.scrollHeight}`;
+};
+
+mountShell();
+if (!location.hash || location.hash === '#main') {
+  history.replaceState(null, '', '#/queue');
+  syncRoute();
+}
+if (!(isUnsupportedRoute(route) && openClassicRoute(location.hash, true))) connectStream();

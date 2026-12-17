@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="ccu-token" content="fixture-token">
+  <meta name="ccu-assets" content="fixture">
+  <meta name="theme-color" content="#f7f8f6">
+  <title>Queue</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='10' fill='%23266b5c'/%3E%3Cpath d='M9 10v8a7 7 0 0 0 14 0v-8M16 10v10' fill='none' stroke='white' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="../../../cc_unichat/site/app.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "../../../cc_unichat/site/node_modules/cc-ui/dist/cc-page.js": "./cc-ui-stub.js"
+      }
+    }
+  </script>
+  <script src="./fixture-runtime.js"></script>
+  <script>
+    (function () {
+      var params = new URLSearchParams(location.search);
+      var hashParams = new URLSearchParams(location.hash.split('?')[1] || '');
+      if (params.get('shell') !== 'drive' && hashParams.get('shell') !== 'drive') {
+        params.set('shell', 'drive');
+        location.replace(location.pathname + '?' + params.toString() + (location.hash || '#/queue/dec-42?drive=ask-1&applet=./cache-policy-applet.html'));
+        return;
+      }
+      if (!location.hash) {
+        location.replace(location.pathname + location.search + '#/queue/dec-42?drive=ask-1&applet=./cache-policy-applet.html');
+        return;
+      }
+      document.documentElement.dataset.shell = 'drive';
+      document.write('<link rel="stylesheet" href="../../../cc_unichat/site/drive-shell.css"><script type="module" src="../../../cc_unichat/site/drive-shell.js"><\/script>');
+    })();
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Sidebar">
+      <nav id="navigation" aria-label="Main navigation"></nav>
+      <div id="collections" class="collections"></div>
+      <div class="sidebar-bottom">
+        <button class="new-ask" data-command="general">＋ <span>New ask</span><kbd>/</kbd></button>
+        <div class="sidebar-utilities"><button id="notifications" data-command="notifications" aria-label="Enable browser notifications" title="Enable browser notifications">Notifications</button><button data-command="keys" aria-label="Keyboard shortcuts"><kbd>?</kbd></button></div>
+        <p id="connection" class="connection" role="status"><span class="connection-dot"></span>Connecting</p>
+      </div>
+    </aside>
+    <main id="main" class="workspace" tabindex="-1">
+      <div id="attention-band" class="attention-band" aria-label="Needs your attention"></div>
+      <header id="page-heading" class="page-heading"></header>
+      <div id="page-tools" class="page-tools"></div>
+      <div class="page-layout">
+        <section id="screen" aria-label="Current page"></section>
+        <aside id="context" class="context" aria-label="In context" hidden></aside>
+      </div>
+      <footer class="workspace-footer"><div id="key-hints"></div><div id="receipt" class="quiet-receipt" role="status" aria-live="polite"></div></footer>
+    </main>
+  </div>
+  <dialog id="ask-dialog" class="ask-dialog" aria-labelledby="ask-dialog-title"><header><div><span class="eyebrow">New ask</span><h2 id="ask-dialog-title">What should we work on?</h2></div><button data-command="close-dialog" class="icon-button" aria-label="Close new ask">×</button></header><div id="general-composer"></div></dialog>
+  <dialog id="keys-dialog" class="keys-dialog" aria-labelledby="keys-title"><header><div><span class="eyebrow">Shortcuts</span><h2 id="keys-title">Keyboard shortcuts</h2></div><button data-command="close-dialog" class="icon-button" aria-label="Close shortcuts">×</button></header><div id="keys-content"></div></dialog>
+  <dialog id="visual-dialog" class="visual-dialog" aria-label="Expanded visual"><header><span id="visual-caption">Visual</span><button data-command="close-dialog" class="icon-button" aria-label="Close visual">×</button></header><div id="visual-expanded"></div></dialog>
+  <noscript>This dashboard needs JavaScript to receive live updates and send your answers.</noscript>
+</body>
+</html>
