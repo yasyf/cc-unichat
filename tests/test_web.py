@@ -10648,6 +10648,128 @@ async def test_drive_shell_uncertain_answer_rechecks_without_duplicating_write(
 
 
 @pytest.mark.anyio
+async def test_drive_shell_blocks_duplicate_pending_ask_and_undo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Work item", "needs": {"node": "work"}})
+    daemon.submit("decide", d1, {"doc": {**QUESTION, "title": "Allow overlap?"}})
+    dec1 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_act = web.served, channel.act
+    act_posts: list[str] = []
+    hold_act, act_started, release_act = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/hold-act":
+            release_act.clear()
+            act_started.clear()
+            hold_act.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/act-started":
+            return 200, picture.response(200, b"1" if act_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-act":
+            hold_act.clear()
+            release_act.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: dict[str, str], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append(body["action"])
+        if hold_act.is_set() and not release_act.is_set():
+            act_started.set()
+            await release_act.wait()
+        reply = await orig_act(body, allowed)
+        channel.flush()
+        return reply
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dec1 = {json.dumps(dec1)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label) => new Promise((r, rej) => {{
+        const end = performance.now() + 8000;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+
+      await window.__ccuReady();
+      await waitFor(() => document.querySelector(`[data-toggle-ask="${{dec1}}"]`), 'init');
+      document.querySelector(`[data-toggle-ask="${{dec1}}"]`).click();
+      await waitFor(() => document.querySelector('#ds-ask-input'), 'open-ask');
+      const box = document.querySelector('#ds-ask-input');
+      box.focus();
+      box.value = 'Check latency before rolling';
+      box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+
+      await fetch('/test/hold-act');
+      box.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', metaKey: true, bubbles: true, cancelable: true }}));
+      await waitFor(async () => (await (await fetch('/test/act-started')).text()) === '1', 'ask-started');
+      box.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }}));
+      await raf2();
+      await new Promise((r) => setTimeout(r, 30));
+      await fetch('/test/release-act');
+      await waitFor(() => (document.querySelector('.form-receipt')?.textContent ?? '').includes('Question sent'), 'ask-sent');
+
+      document.querySelector(`[data-answer="${{dec1}}"][data-value="Yes"]`).click();
+      await waitFor(() => document.querySelector(`[data-undo="${{dec1}}"]`), 'answer-saved');
+
+      await fetch('/test/hold-act');
+      document.querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(async () => (await (await fetch('/test/act-started')).text()) === '1', 'undo-started');
+      document.body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      document.body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      await raf2();
+      await new Promise((r) => setTimeout(r, 30));
+      await fetch('/test/release-act');
+      await waitFor(() => (document.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Undone'), 'undo-done');
+    }})()"""
+
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}",
+            tmp_path / "single-submit",
+            size=(1280, 720),
+            wait=wait_js,
+        )
+    finally:
+        release_act.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    assert (
+        len([a for a in act_posts if a.startswith("ask:")]),
+        [a for a in act_posts if a.startswith("answer:")],
+        [a for a in act_posts if a.startswith("undo:")],
+    ) == (1, [f"answer:{dec1}"], [f"undo:{dec1}"])
+    assert daemon.state[dec1].open is True
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("n", [1, 1000])
 async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction(n: int, tmp_path: Path) -> None:
     retry_brief, secret, tok = "Rebuild parser index", "ghp_1234567890abcdef", {"opus/input": 100}

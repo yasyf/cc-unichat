@@ -1444,6 +1444,7 @@ async function submitAnswer(decId, label, head) {
 
 async function submitUndo(decId) {
   if (!decId) return false;
+  if (UNRESOLVED_PHASES.has(receipts.get(decId)?.phase)) return false;
   const rec = { phase: 'undoing', label: 'Undo', decision: true, undo: true };
   receipts.set(decId, rec);
   render();
@@ -1496,6 +1497,7 @@ async function submitUndo(decId) {
 
 async function submitAsk(decId, text) {
   const key = `ask:${decId}`;
+  if (UNRESOLVED_PHASES.has(receipts.get(key)?.phase)) return false;
   receipts.set(key, { phase: 'saving' });
   render();
   try {
