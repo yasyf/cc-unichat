@@ -611,12 +611,18 @@ export function handleAppletKeydown(
 }
 
 function reconcileNodes(parent, template) {
-  const old = [...parent.childNodes];
   const key = (node) => (node.nodeType === 1 ? node.getAttribute('data-key') || node.id : null);
+  const nextNodes = [...template.childNodes];
+  const nextKeys = new Set(nextNodes.map(key).filter(Boolean));
+  for (const node of [...parent.childNodes]) {
+    const id = key(node);
+    if (id && !nextKeys.has(id)) node.remove();
+  }
+  const old = [...parent.childNodes];
   const keyed = new Map(old.filter(key).map((node) => [key(node), node]));
   const used = new Set();
   let cursor = parent.firstChild;
-  for (const next of [...template.childNodes]) {
+  for (const next of nextNodes) {
     const id = key(next);
     let current = id ? keyed.get(id) : cursor;
     if (!current || used.has(current) || current.nodeType !== next.nodeType || current.nodeName !== next.nodeName || (!id && key(current))) {

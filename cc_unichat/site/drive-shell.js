@@ -246,7 +246,7 @@ const itemFetchSeq = new Map();
 const stalePages = new Set();
 const resolvedCitations = new Map();
 const resolvedLaneAliases = new Map();
-const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
+const citeState = { id: null, decId: null, ref: null, surface: null, inOriginal: true };
 const decisionSeenGen = new Map();
 const receipts = new Map();
 const inFlight = new Set();
@@ -361,7 +361,7 @@ function uiFor(decId, options, recommended) {
   let st = decisionUi.get(decId);
   if (!st) {
     const initial = recommended && options.includes(recommended) ? recommended : (options[0] ?? null);
-    st = { focused: initial, filter: '', showAll: false, compared: new Set(), askOpen: false, leadCite: null };
+    st = { focused: initial, filter: '', showAll: false, compared: new Set(), askOpen: false, leadCite: null, leadCiteRef: null };
     decisionUi.set(decId, st);
   }
   if (!options.length) {
@@ -610,19 +610,93 @@ function laneAliasHref(r) {
   return r.params?.size ? `${base}?${r.params}` : base;
 }
 
-function citePopover() {
-  let pop = $('#cite-popover');
-  if (!pop) {
-    pop = document.createElement('div');
-    pop.id = 'cite-popover';
-    pop.className = 'cite-pop';
-    pop.setAttribute('role', 'dialog');
-    pop.hidden = true;
-    pop.addEventListener('pointerenter', () => clearTimeout(citeState.timer));
-    pop.addEventListener('pointerleave', () => scheduleHideCitation());
-    document.body.appendChild(pop);
+function nextRefKey(counts, scope, decId, target, label) {
+  const bucket = `${scope}\0${target}\0${label}`;
+  const nth = counts.get(bucket) ?? 0;
+  counts.set(bucket, nth + 1);
+  return controlKey(scope, decId ?? '', target, label, nth);
+}
+
+const isOpenCiteRef = (decId, ref, id) => Boolean(
+  citeState.id && citeState.ref && citeState.id === id && citeState.decId === decId && citeState.ref === ref
+);
+
+function citeSurfaceOf(anchor) {
+  if (!(anchor instanceof Element)) return null;
+  const root = anchor.getRootNode?.();
+  return root && root !== document && root.host?.id === 'ds-cc-page' ? 'shadow' : 'light';
+}
+
+function controlRects(el) {
+  if (!(el instanceof Element) || !el.isConnected || el.disabled) return [];
+  if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return [];
+  const rects = [...(el.getClientRects?.() ?? [])].filter((r) => r.width > 0 && r.height > 0);
+  if (rects.length) return rects;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 ? [r] : [];
+}
+
+function revealElement(el, preferCenter = false) {
+  if (!(el instanceof Element) || !el.isConnected) return;
+  const topSafe = Math.ceil($('#ds-header')?.getBoundingClientRect().bottom ?? 0) + 10;
+  const bottomSafe = window.innerHeight - 10;
+  const r = el.getBoundingClientRect();
+  if (r.width === 0 && r.height === 0) return;
+  if (r.top >= topSafe && r.bottom <= bottomSafe) return;
+  if (preferCenter) {
+    el.scrollIntoView({ block: 'center', inline: 'nearest' });
+    const after = el.getBoundingClientRect();
+    if (after.top < topSafe) window.scrollBy(0, after.top - topSafe);
+    else if (after.bottom > bottomSafe) window.scrollBy(0, Math.min(after.bottom - bottomSafe, Math.max(0, after.top - topSafe)));
+    return;
   }
-  return pop;
+  if (r.top < topSafe) {
+    window.scrollBy(0, r.top - topSafe);
+  } else if (r.bottom > bottomSafe) {
+    const delta = Math.min(r.bottom - bottomSafe, Math.max(0, r.top - topSafe));
+    if (delta > 0) window.scrollBy(0, delta);
+  }
+}
+
+function findCiteTrigger(decId, ref, id, surface = null) {
+  if (!decId || !ref || !id) return null;
+  const sel = `[data-cite-dec="${CSS.escape(decId)}"][data-cite-ref="${CSS.escape(ref)}"][data-cite-id="${CSS.escape(id)}"]`;
+  const match = (el) => (
+    el instanceof Element
+    && el.isConnected
+    && el.dataset.citeDec === decId
+    && el.dataset.citeRef === ref
+    && el.dataset.citeId === id
+    ? el
+    : null
+  );
+  const ccPage = $('#ds-cc-page');
+  const lightRoot = $('#main');
+  if (surface === 'shadow') {
+    return ccPage?.dataset.decId === decId ? match(ccPage.shadowRoot?.querySelector(sel)) : null;
+  }
+  if (surface === 'light') return match(lightRoot?.querySelector(sel));
+  return match(lightRoot?.querySelector(sel)) ?? (ccPage?.dataset.decId === decId ? match(ccPage.shadowRoot?.querySelector(sel)) : null);
+}
+
+function hasOpenSupportingCitation(decId = activeDecisionContext()?.item?.id ?? null) {
+  const pop = $('#cite-popover');
+  return Boolean(citeState.id && (!decId || citeState.decId === decId) && pop && !pop.hidden && controlRects(pop).length);
+}
+
+function hasOpenCitation(decId = activeDecisionContext()?.item?.id ?? null) {
+  if (hasOpenSupportingCitation(decId)) return true;
+  const panel = decId ? $(`#ds-lead-cite-${CSS.escape(decId)}`) : null;
+  return Boolean(decId && decisionUi.get(decId)?.leadCite && panel && controlRects(panel).length);
+}
+
+function isCiteBlockedButton(el) {
+  return Boolean(
+    typeof document !== 'undefined'
+    && el instanceof Element
+    && hasOpenCitation()
+    && el.matches('[data-answer], [data-undo], [data-ds-ask] button[type="submit"]')
+  );
 }
 
 function citationHTML(cite) {
@@ -638,61 +712,147 @@ function citationHTML(cite) {
   return `<div class="cite-head"><span>${esc(head)}</span>${gh}</div><blockquote class="cite-words">${esc(cite.words || cite.title || cite.id)}</blockquote>${meta ? `<p class="cite-meta">${esc(meta)}</p>` : ''}`;
 }
 
-function showCitation(trigger, id, pin = false) {
-  const cite = citationOf(id);
-  if (!cite) return;
-  clearTimeout(citeState.timer);
-  const pop = citePopover();
-  pop.innerHTML = citationHTML(cite);
-  pop.hidden = false;
-  const anchor = trigger && typeof trigger.getBoundingClientRect === 'function' ? trigger : null;
-  const r = anchor ? anchor.getBoundingClientRect() : { left: 24, top: 72, bottom: 72 };
-  const pw = Math.min(360, window.innerWidth - 24);
-  pop.style.width = `${pw}px`;
-  const ph = pop.offsetHeight || 120;
-  const left = Math.max(12, Math.min(r.left, window.innerWidth - pw - 12));
-  const below = r.bottom + 8 + ph <= window.innerHeight - 12;
-  const top = below ? r.bottom + 8 : Math.max(12, r.top - ph - 8);
-  pop.style.left = `${left}px`;
-  pop.style.top = `${top}px`;
-  citeState.trigger = anchor;
-  citeState.id = id;
-  citeState.pinned = pin || citeState.pinned;
+function citePanelContent(cite, decId, ref) {
+  return `<div class="ds-cite-body">${citationHTML(cite)}</div><div class="ds-cite-foot"><button type="button" class="text-button" data-key="${esc(controlKey('close-cite', decId, ref, cite.id))}" data-close-cite="1">Hide citation</button></div>`;
 }
 
-function hideCitation(force = false) {
-  clearTimeout(citeState.timer);
-  if (!force && citeState.pinned) return;
-  const pop = $('#cite-popover');
-  if (pop) pop.hidden = true;
-  citeState.trigger = null;
-  citeState.id = null;
-  citeState.pinned = false;
+function citePanelHtml(decId) {
+  const cite = citeState.id && citeState.decId === decId ? citationOf(citeState.id) : null;
+  return `<div id="cite-popover" class="ds-cite-panel" data-key="cite-popover" role="region" aria-label="Supporting citation" tabindex="-1"${cite ? ` data-open-cite-id="${esc(cite.id)}" data-open-cite-ref="${esc(citeState.ref ?? '')}"` : ' hidden'}>${cite ? citePanelContent(cite, decId, citeState.ref ?? '') : ''}</div>`;
 }
 
-function scheduleHideCitation() {
-  if (citeState.pinned) return;
-  clearTimeout(citeState.timer);
-  citeState.timer = setTimeout(() => hideCitation(false), 180);
-}
-
-function toggleCitation(trigger, id) {
-  const anchor = trigger && typeof trigger.getBoundingClientRect === 'function' ? trigger : null;
-  if (citeState.pinned && citeState.id === id && (!anchor || citeState.trigger === anchor)) {
-    hideCitation(true);
-  } else {
-    citeState.pinned = false;
-    showCitation(anchor, id, true);
+function syncCiteExpanded() {
+  for (const root of [$('#main'), $('#ds-cc-page')?.shadowRoot]) {
+    for (const el of root?.querySelectorAll?.('[data-cite-ref]:not([data-lead-cite])') ?? []) {
+      el.setAttribute('aria-expanded', String(isOpenCiteRef(el.dataset.citeDec, el.dataset.citeRef, el.dataset.citeId)));
+    }
   }
 }
 
-function closeLeadCitation(decId) {
+function reconcileOpenCitation(surfaceFilter = null) {
+  if (!citeState.id) return;
+  const activeId = activeDecisionContext()?.item?.id ?? null;
+  if (!activeId || citeState.decId !== activeId || !citationOf(citeState.id)) {
+    hideCitation(false);
+    return;
+  }
+  if (surfaceFilter && citeState.surface !== surfaceFilter) return;
+  if (citeState.surface === 'light' && citeState.ref && !findCiteTrigger(citeState.decId, citeState.ref, citeState.id, 'light')) {
+    hideCitation(false);
+    return;
+  }
+  if (citeState.surface === 'shadow') {
+    const ccPage = $('#ds-cc-page');
+    if (!ccPage || ccPage.dataset.decId !== citeState.decId) {
+      hideCitation(false);
+      return;
+    }
+    if (surfaceFilter === 'shadow' && citeState.ref && !findCiteTrigger(citeState.decId, citeState.ref, citeState.id, 'shadow')) {
+      hideCitation(false);
+    }
+  }
+}
+
+function showCitation(trigger, id) {
+  const cite = citationOf(id);
+  if (!cite) return;
+  const anchor = trigger instanceof Element ? trigger : null;
+  const surface = citeSurfaceOf(anchor);
+  const decId = anchor?.dataset?.citeDec || activeDecisionContext()?.item?.id || null;
+  if (!decId) return;
+  const ref = anchor?.dataset?.citeRef || null;
+  const inOriginal = surface === 'shadow'
+    ? Boolean($('#ds-cc-page')?.closest?.('.preview-original-body'))
+    : Boolean(anchor?.closest?.('.preview-original-body'));
+  const st = decisionUi.get(decId);
+  if (st?.leadCite) {
+    st.leadCite = null;
+    st.leadCiteRef = null;
+  }
+  citeState.id = id;
+  citeState.decId = decId;
+  citeState.ref = ref;
+  citeState.surface = surface;
+  citeState.inOriginal = inOriginal;
+  render();
+  if (!citeState.ref && citeState.id === id && citeState.decId === decId) {
+    const sel = `[data-cite-dec="${CSS.escape(decId)}"][data-cite-id="${CSS.escape(id)}"][data-cite-ref]`;
+    const found = (surface === 'shadow' ? $('#ds-cc-page')?.shadowRoot : $('#main'))?.querySelector(sel);
+    if (found?.dataset?.citeRef) {
+      citeState.ref = found.dataset.citeRef;
+      const pop = $('#cite-popover');
+      if (pop && !pop.hidden) {
+        pop.dataset.openCiteRef = citeState.ref;
+        pop.innerHTML = citePanelContent(cite, decId, citeState.ref);
+        const main = $('#main');
+        if (main) main._html = null;
+      }
+    }
+  }
+  syncCiteExpanded();
+  const pop = $('#cite-popover');
+  if (pop && !pop.hidden) {
+    revealElement(pop, false);
+    pop.focus({ preventScroll: true });
+  }
+}
+
+function hideCitation(restoreFocus = false) {
+  const prev = restoreFocus && citeState.id ? { ...citeState } : null;
+  citeState.id = null;
+  citeState.decId = null;
+  citeState.ref = null;
+  citeState.surface = null;
+  citeState.inOriginal = true;
+  const pop = $('#cite-popover');
+  if (pop) {
+    if (pop.contains(document.activeElement)) document.activeElement?.blur?.();
+    pop.hidden = true;
+    pop.innerHTML = '';
+    delete pop.dataset.openCiteId;
+    delete pop.dataset.openCiteRef;
+  }
+  syncCiteExpanded();
+  const main = $('#main');
+  if (main) main._html = null;
+  if (prev) {
+    const target = findCiteTrigger(prev.decId, prev.ref, prev.id, prev.surface);
+    if (target && controlRects(target).length) {
+      revealElement(target, true);
+      target.focus({ preventScroll: true });
+    }
+  }
+}
+
+function toggleCitation(trigger, id) {
+  const anchor = trigger instanceof Element ? trigger : null;
+  const decId = anchor?.dataset?.citeDec || activeDecisionContext()?.item?.id || null;
+  const ref = anchor?.dataset?.citeRef || null;
+  if (citeState.id === id && citeState.decId === decId && (!ref || citeState.ref === ref)) {
+    hideCitation(true);
+  } else {
+    showCitation(anchor, id);
+  }
+}
+
+function closeLeadCitation(decId, restoreFocus = true) {
   const st = decId ? decisionUi.get(decId) : null;
   if (!st?.leadCite || !$(`#ds-lead-cite-${CSS.escape(decId)}`)) return false;
   const prev = st.leadCite;
+  const prevRef = st.leadCiteRef;
   st.leadCite = null;
+  st.leadCiteRef = null;
   render();
-  $(`[data-lead-cite="${CSS.escape(prev)}"][data-dec-id="${CSS.escape(decId)}"]`)?.focus();
+  if (restoreFocus) {
+    const sel = prevRef
+      ? `[data-lead-cite="${CSS.escape(prev)}"][data-dec-id="${CSS.escape(decId)}"][data-cite-ref="${CSS.escape(prevRef)}"]`
+      : `[data-lead-cite="${CSS.escape(prev)}"][data-dec-id="${CSS.escape(decId)}"]`;
+    const btn = $(sel);
+    if (btn && controlRects(btn).length) {
+      revealElement(btn, true);
+      btn.focus({ preventScroll: true });
+    }
+  }
   return true;
 }
 
@@ -1035,7 +1195,7 @@ function openEvidenceRoute(href, trigger = null) {
     toggleCitation(anchor, citeId);
     return;
   }
-  hideCitation(true);
+  hideCitation(false);
   const parsed = readRoute(href);
   const alias = laneAliasHref(parsed);
   if (alias) {
@@ -1054,6 +1214,8 @@ function openEvidenceRoute(href, trigger = null) {
         const target = parsed.params.size ? `${resolved.base}?${parsed.params}` : resolved.base;
         if (!openClassicRoute(target)) render();
       } else if (resolved?.kind === 'citation') {
+        const ccPage = $('#ds-cc-page');
+        if (ccPage && citeSurfaceOf(trigger) === 'shadow') decorateCitations(ccPage);
         toggleCitation(trigger, parsed.id);
       } else {
         location.hash = href;
@@ -1322,31 +1484,36 @@ function receiptHtml(decId, decision) {
 
 const INLINE_REF = /\{([^{}|\s]+)\|([^{}]+)\}/g;
 
-function leadCiteIds(text) {
-  const ids = new Set();
-  for (const [, target] of String(text ?? '').matchAll(INLINE_REF)) {
-    if (citationOf(target)) ids.add(target);
+function leadCiteEntries(text, decId) {
+  const counts = new Map();
+  const refs = new Set();
+  for (const [, target, words] of String(text ?? '').matchAll(INLINE_REF)) {
+    if (citationOf(target)) {
+      refs.add(nextRefKey(counts, 'lead-cite-ref', decId, target, plainLabel(words)));
+    }
   }
-  return ids;
+  return refs;
 }
 
-function renderInline(text, lead = null) {
+function renderInline(text, lead = null, ctx = null) {
+  const counts = ctx?.counts ?? new Map();
+  const decId = lead?.id ?? ctx?.decId ?? '';
   const tokens = [];
   const marked = String(text ?? '').replace(INLINE_REF, (_, target, words) => {
     const label = plainLabel(words);
     if (citationOf(target)) {
-      const open = lead?.cite === target;
-      const key = lead ? controlKey('lead-cite-ref', lead.id, target) : controlKey('cite-ref', target);
+      const refKey = nextRefKey(counts, lead ? 'lead-cite-ref' : 'cite-ref', decId, target, label);
+      const open = lead ? (lead.cite === target && lead.ref === refKey) : isOpenCiteRef(decId, refKey, target);
       const html = lead
-        ? `<button type="button" class="cite-link" data-key="${esc(key)}" data-lead-cite="${esc(target)}" data-dec-id="${esc(lead.id)}" aria-expanded="${open}"${open ? ` aria-controls="ds-lead-cite-${esc(lead.id)}"` : ''}>${esc(label)}</button>`
-        : `<button type="button" class="cite-link" data-key="${esc(key)}" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(label)}</button>`;
+        ? `<button type="button" class="cite-link" data-key="${esc(refKey)}" data-cite-ref="${esc(refKey)}" data-lead-cite="${esc(target)}" data-dec-id="${esc(lead.id)}" aria-expanded="${open}"${open ? ` aria-controls="ds-lead-cite-${esc(lead.id)}"` : ''}>${esc(label)}</button>`
+        : `<button type="button" class="cite-link" data-key="${esc(refKey)}" data-cite-ref="${esc(refKey)}" data-cite-dec="${esc(decId)}" data-cite-id="${esc(target)}" aria-expanded="${open}" aria-controls="cite-popover">${esc(label)}</button>`;
       tokens.push(html);
       return `\u0000${tokens.length - 1}\u0000`;
     }
     const raw = view?.links?.[target] ?? laneAliasBase(target) ?? (RAW_ID.test(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
     const parsed = raw.startsWith('#/') ? readRoute(raw) : null;
     const href = parsed ? (isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed) ? classicViewUrl(raw) : raw) : '';
-    const linkKey = lead ? controlKey('lead-link', lead.id, href) : controlKey('evidence-link', href);
+    const linkKey = lead ? nextRefKey(counts, 'lead-link', lead.id, href, '') : nextRefKey(counts, 'evidence-link', decId, href, '');
     const html = parsed
       ? `<a class="ds-evidence-link" data-key="${esc(linkKey)}" href="${esc(href)}">${esc(label)}</a>`
       : esc(label);
@@ -1356,9 +1523,10 @@ function renderInline(text, lead = null) {
   return esc(plainLabel(marked)).replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[Number(n)] ?? '');
 }
 
-function renderFallbackBlocks(blocks) {
+function renderFallbackBlocks(blocks, decId = '', counts = new Map()) {
+  const inlineCtx = { decId, counts };
   return (blocks ?? []).map((b) => {
-    if (b.kind === 'text' && String(b.text ?? '').trim()) return `<p>${renderInline(b.text)}</p>`;
+    if (b.kind === 'text' && String(b.text ?? '').trim()) return `<p>${renderInline(b.text, null, inlineCtx)}</p>`;
     if (b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)) {
       return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(plainLabel(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     }
@@ -1369,15 +1537,19 @@ function renderFallbackBlocks(blocks) {
 
 const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');
 
-function renderEvidenceBody(meta, decPage, pageId) {
+function renderEvidenceBody(meta, decPage, pageId, decId = '', counts = new Map()) {
   const summary = String(decPage?.summary ?? '').trim();
   const detailBlocks = pageDetailBlocks(decPage);
   const pageTexts = new Set(detailBlocks.filter((b) => b.kind === 'text').map((b) => String(b.text ?? '').trim()).filter(Boolean));
   if (summary) pageTexts.add(summary);
-  const extraHtml = renderFallbackBlocks(meta.extraBlocks.filter((b) => !(b.kind === 'text' && pageTexts.has(String(b.text ?? '').trim()))));
+  const extraHtml = renderFallbackBlocks(
+    meta.extraBlocks.filter((b) => !(b.kind === 'text' && pageTexts.has(String(b.text ?? '').trim()))),
+    decId,
+    counts,
+  );
   const pageHtml = decPage?.rows
-    ? (summary || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
-    : `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${renderFallbackBlocks(detailBlocks)}`;
+    ? (summary || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}" data-dec-id="${esc(decId)}"></cc-page>` : '')
+    : `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${renderFallbackBlocks(detailBlocks, decId, counts)}`;
   return `${extraHtml}${pageHtml}`;
 }
 
@@ -1480,12 +1652,15 @@ function renderDecisionCard(ctx, skipPreview = false) {
     ? `<section class="ds-details"><details class="ds-detail-fold" open><summary>Questions on this decision (${relatedQuestions.length})</summary><div class="ds-detail-body">${relatedQuestions.map((a) => `<p><strong>You:</strong> ${esc(plainLabel(a.words))}</p>`).join('')}</div></details></section>`
     : '';
 
-  const evidenceHtml = renderEvidenceBody(meta, decPage, pageId);
+  const inlineCounts = new Map();
+  const evidenceHtml = renderEvidenceBody(meta, decPage, pageId, item.id, inlineCounts);
   const preview = !skipPreview && !change ? activeAppletPreview(item.id, item) : null;
   if (preview) {
     const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
-    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${evidenceHtml}`;
-    const footerHtml = `<div class="ds-preview-footer">${closed ? nextLinkHtml : ''}${askToggleHtml}</div>${askFormHtml}${questionsHtml}`;
+    const originalContent = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${evidenceHtml}`;
+    const citeInOriginal = Boolean(originalContent) && (citeState.decId !== item.id || citeState.inOriginal !== false);
+    const originalBody = originalContent ? `${citeInOriginal ? citePanelHtml(item.id) : ''}${originalContent}` : '';
+    const footerHtml = `${!citeInOriginal ? citePanelHtml(item.id) : ''}<div class="ds-preview-footer">${closed ? nextLinkHtml : ''}${askToggleHtml}</div>${askFormHtml}${questionsHtml}`;
     return appletPreview.renderAppletPreview({
       item,
       decision: dec,
@@ -1499,7 +1674,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
       superseded: rec?.phase === 'conflict' && !rec.undo ? { attempted: rec.label, recorded: rec.recorded } : null,
       receiptHtml: receiptHtml(item.id, dec),
       allowDigitHints: false,
-      inline: renderInline,
+      inline: (t) => renderInline(t, null, { decId: item.id, counts: inlineCounts }),
       headAttr,
       headerHtml,
       fallbackHtml: preview.error ? renderDecisionCard(ctx, true) : '',
@@ -1582,21 +1757,24 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
 
   const detailsHtml = evidenceHtml
-    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${evidenceHtml}</div></details></section>`
+    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${citePanelHtml(item.id)}${evidenceHtml}</div></details></section>`
     : '';
 
-  const leadRefs = leadLine ? leadCiteIds(leadLine) : new Set();
-  if (st.leadCite && !leadRefs.has(st.leadCite)) st.leadCite = null;
+  const leadRefs = leadLine ? leadCiteEntries(leadLine, item.id) : new Set();
+  if (st.leadCite && (!st.leadCiteRef || !leadRefs.has(st.leadCiteRef))) {
+    st.leadCite = null;
+    st.leadCiteRef = null;
+  }
   const leadCite = st.leadCite ? citationOf(st.leadCite) : null;
   const leadCiteHtml = leadCite
-    ? `<div id="ds-lead-cite-${esc(item.id)}" class="ds-lead-cite" data-key="${esc(controlKey('lead-cite', item.id, leadCite.id))}" data-lead-cite-id="${esc(leadCite.id)}" role="region" aria-label="Supporting citation"><div class="ds-lead-cite-body">${citationHTML(leadCite)}</div><div class="ds-lead-cite-foot"><button type="button" class="text-button" data-key="${esc(controlKey('close-lead-cite', item.id, leadCite.id))}" data-close-lead-cite="${esc(item.id)}">Hide citation</button></div></div>`
+    ? `<div id="ds-lead-cite-${esc(item.id)}" class="ds-lead-cite" data-key="${esc(controlKey('lead-cite', item.id, st.leadCiteRef, leadCite.id))}" data-lead-cite-id="${esc(leadCite.id)}" role="region" aria-label="Supporting citation"><div class="ds-lead-cite-body">${citationHTML(leadCite)}</div><div class="ds-lead-cite-foot"><button type="button" class="text-button" data-key="${esc(controlKey('close-lead-cite', item.id, st.leadCiteRef, leadCite.id))}" data-close-lead-cite="${esc(item.id)}">Hide citation</button></div></div>`
     : '';
 
   return `<article class="ds-card" data-key="card-${esc(item.id)}"${withdrawn ? ' tabindex="-1"' : ''}>
     <div class="ds-meta"><div>${posParts.join(' · ')}</div></div>
     <h1 class="ds-question">${esc(title)}</h1>
     <div class="ds-lead">
-      ${leadLine ? `<p class="ds-diff" data-key="lead-diff-${esc(item.id)}">${renderInline(leadLine, { id: item.id, cite: leadCite?.id ?? null })}</p>` : ''}
+      ${leadLine ? `<p class="ds-diff" data-key="lead-diff-${esc(item.id)}">${renderInline(leadLine, { id: item.id, cite: leadCite?.id ?? null, ref: leadCite ? st.leadCiteRef : null })}</p>` : ''}
       ${leadCiteHtml}
       ${prInfoHtml}
       ${recBanner}
@@ -1681,16 +1859,25 @@ function decorateCitations(el) {
     style.textContent = '.cc-cite-link{text-decoration:underline dotted var(--accent,#2f6feb)!important;text-underline-offset:3px;cursor:help;}';
     root.appendChild(style);
   }
+  const decId = el.dataset.decId || (el.dataset.pageId?.startsWith('page-') ? el.dataset.pageId.slice(5) : '');
+  const counts = new Map();
   for (const btn of root.querySelectorAll('button.cc-link[data-cc-open^="#/item/"]')) {
     const id = citedItemId(btn.dataset.ccOpen);
     if (id) {
+      const refKey = nextRefKey(counts, 'cc-cite-ref', decId, id, plainLabel(btn.textContent));
       btn.classList.add('cc-cite-link');
       btn.dataset.citeId = id;
-      btn.setAttribute('aria-haspopup', 'dialog');
+      btn.dataset.citeRef = refKey;
+      btn.dataset.citeDec = decId;
+      btn.setAttribute('aria-expanded', String(isOpenCiteRef(decId, refKey, id)));
+      btn.setAttribute('aria-controls', 'cite-popover');
     } else {
       btn.classList.remove('cc-cite-link');
       delete btn.dataset.citeId;
-      btn.removeAttribute('aria-haspopup');
+      delete btn.dataset.citeRef;
+      delete btn.dataset.citeDec;
+      btn.removeAttribute('aria-expanded');
+      btn.removeAttribute('aria-controls');
     }
   }
 }
@@ -1698,22 +1885,7 @@ function decorateCitations(el) {
 function wireCcPage(el) {
   if (!el || el._dsWired || !el.shadowRoot) return;
   el._dsWired = true;
-  const root = el.shadowRoot;
-  root.addEventListener('pointerover', (e) => {
-    const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
-    if (btn && !citeState.pinned) showCitation(btn, btn.dataset.citeId, false);
-  });
-  root.addEventListener('pointerout', (e) => {
-    if (e.target?.closest?.('.cc-cite-link[data-cite-id]')) scheduleHideCitation();
-  });
-  root.addEventListener('focusin', (e) => {
-    const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
-    if (btn && !citeState.pinned) showCitation(btn, btn.dataset.citeId, false);
-  });
-  root.addEventListener('focusout', (e) => {
-    if (e.target?.closest?.('.cc-cite-link[data-cite-id]')) scheduleHideCitation();
-  });
-  root.addEventListener('click', (e) => {
+  el.shadowRoot.addEventListener('click', (e) => {
     const btn = e.target?.closest?.('[data-cc-open]');
     const id = btn && (btn.dataset.citeId || citedItemId(btn.dataset.ccOpen));
     if (!id) return;
@@ -1737,6 +1909,10 @@ async function syncLiveCcPage() {
     const latest = pageOf(pageId);
     if (!latest?.rows) return;
     wireCcPage(el);
+    const activeShadowCite = el.shadowRoot?.activeElement?.closest?.('.cc-cite-link[data-cite-ref]');
+    const prevShadowFocus = activeShadowCite
+      ? { decId: activeShadowCite.dataset.citeDec, ref: activeShadowCite.dataset.citeRef, id: activeShadowCite.dataset.citeId }
+      : null;
     const blocks = pageDetailBlocks(latest).map(hosted);
     el.visualRenderer = async (fig, kind, source) => {
       liveCcVisualsPending += 1;
@@ -1760,6 +1936,15 @@ async function syncLiveCcPage() {
     }
     el.updateRows(latest.rows);
     decorateCitations(el);
+    if (prevShadowFocus) {
+      const matched = findCiteTrigger(prevShadowFocus.decId, prevShadowFocus.ref, prevShadowFocus.id, 'shadow');
+      if (matched) {
+        if (el.shadowRoot.activeElement !== matched) matched.focus({ preventScroll: true });
+      } else {
+        el.shadowRoot.activeElement?.blur?.();
+      }
+    }
+    reconcileOpenCitation('shadow');
     requestAnimationFrame(() => restorePreviewScroll());
   } catch {}
 }
@@ -1867,7 +2052,22 @@ function render() {
   }
   const activeFilter = document.activeElement?.matches?.('.ds-option-filter') ? document.activeElement.dataset.optFilter : null;
   const selStart = activeFilter ? document.activeElement.selectionStart : null;
+  const activeLightCite = document.activeElement?.closest?.('.cite-link[data-cite-ref]:not([data-lead-cite])') ?? null;
+  const prevLightCiteFocus = activeLightCite
+    ? { decId: activeLightCite.dataset.citeDec, ref: activeLightCite.dataset.citeRef, id: activeLightCite.dataset.citeId }
+    : null;
+  if (citeState.id && (!ctx?.item || citeState.decId !== ctx.item.id || !citationOf(citeState.id))) {
+    citeState.id = null;
+    citeState.decId = null;
+    citeState.ref = null;
+    citeState.surface = null;
+    citeState.inOriginal = true;
+  }
   appletPreview.patchDom(main, ctx ? renderDecisionCard(ctx) : renderEmptyDriveMain());
+  reconcileOpenCitation('light');
+  if (citeState.id && citeState.surface === 'shadow' && (!$('#ds-cc-page') || $('#ds-cc-page').dataset.decId !== citeState.decId)) {
+    hideCitation(false);
+  }
   applyPendingPreviewRestore(ctx);
   syncBoundUndo(ctx, main);
   if (activeFilter) {
@@ -1876,6 +2076,9 @@ function render() {
       inp.focus();
       if (selStart != null) inp.setSelectionRange(selStart, selStart);
     }
+  } else if (prevLightCiteFocus && !activeLightCite.isConnected) {
+    const matched = findCiteTrigger(prevLightCiteFocus.decId, prevLightCiteFocus.ref, prevLightCiteFocus.id, 'light');
+    if (matched && controlRects(matched).length) matched.focus({ preventScroll: true });
   } else if (activeNavLink && !activeNavLink.isConnected && ctx?.item?.id === activeNavId) {
     const target = $(`[data-key="${CSS.escape(`receipt-${activeNavId}`)}"][tabindex="-1"]`, main)
       || $(`[data-key="${CSS.escape(`card-${activeNavId}`)}"][tabindex="-1"], [data-key="${CSS.escape(`applet-preview-${view.drive}-${activeNavId}`)}"][tabindex="-1"]`, main);
@@ -2413,7 +2616,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   stalePages.clear();
   resolvedCitations.clear();
   resolvedLaneAliases.clear();
-  hideCitation(true);
+  hideCitation(false);
   streamDrive = drive;
 
   const cached = drive != null ? readCachedDrive(drive) : null;
@@ -2541,7 +2744,7 @@ window.addEventListener('hashchange', () => {
   evidenceNavSeq += 1;
   clearPendingPreviewRestore(pendingPreviewRestore, true);
   closeSwitcher(false);
-  hideCitation(true);
+  hideCitation(false);
   clearKbdFeedback();
   const nextRoute = readRoute();
   const aliasHref = laneAliasHref(nextRoute);
@@ -2620,35 +2823,21 @@ window.addEventListener('load', () => restorePreviewScroll());
 document.fonts?.ready?.then(() => restorePreviewScroll());
 
 document.addEventListener('toggle', (event) => {
-  if (event.target?.matches?.('.preview-original, .preview-option-drawer')) savePreviewHandoffState();
+  const fold = event.target instanceof Element ? event.target : null;
+  if (fold && fold.matches('.ds-detail-fold, .preview-original') && !fold.open && citeState.id && fold.contains($('#cite-popover'))) {
+    hideCitation(false);
+  }
+  if (fold?.matches('.preview-original, .preview-option-drawer')) savePreviewHandoffState();
 }, true);
 
 document.addEventListener('cc-open', (event) => {
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
 });
 
-document.addEventListener('pointerover', (event) => {
-  const cite = event.target?.closest?.('.cite-link[data-cite-id]');
-  if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
-});
-
-document.addEventListener('pointerout', (event) => {
-  if (event.target?.closest?.('.cite-link[data-cite-id]')) scheduleHideCitation();
-});
-
-document.addEventListener('focusin', (event) => {
-  const cite = event.target?.closest?.('.cite-link[data-cite-id]');
-  if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
-});
-
-document.addEventListener('focusout', (event) => {
-  if (event.target?.closest?.('.cite-link[data-cite-id]')) scheduleHideCitation();
-});
-
 function switchDrive(targetDrive) {
   evidenceNavSeq += 1;
   deferredClassic = null;
-  hideCitation(true);
+  hideCitation(false);
   clearKbdFeedback();
   boundUndo = { decId: null, key: null, rec: null };
   rememberDrive(targetDrive);
@@ -2722,10 +2911,8 @@ function refusalMessage(kind, reason) {
 }
 
 function ownCitationPopover(el) {
-  if (!citeState.id || citeState.trigger !== el) return null;
-  if (!el.matches('.cite-link[data-cite-id], .cc-cite-link[data-cite-id]') || el.dataset.citeId !== citeState.id) {
-    return null;
-  }
+  if (!citeState.id || !el.matches('.cite-link[data-cite-id], .cc-cite-link[data-cite-id]')) return null;
+  if (!isOpenCiteRef(el.dataset.citeDec, el.dataset.citeRef, el.dataset.citeId)) return null;
   const pop = $('#cite-popover');
   return pop && !pop.hidden ? pop : null;
 }
@@ -2810,11 +2997,18 @@ document.addEventListener('click', (event) => {
   const kbdCtrl = event.isTrusted && event.detail === 0 && !event.pointerType
     ? activatableControl(clickOrigin, 'Enter')
     : null;
-  if (kbdCtrl && !controlVis(kbdCtrl).exposed) {
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    revealAndReport(kbdCtrl, 'control');
-    return;
+  if (kbdCtrl) {
+    if (kbdCtrl === suppressKeyControl || isCiteBlockedButton(kbdCtrl)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (!controlVis(kbdCtrl).exposed) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      revealAndReport(kbdCtrl, 'control');
+      return;
+    }
   }
   if (event.isTrusted) clearKbdFeedback();
 }, true);
@@ -2836,29 +3030,48 @@ document.addEventListener('click', (event) => {
   const cite = event.target.closest('.cite-link[data-cite-id]');
   if (cite) {
     event.preventDefault();
+    event.stopPropagation();
     evidenceNavSeq += 1;
     toggleCitation(cite, cite.dataset.citeId);
+    return;
+  }
+  if (event.target.closest('[data-close-cite]')) {
+    event.preventDefault();
+    event.stopPropagation();
+    hideCitation(true);
     return;
   }
   const leadCiteBtn = event.target.closest('[data-lead-cite]');
   if (leadCiteBtn) {
     event.preventDefault();
+    event.stopPropagation();
     evidenceNavSeq += 1;
     const decId = leadCiteBtn.dataset.decId;
     const citeId = leadCiteBtn.dataset.leadCite;
+    const refKey = leadCiteBtn.dataset.citeRef || '';
     const dec = decisionOf(decId);
     const options = dec?.options ?? (view?.queue?.find((q) => q.id === decId)?.options ?? []);
     const st = uiFor(decId, options, extractOptionMeta(dec, options).recommended);
-    hideCitation(true);
-    st.leadCite = st.leadCite === citeId ? null : citeId;
+    hideCitation(false);
+    if (st.leadCite === citeId && st.leadCiteRef === refKey) {
+      st.leadCite = null;
+      st.leadCiteRef = null;
+    } else {
+      st.leadCite = citeId;
+      st.leadCiteRef = refKey;
+    }
     render();
     return;
   }
   const closeLeadCite = event.target.closest('[data-close-lead-cite]');
   if (closeLeadCite) {
     event.preventDefault();
+    event.stopPropagation();
     closeLeadCitation(closeLeadCite.dataset.closeLeadCite);
     return;
+  }
+  if (citeState.id && !(event.isTrusted && event.detail === 0 && !event.pointerType) && !event.target.closest('#cite-popover')) {
+    hideCitation(false);
   }
   const evidenceLink = event.target.closest('a.ds-evidence-link[href]');
   if (evidenceLink) {
@@ -2870,7 +3083,6 @@ document.addEventListener('click', (event) => {
       return;
     }
   }
-  if (citeState.id && !event.target.closest('#cite-popover')) hideCitation(true);
   if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main')?.focus(); return; }
   if (event.target.closest('[data-dismiss-handoff]')) {
     cancelDeferredClassic();
@@ -3046,9 +3258,49 @@ document.addEventListener('keydown', (event) => {
     cancelAnimationFrame(tabFocusRaf);
     tabFocusRaf = requestAnimationFrame(() => { tabFocusPending = false; });
   }
+  const modalOpen = Boolean(
+    $('dialog[open]')
+    || (typeof document !== 'undefined' && [...document.querySelectorAll('cc-page')].some((p) => p.shadowRoot?.querySelector('dialog[open]')))
+    || event.composedPath?.().some((n) => n?.matches?.('dialog[open]'))
+  );
+  if (event.key === 'Escape') {
+    if (modalOpen) return;
+    if ($('.ds-switcher')?.open) {
+      event.preventDefault();
+      closeSwitcher(true);
+      clearKbdFeedback();
+      return;
+    }
+    const inOptionFilter = origin instanceof Element && origin.matches('.ds-option-filter');
+    if (hasOpenSupportingCitation()) {
+      event.preventDefault();
+      hideCitation(!inOptionFilter);
+      clearKbdFeedback();
+      return;
+    }
+    if (closeLeadCitation(activeDecisionContext()?.item?.id)) {
+      event.preventDefault();
+      clearKbdFeedback();
+      return;
+    }
+    if (inOptionFilter) {
+      event.preventDefault();
+      const id = origin.dataset.optFilter;
+      const st = decisionUi.get(id);
+      if (st?.filter) { st.filter = ''; origin.value = ''; render(); }
+      else origin.blur();
+      return;
+    }
+    if (switching?.fromDrive) {
+      event.preventDefault();
+      switchDrive(switching.fromDrive);
+      return;
+    }
+    return;
+  }
+
   const inSwitcher = origin instanceof Element && origin.closest('.ds-switcher');
   if (inSwitcher && $('.ds-switcher')?.open) {
-    if (event.key === 'Escape') { event.preventDefault(); closeSwitcher(true); return; }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       const links = [...document.querySelectorAll('.ds-switcher .drive-link')];
@@ -3069,14 +3321,6 @@ document.addEventListener('keydown', (event) => {
   }
 
   if (origin instanceof Element && origin.matches('.ds-option-filter')) {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      const id = origin.dataset.optFilter;
-      const st = decisionUi.get(id);
-      if (st?.filter) { st.filter = ''; render(); }
-      else origin.blur();
-      return;
-    }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       moveFocusedOption(event.key === 'ArrowDown' ? 1 : -1);
@@ -3091,32 +3335,35 @@ document.addEventListener('keydown', (event) => {
     return;
   }
 
-  const modalOpen = Boolean($('dialog[open]') || event.composedPath?.().some((n) => n.matches?.('dialog[open]')));
-  if (event.key === 'Escape' && !modalOpen && (citeState.id || closeLeadCitation(activeDecisionContext()?.item?.id))) {
-    event.preventDefault();
-    if (citeState.id) hideCitation(true);
-    clearKbdFeedback();
-    return;
-  }
-
   const editable = origin instanceof Element && origin.closest('input, textarea, select, [contenteditable="true"]');
   if (editable) {
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
       const form = editable.closest('form');
-      if (form) { event.preventDefault(); form.requestSubmit(); }
+      if (form) {
+        event.preventDefault();
+        if (typeof document === 'undefined' || !hasOpenCitation()) form.requestSubmit();
+      }
     }
     return;
   }
 
   if ((event.key === 'Enter' || event.key === ' ') && !event.metaKey && !event.ctrlKey && !event.altKey) {
     const ctrl = activatableControl(origin, event.key);
-    if (ctrl && ((event.repeat && ctrl === suppressKeyControl) || !controlVis(ctrl).exposed)) {
-      event.preventDefault();
-      if (!event.repeat) {
-        const revealed = revealAndReport(ctrl, 'control');
-        if (revealed || event.key === ' ') suppressKeyControl = ctrl;
+    if (ctrl) {
+      if ((event.repeat && ctrl === suppressKeyControl) || isCiteBlockedButton(ctrl)) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) suppressKeyControl = ctrl;
+        return;
       }
-      return;
+      if (!controlVis(ctrl).exposed) {
+        event.preventDefault();
+        if (!event.repeat) {
+          const revealed = revealAndReport(ctrl, 'control');
+          if (revealed || event.key === ' ') suppressKeyControl = ctrl;
+        }
+        return;
+      }
     }
     suppressKeyControl = null;
     clearKbdFeedback();
@@ -3135,18 +3382,18 @@ document.addEventListener('keydown', (event) => {
 
   if (event.key === '?') { event.preventDefault(); $('#keys-dialog')?.showModal(); return; }
   if (event.key === 's') { event.preventDefault(); openSwitcher(); return; }
-  if (event.key === 'Escape' && switching?.fromDrive) {
-    event.preventDefault();
-    switchDrive(switching.fromDrive);
-    return;
-  }
   if (event.key === 'r' && switching) {
     event.preventDefault();
     connectStream(streamDrive, routeAbout(), true);
     return;
   }
   if (!view) return;
-  if (event.key === 'j' || event.key === 'k') { event.preventDefault(); stepDecision(event.key === 'j' ? 1 : -1); return; }
+  if (event.key === 'j' || event.key === 'k') {
+    if (typeof document !== 'undefined' && hasOpenCitation()) return;
+    event.preventDefault();
+    stepDecision(event.key === 'j' ? 1 : -1);
+    return;
+  }
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); moveFocusedOption(event.key === 'ArrowDown' ? 1 : -1); return; }
   if (event.key === '/') {
     const inp = $('.ds-option-filter');
@@ -3154,6 +3401,7 @@ document.addEventListener('keydown', (event) => {
     return;
   }
   if (event.key === 'u') {
+    if (typeof document !== 'undefined' && hasOpenCitation()) return;
     const ctx = activeDecisionContext();
     const dec = ctx?.item ? decisionOf(ctx.item.id) : null;
     const preview = ctx?.item ? activeAppletPreview(ctx.item.id, ctx.item) : null;
@@ -3209,15 +3457,16 @@ document.addEventListener('keyup', (event) => {
   const origin = event.composedPath?.()[0] ?? event.target;
   const ctrl = activatableControl(origin, event.key);
   if (event.key === ' ' && ctrl) {
-    if (ctrl === suppressKeyControl) {
+    if (ctrl === suppressKeyControl || isCiteBlockedButton(ctrl)) {
       event.preventDefault();
+      event.stopPropagation();
     } else if (!controlVis(ctrl).exposed) {
       event.preventDefault();
       revealAndReport(ctrl, 'control');
     }
   }
   suppressKeyControl = null;
-});
+}, true);
 
 for (const dialog of document.querySelectorAll('dialog')) {
   dialog.addEventListener('click', (event) => {

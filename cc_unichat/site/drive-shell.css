@@ -846,6 +846,40 @@ html[data-shell="drive"] .app-shell {
   overflow-wrap: anywhere;
 }
 
+.ds-cite-panel {
+  padding: 10px 12px;
+  border: 1px solid #d5ddd6;
+  border-radius: 10px;
+  background: #f9fbf8;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  scroll-margin-top: calc(var(--ds-header-height, 65px) + 12px);
+}
+
+.ds-cite-panel:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.ds-cite-panel[hidden] {
+  display: none;
+}
+
+.ds-cite-body {
+  max-height: min(30vh, 220px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.ds-cite-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
 .ds-table-wrap {
   overflow-x: auto;
   border: 1px solid var(--line);
@@ -1295,7 +1329,8 @@ html[data-shell="drive"] .app-shell {
 .preview-original > summary::-webkit-details-marker { display: none; }
 .preview-original > summary::before { content: '▸'; font-size: 10px; }
 .preview-original[open] > summary::before { content: '▾'; }
-.preview-original-body { margin-top: 12px; }
+.preview-original-body { margin-top: 12px; display: grid; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
+.preview-original-body .cite-link { max-width: 100%; white-space: normal; text-align: left; overflow-wrap: anywhere; }
 @media (max-width: 720px) {
   .applet-bar { padding: 6px 10px; gap: 5px 8px; }
   .applet-bar-id { width: 100%; justify-content: space-between; }
