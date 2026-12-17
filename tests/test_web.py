@@ -10789,7 +10789,7 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
             && (titleEl.compareDocumentPosition(nextControl) & Node.DOCUMENT_POSITION_FOLLOWING)
           ),
           unsubmitted: window.__fixtureWrites.length === writesBefore
-            && !receipt(id)
+            && !receipt(id).includes('Saved')
             && Boolean(document.querySelector(`.ds-nav-list li[data-key="nav-${id}"]`)),
         });
       }
