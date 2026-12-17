@@ -1121,6 +1121,7 @@ async def test_unchanged_heartbeat_updates_liveness_without_full_scans(
     from collections.abc import Iterator, Mapping
     from dataclasses import replace
 
+    from cc_unichat import log as log_mod
     from cc_unichat.model import Subject
     from cc_unichat.web import Web
 
@@ -1174,6 +1175,7 @@ async def test_unchanged_heartbeat_updates_liveness_without_full_scans(
         return replace(self, subjects=Counted({**base, **{s.id: s for s in subjects}}))
 
     monkeypatch.setattr(State, "put", counted_put)
+    monkeypatch.setattr(log_mod, "reduce", getattr(log_mod.reduce, "__wrapped__", log_mod.reduce))
     before = replace(state, subjects=Counted(state.subjects))
     hb_at = lapsed_at + 10.0
     hb = {"offset": 42, "progress": "working", "dollars": 0.5, "tokens": {"opus/input": 100}, "pid": 99}

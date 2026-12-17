@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import functools
 import json
 import os
 import shlex
@@ -43,6 +44,7 @@ def pytest_configure(config: pytest.Config) -> None:
     table = log.kinds()
     known = {n: frozenset(f.name for f in log.dataclasses.fields(c) if f.init) for n, c in table.items()}
 
+    @functools.wraps(real)
     def checked(state: Any, event: Any) -> Any:
         new, effects = real(state, event)
         for s in new.subjects.values():
