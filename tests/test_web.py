@@ -15598,7 +15598,9 @@ async def test_drive_shell_omits_empty_automatic_fold_and_renders_authored_evide
     assert got["authored"]["lightText"].count("Cold archives hold 90 days of hourly dumps.") == 1
     assert got["authored"]["lightText"].count("Extra card note on storage quota.") == 1
     assert "Authored compression summary." not in got["authored"]["lightText"]
-    assert "Shared compression benchmark note." not in got["authored"]["lightText"]
+    light = got["authored"]["lightText"]
+    assert light.count("Shared compression benchmark note.") == 1
+    assert light.index("Extra card note on storage quota.") < light.index("Shared compression benchmark note.")
     assert got["authored"]["shadowText"].count("Authored compression summary.") == 1
     assert got["authored"]["shadowText"].count("Authored benchmark paragraph.") == 1
     assert got["authored"]["shadowText"].count("Shared compression benchmark note.") == 1
@@ -24189,8 +24191,8 @@ async def test_drive_shell_contextual_lead_evidence_and_wrapped_refs(
                 "title": "Compare literal cold profile facts",
                 "blocks": [
                     {"kind": "text", "text": "Observe `_cold_` latency: 4 ms per {ruling-c1|frost threshold}."},
-                    {"kind": "text", "text": "Observe **`_cold_`** latency: 4 ms per {ruling-c1|frost threshold}."},
                     {"kind": "text", "text": "Cold cache: 4 ms"},
+                    {"kind": "text", "text": "Observe **`_cold_`** latency: 4 ms per {ruling-c1|frost threshold}."},
                     {"kind": "text", "text": "Observe cold latency: 4 ms per {ruling-c1|frost threshold}."},
                     {"kind": "text", "text": "Observe `_cold_` latency: 6 ms per {ruling-c1|frost threshold}."},
                     {"kind": "text", "text": "Observe `_cold_` latency: 4 ms per {ruling-c2|frost threshold}."},
@@ -24491,7 +24493,13 @@ async def test_drive_shell_contextual_lead_evidence_and_wrapped_refs(
         assert au["bodyText"].count("Cold cache") == 1
         assert au["bodyText"].count("4ms") == 2
         assert au["bodyText"].count("Links") == 1
-        assert au["bodyText"].count("Inspect sensor report") == 1
+        assert au["bodyText"].count("Inspect sensor report") == 2
+        assert (
+            au["bodyText"].index("Warm cache")
+            < au["bodyText"].index("Cold cache")
+            < au["bodyText"].index("Links")
+            < au["bodyText"].index("Inspect sensor report")
+        )
         assert au["shadowText"].count("Authored thermal summary.") == 1
         assert au["shadowText"].count("Warm cache") == 1
         assert au["shadowText"].count("4ms") == 1
@@ -24541,8 +24549,8 @@ const literalDec = {
   doc: {
     blocks: [
       { kind: 'text', text: 'Observe `_cold_` latency: 4 ms per {ruling-1|frost threshold}.' },
-      { kind: 'text', text: 'Observe **`_cold_`** latency: 4 ms per {ruling-1|frost threshold}.' },
       { kind: 'text', text: 'Cold cache: 4 ms' },
+      { kind: 'text', text: 'Observe **`_cold_`** latency: 4 ms per {ruling-1|frost threshold}.' },
       { kind: 'text', text: 'Observe cold latency: 4 ms per {ruling-1|frost threshold}.' },
       { kind: 'text', text: 'Observe `_cold_` latency: 6 ms per {ruling-1|frost threshold}.' },
       { kind: 'text', text: 'Observe `_cold_` latency: 4 ms per {ruling-2|frost threshold}.' },
@@ -24693,25 +24701,30 @@ console.log(JSON.stringify({
     ]
 
     t40, t200, tail = got["timing40"], got["timing200"], got["timingTail"]
-    assert t40["html"] == '<cc-page id="ds-cc-page" headless data-page-id="page-dec-timing"></cc-page>'
-    assert t200["html"] == '<cc-page id="ds-cc-page" headless data-page-id="page-dec-timing"></cc-page>'
+    cc_timing = '<cc-page id="ds-cc-page" headless data-page-id="page-dec-timing"></cc-page>'
+    assert t40["html"] == "<p>Timing</p><p>4 ms</p>" * 40 + cc_timing
+    assert t200["html"] == "<p>Timing</p><p>4 ms</p>" * 200 + cc_timing
     assert t40["visits"] <= 4 * t40["count"]
     assert t200["visits"] <= 4 * t200["count"]
     assert t200["visits"] < 6 * t40["visits"]
-    assert tail["html"].count("<p>Timing</p>") == 1
-    assert "<p>6 ms</p>" in tail["html"]
-    assert "<p>4 ms</p>" not in tail["html"]
+    assert tail["html"] == "<p>Timing</p><p>4 ms</p>" * 25 + "<p>6 ms</p>" + cc_timing
     assert tail["visits"] <= 4 * tail["count"]
 
     nh = got["nestedHtml"]
-    assert "<p>Cache</p>" in nh
-    assert "<p>Warm</p>" not in nh
-    assert "<p>4 ms</p>" not in nh
-    assert "<p>Cold</p>" in nh
-    assert "<p>8 ms</p>" in nh
-    assert "<p>Overview</p>" in nh
-    assert "<p>Metrics</p>" in nh
+    expected_nested_prefix = (
+        "<p>Cache</p><p>Warm</p><p>4 ms</p><p>Cold</p><p>8 ms</p>"
+        "<p>Overview</p><p>Metrics</p>"
+    )
+    assert nh.startswith(expected_nested_prefix)
+    assert nh.count("<p>Cache</p>") == 1
+    assert nh.count("<p>Warm</p>") == 1
+    assert nh.count("<p>4 ms</p>") == 1
+    assert nh.count("<p>Cold</p>") == 1
+    assert nh.count("<p>8 ms</p>") == 1
+    assert nh.count("<p>Overview</p>") == 1
+    assert nh.count("<p>Metrics</p>") == 1
     assert "ds-table" in nh
+    assert nh.endswith('<cc-page id="ds-cc-page" headless data-page-id="page-dec-nested"></cc-page>')
 
 
 def test_drive_shell_preserves_bare_measurements_under_distinct_prose() -> None:
@@ -25070,3 +25083,237 @@ async def test_drive_shell_preserves_equal_observations_across_neighboring_subje
         assert "Warm cache latency, milliseconds" in ta["shadowText"]
         assert "4" in ta["shadowText"]
         assert ta["overflow"] <= 1
+
+
+def test_drive_shell_retains_card_measurements_across_generated_layouts() -> None:
+    shell_js = (web.SITE / "drive-shell.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{shell_js.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    helpers = "const INLINE_REF = " + shell_js.split("const INLINE_REF = ", 1)[1].split("\nconst RAW_ID = ", 1)[0]
+    script = "\n".join(
+        [
+            "const esc = (v) => String(v ?? '').replace(/[&<>\"']/g, (c) => "
+            "({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));",
+            "const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;",
+            "const view = null, laneAliasBase = () => null;",
+            "const citationOf = (id) => (id.startsWith('ruling-') ? { id } : null);",
+            "const controlKey = (...parts) => parts.join(':');",
+            "const readRoute = () => null, isUnsupportedRoute = () => false;",
+            "const isClassicChangeRoute = () => false, classicViewUrl = (x) => x;",
+            "const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');",
+            helpers,
+            fn("extractOptionMeta"),
+            fn("renderInline"),
+            fn("renderFallbackBlocks"),
+            fn("renderEvidenceBody"),
+            """
+const title = 'Warm cache latency, milliseconds';
+const opts = ['A', 'B'];
+const optBlock = { kind: 'options', options: opts.map((label) => ({ label })) };
+const ccTag = '<cc-page id="ds-cc-page" headless data-page-id="page-dec-gen"></cc-page>';
+const renderCase = (blocks, decPage = null) => {
+  const meta = extractOptionMeta({ doc: { title, blocks: [...blocks, optBlock] } }, opts);
+  const evidenceHtml = renderEvidenceBody(meta, decPage, 'page-dec-gen');
+  const leadHtml = meta.leadText ? `<p class="ds-diff">${renderInline(meta.leadText)}</p>` : '';
+  const expectedExtra = renderFallbackBlocks(blocks.slice(1));
+  const expectedEvidence = decPage ? `${expectedExtra}${ccTag}` : expectedExtra;
+  return {
+    leadText: meta.leadText,
+    evidenceHtml,
+    expectedEvidence,
+    fullHtml: `${leadHtml}${evidenceHtml}`,
+    expectedFull: `<p class="ds-diff">${renderInline(blocks[0].text)}</p>${expectedEvidence}`,
+  };
+};
+
+const subjects = [
+  ['plain', 'Cold cache, seconds'],
+  ['sourced', 'Cold cache, seconds per {ruling-2|cold benchmark}'],
+];
+const generated = [];
+for (const [tag, coldSubject] of subjects) {
+  const layouts = [
+    [
+      `value-before-${tag}`,
+      [
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: '4' },
+        { kind: 'text', text: coldSubject },
+      ],
+      2,
+    ],
+    [
+      `value-after-${tag}`,
+      [
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: coldSubject },
+        { kind: 'text', text: '4' },
+      ],
+      2,
+    ],
+    [
+      `adjacent-equals-${tag}`,
+      [
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: '4' },
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: coldSubject },
+      ],
+      3,
+    ],
+    [
+      `three-subjects-after-${tag}`,
+      [
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: coldSubject },
+        { kind: 'text', text: '4' },
+        { kind: 'text', text: 'Disk cache, seconds' },
+        { kind: 'text', text: '4' },
+      ],
+      3,
+    ],
+    [
+      `three-subjects-before-${tag}`,
+      [
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: '4' },
+        { kind: 'text', text: coldSubject },
+        { kind: 'text', text: '4' },
+        { kind: 'text', text: 'Disk cache, seconds' },
+      ],
+      3,
+    ],
+    [
+      `table-rows-${tag}`,
+      [
+        { kind: 'text', text: '**4**' },
+        { kind: 'text', text: coldSubject },
+        { kind: 'text', text: '4' },
+        {
+          kind: 'table',
+          columns: ['Tier', 'Latency'],
+          rows: [
+            ['Warm cache', '4'],
+            ['Cold cache', '4'],
+            ['Disk cache', '4'],
+          ],
+        },
+      ],
+      2,
+    ],
+  ];
+  const authoredPages = [
+    ['ordinary', null],
+    ['authored-bare', { summary: title, blocks: [{ kind: 'text', text: '4' }], rows: [{ id: 'r1' }] }],
+    [
+      'authored-disk',
+      {
+        summary: title,
+        blocks: [
+          { kind: 'text', text: 'Disk cache, seconds' },
+          { kind: 'text', text: '4' },
+        ],
+        rows: [{ id: 'r1' }],
+      },
+    ],
+    [
+      'authored-cold-alone',
+      {
+        summary: title,
+        blocks: [{ kind: 'text', text: coldSubject }],
+        rows: [{ id: 'r1' }],
+      },
+    ],
+  ];
+  for (const [name, blocks, pFourCount] of layouts) {
+    for (const [pageTag, decPage] of authoredPages) {
+      generated.push({
+        id: `${name}:${pageTag}`,
+        ...renderCase(blocks, decPage),
+        pFourCount,
+        hasTable: name.startsWith('table-rows-'),
+        hasCite: tag === 'sourced',
+      });
+    }
+  }
+}
+
+const posBlocks = [
+  { kind: 'text', text: 'Warm cache: 4 ms per {ruling-1|warm benchmark}' },
+  { kind: 'text', text: 'Cold cache: 6 ms' },
+  { kind: 'text', text: 'Warm cache: 4 ms per {ruling-1|warm benchmark}' },
+  { kind: 'text', text: '**Warm cache: 4 ms** per {ruling-1|warm benchmark}' },
+  { kind: 'text', text: 'Warm cache: 4 ms per {ruling-2|warm benchmark}' },
+  optBlock,
+];
+const posMeta = extractOptionMeta({ doc: { title, blocks: posBlocks } }, opts);
+const posOrdinaryHtml = renderEvidenceBody(posMeta, null, 'page-dec-pos');
+const posAuthoredHtml = renderEvidenceBody(
+  posMeta,
+  {
+    summary: title,
+    blocks: [{ kind: 'text', text: 'Warm cache: 4 ms per {ruling-1|warm benchmark}' }],
+    rows: [{ id: 'r1' }],
+  },
+  'page-dec-pos',
+);
+
+console.log(JSON.stringify({
+  generated,
+  posLead: posMeta.leadText,
+  posExtraTexts: posMeta.extraBlocks.map((b) => b.text),
+  posOrdinaryHtml,
+  posAuthoredHtml,
+}));
+""",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+
+    assert len(got["generated"]) == 48
+    by_id = {case["id"]: case for case in got["generated"]}
+    for case in got["generated"]:
+        cid = case["id"]
+        assert case["leadText"] == "**4**", cid
+        assert case["evidenceHtml"] == case["expectedEvidence"], cid
+        assert case["fullHtml"] == case["expectedFull"], cid
+        assert case["fullHtml"].count(">4</p>") == case["pFourCount"], cid
+        if case["hasTable"]:
+            assert case["evidenceHtml"].count("<td>4</td>") == 3, cid
+            assert case["evidenceHtml"].index("<p>4</p>") < case["evidenceHtml"].index("<td>4</td>"), cid
+        if case["hasCite"]:
+            assert 'data-cite-id="ruling-2"' in case["evidenceHtml"], cid
+            assert "{" not in case["evidenceHtml"] and "}" not in case["evidenceHtml"], cid
+
+    for page_tag in ("ordinary", "authored-bare", "authored-disk", "authored-cold-alone"):
+        vb = by_id[f"value-before-sourced:{page_tag}"]
+        assert vb["evidenceHtml"].index("<p>4</p>") < vb["evidenceHtml"].index("Cold cache, seconds per "), page_tag
+
+    for subj_tag in ("plain", "sourced"):
+        for page_tag in ("authored-disk", "authored-cold-alone"):
+            va = by_id[f"value-after-{subj_tag}:{page_tag}"]
+            assert (
+                va["evidenceHtml"].index("Cold cache, seconds")
+                < va["evidenceHtml"].index("<p>4</p>")
+                < va["evidenceHtml"].index("<cc-page")
+            ), (subj_tag, page_tag)
+
+    assert got["posLead"] == "Warm cache: 4 ms per {ruling-1|warm benchmark}"
+    assert got["posExtraTexts"] == [
+        "Cold cache: 6 ms",
+        "Warm cache: 4 ms per {ruling-2|warm benchmark}",
+    ]
+    expected_pos_html = (
+        "<p>Cold cache: 6 ms</p>"
+        '<p>Warm cache: 4 ms per <button type="button" class="cite-link" '
+        'data-key="cite-ref:ruling-2" data-cite-id="ruling-2" aria-haspopup="dialog">'
+        "warm benchmark</button></p>"
+    )
+    assert got["posOrdinaryHtml"] == expected_pos_html
+    assert got["posAuthoredHtml"] == (
+        expected_pos_html + '<cc-page id="ds-cc-page" headless data-page-id="page-dec-pos"></cc-page>'
+    )
+

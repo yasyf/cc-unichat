@@ -10,6 +10,7 @@ const MD_LINK = /(!?)\[([^\][]+)\]\(([^)\r\n]*)\)/g;
 const INLINE_TOKEN = /\{([^{}|\s]+)\|([^{}]+)\}|(!?)\[([^\][]+)\]\(([^)\r\n]*)\)/g;
 const CODE_SPAN = /`([^`]+)`/g;
 const HEADING_RE = /^\s*(#{1,6})\s+\S/;
+const SUBJECT_LINE = /^(?:\p{L}[\p{L}'-]*:\s+\S|\p{L}[\p{L}'-]*[,:;]?\s+\p{L}[\p{L}'-]*)/u;
 
 function maskCode(text, code = []) {
   return String(text ?? '').replace(CODE_SPAN, (_, inner) => {
@@ -93,25 +94,23 @@ function describeBlock(text, startStack = [], intern = null) {
   let stack = startStack;
   let entryHeading = stack.length ? stack[stack.length - 1].id : 0;
   const parts = [];
-  const levels = [];
-  let firstLevel = 0;
-  let lastLevel = 0;
+  let hasHeading = false;
+  let hasSubject = false;
+  let hasSource = false;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     const key = lineIdentity(line);
+    if (key.includes('\u0001')) hasSource = true;
+    if (!hasSubject && SUBJECT_LINE.test(plainInline(line))) hasSubject = true;
     const m = line.match(HEADING_RE);
     const level = m ? m[1].length : 0;
-    lastLevel = level;
     if (level > 0) {
+      hasHeading = true;
       stack = stack.filter((h) => h.level < level);
       const parentId = stack.length ? stack[stack.length - 1].id : 0;
-      if (i === 0) {
-        entryHeading = parentId;
-        firstLevel = level;
-      }
+      if (i === 0) entryHeading = parentId;
       const id = intern ? intern(parentId, level, key) : 0;
       stack = [...stack, { level, id }];
-      levels.push(level);
       parts.push(`h${level}\u0002${key}`);
     } else {
       parts.push(`l\u0002${key}`);
@@ -125,11 +124,8 @@ function describeBlock(text, startStack = [], intern = null) {
     endHeading: stack.length ? stack[stack.length - 1].id : 0,
     contentKey,
     blockKey: `${entryHeading}\u0003${contentKey}`,
-    isHeading: lines.length === 1 && firstLevel > 0,
-    startsHeading: firstLevel > 0,
-    endsHeading: lastLevel > 0,
-    level: lines.length === 1 ? firstLevel : 0,
-    levels,
+    hasHeading,
+    hasSubjectOrSource: hasSource || hasSubject,
   };
 }
 
@@ -509,8 +505,7 @@ function extractOptionMeta(decision, options) {
   }
   const extraBlocks = [];
   let headingStack = [];
-  let sawLead = false;
-  let sawNonLead = false;
+  let sawNonLeadHeading = false;
   for (const b of blocks) {
     if (b === optBlock) continue;
     if (b === leadBlock) {
@@ -518,23 +513,21 @@ function extractOptionMeta(decision, options) {
         extraBlocks.push({ kind: 'text', text: leadInfo.lines.slice(1).join('\n'), leadSource: leadBlock.text });
       }
       headingStack = leadInfo.stack;
-      sawLead = true;
       continue;
     }
     if (b.kind === 'text') {
       const info = describeBlock(b.text, headingStack, intern);
       if (!info) continue;
-      const sameContext = sawLead && !sawNonLead && leadInfo && (
+      const sameHeading = leadInfo && (
         info.entryHeading === leadInfo.entryHeading
-        || info.entryHeading === leadInfo.endHeading
+        || (!sawNonLeadHeading && info.entryHeading === leadInfo.endHeading)
       );
       headingStack = info.stack;
-      if (sameContext && info.contentKey === leadInfo.contentKey) continue;
-      if (sawLead) sawNonLead = true;
+      if (leadInfo?.hasSubjectOrSource && sameHeading && info.contentKey === leadInfo.contentKey) continue;
+      if (info.hasHeading) sawNonLeadHeading = true;
       extraBlocks.push({ kind: 'text', text: b.text });
       continue;
     }
-    if (sawLead) sawNonLead = true;
     extraBlocks.push(b);
   }
   return {
@@ -542,7 +535,6 @@ function extractOptionMeta(decision, options) {
     reason,
     leadText,
     leadBlockText: leadBlock?.text ?? '',
-    leadHasTail: Boolean(leadInfo && leadInfo.lines.length > 1),
     byLabel,
     tableFacts,
     extraBlocks,
@@ -1519,110 +1511,34 @@ const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !==
 
 function renderEvidenceBody(meta, decPage, pageId) {
   const intern = makeHeadingIntern();
-  const recordPrev = (map, key, prev) => {
-    if (prev < 0) {
-      map.set(key, -1);
-      return;
-    }
-    const existing = map.get(key);
-    if (existing == null) map.set(key, prev);
-    else if (existing !== prev) map.set(key, -1);
-  };
   const summaryInfo = describeBlock(decPage?.summary, [], intern);
   const summaryLines = summaryInfo?.lines ?? [];
   const detailBlocks = pageDetailBlocks(decPage);
-  const pagePrevs = new Map();
-  const pageCtxKeys = new Set();
-  if (summaryInfo) {
-    recordPrev(pagePrevs, summaryInfo.blockKey, 0);
-    pageCtxKeys.add(`${summaryInfo.blockKey}\u00030`);
-  }
-  let pageStack = [];
-  let pagePrev = 0;
-  for (const b of detailBlocks) {
-    if (b.kind !== 'text') {
-      pagePrev = -1;
-      continue;
-    }
-    const info = describeBlock(b.text, pageStack, intern);
-    if (!info) continue;
-    const prev = info.startsHeading ? 0 : pagePrev;
-    pageStack = info.stack;
-    pagePrev = info.endsHeading ? 0 : intern(info.endHeading, 0, info.contentKey);
-    recordPrev(pagePrevs, info.blockKey, prev);
-    if (prev >= 0) pageCtxKeys.add(`${info.blockKey}\u0003${prev}`);
-  }
-  let cardStack = [];
-  let cardPrev = 0;
-  const cardPrevs = new Map();
-  if (meta.leadBlockText && !meta.leadHasTail) {
-    const leadInfo = describeBlock(meta.leadBlockText, [], intern);
-    if (leadInfo) {
-      recordPrev(cardPrevs, leadInfo.blockKey, 0);
-      cardStack = leadInfo.stack;
-      cardPrev = leadInfo.endsHeading ? 0 : intern(leadInfo.endHeading, 0, leadInfo.contentKey);
+  const leadInfo = meta.leadBlockText ? describeBlock(meta.leadBlockText, [], intern) : null;
+  let leadRepeatedOnPage = false;
+  if (leadInfo?.hasSubjectOrSource && decPage) {
+    if (summaryInfo && summaryInfo.blockKey === leadInfo.blockKey) {
+      leadRepeatedOnPage = true;
+    } else {
+      let pageStack = [];
+      for (const b of detailBlocks) {
+        if (b.kind !== 'text') continue;
+        const info = describeBlock(b.text, pageStack, intern);
+        if (!info) continue;
+        pageStack = info.stack;
+        if (info.blockKey === leadInfo.blockKey) {
+          leadRepeatedOnPage = true;
+          break;
+        }
+      }
     }
   }
-  const items = [];
+  const extraBlocks = [];
   for (const b of meta.extraBlocks) {
-    if (b.kind !== 'text') {
-      cardPrev = -1;
-      items.push({ block: b, info: null, prev: -1 });
-      continue;
-    }
-    const info = describeBlock(b.leadSource ?? b.text, cardStack, intern);
-    const prev = !info || info.startsHeading ? 0 : cardPrev;
-    if (info) {
-      recordPrev(cardPrevs, info.blockKey, prev);
-      cardStack = info.stack;
-      cardPrev = info.endsHeading ? 0 : intern(info.endHeading, 0, info.contentKey);
-    }
-    items.push({ block: b, info, prev });
+    if (leadRepeatedOnPage && b.kind === 'text' && b.leadSource) continue;
+    extraBlocks.push(b);
   }
-  const keepExtra = items.map(({ block: b, info, prev }) => {
-    if (b.kind !== 'text') return true;
-    if (!info) return false;
-    if (prev < 0) return true;
-    if (cardPrevs.get(info.blockKey) === -1 || pagePrevs.get(info.blockKey) === -1) {
-      return !pageCtxKeys.has(`${info.blockKey}\u0003${prev}`);
-    }
-    return !pagePrevs.has(info.blockKey);
-  });
-  const active = [];
-  const flushActive = () => {
-    for (const h of active) {
-      if (h.index >= 0) {
-        keepExtra[h.index] = true;
-        h.index = -1;
-      }
-    }
-  };
-  for (let i = 0; i < items.length; i += 1) {
-    const { block: b, info } = items[i];
-    if (b.kind !== 'text') {
-      flushActive();
-      continue;
-    }
-    if (!info) continue;
-    if (info.isHeading) {
-      const level = info.level;
-      while (active.length && active[active.length - 1].level >= level) active.pop();
-      if (keepExtra[i]) {
-        flushActive();
-        active.push({ level, index: -1 });
-      } else {
-        active.push({ level, index: i });
-      }
-      continue;
-    }
-    if (keepExtra[i] && !info.startsHeading) flushActive();
-    for (const level of info.levels) {
-      while (active.length && active[active.length - 1].level >= level) active.pop();
-      if (keepExtra[i]) flushActive();
-      active.push({ level, index: -1 });
-    }
-  }
-  const extraHtml = renderFallbackBlocks(items.filter((_, i) => keepExtra[i]).map((x) => x.block));
+  const extraHtml = renderFallbackBlocks(extraBlocks);
   const pageHtml = decPage?.rows
     ? (summaryLines.length || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
     : `${summaryLines.map((line) => `<p><strong>${renderInline(line)}</strong></p>`).join('')}${renderFallbackBlocks(detailBlocks)}`;
