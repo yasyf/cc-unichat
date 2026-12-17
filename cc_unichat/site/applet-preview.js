@@ -134,8 +134,10 @@ export function renderAppletPreview({
   const block = decision?.doc?.blocks?.find((b) => b.kind === 'options');
   const options = item.options?.length ? item.options : (decision?.options ?? []);
   const recommended = block?.recommended ?? null;
-  const practiceOn = isPracticeMode(store, decId, route);
-  const practicePick = store?.practicePicks?.get(decId) ?? null;
+  const withdrawn = Boolean(closed && !recordedAnswer);
+  const closedReason = withdrawn ? (decision?.closed || 'Closed') : '';
+  const practiceOn = !withdrawn && isPracticeMode(store, decId, route);
+  const practicePick = withdrawn ? null : (store?.practicePicks?.get(decId) ?? null);
   const frameKey = `applet-${token(`${driveKey}|${decId}|${preview.url}`)}`;
   const customHeight = store?.heights?.get(frameKey);
   const showKbd = allowDigitHints && options.length <= 9;
@@ -199,14 +201,19 @@ export function renderAppletPreview({
     : '';
   const modeNote = practiceOn
     ? 'Local only — picks below are marked Practice and never sent to ccu'
-    : closed
-      ? 'Recorded decision'
-      : 'Sends to ccu · waits for confirmation';
+    : withdrawn
+      ? closedReason
+      : closed
+        ? 'Recorded decision'
+        : 'Sends to ccu · waits for confirmation';
+  const cardLabel = practiceOn ? 'Practice picks' : (withdrawn ? 'Closed decision' : 'Your call');
+  const badgeCls = practiceOn ? 'practice' : (withdrawn ? '' : 'live');
+  const badgeText = practiceOn ? 'Practice picks · not sent' : (withdrawn ? 'Closed decision' : 'Your call · Real answer');
 
-  return `<div class="applet-preview" data-key="applet-preview-${esc(driveKey)}-${esc(decId)}">${headerHtml}<div class="applet-bar"><div class="applet-bar-id"><span class="applet-badge">Applet preview</span><span class="applet-origin" title="${esc(preview.url)}">${esc(preview.host)} · sandboxed</span></div><div class="applet-bar-actions"><div class="applet-mode-switch" role="group" aria-label="Answer mode"><button type="button" class="mode-pill ${!practiceOn ? 'active' : ''}" data-preview-mode="real" data-preview-id="${esc(decId)}" aria-pressed="${!practiceOn}">Real answer</button><button type="button" class="mode-pill practice ${practiceOn ? 'active' : ''}" data-preview-mode="practice" data-preview-id="${esc(decId)}" aria-pressed="${practiceOn}">Practice picks</button></div><a class="applet-link" href="${esc(preview.url)}" target="_blank" rel="noopener noreferrer">Open applet ↗</a><a class="applet-link" href="${esc(exitHref)}">Exit preview</a></div></div><section class="applet-stage" aria-label="Sandboxed decision applet"><div class="applet-stage-head"><span class="applet-badge practice">Practice frame</span><span class="applet-stage-note">Isolated · clicks here never write to ccu</span></div><iframe class="applet-frame" data-key="${esc(frameKey)}" data-applet-frame="${esc(decId)}" data-preserve src="${esc(preview.url)}" sandbox="${esc(preview.sandbox)}" referrerpolicy="no-referrer" title="${esc(`Decision applet preview: ${item.title || 'Decision'}`)}"${customHeight ? ` style="height:${customHeight}px"` : ''}></iframe></section><section class="applet-answer-card ${practiceOn ? 'practice-mode' : 'live-mode'}" data-key="choices-${esc(decId)}" aria-label="${practiceOn ? 'Practice picks' : 'Your call'}"><div class="applet-answer-head"><span class="applet-badge ${practiceOn ? 'practice' : 'live'}">${practiceOn ? 'Practice picks · not sent' : 'Your call · Real answer'}</span><span class="applet-answer-note">${esc(modeNote)}</span></div>${controlsHTML}${practiceBanner}${practiceOn ? '' : receiptHtml}${outcomeHtml}${supersededNote}</section>${original}${footerHtml}</div>`;
+  return `<div class="applet-preview" data-key="applet-preview-${esc(driveKey)}-${esc(decId)}"${withdrawn ? ' tabindex="-1"' : ''}>${headerHtml}<div class="applet-bar"><div class="applet-bar-id"><span class="applet-badge">Applet preview</span><span class="applet-origin" title="${esc(preview.url)}">${esc(preview.host)} · sandboxed</span></div><div class="applet-bar-actions"><div class="applet-mode-switch" role="group" aria-label="Answer mode"><button type="button" class="mode-pill ${!practiceOn ? 'active' : ''}" data-preview-mode="real" data-preview-id="${esc(decId)}" aria-pressed="${!practiceOn}"${withdrawn ? ' disabled' : ''}>Real answer</button><button type="button" class="mode-pill practice ${practiceOn ? 'active' : ''}" data-preview-mode="practice" data-preview-id="${esc(decId)}" aria-pressed="${practiceOn}"${withdrawn ? ' disabled' : ''}>Practice picks</button></div><a class="applet-link" href="${esc(preview.url)}" target="_blank" rel="noopener noreferrer">Open applet ↗</a><a class="applet-link" href="${esc(exitHref)}">Exit preview</a></div></div><section class="applet-stage" aria-label="Sandboxed decision applet"><div class="applet-stage-head"><span class="applet-badge practice">Practice frame</span><span class="applet-stage-note">Isolated · clicks here never write to ccu</span></div><iframe class="applet-frame" data-key="${esc(frameKey)}" data-applet-frame="${esc(decId)}" data-preserve src="${esc(preview.url)}" sandbox="${esc(preview.sandbox)}" referrerpolicy="no-referrer" title="${esc(`Decision applet preview: ${item.title || 'Decision'}`)}"${customHeight ? ` style="height:${customHeight}px"` : ''}></iframe></section><section class="applet-answer-card ${practiceOn ? 'practice-mode' : 'live-mode'}" data-key="choices-${esc(decId)}" aria-label="${cardLabel}"><div class="applet-answer-head"><span class="applet-badge${badgeCls ? ` ${badgeCls}` : ''}">${badgeText}</span><span class="applet-answer-note">${esc(modeNote)}</span></div>${controlsHTML}${practiceBanner}${practiceOn ? '' : receiptHtml}${outcomeHtml}${supersededNote}</section>${original}${footerHtml}</div>`;
 }
 
-export function handleAppletMessage(event, store, onPractice) {
+export function handleAppletMessage(event, store, onPractice, isWithdrawn = null) {
   const msg = event?.data;
   if (!msg || typeof msg !== 'object') return false;
   if (msg.type !== 'ccu:applet-height' && msg.type !== 'ccu:applet-practice') return false;
@@ -222,27 +229,31 @@ export function handleAppletMessage(event, store, onPractice) {
       frame.style.height = `${clamped}px`;
     }
   } else if (typeof msg.label === 'string' && msg.label.trim()) {
+    if (isWithdrawn?.(decId)) return true;
     recordPracticePick(store, decId, msg.label, 'applet');
     onPractice?.(decId);
   }
   return true;
 }
 
-export function handleAppletClick(event, store, onUpdate) {
+export function handleAppletClick(event, store, onUpdate, isWithdrawn = null) {
   const previewMode = event.target?.closest?.('[data-preview-mode]');
   if (previewMode) {
+    if (previewMode.disabled || isWithdrawn?.(previewMode.dataset.previewId)) return true;
     setPracticeMode(store, previewMode.dataset.previewId, previewMode.dataset.previewMode === 'practice');
     onUpdate?.();
     return true;
   }
   const practicePickBtn = event.target?.closest?.('[data-practice-pick]');
   if (practicePickBtn) {
+    if (practicePickBtn.disabled || isWithdrawn?.(practicePickBtn.dataset.practicePick)) return true;
     recordPracticePick(store, practicePickBtn.dataset.practicePick, practicePickBtn.dataset.value, 'host');
     onUpdate?.();
     return true;
   }
   const practiceClear = event.target?.closest?.('[data-practice-clear]');
   if (practiceClear) {
+    if (practiceClear.disabled || isWithdrawn?.(practiceClear.dataset.practiceClear)) return true;
     clearPracticePick(store, practiceClear.dataset.practiceClear);
     onUpdate?.();
     return true;
@@ -266,8 +277,8 @@ export function handleAppletInput(event, store) {
   return true;
 }
 
-export function handleAppletKeydown(event, { item, preview, store, route, onUpdate, allowDigitPractice = true } = {}) {
-  if (!item || !preview?.url || !isPracticeMode(store, item.id, route)) return false;
+export function handleAppletKeydown(event, { item, preview, store, route, withdrawn = false, onUpdate, allowDigitPractice = true } = {}) {
+  if (!item || !preview?.url || withdrawn || !isPracticeMode(store, item.id, route)) return false;
   if (event.key === 'u') {
     if (store?.practicePicks?.has(item.id)) {
       event.preventDefault();
