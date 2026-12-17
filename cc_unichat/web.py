@@ -201,7 +201,8 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
         ask_tasks = [t.id for t in state.of(Task) if t.ask == s.ask] if s.ask else [s.id]
         _, absorbed = pages.units(state, ask_tasks)
         runs = [r for r in state.of(Run) if r.role != "judge" and r.about == s.id]
-        return {"kind": "task"} | task_row(state, s, runs, absorbed.get(s.id, ()), at)
+        spent = pages.task_spent(s, runs, pages.produced(state))
+        return {"kind": "task"} | task_row(state, s, runs, absorbed.get(s.id, ()), at) | spent
     if isinstance(s, Change):
         return {"kind": "change"} | change_row(state, s, lane_names(state))
     if isinstance(s, Run):
@@ -245,7 +246,19 @@ def drives(state: State, live_asks: Sequence[Ask], works: set[str]) -> tuple[dic
     return homes, rows
 
 
-def project(state: State, at: float, drive: str | None = None, about: str | None = None) -> dict[str, Any]:
+def today_runs(state: State, at: float, drive: str | None = None) -> list[dict[str, Any]]:
+    works, names, made = live_drives(state), lane_names(state), pages.produced(state)
+    rs = spend.spent(state, at, spend.budget(state).zone)
+    return [
+        run_row(state, r, names, made, full=False)
+        for r in rs
+        if r.role != "judge" and (drive is None or run_home(state, works, r) == drive)
+    ]
+
+
+def project(
+    state: State, at: float, drive: str | None = None, about: str | None = None, *, slim: bool = False
+) -> dict[str, Any]:
     """Everything the dashboard draws for one drive at time `at`, as one JSON value: a pure function of state."""
     all_posts, live_asks = pages.posts_by(state), list(state.live(Ask))
     all_tasks, works = list(state.of(Task)), live_drives(state)
@@ -351,10 +364,9 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
             by_proj.items(), key=lambda kv: (-max((lane_at.get(i, 0.0) for i in kv[1]), default=0.0), kv[0])
         )
     ]
-    runs_by = pages.grouped(staff, lambda r: r.about)
-    open_runs = [r for r in staff if r.open]
-    made_by = pages.produced(state) if open_runs else {}
-    runs = [run_row(state, r, names, made_by, full=False) for r in open_runs]
+    runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
+    keep = set() if slim else today_ids | {r.id for t in tasks for r in runs_by[t.id]}
+    runs = [run_row(state, r, names, made_by, full=False) for r in staff if r.open or r.id in keep]
     inc = [
         {"id": a.id, "title": pages.ask_heading(state, a, 72), "drive": homes[a.id]}
         for a in live_asks
@@ -393,7 +405,11 @@ def project(state: State, at: float, drive: str | None = None, about: str | None
         )
         for a in asks
     }
-    out["tasks"] = {t.id: task_row(state, t, runs_by[t.id], absorbed.get(t.id, ()), at, full=False) for t in tasks}
+    out["tasks"] = {
+        t.id: task_row(state, t, rs := runs_by[t.id], absorbed.get(t.id, ()), at, full=False)
+        | pages.task_spent(t, rs, made_by)
+        for t in tasks
+    }
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
     out["repos"] = sorted({c.repo for c in state.of(Change)})
     out["decisions"] = {d.id: decision_row(state, d, at, all_posts) for d in decisions}
@@ -624,6 +640,7 @@ class Web:
     def __init__(self, daemon: Daemon, owner: str | None = None) -> None:
         self.daemon, self.owner = daemon, owner
         self.drives: dict[asyncio.Event, str] = {}
+        self.slim: dict[asyncio.Event, bool] = {}
         self.token = webhook.secret(daemon.log.path.parent, "web-token").decode()
         self.streams: dict[asyncio.Event, dict[str, Any]] = {}
         self.digests: dict[asyncio.Event, list[dict[str, Any]]] = {}
@@ -682,9 +699,10 @@ class Web:
             self.timer.cancel()
             self.timer = None
         after, now = self.daemon.state, self.daemon.now()
-        views = {d: (v := project(after, now, d), fingerprints(v)) for d in set(self.drives.values())}
+        keys = {(self.drives[w], self.slim[w]) for w in self.streams}
+        views = {k: (v := project(after, now, k[0], slim=k[1]), fingerprints(v)) for k in keys}
         for woke, p in self.streams.items():
-            sent, (view, shown) = self.digests[woke], views[self.drives[woke]]
+            sent, (view, shown) = self.digests[woke], views[(self.drives[woke], self.slim[woke])]
             told, said = p.get("news", []), p.get("moments", [])
             if shown == sent[1] and not told and not said:
                 continue
@@ -719,8 +737,8 @@ class Web:
         }
         return {"history": hist, "more": more, "since": 0 if more is not None else after, "range": span}
 
-    def snapshot(self, view: Mapping[str, Any], after: int = 0) -> bytes:
-        hist = self.page(after, drive=view["drive"]) if after else {"history": [], "more": None, "since": 0}
+    def snapshot(self, view: Mapping[str, Any], after: int = 0, *, slim: bool = False) -> bytes:
+        hist = self.page(after, drive=view["drive"]) if after or not slim else {"history": [], "more": None, "since": 0}
         payload = json.dumps({"view": view, "assets": ASSETS, **hist}, default=sorted)
         return f"id: {self.daemon.state.seq}\ndata: {payload}\n\n".encode()
 
@@ -752,7 +770,11 @@ class Web:
             signed = secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
             if path == "/box" and not self.daemon.ready:  # a box caller rides through a restart: hold it till ready
                 await self.awake.wait()
-            api = path.startswith("/api/item/") or (path.startswith("/api/run/") and path.endswith("/steps"))
+            api = (
+                path == "/api/runs"
+                or path.startswith("/api/item/")
+                or (path.startswith("/api/run/") and path.endswith("/steps"))
+            )
             if not self.daemon.ready and (path in ("/stream", "/history", "/act", "/ccu", "/box") or api):
                 if path == "/stream":
                     return
@@ -768,7 +790,10 @@ class Web:
                 reply = response(200, json.dumps(self.page(before=int(b) if b else None, drive=drive)).encode())
             elif method == "GET" and api:
                 s, out = self.daemon.state, {"error": FORBIDDEN}
-                if signed and path.startswith("/api/run/"):
+                if signed and path == "/api/runs":
+                    drive = parse_qs(query, keep_blank_values=True).get("drive", [None])[0]
+                    out = {"runs": today_runs(s, self.daemon.now(), drive)}
+                elif signed and path.startswith("/api/run/"):
                     r = s.subjects.get(unquote(path[9:-6]))
                     p = Path(r.stream) if isinstance(r, Run) and r.stream else None
                     after = int(target.partition("after=")[2].split("&")[0] or 0)
@@ -862,11 +887,11 @@ class Web:
 
     async def stream(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str) -> None:
         qs = parse_qs(query, keep_blank_values=True)
-        drive, about = (qs[k][0] if k in qs else None for k in ("drive", "about"))
-        woke, pending, gz = asyncio.Event(), {}, zlib.compressobj(4, wbits=31)
+        drive, about, slim = (qs[k][0] if k in qs else None for k in ("drive", "about", "slim"))
+        woke, pending, gz, compact = asyncio.Event(), {}, zlib.compressobj(4, wbits=31), bool(slim)
         about = replaced(self.daemon.state, about, self.daemon.log) if about else None
-        shown = fingerprints(view := project(self.daemon.state, self.daemon.now(), drive, about))
-        digests, raw = [shown, shown], self.snapshot(view, after)
+        shown = fingerprints(view := project(self.daemon.state, self.daemon.now(), drive, about, slim=compact))
+        digests, raw = [shown, shown], self.snapshot(view, after, slim=compact)
         writer.write(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
             b"Content-Encoding: gzip\r\nCache-Control: no-store\r\n\r\n"
@@ -874,6 +899,7 @@ class Web:
             + gz.flush(zlib.Z_SYNC_FLUSH)
         )
         self.streams[woke], self.digests[woke], self.drives[woke] = pending, digests, view["drive"]
+        self.slim[woke] = compact
         eof = asyncio.create_task(reader.read(1))
         eof.add_done_callback(lambda _: woke.set())
         try:
@@ -892,7 +918,7 @@ class Web:
             eof.cancel()
             if eof.done() and not eof.cancelled():
                 eof.exception()
-            for d in (self.streams, self.digests, self.drives):
+            for d in (self.streams, self.digests, self.drives, self.slim):
                 d.pop(woke)
 
 
