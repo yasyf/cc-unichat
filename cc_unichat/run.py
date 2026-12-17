@@ -528,7 +528,8 @@ JOB_PY = (
     "        if f:\n"
     "            f.write(sys.stdin.buffer.read()); f.flush()\n"
     "            env['CCU_RESULT'], sin = f.name, subprocess.DEVNULL\n"
-    "        p = subprocess.Popen(['bash', '-lc', sys.argv[1]], stdin=sin, env=env, cwd=cwd, **kw)\n"
+    "        p = subprocess.Popen(['bash', '-c', 'trap \"trap : TERM; kill -TERM 0\" EXIT; bash -lc \"$1\"', 'ccu-job',"
+    " sys.argv[1]], stdin=sin, env=env, cwd=cwd, process_group=0, **kw)\n"
     "        out = ''\n"
     "        for line in p.stdout or ():\n"
     "            out = (out + line)[-32000:]\n"
@@ -536,7 +537,7 @@ JOB_PY = (
     "        code = p.wait()\n"
     "    emit(code, subtype='success' if code == 0 else 'error', is_error=code != 0, result=out or f'exit {code}')\n"
     "finally:\n"
-    "    if p and p.poll() is None: p.terminate()\n"
+    "    if p and p.poll() is None: os.killpg(p.pid, signal.SIGTERM)\n"
 )
 
 
