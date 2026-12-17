@@ -2773,16 +2773,17 @@ document.addEventListener('keydown', (event) => {
       closeSwitcher(true);
       return;
     }
+    const inOptionFilter = origin instanceof Element && origin.matches('.ds-option-filter');
     if (hasOpenSupportingCitation()) {
       event.preventDefault();
-      hideCitation(true);
+      hideCitation(!inOptionFilter);
       return;
     }
     if (closeLeadCitation(activeDecisionContext()?.item?.id)) {
       event.preventDefault();
       return;
     }
-    if (origin instanceof Element && origin.matches('.ds-option-filter')) {
+    if (inOptionFilter) {
       event.preventDefault();
       const id = origin.dataset.optFilter;
       const st = decisionUi.get(id);

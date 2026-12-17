@@ -18680,19 +18680,39 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 })""",
                 session,
             )
-            await devtools.evaluate("document.querySelector('.ds-option-filter')?.focus({ preventScroll: true }); true", session)
-            await press("Escape", "Escape", 27)
-            esc_after_cite = await devtools.evaluate(
-                """({
-                  supportHidden: document.querySelector('#cite-popover')?.hidden === true,
-                  filter: document.querySelector('.ds-option-filter')?.value ?? '',
-                })""",
+            esc_before_y = await devtools.evaluate(
+                """(() => {
+                  const inp = document.querySelector('.ds-option-filter');
+                  inp?.focus({ preventScroll: true });
+                  return Math.round(window.scrollY);
+                })()""",
                 session,
             )
-            await devtools.evaluate("document.querySelector('.ds-option-filter')?.focus({ preventScroll: true }); true", session)
+            await press("Escape", "Escape", 27)
+            esc_after_cite = await devtools.evaluate(
+                f"""(() => {{
+                  const inp = document.querySelector('.ds-option-filter');
+                  return {{
+                    supportHidden: document.querySelector('#cite-popover')?.hidden === true,
+                    filter: inp?.value ?? '',
+                    filterFocused: document.activeElement === inp,
+                    scrollDelta: Math.abs(Math.round(window.scrollY) - {esc_before_y}),
+                    optRows: document.querySelectorAll('.ds-opt-row').length,
+                  }};
+                }})()""",
+                session,
+            )
             await press("Escape", "Escape", 27)
             esc_after_filter = await devtools.evaluate(
-                "document.querySelector('.ds-option-filter')?.value ?? ''", session
+                """(() => {
+                  const inp = document.querySelector('.ds-option-filter');
+                  return {
+                    filter: inp?.value ?? '',
+                    filterFocused: document.activeElement === inp,
+                    optRows: document.querySelectorAll('.ds-opt-row').length,
+                  };
+                })()""",
+                session,
             )
 
             # Deliberate visible Pick while supporting citation is open + global u suppression during citation.
@@ -18992,8 +19012,14 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
         assert got["switch_to_support"] == {"leadOpen": False, "supportHidden": False, "focusedOldLead": False}, vp_name
         assert got["esc_after_modal"] == {"modal": False, "supportHidden": False, "filter": "solar"}, vp_name
         assert got["esc_after_switcher"] == {"switcher": False, "supportHidden": False, "filter": "solar"}, vp_name
-        assert got["esc_after_cite"] == {"supportHidden": True, "filter": "solar"}, vp_name
-        assert got["esc_after_filter"] == "", vp_name
+        assert {k: v for k, v in got["esc_after_cite"].items() if k != "scrollDelta"} == {
+            "supportHidden": True,
+            "filter": "solar",
+            "filterFocused": True,
+            "optRows": 1,
+        }, vp_name
+        assert got["esc_after_cite"]["scrollDelta"] <= 2, vp_name
+        assert got["esc_after_filter"] == {"filter": "", "filterFocused": True, "optRows": 2}, vp_name
         assert got["pick_clear"] == {"overlap": False, "pickHit": True}, vp_name
         assert got["u_during_cite_acts"] == [(f"answer:{dec_fold}", "Switch solar")], vp_name
         assert got["u_offscreen_acts"] == [(f"answer:{dec_fold}", "Switch solar")], vp_name
