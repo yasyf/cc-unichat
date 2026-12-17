@@ -1525,3 +1525,66 @@ def test_old_page_rows_without_edit_and_unstamped_rewrites_load_and_rebuild_clea
     assert rebuilt.defects == {}
     assert rebuilt[page_id].doc == shorter
     assert rebuilt[page_id].edit == 5
+
+
+def test_events_secondary_indexes_are_idempotent_and_used_by_log_and_web_query_plans(tmp_path: Path) -> None:
+    db_path = tmp_path / "existing.db"
+    doc = {"title": "Ship?", "blocks": [{"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]}]}
+    rows = [
+        (1, 10.0, "owner.said", "C1/1.0", json.dumps({"text": "ship?", "channel": "C1"})),
+        (2, 11.0, "judge.answered", "ask-1", json.dumps({"question": "route", "lane": "lane-a", "channel": "C1"})),
+        (3, 12.0, "decide", "ask-1", json.dumps({"doc": doc})),
+        (4, 13.0, "post.published", "post-3", json.dumps({"ref": "C1/3.0", "drawn": "d"})),
+        (5, 14.0, "decision.answered", "dec-3", json.dumps({"answer": "Yes"})),
+        (6, 15.0, "ruling", "lane-a", json.dumps({"words": "keep"})),
+    ]
+    with sqlite3.connect(db_path) as raw:
+        raw.execute(
+            "create table events (seq integer primary key, at real not null, kind text not null,"
+            " subject text not null, data text not null)"
+        )
+        raw.executemany("insert into events values (?,?,?,?,?)", rows)
+
+    reopened = Log(db_path)
+    assert len(reopened.events()) == 6
+    reopened.db.close()
+
+    daemon = Daemon(Log(db_path), {})
+    channel = web.Web(daemon)
+    indexes = {
+        r[0] for r in daemon.log.db.execute("select name from sqlite_master where type='index' and tbl_name='events'")
+    }
+    assert {"events_kind", "events_subject", "moments"} <= indexes
+
+    def plan_of(call: Any) -> list[str]:
+        seen: list[str] = []
+        daemon.log.db.set_trace_callback(seen.append)
+        try:
+            call()
+        finally:
+            daemon.log.db.set_trace_callback(None)
+        selects = [s for s in seen if s.lstrip().lower().startswith("select ")]
+        assert selects
+        return [r[3] for r in daemon.log.db.execute(f"explain query plan {selects[0]}").fetchall()]
+
+    kind_plan = plan_of(lambda: daemon.answer({"kind": "log", "subject": "", "data": {"of": "ruling"}}))
+    assert kind_plan == ["SEARCH events USING INDEX events_kind (kind=? AND rowid>? AND rowid<?)"]
+
+    subj_plan = plan_of(lambda: daemon.answer({"kind": "log", "subject": "lane-a", "data": {}}))
+    assert subj_plan == ["SEARCH events USING INDEX events_subject (subject=? AND rowid>? AND rowid<?)"]
+
+    both_plan = plan_of(lambda: daemon.answer({"kind": "log", "subject": "post-3", "data": {"of": "post.published"}}))
+    assert both_plan == ["SEARCH events USING INDEX events_subject (subject=? AND rowid>? AND rowid<?)"]
+
+    text_plan = plan_of(lambda: daemon.answer({"kind": "log", "subject": "", "data": {"of": "ruling", "text": "keep"}}))
+    assert text_plan == ["SEARCH events USING INDEX events_kind (kind=? AND rowid>? AND rowid<?)"]
+
+    run_plan = plan_of(lambda: daemon.log.page("kind='post.published' and subject=?", 0, 10, 1, ("post-3",)))
+    assert run_plan == ["SEARCH events USING INDEX events_subject (subject=? AND rowid>? AND rowid<?)"]
+
+    last_plan = plan_of(lambda: daemon.log.last_at("decision.answered", ["dec-3"]))
+    assert any("USING INDEX events_" in step for step in last_plan)
+
+    web_plan = plan_of(channel.page)
+    assert web_plan == ["SEARCH events USING INDEX moments (seq>? AND seq<?)"]
+    daemon.log.db.close()
