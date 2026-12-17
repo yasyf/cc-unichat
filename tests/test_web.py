@@ -14812,18 +14812,48 @@ async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_clas
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
 
-    async def drive_handoff(devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object) -> tuple[str, bytes]:
-        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
-        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
-        await devtools.call("Page.enable", session=session)
-        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+    init_barrier = """(() => {
+      if (!location.search.includes('shell=drive')) return;
+      let sawMessage = false;
+      window.__ccuInitReady = new Promise((resolve) => {
+        const check = () => {
+          if (sawMessage && document.querySelector('.ds-detail-fold > summary')) {
+            obs.disconnect();
+            resolve(true);
+          }
+        };
+        const NativeEventSource = window.EventSource;
+        window.EventSource = class extends NativeEventSource {
+          constructor(...args) {
+            super(...args);
+            this.addEventListener('message', () => {
+              sawMessage = true;
+              queueMicrotask(check);
+            });
+          }
+        };
+        const obs = new MutationObserver(check);
+        obs.observe(document, { childList: true, subtree: true });
+        check();
+      });
+    })();"""
+
+    async def drive_handoff(
+        devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object
+    ) -> tuple[str, bytes]:
         metrics = {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": False}
-        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        tab, session = "", ""
 
         async def goto(target: str) -> None:
-            if await devtools.evaluate("location.href", session) != "about:blank":
-                blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
-                await devtools.loaded(blank["loaderId"])
+            nonlocal tab, session
+            if tab:
+                await devtools.call("Target.closeTarget", {"targetId": tab})
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": init_barrier}, session)
             nav = await devtools.call("Page.navigate", {"url": target}, session)
             await devtools.loaded(nav["loaderId"])
 
@@ -14862,12 +14892,12 @@ async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_clas
 
         async def open_decision_links(tag: str) -> None:
             await goto(f"{base}?shell=drive&clearCache=1#/queue/{dec_a}?drive={d_a}")
-            await _cdp_poll(
-                devtools,
-                session,
-                "location.search.includes('shell=drive') && Boolean(document.querySelector('.ds-detail-fold > summary'))",
-                f"init-{tag}",
-            )
+            try:
+                ready = await asyncio.wait_for(devtools.evaluate("window.__ccuInitReady", session), 8.0)
+            except TimeoutError:
+                ready = False
+            if not ready:
+                raise AssertionError(f"timeout:init-{tag}")
             await click("document.querySelector('.ds-detail-fold > summary')", f"fold-{tag}")
             await _cdp_poll(
                 devtools,
