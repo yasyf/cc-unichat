@@ -8266,11 +8266,14 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
     async def noop(*_: Any) -> Outcome:
         return None
 
+    async def released(_: str, effect: Effect, __: State) -> Outcome:
+        return "host.released", effect.data["release"], {}
+
     async def settle_running(d: Daemon) -> None:
         while d.running:
             await asyncio.gather(*list(d.running))
 
-    execs = {"run.start": start_exec, "run.follow": noop, "host.release": noop, "judge": noop, "title": noop}
+    execs = {"run.start": start_exec, "run.follow": noop, "host.release": released, "judge": noop, "title": noop}
     daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: now[0])
     try:
         daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
@@ -8280,7 +8283,8 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
             "items": [
                 {
                     "id": "w1",
-                    "worker": "research",
+                    "worker": "implement",
+                    "repo": "yasyf/cc-unichat",
                     "brief": "Produce report for box check and remote review",
                     "checks": [{"id": "boxchk", "command": "pytest -q"}],
                     "criteria": [{"text": "Box check passes", "check": "boxchk"}, {"text": "Remote review passes"}],
