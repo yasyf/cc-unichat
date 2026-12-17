@@ -17244,6 +17244,7 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         result["backPeakStreams"] = back_peak_streams
         result["finalOpenStreams"] = open_streams
 
+        away_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         phone_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         phone = (await devtools.call("Target.attachToTarget", {"targetId": phone_target, "flatten": True}))["sessionId"]
         await devtools.call("Page.enable", session=phone)
@@ -17265,9 +17266,9 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         )
         await devtools.loaded(nav["loaderId"])
         await asyncio.wait_for(initial_opened.wait(), timeout=6.0)
-        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
         await wait_js(phone, "document.hidden === true && window.__es.closes >= 1", "phone-f1-nocache-hidden")
-        await wait_streams(1, "phone-f1-nocache-tab6-only")
+        await wait_streams(0, "phone-f1-nocache-hidden-closed")
 
         fail_next_stream = 1
         stream_failed.clear()
