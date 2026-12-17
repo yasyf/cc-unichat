@@ -18457,7 +18457,9 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
         await devtools.call("Page.enable", session=session)
         await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
 
-        async def press(key: str, code: str, vk: int, text: str | None = None) -> None:
+        async def press(
+            key: str, code: str, vk: int, text: str | None = None, modifiers: int = 0
+        ) -> None:
             payload: dict[str, Any] = {
                 "key": key,
                 "code": code,
@@ -18466,6 +18468,8 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
             }
             if text is not None:
                 payload["text"] = text
+            if modifiers:
+                payload["modifiers"] = modifiers
             for kind in ("keyDown", "keyUp"):
                 await devtools.call("Input.dispatchKeyEvent", payload | {"type": kind}, session)
             await devtools.evaluate(raf2, session)
@@ -18864,6 +18868,94 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 f"{vp_name}-u-undone",
             )
             u_after_close_acts = list(acts[acts_start:])
+            await tap_finder(
+                f"document.querySelector('[data-toggle-ask=\"{dec_fold}\"]')",
+                f"{vp_name}-ask-open",
+                touch,
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.activeElement?.id === 'ds-ask-input'",
+                f"{vp_name}-ask-focused",
+            )
+            await devtools.call("Input.insertText", {"text": "Confirm watch handoff?"}, session)
+            await devtools.evaluate(raf2, session)
+            await tap_finder(
+                "document.querySelector('[data-lead-cite=\"ruling-beacon-lead\"]')",
+                f"{vp_name}-lead-ask-open",
+                touch,
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('.ds-lead-cite'))",
+                f"{vp_name}-lead-ask-visible",
+            )
+            lead_ask_ready = await devtools.evaluate(
+                f"""(async () => {{
+                  const box = document.querySelector('#ds-ask-input');
+                  box.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  box.focus({{ preventScroll: true }});
+                  return Boolean(
+                    document.querySelector('.ds-lead-cite')
+                    && document.activeElement === box
+                    && box.value === 'Confirm watch handoff?'
+                  );
+                }})()""",
+                session,
+            )
+            ask_acts_start = len(acts)
+            await press("Enter", "Enter", 13, modifiers=4)
+            lead_ask_blocked = await devtools.evaluate(
+                """({
+                  leadOpen: Boolean(document.querySelector('.ds-lead-cite')),
+                  draft: document.querySelector('#ds-ask-input')?.value ?? '',
+                })""",
+                session,
+            )
+            acts_during_lead_ask = list(acts[ask_acts_start:])
+            await tap_finder(
+                "document.querySelector('[data-close-lead-cite]')",
+                f"{vp_name}-lead-ask-close",
+                touch,
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                "!document.querySelector('.ds-lead-cite')",
+                f"{vp_name}-lead-ask-closed",
+            )
+            await devtools.evaluate(
+                f"""(async () => {{
+                  const box = document.querySelector('#ds-ask-input');
+                  box.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  box.focus({{ preventScroll: true }});
+                }})()""",
+                session,
+            )
+            await press("Enter", "Enter", 13, modifiers=4)
+            await _cdp_poll(
+                devtools,
+                session,
+                "(document.querySelector('.form-receipt')?.textContent ?? '').includes('Question sent')",
+                f"{vp_name}-lead-ask-sent",
+            )
+            lead_ask_after_close = await devtools.evaluate(
+                """({
+                  leadOpen: Boolean(document.querySelector('.ds-lead-cite')),
+                  draft: document.querySelector('#ds-ask-input')?.value ?? '',
+                })""",
+                session,
+            )
+            acts_after_lead_ask_close = list(acts[ask_acts_start:])
+            await devtools.evaluate(
+                "document.querySelector('#ds-ask-input')?.blur(); document.body.focus(); true",
+                session,
+            )
+            await devtools.evaluate(raf2, session)
             await press("j", "KeyJ", 74, "j")
             j_after_close = await _cdp_poll(
                 devtools,
@@ -19075,6 +19167,11 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 "u_during_cite_acts": u_during_cite_acts,
                 "u_offscreen_acts": u_offscreen_acts,
                 "u_after_close_acts": u_after_close_acts,
+                "lead_ask_ready": lead_ask_ready,
+                "lead_ask_blocked": lead_ask_blocked,
+                "acts_during_lead_ask": acts_during_lead_ask,
+                "lead_ask_after_close": lead_ask_after_close,
+                "acts_after_lead_ask_close": acts_after_lead_ask_close,
                 "j_after_close": j_after_close,
                 "page_meta": page_meta,
                 "shadow_open": shadow_open,
@@ -19142,8 +19239,20 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
         assert got["u_during_cite_acts"] == [(f"answer:{dec_fold}", "Switch solar")], vp_name
         assert got["u_offscreen_acts"] == [(f"answer:{dec_fold}", "Switch solar")], vp_name
         assert got["u_after_close_acts"] == [(f"answer:{dec_fold}", "Switch solar"), (f"undo:{dec_fold}", "")], vp_name
+        assert got["lead_ask_ready"] is True, vp_name
+        assert got["lead_ask_blocked"] == {"leadOpen": True, "draft": "Confirm watch handoff?"}, vp_name
+        assert got["acts_during_lead_ask"] == [], vp_name
+        assert got["lead_ask_after_close"] == {"leadOpen": False, "draft": ""}, vp_name
+        assert len(got["acts_after_lead_ask_close"]) == 1, vp_name
+        ask_action, ask_value = got["acts_after_lead_ask_close"][0]
+        assert ask_action.startswith("ask:") and ask_action.endswith(f":{dec_fold}"), (vp_name, ask_action)
+        assert ask_value == "Confirm watch handoff?", vp_name
         assert got["j_after_close"] is True, vp_name
-        assert got["all_acts"] == [(f"answer:{dec_fold}", "Switch solar"), (f"undo:{dec_fold}", "")], vp_name
+        assert got["all_acts"] == [
+            (f"answer:{dec_fold}", "Switch solar"),
+            (f"undo:{dec_fold}", ""),
+            (ask_action, "Confirm watch handoff?"),
+        ], vp_name
 
         assert got["page_meta"]["hasDedupedInLight"] is False, vp_name
         assert got["page_meta"]["distinctInLightCount"] == 1, vp_name

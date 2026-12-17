@@ -2849,7 +2849,7 @@ document.addEventListener('keydown', (event) => {
       const form = editable.closest('form');
       if (form) {
         event.preventDefault();
-        if (typeof document === 'undefined' || !hasOpenSupportingCitation()) form.requestSubmit();
+        if (typeof document === 'undefined' || !hasOpenCitation()) form.requestSubmit();
       }
     }
     return;
