@@ -1023,7 +1023,7 @@ function receiptHtml(decId, decision) {
       const detail = rec.undo
         ? `${esc(rec.closed || 'Closed')} — Undo was not applied`
         : `${esc(rec.closed || 'Closed')} — your tap “${esc(rec.label)}” was not saved`;
-      return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status"><span>${detail}</span></div>`;
+      return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status" tabindex="-1"><span>${detail}</span></div>`;
     }
     if (rec.phase === 'saved') {
       const when = rec.answeredAt ? ` · ${esc(clock(rec.answeredAt, view?.zone))}` : '';
@@ -1039,7 +1039,7 @@ function receiptHtml(decId, decision) {
       return `<div class="ds-receipt saved" data-key="receipt-${esc(decId)}" role="status"><span>Recorded · ${esc(decision.answer)}${when}</span><span class="ds-receipt-actions">${undoBtn}</span></div>`;
     }
     if (decision.closed) {
-      return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status"><span>${esc(decision.closed)}</span></div>`;
+      return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status" tabindex="-1"><span>${esc(decision.closed)}</span></div>`;
     }
   }
   return `<div class="ds-receipt" data-key="receipt-${esc(decId)}" role="status"></div>`;
@@ -1279,7 +1279,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}</div></details></section>`
     : '';
 
-  return `<article class="ds-card" data-key="card-${esc(item.id)}">
+  return `<article class="ds-card" data-key="card-${esc(item.id)}"${withdrawn ? ' tabindex="-1"' : ''}>
     <div class="ds-meta"><div>${posParts.join(' · ')}</div></div>
     <h1 class="ds-question">${esc(title)}</h1>
     <div class="ds-lead">
@@ -1471,6 +1471,8 @@ function render() {
     return;
   }
   const ctx = activeDecisionContext();
+  const activeNavLink = document.activeElement?.closest?.('#ds-nav .ds-nav-list a.ds-nav-item') ?? null;
+  const activeNavId = activeNavLink?.closest('li[data-key^="nav-"]')?.dataset.key?.slice(4) ?? null;
   renderNav(ctx);
   if (ctx?.citation) {
     appletPreview.patchDom(main, renderCitationCard(ctx.citation));
@@ -1502,6 +1504,10 @@ function render() {
       inp.focus();
       if (selStart != null) inp.setSelectionRange(selStart, selStart);
     }
+  } else if (activeNavLink && !activeNavLink.isConnected && ctx?.item?.id === activeNavId) {
+    const target = $(`[data-key="${CSS.escape(`receipt-${activeNavId}`)}"][tabindex="-1"]`, main)
+      || $(`[data-key="${CSS.escape(`card-${activeNavId}`)}"][tabindex="-1"], [data-key="${CSS.escape(`applet-preview-${view.drive}-${activeNavId}`)}"][tabindex="-1"]`, main);
+    target?.focus({ preventScroll: true });
   }
   const optList = $('.ds-opt-list', main);
   const focusedRow = optList && ($('.ds-opt-row.recorded', optList) || $('.ds-opt-row.focused', optList));
@@ -2100,9 +2106,9 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
 
 function stepDecision(delta) {
   const list = visibleQueueItems();
-  if (list.length < 2) return;
+  if (!list.length) return;
   const idx = list.findIndex((q) => q.id === focusId);
-  const next = list[Math.max(0, Math.min(list.length - 1, (idx === -1 ? 0 : idx) + delta))];
+  const next = list[idx === -1 ? 0 : Math.max(0, Math.min(list.length - 1, idx + delta))];
   if (next && next.id !== focusId) location.hash = decisionHref(next.id);
 }
 
