@@ -17790,42 +17790,72 @@ async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_expose
         await _cdp_poll(
             devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "cite-pop-open"
         )
-        cite_cover = await devtools.evaluate(
+        cite_panel = await devtools.evaluate(
             f"""(async () => {{
               const pick = document.querySelector({json.dumps(pick_sel)});
               const pop = document.querySelector('#cite-popover');
+              const cite = {cite_expr};
+              const popFocused = document.activeElement === pop;
+              pick.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+              await {raf2};
               pick.focus({{ preventScroll: true }});
               await {raf2};
               const pr = pick.getBoundingClientRect(), cr = pop.getBoundingClientRect();
               const hit = document.elementFromPoint(pr.left + pr.width / 2, pr.top + pr.height / 2);
               return {{
                 role: pop.getAttribute('role'),
-                fullyCovered: cr.left <= pr.left && cr.right >= pr.right && cr.top <= pr.top && cr.bottom >= pr.bottom,
+                inFold: Boolean(pop.closest('.ds-detail-body')),
+                popFocused,
+                expanded: cite.getAttribute('aria-expanded'),
+                overlap: cr.left < pr.right && cr.right > pr.left && cr.top < pr.bottom && cr.bottom > pr.top,
+                hitIsPick: Boolean(hit && pick.contains(hit)),
                 hitInPopover: Boolean(hit?.closest('#cite-popover')),
                 activeIsPick: document.activeElement === pick,
               }};
             }})()""",
             session,
         )
-        assert cite_cover == {"role": "dialog", "fullyCovered": True, "hitInPopover": True, "activeIsPick": True}
+        assert cite_panel == {
+            "role": "region",
+            "inFold": True,
+            "popFocused": True,
+            "expanded": "true",
+            "overlap": False,
+            "hitIsPick": True,
+            "hitInPopover": False,
+            "activeIsPick": True,
+        }
         await press("Enter", "Enter", "\r", 13)
         await press(" ", "Space", " ", 32)
         await asyncio.sleep(0.12)
-        after_covered_pick = {
+        after_cite_pick = {
             "posts": len(act_posts),
             "popStillOpen": await devtools.evaluate(
                 "Boolean(document.querySelector('#cite-popover:not([hidden])'))", session
             ),
-            "feedback": await feedback_state(),
         }
 
         await press("Escape", "Escape", "", 27)
         await _cdp_poll(
             devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "cite-pop-closed"
         )
-        exposed_pick = await devtools.evaluate(
+        after_cite_esc = await devtools.evaluate(
             f"""(() => {{
+              const cite = {cite_expr};
+              return {{
+                activeIsCite: cite.getRootNode().activeElement === cite,
+                expanded: cite.getAttribute('aria-expanded'),
+              }};
+            }})()""",
+            session,
+        )
+        exposed_pick = await devtools.evaluate(
+            f"""(async () => {{
               const pick = document.querySelector({json.dumps(pick_sel)});
+              pick.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+              await {raf2};
+              pick.focus({{ preventScroll: true }});
+              await {raf2};
               const pr = pick.getBoundingClientRect();
               const hit = document.elementFromPoint(pr.left + pr.width / 2, pr.top + pr.height / 2);
               return {{ hitIsPick: Boolean(hit && pick.contains(hit)), activeIsPick: document.activeElement === pick }};
@@ -17931,8 +17961,9 @@ async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_expose
 
         return json.dumps(
             {
-                "citeCover": cite_cover,
-                "afterCoveredPick": after_covered_pick,
+                "citePanel": cite_panel,
+                "afterCitePick": after_cite_pick,
+                "afterCiteEsc": after_cite_esc,
                 "exposedPick": exposed_pick,
                 "afterExposedPick": after_exposed_pick,
                 "undoCover": undo_cover,
@@ -17962,10 +17993,18 @@ async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_expose
         daemon.log.db.close()
 
     got = json.loads(probe)
-    assert got["citeCover"] == {"role": "dialog", "fullyCovered": True, "hitInPopover": True, "activeIsPick": True}
-    assert got["afterCoveredPick"]["posts"] == 0 and got["afterCoveredPick"]["popStillOpen"] is True
-    assert got["afterCoveredPick"]["feedback"]["visible"] is True
-    assert "Esc" in got["afterCoveredPick"]["feedback"]["text"]
+    assert got["citePanel"] == {
+        "role": "region",
+        "inFold": True,
+        "popFocused": True,
+        "expanded": "true",
+        "overlap": False,
+        "hitIsPick": True,
+        "hitInPopover": False,
+        "activeIsPick": True,
+    }
+    assert got["afterCitePick"] == {"posts": 0, "popStillOpen": True}
+    assert got["afterCiteEsc"] == {"activeIsCite": True, "expanded": "false"}
     assert got["exposedPick"] == {"hitIsPick": True, "activeIsPick": True}
     assert got["afterExposedPick"] == {"posts": 1}
     assert got["undoCover"] == {"underHeader": True, "hitInHeader": True}
@@ -18394,8 +18433,8 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
         await click_sel(".preview-original > summary", "open-preview-original")
         await _cdp_poll(devtools, session, f"Boolean({cite_expr})", "preview-cite-ready")
 
-        # 7a. Full header + popover occlusion (zero gap) refuses Enter/Space with visible feedback
-        zero_cite_x, zero_cite_y = await devtools.evaluate(
+        # 7a. Inline supporting citation in preview blocks keyboard Pick until dismissed, then zero-gap overlay refuses
+        cite_x, cite_y = await devtools.evaluate(
             f"""(async () => {{
               const cite = {cite_expr};
               const docTop = cite.getBoundingClientRect().top + window.scrollY;
@@ -18406,24 +18445,80 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
             }})()""",
             session,
         )
-        await _cdp_click(devtools, session, float(zero_cite_x), float(zero_cite_y))
+        await _cdp_click(devtools, session, float(cite_x), float(cite_y))
         await _cdp_poll(
-            devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "zero-gap-pop"
+            devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "preview-cite-pop"
         )
+        preview_cite_panel = await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector({json.dumps(pick_sel)});
+              const pop = document.querySelector('#cite-popover');
+              const cite = {cite_expr};
+              const popFocused = document.activeElement === pop;
+              btn.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+              await {raf2};
+              btn.focus({{ preventScroll: true }});
+              await {raf2};
+              const br = btn.getBoundingClientRect(), cr = pop.getBoundingClientRect();
+              return {{
+                role: pop.getAttribute('role'),
+                inOriginal: Boolean(pop.closest('.preview-original-body')),
+                popFocused,
+                expanded: cite.getAttribute('aria-expanded'),
+                overlap: cr.left < br.right && cr.right > br.left && cr.top < br.bottom && cr.bottom > br.top,
+                activeIsChoice: document.activeElement === btn,
+              }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await press(" ", "Space", " ", 32)
+        await asyncio.sleep(0.12)
+        after_cite_open = {
+            "posts": len(act_posts),
+            "popStillOpen": await devtools.evaluate(
+                "Boolean(document.querySelector('#cite-popover:not([hidden])'))", session
+            ),
+        }
+        await press("Escape", "Escape", "", 27)
+        await _cdp_poll(
+            devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "preview-cite-closed"
+        )
+        after_cite_close = await devtools.evaluate(
+            f"""(() => {{
+              const cite = {cite_expr};
+              return {{
+                activeIsCite: cite.getRootNode().activeElement === cite,
+                expanded: cite.getAttribute('aria-expanded'),
+              }};
+            }})()""",
+            session,
+        )
+
         zero_gap_geom = await devtools.evaluate(
             f"""(async () => {{
               const btn = document.querySelector({json.dumps(pick_sel)});
-              const pop = document.querySelector('#cite-popover').getBoundingClientRect();
               const hr = document.querySelector('#ds-header').getBoundingClientRect();
+              document.querySelector('#test-bottom-overlay')?.remove();
+              const ov = document.createElement('div');
+              ov.id = 'test-bottom-overlay';
+              ov.style.cssText = (
+                `position:fixed;left:0;right:0;top:${{Math.max(0, Math.floor(hr.bottom) - 2)}}px;`
+                + 'bottom:0;z-index:40;background:#ffffff;'
+              );
+              document.body.appendChild(ov);
+              await {raf2};
+              const or = ov.getBoundingClientRect();
               const cur = btn.getBoundingClientRect();
-              window.scrollBy(0, cur.bottom - (pop.bottom - 6));
+              window.scrollBy(0, Math.max(cur.top + 12, cur.bottom - (or.bottom - 6)));
               await {raf2};
               btn.focus({{ preventScroll: true }});
               await {raf2};
               const r = btn.getBoundingClientRect();
+              const h2 = document.querySelector('#ds-header').getBoundingClientRect();
               return {{
-                popOverlapsHeader: pop.top <= hr.bottom,
-                choiceSpansBoth: r.top <= 0 && r.bottom <= pop.bottom,
+                overlayOverlapsHeader: or.top <= h2.bottom,
+                choiceSpansBoth: r.top <= 0 && r.bottom <= or.bottom,
                 activeIsChoice: document.activeElement === btn,
               }};
             }})()""",
@@ -18434,44 +18529,32 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
         await asyncio.sleep(0.12)
         after_zero_gap = {
             "posts": len(act_posts),
-            "popStillOpen": await devtools.evaluate(
-                "Boolean(document.querySelector('#cite-popover:not([hidden])'))", session
-            ),
             "feedback": await feedback_state(),
         }
-        await press("Escape", "Escape", "", 27)
-        await _cdp_poll(
-            devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "zero-gap-closed"
-        )
+        await devtools.evaluate("document.querySelector('#test-bottom-overlay')?.remove()", session)
 
-        # 7b. Narrow ~40px exposed strip between sticky header and pinned popover activates on trusted Enter
-        strip_cite_x, strip_cite_y = await devtools.evaluate(
-            f"""(async () => {{
-              const cite = {cite_expr};
-              const hr = document.querySelector('#ds-header').getBoundingClientRect();
-              const cur = cite.getBoundingClientRect();
-              window.scrollBy(0, cur.bottom - (hr.bottom + 32));
-              await {raf2};
-              const r = cite.getBoundingClientRect();
-              return [r.left + r.width / 2, r.top + r.height / 2];
-            }})()""",
-            session,
-        )
-        await _cdp_click(devtools, session, float(strip_cite_x), float(strip_cite_y))
-        await _cdp_poll(
-            devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "strip-pop"
-        )
+        # 7b. Narrow ~40px exposed strip between sticky header and bottom overlay activates on trusted Enter
         narrow_strip_geom = await devtools.evaluate(
             f"""(async () => {{
               const btn = document.querySelector({json.dumps(pick_sel)});
-              const pop = document.querySelector('#cite-popover').getBoundingClientRect();
               const hr = document.querySelector('#ds-header').getBoundingClientRect();
+              document.querySelector('#test-bottom-overlay')?.remove();
+              const ov = document.createElement('div');
+              ov.id = 'test-bottom-overlay';
+              ov.style.cssText = (
+                `position:fixed;left:0;right:0;top:${{Math.round(hr.bottom + 40)}}px;`
+                + 'bottom:0;z-index:40;background:#ffffff;'
+              );
+              document.body.appendChild(ov);
+              await {raf2};
+              const or = ov.getBoundingClientRect();
               const cur = btn.getBoundingClientRect();
-              window.scrollBy(0, cur.bottom - (pop.bottom - 6));
+              window.scrollBy(0, Math.max(cur.top + 12, cur.bottom - (or.bottom - 6)));
               await {raf2};
               btn.focus({{ preventScroll: true }});
               await {raf2};
               const r = btn.getBoundingClientRect();
+              const h2 = document.querySelector('#ds-header').getBoundingClientRect();
               const top = Math.max(0, r.top), bottom = Math.min(window.innerHeight, r.bottom);
               const h = bottom - top, cx = r.left + r.width / 2;
               const fixedYs = [top + h / 2, bottom - 1, top + 1, top + h * 0.25, top + h * 0.75];
@@ -18479,13 +18562,13 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
                 const hit = document.elementFromPoint(cx, y);
                 return Boolean(hit && btn.contains(hit));
               }});
-              const stripMidY = (hr.bottom + pop.top) / 2;
+              const stripMidY = (h2.bottom + or.top) / 2;
               const stripHit = document.elementFromPoint(cx, stripMidY);
               return {{
-                stripHeight: Math.round(pop.top - hr.bottom),
+                stripHeight: Math.round(or.top - h2.bottom),
                 choiceTop: Math.round(r.top),
                 choiceBottom: Math.round(r.bottom),
-                popBottom: Math.round(pop.bottom),
+                overlayBottom: Math.round(or.bottom),
                 fixedGridHitsChoice,
                 stripMidHitsChoice: Boolean(stripHit && btn.contains(stripHit)),
                 activeIsChoice: document.activeElement === btn,
@@ -18497,11 +18580,8 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
         await _cdp_poll(
             devtools, session, f"Boolean(document.querySelector({json.dumps(undo_sel)}))", "narrow-strip-saved"
         )
+        await devtools.evaluate("document.querySelector('#test-bottom-overlay')?.remove()", session)
         posts_after_narrow_strip = len(act_posts)
-        await press("Escape", "Escape", "", 27)
-        await _cdp_poll(
-            devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "strip-pop-closed"
-        )
 
         # 7c. Painted feedback covers Undo: Enter reveals then activates; covered click uncovers, 2nd activates
         async def cover_undo_with_feedback() -> dict[str, Any]:
@@ -18773,6 +18853,9 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
                 "postsAfterSecondSpace": posts_after_second_space,
                 "partialMerge": partial_merge,
                 "postsAfterPartialMerge": posts_after_partial_merge,
+                "previewCitePanel": preview_cite_panel,
+                "afterCiteOpen": after_cite_open,
+                "afterCiteClose": after_cite_close,
                 "zeroGapGeom": zero_gap_geom,
                 "afterZeroGap": after_zero_gap,
                 "narrowStripGeom": narrow_strip_geom,
@@ -18840,12 +18923,22 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
     assert got["undoAfterFirstSpace"]["feedback"]["visible"] is True
     assert got["postsAfterSecondSpace"] == 4
     assert got["postsAfterPartialMerge"] == 5
-    assert got["zeroGapGeom"] == {"popOverlapsHeader": True, "choiceSpansBoth": True, "activeIsChoice": True}
-    assert got["afterZeroGap"]["posts"] == 5 and got["afterZeroGap"]["popStillOpen"] is True
+    assert got["previewCitePanel"] == {
+        "role": "region",
+        "inOriginal": True,
+        "popFocused": True,
+        "expanded": "true",
+        "overlap": False,
+        "activeIsChoice": True,
+    }
+    assert got["afterCiteOpen"] == {"posts": 5, "popStillOpen": True}
+    assert got["afterCiteClose"] == {"activeIsCite": True, "expanded": "false"}
+    assert got["zeroGapGeom"] == {"overlayOverlapsHeader": True, "choiceSpansBoth": True, "activeIsChoice": True}
+    assert got["afterZeroGap"]["posts"] == 5
     assert got["afterZeroGap"]["feedback"]["visible"] is True
     assert 24 <= got["narrowStripGeom"]["stripHeight"] <= 56, got["narrowStripGeom"]
     assert got["narrowStripGeom"]["choiceTop"] <= 0
-    assert got["narrowStripGeom"]["choiceBottom"] <= got["narrowStripGeom"]["popBottom"]
+    assert got["narrowStripGeom"]["choiceBottom"] <= got["narrowStripGeom"]["overlayBottom"]
     assert got["narrowStripGeom"]["fixedGridHitsChoice"] is False
     assert got["narrowStripGeom"]["stripMidHitsChoice"] is True
     assert got["narrowStripGeom"]["activeIsChoice"] is True
@@ -19002,6 +19095,13 @@ async def test_drive_shell_keyboard_pins_citation_covered_by_own_preview(
                 }
                 await devtools.call("Input.dispatchKeyEvent", ev, session)
 
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        deep_hit_js = (
+            "(el) => { const r = el.getBoundingClientRect(); const x = r.left + r.width / 2, y = r.top + r.height / 2;"
+            " let h = document.elementFromPoint(x, y);"
+            " while (h && !el.contains(h) && h.shadowRoot) { const n = h.shadowRoot.elementFromPoint(x, y);"
+            " if (!n || n === h) break; h = n; } return Boolean(h && el.contains(h)); }"
+        )
         sum_sel = f'[data-key="detail-{dec_id}"] > summary'
         cite_expr = (
             "document.querySelector('#ds-cc-page')?.shadowRoot"
@@ -19013,30 +19113,50 @@ async def test_drive_shell_keyboard_pins_citation_covered_by_own_preview(
         await _cdp_poll(devtools, session, f"Boolean({cite_expr})", "page-cite")
         await devtools.evaluate(f"document.querySelector({json.dumps(sum_sel)}).focus()", session)
         await press("Tab", "Tab", "", 9)
-        await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "page-pop")
+        await _cdp_poll(devtools, session, f"({cite_expr})?.getRootNode()?.activeElement === ({cite_expr})", "page-tab")
         after_tab = await devtools.evaluate(
-            f"""(() => {{
+            f"""(async () => {{
+              await {raf2};
               const cite = {cite_expr};
               const pop = document.querySelector('#cite-popover');
-              const lr = cite.getBoundingClientRect(), cr = pop.getBoundingClientRect();
-              const hit = document.elementFromPoint(lr.left + lr.width / 2, lr.top + lr.height / 2);
               return {{
                 activeIsCite: cite.getRootNode().activeElement === cite,
-                fullyCovered:
-                  cr.left <= lr.left + 1 && cr.right >= lr.right - 1
-                  && cr.top <= lr.top && cr.bottom >= lr.bottom,
-                hitInPopover: Boolean(hit?.closest('#cite-popover')),
+                popHidden: Boolean(!pop || pop.hidden),
+                expanded: cite.getAttribute('aria-expanded'),
+                hitIsCite: ({deep_hit_js})(cite),
               }};
             }})()""",
             session,
         )
         await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "page-pop")
+        after_enter = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              const cite = {cite_expr};
+              const pop = document.querySelector('#cite-popover');
+              const lr = cite.getBoundingClientRect(), cr = pop.getBoundingClientRect();
+              const hb = Math.ceil(document.querySelector('#ds-header')?.getBoundingClientRect().bottom ?? 0);
+              return {{
+                role: pop.getAttribute('role'),
+                inFold: Boolean(pop.closest('.ds-detail-body')),
+                popFocused: document.activeElement === pop,
+                expanded: cite.getAttribute('aria-expanded'),
+                overlap: cr.left < lr.right && cr.right > lr.left && cr.top < lr.bottom && cr.bottom > lr.top,
+                panelInView: cr.top >= hb && cr.bottom <= window.innerHeight,
+                hasWords: (pop.textContent ?? '').includes('Record every scheduled retention exception'),
+              }};
+            }})()""",
+            session,
+        )
         await press("Tab", "Tab", "", 9, modifiers=8)
         await asyncio.sleep(0.28)
         after_shift_tab = await devtools.evaluate(
             f"""(() => {{
               const cite = {cite_expr};
+              const sum = document.querySelector({json.dumps(sum_sel)});
               return {{
+                focusedSummary: document.activeElement === sum,
                 leftCite: cite.getRootNode().activeElement !== cite,
                 popOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
               }};
@@ -19045,7 +19165,52 @@ async def test_drive_shell_keyboard_pins_citation_covered_by_own_preview(
         )
         await press("Escape", "Escape", "", 27)
         await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "page-close")
-        return json.dumps({"afterTab": after_tab, "afterShiftTab": after_shift_tab}), b""
+        after_esc = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              const cite = {cite_expr};
+              return {{
+                activeIsCite: cite.getRootNode().activeElement === cite,
+                expanded: cite.getAttribute('aria-expanded'),
+                hitIsCite: ({deep_hit_js})(cite),
+              }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(
+            devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "page-reopen"
+        )
+        close_reached = False
+        for _ in range(3):
+            await press("Tab", "Tab", "", 9)
+            if await devtools.evaluate("Boolean(document.activeElement?.matches?.('[data-close-cite]'))", session):
+                close_reached = True
+                break
+        await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "page-hide-btn")
+        after_hide_btn = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              const cite = {cite_expr};
+              return {{
+                closeReached: {json.dumps(close_reached)},
+                activeIsCite: cite.getRootNode().activeElement === cite,
+                expanded: cite.getAttribute('aria-expanded'),
+                hitIsCite: ({deep_hit_js})(cite),
+              }};
+            }})()""",
+            session,
+        )
+        return json.dumps(
+            {
+                "afterTab": after_tab,
+                "afterEnter": after_enter,
+                "afterShiftTab": after_shift_tab,
+                "afterEsc": after_esc,
+                "afterHideBtn": after_hide_btn,
+            }
+        ), b""
 
     monkeypatch.setattr(picture, "drive", drive_citation)
     try:
@@ -19065,8 +19230,19 @@ async def test_drive_shell_keyboard_pins_citation_covered_by_own_preview(
         daemon.log.db.close()
 
     got = json.loads(probe)
-    assert got["afterTab"] == {"activeIsCite": True, "fullyCovered": True, "hitInPopover": True}
-    assert got["afterShiftTab"] == {"leftCite": True, "popOpen": True}
+    assert got["afterTab"] == {"activeIsCite": True, "popHidden": True, "expanded": "false", "hitIsCite": True}
+    assert got["afterEnter"] == {
+        "role": "region",
+        "inFold": True,
+        "popFocused": True,
+        "expanded": "true",
+        "overlap": False,
+        "panelInView": True,
+        "hasWords": True,
+    }
+    assert got["afterShiftTab"] == {"focusedSummary": True, "leftCite": True, "popOpen": True}
+    assert got["afterEsc"] == {"activeIsCite": True, "expanded": "false", "hitIsCite": True}
+    assert got["afterHideBtn"] == {"closeReached": True, "activeIsCite": True, "expanded": "false", "hitIsCite": True}
     assert act_posts == []
     assert daemon.state[dec_id].open is True
 
@@ -24912,3 +25088,1303 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
     assert result["afterActReturn"]["fetches"]["actCompleted"] == 1
     assert result["afterActReturn"]["metricsLen"] == result["metricsInitial"]
     assert result["answer"] == "Choice 1"
+
+
+@pytest.mark.anyio
+async def test_drive_shell_supporting_citations_deep_identity_switching_and_escape_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = time.time()
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/beacon", {"text": "Harbor beacon roster"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-beacon", "channel": None})
+    daemon.submit("task", d1, {"brief": "Harbor beacon checks", "needs": {"node": "work"}})
+    daemon.submit("owner.said", "web/dock", {"text": "North dock schedule"})
+    d2 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d2, {"question": "route", "lane": "lane-dock", "channel": None})
+    daemon.submit("task", d2, {"brief": "North dock checks", "needs": {"node": "work"}})
+
+    long_words = " ".join(
+        f"Beacon check {i}: verify lamp oil reserve before dusk watch." for i in range(1, 17)
+    )
+    daemon.finish(
+        daemon.state.put(
+            Ruling(id="ruling-beacon-a", wait=None, words=long_words, scope="lamp-reserve", at=1_700_000_100.0),
+            Ruling(
+                id="ruling-beacon-b",
+                wait=None,
+                words="Tide gauge rule: pause dredging during spring surge.",
+                scope="tide-gauge",
+                at=1_700_000_110.0,
+            ),
+            Ruling(
+                id="ruling-beacon-lead",
+                wait=None,
+                words="North charter: keep harbor channel markers lit overnight.",
+                scope="channel-charter",
+                at=1_700_000_120.0,
+            ),
+        )
+    )
+
+    fold_filler = [
+        {"kind": "text", "text": f"Harbor inspection note {i}: check dock cleats and mooring rings."}
+        for i in range(1, 52)
+    ]
+    page_filler = [
+        {"kind": "text", "text": f"Authored tide log {i}: inspect outer buoy battery voltage."}
+        for i in range(1, 52)
+    ]
+    orig_filler = [
+        {"kind": "text", "text": f"Original mooring record {i}: measure chain tension at low tide."}
+        for i in range(1, 52)
+    ]
+
+    viewports = (("phone390", 390, 844, True), ("desktop1280", 1280, 800, False))
+    vp_cases: list[tuple[str, int, int, bool, str, str, str]] = []
+    for idx, (vp_name, width, height, touch) in enumerate(viewports, start=1):
+        daemon.submit(
+            "decide",
+            d1,
+            {
+                "doc": {
+                    "title": f"Keep hourly beacon watch {idx}?",
+                    "blocks": [
+                        {"kind": "text", "text": "Follow {ruling-beacon-lead|North charter} before changing watch."},
+                        *fold_filler,
+                        {"kind": "text", "text": "First deep policy ref: {ruling-beacon-a|Lamp reserve}."},
+                        {"kind": "text", "text": "Second deep policy ref: {ruling-beacon-a|Lamp reserve}."},
+                        {
+                            "kind": "options",
+                            "options": [
+                                {"label": "Keep hourly"},
+                                {"label": "Switch solar"},
+                                {"label": "Dual lamp"},
+                                {"label": "Trim winter"},
+                                {"label": "Manual watch"},
+                            ],
+                        },
+                    ],
+                }
+            },
+        )
+        dec_fold = f"dec-{daemon.state.seq}"
+
+        daemon.submit(
+            "decide",
+            d1,
+            {
+                "doc": {
+                    "title": f"Approve buoy calibration {idx}?",
+                    "blocks": [
+                        {"kind": "text", "text": "Review buoy calibration before signing off."},
+                        {"kind": "text", "text": "Shared beacon calibration note."},
+                        {"kind": "text", "text": "Distinct card calibration appendix."},
+                        {"kind": "options", "options": [{"label": "Approve plan"}, {"label": "Hold plan"}]},
+                    ],
+                }
+            },
+        )
+        dec_page = f"dec-{daemon.state.seq}"
+        daemon.submit(
+            "page",
+            dec_page,
+            {
+                "page": f"page-{dec_page}",
+                "title": f"Approve buoy calibration {idx}?",
+                "blocks": [
+                    *page_filler,
+                    {"kind": "text", "text": "Shared beacon calibration note."},
+                    {
+                        "kind": "text",
+                        "text": (
+                            "Shadow refs: {ruling-beacon-a|Lamp alpha}, "
+                            "{ruling-beacon-b|Tide beta}, and {ruling-beacon-a|Lamp alpha}."
+                        ),
+                    },
+                ],
+            },
+        )
+
+        daemon.submit(
+            "decide",
+            d1,
+            {
+                "doc": {
+                    "title": f"Deploy outer marker buoy {idx}?",
+                    "blocks": [
+                        {"kind": "text", "text": "Review mooring history before deploying."},
+                        *orig_filler,
+                        {"kind": "text", "text": "Original deep ref: {ruling-beacon-a|Lamp reserve}."},
+                        {"kind": "options", "options": [{"label": "Deploy buoy"}, {"label": "Keep anchor"}]},
+                    ],
+                }
+            },
+        )
+        dec_orig = f"dec-{daemon.state.seq}"
+        vp_cases.append((vp_name, width, height, touch, dec_fold, dec_page, dec_orig))
+
+    channel = web.Web(daemon)
+    orig_served, orig_act = web.served, channel.act
+    acts: list[tuple[str, str]] = []
+    applet_html = b"<!doctype html><html><body><p>Sandboxed beacon preview</p></body></html>"
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/applet.html":
+            return 200, picture.response(200, applet_html, "text/html")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        acts.append((str(body.get("action", "")), str(body.get("value", ""))))
+        res = await orig_act(body, allowed)
+        channel.flush()
+        return res
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    monkeypatch.setattr(web, "COALESCE", 0.02)
+
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    results: dict[str, dict[str, Any]] = {}
+
+    async def drive(devtools: picture.DevTools, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+
+        async def press(
+            key: str, code: str, vk: int, text: str | None = None, modifiers: int = 0
+        ) -> None:
+            payload: dict[str, Any] = {
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": vk,
+                "nativeVirtualKeyCode": vk,
+            }
+            if text is not None:
+                payload["text"] = text
+            if modifiers:
+                payload["modifiers"] = modifiers
+            for kind in ("keyDown", "keyUp"):
+                await devtools.call("Input.dispatchKeyEvent", payload | {"type": kind}, session)
+            await devtools.evaluate(raf2, session)
+
+        async def tap_finder(finder: str, label: str, touch: bool) -> None:
+            expr = f"""(async () => {{
+              const deepAt = (x, y) => {{
+                let hit = document.elementFromPoint(x, y);
+                while (hit?.shadowRoot) {{
+                  const inner = hit.shadowRoot.elementFromPoint(x, y);
+                  if (!inner || inner === hit) break;
+                  hit = inner;
+                }}
+                return hit;
+              }};
+              const el = ({finder});
+              if (!el) return null;
+              const hb = Math.ceil(document.querySelector('#ds-header')?.getBoundingClientRect().bottom ?? 0);
+              const r0 = el.getClientRects()[0] ?? el.getBoundingClientRect();
+              if (!r0 || r0.width <= 0 || r0.height <= 0) return null;
+              const topMin = el.closest('.ds-header') ? 0 : hb + 8;
+              const botMax = el.closest('.ds-pick-bar') ? window.innerHeight : window.innerHeight - 12;
+              if (r0.top < topMin || r0.bottom > botMax || r0.left < 0 || r0.right > window.innerWidth) {{
+                el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                await {raf2};
+                const r1 = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                if (!el.closest('.ds-header') && r1.top < hb + 8) {{
+                  window.scrollBy(0, r1.top - (hb + 12));
+                  await {raf2};
+                }}
+              }}
+              const r = el.getClientRects()[0] ?? el.getBoundingClientRect();
+              if (!r || r.width <= 0 || r.height <= 0) return null;
+              const x = r.left + r.width / 2, y = r.top + r.height / 2;
+              const hit = deepAt(x, y);
+              if (!hit || !el.contains(hit)) return null;
+              return [x, y];
+            }})()"""
+            x, y = await _cdp_poll(devtools, session, expr, f"hit:{label}")
+            if touch:
+                await _cdp_touch(devtools, session, float(x), float(y))
+            else:
+                await _cdp_click(devtools, session, float(x), float(y))
+            await devtools.evaluate(raf2, session)
+
+        panel_snap_js = """(() => {
+          const pop = document.querySelector('#cite-popover');
+          const hb = Math.ceil(document.querySelector('#ds-header')?.getBoundingClientRect().bottom ?? 0);
+          const pr = pop ? pop.getBoundingClientRect() : null;
+          return {
+            hidden: pop ? pop.hidden : true,
+            position: pop ? getComputedStyle(pop).position : null,
+            hasEnd: Boolean(pop && (pop.textContent ?? '').includes('Beacon check 16:')),
+            width: pr ? Math.round(pr.width) : 0,
+            height: pr ? Math.round(pr.height) : 0,
+            top: pr ? Math.round(pr.top) : 0,
+            bottom: pr ? Math.round(pr.bottom) : 0,
+            right: pr ? Math.round(pr.right) : 0,
+            headerBottom: hb,
+            innerWidth: window.innerWidth,
+            innerHeight: window.innerHeight,
+            scrollWidth: document.documentElement.scrollWidth,
+            inOriginal: Boolean(pop?.closest('.preview-original-body')),
+            inFold: Boolean(pop?.closest('.ds-detail-body')),
+          };
+        })()"""
+
+        async def open_page(target_url: str) -> None:
+            blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+            await devtools.loaded(blank["loaderId"])
+            loaded = await devtools.call("Page.navigate", {"url": target_url}, session)
+            await devtools.loaded(loaded["loaderId"])
+            await devtools.evaluate("window.__ccuReady()", session)
+
+        for idx, (vp_name, width, height, touch, dec_fold, dec_page, dec_orig) in enumerate(vp_cases, start=1):
+            acts_start = len(acts)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": touch}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": touch}, session)
+
+            # 1. Deep evidence fold: duplicate keys, reveal, return on Escape, covered key guard,
+            #    lead/supporting switching, Escape priority, visible Pick + global u suppression.
+            fold_url = f"{base}?shell=drive&clearCache=1#/queue/{quote(dec_fold, safe='')}?drive={d1}"
+            await open_page(fold_url)
+            await tap_finder("document.querySelector('.ds-detail-fold > summary')", f"{vp_name}-fold-open", touch)
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id=\"ruling-beacon-a\"]').length === 2",
+                f"{vp_name}-fold-refs",
+            )
+            fold_keys = await devtools.evaluate(
+                """[...document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id="ruling-beacon-a"]')]
+                  .map((b) => ({ key: b.getAttribute('data-key'), ref: b.dataset.citeRef }))""",
+                session,
+            )
+            occ2_finder = "document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id=\"ruling-beacon-a\"]')[1]"
+            occ1_finder = "document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id=\"ruling-beacon-a\"]')[0]"
+            await tap_finder(occ2_finder, f"{vp_name}-fold-occ2", touch)
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('#cite-popover:not([hidden])')?.textContent?.includes('Beacon check 16:'))",
+                f"{vp_name}-fold-cite-open",
+            )
+            fold_open = await devtools.evaluate(
+                f"""(() => ({{
+                  panel: {panel_snap_js},
+                  expanded: [...document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id="ruling-beacon-a"]')].map((b) => b.getAttribute('aria-expanded')),
+                }}))()""",
+                session,
+            )
+
+            await press("Escape", "Escape", 27)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === true", f"{vp_name}-fold-esc")
+            fold_return = await devtools.evaluate(
+                """(() => {
+                  const occ2 = document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id="ruling-beacon-a"]')[1];
+                  const r = occ2.getBoundingClientRect();
+                  const hb = Math.ceil(document.querySelector('#ds-header')?.getBoundingClientRect().bottom ?? 0);
+                  return {
+                    focusedOcc2: document.activeElement === occ2,
+                    inView: r.top >= hb && r.bottom <= window.innerHeight,
+                  };
+                })()""",
+                session,
+            )
+
+            # Re-open deep occurrence 2 via trusted Enter key, then try Enter + Space on offscreen, header-covered,
+            # and exposed Pick plus j/k while supporting source is open; verify reference and Hide keys still work.
+            await press("Enter", "Enter", 13, "\r")
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-fold-key-open")
+            await devtools.evaluate(
+                """(() => {
+                  const occ2 = document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id="ruling-beacon-a"]')[1];
+                  occ2.scrollIntoView({ block: 'center' });
+                  document.querySelector('.ds-pick-btn[data-answer]')?.focus({ preventScroll: true });
+                })()""",
+                session,
+            )
+            await devtools.evaluate(raf2, session)
+            await press("Enter", "Enter", 13, "\r")
+            await press(" ", "Space", 32, " ")
+            await devtools.evaluate(
+                """(() => {
+                  const pick = document.querySelector('.ds-pick-btn[data-answer]');
+                  const hb = document.querySelector('#ds-header')?.getBoundingClientRect().bottom ?? 0;
+                  if (pick && hb > 0) {
+                    const r = pick.getBoundingClientRect();
+                    window.scrollBy(0, r.bottom - hb + 2);
+                    pick.focus({ preventScroll: true });
+                  }
+                })()""",
+                session,
+            )
+            await devtools.evaluate(raf2, session)
+            await press("Enter", "Enter", 13, "\r")
+            await press(" ", "Space", 32, " ")
+            exposed_pick_ready = await devtools.evaluate(
+                f"""(async () => {{
+                  const pick = document.querySelector('.ds-pick-btn[data-answer="{dec_fold}"]');
+                  pick.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  const r = pick.getBoundingClientRect();
+                  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                  pick.focus({{ preventScroll: true }});
+                  return Boolean(hit && pick.contains(hit) && document.activeElement === pick);
+                }})()""",
+                session,
+            )
+            await press("Enter", "Enter", 13, "\r")
+            await press(" ", "Space", 32, " ")
+            await devtools.evaluate("document.querySelector('#cite-popover')?.focus({ preventScroll: true }); true", session)
+            await press("j", "KeyJ", 74, "j")
+            await press("k", "KeyK", 75, "k")
+            source_open_key_guard = await devtools.evaluate(
+                f"""({{
+                  supportHidden: document.querySelector('#cite-popover')?.hidden === true,
+                  sameDecision: location.hash.includes({json.dumps(dec_fold)}),
+                }})""",
+                session,
+            )
+            acts_after_covered = list(acts[acts_start:])
+
+            await devtools.evaluate(
+                f"""(async () => {{
+                  const occ1 = document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id="ruling-beacon-a"]')[0];
+                  occ1.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  occ1.focus({{ preventScroll: true }});
+                }})()""",
+                session,
+            )
+            await press("Enter", "Enter", 13, "\r")
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id=\"ruling-beacon-a\"]')[0]?.getAttribute('aria-expanded') === 'true'",
+                f"{vp_name}-key-switch-ref",
+            )
+            await devtools.evaluate(
+                f"""(async () => {{
+                  const closeBtn = document.querySelector('[data-close-cite]');
+                  closeBtn.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  closeBtn.focus({{ preventScroll: true }});
+                }})()""",
+                session,
+            )
+            await press("Enter", "Enter", 13, "\r")
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === true", f"{vp_name}-key-hide")
+            key_hide_return = await devtools.evaluate(
+                """(() => {
+                  const occ1 = document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id="ruling-beacon-a"]')[0];
+                  return {
+                    supportHidden: document.querySelector('#cite-popover')?.hidden === true,
+                    focusedOcc1: document.activeElement === occ1,
+                  };
+                })()""",
+                session,
+            )
+
+            # Outside pointer click dismisses supporting source.
+            await tap_finder(occ2_finder, f"{vp_name}-reopen-occ2-outside", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-occ2-outside-open")
+            await tap_finder("document.querySelector('.ds-question')", f"{vp_name}-outside-click", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === true", f"{vp_name}-outside-dismiss")
+            await tap_finder(occ2_finder, f"{vp_name}-reopen-occ2-switch", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-occ2-switch-open")
+
+            # Mutually exclusive switching: supporting -> lead -> supporting without restoring previous focus.
+            await tap_finder("document.querySelector('[data-lead-cite=\"ruling-beacon-lead\"]')", f"{vp_name}-switch-lead", touch)
+            await _cdp_poll(devtools, session, "Boolean(document.querySelector('.ds-lead-cite'))", f"{vp_name}-lead-open")
+            switch_to_lead = await devtools.evaluate(
+                """(() => {
+                  const occ2 = document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id="ruling-beacon-a"]')[1];
+                  return {
+                    leadOpen: Boolean(document.querySelector('.ds-lead-cite')),
+                    supportHidden: document.querySelector('#cite-popover')?.hidden === true,
+                    focusedOldOcc2: document.activeElement === occ2,
+                  };
+                })()""",
+                session,
+            )
+            lead_pick_ready = await devtools.evaluate(
+                f"""(async () => {{
+                  const pick = document.querySelector('.ds-pick-btn[data-answer="{dec_fold}"]');
+                  pick.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  const r = pick.getBoundingClientRect();
+                  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                  pick.focus({{ preventScroll: true }});
+                  return Boolean(hit && pick.contains(hit) && document.activeElement === pick);
+                }})()""",
+                session,
+            )
+            await press("Enter", "Enter", 13, "\r")
+            await press("j", "KeyJ", 74, "j")
+            same_after_lead_j = await devtools.evaluate(
+                f"location.hash.includes({json.dumps(dec_fold)})", session
+            )
+            await press("k", "KeyK", 75, "k")
+            await devtools.evaluate(raf2, session)
+            lead_open_key_guard = await devtools.evaluate(
+                f"""({{
+                  leadOpen: Boolean(document.querySelector('.ds-lead-cite')),
+                  sameAfterJ: {json.dumps(same_after_lead_j)},
+                  sameAfterK: location.hash.includes({json.dumps(dec_fold)}),
+                }})""",
+                session,
+            )
+            acts_during_lead_cite = list(acts[acts_start:])
+            await tap_finder(occ1_finder, f"{vp_name}-switch-support", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-support-open")
+            switch_to_support = await devtools.evaluate(
+                """(() => {
+                  const leadBtn = document.querySelector('[data-lead-cite="ruling-beacon-lead"]');
+                  return {
+                    leadOpen: Boolean(document.querySelector('.ds-lead-cite')),
+                    supportHidden: document.querySelector('#cite-popover')?.hidden === true,
+                    focusedOldLead: document.activeElement === leadBtn,
+                  };
+                })()""",
+                session,
+            )
+
+            # Outside pointer click on input dismisses source without stealing focus; then verify Escape priority.
+            await tap_finder("document.querySelector('.ds-option-filter')", f"{vp_name}-focus-filter", touch)
+            input_dismiss = await devtools.evaluate(
+                """({
+                  supportHidden: document.querySelector('#cite-popover')?.hidden === true,
+                  focusedFilter: document.activeElement === document.querySelector('.ds-option-filter'),
+                })""",
+                session,
+            )
+            await devtools.call("Input.insertText", {"text": "solar"}, session)
+            await devtools.evaluate(raf2, session)
+            await tap_finder(occ1_finder, f"{vp_name}-esc-reopen-occ1", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-esc-occ1-open")
+            await devtools.evaluate("document.querySelector('#cite-popover')?.focus({ preventScroll: true }); true", session)
+            await press("?", "Slash", 191, "?")
+            await _cdp_poll(devtools, session, "Boolean(document.querySelector('#keys-dialog[open]'))", f"{vp_name}-keys-open")
+            await press("Escape", "Escape", 27)
+            esc_after_modal = await devtools.evaluate(
+                """({
+                  modal: Boolean(document.querySelector('#keys-dialog[open]')),
+                  supportHidden: document.querySelector('#cite-popover')?.hidden === true,
+                  filter: document.querySelector('.ds-option-filter')?.value ?? '',
+                })""",
+                session,
+            )
+            await press("s", "KeyS", 83, "s")
+            await _cdp_poll(devtools, session, "Boolean(document.querySelector('.ds-switcher')?.open)", f"{vp_name}-switcher-opened")
+            await press("Escape", "Escape", 27)
+            esc_after_switcher = await devtools.evaluate(
+                """({
+                  switcher: Boolean(document.querySelector('.ds-switcher')?.open),
+                  supportHidden: document.querySelector('#cite-popover')?.hidden === true,
+                  filter: document.querySelector('.ds-option-filter')?.value ?? '',
+                })""",
+                session,
+            )
+            esc_before_y = await devtools.evaluate(
+                """(() => {
+                  const inp = document.querySelector('.ds-option-filter');
+                  inp?.focus({ preventScroll: true });
+                  return Math.round(window.scrollY);
+                })()""",
+                session,
+            )
+            await press("Escape", "Escape", 27)
+            esc_after_cite = await devtools.evaluate(
+                f"""(() => {{
+                  const inp = document.querySelector('.ds-option-filter');
+                  return {{
+                    supportHidden: document.querySelector('#cite-popover')?.hidden === true,
+                    filter: inp?.value ?? '',
+                    filterFocused: document.activeElement === inp,
+                    scrollDelta: Math.abs(Math.round(window.scrollY) - {esc_before_y}),
+                    optRows: document.querySelectorAll('.ds-opt-row').length,
+                  }};
+                }})()""",
+                session,
+            )
+            await press("Escape", "Escape", 27)
+            esc_after_filter = await devtools.evaluate(
+                """(() => {
+                  const inp = document.querySelector('.ds-option-filter');
+                  return {
+                    filter: inp?.value ?? '',
+                    filterFocused: document.activeElement === inp,
+                    optRows: document.querySelectorAll('.ds-opt-row').length,
+                  };
+                })()""",
+                session,
+            )
+
+            # Deliberate visible pointer Pick dismisses supporting source first and saves once;
+            # reopening source blocks keyboard Undo (Enter/Space/u) until closed.
+            await tap_finder(occ1_finder, f"{vp_name}-reopen-occ1", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-occ1-open")
+            pick_clear = await devtools.evaluate(
+                f"""(async () => {{
+                  const pick = document.querySelector('.ds-pick-btn[data-answer="{dec_fold}"]');
+                  pick.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  const pop = document.querySelector('#cite-popover');
+                  const pr = pop.getBoundingClientRect();
+                  const kr = pick.getBoundingClientRect();
+                  const overlap = pr.left < kr.right && pr.right > kr.left && pr.top < kr.bottom && pr.bottom > kr.top;
+                  const hit = document.elementFromPoint(kr.left + kr.width / 2, kr.top + kr.height / 2);
+                  return {{ overlap, pickHit: Boolean(hit && pick.contains(hit)) }};
+                }})()""",
+                session,
+            )
+            await tap_finder(f"document.querySelector('.ds-pick-btn[data-answer=\"{dec_fold}\"]')", f"{vp_name}-pick", touch)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"Boolean(document.querySelector('[data-undo=\"{dec_fold}\"]:not([disabled])'))",
+                f"{vp_name}-undo-visible",
+            )
+            pick_dismissed_source = await devtools.evaluate(
+                "document.querySelector('#cite-popover')?.hidden === true", session
+            )
+            await tap_finder(occ1_finder, f"{vp_name}-reopen-occ1-undo", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-occ1-undo-open")
+            await devtools.evaluate(
+                f"""(async () => {{
+                  const undo = document.querySelector('[data-undo="{dec_fold}"]');
+                  undo.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  undo.focus({{ preventScroll: true }});
+                }})()""",
+                session,
+            )
+            await press("Enter", "Enter", 13, "\r")
+            await press(" ", "Space", 32, " ")
+            await press("u", "KeyU", 85, "u")
+            u_during_cite_acts = list(acts[acts_start:])
+            await tap_finder("document.querySelector('[data-close-cite]')", f"{vp_name}-close-btn", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === true", f"{vp_name}-closed-btn")
+            # Now scrolled back down to deep occ1 so [data-undo] is offscreen -> u must stay blocked.
+            await press("u", "KeyU", 85, "u")
+            u_offscreen_acts = list(acts[acts_start:])
+            await devtools.evaluate(
+                f"document.querySelector('[data-undo=\"{dec_fold}\"]').scrollIntoView({{ block: 'center' }}); document.body.focus(); true",
+                session,
+            )
+            await devtools.evaluate(raf2, session)
+            await press("u", "KeyU", 85, "u")
+            await _cdp_poll(
+                devtools,
+                session,
+                f"Boolean(document.querySelector('.ds-pick-btn[data-answer=\"{dec_fold}\"]:not([disabled])'))",
+                f"{vp_name}-u-undone",
+            )
+            u_after_close_acts = list(acts[acts_start:])
+            await press("j", "KeyJ", 74, "j")
+            j_after_close = await _cdp_poll(
+                devtools,
+                session,
+                f"location.hash.startsWith('#/queue/dec-') && !location.hash.includes({json.dumps(dec_fold)})",
+                f"{vp_name}-j-after-close",
+            )
+
+            await open_page(fold_url)
+            await tap_finder(
+                f"document.querySelector('[data-toggle-ask=\"{dec_fold}\"]')",
+                f"{vp_name}-ask-open",
+                touch,
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.activeElement?.id === 'ds-ask-input'",
+                f"{vp_name}-ask-focused",
+            )
+            await devtools.call("Input.insertText", {"text": "Confirm watch handoff?"}, session)
+            await devtools.evaluate(raf2, session)
+            await tap_finder(
+                "document.querySelector('[data-lead-cite=\"ruling-beacon-lead\"]')",
+                f"{vp_name}-lead-ask-open",
+                touch,
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('.ds-lead-cite'))",
+                f"{vp_name}-lead-ask-visible",
+            )
+            lead_ask_ready = await devtools.evaluate(
+                f"""(async () => {{
+                  const box = document.querySelector('#ds-ask-input');
+                  box.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  box.focus({{ preventScroll: true }});
+                  return Boolean(
+                    document.querySelector('.ds-lead-cite')
+                    && document.activeElement === box
+                    && box.value === 'Confirm watch handoff?'
+                  );
+                }})()""",
+                session,
+            )
+            ask_acts_start = len(acts)
+            await press("Enter", "Enter", 13, modifiers=4)
+            lead_ask_blocked = await devtools.evaluate(
+                """({
+                  leadOpen: Boolean(document.querySelector('.ds-lead-cite')),
+                  draft: document.querySelector('#ds-ask-input')?.value ?? '',
+                })""",
+                session,
+            )
+            acts_during_lead_ask = list(acts[ask_acts_start:])
+            await tap_finder(
+                "document.querySelector('[data-close-lead-cite]')",
+                f"{vp_name}-lead-ask-close",
+                touch,
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                "!document.querySelector('.ds-lead-cite')",
+                f"{vp_name}-lead-ask-closed",
+            )
+            await devtools.evaluate(
+                f"""(async () => {{
+                  const box = document.querySelector('#ds-ask-input');
+                  box.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  box.focus({{ preventScroll: true }});
+                }})()""",
+                session,
+            )
+            await press("Enter", "Enter", 13, modifiers=4)
+            await _cdp_poll(
+                devtools,
+                session,
+                "(document.querySelector('.form-receipt')?.textContent ?? '').includes('Question sent')",
+                f"{vp_name}-lead-ask-sent",
+            )
+            lead_ask_after_close = await devtools.evaluate(
+                """({
+                  leadOpen: Boolean(document.querySelector('.ds-lead-cite')),
+                  draft: document.querySelector('#ds-ask-input')?.value ?? '',
+                })""",
+                session,
+            )
+            acts_after_lead_ask_close = list(acts[ask_acts_start:])
+
+            # 2. Authored cc-page: deep 50-paragraph activation, dedup/extras, duplicate shadow keys,
+            #    shadow modal Escape priority, reordered shadow references, and clear on removal.
+            page_url = f"{base}?shell=drive&clearCache=1#/queue/{quote(dec_page, safe='')}?drive={d1}"
+            await open_page(page_url)
+            await tap_finder("document.querySelector('.ds-detail-fold > summary')", f"{vp_name}-page-fold", touch)
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelector('#ds-cc-page')?.shadowRoot?.querySelectorAll('.cc-cite-link[data-cite-ref]')?.length === 3",
+                f"{vp_name}-shadow-links",
+            )
+            page_meta = await devtools.evaluate(
+                r"""(() => {
+                  const light = document.querySelector('.ds-detail-body')?.textContent ?? '';
+                  const btns = [...document.querySelector('#ds-cc-page').shadowRoot.querySelectorAll('.cc-cite-link[data-cite-id="ruling-beacon-a"]')];
+                  return {
+                    hasDedupedInLight: light.includes('Shared beacon calibration note.'),
+                    distinctInLightCount: (light.match(/Distinct card calibration appendix\./g) ?? []).length,
+                    dupRefs: btns.map((b) => b.dataset.citeRef),
+                  };
+                })()""",
+                session,
+            )
+            shadow_occ2 = "document.querySelector('#ds-cc-page')?.shadowRoot?.querySelectorAll('.cc-cite-link[data-cite-id=\"ruling-beacon-a\"]')[1]"
+            shadow_occ1 = "document.querySelector('#ds-cc-page')?.shadowRoot?.querySelectorAll('.cc-cite-link[data-cite-id=\"ruling-beacon-a\"]')[0]"
+            await tap_finder(shadow_occ2, f"{vp_name}-shadow-occ2", touch)
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('#cite-popover:not([hidden])')?.textContent?.includes('Beacon check 16:'))",
+                f"{vp_name}-shadow-open",
+            )
+            shadow_open = await devtools.evaluate(
+                f"""(() => ({{
+                  panel: {panel_snap_js},
+                  expanded: [...document.querySelector('#ds-cc-page').shadowRoot.querySelectorAll('.cc-cite-link[data-cite-id="ruling-beacon-a"]')].map((b) => b.getAttribute('aria-expanded')),
+                }}))()""",
+                session,
+            )
+
+            # Shadow modal Escape priority.
+            await devtools.evaluate(
+                """(() => {
+                  const root = document.querySelector('#ds-cc-page').shadowRoot;
+                  const dlg = document.createElement('dialog');
+                  dlg.id = 'test-shadow-modal';
+                  dlg.textContent = 'Shadow preview';
+                  root.appendChild(dlg);
+                  dlg.showModal();
+                })()""",
+                session,
+            )
+            await press("Escape", "Escape", 27)
+            shadow_modal_esc = await devtools.evaluate(
+                """(() => {
+                  const root = document.querySelector('#ds-cc-page').shadowRoot;
+                  const dlg = root.querySelector('#test-shadow-modal');
+                  const open = Boolean(dlg?.open);
+                  dlg?.remove();
+                  return { shadowDialogOpen: open, supportHidden: document.querySelector('#cite-popover')?.hidden === true };
+                })()""",
+                session,
+            )
+
+            # Switch to shadow occ1, then reorder shadow references via live stream update and verify Escape restores Lamp alpha, never Tide beta.
+            await tap_finder(shadow_occ1, f"{vp_name}-shadow-occ1", touch)
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelector('#ds-cc-page')?.shadowRoot?.querySelectorAll('.cc-cite-link[data-cite-id=\"ruling-beacon-a\"]')[0]?.getAttribute('aria-expanded') === 'true'",
+                f"{vp_name}-shadow-occ1-exp",
+            )
+            daemon.submit(
+                "page",
+                dec_page,
+                {
+                    "page": f"page-{dec_page}",
+                    "title": f"Approve buoy calibration {idx}?",
+                    "blocks": [
+                        *page_filler,
+                        {
+                            "kind": "text",
+                            "text": "Reordered shadow refs: {ruling-beacon-b|Tide beta} before {ruling-beacon-a|Lamp alpha}.",
+                        },
+                    ],
+                },
+            )
+            channel.flush()
+            await _cdp_poll(
+                devtools,
+                session,
+                """(() => {
+                  const ids = [...(document.querySelector('#ds-cc-page')?.shadowRoot?.querySelectorAll('.cc-cite-link') ?? [])].map((b) => b.dataset.citeId);
+                  return ids.length === 2 && ids[0] === 'ruling-beacon-b' && ids[1] === 'ruling-beacon-a';
+                })()""",
+                f"{vp_name}-shadow-reordered",
+            )
+            shadow_still_open = await devtools.evaluate(
+                "document.querySelector('#cite-popover')?.hidden === false", session
+            )
+            await press("Escape", "Escape", 27)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === true", f"{vp_name}-shadow-esc")
+            shadow_restored = await devtools.evaluate(
+                """(() => {
+                  const active = document.querySelector('#ds-cc-page')?.shadowRoot?.activeElement;
+                  return {
+                    activeCiteId: active?.dataset?.citeId ?? null,
+                    activeText: active?.textContent?.trim() ?? null,
+                  };
+                })()""",
+                session,
+            )
+
+            # Remove open shadow reference via live stream update -> clears panel and never focuses remaining Tide beta.
+            await tap_finder(
+                "document.querySelector('#ds-cc-page')?.shadowRoot?.querySelector('.cc-cite-link[data-cite-id=\"ruling-beacon-a\"]')",
+                f"{vp_name}-shadow-reopen",
+                touch,
+            )
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-shadow-reopened")
+            daemon.submit(
+                "page",
+                dec_page,
+                {
+                    "page": f"page-{dec_page}",
+                    "title": f"Approve buoy calibration {idx}?",
+                    "blocks": [
+                        *page_filler,
+                        {"kind": "text", "text": "Only {ruling-beacon-b|Tide beta} remains."},
+                    ],
+                },
+            )
+            channel.flush()
+            shadow_removed = await _cdp_poll(
+                devtools,
+                session,
+                """(() => {
+                  const root = document.querySelector('#ds-cc-page')?.shadowRoot;
+                  const ids = [...(root?.querySelectorAll('.cc-cite-link') ?? [])].map((b) => b.dataset.citeId);
+                  if (ids.length !== 1 || ids[0] !== 'ruling-beacon-b') return null;
+                  return {
+                    supportHidden: document.querySelector('#cite-popover')?.hidden === true,
+                    activeCiteId: root?.activeElement?.dataset?.citeId ?? null,
+                  };
+                })()""",
+                f"{vp_name}-shadow-removed",
+            )
+
+            # 3. Applet preview original card details: deep 50-paragraph reveal + return on dismissal, zero writes.
+            orig_url = (
+                f"{base}?shell=drive&clearCache=1#/queue/{quote(dec_orig, safe='')}"
+                f"?drive={d1}&applet={quote('/test/applet.html', safe='')}"
+            )
+            await open_page(orig_url)
+            await tap_finder("document.querySelector('.preview-original > summary')", f"{vp_name}-orig-fold", touch)
+            orig_ref = "document.querySelector('.preview-original-body .cite-link[data-cite-id=\"ruling-beacon-a\"]')"
+            await tap_finder(orig_ref, f"{vp_name}-orig-ref", touch)
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('#cite-popover:not([hidden])')?.textContent?.includes('Beacon check 16:'))",
+                f"{vp_name}-orig-open",
+            )
+            orig_open = await devtools.evaluate(panel_snap_js, session)
+            await tap_finder("document.querySelector('[data-close-cite]')", f"{vp_name}-orig-close", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === true", f"{vp_name}-orig-closed")
+            orig_return = await devtools.evaluate(
+                """(() => {
+                  const ref = document.querySelector('.preview-original-body .cite-link[data-cite-id="ruling-beacon-a"]');
+                  const r = ref.getBoundingClientRect();
+                  const hb = Math.ceil(document.querySelector('#ds-header')?.getBoundingClientRect().bottom ?? 0);
+                  return {
+                    focusedRef: document.activeElement === ref,
+                    inView: r.top >= hb && r.bottom <= window.innerHeight,
+                  };
+                })()""",
+                session,
+            )
+
+            results[vp_name] = {
+                "dec_fold": dec_fold,
+                "fold_keys": fold_keys,
+                "fold_open": fold_open,
+                "fold_return": fold_return,
+                "exposed_pick_ready": exposed_pick_ready,
+                "source_open_key_guard": source_open_key_guard,
+                "acts_after_covered": acts_after_covered,
+                "key_hide_return": key_hide_return,
+                "switch_to_lead": switch_to_lead,
+                "lead_pick_ready": lead_pick_ready,
+                "lead_open_key_guard": lead_open_key_guard,
+                "acts_during_lead_cite": acts_during_lead_cite,
+                "switch_to_support": switch_to_support,
+                "input_dismiss": input_dismiss,
+                "esc_after_modal": esc_after_modal,
+                "esc_after_switcher": esc_after_switcher,
+                "esc_after_cite": esc_after_cite,
+                "esc_after_filter": esc_after_filter,
+                "pick_clear": pick_clear,
+                "pick_dismissed_source": pick_dismissed_source,
+                "u_during_cite_acts": u_during_cite_acts,
+                "u_offscreen_acts": u_offscreen_acts,
+                "u_after_close_acts": u_after_close_acts,
+                "lead_ask_ready": lead_ask_ready,
+                "lead_ask_blocked": lead_ask_blocked,
+                "acts_during_lead_ask": acts_during_lead_ask,
+                "lead_ask_after_close": lead_ask_after_close,
+                "acts_after_lead_ask_close": acts_after_lead_ask_close,
+                "j_after_close": j_after_close,
+                "page_meta": page_meta,
+                "shadow_open": shadow_open,
+                "shadow_modal_esc": shadow_modal_esc,
+                "shadow_still_open": shadow_still_open,
+                "shadow_restored": shadow_restored,
+                "shadow_removed": shadow_removed,
+                "orig_open": orig_open,
+                "orig_return": orig_return,
+                "all_acts": list(acts[acts_start:]),
+            }
+        return json.dumps(results), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(base, tmp_path / "supporting-source-focus", size=(1280, 800))
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert set(results) == {"phone390", "desktop1280"}
+    for vp_name, got in results.items():
+        dec_fold = got["dec_fold"]
+        assert len({k["key"] for k in got["fold_keys"]}) == 2, vp_name
+        assert len({k["ref"] for k in got["fold_keys"]}) == 2, vp_name
+
+        for label, p in (
+            ("fold", got["fold_open"]["panel"]),
+            ("shadow", got["shadow_open"]["panel"]),
+            ("orig", got["orig_open"]),
+        ):
+            assert p["hidden"] is False and p["hasEnd"] is True, (vp_name, label)
+            assert p["position"] != "fixed", (vp_name, label)
+            assert 0 < p["width"] and 0 < p["height"] <= 360, (vp_name, label)
+            assert p["right"] <= p["innerWidth"] + 1 and p["scrollWidth"] <= p["innerWidth"], (vp_name, label)
+            assert p["top"] >= p["headerBottom"] and p["bottom"] <= p["innerHeight"], (vp_name, label)
+
+        assert got["fold_open"]["panel"]["inFold"] is True, vp_name
+        assert got["shadow_open"]["panel"]["inFold"] is True, vp_name
+        assert got["orig_open"]["inOriginal"] is True, vp_name
+        assert got["fold_open"]["expanded"] == ["false", "true"], vp_name
+        assert got["fold_return"] == {"focusedOcc2": True, "inView": True}, vp_name
+        assert got["exposed_pick_ready"] is True, vp_name
+        assert got["source_open_key_guard"] == {"supportHidden": False, "sameDecision": True}, vp_name
+        assert got["acts_after_covered"] == [], vp_name
+        assert got["key_hide_return"] == {"supportHidden": True, "focusedOcc1": True}, vp_name
+        assert got["switch_to_lead"] == {"leadOpen": True, "supportHidden": True, "focusedOldOcc2": False}, vp_name
+        assert got["lead_pick_ready"] is True, vp_name
+        assert got["lead_open_key_guard"] == {"leadOpen": True, "sameAfterJ": True, "sameAfterK": True}, vp_name
+        assert got["acts_during_lead_cite"] == [], vp_name
+        assert got["switch_to_support"] == {"leadOpen": False, "supportHidden": False, "focusedOldLead": False}, vp_name
+        assert got["input_dismiss"] == {"supportHidden": True, "focusedFilter": True}, vp_name
+        assert got["esc_after_modal"] == {"modal": False, "supportHidden": False, "filter": "solar"}, vp_name
+        assert got["esc_after_switcher"] == {"switcher": False, "supportHidden": False, "filter": "solar"}, vp_name
+        assert {k: v for k, v in got["esc_after_cite"].items() if k != "scrollDelta"} == {
+            "supportHidden": True,
+            "filter": "solar",
+            "filterFocused": True,
+            "optRows": 1,
+        }, vp_name
+        assert got["esc_after_cite"]["scrollDelta"] <= 2, vp_name
+        assert got["esc_after_filter"] == {"filter": "", "filterFocused": True, "optRows": 2}, vp_name
+        assert got["pick_clear"] == {"overlap": False, "pickHit": True}, vp_name
+        assert got["pick_dismissed_source"] is True, vp_name
+        assert got["u_during_cite_acts"] == [(f"answer:{dec_fold}", "Switch solar")], vp_name
+        assert got["u_offscreen_acts"] == [(f"answer:{dec_fold}", "Switch solar")], vp_name
+        assert got["u_after_close_acts"] == [(f"answer:{dec_fold}", "Switch solar"), (f"undo:{dec_fold}", "")], vp_name
+        assert got["lead_ask_ready"] is True, vp_name
+        assert got["lead_ask_blocked"] == {"leadOpen": True, "draft": "Confirm watch handoff?"}, vp_name
+        assert got["acts_during_lead_ask"] == [], vp_name
+        assert got["lead_ask_after_close"] == {"leadOpen": False, "draft": ""}, vp_name
+        assert len(got["acts_after_lead_ask_close"]) == 1, vp_name
+        ask_action, ask_value = got["acts_after_lead_ask_close"][0]
+        assert ask_action.startswith("ask:") and ask_action.endswith(f":{dec_fold}"), (vp_name, ask_action)
+        assert ask_value == "Confirm watch handoff?", vp_name
+        assert got["j_after_close"] is True, vp_name
+        assert got["all_acts"] == [
+            (f"answer:{dec_fold}", "Switch solar"),
+            (f"undo:{dec_fold}", ""),
+            (ask_action, "Confirm watch handoff?"),
+        ], vp_name
+
+        assert got["page_meta"]["hasDedupedInLight"] is False, vp_name
+        assert got["page_meta"]["distinctInLightCount"] == 1, vp_name
+        assert len(set(got["page_meta"]["dupRefs"])) == 2, vp_name
+        assert got["shadow_open"]["expanded"] == ["false", "true"], vp_name
+        assert got["shadow_modal_esc"] == {"shadowDialogOpen": False, "supportHidden": False}, vp_name
+        assert got["shadow_still_open"] is True, vp_name
+        assert got["shadow_restored"] == {"activeCiteId": "ruling-beacon-a", "activeText": "Lamp alpha"}, vp_name
+        assert got["shadow_removed"] == {"supportHidden": True, "activeCiteId": None}, vp_name
+        assert got["orig_return"] == {"focusedRef": True, "inView": True}, vp_name
+
+
+@pytest.mark.anyio
+async def test_drive_shell_preview_redraw_keeps_ask_and_questions_after_citation_dismissal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = time.time()
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/dome", {"text": "Observatory shutter schedule"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-dome", "channel": None})
+    daemon.submit("task", d1, {"brief": "Observatory shutter checks", "needs": {"node": "work"}})
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-shutter-wind",
+                wait=None,
+                words="Wind limit rule: pause shutter opening above 28 knots.",
+                scope="shutter-wind",
+                at=1_700_000_200.0,
+            )
+        )
+    )
+
+    viewports = (("phone390", 390, 844, True), ("desktop1280", 1280, 800, False))
+    cases: list[tuple[str, int, int, bool, str, str]] = []
+    for idx, (vp_name, width, height, touch) in enumerate(viewports, start=1):
+        for dismiss in ("hide", "escape"):
+            daemon.submit(
+                "decide",
+                d1,
+                {
+                    "doc": {
+                        "title": f"Select observatory shutter cycle {idx} ({dismiss})?",
+                        "blocks": [
+                            {"kind": "text", "text": "Review dome weather notes before picking a shutter cycle."},
+                            {
+                                "kind": "options",
+                                "options": [
+                                    {
+                                        "label": "Hourly check",
+                                        "detail": "Follow {ruling-shutter-wind|Wind limit} before reopening.",
+                                    },
+                                    {
+                                        "label": "Manual latch",
+                                        "detail": "Keep dome latched until morning inspection.",
+                                    },
+                                ],
+                            },
+                        ],
+                    }
+                },
+            )
+            dec_id = f"dec-{daemon.state.seq}"
+            daemon.submit(
+                "owner.said",
+                f"web/dome-q1-{vp_name}-{dismiss}",
+                {"text": "Does the anemometer alarm pause automatically?", "about": dec_id},
+            )
+            cases.append((vp_name, width, height, touch, dismiss, dec_id))
+
+    channel = web.Web(daemon)
+    orig_served, orig_act = web.served, channel.act
+    acts: list[tuple[str, str]] = []
+    applet_html = b"<!doctype html><html><body><p>Sandboxed observatory preview</p></body></html>"
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/applet.html":
+            return 200, picture.response(200, applet_html, "text/html")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        acts.append((str(body.get("action", "")), str(body.get("value", ""))))
+        res = await orig_act(body, allowed)
+        channel.flush()
+        return res
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    monkeypatch.setattr(web, "COALESCE", 0.02)
+
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    draft = "\n".join(
+        [
+            "Line 1 verify shutter seal",
+            "Line 2 verify wind gauge",
+            "Line 3 verify latch pin",
+            "Line 4 verify dome gear",
+            "Line 5 verify frost sensor",
+            "Line 6 verify relay board",
+            "Line 7 verify backup battery",
+            "Line 8 verify TARGET note",
+        ]
+    )
+    results: dict[str, dict[str, Any]] = {}
+
+    async def drive(devtools: picture.DevTools, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+
+        async def press(key: str, code: str, vk: int, text: str | None = None) -> None:
+            base_ev: dict[str, Any] = {
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": vk,
+                "nativeVirtualKeyCode": vk,
+            }
+            down = base_ev | {"type": "keyDown"} | ({"text": text} if text is not None else {})
+            await devtools.call("Input.dispatchKeyEvent", down, session)
+            await devtools.call("Input.dispatchKeyEvent", base_ev | {"type": "keyUp"}, session)
+            await devtools.evaluate(raf2, session)
+
+        async def tap_finder(finder: str, label: str, touch: bool) -> None:
+            expr = f"""(async () => {{
+              const el = ({finder});
+              if (!el) return null;
+              const hb = Math.ceil(document.querySelector('#ds-header')?.getBoundingClientRect().bottom ?? 0);
+              const r0 = el.getClientRects()[0] ?? el.getBoundingClientRect();
+              if (!r0 || r0.width <= 0 || r0.height <= 0) return null;
+              if (r0.top < hb + 8 || r0.bottom > window.innerHeight - 12) {{
+                el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                await {raf2};
+                const r1 = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                if (r1.top < hb + 8) {{
+                  window.scrollBy(0, r1.top - (hb + 12));
+                  await {raf2};
+                }}
+              }}
+              const r = el.getClientRects()[0] ?? el.getBoundingClientRect();
+              if (!r || r.width <= 0 || r.height <= 0) return null;
+              const x = r.left + r.width / 2, y = r.top + r.height / 2;
+              const hit = document.elementFromPoint(x, y);
+              if (!hit || !el.contains(hit)) return null;
+              return [x, y];
+            }})()"""
+            x, y = await _cdp_poll(devtools, session, expr, f"hit:{label}")
+            if touch:
+                await _cdp_touch(devtools, session, float(x), float(y))
+            else:
+                await _cdp_click(devtools, session, float(x), float(y))
+            await devtools.evaluate(raf2, session)
+
+        for vp_name, width, height, touch, dismiss, dec_id in cases:
+            case_key = f"{vp_name}:{dismiss}"
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": touch}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": touch}, session)
+            blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+            await devtools.loaded(blank["loaderId"])
+            url = (
+                f"{base}?shell=drive&clearCache=1#/queue/{quote(dec_id, safe='')}"
+                f"?drive={d1}&applet={quote('/test/applet.html', safe='')}"
+            )
+            loaded = await devtools.call("Page.navigate", {"url": url}, session)
+            await devtools.loaded(loaded["loaderId"])
+            await devtools.evaluate("window.__ccuReady()", session)
+
+            await tap_finder("document.querySelector('[data-toggle-ask]')", f"{case_key}-ask", touch)
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('#ds-ask-input'))",
+                f"{case_key}-ask-open",
+            )
+            await devtools.evaluate(
+                f"""(() => {{
+                  const box = document.querySelector('#ds-ask-input');
+                  box.value = {json.dumps(draft)};
+                  box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                  return true;
+                }})()""",
+                session,
+            )
+
+            cite_sel = "document.querySelector('.applet-answer-card .cite-link[data-cite-id=\"ruling-shutter-wind\"]')"
+            await tap_finder(cite_sel, f"{case_key}-cite", touch)
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('.applet-preview > #cite-popover:not([hidden])'))",
+                f"{case_key}-cite-open",
+            )
+            if dismiss == "hide":
+                await tap_finder("document.querySelector('[data-close-cite]')", f"{case_key}-hide", touch)
+            else:
+                await press("Escape", "Escape", 27)
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelector('.applet-preview > #cite-popover')?.hidden === true",
+                f"{case_key}-cite-hidden",
+            )
+
+            q_sel = ".applet-preview > section.ds-details > details.ds-detail-fold"
+            await tap_finder(f"document.querySelector('{q_sel} > summary')", f"{case_key}-close-q", touch)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('{q_sel}')?.open === false",
+                f"{case_key}-q-closed",
+            )
+
+            before = await devtools.evaluate(
+                f"""(async () => {{
+                  const box = document.querySelector('#ds-ask-input');
+                  const q = document.querySelector('.applet-preview > section.ds-details > details.ds-detail-fold');
+                  box.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                  await {raf2};
+                  box.focus({{ preventScroll: true }});
+                  const start = box.value.indexOf('TARGET');
+                  const end = start + 6;
+                  box.setSelectionRange(start, end);
+                  box.scrollTop = box.scrollHeight;
+                  await {raf2};
+                  window.__askEl = box;
+                  window.__qDetails = q;
+                  return {{
+                    selStart: box.selectionStart,
+                    selEnd: box.selectionEnd,
+                    scrollTop: box.scrollTop,
+                    panelInPreview: document.querySelector('.applet-preview > #cite-popover')?.hidden === true,
+                    questionsOpen: Boolean(q?.open),
+                  }};
+                }})()""",
+                session,
+            )
+
+            daemon.submit(
+                "owner.said",
+                f"web/dome-q2-{vp_name}-{dismiss}",
+                {"text": "Log the gust sensor reading on the next pass.", "about": dec_id},
+            )
+            channel.flush()
+            await _cdp_poll(
+                devtools,
+                session,
+                """Boolean(
+                  document.querySelector('.applet-preview > section.ds-details > details.ds-detail-fold > summary')
+                    ?.textContent?.includes('(2)')
+                  && document.querySelector('.preview-original-body #cite-popover[hidden]')
+                  && !document.querySelector('.applet-preview > #cite-popover')
+                )""",
+                f"{case_key}-redraw",
+            )
+            after = await devtools.evaluate(
+                """(() => {
+                  const box = document.querySelector('#ds-ask-input');
+                  const q = document.querySelector('.applet-preview > section.ds-details > details.ds-detail-fold');
+                  return {
+                    sameAsk: box === window.__askEl,
+                    sameQuestions: q === window.__qDetails,
+                    questionsOpen: Boolean(q?.open),
+                    focused: document.activeElement === box,
+                    selStart: box?.selectionStart ?? -1,
+                    selEnd: box?.selectionEnd ?? -1,
+                    scrollTop: box?.scrollTop ?? -1,
+                  };
+                })()""",
+                session,
+            )
+            await press("z", "KeyZ", 90, "z")
+            after_type = await devtools.evaluate("document.querySelector('#ds-ask-input')?.value ?? ''", session)
+            results[case_key] = {"before": before, "after": after, "after_type": after_type}
+        return json.dumps(results), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(base, tmp_path / "preview-question-continuity", size=(1280, 800))
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert set(results) == {"phone390:hide", "phone390:escape", "desktop1280:hide", "desktop1280:escape"}
+    assert acts == []
+    for case_key, got in results.items():
+        before, after = got["before"], got["after"]
+        assert before["panelInPreview"] is True and before["questionsOpen"] is False, case_key
+        assert before["scrollTop"] > 0, case_key
+        assert after["sameAsk"] is True and after["sameQuestions"] is True, case_key
+        assert after["questionsOpen"] is False and after["focused"] is True, case_key
+        assert after["selStart"] == before["selStart"] and after["selEnd"] == before["selEnd"], case_key
+        assert after["scrollTop"] > 0 and abs(after["scrollTop"] - before["scrollTop"]) <= 1, case_key
+        assert got["after_type"] == draft.replace("TARGET", "z"), case_key
