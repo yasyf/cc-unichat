@@ -946,13 +946,15 @@ function renderNav(ctx) {
     else if (rec?.phase === 'undoing') { meta = 'Undoing…'; }
     else if (rec?.phase === 'conflict') { meta = `Recorded: ${rec.recorded}`; metaCls = 'answered'; }
     else if (dec && !dec.open && dec.answer) { meta = `Answered: ${dec.answer}`; metaCls = 'answered'; }
-    return `<li data-key="nav-${esc(q.id)}"><a href="${esc(decisionHref(q.id))}" class="ds-nav-item ${selected ? 'selected' : ''}"${selected ? ' aria-current="true"' : ''}><span class="ds-nav-title">${esc(title)}</span><span class="ds-nav-meta ${metaCls}">${esc(meta)}</span></a></li>`;
+    const href = decisionHref(q.id);
+    return `<li data-key="nav-${esc(q.id)}"><a href="${esc(href)}" class="ds-nav-item ${selected ? 'selected' : ''}" data-key="${esc(controlKey('nav-link', q.id, href))}"${selected ? ' aria-current="true"' : ''}><span class="ds-nav-title">${esc(title)}</span><span class="ds-nav-meta ${metaCls}">${esc(meta)}</span></a></li>`;
   }).join('');
 
   const answeredHtml = answered.length
     ? `<details class="ds-answered-fold" data-key="ds-answered"><summary><span>Answered</span><span>${answered.length}</span></summary><div class="ds-answered-list">${answered.map((d) => {
       const selected = ctx?.item?.id === d.id;
-      return `<a href="${esc(itemDecisionHref(d.id))}" class="ds-nav-item ${selected ? 'selected' : ''}" data-key="answered-${esc(d.id)}"${selected ? ' aria-current="true"' : ''}><span class="ds-nav-title">${esc(cleanLabel(d.title, 'Decision'))}</span><span class="ds-nav-meta answered">${esc(d.answer)}</span></a>`;
+      const href = itemDecisionHref(d.id);
+      return `<a href="${esc(href)}" class="ds-nav-item ${selected ? 'selected' : ''}" data-key="${esc(controlKey('answered-link', d.id, href))}"${selected ? ' aria-current="true"' : ''}><span class="ds-nav-title">${esc(cleanLabel(d.title, 'Decision'))}</span><span class="ds-nav-meta answered">${esc(d.answer)}</span></a>`;
     }).join('')}</div></details>`
     : '';
 
