@@ -24189,8 +24189,8 @@ async def test_drive_shell_contextual_lead_evidence_and_wrapped_refs(
                 "title": "Compare literal cold profile facts",
                 "blocks": [
                     {"kind": "text", "text": "Observe `_cold_` latency: 4 ms per {ruling-c1|frost threshold}."},
-                    {"kind": "text", "text": "Cold cache: 4 ms"},
                     {"kind": "text", "text": "Observe **`_cold_`** latency: 4 ms per {ruling-c1|frost threshold}."},
+                    {"kind": "text", "text": "Cold cache: 4 ms"},
                     {"kind": "text", "text": "Observe cold latency: 4 ms per {ruling-c1|frost threshold}."},
                     {"kind": "text", "text": "Observe `_cold_` latency: 6 ms per {ruling-c1|frost threshold}."},
                     {"kind": "text", "text": "Observe `_cold_` latency: 4 ms per {ruling-c2|frost threshold}."},
@@ -24541,8 +24541,8 @@ const literalDec = {
   doc: {
     blocks: [
       { kind: 'text', text: 'Observe `_cold_` latency: 4 ms per {ruling-1|frost threshold}.' },
-      { kind: 'text', text: 'Cold cache: 4 ms' },
       { kind: 'text', text: 'Observe **`_cold_`** latency: 4 ms per {ruling-1|frost threshold}.' },
+      { kind: 'text', text: 'Cold cache: 4 ms' },
       { kind: 'text', text: 'Observe cold latency: 4 ms per {ruling-1|frost threshold}.' },
       { kind: 'text', text: 'Observe `_cold_` latency: 6 ms per {ruling-1|frost threshold}.' },
       { kind: 'text', text: 'Observe `_cold_` latency: 4 ms per {ruling-2|frost threshold}.' },
@@ -24857,3 +24857,216 @@ console.log(JSON.stringify({
     assert got["exactRepeat"]["evidenceHtml"].count("<p>Warm cache</p>") == 2
     assert got["exactRepeat"]["evidenceHtml"].count("<p>4</p><p>ms</p>") == 3
     assert got["maxLeafKeyLen"] < 64
+
+
+@pytest.mark.anyio
+async def test_drive_shell_preserves_equal_observations_across_neighboring_subjects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/cache-obs", {"text": "Cache benchmark schedule"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-cache-obs", "channel": None})
+    daemon.submit("task", d1, {"brief": "Measure cache latency observations", "needs": {"node": "work"}})
+
+    opts = {"kind": "options", "options": [{"label": "A"}, {"label": "B"}]}
+
+    def add_dec(blocks: list[dict[str, Any]]) -> str:
+        daemon.submit(
+            "decide",
+            d1,
+            {"doc": {"title": "Warm cache latency, milliseconds", "blocks": [*blocks, opts]}},
+        )
+        return f"dec-{daemon.state.seq}"
+
+    dec_two_plain = add_dec(
+        [
+            {"kind": "text", "text": "**4**"},
+            {"kind": "text", "text": "Cold cache, seconds"},
+            {"kind": "text", "text": "4"},
+        ]
+    )
+    dec_two_sourced = add_dec(
+        [
+            {"kind": "text", "text": "**4**"},
+            {"kind": "text", "text": "Cold cache, seconds per {ruling-obs-1|cold benchmark}"},
+            {"kind": "text", "text": "4"},
+        ]
+    )
+    three_blocks = [
+        {"kind": "text", "text": "**4**"},
+        {"kind": "text", "text": "Cold cache, seconds per {ruling-obs-2|cold benchmark}"},
+        {"kind": "text", "text": "4"},
+        {"kind": "text", "text": "Disk cache, seconds"},
+        {"kind": "text", "text": "4"},
+    ]
+    dec_three = add_dec(three_blocks)
+    dec_three_authored = add_dec(three_blocks)
+    daemon.submit(
+        "page",
+        dec_three_authored,
+        {
+            "page": f"page-{dec_three_authored}",
+            "title": "Warm cache latency, milliseconds",
+            "summary": "Warm cache latency, milliseconds",
+            "blocks": [{"kind": "text", "text": "4"}],
+        },
+    )
+
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-obs-1",
+                wait=None,
+                words="Cold benchmark stays below five seconds.",
+                scope="cache-cold-1",
+                at=1_700_000_401.0,
+                source="note-obs-1",
+            ),
+            Ruling(
+                id="ruling-obs-2",
+                wait=None,
+                words="Cold benchmark threshold is five seconds.",
+                scope="cache-cold-2",
+                at=1_700_000_402.0,
+                source="note-obs-2",
+            ),
+        )
+    )
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_observations(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        results: dict[str, Any] = {}
+        for width, height, mobile in ((390, 844, True), (1280, 720, False)):
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+
+            async def inspect_case(dec_id: str, label: str, authored: bool = False) -> dict[str, Any]:
+                target_url = f"{base}?shell=drive&clearCache=1&case={label}#/queue/{dec_id}?drive={d1}"
+                nav = await devtools.call("Page.navigate", {"url": target_url}, session)
+                if loader := nav.get("loaderId"):
+                    await devtools.loaded(loader)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f'Boolean(document.querySelector(\'[data-key="card-{dec_id}"]\'))',
+                    f"card-{width}-{label}",
+                )
+                await devtools.evaluate(raf2, session)
+                x, y = await _cdp_hit(
+                    devtools,
+                    session,
+                    'document.querySelector(".ds-detail-fold > summary")',
+                    f"open-{width}-{label}",
+                )
+                await _cdp_click(devtools, session, x, y)
+                wait_expr = 'Boolean(document.querySelector(".ds-detail-fold")?.open)'
+                if authored:
+                    wait_expr += (
+                        ' && (document.querySelector("#ds-cc-page")?.shadowRoot?.textContent ?? "")'
+                        '.includes("Warm cache latency, milliseconds")'
+                    )
+                await _cdp_poll(devtools, session, wait_expr, f"fold-{width}-{label}")
+                await devtools.evaluate(raf2, session)
+                return await devtools.evaluate(
+                    """(() => ({
+                      diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                      paragraphs: [...document.querySelectorAll('.ds-detail-body > p')].map(
+                        (p) => p.textContent ?? '',
+                      ),
+                      bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                      bodyCites: [...document.querySelectorAll('.ds-detail-body [data-cite-id]')].map(
+                        (e) => e.dataset.citeId,
+                      ),
+                      shadowText: document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '',
+                      overflow: document.documentElement.scrollWidth - window.innerWidth,
+                    }))()""",
+                    session,
+                )
+
+            results[str(width)] = {
+                "twoPlain": await inspect_case(dec_two_plain, "two-plain"),
+                "twoSourced": await inspect_case(dec_two_sourced, "two-sourced"),
+                "three": await inspect_case(dec_three, "three"),
+                "threeAuthored": await inspect_case(dec_three_authored, "three-authored", authored=True),
+            }
+            await devtools.call("Target.closeTarget", {"targetId": tab})
+
+        return json.dumps(results), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_observations)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_two_plain}?drive={d1}",
+            tmp_path / "equal-observations",
+            size=(1280, 720),
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for width in ("390", "1280"):
+        w = got[width]
+
+        tp = w["twoPlain"]
+        assert tp["diffText"] == "4"
+        assert tp["paragraphs"] == ["Cold cache, seconds", "4"]
+        assert tp["bodyCites"] == []
+        assert tp["overflow"] <= 1
+
+        ts = w["twoSourced"]
+        assert ts["diffText"] == "4"
+        assert ts["paragraphs"] == ["Cold cache, seconds per cold benchmark", "4"]
+        assert ts["bodyCites"] == ["ruling-obs-1"]
+        assert "{" not in ts["bodyText"] and "}" not in ts["bodyText"]
+        assert ts["overflow"] <= 1
+
+        th = w["three"]
+        assert th["diffText"] == "4"
+        assert th["paragraphs"] == ["Cold cache, seconds per cold benchmark", "4", "Disk cache, seconds", "4"]
+        assert th["bodyCites"] == ["ruling-obs-2"]
+        assert "{" not in th["bodyText"] and "}" not in th["bodyText"]
+        assert th["overflow"] <= 1
+
+        ta = w["threeAuthored"]
+        assert ta["diffText"] == "4"
+        assert ta["paragraphs"] == ["Cold cache, seconds per cold benchmark", "4", "Disk cache, seconds", "4"]
+        assert ta["bodyCites"] == ["ruling-obs-2"]
+        assert "{" not in ta["bodyText"] and "}" not in ta["bodyText"]
+        assert "Warm cache latency, milliseconds" in ta["shadowText"]
+        assert "4" in ta["shadowText"]
+        assert ta["overflow"] <= 1
