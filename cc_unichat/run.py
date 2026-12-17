@@ -888,6 +888,8 @@ async def start_job(
         if not gate.exists():
             write_private(stream, json.dumps(head) + "\n")
             await keyed(head["host"], scope(head))
+            spec = tomllib.loads((HOME / "config.toml").read_text())["remote"].get("ccu", CCU)
+            await output(*remote("step", head["host"]), "--", "uv", "tool", "install", "-q", "-p", "3.13", spec)
         step_cmd = remote("step", "--id", head["step"], *(["--stdin"] * check), head["host"])
         args = [cmd, "check", *([prep] if prep else [])] if check else [box_script(cmd, ref=ref, repo=task.repo)]
         pid = detach([*step_cmd, "--", "python3", "-c", JOB_PY, *args], stream, stdin, gate)
