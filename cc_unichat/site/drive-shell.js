@@ -423,7 +423,10 @@ function visibleQueueItems() {
   const merged = [...open];
   const activeId = queueTargetId() || focusId;
   const kept = [...answeredSlots.entries()]
-    .filter(([id, s]) => !openIds.has(id) && s.drive === view.drive && (id === activeId || canUndo(decisionOf(id)) || receipts.has(id) || inFlight.has(id)))
+    .filter(([id, s]) => {
+      const dec = decisionOf(id);
+      return !openIds.has(id) && s.drive === view.drive && !(dec && !dec.open && !dec.answer) && (id === activeId || canUndo(dec) || receipts.has(id) || inFlight.has(id));
+    })
     .sort(([, a], [, b]) => a.index - b.index);
   for (const [, s] of kept) merged.splice(Math.min(s.index, merged.length), 0, s.item);
   return merged;
@@ -484,6 +487,10 @@ function activeDecisionContext() {
     if (fetchedItems.get(route.id) === false) return { missingItem: route.id };
     return { loadingItem: route.id };
   }
+  const closedItem = (dec) => {
+    const applet = dec.applet || answeredSlots.get(dec.id)?.item?.applet;
+    return { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change, ...(applet ? { applet } : {}) };
+  };
   const requested = queueTargetId();
   const direct = requested ? list.find((q) => q.id === requested) : null;
   if (direct) {
@@ -494,18 +501,30 @@ function activeDecisionContext() {
     const dec = decisionOf(requested);
     if (dec) {
       focusId = dec.id;
-      return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false };
+      return { item: closedItem(dec), index: -1, total: list.length, fromQueue: false };
     }
     focusId = null;
     return { missingItem: requested };
   }
-  const picked = list.find((q) => q.id === focusId) ?? list[0] ?? null;
-  if (!picked) {
+  const picked = list.find((q) => q.id === focusId) ?? null;
+  if (picked) {
+    focusId = picked.id;
+    return { item: picked, index: list.indexOf(picked), total: list.length, fromQueue: true };
+  }
+  const pinned = focusId ? answeredSlots.get(focusId) : null;
+  if (pinned?.drive === view.drive) {
+    const dec = decisionOf(focusId);
+    if (dec && !dec.open && !dec.answer) {
+      return { item: closedItem(dec), index: -1, total: list.length, fromQueue: false };
+    }
+  }
+  const first = list[0] ?? null;
+  if (!first) {
     focusId = null;
     return null;
   }
-  focusId = picked.id;
-  return { item: picked, index: list.indexOf(picked), total: list.length, fromQueue: true };
+  focusId = first.id;
+  return { item: first, index: 0, total: list.length, fromQueue: true };
 }
 
 function previewParamsFor(id, baseParams) {
@@ -534,12 +553,13 @@ function itemDecisionHref(id) {
   return `#/item/${encodeURIComponent(id)}?${params}`;
 }
 
-function activeAppletPreview(id) {
+function activeAppletPreview(id, item = null) {
   if (!id) return null;
+  const queue = visibleQueueItems();
   return appletPreview.appletPreviewFor(id, route, {
     decisionOf,
     pageOf,
-    queue: visibleQueueItems(),
+    queue: item && !queue.some((q) => q.id === item.id) ? [...queue, item] : queue,
     activeId: id,
   });
 }
@@ -1112,11 +1132,12 @@ function renderDecisionCard(ctx, skipPreview = false) {
   const recordedAnswer = dec
     ? (!dec.open ? (dec.answer ?? null) : null)
     : (rec?.phase === 'conflict' ? rec.recorded : (rec?.phase === 'saved' ? rec.label : null));
+  const withdrawn = Boolean(closed && !recordedAnswer);
 
   const title = change ? formatPrTitle(change.title || item.title) : cleanLabel(dec?.title || item.title, 'Decision');
   const posParts = [];
   if (index >= 0 && total > 0) posParts.push(`<span class="ds-meta-pos">${change ? 'PR' : 'Decision'} ${index + 1} of ${total}</span>`);
-  else posParts.push(`<span class="ds-meta-pos">${closed ? 'Answered decision' : (change ? 'PR approval' : 'Decision')}</span>`);
+  else posParts.push(`<span class="ds-meta-pos">${closed ? (withdrawn ? 'Closed decision' : 'Answered decision') : (change ? 'PR approval' : 'Decision')}</span>`);
   if (options.length) posParts.push(`<span>${options.length} ${options.length === 1 ? 'option' : 'options'}</span>`);
   if (item.since != null) posParts.push(`<span>waiting ${esc(relative(item.since))}</span>`);
 
@@ -1143,7 +1164,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     ? `<section class="ds-details"><details class="ds-detail-fold" open><summary>Questions on this decision (${relatedQuestions.length})</summary><div class="ds-detail-body">${relatedQuestions.map((a) => `<p><strong>You:</strong> ${esc(plainLabel(a.words))}</p>`).join('')}</div></details></section>`
     : '';
 
-  const preview = !skipPreview && !change ? activeAppletPreview(item.id) : null;
+  const preview = !skipPreview && !change ? activeAppletPreview(item.id, item) : null;
   if (preview) {
     const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
     const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
@@ -1269,7 +1290,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
         ${pickControlsHtml}
         <button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button>
       </div>
-      <span class="ds-explore-hint">${closed ? 'Answered · exploring only' : (options.length > 9 ? 'Explore with ↑↓ or filter · deliberate Pick commits' : 'Explore with ↑↓ or tap · deliberate Pick commits')}</span>
+      <span class="ds-explore-hint">${closed ? (withdrawn ? 'Closed · exploring only' : 'Answered · exploring only') : (options.length > 9 ? 'Explore with ↑↓ or filter · deliberate Pick commits' : 'Explore with ↑↓ or tap · deliberate Pick commits')}</span>
     </div>
     ${askFormHtml}
   </article>${detailsHtml}${questionsHtml}`;
@@ -1960,9 +1981,11 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
     }
   }
   const queuedIds = new Set((view?.queue ?? []).map((q) => q.id));
+  const activeId = queueTargetId() || focusId;
   for (const [id, slot] of [...answeredSlots]) {
     if (isPending(id)) continue;
-    if (queuedIds.has(id) || (slot.drive === view.drive && isDroppedDecision(id) && isCaughtUp(id))) {
+    const dec = decisionOf(id);
+    if (queuedIds.has(id) || (dec && !dec.open && !dec.answer && id !== activeId) || (slot.drive === view.drive && isDroppedDecision(id) && isCaughtUp(id))) {
       answeredSlots.delete(id);
     }
   }
@@ -2130,8 +2153,22 @@ window.addEventListener('hashchange', () => {
     if (!openClassicRoute(location.hash, true, deferredClassic?.returnHash || routeHash)) render();
     return;
   }
+  const prevRoute = route;
   deferredClassic = null;
   syncRoute();
+  if (
+    route.page === 'queue'
+    && !queueTargetId()
+    && (prevRoute.page !== route.page || prevRoute.id !== route.id || prevRoute.params.get('focus') !== route.params.get('focus'))
+    && focusId
+    && answeredSlots.has(focusId)
+  ) {
+    const dec = decisionOf(focusId);
+    if (dec && !dec.open && !dec.answer) {
+      answeredSlots.delete(focusId);
+      focusId = null;
+    }
+  }
   if (route.params.has('drive')) {
     const nextDrive = route.params.get('drive');
     if (nextDrive !== streamDrive) {
@@ -2154,7 +2191,10 @@ window.addEventListener('pageshow', (event) => {
 });
 
 window.addEventListener('message', (event) => {
-  appletPreview.handleAppletMessage(event, previewStore, () => render());
+  appletPreview.handleAppletMessage(event, previewStore, () => render(), (id) => {
+    const dec = decisionOf(id);
+    return Boolean(dec && !dec.open && !dec.answer);
+  });
 });
 
 document.addEventListener('cc-open', (event) => {
@@ -2192,6 +2232,13 @@ function switchDrive(targetDrive) {
     focusId = null;
     connectStream(targetDrive, '', true);
   } else {
+    if (focusId && answeredSlots.has(focusId)) {
+      const dec = decisionOf(focusId);
+      if (dec && !dec.open && !dec.answer) {
+        answeredSlots.delete(focusId);
+        focusId = null;
+      }
+    }
     render();
   }
 }
@@ -2232,7 +2279,10 @@ document.addEventListener('click', (event) => {
     setTimeout(() => { cancelDeferredClassic(); render(); }, 0);
     return;
   }
-  if (appletPreview.handleAppletClick(event, previewStore, () => render())) return;
+  if (appletPreview.handleAppletClick(event, previewStore, () => render(), (id) => {
+    const dec = decisionOf(id);
+    return Boolean(dec && !dec.open && !dec.answer);
+  })) return;
 
   const inspect = event.target.closest('[data-inspect-opt]');
   if (inspect) {
@@ -2480,9 +2530,9 @@ document.addEventListener('keydown', (event) => {
   }
   if (event.key === 'u') {
     const ctx = activeDecisionContext();
-    const preview = ctx?.item ? activeAppletPreview(ctx.item.id) : null;
-    if (appletPreview.handleAppletKeydown(event, { item: ctx?.item, preview, store: previewStore, route, onUpdate: () => render(), allowDigitPractice: false })) return;
     const dec = ctx?.item ? decisionOf(ctx.item.id) : null;
+    const preview = ctx?.item ? activeAppletPreview(ctx.item.id, ctx.item) : null;
+    if (appletPreview.handleAppletKeydown(event, { item: ctx?.item, preview, store: previewStore, route, withdrawn: Boolean(dec && !dec.open && !dec.answer), onUpdate: () => render(), allowDigitPractice: false })) return;
     if (ctx?.item && canUndo(dec)) { event.preventDefault(); submitUndo(ctx.item.id, dec?.answer_seq); }
   }
 });
