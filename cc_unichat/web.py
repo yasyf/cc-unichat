@@ -183,11 +183,10 @@ def replaced(state: State, id: str, log: Log | None) -> str:
 
 
 def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
-    id = replaced(state, id, log)
+    req, id = id, replaced(state, id, log)
+    alias = {"alias": req} if id != req else {}
     if id == pages.COST or (isinstance(s := state.subjects.get(id), pages.Page) and not pages.withdrawn(state, s)):
-        return {"kind": "page"} | pages.view(state, id, at)
-    if isinstance(s, pages.Page):
-        return None
+        return {"kind": "page"} | pages.view(state, id, at) | alias
     if isinstance(s, Ask):
         kept, _ = pages.units(state, [t.id for t in state.of(Task) if t.ask == id])
         posts = pages.posts_by(state)
@@ -207,7 +206,8 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
         return {"kind": "change"} | change_row(state, s, lane_names(state))
     if isinstance(s, Run):
         return {"kind": "run"} | run_row(state, s, lane_names(state), pages.produced(state))
-    return {"kind": "decision"} | decision_row(state, s, at, pages.posts_by(state)) if isinstance(s, Decision) else None
+    row = decision_row(state, s, at, pages.posts_by(state)) if isinstance(s, Decision) else None
+    return {"kind": "decision"} | row | alias if row is not None else None
 
 
 def citation(state: State, s: Ruling | Record) -> dict[str, Any]:

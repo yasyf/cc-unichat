@@ -341,9 +341,11 @@ function markPaint(field, metric = activeMetric) {
 }
 
 function decisionOf(id) {
-  const f = fetchedItems.get(id);
+  const raw = fetchedItems.get(id);
+  const target = raw?.aliasOf ?? id;
+  const f = raw?.aliasOf ? fetchedItems.get(target) : raw;
   if (f && f.kind === 'decision') return f;
-  return view?.decisions?.[id] ?? null;
+  return view?.decisions?.[target] ?? null;
 }
 
 function changeOf(id) {
@@ -353,8 +355,10 @@ function changeOf(id) {
 }
 
 function pageOf(id) {
-  const p = view?.pages?.[id];
-  const f = fetchedItems.get(id);
+  const raw = fetchedItems.get(id);
+  const target = raw?.aliasOf ?? id;
+  const p = view?.pages?.[target];
+  const f = raw?.aliasOf ? fetchedItems.get(target) : raw;
   return p && f && f.kind === 'page' ? { ...f, ...p } : (f && f.kind === 'page' ? f : p ?? null);
 }
 
@@ -478,12 +482,13 @@ function activeDecisionContext() {
   const list = visibleQueueItems();
   if ((route.page === 'page' || route.page === 'item') && route.id?.startsWith('page-dec-')) {
     const did = route.id.slice(5);
-    const fromList = list.find((q) => q.id === did);
+    const targetId = fetchedItems.get(did)?.aliasOf ?? did;
+    const fromList = list.find((q) => q.id === targetId);
     if (fromList) {
       focusId = fromList.id;
       return { item: fromList, index: list.indexOf(fromList), total: list.length, fromQueue: true, expandPage: true };
     }
-    const dec = decisionOf(did);
+    const dec = decisionOf(targetId);
     if (dec) {
       focusId = dec.id;
       return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false, expandPage: true };
@@ -493,12 +498,13 @@ function activeDecisionContext() {
     return { loadingItem: did };
   }
   if (route.page === 'item' && route.id) {
-    const fromList = list.find((q) => q.id === route.id || q.change === route.id);
+    const targetId = fetchedItems.get(route.id)?.aliasOf ?? route.id;
+    const fromList = list.find((q) => q.id === targetId || q.change === targetId);
     if (fromList) {
       focusId = fromList.id;
       return { item: fromList, index: list.indexOf(fromList), total: list.length, fromQueue: true };
     }
-    const dec = decisionOf(route.id);
+    const dec = decisionOf(targetId);
     if (dec) {
       focusId = dec.id;
       return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false };
@@ -523,7 +529,8 @@ function activeDecisionContext() {
     return { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change, ...(applet ? { applet } : {}) };
   };
   const requested = queueTargetId();
-  const direct = requested ? list.find((q) => q.id === requested) : null;
+  const targetRequested = requested ? (fetchedItems.get(requested)?.aliasOf ?? requested) : null;
+  const direct = targetRequested ? list.find((q) => q.id === targetRequested) : null;
   if (direct) {
     focusId = direct.id;
     return { item: direct, index: list.indexOf(direct), total: list.length, fromQueue: true };
@@ -744,25 +751,19 @@ function probeStreamSnapshot(params) {
 
 async function resolveUnknownItem(id) {
   if (!id) return null;
-  const existingCite = citationOf(id);
-  if (existingCite) return { kind: 'citation', cite: existingCite, drive: resolvedCitations.get(id)?.drive ?? view?.drive ?? null };
+  const resolvedCite = resolvedCitations.get(id);
+  const existingCite = view?.citations?.[id] ?? (resolvedCite?.cached ? null : resolvedCite?.cite ?? null);
+  if (existingCite) return { kind: 'citation', cite: existingCite, drive: resolvedCite?.drive ?? view?.drive ?? null };
   const existingAlias = laneAliasBase(id);
   if (existingAlias) return { kind: 'lane', base: existingAlias };
 
-  for (const d of view?.drives ?? knownDrives) {
-    const cached = readCachedDrive(d.id)?.view;
-    if (!cached) continue;
-    const alias = laneAliasBaseFromView(cached, id);
-    if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
-    const cite = cached.citations?.[id];
-    if (cite) { resolvedCitations.set(id, { cite, drive: d.id }); return { kind: 'citation', cite, drive: d.id }; }
-  }
-
   const seqAtStart = switchSeq;
   let probeFailed = false;
+  const liveDrives = new Set(!refreshing && view?.drive != null ? [view.drive] : []);
   const aboutView = await probeStreamSnapshot({ about: id });
   if (switchSeq !== seqAtStart) return null;
   if (aboutView) {
+    if (aboutView.drive != null) liveDrives.add(aboutView.drive);
     const alias = laneAliasBaseFromView(aboutView, id);
     if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
     if (aboutView.citations?.[id]) {
@@ -780,6 +781,7 @@ async function resolveUnknownItem(id) {
     const snap = await probeStreamSnapshot({ drive: d.id });
     if (switchSeq !== seqAtStart) return null;
     if (!snap) { probeFailed = true; continue; }
+    liveDrives.add(d.id);
     const alias = laneAliasBaseFromView(snap, id);
     if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
     if (snap.citations?.[id]) {
@@ -787,7 +789,20 @@ async function resolveUnknownItem(id) {
       return { kind: 'citation', cite: snap.citations[id], drive: d.id };
     }
   }
-  return probeFailed ? { kind: 'error' } : null;
+
+  if (probeFailed) {
+    for (const d of view?.drives ?? aboutView?.drives ?? knownDrives) {
+      if (liveDrives.has(d.id)) continue;
+      const cached = readCachedDrive(d.id)?.view;
+      if (!cached) continue;
+      const alias = laneAliasBaseFromView(cached, id);
+      if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
+      const cite = cached.citations?.[id];
+      if (cite) { resolvedCitations.set(id, { cite, drive: d.id, cached: true }); return { kind: 'citation', cite, drive: d.id }; }
+    }
+    return { kind: 'error' };
+  }
+  return null;
 }
 
 function classicViewUrl(hashHref) {
@@ -2206,6 +2221,35 @@ function streamAtOrPast(rev, streamSeq, streamDec) {
 
 async function fetchItem(id, force = false, conflict = null) {
   if (!id || (!force && fetchedItems.has(id))) return null;
+  const isValidItem = (data) => {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+    if (typeof data.id !== 'string' || !data.id) return false;
+    const sameId = data.id === id;
+    if (data.kind === 'decision') {
+      const validId = sameId
+        ? /^(?:dec-|[\w.-]+\/[\w.-]+#\d+(?:\.\d+)?@)/i.test(id)
+        : data.alias === id && /^dec-\d+$/.test(id) && /^dec-\d+$/.test(data.id);
+      return validId
+        && typeof data.open === 'boolean'
+        && Array.isArray(data.options)
+        && data.options.every((o) => typeof o === 'string' && o.length > 0);
+    }
+    if (data.kind === 'page') {
+      const validId = sameId
+        ? id.startsWith('page-')
+        : data.alias === id && /^page-dec-\d+$/.test(id) && /^page-dec-\d+$/.test(data.id);
+      return validId
+        && Array.isArray(data.blocks)
+        && Boolean(data.rows && typeof data.rows === 'object' && !Array.isArray(data.rows));
+    }
+    if (data.kind === 'change') {
+      return sameId
+        && (/^[\w.-]+\/[\w.-]+#\d+(?:\.\d+)?$/i.test(id) || /^(?:change|chg)-/i.test(id))
+        && typeof data.status === 'string'
+        && data.status.length > 0;
+    }
+    return false;
+  };
   const seqAtStart = switchSeq;
   const genAtStart = decisionSeenGen.get(id) ?? 0;
   const msgGenAtStart = streamMsgGen;
@@ -2214,32 +2258,55 @@ async function fetchItem(id, force = false, conflict = null) {
   itemFetchSeq.set(id, myFetch);
   const existing = fetchedItems.get(id);
   if (!existing || typeof existing !== 'object') fetchedItems.set(id, null);
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = 0;
   try {
     let row = null;
-    const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
-      headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
+    const read = (async () => {
+      const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
+        headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      const httpError = !res.ok && res.status && res.status !== 404;
+      const body = res.ok ? await res.json() : null;
+      return { ok: res.ok, httpError, body };
+    })();
+    read.catch(() => {});
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller?.abort();
+        reject(new Error('Item fetch timeout'));
+      }, 4000);
     });
-    const httpError = !res.ok && res.status && res.status !== 404;
-    if (res.ok) row = await res.json();
+    const { ok, httpError, body } = await Promise.race([read, timeout]);
+    clearTimeout(timer);
+    timer = 0;
+    if (ok) {
+      if (!isValidItem(body)) throw new Error('Invalid item response');
+      row = body;
+    }
     if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
+    const rowId = row?.id ?? id;
+    const isAlias = Boolean(row && rowId !== id);
     const rowSeq = row?.kind === 'decision' ? answerSeqOf(row.answer_seq) : null;
     const rowRev = conflict && row?.kind === 'decision'
       ? (!row.open && row.answer && rowSeq != null && rowSeq >= conflict.minSeq
         ? rowSeq
         : (row.open || (!row.answer && rowSeq == null)) ? conflict.reopenSeq : 0)
       : 0;
+    const targetActSeq = isAlias ? (receipts.get(rowId)?.actSeq ?? 0) : actSeqAtStart;
     const staleDecision = row?.kind === 'decision' && (
       rowRev
-        ? Boolean(view?.decisions && id in view.decisions) && streamAtOrPast(rowRev, lastStreamSeq, view.decisions[id])
+        ? Boolean(view?.decisions && rowId in view.decisions) && streamAtOrPast(rowRev, lastStreamSeq, view.decisions[rowId])
         : (
-          (decisionSeenGen.get(id) ?? 0) > genAtStart
-          || (view?.decisions && id in view.decisions && (
-            (actSeqAtStart && lastStreamSeq >= actSeqAtStart)
-            || (!actSeqAtStart && streamMsgGen > msgGenAtStart)
+          (!isAlias && (decisionSeenGen.get(id) ?? 0) > genAtStart)
+          || (view?.decisions && rowId in view.decisions && (
+            (targetActSeq && lastStreamSeq >= targetActSeq)
+            || (!targetActSeq && streamMsgGen > msgGenAtStart)
           ))
         )
     );
-    if (staleDecision) {
+    if (staleDecision && !isAlias) {
       if (fetchedItems.get(id) === null) fetchedItems.delete(id);
       return null;
     }
@@ -2260,8 +2327,16 @@ async function fetchItem(id, force = false, conflict = null) {
       }
     } else {
       if (rowRev) Object.defineProperty(row, '_rev', { value: rowRev });
-      fetchedItems.set(id, row);
-      if (row.kind === 'decision') reconcileDecisionReceipt(id, row);
+      if (isAlias) {
+        fetchedItems.set(id, { aliasOf: rowId });
+        if (!staleDecision && !fetchedItems.get(rowId)?._rev) {
+          fetchedItems.set(rowId, row);
+          if (row.kind === 'decision') reconcileDecisionReceipt(rowId, row);
+        }
+      } else {
+        fetchedItems.set(id, row);
+        if (row.kind === 'decision') reconcileDecisionReceipt(id, row);
+      }
     }
     if (itemFetchSeq.get(id) === myFetch) itemFetchSeq.delete(id);
     if (maybeReload()) return row;
@@ -2278,6 +2353,7 @@ async function fetchItem(id, force = false, conflict = null) {
     }
     return null;
   } finally {
+    clearTimeout(timer);
     if (itemFetchSeq.get(id) === myFetch) itemFetchSeq.delete(id);
   }
 }
@@ -2795,6 +2871,9 @@ window.addEventListener('hashchange', () => {
   for (const [id, item] of fetchedItems) {
     if (item === 'error') fetchedItems.delete(id);
   }
+  for (const [id, entry] of resolvedCitations) {
+    if (entry?.cached) resolvedCitations.delete(id);
+  }
   if (
     route.page === 'queue'
     && !queueTargetId()
@@ -3248,6 +3327,7 @@ document.addEventListener('click', (event) => {
   if (retryItem) {
     const id = retryItem.dataset.retryItem;
     if (fetchedItems.get(id) === 'error') fetchedItems.delete(id);
+    if (resolvedCitations.get(id)?.cached) resolvedCitations.delete(id);
     render();
     return;
   }
