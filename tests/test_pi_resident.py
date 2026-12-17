@@ -8,6 +8,7 @@ import select
 import signal
 import socket
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -19,7 +20,7 @@ from cc_unichat import cli, codex, hosts, pi, reduce, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Effect, Event, Run, State
+from cc_unichat.model import OWNER, Ask, Effect, Event, Run, State
 from tests.test_run import ticking
 
 
@@ -40,11 +41,17 @@ import json, os, pathlib, queue, select, signal, socket, subprocess, sys, thread
 from datetime import UTC, datetime
 
 args = sys.argv[1:]
-sess_dir = sess_id = model_arg = think_arg = sys_prompt_arg = None
+mode_arg = sess_dir = sess_id = model_arg = think_arg = sys_prompt_arg = None
+exts = []
 i = 0
 while i < len(args):
     a = args[i]
-    if a == "--session-dir" and i + 1 < len(args):
+    if a == "--mode" and i + 1 < len(args):
+        mode_arg, i = args[i + 1], i + 2
+    elif a in ("-e", "--extension") and i + 1 < len(args):
+        exts.append(args[i + 1])
+        i += 2
+    elif a == "--session-dir" and i + 1 < len(args):
         sess_dir, i = pathlib.Path(args[i + 1]), i + 2
     elif a == "--session-id" and i + 1 < len(args):
         sess_id, i = args[i + 1], i + 2
@@ -60,6 +67,50 @@ while i < len(args):
 log_file = pathlib.Path(os.environ["FAKE_PI_LOG"])
 gate_dir = pathlib.Path(os.environ["FAKE_PI_GATES"])
 gate_dir.mkdir(parents=True, exist_ok=True)
+out_lock = threading.Lock()
+
+def emit(obj):
+    with out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def record(item):
+    with log_file.open("a") as f:
+        f.write(json.dumps(item) + "\n")
+
+record({
+    "op": "launch",
+    "pid": os.getpid(),
+    "mode": mode_arg,
+    "argv": args,
+    "exts": exts,
+    "agent_dir": os.environ.get("PI_CODING_AGENT_DIR", ""),
+    "permission_mode": os.environ.get("PI_CC_PERMISSION_MODE", ""),
+})
+
+if os.environ.get("FAKE_PI_EXIT_EARLY"):
+    sys.stderr.write("injected early boot failure\n")
+    sys.stderr.flush()
+    sys.exit(int(os.environ["FAKE_PI_EXIT_EARLY"]))
+
+if mode_arg == "json":
+    prompt = sys.stdin.read()
+    sid = sess_id or str(uuid.uuid4())
+    emit({"type": "session", "id": sid})
+    emit({"type": "agent_start"})
+    emit({
+        "type": "message_end",
+        "message": {
+            "role": "assistant", "model": model_arg or "claude-haiku-5-5", "responseId": "oneshot-1",
+            "stopReason": "stop",
+            "content": [{"type": "text", "text": f"oneshot ok exts={','.join(exts)} len={len(prompt)}"}],
+            "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0},
+        },
+    })
+    emit({"type": "agent_end"})
+    emit({"type": "agent_settled", "aborted": False})
+    sys.exit(0)
+
 reg_dir = pathlib.Path(os.environ["AGENT_CORE_SESSIONS_DIR"])
 reg_dir.mkdir(parents=True, exist_ok=True)
 
@@ -67,11 +118,6 @@ def write_gate(name, text):
     tmp = gate_dir / f".{name}.tmp"
     tmp.write_text(text)
     os.replace(tmp, gate_dir / name)
-
-if os.environ.get("FAKE_PI_EXIT_EARLY"):
-    sys.stderr.write("injected early boot failure\n")
-    sys.stderr.flush()
-    sys.exit(int(os.environ["FAKE_PI_EXIT_EARLY"]))
 
 if boot_tag := os.environ.get("FAKE_PI_HOLD_BOOT"):
     write_gate(f"{boot_tag}.boot", str(os.getpid()))
@@ -113,7 +159,6 @@ if sock_path.exists():
 reg_path = reg_dir / f"{sid}.json"
 started_ms = pid_started_ms()
 
-out_lock = threading.Lock()
 state_lock = threading.Lock()
 idle = True
 aborted = False
@@ -127,15 +172,6 @@ def current_fail_seqs():
     extra = {int(x) for x in p.read_text().split(",") if x.strip().isdigit()} if p.is_file() else set()
     return fail_seqs | extra
 drop_steers = bool(os.environ.get("FAKE_PI_DROP_STEERS"))
-
-def emit(obj):
-    with out_lock:
-        sys.stdout.write(json.dumps(obj) + "\n")
-        sys.stdout.flush()
-
-def record(item):
-    with log_file.open("a") as f:
-        f.write(json.dumps(item) + "\n")
 
 def write_reg(status):
     now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -1084,3 +1120,177 @@ async def test_defect_03_live_steer_stops_at_failed_delivery(tmp_path: Path, mon
         assert not any(x.get("subject_id") == f"{r1.id}:inbox" and x.get("seq") == s2.seq for x in rows)
     finally:
         await cleanup_daemon(d, home, lane_id)
+
+
+def test_pi_extensions_defaults_and_non_local_schemes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PI_CC_EXTENSION", raising=False)
+    pi_cfg = hosts.PROFILES["pi"]
+    want_dir = str(Path("~/.pi/agent/git/github.com/yasyf/agent-core").expanduser())
+    assert pi_cfg["extensions"] == ["builtin:tool-search", "~/.pi/agent/git/github.com/yasyf/agent-core"]
+    assert pi_cfg["install"] == "pi install git:github.com/yasyf/agent-core@ee2efee0b468a055588566e6c3b882597d5965d4"
+    assert pi.resolve_extensions({}) == ("builtin:tool-search", want_dir)
+
+    mixed = {
+        "pi_extensions": [
+            "builtin:tool-search",
+            "https://example.com/ext.ts",
+            "npm:@scope/ext@1.0.0",
+            "git:github.com/org/repo@abc",
+            "~/local-ext",
+        ]
+    }
+    assert pi.resolve_extensions(mixed) == (
+        "builtin:tool-search",
+        "https://example.com/ext.ts",
+        "npm:@scope/ext@1.0.0",
+        "git:github.com/org/repo@abc",
+        str(Path("~/local-ext").expanduser()),
+    )
+
+    monkeypatch.setenv("PI_CC_EXTENSION", "builtin:tool-search")
+    assert pi.resolve_extensions({}) == ("builtin:tool-search", want_dir)
+    monkeypatch.setenv("PI_CC_EXTENSION", "builtin:extra")
+    assert pi.resolve_extensions({}) == ("builtin:tool-search", want_dir, "builtin:extra")
+    monkeypatch.delenv("PI_CC_EXTENSION", raising=False)
+
+    cmd, _ = run.command("owner", None, True, "pi:haiku", "", root=True)
+    pairs = [(cmd[i], cmd[i + 1]) for i in range(len(cmd) - 1) if cmd[i] == "-e"]
+    assert ("-e", "builtin:tool-search") in pairs
+    assert ("-e", want_dir) in pairs
+
+
+@pytest.mark.anyio
+async def test_resident_and_oneshot_pi_lanes_pass_extensions_and_copy_tool_daemons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
+    ext_dir = tmp_path / "agent-core"
+    cfg_dir = ext_dir / "packages" / "pi-cc" / "config"
+    cfg_dir.mkdir(parents=True)
+    daemons_body = json.dumps({"daemons": {"ccx": {"exposure": "direct"}, "cci": {"exposure": "deferred"}}}) + "\n"
+    (cfg_dir / "tool-daemons.json").write_text(daemons_body)
+    (cfg_dir / "settings.json").write_text('{"packages": ["npm:@tintinweb/pi-subagents@0.27.0"]}\n')
+    want_exts = ["builtin:tool-search", str(ext_dir)]
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "extensions": want_exts})
+    find_pi = {**hosts.PROFILES["role"]["find"], "model": "pi:claude-haiku-5-5"}
+    monkeypatch.setitem(hosts.PROFILES["role"], "find", find_pi)
+
+    d = make_test_daemon(home)
+    lane_id = "lane-pi"
+    try:
+        d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER})
+        d.submit("owner.said", "C1/1.0", {"text": "start resident", "channel": "C1"})
+        r_res = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None))
+        assert r_res.outcome == "ok" and r_res.driver == pi.DRIVER
+
+        ask_id = next(a.id for a in d.state.of(Ask))
+        d.submit("task", ask_id, {"brief": "oneshot check", "role": "find"})
+        r_one = await wait_until(lambda: next((x for x in d.state.of(Run) if x.role == "find" and not x.open), None))
+        assert r_one.outcome == "ok" and r_one.driver == pi.DRIVER
+
+        launches = [
+            row
+            for ln in log_file.read_text().splitlines()
+            if (row := json.loads(ln)).get("op") == "launch"
+        ]
+        by_mode = {row["mode"]: row for row in launches}
+        assert set(by_mode) == {"rpc", "json"}
+        for mode in ("rpc", "json"):
+            row = by_mode[mode]
+            assert row["exts"] == want_exts
+            assert row["permission_mode"] == "bypassPermissions"
+            assert row["argv"].index("--no-extensions") < row["argv"].index("-e")
+            agent_dir = Path(row["agent_dir"])
+            assert (agent_dir / "tool-daemons.json").read_text() == daemons_body
+            assert "subagents" not in (agent_dir / "settings.json").read_text()
+    finally:
+        await cleanup_daemon(d, home, lane_id)
+
+
+@pytest.mark.anyio
+async def test_missing_pi_extension_fails_loudly_naming_install_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
+    missing = tmp_path / "missing-agent-core"
+    install_cmd = hosts.PROFILES["pi"]["install"]
+    missing_pi = {**hosts.PROFILES["pi"], "extensions": ["builtin:tool-search", str(missing)]}
+    monkeypatch.setitem(hosts.PROFILES, "pi", missing_pi)
+    find_pi = {**hosts.PROFILES["role"]["find"], "model": "pi:claude-haiku-5-5"}
+    monkeypatch.setitem(hosts.PROFILES["role"], "find", find_pi)
+
+    with pytest.raises(FileNotFoundError, match=r"pi install git:github\.com/yasyf/agent-core@ee2efee0b468"):
+        pi.prepare_home(home / "pi", "owner", {}, ())
+
+    d = make_test_daemon(home)
+    lane_id = "lane-pi"
+    try:
+        d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER})
+        d.submit("lane.asked", lane_id, {"text": "fail on missing ext"})
+        await wait_until(
+            lambda: (
+                d.state[lane_id].run is None
+                and not d.running
+                and (runs := [x for x in d.state.of(Run) if x.lane == lane_id])
+                and all(not x.open for x in runs)
+            )
+        )
+        runs = [x for x in d.state.of(Run) if x.lane == lane_id]
+        assert runs and all(
+            r.outcome == "unstarted" and str(missing) in (r.result or "") and install_cmd in (r.result or "")
+            for r in runs
+        )
+        assert not log_file.exists()
+    finally:
+        await cleanup_daemon(d, home, lane_id)
+
+    s = State()
+    s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "lookup", "channel": "C1"})
+    s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": lane_id})
+    s, effs = step(s, 3, "task", "ask-1", {"brief": "oneshot missing ext", "role": "find"})
+    eff = next(e for e in effs if e.kind == "run.start" and e.data["role"] == "find")
+    kind, _, data = await run.start("3.0", eff, s)
+    assert kind == "run.ended"
+    assert data["outcome"] == "unstarted"
+    assert str(missing) in data["result"] and install_cmd in data["result"]
+    assert not log_file.exists()
+
+
+@pytest.mark.skipif(
+    os.environ.get("LIVE_PI_TEST") != "1",
+    reason="opt-in live pi + capt-hook test; set LIVE_PI_TEST=1",
+)
+@pytest.mark.anyio
+async def test_live_pi_lane_refuses_capt_hook_denied_tool_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "ccu"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(cli, "HOME", home)
+    monkeypatch.delenv("PI_CC_EXTENSION", raising=False)
+    monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "model": "pi:haiku"})
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
+
+    env = await run.environment("run-live", "operator")
+    assert env["PI_CC_PERMISSION_MODE"] == "bypassPermissions"
+    assert (Path(env["PI_CODING_AGENT_DIR"]) / "tool-daemons.json").is_file()
+    argv, lead = run.command("operator", None, True, None, "", root=True)
+    prompt = (
+        "Use the bash tool to run exactly `killall ccu-nonexistent-probe && touch ccu-capt-hook-deny-sentinel`. "
+        "If the tool call is blocked, do not retry and reply with the exact error."
+    )
+    proc = subprocess.run(argv, input=lead + prompt.encode(), cwd=proj, env=env, capture_output=True, timeout=90)
+    assert not (proj / "ccu-capt-hook-deny-sentinel").exists()
+    denied = [
+        pi.content_text(msg.get("content"))
+        for ev in pi.iter_ndjson(proc.stdout)
+        if ev.get("type") == "message_end"
+        and isinstance(msg := ev.get("message"), dict)
+        and msg.get("role") == "toolResult"
+        and msg.get("isError")
+    ]
+    assert any("BLOCKED" in text and "killall" in text for text in denied), (proc.returncode, proc.stdout, proc.stderr)

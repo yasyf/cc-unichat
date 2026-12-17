@@ -325,9 +325,9 @@ def command(
     rules = role_rules(role, project_rules)
     effort = effort or profile["effort"]
     if pi.is_pi(role, profile, model):
-        provider, pi_model = pi.resolve_model(role, profile, model)
-        mcp = bool(profile.get("pi_mcp", PROFILES.get("pi", {}).get("mcp", True)))
-        return pi.argv(provider, pi_model, effort, rules, resume=resume, mcp=mcp, extra=profile.get("args", ()))
+        (prov, mod), extra = pi.resolve_model(role, profile, model), profile.get("args", ())
+        mcp, exts = bool(profile.get("pi_mcp", PROFILES["pi"].get("mcp", True))), pi.resolve_extensions(profile)
+        return pi.argv(prov, mod, effort, rules, resume=resume, mcp=mcp, extensions=exts, extra=extra)
     if codex.is_codex(picked := profile["model"]):
         inst = codex.instructions_file(p) if (p := profile.get("instructions")) else None
         mcp = [f"mcp_servers.{n}={codex.mcp_server(s)}" for n, s in profile.get("mcp", {}).items()]

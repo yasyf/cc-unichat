@@ -30,7 +30,7 @@ QUIET = frozenset(
     "thinking_level_changed session_info_changed compaction_start auto_retry_start".split()
 )
 DEFAULT_FLAGS = ("--offline", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes")
-SAFE_ID = re.compile(r"[^A-Za-z0-9._-]+")
+SAFE_ID, TOOL_DAEMONS = re.compile(r"[^A-Za-z0-9._-]+"), "packages/pi-cc/config/tool-daemons.json"
 PRELUDE = (
     "f=$(mktemp); trap 'rm -f \"$f\"' EXIT; "
     'dd bs=1 count="$1" of="$f" 2>/dev/null; shift; "$@" --append-system-prompt "$f" -p'
@@ -73,14 +73,14 @@ def resolve_binary() -> str:
     return found or "pi"
 
 
+def local_ext(spec: str) -> bool:
+    return not (spec.lower().startswith(("builtin:", "npm:", "git:", "github:")) or "://" in spec)
+
+
 def resolve_extensions(profile: Mapping[str, Any]) -> tuple[str, ...]:
-    raw = profile.get("pi_extensions")
-    cfg = ((PROFILES.get("pi") or {}).get("extensions") or ()) if raw is None else raw
-    exts = [str(Path(str(e)).expanduser()) for e in cfg if str(e).strip()]
-    env_ext = os.environ.get("PI_CC_EXTENSION", "").strip()
-    if env_ext and (p := str(Path(env_ext).expanduser())) not in exts:
-        exts.append(p)
-    return tuple(exts)
+    cfg = ((PROFILES.get("pi") or {}).get("extensions") or ()) if (r := profile.get("pi_extensions")) is None else r
+    items = [s for e in (*cfg, os.environ.get("PI_CC_EXTENSION", "")) if (s := str(e).strip())]
+    return tuple(dict.fromkeys(str(Path(s).expanduser()) if local_ext(s) else s for s in items))
 
 
 def config_fingerprint(*parts: Any) -> str:
@@ -104,14 +104,13 @@ def write_atomic(path: Path, data: str | bytes, *, mode: int = 0o600) -> None:
 def prepare_home(
     home: Path, role: str, profile: Mapping[str, Any], verbs: Sequence[str], *, python: str = sys.executable
 ) -> tuple[Path, Path]:
-    agent_dir, sess_dir = home / "agents" / role, home / "sessions"
+    agent_dir, sess_dir, pi_cfg = home / "agents" / role, home / "sessions", PROFILES.get("pi") or {}
+    local, hint = [Path(e) for e in resolve_extensions(profile) if local_ext(e)], pi_cfg.get("install", "pi install")
+    if missing := [str(p) for p in local if not p.exists()]:
+        raise FileNotFoundError(f"missing pi extension {', '.join(missing)}; run: {hint}")
     for d in (agent_dir, sess_dir):
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
-    want_cfg = json.dumps({"cacheWarming": "off", "quietStartup": True}, indent=2) + "\n"
-    if not (sf := agent_dir / "settings.json").is_file() or sf.read_text() != want_cfg:
-        sf.write_text(want_cfg)
-    pi_cfg, servers = PROFILES.get("pi") or {}, {}
-    exp = pi_cfg.get("exposure", "direct")
+    exp, servers = pi_cfg.get("exposure", "direct"), {}
     if profile.get("pi_mcp", pi_cfg.get("mcp", True)):
         servers["ccu"] = {
             "command": python,
@@ -121,13 +120,14 @@ def prepare_home(
         }
     for name, spec in (profile.get("mcp") or {}).items():
         servers[name] = {k: v for k, v in spec.items() if k != "type"} | {"exposure": spec.get("exposure", exp)}
-    mcp_file = agent_dir / "mcp.json"
-    if servers:
-        want_mcp = json.dumps({"mcpServers": servers}, indent=2) + "\n"
-        if not mcp_file.is_file() or mcp_file.read_text() != want_mcp:
-            mcp_file.write_text(want_mcp)
-    elif mcp_file.exists():
-        mcp_file.unlink()
+    cfg = json.dumps({"cacheWarming": "off", "quietStartup": True}, indent=2) + "\n"
+    mcp = json.dumps({"mcpServers": servers}, indent=2) + "\n" if servers else None
+    daemons = next((f.read_text() for p in local if (f := p / TOOL_DAEMONS).is_file()), None)
+    for name, want in (("settings.json", cfg), ("mcp.json", mcp), ("tool-daemons.json", daemons)):
+        if want is None:
+            (agent_dir / name).unlink(missing_ok=True)
+        elif not (dst := agent_dir / name).is_file() or dst.read_text() != want:
+            dst.write_text(want)
     return agent_dir, sess_dir
 
 
@@ -163,13 +163,13 @@ def argv(
     session_dir: Path | None = None,
     resume: str | None = None,
     mcp: bool = True,
+    extensions: Sequence[str] = (),
     extra: Sequence[str] = (),
 ) -> tuple[list[str], bytes]:
-    cmd = pi_argv(provider, model, effort, mode="json", session_dir=session_dir, resume=resume, mcp=mcp, extra=extra)
-    if not rules:
-        return [*cmd, "-p"], b""
-    lead = rules.encode("utf-8")
-    return ["sh", "-c", PRELUDE, "_", str(len(lead)), *cmd], lead
+    cmd = pi_argv(
+        provider, model, effort, mode="json", session_dir=session_dir, resume=resume, mcp=mcp, extensions=extensions
+    ) + list(extra)
+    return (["sh", "-c", PRELUDE, "_", str(len(lead := rules.encode())), *cmd], lead) if rules else ([*cmd, "-p"], b"")
 
 
 def sessions_dir() -> Path:
