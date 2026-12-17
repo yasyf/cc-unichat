@@ -459,7 +459,7 @@ def item(
     ask, change = owning(state, decision.id), state[decision.change] if isinstance(decision, Approval) else None
     kinds = (
         (Change, 0, "change", lambda s: s.title or s.id),
-        (Task, 1, "task", lambda s: pages.heading(s.title, s.brief, 60)),
+        (Task, 1, "task", lambda s: pages.heading((a := s.advances.strip()) or s.title, a or s.brief, 60)),
         (Decision, 2, "decision", lambda s: title(s.doc) or s.title or s.id),
         (Ask, 3, "ask", lambda s: pages.ask_heading(state, s, 60)),
     )
