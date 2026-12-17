@@ -932,6 +932,10 @@
         {
           "kind": "text",
           "text": "Replay tests ran 500 simulated app terminations mid-batch. The local journal file recovered every committed record in sequence order with 1.4 ms median write overhead."
+        },
+        {
+          "kind": "text",
+          "text": "Evidence: [WAL crash-recovery benchmark](#/item/task-5019) · [Replay verification run](#/item/run-5019) · [Harbor sync overview](#/item/ask-501) · [Payload compression decision](#/item/dec-5008)."
         }
       ],
       "rows": {}
