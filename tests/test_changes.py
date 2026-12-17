@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -12,11 +13,11 @@ import pytest
 from click.testing import CliRunner
 from spawnllm import _core
 
-from cc_unichat import changes, cli, context, meta, picture, reduce, run, slack
+from cc_unichat import changes, cli, context, meta, picture, reduce, run, slack, webhook
 from cc_unichat.changes import IDLE, VERDICT_LEASE, Approval, Change, Repo, plugin, since
 from cc_unichat.daemon import Daemon
 from cc_unichat.doc import Doc
-from cc_unichat.effects import Outcome
+from cc_unichat.effects import EXECUTORS, Outcome
 from cc_unichat.intake import event_of
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Effect, Post, Run, State, Wait, until
@@ -2862,3 +2863,78 @@ def test_an_open_card_rereads_its_change_hourly_so_a_merge_outside_the_card_clea
     effects = read(story, state="merged")
     assert Effect("publish", {"post": CARD}) in effects and story.state.defects == {}
     assert not story.state[APPROVAL].open and not story.state[PR].open
+
+
+@pytest.mark.parametrize(("mode", "trigger"), [("hourly", "deadline.fired"), ("catchup", "github.missed")])
+async def test_held_pending_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, trigger: str) -> None:
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    clock, reason, gh_calls, seen = [1_700_010_000.0], "wait for prerequisite PR", [], []
+    rollup = [{"name": "test", "status": "IN_PROGRESS"}, {"name": "lint", "conclusion": "SUCCESS"}]
+    live = ("change.read", "change.grade", "enqueue", "withdraw")
+    async def fake_gh(*argv: str) -> str:
+        gh_calls.append(argv)
+        assert argv[:2] == ("api", "graphql") and "mergeStateStatus" not in argv[-1], argv
+        return pulled(argv[-1], "o/r", rollup=rollup, files=("a.py",))
+    async def run_effect(id: str, effect: Effect, state: State) -> Outcome | None:
+        seen.append((effect.kind, dict(effect.data)))
+        if (k := effect.kind) in live:
+            return await EXECUTORS[k](id, effect, state)
+        return ("post.published", effect.data["post"], {"ref": f"C1/{id}"}) if k == "publish" else None
+    monkeypatch.setattr(changes, "gh", fake_gh)
+    executors = dict.fromkeys((*live, "publish", "run.start", "title"), run_effect)
+    async def drain(d: Daemon) -> None:
+        while tasks := [t for t in d.running if not t.done()]:
+            await asyncio.gather(*tasks)
+    async def ccu(d: Daemon, *args: str) -> dict[str, object]:
+        res = await asyncio.to_thread(CliRunner().invoke, cli.main, list(args))
+        assert res.exit_code == 0, res.output
+        await drain(d)
+        return json.loads(res.output)
+    async def row(d: Daemon, sub: str = PR) -> dict[str, object]:
+        return await ccu(d, "show", sub, "--json")
+
+    keys = ("head", "checks", "verdict", "fresh", "ready", "holder", "why", "marked", "queued")
+    db, sock, daemons = tmp_path / "log.db", tmp_path / "ccu.sock", []
+    try:
+        daemons.append(d := Daemon(Log(db), executors, now=lambda: clock[0]))
+        d.submit("lane.asked", "lane-a", {"text": "fix it", "channel": "C1"})
+        d.submit("task", f"ask-{d.state.seq}", {"brief": "open PR", "role": "operator"})
+        await drain(d)
+        held = (False, holder := next(r.id for r in d.state.of(Run) if r.role == "operator"), reason, None, None)
+        async with await d.listen(sock):
+            monkeypatch.setenv("CCU_RUN", holder)
+            await ccu(d, "change", PR, "--head", H1)
+            await ccu(d, "change", PR, "--hold", reason)
+            before = await row(d)
+            assert [before[k] for k in keys] == [H1, {"test": "in_progress", "lint": "success"}, "pending", True, *held]
+            assert (await row(d, APPROVAL))["closed"] == "withdrawn" and sum(k == "publish" for k, _ in seen) == 2
+            d.submit("run.ended", holder, {"outcome": "ok"})
+            d.submit("inbox.read", rid := d.state["lane-a"].run, {"read": len(d.state[rid].inbox)})
+            d.submit("run.ended", rid, {"outcome": "ok"})
+            await drain(d)
+            seen[:], gh_calls[:], mark, rollup[0] = [], [], d.state.seq, {"name": "test", "conclusion": "SUCCESS"}
+            if mode == "hourly":
+                clock[0], d.drift = (due := d.state[PR].wait.deadline), due - time.monotonic()
+                d.fire()
+            else:
+                async with await webhook.listen(d, webhook.secret(tmp_path), port=0):
+                    pass
+            await drain(d)
+            want = [H1, {"test": "success", "lint": "success"}, "green", True, *held]
+            assert seen == [("change.read", {"change": PR, "head": H1}), ("change.grade", {"change": PR, "head": H1})]
+            assert len(gh_calls) == 1 and gh_calls[0][:2] == ("api", "graphql")
+            assert [e.kind for e in d.log.events() if e.seq > mark] == [trigger, "change.read", "change.graded"]
+            assert [(after := await row(d))[k] for k in keys] == want
+            assert (await row(d, APPROVAL))["closed"] == "withdrawn" and (await row(d, "lane-a"))["run"] is None
+            assert not d.state.defects and (mode != "hourly" or after["wait"]["deadline"] == clock[0] + IDLE)
+        d.timer and d.timer.cancel()
+        d.log.db.close()
+        daemons.append(d2 := Daemon(Log(db), executors, now=lambda: clock[0]))
+        seen[:], gh_calls[:] = [], []
+        async with await d2.listen(sock):
+            assert [(await row(d2))[k] for k in keys] == want
+            assert (await row(d2, APPROVAL))["closed"] == "withdrawn" and not (seen or gh_calls or d2.state.defects)
+    finally:
+        for d in daemons:
+            d.timer and d.timer.cancel()
+            d.log.db.close()
