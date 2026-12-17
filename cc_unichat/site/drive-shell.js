@@ -804,11 +804,14 @@ function clearPendingPreviewRestore(pending = pendingPreviewRestore, force = fal
   if (force || (!pending.originalOpen && !pending.drawerOpen)) pendingPreviewRestore = null;
 }
 
-function isHistoryTraversal() {
+function navigationType() {
   const nav = typeof performance !== 'undefined' ? performance.getEntriesByType?.('navigation')?.[0] : null;
-  if (nav?.type) return nav.type === 'back_forward';
-  return typeof performance !== 'undefined' && performance.navigation?.type === 2;
+  if (nav?.type) return nav.type;
+  const legacy = typeof performance !== 'undefined' ? performance.navigation?.type : null;
+  return legacy === 2 ? 'back_forward' : legacy === 1 ? 'reload' : 'navigate';
 }
+
+const isHistoryTraversal = () => navigationType() === 'back_forward';
 
 function pendingPreviewTargetStatus(pending, ctx = activeDecisionContext()) {
   if (!pending) return 'mismatch';
@@ -1068,6 +1071,29 @@ function readReturnTarget() {
   return saved;
 }
 
+function markReturnPending(active) {
+  const saved = readReturnTarget();
+  if (!saved || (saved.pending === true) === active) return;
+  const { pending: _, ...rest } = saved;
+  saveReturnTarget(active ? { ...rest, pending: true } : rest);
+}
+
+function armPendingReturn(requirePending = false) {
+  const saved = readReturnTarget();
+  if (!saved || (requirePending && saved.pending !== true)) {
+    pendingReturn = null;
+    return;
+  }
+  pendingReturn = saved;
+  markReturnPending(true);
+}
+
+function clearPendingReturn() {
+  if (!pendingReturn) return;
+  pendingReturn = null;
+  markReturnPending(false);
+}
+
 function findReturnTarget(scope, pending) {
   const keyMatches = [...scope.querySelectorAll(`[data-key="${CSS.escape(pending.key)}"]`)];
   const candidate = keyMatches.length === pending.keyCount ? keyMatches[pending.index] ?? null : null;
@@ -1088,7 +1114,7 @@ function restoreReturnTarget(main, ctx) {
   if (!pendingReturn || !main) return;
   const pending = pendingReturn;
   if (!ctx?.item || (pending.decId && ctx.item.id !== pending.decId)) {
-    if (!refreshing) pendingReturn = null;
+    if (!refreshing) clearPendingReturn();
     return;
   }
   const waiting = refreshing || itemFetchSeq.has(`page-${ctx.item.id}`);
@@ -1097,7 +1123,7 @@ function restoreReturnTarget(main, ctx) {
   for (const foldKey of pending.folds ?? []) {
     const fold = $(`details[data-key="${CSS.escape(foldKey)}"]`, scope);
     if (!fold) {
-      if (!waiting) pendingReturn = null;
+      if (!waiting) clearPendingReturn();
       return;
     }
     folds.push(fold);
@@ -1105,14 +1131,14 @@ function restoreReturnTarget(main, ctx) {
   }
   const target = findReturnTarget(scope, pending);
   if (!target) {
-    if (!waiting) pendingReturn = null;
+    if (!waiting) clearPendingReturn();
     return;
   }
   if (!canRestoreReturnFocus(main, target)) {
-    pendingReturn = null;
+    clearPendingReturn();
     return;
   }
-  pendingReturn = null;
+  clearPendingReturn();
   for (const fold of folds) fold.open = true;
   target.focus();
 }
@@ -1972,8 +1998,8 @@ function render() {
     retireMismatchedPreviewRestore(pendingPreviewRestore, ctx);
   }
   if (pendingReturn) {
-    if ((ctx?.citation || ctx?.missingItem) && !refreshing) pendingReturn = null;
-    else if (ctx?.loadingItem && pendingReturn.decId && ctx.loadingItem !== pendingReturn.decId) pendingReturn = null;
+    if ((ctx?.citation || ctx?.missingItem) && !refreshing) clearPendingReturn();
+    else if (ctx?.loadingItem && pendingReturn.decId && ctx.loadingItem !== pendingReturn.decId) clearPendingReturn();
   }
   if (ctx?.citation) {
     appletPreview.patchDom(main, renderCitationCard(ctx.citation));
@@ -2643,7 +2669,7 @@ function moveFocusedOption(delta) {
 }
 
 function openSwitcher() {
-  pendingReturn = null;
+  clearPendingReturn();
   const details = $('.ds-switcher');
   if (!details) return;
   details.open = true;
@@ -2692,7 +2718,7 @@ window.addEventListener('hashchange', () => {
   const prevRoute = route;
   deferredClassic = null;
   syncRoute();
-  pendingReturn = readReturnTarget();
+  armPendingReturn(false);
   if (
     route.page === 'queue'
     && !queueTargetId()
@@ -2725,7 +2751,7 @@ window.addEventListener('pageshow', (event) => {
   const wasReloading = reloading;
   reloading = false;
   syncRoute();
-  pendingReturn = readReturnTarget();
+  armPendingReturn(false);
   restoreReturnTarget($('#main'), activeDecisionContext());
   if (wasReloading || !stream) connectStream(streamDrive ?? undefined, routeAbout(), false);
 });
@@ -2742,7 +2768,6 @@ window.addEventListener('message', (event) => {
   }
 });
 
-const cancelPendingReturn = () => { pendingReturn = null; };
 const cancelPendingPreviewScroll = () => {
   if (!pendingPreviewRestore) return;
   pendingPreviewRestore.userScrolled = true;
@@ -2750,13 +2775,13 @@ const cancelPendingPreviewScroll = () => {
 };
 const onUserInteract = () => {
   cancelPendingPreviewScroll();
-  cancelPendingReturn();
+  clearPendingReturn();
 };
 window.addEventListener('wheel', onUserInteract, { passive: true });
 window.addEventListener('touchstart', onUserInteract, { passive: true });
 window.addEventListener('pointerdown', onUserInteract, { passive: true });
 window.addEventListener('keydown', (event) => {
-  if (!['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) cancelPendingReturn();
+  if (!['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) clearPendingReturn();
   const cancelKey = event.key === 'Tab'
     ? (!event.metaKey && !event.ctrlKey && !event.altKey)
     : ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key);
@@ -2766,14 +2791,14 @@ document.addEventListener('focusin', (event) => {
   if (!pendingReturn) return;
   const target = event.target;
   if (target instanceof Element && target !== document.body && target !== document.documentElement && target !== $('#main')) {
-    cancelPendingReturn();
+    clearPendingReturn();
   }
 }, true);
 window.addEventListener('load', () => restorePreviewScroll());
 document.fonts?.ready?.then(() => restorePreviewScroll());
 
 document.addEventListener('toggle', (event) => {
-  if (event.target?.matches?.('.ds-switcher')) cancelPendingReturn();
+  if (event.target?.matches?.('.ds-switcher')) clearPendingReturn();
   if (event.target?.matches?.('.preview-original, .preview-option-drawer')) savePreviewHandoffState();
 }, true);
 
@@ -2801,7 +2826,7 @@ document.addEventListener('focusout', (event) => {
 
 function switchDrive(targetDrive) {
   evidenceNavSeq += 1;
-  pendingReturn = null;
+  clearPendingReturn();
   deferredClassic = null;
   hideCitation(true);
   clearKbdFeedback();
@@ -3149,7 +3174,7 @@ document.addEventListener('click', (event) => {
 });
 
 document.addEventListener('input', (event) => {
-  cancelPendingReturn();
+  clearPendingReturn();
   if (appletPreview.handleAppletInput(event, previewStore)) return;
   if (event.target.matches('.ds-switcher-filter')) {
     switcherFilter = event.target.value;
@@ -3405,5 +3430,11 @@ if (!location.hash || location.hash === '#main') {
   syncRoute();
 }
 restorePreviewHandoffState();
-pendingReturn = isHistoryTraversal() ? readReturnTarget() : null;
+const navType = navigationType();
+if (navType === 'back_forward') armPendingReturn(false);
+else if (navType === 'reload') armPendingReturn(true);
+else {
+  pendingReturn = null;
+  markReturnPending(false);
+}
 if (!(isUnsupportedRoute(route) && openClassicRoute(location.hash, true))) connectStream();
