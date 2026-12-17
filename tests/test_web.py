@@ -10568,6 +10568,247 @@ async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_a
     assert got["afterBack"] == {"shell": "drive", "hashDrive": d_a, "question": "Keep weekly archive?"}
 
 
+@pytest.mark.anyio
+async def test_drive_shell_hands_off_generated_and_direct_collection_links_to_classic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_265.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+
+    daemon.submit("owner.said", "web/db", {"text": "Linden ledger"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-linden", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Ledger replay check", "needs": {"node": "work"}})
+
+    daemon.submit("owner.said", "web/dp", {"text": "Hot outage"})
+    d_p = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_p, {"question": "route", "lane": "lane-hot", "channel": None, "rank": 1})
+    daemon.submit("task", d_p, {"brief": "Mitigate hot outage", "needs": {"node": "work"}})
+
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [
+                    {"kind": "text", "text": "See {lane-linden|Linden workstream} and {lane-hot|Hot priority}."},
+                    {"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]},
+                ],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Keep weekly archive?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": "Links: [Linden workstream](#/lane/lane-linden) · [Hot priority](#/priority/lane-hot)",
+                }
+            ],
+        },
+    )
+    daemon.submit(
+        "decide",
+        d_b,
+        {
+            "doc": {
+                "title": "Prune cold snapshots?",
+                "blocks": [
+                    {"kind": "text", "text": "Decide snapshot pruning."},
+                    {"kind": "text", "text": "See {lane-linden|Linden workstream} and {lane-hot|Hot priority}."},
+                    {"kind": "options", "options": [{"label": "Prune"}, {"label": "Retain"}]},
+                ],
+            }
+        },
+    )
+    dec_fb = f"dec-{daemon.state.seq}"
+    daemon.submit("decision.answered", dec_fb, {"answer": "Prune", "source": "web"})
+
+    assert web.href(daemon.state, "lane-linden") == "#/lane/lane-linden"
+    assert web.href(daemon.state, "lane-hot") == "#/priority/lane-hot"
+    links_a = web.project(daemon.state, daemon.now(), drive=d_a)["links"]
+    assert links_a["lane-linden"] == "#/lane/lane-linden"
+    assert links_a["lane-hot"] == "#/priority/lane-hot"
+
+    channel = web.Web(daemon)
+    orig_served = web.served
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        return (200, picture.response(200, probe_html, "text/html")) if path == "/probe.html" else orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, dB = {json.dumps(d_b)}, dP = {json.dumps(d_p)};
+      const decA = {json.dumps(dec_a)}, decFb = {json.dumps(dec_fb)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const hashDrive = () => new URLSearchParams(win().location.hash.split('?')[1] || '').get('drive');
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const snapClassic = () => ({{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        eyebrow: doc().querySelector('#page-heading .eyebrow')?.textContent?.trim() ?? '',
+        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn, [data-answer]')),
+        hasWaitingTitle: (doc().querySelector('#screen')?.textContent ?? '').includes('Keep weekly archive?'),
+      }});
+      const findCcLink = (route) => doc()?.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="${{route}}"]`);
+
+      // 1. Direct #/lane/<id> and #/priority/<id> URLs with another decision waiting hand off to classic
+      frame.src = `/?shell=drive#/lane/lane-linden?drive=${{dA}}`;
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === 'Workstream', 'direct-lane');
+      const directLane = snapClassic();
+
+      frame.src = `/?shell=drive#/priority/lane-hot?drive=${{dA}}`;
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === '↗ Priority', 'direct-priority');
+      const directPriority = snapClassic();
+
+      // 2. Server-generated inline links use classic hrefs, defer while drafting, then complete handoff
+      frame.src = `/?shell=drive&clearCache=1#/item/${{decFb}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-toggle-ask="${{decFb}}"]`) && doc()?.querySelector('.ds-detail-fold > summary'), 'init-inline');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => doc()?.querySelectorAll('a.ds-evidence-link').length === 2, 'inline-links');
+      const inlineHrefs = [...doc().querySelectorAll('a.ds-evidence-link')].map((a) => a.getAttribute('href'));
+
+      doc().querySelector(`[data-toggle-ask="${{decFb}}"]`).click();
+      await waitFor(() => doc()?.querySelector('#ds-ask-input'), 'open-ask');
+      const box = doc().querySelector('#ds-ask-input');
+      box.value = 'Check ledger impact';
+      box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      [...doc().querySelectorAll('a.ds-evidence-link')].find((a) => a.hash === '#/lane/lane-linden').click();
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'lane-draft-notice');
+      await new Promise((r) => setTimeout(r, 150));
+      const draftDeferred = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        draft: doc()?.querySelector('#ds-ask-input')?.value ?? '',
+        newTabHref: doc()?.querySelector('[data-handoff-new-tab]')?.getAttribute('href') ?? '',
+      }};
+      const clearBox = doc().querySelector('#ds-ask-input');
+      clearBox.focus();
+      clearBox.value = '';
+      clearBox.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      clearBox.blur();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === 'Workstream' && doc()?.querySelector('.drive-link.selected'), 'lane-after-clear');
+      const laneAfterClear = snapClassic();
+
+      // 3. Safe click on server-generated #/priority/<id> link opens classic and Back returns to drive-shell
+      frame.src = `/?shell=drive&clearCache=1#/item/${{decFb}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'init-prio-click');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => [...doc().querySelectorAll('a.ds-evidence-link')].some((a) => a.hash === '#/priority/lane-hot'), 'prio-link');
+      [...doc().querySelectorAll('a.ds-evidence-link')].find((a) => a.hash === '#/priority/lane-hot').click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === '↗ Priority' && doc()?.querySelector('.drive-link.selected'), 'prio-click');
+      const priorityClick = snapClassic();
+      win().history.back();
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-question')?.textContent?.includes('Prune cold snapshots?'), 'prio-back');
+      const afterBack = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        hashDrive: hashDrive(),
+      }};
+
+      // 4. cc-open collection link on waiting decision opens classic without unrelated Pick controls
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'init-cc-lane');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink('#/lane/lane-linden')), 'cc-lane-link');
+      findCcLink('#/lane/lane-linden').click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === 'Workstream' && doc()?.querySelector('.drive-link.selected'), 'cc-lane-classic');
+      const ccLaneClick = snapClassic();
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        directLane, directPriority, inlineHrefs, draftDeferred, laneAfterClear, priorityClick, afterBack, ccLaneClick,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "collection-links", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["directLane"] == {
+        "search": "",
+        "hashPath": "#/lane/lane-linden",
+        "eyebrow": "Workstream",
+        "selectedDrive": d_a,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["directPriority"] == {
+        "search": "",
+        "hashPath": "#/priority/lane-hot",
+        "eyebrow": "↗ Priority",
+        "selectedDrive": d_a,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["inlineHrefs"] == ["/#/lane/lane-linden", "/#/priority/lane-hot"]
+    assert got["draftDeferred"] == {
+        "shell": "drive",
+        "draft": "Check ledger impact",
+        "newTabHref": "/#/lane/lane-linden",
+    }
+    assert got["laneAfterClear"] == {
+        "search": "",
+        "hashPath": "#/lane/lane-linden",
+        "eyebrow": "Workstream",
+        "selectedDrive": d_b,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["priorityClick"] == {
+        "search": "",
+        "hashPath": "#/priority/lane-hot",
+        "eyebrow": "↗ Priority",
+        "selectedDrive": d_p,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["afterBack"] == {"shell": "drive", "hashDrive": d_a}
+    assert got["ccLaneClick"] == {
+        "search": "",
+        "hashPath": "#/lane/lane-linden",
+        "eyebrow": "Workstream",
+        "selectedDrive": d_b,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+
+
 def test_assets_version_changes_for_each_preview_asset_edit(tmp_path: Path) -> None:
     site = tmp_path / "site"
     shutil.copytree(web.SITE, site)
