@@ -414,6 +414,19 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
             "commits": [],
             "statuses": [],
         },
+        "dec-reload-read-drop": {
+            "current": {"inline": {"version": 2, "open": True}},
+            "as_of": {"epoch": 1, "position": 20},
+            "current_plan": ["ok", "hold_drop"],
+            "held_started": asyncio.Event(),
+            "hold_release": asyncio.Event(),
+            "currents": 0,
+            "write_plan": ["record"],
+            "status_plan": [],
+            "writes": [],
+            "commits": [],
+            "statuses": [],
+        },
         "dec-01-02b": {
             "current": {"inline": {"version": 3, "open": True}},
             "as_of": {"epoch": 7, "position": 1000},
@@ -504,16 +517,28 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
                     else:
                         writer.write(picture.response(200, json.dumps({"current": resolved}).encode()))
                 else:
+                    st["currents"] = st.get("currents", 0) + 1
                     cplan = st.get("current_plan")
                     if cplan:
                         step_cur = cplan.pop(0)
+                        if step_cur == "hold_drop":
+                            st["held_started"].set()
+                            await st["hold_release"].wait()
+                            return
                         if step_cur == "drop":
                             return
-                        writer.write(picture.response(200, json.dumps(step_cur).encode()))
+                        payload_cur = {"current": st["current"], "as_of": st["as_of"]} if step_cur == "ok" else step_cur
+                        writer.write(picture.response(200, json.dumps(payload_cur).encode()))
                     else:
                         writer.write(
                             picture.response(200, json.dumps({"current": st["current"], "as_of": st["as_of"]}).encode())
                         )
+            elif path == "/fixture/held":
+                await plans[parse_qs(parsed.query)["decision"][0]]["held_started"].wait()
+                writer.write(picture.response(200, b"{}"))
+            elif path == "/fixture/release":
+                plans[parse_qs(parsed.query)["decision"][0]]["hold_release"].set()
+                writer.write(picture.response(200, b"{}"))
             elif path == "/fixture/metrics":
                 dec = parse_qs(parsed.query)["decision"][0]
                 st = plans[dec]
@@ -596,6 +621,7 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
         const doc = frame.contentDocument;
         const root = doc.getElementById("decision");
         const recheck = doc.querySelector('button[data-action="recheck"]');
+        const retryRead = doc.querySelector('button[data-action="retry-read"]');
         const picks = [...doc.querySelectorAll('button[data-pick-option]')].map((b) => ({
           option: b.dataset.pickOption,
           disabled: b.disabled,
@@ -607,6 +633,7 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
           phase: root.dataset.phase,
           canPick: root.dataset.canPick === "true",
           canRecheck: root.dataset.canRecheck === "true",
+          canRetryRead: root.dataset.canRetryRead === "true",
           pendingKey: root.dataset.pendingKey || null,
           asOf: st.as_of,
           current: st.current,
@@ -614,6 +641,8 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
           picks,
           recheckHidden: recheck.hidden,
           recheckDisabled: recheck.disabled,
+          retryReadHidden: retryRead.hidden,
+          retryReadDisabled: retryRead.disabled,
           storedPending: rawPending ? JSON.parse(rawPending) : null,
         };
       };
@@ -780,6 +809,29 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
       const script0102b = await runNoAutoFence("dec-01-02b");
       const script04 = await runNoAutoFence("dec-04-handoff");
 
+      await loadUrl(
+        "/tests/fixtures/answer-recovery-browser.html?transport=http&drive=drive-harbor&decision=dec-reload-read-drop"
+      );
+      await clickPick("Keep current window");
+      const bAfterRecorded = snap();
+      const bReloadDone = new Promise((resolve) => {
+        frame.addEventListener("load", () => resolve(), { once: true });
+        frame.contentWindow.location.reload();
+      });
+      await fetch("/fixture/held?decision=dec-reload-read-drop");
+      const bDuringHeldRead = snap();
+      await fetch("/fixture/release?decision=dec-reload-read-drop");
+      await bReloadDone;
+      await frame.contentWindow.__fixture.waitBoot();
+      const bAfterDroppedRead = snap();
+      const bMetricsAfterDrop = await metrics("dec-reload-read-drop");
+      frame.contentDocument.querySelector('button[data-action="retry-read"]').click();
+      const bDuringRetryRead = snap();
+      await frame.contentWindow.__fixture.waitAction();
+      const bAfterRetryRead = snap();
+      const bBlockedAfterRetry = await frame.contentWindow.__fixture.ctrl.pick("Move to weekend");
+      const bMetricsAfterRetry = await metrics("dec-reload-read-drop");
+
       document.documentElement.dataset.probe = JSON.stringify({
         drop: {
           initial: dropInitial,
@@ -838,6 +890,16 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
         },
         script0102b,
         script04,
+        reloadReadDrop: {
+          afterRecorded: bAfterRecorded,
+          duringHeldRead: bDuringHeldRead,
+          afterDroppedRead: bAfterDroppedRead,
+          metricsAfterDrop: bMetricsAfterDrop,
+          duringRetryRead: bDuringRetryRead,
+          afterRetryRead: bAfterRetryRead,
+          blockedAfterRetry: bBlockedAfterRetry,
+          metricsAfterRetry: bMetricsAfterRetry,
+        },
       });
     })()"""
     try:
@@ -845,6 +907,7 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
             f"{base}/probe.html", tmp_path / "answer-recovery-browser", size=(960, 720), wait=wait_js
         )
     finally:
+        plans["dec-reload-read-drop"]["hold_release"].set()
         server.close()
         await server.wait_closed()
 
@@ -1057,3 +1120,47 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
         assert srv["writes"][1]["binding"]["key"] == new_key
         assert srv["writes"][1]["created_under"] == new_cursor
         assert srv["writes"][1]["decision_version_seen"] == new_ver
+
+    rrd = got["reloadReadDrop"]
+    assert rrd["afterRecorded"]["phase"] == "recorded"
+    assert rrd["afterRecorded"]["pendingKey"] is None
+    assert rrd["afterRecorded"]["storedPending"] is None
+
+    held = rrd["duringHeldRead"]
+    assert held["phase"] == "loading"
+    assert held["statusText"] == "Loading decision…"
+    assert held["canPick"] is False and all(b["disabled"] for b in held["picks"])
+    assert held["recheckHidden"] is True and held["retryReadHidden"] is True
+    assert held["pendingKey"] is None and held["storedPending"] is None
+
+    dropped = rrd["afterDroppedRead"]
+    assert dropped["phase"] == "unknown"
+    assert dropped["statusText"] == "Could not load decision · Retry read."
+    assert dropped["canPick"] is False and all(b["disabled"] for b in dropped["picks"])
+    assert dropped["recheckHidden"] is True
+    assert dropped["canRetryRead"] is True
+    assert dropped["retryReadHidden"] is False and dropped["retryReadDisabled"] is False
+    assert dropped["pendingKey"] is None and dropped["storedPending"] is None
+    assert rrd["metricsAfterDrop"] == {"commits": 1, "writes": 1, "statuses": 0}
+
+    retrying = rrd["duringRetryRead"]
+    assert retrying["phase"] == "loading"
+    assert retrying["statusText"] == "Loading decision…"
+    assert retrying["canPick"] is False and all(b["disabled"] for b in retrying["picks"])
+    assert retrying["recheckHidden"] is True and retrying["retryReadHidden"] is True
+
+    resolved = rrd["afterRetryRead"]
+    assert resolved["phase"] == "closed"
+    assert resolved["canPick"] is False and all(b["disabled"] for b in resolved["picks"])
+    assert [b["option"] for b in resolved["picks"] if b["chosen"]] == ["Keep current window"]
+    assert resolved["recheckHidden"] is True and resolved["retryReadHidden"] is True
+    assert resolved["canRetryRead"] is False
+    assert resolved["pendingKey"] is None and resolved["storedPending"] is None
+    assert rrd["blockedAfterRetry"]["blocked"] is True
+    assert rrd["metricsAfterRetry"] == {"commits": 1, "writes": 1, "statuses": 0}
+
+    rrd_srv = plans["dec-reload-read-drop"]
+    assert len(rrd_srv["writes"]) == 1
+    assert len(rrd_srv["commits"]) == 1
+    assert len(rrd_srv["statuses"]) == 0
+    assert rrd_srv["currents"] == 3

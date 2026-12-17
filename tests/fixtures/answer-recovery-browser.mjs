@@ -260,10 +260,17 @@ export function mountDecisionFixture({
   recheckBtn.type = 'button';
   recheckBtn.dataset.action = 'recheck';
   recheckBtn.textContent = 'Recheck';
-  actionsWrap.append(recheckBtn);
+  const retryReadBtn = doc.createElement('button');
+  retryReadBtn.type = 'button';
+  retryReadBtn.dataset.action = 'retry-read';
+  retryReadBtn.textContent = 'Retry read';
+  actionsWrap.append(recheckBtn, retryReadBtn);
 
   let lastAction = Promise.resolve();
   let lastRestore = Promise.resolve();
+  let bootPromise = Promise.resolve();
+  let readState = 'idle';
+  let readSeq = 0;
   let ctrl = null;
 
   for (const option of options) {
@@ -282,15 +289,30 @@ export function mountDecisionFixture({
   recheckBtn.addEventListener('click', () => {
     if (ctrl) lastAction = Promise.resolve(ctrl.recheck(fenceOnRecheck ? { fence_if_absent: true } : {}));
   });
+  retryReadBtn.addEventListener('click', () => {
+    if (ctrl && readState === 'failed' && ctrl.state().pending === null && ctrl.state().phase === 'unknown') {
+      bootPromise = loadCurrent();
+      lastAction = bootPromise;
+    }
+  });
 
   root.append(heading, statusEl, optionsWrap, actionsWrap);
 
   function render(s) {
-    root.dataset.phase = s.phase;
+    const noPendingUnknown = s.pending === null && s.phase === 'unknown';
+    if (!noPendingUnknown && readState === 'failed') readState = 'idle';
+    const reading = noPendingUnknown && readState === 'loading';
+    const readFailed = noPendingUnknown && readState === 'failed';
+    root.dataset.phase = reading ? 'loading' : s.phase;
     root.dataset.canPick = String(s.canPick);
     root.dataset.canRecheck = String(s.canRecheck);
+    root.dataset.canRetryRead = String(readFailed);
     root.dataset.pendingKey = s.pending?.binding.key ?? '';
-    statusEl.textContent = (PHASE_COPY[s.phase] ?? PHASE_COPY.unknown)(s);
+    statusEl.textContent = reading
+      ? 'Loading decision…'
+      : readFailed
+        ? 'Could not load decision · Retry read.'
+        : (PHASE_COPY[s.phase] ?? PHASE_COPY.unknown)(s);
     for (const [option, btn] of pickButtons) {
       btn.disabled = !s.canPick;
       const chosen = (s.phase === 'recorded' && s.receipt?.answer?.option === option)
@@ -299,7 +321,36 @@ export function mountDecisionFixture({
     }
     recheckBtn.hidden = !s.canRecheck;
     recheckBtn.disabled = !s.canRecheck;
+    retryReadBtn.hidden = !readFailed;
+    retryReadBtn.disabled = !readFailed;
     onRender?.(s);
+  }
+
+  function loadCurrent() {
+    if (typeof readCurrent !== 'function') return Promise.resolve(ctrl.state());
+    const seq = ++readSeq;
+    readState = 'loading';
+    render(ctrl.state());
+    return Promise.resolve()
+      .then(() => readCurrent({ drive_id: driveId, decision_id: decisionId }))
+      .then((boot) => {
+        if (seq !== readSeq) return ctrl.state();
+        readState = 'idle';
+        if (boot && typeof boot === 'object') {
+          const nextCurrent = boot.current !== undefined ? boot.current : boot;
+          const nextAsOf = boot.as_of ?? boot.asOf ?? null;
+          if (nextCurrent) ctrl.updateCurrent(nextCurrent, nextAsOf);
+        }
+        if (ctrl.state().phase === 'unknown' && ctrl.state().pending === null) readState = 'failed';
+        render(ctrl.state());
+        return ctrl.state();
+      })
+      .catch(() => {
+        if (seq !== readSeq) return ctrl.state();
+        readState = 'failed';
+        render(ctrl.state());
+        return ctrl.state();
+      });
   }
 
   ctrl = createAnswerRecovery({
@@ -315,7 +366,12 @@ export function mountDecisionFixture({
     onChange: render,
   });
 
-  render(ctrl.state());
+  if (typeof readCurrent === 'function') {
+    bootPromise = loadCurrent();
+  } else {
+    render(ctrl.state());
+    bootPromise = Promise.resolve(ctrl.state());
+  }
   const initialSnapshot = {
     phase: root.dataset.phase,
     canPick: root.dataset.canPick === 'true',
@@ -324,21 +380,6 @@ export function mountDecisionFixture({
     pickDisabled: [...pickButtons.values()].map((b) => b.disabled),
     recheckHidden: recheckBtn.hidden,
   };
-
-  let bootPromise = Promise.resolve(ctrl.state());
-  if (typeof readCurrent === 'function') {
-    bootPromise = Promise.resolve()
-      .then(() => readCurrent({ drive_id: driveId, decision_id: decisionId }))
-      .then((boot) => {
-        if (boot && typeof boot === 'object') {
-          const nextCurrent = boot.current !== undefined ? boot.current : boot;
-          const nextAsOf = boot.as_of ?? boot.asOf ?? null;
-          if (nextCurrent) ctrl.updateCurrent(nextCurrent, nextAsOf);
-        }
-        return ctrl.state();
-      })
-      .catch(() => ctrl.state());
-  }
 
   const onReconnect = () => {
     if (ctrl.state().pending !== null) lastRestore = Promise.resolve(ctrl.restore());
