@@ -618,7 +618,7 @@ def finish_task_run(state: State, event: Event, task: Task, run: Run, outcome: s
     from . import drive
 
     node, clean = task.needs.get("node"), (text or "").strip()
-    unstarted = node in ("check", "review") and outcome == "unstarted"
+    unstarted = node in ("check", "review") and (outcome == "unstarted" or (outcome == "lost" and run.stream is None))
     if unstarted:
         work = state.subjects.get(task.needs.get("work") or "")
         if isinstance(work, Task) and (sp := work.needs.get("pending")) is not None:
