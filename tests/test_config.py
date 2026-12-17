@@ -2414,24 +2414,48 @@ async def test_dashboard_stalled_or_flapping_frames_yield_image_within_single_de
     )
     probe = _ChromeProbe(monkeypatch)
     probe.post_js = DASHBOARD_POST_PROBE
+    clock_js = """(() => {
+      let vnow = 1;
+      const origRaf = window.requestAnimationFrame.bind(window);
+      Object.defineProperty(performance, "now", { value: () => vnow });
+      const mounted = () => {
+        if (document.fonts.status !== "loaded") return false;
+        const p = document.querySelector("cc-page");
+        return p?.dataset.ccState === "ready" && Boolean(p.shadowRoot?.querySelector("iframe[data-cc-frame]"));
+      };
+      window.requestAnimationFrame = (cb) => origRaf(() => {
+        if (mounted()) {
+          vnow += 400;
+          document.documentElement.dataset.vnow = String(vnow);
+        }
+        return cb(vnow);
+      });
+    })();"""
     if mode == "flapping-grow":
-        probe.init_js = """(() => {
-          setInterval(() => {
+        probe.init_js = (
+            clock_js
+            + """(() => {
+          const flip = () => {
             for (const p of document.querySelectorAll("cc-page")) {
               const f = p.shadowRoot?.querySelector("iframe[data-cc-frame]");
               if (f) f.dataset.kitState = f.dataset.kitState === "ready" ? "drawing" : "ready";
             }
-          }, 25);
+          };
+          const origRaf = window.requestAnimationFrame.bind(window);
+          window.requestAnimationFrame = (cb) => origRaf((t) => { flip(); return cb(t); });
           addEventListener("resize", () => {
             const m = document.getElementById("main");
             if (m) m.style.minHeight = `${Math.ceil(window.innerHeight * 1.25)}px`;
           });
         })();"""
-    t0 = time.monotonic()
-    _, png = await picture.capture(
+        )
+    else:
+        probe.init_js = clock_js
+    dom, png = await picture.capture(
         f"{base}#/page/page-3", tmp_path / f"unsettled-{mode}", size=(390, 720), wait=live.READY, clip=_full_box
     )
-    assert time.monotonic() - t0 < 15
+    elapsed_match = re.search(r'data-vnow="(\d+)"', dom)
+    assert elapsed_match is not None and 8000 <= int(elapsed_match[1]) < 15000
     assert png.startswith(b"\x89PNG\r\n\x1a\n")
     probed = probe.post[-1]
     assert probed["imgSize"][0] == 390 and probed["imgSize"][1] > 1200

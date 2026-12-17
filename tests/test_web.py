@@ -6034,9 +6034,11 @@ async def test_web_changed_coalesces_bursts_per_drive_without_postponing_steady_
     diffed = 0
     real_project, real_diff = web.project, web.diff_view
 
-    def count_project(state: State, at: float, drive: str | None = None, about: str | None = None) -> dict[str, Any]:
+    def count_project(
+        state: State, at: float, drive: str | None = None, about: str | None = None, **kw: Any
+    ) -> dict[str, Any]:
         projected.append(drive)
-        return real_project(state, at, drive, about)
+        return real_project(state, at, drive, about, **kw)
 
     def count_diff(prev: Any, curr: Any, view: Any) -> dict[str, Any]:
         nonlocal diffed
@@ -8748,7 +8750,8 @@ async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_o
     daemon.submit("task", drive, {"brief": today_brief, "role": "builder"})
     today_task, today_done = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
     daemon.submit("run.started", today_done, {"host": "local", "stream": "/s/today.jsonl", "pid": 3})
-    daemon.submit("run.ended", today_done, {"outcome": "ok", "dollars": 0.25, "result": "Today result."})
+    daemon.submit("run.alive", today_done, {"dollars": 0.25})
+    daemon.submit("run.ended", today_done, {"outcome": "ok", "result": "Today result."})
 
     daemon.submit("task", drive, {"brief": "Today failed brief", "role": "builder"})
     today_fail = f"run-{daemon.state.seq}"
@@ -8756,7 +8759,7 @@ async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_o
     daemon.submit("run.ended", today_fail, {"outcome": "failed", "dollars": 0.50, "result": "failed: boom\ntraceback"})
 
     daemon.submit("task", drive, {"brief": "Live brief", "role": "builder"})
-    live_run = f"run-{daemon.state.seq}"
+    live_task, live_run = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
     daemon.submit("run.started", live_run, {"host": "local", "stream": "/s/live.jsonl", "pid": 5})
 
     low = {"ceilings": {"0": 100.0, "1": 100.0, "2": 0.10}, "meta": 0.0, "zone": "America/Los_Angeles"}
@@ -8779,13 +8782,20 @@ async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_o
 
     channel = web.Web(daemon)
     page_calls, real_page = 0, channel.page
+    spent_calls, real_spent = 0, pages.task_spent
 
     def counted_page(*args: Any, **kwargs: Any) -> dict[str, Any]:
         nonlocal page_calls
         page_calls += 1
         return real_page(*args, **kwargs)
 
+    def counted_spent(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal spent_calls
+        spent_calls += 1
+        return real_spent(*args, **kwargs)
+
     monkeypatch.setattr(channel, "page", counted_page)
+    monkeypatch.setattr(pages, "task_spent", counted_spent)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     r_slim, w_slim = await asyncio.open_connection("127.0.0.1", port)
@@ -8818,17 +8828,29 @@ async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_o
             assert detail is not None and detail["result"] == res and "task_brief" in detail and "for_title" in detail
         assert [p["title"] for p in web.item_row(daemon.state, old_ok, day2)["produced"]] == ["Cold load"]
 
-        # Unsigned /api/runs is rejected.
+        # Unsigned /api/runs is rejected; signed /api/runs and /history honor Accept-Encoding: gzip.
         r_unauth, w_unauth = await asyncio.open_connection("127.0.0.1", port)
         w_unauth.write(f"GET /api/runs?drive={drive} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
         unauth = (await r_unauth.read()).decode()
         w_unauth.close()
         assert unauth.startswith("HTTP/1.1 403 ")
 
+        for path_q, hdrs, key in (
+            (f"/api/runs?drive={drive}", f"X-Ccu-Token: {channel.token}\r\n", "runs"),
+            (f"/history?drive={drive}", "", "history"),
+        ):
+            rg, wg = await asyncio.open_connection("127.0.0.1", port)
+            wg.write(f"GET {path_q} HTTP/1.1\r\nHost: x\r\n{hdrs}Accept-Encoding: gzip\r\n\r\n".encode())
+            raw_gz = await rg.read()
+            wg.close()
+            head_gz, _, body_gz = raw_gz.partition(b"\r\n\r\n")
+            assert b"Content-Encoding: gzip\r\n" in head_gz and b"Vary: Accept-Encoding\r\n" in head_gz
+            assert key in json.loads(zlib.decompress(body_gz, 31))
+
         # Old JS client connects without slim=1 and receives initial history + closed runs.
         w_old.write(f"GET /stream?drive={drive} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
         first_old = await frames(r_old)
-        assert page_calls == 1 and len(first_old["history"]) >= 4
+        assert page_calls == 2 and len(first_old["history"]) >= 4
         old_ids = {r["id"] for r in first_old["view"]["runs"]}
         assert {old_ok, retry_run, today_done, today_fail, live_run, held_run} <= old_ids
 
@@ -8963,16 +8985,19 @@ async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_o
                 "  const hist = await open(`#/history?drive=${drive}`);",
                 "  await open(`#/queue?drive=${drive}`);",
                 "  await open(`#/history?drive=${drive}`);",
-                f"  const task = await open(`#/item/{today_task}?drive=${{drive}}`);",
+                f"  const task = await open(`#/item/{multi_task}?drive=${{drive}}`);",
+                "  const taskUrls = [...urls];",
                 f"  const run = await open(`#/item/{old_ok}?drive=${{drive}}`);",
-                "  console.log(JSON.stringify({ esUrl, landingUrls, askUrls, urls, ask, agents, hist, task, run }));",
+                "  console.log(JSON.stringify({ esUrl, landingUrls, askUrls, taskUrls, urls, ask, agents, hist, task, run }));",
                 "})().catch((e) => { console.error(e); process.exit(1); });",
             ]
         )
         assert "slim=1" in got["esUrl"]
         assert got["landingUrls"] == [] and got["askUrls"] == []
         assert got["urls"].count(f"/api/runs?drive={drive}") == 1
-        assert got["urls"].count(f"/history?drive={drive}") == 1 and page_calls == 2
+        assert got["urls"].count(f"/history?drive={drive}") == 1 and page_calls == 3
+        assert f"/api/item/{multi_task}" in got["taskUrls"]
+        assert f"/api/item/{old_ok}" not in got["taskUrls"] and f"/api/item/{retry_run}" not in got["taskUrls"]
         ask_tasks = {t["id"]: t for t in got["ask"]["drawn"]["rows"]["b0"]["tasks"]}
         assert got["ask"]["drawn"]["el"] == "cc-page-ask-tasks"
         assert (ask_tasks[multi_task]["dollars"], ask_tasks[multi_task]["started"], ask_tasks[multi_task]["finished"]) == (
@@ -8987,9 +9012,26 @@ async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_o
         assert "Today done brief" in got["agents"]["screen"] and "boom" in got["agents"]["screen"]
         assert f"#/item/{today_done}" in got["hist"]["screen"] and "Today done brief" in got["hist"]["screen"]
         assert "Old ok brief" in got["hist"]["screen"] and "Today failed brief" in got["hist"]["screen"]
-        assert f"<span class='chip'>{today_done}</span>" in got["task"]["screen"]
+        assert f"<span class='chip'>{old_ok}</span>" in got["task"]["screen"]
+        assert f"<span class='chip'>{retry_run}</span>" in got["task"]["screen"]
         assert old_brief in got["run"]["screen"]
         assert got["run"]["drawn"]["rows"]["b0"]["runs"][0]["result"] == "Old ok result."
+
+        # Heartbeat-only flushes do not recompute task_spent; dollar updates recompute only the changed task.
+        spent_calls = 0
+        daemon.submit("run.alive", live_run, {"progress": "Read: index.py"})
+        daemon.submit("run.alive", live_run, {"progress": "Edit: web.py"})
+        channel.flush()
+        hb_slim, hb_old = await frames(r_slim), await frames(r_old)
+        assert spent_calls == 0 and hb_slim["view"]["runs"][live_run]["progress"] == "Edit: web.py"
+        assert hb_old["view"]["runs"][live_run]["progress"] == "Edit: web.py"
+
+        daemon.submit("run.alive", live_run, {"dollars": 0.35})
+        channel.flush()
+        usd_slim, usd_old = await frames(r_slim), await frames(r_old)
+        assert spent_calls == 1
+        assert usd_slim["view"]["tasks"][live_task]["dollars"] == pytest.approx(0.35)
+        assert usd_old["view"]["tasks"][live_task]["dollars"] == pytest.approx(0.35)
 
         # Live close: failing live_run, then completing the last open held_run.
         pre_close_runs = web.today_runs(daemon.state, day2, drive)
@@ -9053,6 +9095,56 @@ async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_o
         assert "7 finished runs · 2 failed" in after_all_closed["screen"]
         assert "$4.50 today" in after_all_closed["screen"]
 
+        # Late run.usage on a finished run emits a summary that merges into todayRuns, cached run details, and task rows.
+        pre_usage_runs = web.today_runs(daemon.state, day2, drive)
+        spent_calls = 0
+        daemon.submit(
+            "run.usage",
+            today_done,
+            {"dollars": 1.25, "tokens": {"opus/input": 600, "opus/output": 140}},
+        )
+        channel.flush()
+        usage_slim, usage_old = await frames(r_slim), await frames(r_old)
+        assert spent_calls == 1
+        assert usage_slim["runs"][today_done]["dollars"] == pytest.approx(1.25)
+        assert usage_slim["runs"][today_done]["tokens"] == {"opus/input": 600, "opus/output": 140}
+        assert usage_old["view"]["runs"][today_done]["dollars"] == pytest.approx(1.25)
+        after_usage = await run_bun(
+            [
+                f"const first = {json.dumps(first_slim, default=sorted)}, pre = {json.dumps(pre_usage_runs, default=sorted)};",
+                f"const d1 = {json.dumps(delta_slim1, default=sorted)}, d2 = {json.dumps(delta_slim2, default=sorted)};",
+                f"const du = {json.dumps(usage_slim, default=sorted)};",
+                "(async () => {",
+                "  connectStream(drive, '');",
+                "  esMsg({ data: JSON.stringify(first) });",
+                "  esMsg({ data: JSON.stringify(d1) });",
+                "  esMsg({ data: JSON.stringify(d2) });",
+                "  await settle();",
+                "  todayRuns = pre.map((r) => { humanizeRun(r); return r; }); todayRunsLoaded = true; todayRunsStale = false;",
+                f"  await fetchItem({json.dumps(today_done)});",
+                f"  await fetchItem({json.dumps(today_task)});",
+                "  await settle();",
+                "  urls.length = 0;",
+                "  location.hash = `#/agents?drive=${drive}`; onHash();",
+                "  esMsg({ data: JSON.stringify(du) });",
+                "  await settle();",
+                "  const agents = patched['#screen'];",
+                f"  location.hash = `#/item/{today_done}?drive=${{drive}}`; onHash();",
+                "  const runDrawn = lastDrawn;",
+                f"  location.hash = `#/item/{today_task}?drive=${{drive}}`; onHash();",
+                "  const taskScreen = patched['#screen'];",
+                "  console.log(JSON.stringify({ agents, runDrawn, taskScreen, urls }));",
+                "})().catch((e) => { console.error(e); process.exit(1); });",
+            ]
+        )
+        assert after_usage["urls"] == []
+        assert "$5.50 today" in after_usage["agents"] and "$1.25" in after_usage["agents"]
+        run_row_after = after_usage["runDrawn"]["rows"]["b0"]["runs"][0]
+        assert run_row_after["dollars"] == pytest.approx(1.25)
+        assert run_row_after["tokens"] == {"opus/input": 600, "opus/output": 140}
+        assert run_row_after["result"] == "Today result."
+        assert f"<span class='chip'>{today_done}</span>" in after_usage["taskScreen"]
+
         # Old JS behavior (reads only view.runs + initial history; ignores task_spent fields) against new daemon frames.
         old_js = await run_bun(
             [
@@ -9100,6 +9192,170 @@ async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_o
             daemon.timer.cancel()
         for task in daemon.running:
             task.cancel()
+
+
+@pytest.mark.anyio
+async def test_slim_stream_renders_ask_totals_open_pr_failed_review_and_late_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    async def hang(id: str, effect: Effect, state: State) -> Outcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    day1, day2 = 1_700_035_100.0, 1_700_035_300.0
+    now = [day1]
+    execs = dict.fromkeys(("run.start", "judge", "title", "publish", "react"), hang)
+    daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: now[0])
+    daemon.submit(
+        "budget.configured",
+        BUDGET,
+        {"ceilings": {"0": 100.0, "1": 100.0, "2": 100.0}, "meta": 0.0, "zone": "America/Los_Angeles"},
+    )
+    daemon.submit("owner.said", "web/1", {"text": "Speed up cold load"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": "lane-speed", "channel": None})
+    daemon.submit("run.ended", daemon.state["lane-speed"].run, {"outcome": "ok", "result": "Queued."})
+
+    daemon.submit("task", drive, {"brief": "Old ok brief", "role": "builder", "needs": {"node": "work"}})
+    multi_task, old_ok = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
+    daemon.submit("run.started", old_ok, {"host": "local", "stream": "/s/ok.jsonl", "pid": 1})
+    daemon.submit("run.ended", old_ok, {"outcome": "lost", "dollars": 8.0, "result": "Old ok result."})
+    retry_run = next(r.id for r in daemon.state.live(Run) if r.about == multi_task)
+    now[0] = day1 + 10.0
+    daemon.submit("run.started", retry_run, {"host": "local", "stream": "/s/retry.jsonl", "pid": 2})
+    now[0] = day2
+    daemon.submit("run.ended", retry_run, {"outcome": "ok", "dollars": 2.0, "result": "Built index."})
+
+    daemon.submit("task", drive, {"brief": "Today done brief", "role": "builder"})
+    today_done = f"run-{daemon.state.seq}"
+    daemon.submit("run.started", today_done, {"host": "local", "stream": "/s/today.jsonl", "pid": 3})
+    daemon.submit("run.alive", today_done, {"dollars": 0.25})
+    daemon.submit("run.ended", today_done, {"outcome": "ok", "result": "Today result."})
+
+    daemon.submit("task", drive, {"brief": "Today failed brief", "role": "builder"})
+    today_fail = f"run-{daemon.state.seq}"
+    daemon.submit("run.started", today_fail, {"host": "local", "stream": "/s/fail.jsonl", "pid": 4})
+    daemon.submit("run.ended", today_fail, {"outcome": "failed", "dollars": 0.50, "result": "failed: boom\ntraceback"})
+
+    daemon.submit("change.reported", PR, {"run": retry_run, "head": H1})
+    daemon.submit("change.read", PR, {"asked": H1, "head": H1, **READ})
+    daemon.submit(
+        "owner.said",
+        f"web/review/{PR}@{H1}",
+        {"text": "Opened this change on the dashboard to review it", "about": PR},
+    )
+    review_ask = f"ask-{daemon.state.seq}"
+    daemon.submit("task", review_ask, {"brief": "Review open PR", "role": "reviewer"})
+    review_run = f"run-{daemon.state.seq}"
+    daemon.submit("run.started", review_run, {"host": "box-rv1", "stream": "/s/rev.jsonl", "pid": 9})
+    daemon.submit(
+        "run.ended",
+        review_run,
+        {"outcome": "failed", "dollars": 0.75, "model": "claude-sonnet-4-6", "result": "failed: check red\ndetails"},
+    )
+    rec = Record(id="speed/N1", wait=None, kind="note", path="n1.md", title="Cold load", status="open", run=old_ok)
+    daemon.state = daemon.state.put(rec)
+
+    channel = web.Web(daemon)
+    api_runs_reqs, item_done_reqs = 0, 0
+    real_today_runs, real_item_row, real_served = web.today_runs, web.item_row, web.served
+
+    def counted_today_runs(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal api_runs_reqs
+        api_runs_reqs += 1
+        return real_today_runs(*args, **kwargs)
+
+    def counted_item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
+        nonlocal item_done_reqs
+        if id == today_done:
+            item_done_reqs += 1
+        return real_item_row(state, id, at, log)
+
+    def hook_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/_test/usage":
+            daemon.submit(
+                "run.usage",
+                today_done,
+                {"dollars": 1.25, "tokens": {"opus/input": 600, "opus/output": 140}},
+            )
+            channel.flush()
+            return 200, web.response(200, b"{}")
+        return real_served(path, token, accept)
+
+    monkeypatch.setattr(web, "today_runs", counted_today_runs)
+    monkeypatch.setattr(web, "item_row", counted_item_row)
+    monkeypatch.setattr(web, "served", hook_served)
+
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const drive = {json.dumps(drive)}, pr = {json.dumps(PR)}, todayDone = {json.dumps(today_done)};
+      const go = async (h) => {{
+        await new Promise((r) => {{
+          window.addEventListener("hashchange", r, {{ once: true }});
+          location.hash = h;
+        }});
+        await window.__ccuReady();
+      }};
+      const waitFor = (pred) => new Promise((resolve) => {{
+        const tick = () => {{ if (pred()) resolve(); else requestAnimationFrame(tick); }};
+        tick();
+      }});
+      await window.__ccuReady();
+      const askText = document.querySelector("#cc-page-ask-tasks")?.shadowRoot?.textContent ?? "";
+      await go(`#/item/${{encodeURIComponent(pr)}}?drive=${{drive}}`);
+      const reviewEl = document.querySelector(".inline-review");
+      const reviewHtml = reviewEl?.innerHTML ?? "";
+      const reviewText = reviewEl?.textContent ?? "";
+      await go(`#/agents?drive=${{drive}}`);
+      const agentsBefore = document.getElementById("screen")?.textContent ?? "";
+      const todayRowBefore = document.querySelector(`[data-key="run-row-${{todayDone}}"]`)?.textContent ?? "";
+      await go(`#/item/${{todayDone}}?drive=${{drive}}`);
+      const runBefore = document.querySelector("#cc-page-run")?.shadowRoot?.textContent ?? "";
+      await fetch("/_test/usage");
+      await waitFor(() => (document.querySelector("#cc-page-run")?.shadowRoot?.textContent ?? "").includes("$1.25"));
+      const runAfter = document.querySelector("#cc-page-run")?.shadowRoot?.textContent ?? "";
+      await go(`#/agents?drive=${{drive}}`);
+      const agentsAfter = document.getElementById("screen")?.textContent ?? "";
+      const todayRowAfter = document.querySelector(`[data-key="run-row-${{todayDone}}"]`)?.textContent ?? "";
+      document.documentElement.dataset.probe = JSON.stringify({{
+        askText, reviewHtml, reviewText, agentsBefore, todayRowBefore, runBefore, runAfter, agentsAfter, todayRowAfter,
+      }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{base}#/item/{drive}?drive={drive}", tmp_path / "slim-render", size=(1280, 720), wait=wait_js
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    got = json.loads(html.unescape(match[1]))
+    assert "$10.75" in got["askText"] and "total spend" in got["askText"]
+    assert "$10.00" in got["askText"] and "Cold load" in got["askText"]
+    assert f'data-key="chip-{review_run}"' in got["reviewHtml"]
+    assert f'data-key="chip-{today_done}"' not in got["reviewHtml"]
+    assert f'data-key="chip-{today_fail}"' not in got["reviewHtml"]
+    assert "check red" in got["reviewText"] and "$0.75" in got["reviewText"]
+    assert "box-rv1" in got["reviewText"] and "claude-sonnet-4-6" in got["reviewText"]
+    assert "$3.50 today" in got["agentsBefore"] and "$0.25" in got["todayRowBefore"]
+    assert "$0.25" in got["runBefore"] and "Today result." in got["runBefore"]
+    assert "$1.25" in got["runAfter"] and "600" in got["runAfter"] and "140" in got["runAfter"]
+    assert "Today result." in got["runAfter"]
+    assert "$4.50 today" in got["agentsAfter"] and "$1.25" in got["todayRowAfter"]
+    assert api_runs_reqs == 1 and item_done_reqs == 1
 
 
 @pytest.mark.anyio
