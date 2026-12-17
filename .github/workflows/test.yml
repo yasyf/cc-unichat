@@ -57,8 +57,17 @@ jobs:
           .wheel-smoke/bin/ccu --help
 
   macos:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci-macos-split'
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: web
+            paths: tests/test_web.py
+          - shard: rest
+            paths: tests --ignore=tests/test_web.py
+    name: macos (${{ matrix.shard }})
     steps:
       - uses: actions/checkout@v7
 
@@ -77,4 +86,4 @@ jobs:
 
       - name: Test (pytest)
         timeout-minutes: 10
-        run: uv run pytest --basetemp=/tmp/ccu --durations=25
+        run: uv run pytest ${{ matrix.paths }} --basetemp=/tmp/ccu --durations=25
