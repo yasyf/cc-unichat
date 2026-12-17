@@ -826,6 +826,9 @@ function syncHeaderOffset() {
   if (root.style.getPropertyValue('--ds-header-height') !== next) {
     root.style.setProperty('--ds-header-height', next);
   }
+  if (document.documentElement.style.getPropertyValue('--ds-header-height') !== next) {
+    document.documentElement.style.setProperty('--ds-header-height', next);
+  }
 }
 
 function renderHeader() {
@@ -2120,6 +2123,7 @@ function mountShell() {
 window.addEventListener('hashchange', () => {
   closeSwitcher(false);
   hideCitation(true);
+  clearKbdFeedback();
   const nextRoute = readRoute();
   const aliasHref = laneAliasHref(nextRoute);
   if (aliasHref) {
@@ -2182,6 +2186,7 @@ document.addEventListener('focusout', (event) => {
 function switchDrive(targetDrive) {
   deferredClassic = null;
   hideCitation(true);
+  clearKbdFeedback();
   rememberDrive(targetDrive);
   switcherFilter = '';
   closeSwitcher(false);
@@ -2195,6 +2200,139 @@ function switchDrive(targetDrive) {
     render();
   }
 }
+
+let suppressKeyControl = null;
+let tabFocusPending = false;
+let tabFocusRaf = 0;
+let kbdFeedbackTimer = 0;
+
+function clearKbdFeedback() {
+  clearTimeout(kbdFeedbackTimer);
+  kbdFeedbackTimer = 0;
+  const box = $('#ds-kbd-feedback');
+  if (box) {
+    box.hidden = true;
+    box.textContent = '';
+  }
+}
+
+function showKbdFeedback(message) {
+  if (typeof document === 'undefined' || !message) return;
+  let box = $('#ds-kbd-feedback');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'ds-kbd-feedback';
+    box.className = 'ds-kbd-feedback';
+    box.setAttribute('role', 'status');
+    box.setAttribute('aria-live', 'polite');
+    document.body.appendChild(box);
+  }
+  box.textContent = message;
+  box.hidden = false;
+  clearTimeout(kbdFeedbackTimer);
+  kbdFeedbackTimer = setTimeout(clearKbdFeedback, 3500);
+}
+
+function refusalMessage(kind, reason) {
+  const label = kind === 'undo' ? 'Undo' : kind === 'practice-clear' ? 'Clear practice pick' : 'Control';
+  if (reason === 'revealed') {
+    if (kind === 'undo') return 'Scrolled Undo into view — press u again to undo.';
+    if (kind === 'practice-clear') return 'Scrolled Clear practice pick into view — press u again.';
+    return 'Scrolled control into view — press again to activate.';
+  }
+  if (reason === 'popover') return `${label} is covered by citation preview — press Esc to close it.`;
+  if (reason === 'menu') return `${label} is covered by drive switcher — press Esc to close it.`;
+  if (reason === 'dialog') return `${label} is behind an open dialog — close the dialog first.`;
+  if (reason === 'offscreen') return `${label} is offscreen — scroll it into view first.`;
+  return `${label} is covered — scroll it into view first.`;
+}
+
+function ownCitationPopover(el) {
+  if (!citeState.id || citeState.trigger !== el) return null;
+  if (!el.matches('.cite-link[data-cite-id], .cc-cite-link[data-cite-id]') || el.dataset.citeId !== citeState.id) {
+    return null;
+  }
+  const pop = $('#cite-popover');
+  return pop && !pop.hidden ? pop : null;
+}
+
+function activatableControl(node, key = 'Enter') {
+  if (!(node instanceof Element)) return null;
+  return node.closest(key === ' ' ? 'button, summary' : 'button, a[href], summary');
+}
+
+function controlVis(el) {
+  return appletPreview.controlVisibility(el, { ignore: ownCitationPopover(el) });
+}
+
+function revealAndReport(el, kind = 'control') {
+  const ignore = ownCitationPopover(el);
+  const before = appletPreview.controlVisibility(el, { ignore });
+  if (before.exposed) return true;
+  const outcome = appletPreview.revealControl(el, { ignore });
+  showKbdFeedback(refusalMessage(kind, outcome.revealed ? 'revealed' : before.reason));
+  return outcome.revealed;
+}
+
+function revealTabFocused(el) {
+  if (!(el instanceof Element) || !el.isConnected) return;
+  if (el.closest('#ds-header, #cite-popover, dialog[open]')) return;
+  syncHeaderOffset();
+  const navList = el.closest('.ds-nav-list');
+  if (navList && navList.scrollWidth > navList.clientWidth) {
+    const lr = navList.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    if (er.left < lr.left || er.right > lr.right) {
+      navList.scrollLeft = Math.max(0, navList.scrollLeft + (er.left - lr.left) - (lr.width - er.width) / 2);
+    }
+  }
+  const optList = el.closest('.ds-opt-list');
+  if (optList && optList.scrollHeight > optList.clientHeight) {
+    const lr = optList.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    if (er.top < lr.top || er.bottom > lr.bottom) {
+      optList.scrollTop = Math.max(0, optList.scrollTop + (er.top - lr.top) - (lr.height - er.height) / 2);
+    }
+  }
+  const header = $('#ds-header');
+  const headerBottom = header ? Math.ceil(header.getBoundingClientRect().bottom) : 0;
+  const topSafe = headerBottom + 12;
+  const pickBar = $('.ds-pick-bar');
+  const pickSticky = pickBar && !pickBar.contains(el)
+    && /^(sticky|fixed)$/.test(getComputedStyle(pickBar).position);
+  const bottomSafe = pickSticky ? Math.floor(pickBar.getBoundingClientRect().top) - 12 : window.innerHeight - 12;
+  const er = el.getBoundingClientRect();
+  if (er.top < topSafe) {
+    window.scrollBy(0, er.top - topSafe);
+  } else if (er.bottom > bottomSafe && er.height <= bottomSafe - topSafe) {
+    window.scrollBy(0, er.bottom - bottomSafe);
+  }
+}
+
+document.addEventListener('pointerdown', () => {
+  tabFocusPending = false;
+}, true);
+
+document.addEventListener('focusin', (event) => {
+  if (!tabFocusPending) return;
+  tabFocusPending = false;
+  const target = event.composedPath?.()[0] ?? event.target;
+  if (target instanceof Element) revealTabFocused(target);
+}, true);
+
+document.addEventListener('click', (event) => {
+  const clickOrigin = event.composedPath?.()[0] ?? event.target;
+  const kbdCtrl = event.isTrusted && event.detail === 0 && !event.pointerType
+    ? activatableControl(clickOrigin, 'Enter')
+    : null;
+  if (kbdCtrl && !controlVis(kbdCtrl).exposed) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    revealAndReport(kbdCtrl, 'control');
+    return;
+  }
+  if (event.isTrusted) clearKbdFeedback();
+}, true);
 
 document.addEventListener('click', (event) => {
   const driveLink = event.target.closest('.drive-link[data-drive]');
@@ -2387,6 +2525,12 @@ document.addEventListener('submit', async (event) => {
 
 document.addEventListener('keydown', (event) => {
   const origin = event.composedPath?.()[0] ?? event.target;
+  if (event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    syncHeaderOffset();
+    tabFocusPending = true;
+    cancelAnimationFrame(tabFocusRaf);
+    tabFocusRaf = requestAnimationFrame(() => { tabFocusPending = false; });
+  }
   const inSwitcher = origin instanceof Element && origin.closest('.ds-switcher');
   if (inSwitcher && $('.ds-switcher')?.open) {
     if (event.key === 'Escape') { event.preventDefault(); closeSwitcher(true); return; }
@@ -2435,6 +2579,7 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && citeState.id) {
     event.preventDefault();
     hideCitation(true);
+    clearKbdFeedback();
     return;
   }
 
@@ -2445,6 +2590,20 @@ document.addEventListener('keydown', (event) => {
       if (form) { event.preventDefault(); form.requestSubmit(); }
     }
     return;
+  }
+
+  if ((event.key === 'Enter' || event.key === ' ') && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    const ctrl = activatableControl(origin, event.key);
+    if (ctrl && ((event.repeat && ctrl === suppressKeyControl) || !controlVis(ctrl).exposed)) {
+      event.preventDefault();
+      if (!event.repeat) {
+        const revealed = revealAndReport(ctrl, 'control');
+        if (revealed || event.key === ' ') suppressKeyControl = ctrl;
+      }
+      return;
+    }
+    suppressKeyControl = null;
+    clearKbdFeedback();
   }
 
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
@@ -2481,10 +2640,51 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'u') {
     const ctx = activeDecisionContext();
     const preview = ctx?.item ? activeAppletPreview(ctx.item.id) : null;
-    if (appletPreview.handleAppletKeydown(event, { item: ctx?.item, preview, store: previewStore, route, onUpdate: () => render(), allowDigitPractice: false })) return;
+    if (appletPreview.handleAppletKeydown(event, {
+      item: ctx?.item,
+      preview,
+      store: previewStore,
+      route,
+      onUpdate: () => { if (typeof document !== 'undefined') clearKbdFeedback(); render(); },
+      onRefused: ({ kind, reason }) => showKbdFeedback(refusalMessage(kind, reason)),
+      allowDigitPractice: false,
+    })) return;
     const dec = ctx?.item ? decisionOf(ctx.item.id) : null;
-    if (ctx?.item && canUndo(dec)) { event.preventDefault(); submitUndo(ctx.item.id, dec?.answer_seq); }
+    if (ctx?.item && canUndo(dec)) {
+      if (typeof document === 'undefined') {
+        event.preventDefault();
+        submitUndo(ctx.item.id, dec?.answer_seq);
+        return;
+      }
+      const undoBtns = [...document.querySelectorAll('[data-undo]')].filter(
+        (el) => el.dataset.undo === ctx.item.id && !el.disabled,
+      );
+      const exposedUndo = undoBtns.find((el) => controlVis(el).exposed);
+      if (exposedUndo) {
+        event.preventDefault();
+        clearKbdFeedback();
+        submitUndo(exposedUndo.dataset.undo, exposedUndo.dataset.answerSeq ?? dec?.answer_seq);
+      } else if (undoBtns.length) {
+        event.preventDefault();
+        const target = undoBtns[0];
+        const vis = controlVis(target);
+        const outcome = vis.reason !== 'offscreen'
+          ? appletPreview.revealControl(target, { ignore: ownCitationPopover(target) })
+          : { revealed: false, vis };
+        showKbdFeedback(refusalMessage('undo', outcome.revealed ? 'revealed' : vis.reason));
+      }
+    }
   }
+});
+
+document.addEventListener('keyup', (event) => {
+  if (event.key !== ' ' && event.key !== 'Enter') return;
+  const origin = event.composedPath?.()[0] ?? event.target;
+  const ctrl = activatableControl(origin, event.key);
+  if (event.key === ' ' && ctrl && (ctrl === suppressKeyControl || !controlVis(ctrl).exposed)) {
+    event.preventDefault();
+  }
+  suppressKeyControl = null;
 });
 
 for (const dialog of document.querySelectorAll('dialog')) {
