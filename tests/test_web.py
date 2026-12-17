@@ -4,7 +4,9 @@ import asyncio
 import html
 import json
 import re
+import shutil
 import subprocess
+import sys
 import time
 import weakref
 import zlib
@@ -7878,6 +7880,18 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
         (close, escape),
         (keys, press["a"]),
     ]
+    shell_lightbox = """(async () => {
+      let btn;
+      while (!(btn = document.querySelector("[data-answer]:not([disabled])"))) await raf2();
+      btn.click();
+      while (!document.querySelector("[data-undo]:not([disabled])")) await raf2();
+      let fold;
+      while (!(fold = document.querySelector(".ds-detail-fold"))) await raf2();
+      if (!fold.open) fold.querySelector("summary").click();
+      (await until(".cc-image-trigger")).click();
+      return await until("dialog.cc-lightbox[open] .cc-lightbox-close");
+    })()"""
+    shell_steps = [(shell_lightbox, press["u"]), (close, escape), (keys, press["u"])]
     focus = """(async () => {
       const el = await (FIND);
       el.focus();
@@ -7911,7 +7925,24 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
                     daemon.state[PR].approved,
                 ]
             )
-        return json.dumps({"seen": seen, "acts": await devtools.evaluate("acts", session)}), b""
+        classic_acts = await devtools.evaluate("acts", session)
+        shell_url = f"{base}?shell=drive&clearCache=1#/item/{dec}"
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": shell_url}, session))["loaderId"])
+        await devtools.evaluate(setup, session)
+        shell_seen = []
+        for find, key in shell_steps:
+            focused = await devtools.evaluate(focus.replace("FIND", find), session)
+            for kind in ("keyDown", "keyUp"):
+                await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
+            shell_seen.append([key["key"], focused, *await devtools.evaluate(after, session), daemon.state[dec].open])
+        return json.dumps(
+            {
+                "seen": seen,
+                "acts": classic_acts,
+                "shell_seen": shell_seen,
+                "shell_acts": await devtools.evaluate("acts", session),
+            }
+        ), b""
 
     monkeypatch.setattr(picture, "drive", drive)
     try:
@@ -7938,6 +7969,12 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
         ["a", True, 4, False, True, H1],
     ]
     assert got["acts"] == [f"key:{dec}", f"key:{dec}", f"review:{PR}", f"key:{APPROVAL}"]
+    assert got["shell_seen"] == [
+        ["u", True, 1, True, False],
+        ["Escape", True, 1, False, False],
+        ["u", True, 2, False, True],
+    ]
+    assert got["shell_acts"] == [f"answer:{dec}", f"undo:{dec}"]
 
 
 def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
@@ -9793,6 +9830,4510 @@ def test_directly_linked_finished_drive_shows_manual_title() -> None:
         assert expected in summary and did not in summary and did.capitalize() not in summary
         assert f'data-drive="{d_live}"' in menu and 'data-drive=""' in menu and did not in menu
         assert f">{expected}</h1>" in got[key]["head"] and got[key]["title"] == expected
+
+
+@pytest.mark.anyio
+async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_reconciles_slack_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for path in ("/applet-preview.js", "/drive-shell.js", "/drive-shell.css"):
+        assert web.served(path, "t")[0] == 200
+
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+
+    def make_drive(src: str, title: str, lane: str) -> str:
+        daemon.submit("owner.said", src, {"text": title})
+        aid = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", aid, {"question": "route", "lane": lane, "channel": None})
+        daemon.submit("task", aid, {"brief": f"Hidden task {lane}", "needs": {"node": "work"}})
+        return aid
+
+    d1 = make_drive("web/d1", "Harbor sync", "lane-one")
+    opts11 = [f"Choice {i}" for i in range(1, 12)]
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Pick archive move?",
+                "blocks": [
+                    {"kind": "text", "text": "Deciding difference between move modes."},
+                    {"kind": "options", "recommended": "Choice 1", "options": [{"label": o} for o in opts11]},
+                ],
+            }
+        },
+    )
+    dec11 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": "Keep single",
+                        "options": [{"label": "Keep single"}, {"label": "Allow overlap"}],
+                    },
+                ],
+            }
+        },
+    )
+    dec_race = f"dec-{daemon.state.seq}"
+    d2 = make_drive("web/d2", "Meridian billing", "lane-two")
+    daemon.submit("decide", d2, {"doc": QUESTION | {"title": "Retry invoices?"}})
+    dec2 = f"dec-{daemon.state.seq}"
+
+    channel, release_d2 = web.Web(daemon), asyncio.Event()
+    orig_stream, orig_served = channel.stream, web.served
+
+    async def delayed_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        if f"drive={d2}" in query and not release_d2.is_set():
+            await release_d2.wait()
+        await orig_stream(reader, writer, after, query)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/release-d2":
+            release_d2.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/slack-win":
+            daemon.submit("decision.answered", dec_race, {"answer": "Keep single", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(channel, "stream", delayed_stream)
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_default = """(async () => {
+      await window.__ccuReady();
+      document.documentElement.dataset.probe = JSON.stringify({
+        shell: document.documentElement.dataset.shell ?? null,
+        hasLegacyNav: Boolean(document.querySelector('#navigation a')),
+        hasDriveShell: Boolean(document.querySelector('.ds-shell')),
+      });
+    })()"""
+
+    wait_shell = f"""(async () => {{
+      const d1 = {json.dumps(d1)}, d2 = {json.dumps(d2)}, dec11 = {json.dumps(dec11)}, decRace = {json.dumps(dec_race)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred) => new Promise((r, rej) => {{
+        const end = performance.now() + 4000;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      await window.__ccuReady();
+      await raf2();
+      const bodyText = document.body.innerText;
+      const swRect = document.querySelector('.ds-switcher .drive-trigger').getBoundingClientRect();
+      const initial = {{
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+        switcherVisible: swRect.width > 0 && swRect.height >= 44,
+        navCount: document.querySelectorAll('.ds-nav-list a').length,
+        leaks: ['Hidden task', 'holds up', d1, dec11, decRace].filter((s) => bodyText.includes(s)),
+        kbds: [...document.querySelectorAll('.ds-card kbd')].map((k) => k.textContent.trim()),
+      }};
+      // 11-option digit guard: type 1,0 and 1,1 -> no answer or saved state
+      for (const k of ['1', '0', '1', '1']) {{
+        document.body.dispatchEvent(new KeyboardEvent('keydown', {{ key: k, bubbles: true, cancelable: true }}));
+      }}
+      await new Promise((r) => setTimeout(r, 40));
+      const afterDigits = document.querySelector(`[data-key="receipt-${{dec11}}"]`)?.textContent?.trim() ?? '';
+      // Deliberately pick 10th option ("Choice 10")
+      document.querySelector(`[data-toggle-all="${{dec11}}"]`).click();
+      await raf2();
+      document.querySelector(`[data-inspect-opt="${{dec11}}"][data-opt-label="Choice 10"]`).click();
+      await raf2();
+      document.querySelector(`[data-answer="${{dec11}}"][data-value="Choice 10"]`).click();
+      const recText = (id) => document.querySelector(`[data-key="receipt-${{id}}"]`)?.textContent?.trim() ?? '';
+      await waitFor(() => recText(dec11).includes('Saved'));
+      const afterPick10 = recText(dec11);
+
+      // Slack-race: Slack answers Keep single before web taps Allow overlap
+      document.querySelector(`.ds-nav-list a[href*="${{decRace}}"]`).click();
+      await waitFor(() => Boolean(document.querySelector(`[data-inspect-opt="${{decRace}}"]`)));
+      document.querySelector(`[data-inspect-opt="${{decRace}}"][data-opt-label="Allow overlap"]`).click();
+      await raf2();
+      await fetch('/test/slack-win');
+      document.querySelector(`[data-answer="${{decRace}}"][data-value="Allow overlap"]`).click();
+      await waitFor(() => recText(decRace).includes('Already answered'));
+      const afterRace = {{
+        receipt: recText(decRace),
+        recorded: [...document.querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+      }};
+
+      // Delayed drive switch to d2 -> immediate named loading in the click task, zero stale rows/buttons
+      document.querySelector('.ds-switcher .drive-trigger').click();
+      await raf2();
+      const metricsBeforeD2 = window.__ccuShellMetrics.length;
+      document.querySelector(`.drive-link[data-drive="${{d2}}"]`).click();
+      const duringSwitch = {{
+        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+        mainText: document.querySelector('#main')?.innerText?.trim(),
+        hasOldDecision: document.body.innerText.includes('Allow overlap'),
+        answerBtns: document.querySelectorAll('[data-answer]').length,
+      }};
+      await raf2();
+      duringSwitch.metricsDelta = window.__ccuShellMetrics.length - metricsBeforeD2;
+      await fetch('/test/release-d2');
+      await waitFor(() => document.body.innerText.includes('Retry invoices?'));
+      const afterD2 = {{
+        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+        question: document.querySelector('.ds-question')?.textContent?.trim(),
+      }};
+      // Cached switch back to d1 -> updates in the click task before hashchange
+      document.querySelector('.ds-switcher .drive-trigger').click();
+      await raf2();
+      const metricsBeforeBack = window.__ccuShellMetrics.length;
+      document.querySelector(`.drive-link[data-drive="${{d1}}"]`).click();
+      const backSync = {{
+        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+        hasOldDecision: document.body.innerText.includes('Retry invoices?'),
+      }};
+      await raf2();
+      const backCached = {{
+        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+        sync: backSync,
+        metricsDelta: window.__ccuShellMetrics.length - metricsBeforeBack,
+        lastMetric: window.__ccuShellMetrics.at(-1),
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{
+        initial, afterDigits, afterPick10, afterRace, duringSwitch, afterD2, backCached,
+      }});
+    }})()"""
+
+    try:
+        dom_def, _ = await picture.capture(
+            f"{base}#/queue?drive={d1}", tmp_path / "def", size=(390, 844), wait=wait_default
+        )
+        dom_sh, _ = await picture.capture(
+            f"{base}?shell=drive#/queue?drive={d1}", tmp_path / "sh", size=(390, 844), wait=wait_shell
+        )
+    finally:
+        release_d2.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    def_got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom_def)[1]))
+    assert def_got == {"shell": None, "hasLegacyNav": True, "hasDriveShell": False}
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom_sh)[1]))
+    assert got["initial"] == {
+        "overflow": False,
+        "switcherVisible": True,
+        "navCount": 2,
+        "leaks": [],
+        "kbds": [],
+    }
+    assert got["afterDigits"] == ""
+    assert "✓ Saved · Choice 10" in got["afterPick10"]
+    assert daemon.state[dec11].answer == "Choice 10"
+    assert "Already answered: “Keep single”" in got["afterRace"]["receipt"]
+    assert "✓ Saved" not in got["afterRace"]["receipt"]
+    assert got["afterRace"]["recorded"] == ["Keep single"]
+    assert daemon.state[dec_race].answer == "Keep single"
+    assert got["duringSwitch"]["trigger"] == "Meridian billing"
+    assert "Opening Meridian billing…" in got["duringSwitch"]["mainText"]
+    assert got["duringSwitch"]["hasOldDecision"] is False and got["duringSwitch"]["answerBtns"] == 0
+    assert got["duringSwitch"]["metricsDelta"] == 1
+    assert got["afterD2"] == {"trigger": "Meridian billing", "question": "Retry invoices?"}
+    assert got["backCached"]["sync"] == {"trigger": "Harbor sync", "hasOldDecision": False}
+    assert got["backCached"]["metricsDelta"] == 1
+    assert got["backCached"]["trigger"] == "Harbor sync" and got["backCached"]["lastMetric"]["cached"] is True
+    assert daemon.state[dec2].open is True
+
+
+@pytest.mark.anyio
+async def test_drive_shell_ignores_fixture_query_knobs_and_omits_packaged_fixture(tmp_path: Path) -> None:
+    assert not (web.SITE / "drive-shell-fixture.json").exists()
+    assert web.served("/drive-shell-fixture.json", "t")[0] == 404
+
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_150.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/live", {"text": "Live archive rollout"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-live", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": "Keep single",
+                        "options": [{"label": "Keep single"}, {"label": "Allow overlap"}],
+                    },
+                ],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec1,
+        {
+            "page": f"page-{dec1}",
+            "title": "Allow overlap?",
+            "blocks": [{"kind": "text", "text": "Live cc-ui evidence paragraph."}],
+        },
+    )
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const dec1 = {json.dumps(dec1)};
+      const waitFor = (pred, label) => new Promise((r, rej) => {{
+        const end = performance.now() + 4000;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error(`timeout:${{label}}`)) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      await window.__ccuReady();
+      const trigger = () => document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() ?? '';
+      await waitFor(() => trigger() === 'Live archive rollout', 'trigger');
+      await waitFor(() => Boolean(document.querySelector('.ds-detail-fold > summary')), 'detail-fold');
+      document.querySelector('.ds-detail-fold > summary').click();
+      const ccText = () => document.querySelector('#ds-cc-page')?.shadowRoot?.textContent?.trim() ?? '';
+      await waitFor(() => ccText().includes('Live cc-ui evidence paragraph.'), 'cc-page');
+      document.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      const rec = () => document.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '';
+      await waitFor(() => rec().includes('Saved'), 'saved');
+      document.documentElement.dataset.probe = JSON.stringify({{
+        trigger: trigger(), ccPageText: ccText(), receipt: rec(),
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&fixture=preview&slackRace=all&delay=5000#/queue/{dec1}?drive={d1}",
+            tmp_path / "no-fixture",
+            size=(1280, 720),
+            wait=wait_js,
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["trigger"] == "Live archive rollout"
+    assert "Live cc-ui evidence paragraph." in got["ccPageText"]
+    assert "✓ Saved · Keep single" in got["receipt"]
+    assert daemon.state[dec1].answer == "Keep single"
+
+
+def test_applet_preview_sandbox_practice_isolation_and_eleven_option_guard() -> None:
+    shell_js = (web.SITE / "drive-shell.js").read_text()
+    preview_uri = (web.SITE / "applet-preview.js").resolve().as_uri()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{shell_js.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    opts3 = ["Sliding TTL with LRU", "Fixed TTL window", "Adaptive frequency cap"]
+    opts11 = [
+        "3 days hot",
+        "7 days hot",
+        "14 days hot",
+        "21 days hot",
+        "30 days hot",
+        "45 days warm",
+        "60 days warm",
+        "90 days warm",
+        "120 days cold",
+        "180 days cold archive",
+        "365 days cold archive",
+    ]
+    dec42 = {
+        "id": "dec-42",
+        "open": True,
+        "title": "Choose session cache eviction policy",
+        "options": opts3,
+        "doc": {
+            "title": "Choose session cache eviction policy",
+            "blocks": [
+                {
+                    "kind": "options",
+                    "recommended": opts3[0],
+                    "reason": "Keeps active sessions hot under bursts.",
+                    "options": [{"label": o, "detail": f"Detail for {o}", "cost": f"Cost of {o}"} for o in opts3],
+                }
+            ],
+        },
+    }
+    dec43 = {
+        "id": "dec-43",
+        "open": True,
+        "title": "Pick default log retention schedule",
+        "options": opts11,
+        "doc": {
+            "title": "Pick default log retention schedule",
+            "blocks": [{"kind": "options", "recommended": "90 days warm", "options": [{"label": o} for o in opts11]}],
+        },
+    }
+    key_fn = shell_js.rsplit("document.addEventListener('keydown', ", 1)[1].split("\n});\n", 1)[0] + "\n}"
+    hash42 = "#/queue/dec-42?drive=ask-1&applet=./cache-policy-applet.html"
+    script = "\n".join(
+        [
+            f"import * as appletPreview from {json.dumps(preview_uri)};",
+            f"const dec42 = {json.dumps(dec42)}, dec43 = {json.dumps(dec43)};",
+            "let view = {",
+            "  drive: 'ask-1', changes: {}, pages: {}, asks: {},",
+            "  queue: [",
+            "    { id: 'dec-42', kind: 'decision', options: dec42.options, title: dec42.title },",
+            "    { id: 'dec-43', kind: 'decision', options: dec43.options, title: dec43.title },",
+            "  ],",
+            "  decisions: { 'dec-42': dec42, 'dec-43': dec43 },",
+            "};",
+            "let route = {",
+            "  page: 'queue', id: 'dec-42',",
+            "  params: new URLSearchParams('drive=ask-1&applet=./cache-policy-applet.html'),",
+            "};",
+            "let streamDrive = 'ask-1', switching = null;",
+            f"globalThis.location = {{ href: 'http://127.0.0.1:8765/?shell=drive{hash42}',",
+            f"  origin: 'http://127.0.0.1:8765', hash: {json.dumps(hash42)} }};",
+            "const previewStore = appletPreview.createPreviewStore(), acts = [];",
+            "const Element = Object, $ = () => null, decisionOf = (id) => view.decisions[id] ?? null;",
+            "const pageOf = () => null, visibleQueueItems = () => view.queue, canUndo = () => true;",
+            "const activeDecisionContext = () => ({ item: view.queue.find((q) => q.id === route.id) ?? view.queue[0] });",
+            "const submitUndo = (id) => acts.push({ undo: id }), render = () => {};",
+            "const stepDecision = () => {}, moveFocusedOption = () => {}, openSwitcher = () => {};",
+            "const switchDrive = () => {}, connectStream = () => {}, routeAbout = () => '';",
+            *(fn(n) for n in ("withDrive", "previewParamsFor", "decisionHref", "activeAppletPreview")),
+            "const renderPreview = (item, preview) => appletPreview.renderAppletPreview({",
+            "  item, decision: decisionOf(item.id), preview, store: previewStore, route,",
+            "  allowDigitHints: false, fallbackHtml: '<card/>', driveKey: view.drive,",
+            "});",
+            "const urls = {",
+            "  https: appletPreview.parseAppletUrl('https://private.example/applets/cache/'),",
+            "  sameOrigin: appletPreview.parseAppletUrl('./cache-policy-applet.html'),",
+            "  js: appletPreview.parseAppletUrl('javascript:alert(1)'),",
+            "  data: appletPreview.parseAppletUrl('data:text/html,<script>1</script>'),",
+            "  httpRemote: appletPreview.parseAppletUrl('http://example.com/applet.html'),",
+            "  creds: appletPreview.parseAppletUrl('https://user:pass@private.example/a'),",
+            "};",
+            "const liveHtml = renderPreview(view.queue[0], urls.sameOrigin);",
+            "const refusedHtml = renderPreview(view.queue[0], urls.js);",
+            "appletPreview.setPracticeMode(previewStore, 'dec-42', true);",
+            "appletPreview.recordPracticePick(previewStore, 'dec-42', 'Fixed TTL window', 'host');",
+            "const practiceHtml = renderPreview(view.queue[0], urls.sameOrigin);",
+            "const practicePick = previewStore.practicePicks.get('dec-42');",
+            f"({key_fn})({{ key: 'u', target: {{ closest: () => null, matches: () => false }}, preventDefault() {{}} }});",
+            "const practiceClearedByU = !previewStore.practicePicks.has('dec-42');",
+            "const actsAfterPracticeU = [...acts];",
+            "route = {",
+            "  page: 'queue', id: 'dec-42',",
+            "  params: new URLSearchParams('drive=ask-1&applet=./cache-policy-applet.html&practice=1'),",
+            "};",
+            "const switchedHref = decisionHref('dec-43');",
+            "const otherDriveHref = withDrive('#/queue', 'ask-2');",
+            "route = {",
+            "  page: 'queue', id: 'dec-43',",
+            "  params: new URLSearchParams('drive=ask-1&applet=./retention-applet.html'),",
+            "};",
+            "const elevenHtml = renderPreview(view.queue[1], appletPreview.parseAppletUrl('./retention-applet.html'));",
+            "for (const k of ['1', '0', '1', '1']) {",
+            f"  ({key_fn})({{ key: k, target: {{ closest: () => null, matches: () => false }}, preventDefault() {{}} }});",
+            "}",
+            "const actsAfterElevenDigits = [...acts];",
+            "console.log(JSON.stringify({",
+            "  urls, liveHtml, refusedHtml, practiceHtml, practicePick, practiceClearedByU,",
+            "  actsAfterPracticeU, switchedHref, otherDriveHref, elevenHtml, actsAfterElevenDigits,",
+            "}));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert got["urls"]["https"]["sandbox"] == "allow-scripts allow-same-origin allow-forms"
+    assert got["urls"]["https"]["sameOrigin"] is False
+    assert got["urls"]["sameOrigin"]["sandbox"] == "allow-scripts"
+    assert got["urls"]["sameOrigin"]["sameOrigin"] is True
+    for bad in ("js", "data", "httpRemote", "creds"):
+        assert "error" in got["urls"][bad] and "url" not in got["urls"][bad]
+    assert 'sandbox="allow-scripts"' in got["liveHtml"] and 'referrerpolicy="no-referrer"' in got["liveHtml"]
+    assert "Recommended — Keeps active sessions hot under bursts." in got["liveHtml"]
+    assert "Detail for Sliding TTL with LRU" in got["liveHtml"] and "Detail for Fixed TTL window" in got["liveHtml"]
+    assert "applet-refused" in got["refusedHtml"] and "<iframe" not in got["refusedHtml"]
+    assert got["practicePick"] == {"label": "Fixed TTL window", "source": "host"}
+    assert got["practiceClearedByU"] is True and got["actsAfterPracticeU"] == []
+    assert "Practice pick · Fixed TTL window" in got["practiceHtml"] and "never sent to ccu" in got["practiceHtml"]
+    assert "data-answer=" not in got["practiceHtml"] and "data-practice-pick=" in got["practiceHtml"]
+    assert "applet=" not in got["switchedHref"] and "practice=" not in got["switchedHref"]
+    assert "applet=" not in got["otherDriveHref"] and "practice=" not in got["otherDriveHref"]
+    assert got["actsAfterElevenDigits"] == []
+    assert "<kbd>" not in got["elevenHtml"]
+    assert "Choose from all 11 options" in got["elevenHtml"]
+    assert 'data-value="180 days cold archive"' in got["elevenHtml"]
+    assert 'data-value="365 days cold archive"' in got["elevenHtml"]
+
+
+@pytest.mark.anyio
+async def test_applet_preview_slack_race_shows_pending_confirmation_never_saved_for_losing_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/1", {"text": "Backup timing rollout"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", drive, {"brief": "Work item", "needs": {"node": "work"}})
+    backup_doc = {
+        "title": "Select nightly backup window",
+        "blocks": [
+            {
+                "kind": "options",
+                "recommended": "02:00 UTC maintenance window",
+                "options": [
+                    {"label": "02:00 UTC maintenance window"},
+                    {"label": "04:00 UTC rolling snapshot"},
+                    {"label": "Continuous incremental"},
+                ],
+            }
+        ],
+    }
+    daemon.submit("decide", drive, {"doc": backup_doc})
+    dec_id = f"dec-{daemon.state.seq}"
+
+    channel, orig_served = web.Web(daemon), web.served
+    hold_item, item_started, release_item = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class ReplayReader:
+        def __init__(self, prefix: bytes, inner: asyncio.StreamReader) -> None:
+            self.buf, self.inner = prefix, inner
+
+        async def readuntil(self, sep: bytes = b"\n") -> bytes:
+            if self.buf:
+                out, self.buf = self.buf, b""
+                return out
+            return await self.inner.readuntil(sep)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        first = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if first.startswith(f"GET /api/item/{dec_id} ") and hold_item.is_set() and not release_item.is_set():
+            item_started.set()
+            await release_item.wait()
+        await channel.handle(ReplayReader(head, reader), writer, True)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/backup-window-applet.html":
+            return 200, picture.response(200, b"<!doctype html><html><body>Backup applet</body></html>", "text/html")
+        if path == "/test/slack-wins":
+            hold_item.set()
+            daemon.submit("decision.answered", dec_id, {"answer": "04:00 UTC rolling snapshot", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/item-started":
+            return 200, picture.response(200, b"1" if item_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-item":
+            release_item.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait = f"""(async () => {{
+      const decId = {json.dumps(dec_id)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 6000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      await window.__ccuReady();
+      await waitFor(() => Boolean(document.querySelector('iframe.applet-frame')), 'applet');
+      await fetch('/test/slack-wins');
+      document.querySelector(`[data-answer="${{decId}}"][data-value="02:00 UTC maintenance window"]`).click();
+      await waitFor(async () => (await (await fetch('/test/item-started')).text()) === '1', 'item-started');
+      await raf2();
+      const pending = {{
+        receipt: document.querySelector(`[data-key="receipt-${{decId}}"]`)?.textContent?.trim() ?? '',
+        chosen: document.querySelectorAll('.preview-choice.chosen').length,
+      }};
+      await fetch('/test/release-item');
+      await waitFor(() => (document.querySelector(`[data-key="receipt-${{decId}}"]`)?.textContent ?? '').includes('Already answered'), 'settled');
+      await raf2();
+      const settled = {{
+        receipt: document.querySelector(`[data-key="receipt-${{decId}}"]`)?.textContent?.trim() ?? '',
+        superseded: document.querySelector('.superseded-note')?.textContent?.trim() ?? '',
+        chosen: [...document.querySelectorAll('.preview-choice.chosen .choice-label')].map((e) => e.textContent.trim()),
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{ pending, settled }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={drive}&applet=/test/backup-window-applet.html",
+            tmp_path / "applet_race",
+            size=(390, 844),
+            wait=wait,
+        )
+    finally:
+        release_item.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    pending, settled = got["pending"], got["settled"]
+    assert "Confirming" in pending["receipt"] and "Saved" not in pending["receipt"] and pending["chosen"] == 0
+    assert "Already answered: “04:00 UTC rolling snapshot”" in settled["receipt"] and "Saved" not in settled["receipt"]
+    assert "04:00 UTC rolling snapshot" in settled["superseded"]
+    assert settled["chosen"] == ["04:00 UTC rolling snapshot"]
+    assert daemon.state[dec_id].answer == "04:00 UTC rolling snapshot"
+
+
+@pytest.mark.anyio
+async def test_joined_drive_shell_applet_preview_and_active_only_reconnect_cost(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    repo = Path(__file__).resolve().parent.parent
+    types = picture.TYPES | {".json": "application/json"}
+
+    async def static_file(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            line = await reader.readline()
+            parts = line.decode("ascii", "replace").split()
+            while (hdr := await reader.readline()) not in (b"\r\n", b"\n", b""):
+                pass
+            raw_path = (parts[1] if len(parts) > 1 else "/").split("?", 1)[0].lstrip("/")
+            file = (repo / raw_path).resolve()
+            if file.is_relative_to(repo) and file.is_file():
+                writer.write(picture.response(200, file.read_bytes(), types.get(file.suffix, "application/octet-stream")))
+            else:
+                writer.write(picture.response(404, b""))
+            await writer.drain()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(static_file, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    url = (
+        f"{base}/tests/fixtures/applet-preview/index.html"
+        "?shell=drive&clearCache=1&delay=80&switchDelay=160"
+        "#/queue/dec-42?drive=ask-1&applet=./cache-policy-applet.html"
+    )
+    wait = """(async () => {
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred) => new Promise((r, rej) => {
+        const end = performance.now() + 4000;
+        const tick = () => (pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick));
+        tick();
+      });
+      await window.__ccuReady();
+      await waitFor(() => Boolean(document.querySelector('iframe.applet-frame')));
+      await raf2();
+      const frame0 = document.querySelector('iframe.applet-frame');
+      const initial = {
+        shell: document.documentElement.dataset.shell,
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+        src: frame0.getAttribute('src'),
+        sandbox: frame0.getAttribute('sandbox'),
+        header: document.querySelector('.ds-state')?.textContent?.trim(),
+        navCount: document.querySelectorAll('.ds-nav-list a').length,
+        recReason: document.querySelector('.preview-choice.recommended .recommendation')?.textContent?.trim() ?? '',
+        optDetails: [...document.querySelectorAll('.preview-choice .choice-detail')].map((e) => e.textContent.trim()),
+      };
+      // Practice mode toggle + pick must NOT submit and must preserve iframe node
+      document.querySelector('[data-preview-mode="practice"]').click();
+      await raf2();
+      document.querySelector('[data-practice-pick="dec-42"][data-value="Fixed TTL window"]').click();
+      await raf2();
+      const afterPractice = {
+        writes: window.__fixtureWrites.length,
+        banner: document.querySelector('.practice-banner')?.textContent?.trim() ?? '',
+        sameFrame: document.querySelector('iframe.applet-frame') === frame0,
+      };
+      // Real dashboard answer on dec-42 works
+      document.querySelector('[data-preview-mode="real"]').click();
+      await raf2();
+      document.querySelector('[data-answer="dec-42"][data-value="Sliding TTL with LRU"]').click();
+      await waitFor(() => (document.querySelector('[data-key="receipt-dec-42"]')?.textContent ?? '').includes('Saved'));
+      const afterAnswer = {
+        writes: window.__fixtureWrites.length,
+        receipt: document.querySelector('[data-key="receipt-dec-42"]')?.textContent?.trim() ?? '',
+      };
+      // Waiting row dec-43 (11 options) opens retention-applet.html, guards 10/11 digits, commits late option
+      document.querySelector('.ds-nav-list a[href*="dec-43"]').click();
+      await waitFor(() => (document.querySelector('iframe.applet-frame')?.getAttribute('src') ?? '').includes('retention-applet.html'));
+      await raf2();
+      const writesBeforeDigits = window.__fixtureWrites.length;
+      for (const k of ['1', '0', '1', '1']) {
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      const dec43Kbds = document.querySelectorAll('.applet-answer-card kbd').length;
+      const writesAfterDigits = window.__fixtureWrites.length;
+      document.querySelector('.preview-drawer-toggle').click();
+      await raf2();
+      document.querySelector('[data-answer="dec-43"][data-value="180 days cold archive"]').click();
+      await waitFor(() => (document.querySelector('[data-key="receipt-dec-43"]')?.textContent ?? '').includes('Saved'));
+      const afterDec43 = {
+        kbds: dec43Kbds,
+        digitWrites: writesAfterDigits - writesBeforeDigits,
+        receipt: document.querySelector('[data-key="receipt-dec-43"]')?.textContent?.trim() ?? '',
+      };
+      // Waiting row dec-44 opens backup-window-applet.html and reconciles Slack race without showing Saved
+      document.querySelector('.ds-nav-list a[href*="dec-44"]').click();
+      await waitFor(() => (document.querySelector('iframe.applet-frame')?.getAttribute('src') ?? '').includes('backup-window-applet.html'));
+      await raf2();
+      document.querySelector('[data-answer="dec-44"][data-value="02:00 UTC maintenance window"]').click();
+      await waitFor(() => (document.querySelector('[data-key="receipt-dec-44"]')?.textContent ?? '').includes('Confirming'));
+      const racePending = document.querySelector('[data-key="receipt-dec-44"]')?.textContent?.trim() ?? '';
+      await waitFor(() => (document.querySelector('[data-key="receipt-dec-44"]')?.textContent ?? '').includes('Already answered'));
+      const raceSettled = {
+        receipt: document.querySelector('[data-key="receipt-dec-44"]')?.textContent?.trim() ?? '',
+        superseded: document.querySelector('.superseded-note')?.textContent?.trim() ?? '',
+      };
+      // Criterion c1: finish last running item, then reconnect with active-only runs ([]) and full drive cost
+      const finished = await window.__fixtureControl.finishLastRun('ask-1', 19.5);
+      await raf2();
+      const headerAfterFinish = document.querySelector('.ds-state')?.textContent?.trim() ?? '';
+      const reconnected = await window.__fixtureControl.reconnectActiveOnly('ask-1');
+      await raf2();
+      const headerAfterReconnect = document.querySelector('.ds-state')?.textContent?.trim() ?? '';
+      // Switching drives removes prior applet immediately in the click task (before hashchange)
+      document.querySelector('.ds-switcher .drive-trigger').click();
+      await raf2();
+      document.querySelector('.drive-link[data-drive="ask-2"]').click();
+      const duringSwitch = {
+        frames: document.querySelectorAll('iframe.applet-frame').length,
+        mainText: document.querySelector('#main')?.innerText?.trim() ?? '',
+      };
+      await raf2();
+      await waitFor(() => document.body.innerText.includes('Meridian billing retry'));
+      await raf2();
+      const afterSwitch = {
+        frames: document.querySelectorAll('iframe.applet-frame').length,
+        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() ?? '',
+        hash: location.hash,
+      };
+      document.documentElement.dataset.probe = JSON.stringify({
+        initial, afterPractice, afterAnswer, afterDec43, racePending, raceSettled,
+        finished, headerAfterFinish, reconnected, headerAfterReconnect, duringSwitch, afterSwitch,
+      });
+    })()"""
+
+    try:
+        dom, _ = await picture.capture(url, tmp_path / "joined", size=(390, 844), wait=wait)
+    finally:
+        server.close()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["initial"]["shell"] == "drive" and got["initial"]["overflow"] is False
+    assert got["initial"]["src"].endswith("/cache-policy-applet.html")
+    assert got["initial"]["sandbox"] == "allow-scripts"
+    assert "Keeps active sessions hot" in got["initial"]["recReason"]
+    assert len(got["initial"]["optDetails"]) == 3 and "Refreshes expiry on read" in got["initial"]["optDetails"][0]
+    assert "1 running" in got["initial"]["header"] and "$42.75 today" in got["initial"]["header"]
+    assert got["afterPractice"]["writes"] == 0 and got["afterPractice"]["sameFrame"] is True
+    assert "Fixed TTL window" in got["afterPractice"]["banner"]
+    assert got["afterAnswer"]["writes"] == 1 and "✓ Saved · Sliding TTL with LRU" in got["afterAnswer"]["receipt"]
+    assert got["afterDec43"]["kbds"] == 0 and got["afterDec43"]["digitWrites"] == 0
+    assert "✓ Saved · 180 days cold archive" in got["afterDec43"]["receipt"]
+    assert "Confirming" in got["racePending"] and "Saved" not in got["racePending"]
+    assert "Already answered: “04:00 UTC rolling snapshot”" in got["raceSettled"]["receipt"]
+    assert "Saved" not in got["raceSettled"]["receipt"]
+    assert "04:00 UTC rolling snapshot" in got["raceSettled"]["superseded"]
+    assert got["finished"]["running"] == 0 and got["finished"]["dollars"] == 48.0
+    assert "0 running" in got["headerAfterFinish"] and "$48.00 today" in got["headerAfterFinish"]
+    assert got["reconnected"] == {"running": 0, "dollars": 48.0, "loadedRuns": 0}
+    assert "0 running" in got["headerAfterReconnect"] and "$48.00 today" in got["headerAfterReconnect"]
+    assert got["duringSwitch"]["frames"] == 0 and "Opening Meridian billing…" in got["duringSwitch"]["mainText"]
+    assert got["afterSwitch"]["frames"] == 0 and got["afterSwitch"]["trigger"] == "Meridian billing"
+    assert "applet=" not in got["afterSwitch"]["hash"]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_keeps_focused_decision_when_slack_answers_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_100.0)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Work item", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Store offline write batches?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": "Local journal file",
+                        "options": [{"label": "Local journal file"}, {"label": "Staging table"}],
+                    }
+                ],
+            }
+        },
+    )
+    dec_first = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": "Keep single",
+                        "options": [{"label": "Keep single"}, {"label": "Allow overlap"}],
+                    }
+                ],
+            }
+        },
+    )
+    dec_focused = f"dec-{daemon.state.seq}"
+
+    channel, orig_served = web.Web(daemon), web.served
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/slack-first":
+            daemon.submit("decision.answered", dec_focused, {"answer": "Keep single", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait = f"""(async () => {{
+      const decFirst = {json.dumps(dec_first)}, decFocused = {json.dumps(dec_focused)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred) => new Promise((r, rej) => {{
+        const end = performance.now() + 4000;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      await window.__ccuReady();
+      await waitFor(() => Boolean(document.querySelector(`[data-inspect-opt="${{decFocused}}"]`)));
+      document.querySelector(`[data-inspect-opt="${{decFocused}}"][data-opt-label="Allow overlap"]`).click();
+      await raf2();
+      await fetch('/test/slack-first');
+      await waitFor(() => document.querySelector('.ds-state')?.textContent?.includes('1 waiting on you'));
+      await raf2();
+      const afterSlack = {{
+        card: document.querySelector('.ds-card')?.dataset.key ?? null,
+        question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+        receipt: document.querySelector(`[data-key="receipt-${{decFocused}}"]`)?.textContent?.trim() ?? '',
+        recorded: [...document.querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+        answerBtns: document.querySelectorAll('[data-answer]').length,
+      }};
+      document.querySelector('.ds-pick-btn')?.click();
+      await waitFor(() => document.querySelector('.ds-card')?.dataset.key === `card-${{decFirst}}`);
+      await new Promise((r) => setTimeout(r, 80));
+      document.documentElement.dataset.probe = JSON.stringify({{ afterSlack }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive#/queue/{dec_focused}?drive={d1}", tmp_path / "slack_first", size=(390, 844), wait=wait
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))["afterSlack"]
+    assert got["card"] == f"card-{dec_focused}"
+    assert got["question"] == "Allow overlap?"
+    assert "Recorded · Keep single" in got["receipt"] and "Saved" not in got["receipt"]
+    assert got["recorded"] == ["Keep single"]
+    assert got["answerBtns"] == 0
+    assert daemon.state[dec_focused].answer == "Keep single"
+    assert daemon.state[dec_first].open is True and daemon.state[dec_first].answer is None
+
+
+@pytest.mark.anyio
+async def test_classic_ignores_applet_param_and_delayed_answered_get_after_streamed_undo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_200.0)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Work item", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]}],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit("owner.said", "web/d2", {"text": "Meridian billing"})
+    d2 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d2, {"question": "route", "lane": "lane-two", "channel": None})
+    daemon.submit("task", d2, {"brief": "Billing item", "needs": {"node": "work"}})
+
+    channel, orig_served = web.Web(daemon), web.served
+    hold_fetch, fetch_started, release_fetch = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class ReplayReader:
+        def __init__(self, prefix: bytes, inner: asyncio.StreamReader) -> None:
+            self.buf, self.inner = prefix, inner
+
+        async def readuntil(self, sep: bytes = b"\n") -> bytes:
+            if self.buf:
+                out, self.buf = self.buf, b""
+                return out
+            return await self.inner.readuntil(sep)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        first = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if first.startswith(f"GET /api/item/{dec1} ") and hold_fetch.is_set() and not release_fetch.is_set():
+            stale = json.dumps(web.item_row(daemon.state, dec1, daemon.now(), daemon.log), default=sorted).encode()
+            fetch_started.set()
+            await release_fetch.wait()
+            writer.write(picture.response(200, stale))
+            await writer.drain()
+            writer.close()
+            return
+        await channel.handle(ReplayReader(head, reader), writer, True)
+
+    probe_html = (
+        f'<!doctype html><html><body style="margin:0">'
+        f'<iframe id="app" src="/#/queue/{dec1}?drive={d1}&applet=/test/applet.html" '
+        f'style="width:1280px;height:720px;border:0"></iframe></body></html>'
+    ).encode()
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/applet.html":
+            return 200, picture.response(200, b"<!doctype html><html><body>applet</body></html>", "text/html")
+        if path == "/test/arm":
+            hold_fetch.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/started":
+            return 200, picture.response(200, b"1" if fetch_started.is_set() else b"0", "text/plain")
+        if path == "/test/undo":
+            daemon.submit("decision.undone", dec1, {"source": "slack"})
+            channel.flush()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/release":
+            release_fetch.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const d1 = {json.dumps(d1)}, d2 = {json.dumps(d2)}, dec1 = {json.dumps(dec1)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 6000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const snapApplet = () => ({{
+        shell: doc().documentElement.dataset.shell ?? null,
+        frames: doc().querySelectorAll('iframe.applet-frame').length,
+        previewEl: Boolean(doc().querySelector('.applet-preview')),
+        previewClass: doc().querySelector('.workspace')?.classList.contains('applet-preview-page') ?? false,
+        btns: doc().querySelectorAll(`[data-answer="${{dec1}}"]:not([disabled])`).length,
+      }});
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"]`)), 'queue-applet');
+      await raf2();
+      const queueWithApplet = snapApplet();
+
+      win().location.hash = `#/item/${{dec1}}?drive=${{d1}}&applet=/test/applet.html`;
+      await waitFor(() => win().location.hash.startsWith(`#/item/${{dec1}}`) && Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"]`)), 'item-applet');
+      await raf2();
+      const itemWithApplet = snapApplet();
+
+      win().location.hash = `#/item/${{dec1}}?drive=${{d2}}`;
+      await waitFor(() => Boolean(doc()?.querySelector(`.drive-link.selected[data-drive="${{d2}}"]`)) && Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]:not([disabled])`)), 'item-d2');
+      await raf2();
+      await fetch('/test/arm');
+      doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(async () => (await (await fetch('/test/started')).text()) === '1', 'fetch-started');
+      await fetch('/test/undo');
+      win().location.hash = `#/queue/${{dec1}}?drive=${{d1}}`;
+      await waitFor(() => Boolean(doc()?.querySelector(`.drive-link.selected[data-drive="${{d1}}"]`)) && Boolean(doc()?.querySelector(`[data-key="card-${{dec1}}"]`)), 'switched-d1');
+      await raf2();
+      await fetch('/test/release');
+      await new Promise((r) => setTimeout(r, 200));
+      await raf2();
+      const afterDelayedGet = {{
+        answeredText: doc().querySelector('.answered')?.textContent?.trim() ?? '',
+        enabledBtns: doc().querySelectorAll(`[data-answer="${{dec1}}"]:not([disabled])`).length,
+        disabledBtns: doc().querySelectorAll(`[data-answer="${{dec1}}"][disabled]`).length,
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{ queueWithApplet, itemWithApplet, afterDelayedGet }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "classic_inert", size=(1280, 720), wait=wait_js)
+    finally:
+        release_fetch.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    expected_inert = {"shell": None, "frames": 0, "previewEl": False, "previewClass": False, "btns": 2}
+    assert got["queueWithApplet"] == expected_inert
+    assert got["itemWithApplet"] == expected_inert
+    assert got["afterDelayedGet"] == {"answeredText": "", "enabledBtns": 2, "disabledBtns": 0}
+    assert daemon.state[dec1].open is True
+
+
+@pytest.mark.anyio
+async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_200.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    task_id = next(t.id for t in daemon.state.of(Task) if t.ask == d1)
+    run_id = next(r.id for r in daemon.state.of(Run) if r.about == task_id)
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": "Keep single",
+                        "options": [{"label": "Keep single"}, {"label": "Allow overlap"}],
+                    },
+                ],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec1,
+        {
+            "page": f"page-{dec1}",
+            "title": "Allow overlap?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": f"Evidence: {{{task_id}|Replay benchmark}} · {{{run_id}|Verification run}}",
+                }
+            ],
+        },
+    )
+    daemon.submit("owner.said", "web/d2", {"text": "Meridian billing"})
+    d2 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d2, {"question": "route", "lane": "lane-two", "channel": None})
+    daemon.submit(
+        "decide",
+        d2,
+        {
+            "doc": {
+                "title": "Retry invoices?",
+                "blocks": [
+                    {"kind": "text", "text": "Choose retry cadence for failed invoices."},
+                    {
+                        "kind": "text",
+                        "text": (
+                            f"## **Replay** `journal` note: {{{task_id}|**WAL** benchmark}}\n"
+                            "Second line with *extra* markdown"
+                        ),
+                    },
+                    {"kind": "options", "options": [{"label": "Yes"}, {"label": "No"}]},
+                ],
+            }
+        },
+    )
+    dec2 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served = web.served
+    hold_fetch, fetch_started, release_fetch = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class ReplayReader:
+        def __init__(self, prefix: bytes, inner: asyncio.StreamReader) -> None:
+            self.buf, self.inner = prefix, inner
+
+        async def readuntil(self, sep: bytes = b"\n") -> bytes:
+            if self.buf:
+                out, self.buf = self.buf, b""
+                return out
+            return await self.inner.readuntil(sep)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        first = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if first.startswith(f"GET /api/item/{dec1} ") and hold_fetch.is_set() and not release_fetch.is_set():
+            stale = json.dumps(web.item_row(daemon.state, dec1, daemon.now(), daemon.log), default=sorted).encode()
+            fetch_started.set()
+            await release_fetch.wait()
+            writer.write(picture.response(200, stale))
+            await writer.drain()
+            writer.close()
+            return
+        await channel.handle(ReplayReader(head, reader), writer, True)
+
+    probe_html = (
+        f'<!doctype html><html><body style="margin:0">'
+        f'<iframe id="app" src="/?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}" '
+        f'style="width:390px;height:844px;border:0"></iframe></body></html>'
+    ).encode()
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/arm-stale-fetch":
+            hold_fetch.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/stream-newer":
+            daemon.submit("decision.undone", dec1, {"source": "slack"})
+            daemon.submit("decision.answered", dec1, {"answer": "Allow overlap", "source": "slack"})
+            channel.flush()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/fetch-started":
+            return 200, picture.response(200, b"1" if fetch_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-stale-fetch":
+            release_fetch.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const d1 = {json.dumps(d1)}, dec1 = {json.dumps(dec1)}, dec2 = {json.dumps(dec2)};
+      const taskId = {json.dumps(task_id)}, runId = {json.dumps(run_id)};
+      const frame = document.getElementById('app');
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label = 'timeout', ms = 6000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => {{
+          let ok = false;
+          try {{ ok = Boolean(pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) {{
+            let diag = '';
+            try {{
+              diag = JSON.stringify({{
+                href: win().location.href,
+                shell: doc()?.documentElement?.dataset?.shell ?? null,
+                body: doc()?.body?.innerText?.slice(0, 260) ?? '',
+              }});
+            }} catch {{}}
+            rej(new Error(`timeout:${{label}}:${{diag}}`));
+          }} else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const doc = () => frame.contentDocument;
+      const win = () => frame.contentWindow;
+      const findTaskLink = () => (
+        doc().querySelector('#ds-cc-page')?.shadowRoot?.querySelector(
+          `button.cc-link[data-cc-open="#/item/${{taskId}}"]`
+        )
+      );
+
+      await waitFor(() => Boolean(doc()?.querySelector('.ds-detail-fold > summary')), 'initial-detail');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findTaskLink()), 'find-task-link');
+      findTaskLink().click();
+      await waitFor(() => (
+        win().location.search === ''
+        && doc().querySelector(`article.item-page[data-key="item-${{taskId}}"]`)
+      ), 'task-view');
+
+      frame.src = `/?shell=drive#/item/${{runId}}?drive=${{d1}}`;
+      await waitFor(() => (
+        win().location.search === ''
+        && doc().querySelector(`article.item-page[data-key="item-${{runId}}"]`)
+      ), 'run-view');
+
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{dec1}}?drive=${{d1}}`;
+      await waitFor(() => (
+        win().location.search.includes('clearCache=1')
+        && Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+      ), 'pick-btn');
+      await fetch('/test/arm-stale-fetch');
+      doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      let fetchStarted = false;
+      for (let i = 0; i < 80; i++) {{
+        if ((await (await fetch('/test/fetch-started')).text()) === '1') {{
+          fetchStarted = true;
+          break;
+        }}
+        await new Promise((r) => setTimeout(r, 25));
+      }}
+      if (!fetchStarted) throw new Error('stale-fetch-never-started');
+      await fetch('/test/stream-newer');
+      const recText = () => doc().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '';
+      await waitFor(() => recText().includes('Allow overlap'), 'stream-newer-receipt');
+      await fetch('/test/release-stale-fetch');
+      await new Promise((r) => setTimeout(r, 150));
+      await raf2();
+      const cached = JSON.parse(win().localStorage.getItem(`ccu:drive-shell:v1:live:${{d1}}`) || 'null');
+      const receipt = recText();
+      const recorded = [...doc().querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim());
+      const cachedAnswer = cached?.view?.decisions?.[dec1]?.answer ?? null;
+
+      frame.src = `/?shell=drive#/item/${{dec2}}?drive=${{d1}}`;
+      await waitFor(() => (
+        doc()?.querySelector('.ds-question')?.textContent?.includes('Retry invoices?')
+        && Boolean(doc()?.querySelector('.ds-detail-fold > summary'))
+      ), 'fallback-dec2');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await raf2();
+      const fbP = doc().querySelector('.ds-detail-body p');
+      const fbLink = fbP?.querySelector('a.ds-evidence-link');
+      const fallbackBlock = {{
+        text: fbP?.textContent?.trim() ?? '',
+        linkText: fbLink?.textContent?.trim() ?? '',
+        linkHref: fbLink?.getAttribute('href') ?? '',
+      }};
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        receipt, recorded, cachedAnswer, fallbackBlock,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "ev", size=(390, 844), wait=wait_js)
+    finally:
+        release_fetch.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert "Allow overlap" in got["receipt"] and "✓ Saved" not in got["receipt"]
+    assert got["recorded"] == ["Allow overlap"]
+    assert got["cachedAnswer"] == "Allow overlap"
+    assert got["fallbackBlock"]["text"] == "Replay journal note: WAL benchmark"
+    assert got["fallbackBlock"]["linkText"] == "WAL benchmark"
+    assert f"#/item/{task_id}" in got["fallbackBlock"]["linkHref"]
+    assert "shell=drive" not in got["fallbackBlock"]["linkHref"]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_cross_drive_evidence_opens_owning_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_250.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+
+    daemon.submit("owner.said", "web/db", {"text": "Linden ledger"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-linden", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Ledger replay check", "needs": {"node": "work"}})
+    task_b = next(t.id for t in daemon.state.of(Task) if t.ask == d_b)
+    run_b = next(r.id for r in daemon.state.of(Run) if r.about == task_b)
+    assert [web.href(daemon.state, tid) for tid in (task_b, run_b, d_b)] == [
+        f"#/item/{tid}" for tid in (task_b, run_b, d_b)
+    ]
+
+    daemon.submit(
+        "decide",
+        d_a,
+        {"doc": {"title": "Keep weekly archive?", "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}]}},
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Keep weekly archive?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": f"Evidence: {{{task_b}|Ledger task}} · {{{run_b}|Ledger run}} · {{{d_b}|Linden ask}}",
+                }
+            ],
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_served = web.served
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        return (200, picture.response(200, probe_html, "text/html")) if path == "/probe.html" else orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, dB = {json.dumps(d_b)}, decA = {json.dumps(dec_a)};
+      const targets = {json.dumps([task_b, run_b, d_b])};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const driveState = () => ({{
+        hashDrive: new URLSearchParams(win().location.hash.split('?')[1] || '').get('drive'),
+        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+      }});
+      const waitFor = (pred, label = 'timeout', ms = 6000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => {{
+          let ok = false;
+          try {{ ok = Boolean(pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+
+      const results = {{}};
+      for (const id of targets) {{
+        frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+        await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), `fold-${{id}}`);
+        doc().querySelector('.ds-detail-fold > summary').click();
+        const findLink = () => doc().querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="#/item/${{id}}"]`);
+        await waitFor(() => Boolean(findLink()), `link-${{id}}`);
+        findLink().click();
+        await waitFor(() => win().location.search === '' && doc().querySelector(`article.item-page[data-key="item-${{id}}"]`) && doc().querySelector('.drive-link.selected'), `classic-${{id}}`);
+        results[id] = driveState();
+      }}
+
+      frame.src = `/?shell=drive#/item/${{targets[0]}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search === '' && doc().querySelector(`article.item-page[data-key="item-${{targets[0]}}"]`) && doc().querySelector('.drive-link.selected'), 'explicit-drive');
+      document.documentElement.dataset.probe = JSON.stringify({{ results, explicit: driveState() }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "xdrive", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    for tid in (task_b, run_b, d_b):
+        assert got["results"][tid] == {"hashDrive": d_b, "selectedDrive": d_b}
+    assert got["explicit"] == {"hashDrive": d_a, "selectedDrive": d_a}
+
+
+@pytest.mark.anyio
+async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_and_preserves_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_260.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit("page", d_a, {"title": "Outage report", "blocks": [{"kind": "text", "text": "Root cause details."}]})
+    generic_page = f"page-{daemon.state.seq}"
+
+    daemon.submit("owner.said", "web/db", {"text": "Linden ledger"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-linden", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Ledger replay check", "needs": {"node": "work"}})
+    task_b = next(t.id for t in daemon.state.of(Task) if t.ask == d_b)
+
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Keep weekly archive?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": f"Evidence: {{{task_b}|Ledger task}} · {{{generic_page}|Outage report}} · [Report](#/page/{generic_page})",
+                }
+            ],
+        },
+    )
+    daemon.submit(
+        "decide",
+        d_b,
+        {
+            "doc": {
+                "title": "Prune cold snapshots?",
+                "blocks": [
+                    {"kind": "text", "text": "Decide snapshot pruning."},
+                    {"kind": "text", "text": f"See {{{task_b}|WAL benchmark}}"},
+                    {"kind": "options", "options": [{"label": "Prune"}, {"label": "Retain"}]},
+                ],
+            }
+        },
+    )
+    dec_fb = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_act = web.served, channel.act
+    hold_act, act_started, release_act = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    act_posts: list[str] = []
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/hold-act":
+            release_act.clear()
+            act_started.clear()
+            hold_act.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/act-started":
+            return 200, picture.response(200, b"1" if act_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-act":
+            release_act.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: dict[str, str], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append(body["action"])
+        if hold_act.is_set() and not release_act.is_set():
+            act_started.set()
+            await release_act.wait()
+        reply = await orig_act(body, allowed)
+        channel.flush()
+        return reply
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, dB = {json.dumps(d_b)};
+      const decA = {json.dumps(dec_a)}, decFb = {json.dumps(dec_fb)};
+      const taskB = {json.dumps(task_b)}, genericPage = {json.dumps(generic_page)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const hashDrive = () => new URLSearchParams(win().location.hash.split('?')[1] || '').get('drive');
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const findCcLink = (route) => doc()?.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="${{route}}"]`);
+
+      // 1. Draft on cc-open evidence click defers departure with visible feedback, then completes after clear + blur
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-toggle-ask="${{decA}}"]`) && doc()?.querySelector('.ds-detail-fold > summary'), 'init-draft');
+      doc().querySelector(`[data-toggle-ask="${{decA}}"]`).click();
+      await waitFor(() => doc()?.querySelector('#ds-ask-input'), 'open-ask');
+      const box = doc().querySelector('#ds-ask-input');
+      box.value = 'Verify snapshot layout';
+      box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink(`#/item/${{taskB}}`)), 'cc-task-link');
+      findCcLink(`#/item/${{taskB}}`).click();
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'draft-notice');
+      await new Promise((r) => setTimeout(r, 150));
+      const draftDeferred = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        draft: doc()?.querySelector('#ds-ask-input')?.value ?? '',
+        notice: doc()?.querySelector('[data-deferred-handoff]')?.textContent?.trim() ?? '',
+        newTabHref: doc()?.querySelector('[data-handoff-new-tab]')?.getAttribute('href') ?? '',
+      }};
+      const clearBox = doc().querySelector('#ds-ask-input');
+      clearBox.focus();
+      clearBox.value = '';
+      clearBox.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      clearBox.blur();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector(`article.item-page[data-key="item-${{taskB}}"]`), 'draft-cleared-handoff');
+      const afterDraftClear = {{
+        search: win().location.search,
+        hashDrive: hashDrive(),
+        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+      }};
+
+      // 2. Fallback a.ds-evidence-link click with draft also defers instead of native document departure
+      frame.src = `/?shell=drive&clearCache=1#/item/${{decFb}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-toggle-ask="${{decFb}}"]`) && doc()?.querySelector('.ds-detail-fold > summary'), 'init-fb-draft');
+      doc().querySelector(`[data-toggle-ask="${{decFb}}"]`).click();
+      await waitFor(() => doc()?.querySelector('#ds-ask-input'), 'open-fb-ask');
+      const fbBox = doc().querySelector('#ds-ask-input');
+      fbBox.value = 'Keep inline draft';
+      fbBox.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => doc()?.querySelector('a.ds-evidence-link'), 'fb-link');
+      doc().querySelector('a.ds-evidence-link').click();
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'fb-draft-notice');
+      await new Promise((r) => setTimeout(r, 150));
+      const fallbackDraftDeferred = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        draft: doc()?.querySelector('#ds-ask-input')?.value ?? '',
+        hasNotice: Boolean(doc()?.querySelector('[data-deferred-handoff]')),
+      }};
+
+      // 3. Generic #/page/<id> (direct and clicked) routes to classic page, never unrelated Pick (decA is open)
+      frame.src = `/?shell=drive#/page/${{genericPage}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#cc-page-view') && doc()?.querySelector('#page-heading h1')?.textContent?.includes('Outage report'), 'generic-direct');
+      const genericDirect = {{
+        search: win().location.search,
+        heading: doc().querySelector('#page-heading h1')?.textContent?.trim() ?? '',
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn')),
+      }};
+
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'init-generic-click');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink(`#/page/${{genericPage}}`)), 'generic-link');
+      findCcLink(`#/page/${{genericPage}}`).click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#cc-page-view') && doc()?.querySelector('#page-heading h1')?.textContent?.includes('Outage report'), 'generic-click');
+      const genericClick = {{
+        search: win().location.search,
+        heading: doc().querySelector('#page-heading h1')?.textContent?.trim() ?? '',
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn')),
+      }};
+
+      // 4. Normal cross-drive evidence click opens owning drive and Browser Back returns to original drive-shell decision
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-question')?.textContent?.includes('Keep weekly archive?') && doc()?.querySelector('.ds-detail-fold > summary'), 'init-back');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink(`#/item/${{taskB}}`)), 'xdrive-link');
+      findCcLink(`#/item/${{taskB}}`).click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector(`article.item-page[data-key="item-${{taskB}}"]`) && doc().querySelector('.drive-link.selected'), 'xdrive-classic');
+      const xdriveClassic = {{
+        hashDrive: hashDrive(),
+        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+      }};
+      win().history.back();
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-question')?.textContent?.includes('Keep weekly archive?'), 'xdrive-back');
+      const afterBack = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        hashDrive: hashDrive(),
+        question: doc().querySelector('.ds-question')?.textContent?.trim() ?? '',
+      }};
+
+      // 5. Held POST on evidence click defers departure without interrupting write, then completes after release
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-answer="${{decA}}"][data-value="Keep"]`) && doc()?.querySelector('.ds-detail-fold > summary'), 'init-held');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink(`#/item/${{taskB}}`)), 'cc-task-link-held');
+      await fetch('/test/hold-act');
+      doc().querySelector(`[data-answer="${{decA}}"][data-value="Keep"]`).click();
+      await waitFor(async () => (await (await fetch('/test/act-started')).text()) === '1', 'act-started');
+      findCcLink(`#/item/${{taskB}}`).click();
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'held-notice');
+      await new Promise((r) => setTimeout(r, 150));
+      const heldDeferred = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        receipt: doc()?.querySelector(`[data-key="receipt-${{decA}}"]`)?.textContent?.trim() ?? '',
+        notice: doc()?.querySelector('[data-deferred-handoff]')?.textContent?.trim() ?? '',
+      }};
+      await fetch('/test/release-act');
+      await waitFor(() => win().location.search === '' && doc()?.querySelector(`article.item-page[data-key="item-${{taskB}}"]`), 'held-released-handoff');
+      const afterHeldRelease = {{
+        search: win().location.search,
+        hashDrive: hashDrive(),
+        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+      }};
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        draftDeferred, afterDraftClear, fallbackDraftDeferred, heldDeferred, afterHeldRelease,
+        genericDirect, genericClick, xdriveClassic, afterBack,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "safe-handoff", size=(1280, 720), wait=wait_js)
+    finally:
+        release_act.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["draftDeferred"]["shell"] == "drive"
+    assert got["draftDeferred"]["draft"] == "Verify snapshot layout"
+    assert "draft" in got["draftDeferred"]["notice"].lower()
+    assert f"#/item/{task_b}" in got["draftDeferred"]["newTabHref"] and "shell=drive" not in got["draftDeferred"]["newTabHref"]
+    assert got["afterDraftClear"] == {"search": "", "hashDrive": d_b, "selectedDrive": d_b}
+    assert got["fallbackDraftDeferred"] == {"shell": "drive", "draft": "Keep inline draft", "hasNotice": True}
+    assert got["heldDeferred"]["shell"] == "drive"
+    assert "Saving" in got["heldDeferred"]["receipt"] and "pending" in got["heldDeferred"]["notice"].lower()
+    assert got["afterHeldRelease"] == {"search": "", "hashDrive": d_b, "selectedDrive": d_b}
+    assert act_posts == [f"answer:{dec_a}"] and daemon.state[dec_a].answer == "Keep"
+    assert got["genericDirect"] == {"search": "", "heading": "Outage report", "hasPick": False}
+    assert got["genericClick"] == {"search": "", "heading": "Outage report", "hasPick": False}
+    assert got["xdriveClassic"] == {"hashDrive": d_b, "selectedDrive": d_b}
+    assert got["afterBack"] == {"shell": "drive", "hashDrive": d_a, "question": "Keep weekly archive?"}
+
+
+@pytest.mark.anyio
+async def test_drive_shell_hands_off_generated_and_direct_collection_links_to_classic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_265.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+
+    daemon.submit("owner.said", "web/db", {"text": "Linden ledger"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-linden", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Ledger replay check", "needs": {"node": "work"}})
+
+    daemon.submit("owner.said", "web/dp", {"text": "Hot outage"})
+    d_p = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_p, {"question": "route", "lane": "lane-hot", "channel": None, "rank": 1})
+    daemon.submit("task", d_p, {"brief": "Mitigate hot outage", "needs": {"node": "work"}})
+
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [
+                    {"kind": "text", "text": "See {lane-linden|Linden workstream} and {lane-hot|Hot priority}."},
+                    {"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]},
+                ],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Keep weekly archive?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": "Links: [Linden workstream](#/lane/lane-linden) · [Hot priority](#/priority/lane-hot)",
+                }
+            ],
+        },
+    )
+    daemon.submit(
+        "decide",
+        d_b,
+        {
+            "doc": {
+                "title": "Prune cold snapshots?",
+                "blocks": [
+                    {"kind": "text", "text": "Decide snapshot pruning."},
+                    {"kind": "text", "text": "See {lane-linden|Linden workstream} and {lane-hot|Hot priority}."},
+                    {"kind": "options", "options": [{"label": "Prune"}, {"label": "Retain"}]},
+                ],
+            }
+        },
+    )
+    dec_fb = f"dec-{daemon.state.seq}"
+    daemon.submit("decision.answered", dec_fb, {"answer": "Prune", "source": "web"})
+
+    assert web.href(daemon.state, "lane-linden") == "#/lane/lane-linden"
+    assert web.href(daemon.state, "lane-hot") == "#/priority/lane-hot"
+    links_a = web.project(daemon.state, daemon.now(), drive=d_a)["links"]
+    assert links_a["lane-linden"] == "#/lane/lane-linden"
+    assert links_a["lane-hot"] == "#/priority/lane-hot"
+
+    channel = web.Web(daemon)
+    orig_served = web.served
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        return (200, picture.response(200, probe_html, "text/html")) if path == "/probe.html" else orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, dB = {json.dumps(d_b)}, dP = {json.dumps(d_p)};
+      const decA = {json.dumps(dec_a)}, decFb = {json.dumps(dec_fb)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const hashDrive = () => new URLSearchParams(win().location.hash.split('?')[1] || '').get('drive');
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const snapClassic = () => ({{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        eyebrow: doc().querySelector('#page-heading .eyebrow')?.textContent?.trim() ?? '',
+        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn, [data-answer]')),
+        hasWaitingTitle: (doc().querySelector('#screen')?.textContent ?? '').includes('Keep weekly archive?'),
+      }});
+      const findCcLink = (route) => doc()?.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="${{route}}"]`);
+
+      // 1. Direct #/lane/<id> and #/priority/<id> URLs with another decision waiting hand off to classic
+      frame.src = `/?shell=drive#/lane/lane-linden?drive=${{dA}}`;
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === 'Workstream', 'direct-lane');
+      const directLane = snapClassic();
+
+      frame.src = `/?shell=drive#/priority/lane-hot?drive=${{dA}}`;
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === '↗ Priority', 'direct-priority');
+      const directPriority = snapClassic();
+
+      // 2. Server-generated inline links use classic hrefs, defer while drafting, then complete handoff
+      frame.src = `/?shell=drive&clearCache=1#/item/${{decFb}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-toggle-ask="${{decFb}}"]`) && doc()?.querySelector('.ds-detail-fold > summary'), 'init-inline');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => doc()?.querySelectorAll('a.ds-evidence-link').length === 2, 'inline-links');
+      const inlineHrefs = [...doc().querySelectorAll('a.ds-evidence-link')].map((a) => a.getAttribute('href'));
+
+      doc().querySelector(`[data-toggle-ask="${{decFb}}"]`).click();
+      await waitFor(() => doc()?.querySelector('#ds-ask-input'), 'open-ask');
+      const box = doc().querySelector('#ds-ask-input');
+      box.value = 'Check ledger impact';
+      box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      [...doc().querySelectorAll('a.ds-evidence-link')].find((a) => a.hash === '#/lane/lane-linden').click();
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'lane-draft-notice');
+      await new Promise((r) => setTimeout(r, 150));
+      const draftDeferred = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        draft: doc()?.querySelector('#ds-ask-input')?.value ?? '',
+        newTabHref: doc()?.querySelector('[data-handoff-new-tab]')?.getAttribute('href') ?? '',
+      }};
+      const clearBox = doc().querySelector('#ds-ask-input');
+      clearBox.focus();
+      clearBox.value = '';
+      clearBox.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      clearBox.blur();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === 'Workstream' && doc()?.querySelector('.drive-link.selected'), 'lane-after-clear');
+      const laneAfterClear = snapClassic();
+
+      // 3. Safe click on server-generated #/priority/<id> link opens classic and Back returns to drive-shell
+      frame.src = `/?shell=drive&clearCache=1#/item/${{decFb}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'init-prio-click');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => [...doc().querySelectorAll('a.ds-evidence-link')].some((a) => a.hash === '#/priority/lane-hot'), 'prio-link');
+      [...doc().querySelectorAll('a.ds-evidence-link')].find((a) => a.hash === '#/priority/lane-hot').click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === '↗ Priority' && doc()?.querySelector('.drive-link.selected'), 'prio-click');
+      const priorityClick = snapClassic();
+      win().history.back();
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-question')?.textContent?.includes('Prune cold snapshots?'), 'prio-back');
+      const afterBack = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        hashDrive: hashDrive(),
+      }};
+
+      // 4. cc-open collection link on waiting decision opens classic without unrelated Pick controls
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'init-cc-lane');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink('#/lane/lane-linden')), 'cc-lane-link');
+      findCcLink('#/lane/lane-linden').click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === 'Workstream' && doc()?.querySelector('.drive-link.selected'), 'cc-lane-classic');
+      const ccLaneClick = snapClassic();
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        directLane, directPriority, inlineHrefs, draftDeferred, laneAfterClear, priorityClick, afterBack, ccLaneClick,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "collection-links", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["directLane"] == {
+        "search": "",
+        "hashPath": "#/lane/lane-linden",
+        "eyebrow": "Workstream",
+        "selectedDrive": d_a,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["directPriority"] == {
+        "search": "",
+        "hashPath": "#/priority/lane-hot",
+        "eyebrow": "↗ Priority",
+        "selectedDrive": d_a,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["inlineHrefs"] == ["/#/lane/lane-linden", "/#/priority/lane-hot"]
+    assert got["draftDeferred"] == {
+        "shell": "drive",
+        "draft": "Check ledger impact",
+        "newTabHref": "/#/lane/lane-linden",
+    }
+    assert got["laneAfterClear"] == {
+        "search": "",
+        "hashPath": "#/lane/lane-linden",
+        "eyebrow": "Workstream",
+        "selectedDrive": d_b,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["priorityClick"] == {
+        "search": "",
+        "hashPath": "#/priority/lane-hot",
+        "eyebrow": "↗ Priority",
+        "selectedDrive": d_p,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["afterBack"] == {"shell": "drive", "hashDrive": d_a}
+    assert got["ccLaneClick"] == {
+        "search": "",
+        "hashPath": "#/lane/lane-linden",
+        "eyebrow": "Workstream",
+        "selectedDrive": d_b,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+
+
+@pytest.mark.anyio
+async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_275.0)
+    daemon.submit("owner.said", "web/cedar", {"text": "Cedar harvest"})
+    d_c = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_c, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_c, {"brief": "Measure cedar batch", "needs": {"node": "work"}})
+    task_c = next(t.id for t in daemon.state.of(Task) if t.ask == d_c)
+    run_c = next(r.id for r in daemon.state.of(Run) if r.about == task_c)
+
+    daemon.submit("owner.said", "web/orchard", {"text": "Orchard harvest"})
+    d_o = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_o, {"question": "route", "lane": "lane-orchard", "channel": None})
+    daemon.submit("task", d_o, {"brief": "Measure orchard batch", "needs": {"node": "work"}})
+
+    daemon.submit("owner.said", "web/quill", {"text": "Quill outage"})
+    d_q = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_q, {"question": "route", "lane": "lane-quill", "channel": None, "rank": 1})
+    daemon.submit("task", d_q, {"brief": "Stabilize quill queue", "needs": {"node": "work"}})
+
+    daemon.submit(
+        "decide",
+        d_c,
+        {
+            "doc": {
+                "title": "Archive cedar logs?",
+                "blocks": [{"kind": "options", "options": [{"label": "Archive"}, {"label": "Keep"}]}],
+            }
+        },
+    )
+    dec_p = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_p,
+        {
+            "page": f"page-{dec_p}",
+            "title": "Archive cedar logs?",
+            "blocks": [{"kind": "text", "text": "Cedar archive evidence."}],
+        },
+    )
+
+    daemon.submit(
+        "decide",
+        d_c,
+        {
+            "doc": {
+                "title": "Keep cedar cap?",
+                "blocks": [
+                    {"kind": "text", "text": "Compare with {lane-orchard|Orchard lane}."},
+                    {"kind": "options", "options": [{"label": "Keep cap"}, {"label": "Raise cap"}]},
+                ],
+            }
+        },
+    )
+    dec_c = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_c,
+        {
+            "page": f"page-{dec_c}",
+            "title": "Keep cedar cap?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": (
+                        "Refs: {ruling-8|Standing ceiling} · {lane-orchard/RL001|Orchard RL001} · "
+                        "{lane-orchard|Orchard lane} · {lane-quill|Quill priority} · "
+                        f"{{page-{dec_p}|Archive evidence}}"
+                    ),
+                },
+                {"kind": "tasks", "scope": f"ask:{d_c}"},
+            ],
+        },
+    )
+    produced_url = "https://github.com/o/docs/blob/def456/context/lane-cedar/RS001.md"
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-8",
+                wait=None,
+                words="Keep batch ceiling under 50.",
+                scope="orchard-cap",
+                at=1_700_000_100.0,
+                source="note-8",
+            ),
+            Ruling(
+                id="ruling-lane-orchard/RL001",
+                wait=None,
+                words="Record RL001 keeps orchard batch bounded.",
+                scope="lane-orchard",
+                at=1_700_000_120.0,
+            ),
+            Record(
+                id="lane-orchard/RL001",
+                wait=None,
+                kind="ruling",
+                path="context/lane-orchard/RL001.md",
+                title="Orchard batch bound",
+                status="ruled",
+                repo="o/docs",
+                commit="abc123",
+            ),
+            Record(
+                id="lane-cedar/RS001",
+                wait=None,
+                kind="research",
+                path="context/lane-cedar/RS001.md",
+                title="Cedar benchmark report",
+                status="open",
+                repo="o/docs",
+                commit="def456",
+                run=run_c,
+            ),
+        )
+    )
+
+    channel = web.Web(daemon)
+    orig_served = web.served
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        return (200, picture.response(200, probe_html, "text/html")) if path == "/probe.html" else orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dC = {json.dumps(d_c)}, dO = {json.dumps(d_o)}, dQ = {json.dumps(d_q)};
+      const decC = {json.dumps(dec_c)}, decP = {json.dumps(dec_p)}, producedUrl = {json.dumps(produced_url)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const findCcLink = (route) => doc()?.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="${{route}}"]`);
+      const snapClassic = () => ({{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        eyebrow: doc().querySelector('#page-heading .eyebrow')?.textContent?.trim() ?? '',
+        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn, [data-answer]')),
+        hasWaitingTitle: (doc().querySelector('#screen')?.textContent ?? '').includes('Keep cedar cap?'),
+      }});
+      const snapShellCite = () => ({{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        citeId: doc().querySelector('#main [data-citation-id]')?.dataset?.citationId ?? null,
+        text: doc().querySelector('#main')?.textContent?.trim() ?? '',
+        ghHref: doc().querySelector('#main .cite-ext')?.getAttribute('href') ?? '',
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn, [data-answer]')),
+        stuckOpening: (doc().querySelector('#main')?.textContent ?? '').includes('Opening decision'),
+      }});
+      const snapPageDec = () => ({{
+        question: doc().querySelector('.ds-question')?.textContent?.trim() ?? '',
+        detailOpen: Boolean(doc().querySelector('.ds-detail-fold')?.open),
+      }});
+
+      // 1. Real cc-page citation clicks open in-shell popover without navigation or draft loss
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decC}}?drive=${{dC}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'init');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => (
+        Boolean(findCcLink('#/item/ruling-8'))
+        && Boolean(findCcLink('#/item/lane-orchard%2FRL001'))
+        && Boolean(findCcLink('#/item/lane-orchard'))
+        && Boolean(findCcLink('#/item/lane-quill'))
+        && Boolean(findCcLink(`#/item/page-${{decP}}`))
+        && Boolean(findCcLink(producedUrl))
+      ), 'cc-links');
+
+      doc().querySelector(`[data-toggle-ask="${{decC}}"]`).click();
+      await waitFor(() => doc()?.querySelector('#ds-ask-input'), 'open-ask');
+      const box = doc().querySelector('#ds-ask-input');
+      box.value = 'Check ceiling';
+      box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+
+      const opened = [];
+      win().open = (...args) => {{ opened.push(args); return null; }};
+      findCcLink(producedUrl).click();
+      for (const blocked of ['https://example.slack.com/archives/C1/p1', 'javascript:alert(1)']) {{
+        doc().querySelector('#ds-cc-page').dispatchEvent(new CustomEvent('cc-open', {{ bubbles: true, composed: true, detail: {{ route: blocked }} }}));
+      }}
+
+      findCcLink('#/item/ruling-8').click();
+      await waitFor(() => doc()?.querySelector('#cite-popover:not([hidden])'), 'ruling-pop');
+      const rulingClick = {{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        popText: doc().querySelector('#cite-popover')?.textContent?.trim() ?? '',
+        draft: doc().querySelector('#ds-ask-input')?.value ?? '',
+        hasNotice: Boolean(doc().querySelector('[data-deferred-handoff]')),
+      }};
+
+      findCcLink('#/item/lane-orchard%2FRL001').click();
+      await waitFor(() => (doc().querySelector('#cite-popover:not([hidden])')?.textContent ?? '').includes('Record RL001'), 'record-pop');
+      const recordClick = {{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        popText: doc().querySelector('#cite-popover')?.textContent?.trim() ?? '',
+        ghHref: doc().querySelector('#cite-popover .cite-ext')?.getAttribute('href') ?? '',
+        draft: doc().querySelector('#ds-ask-input')?.value ?? '',
+      }};
+      doc().body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', bubbles: true, cancelable: true }}));
+      await waitFor(() => Boolean(doc()?.querySelector('#cite-popover')?.hidden), 'pop-closed');
+
+      // 2. Real cc-page lane item alias clicks resolve by metadata, guard draft, then hand off
+      findCcLink('#/item/lane-quill').click();
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'quill-deferred');
+      const quillDeferred = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        draft: doc().querySelector('#ds-ask-input')?.value ?? '',
+        newTabHref: doc().querySelector('[data-handoff-new-tab]')?.getAttribute('href') ?? '',
+      }};
+      const clearBox = doc().querySelector('#ds-ask-input');
+      clearBox.focus();
+      clearBox.value = '';
+      clearBox.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      clearBox.blur();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === '↗ Priority' && doc()?.querySelector('.drive-link.selected'), 'quill-handoff');
+      const quillClick = snapClassic();
+
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decC}}?drive=${{dC}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'reinit');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink('#/item/lane-orchard')), 'orchard-link');
+      findCcLink('#/item/lane-orchard').click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === 'Workstream' && doc()?.querySelector('.drive-link.selected'), 'orchard-handoff');
+      const orchardClick = snapClassic();
+      win().history.back();
+      await waitFor(() => win().location.search.includes('shell=drive') && (doc().querySelector('.ds-question')?.textContent ?? '').includes('Keep cedar cap?'), 'orchard-back');
+      const afterBack = {{ shell: doc()?.documentElement?.dataset?.shell ?? null }};
+
+      // 3. Direct hashes for all four observed links (no unrelated Pick or stuck Opening decision)
+      frame.src = '/?shell=drive&clearCache=1#/item/ruling-8';
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('#main [data-citation-id="ruling-8"]'), 'direct-ruling');
+      const directRuling = snapShellCite();
+
+      frame.src = `/?shell=drive&clearCache=1#/item/lane-orchard%2FRL001?drive=${{dC}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('#main [data-citation-id="lane-orchard/RL001"]'), 'direct-record');
+      const directRecord = snapShellCite();
+
+      frame.src = '/?shell=drive&clearCache=1#/item/lane-orchard';
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === 'Workstream' && doc()?.querySelector('.drive-link.selected'), 'direct-orchard');
+      const directOrchard = snapClassic();
+
+      frame.src = `/?shell=drive&clearCache=1#/item/lane-quill?drive=${{dC}}`;
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === '↗ Priority' && doc()?.querySelector('.drive-link.selected'), 'direct-quill');
+      const directQuill = snapClassic();
+
+      // 4. Inline {{page-dec-*|…}} opens #/item/page-dec-* and renders the named page on click and reload
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decC}}?drive=${{dC}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'init-page-dec');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink(`#/item/page-${{decP}}`)), 'page-dec-link');
+      findCcLink(`#/item/page-${{decP}}`).click();
+      await waitFor(() => (
+        win().location.hash.split('?')[0] === `#/item/page-${{decP}}`
+        && (doc()?.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('Cedar archive evidence.')
+      ), 'page-dec-click');
+      const pageDecClick = snapPageDec();
+
+      frame.src = 'about:blank';
+      await waitFor(() => win().location.href === 'about:blank', 'page-dec-blank');
+      frame.src = `/?shell=drive&clearCache=1#/item/page-${{decP}}`;
+      await waitFor(() => (
+        win().location.search.includes('shell=drive')
+        && (doc()?.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('Cedar archive evidence.')
+      ), 'page-dec-reload');
+      const pageDecReload = snapPageDec();
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        opened, rulingClick, recordClick, quillDeferred, quillClick, orchardClick, afterBack,
+        directRuling, directRecord, directOrchard, directQuill, pageDecClick, pageDecReload,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "citation-open", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["opened"] == [[produced_url, "_blank", "noopener,noreferrer"]]
+    assert "shell=drive" in got["rulingClick"]["search"]
+    assert got["rulingClick"]["hashPath"] == f"#/queue/{dec_c}"
+    assert "Keep batch ceiling under 50." in got["rulingClick"]["popText"]
+    assert "orchard-cap" in got["rulingClick"]["popText"]
+    assert got["rulingClick"]["draft"] == "Check ceiling" and got["rulingClick"]["hasNotice"] is False
+    assert "shell=drive" in got["recordClick"]["search"]
+    assert got["recordClick"]["hashPath"] == f"#/queue/{dec_c}"
+    assert "Record RL001 keeps orchard batch bounded." in got["recordClick"]["popText"]
+    assert got["recordClick"]["ghHref"] == "https://github.com/o/docs/blob/abc123/context/lane-orchard/RL001.md"
+    assert got["recordClick"]["draft"] == "Check ceiling"
+    assert got["quillDeferred"] == {"shell": "drive", "draft": "Check ceiling", "newTabHref": "/#/priority/lane-quill"}
+    assert got["quillClick"] == {
+        "search": "",
+        "hashPath": "#/priority/lane-quill",
+        "eyebrow": "↗ Priority",
+        "selectedDrive": d_q,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["orchardClick"] == {
+        "search": "",
+        "hashPath": "#/lane/lane-orchard",
+        "eyebrow": "Workstream",
+        "selectedDrive": d_o,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["afterBack"] == {"shell": "drive"}
+    assert "shell=drive" in got["directRuling"]["search"] and got["directRuling"]["hashPath"] == "#/item/ruling-8"
+    assert got["directRuling"]["citeId"] == "ruling-8" and "Keep batch ceiling under 50." in got["directRuling"]["text"]
+    assert got["directRuling"]["hasPick"] is False and got["directRuling"]["stuckOpening"] is False
+    assert "shell=drive" in got["directRecord"]["search"] and got["directRecord"]["citeId"] == "lane-orchard/RL001"
+    assert "Record RL001 keeps orchard batch bounded." in got["directRecord"]["text"]
+    assert got["directRecord"]["ghHref"] == "https://github.com/o/docs/blob/abc123/context/lane-orchard/RL001.md"
+    assert got["directRecord"]["hasPick"] is False and got["directRecord"]["stuckOpening"] is False
+    assert got["directOrchard"] == {
+        "search": "",
+        "hashPath": "#/lane/lane-orchard",
+        "eyebrow": "Workstream",
+        "selectedDrive": d_o,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    assert got["directQuill"] == {
+        "search": "",
+        "hashPath": "#/priority/lane-quill",
+        "eyebrow": "↗ Priority",
+        "selectedDrive": d_c,
+        "hasPick": False,
+        "hasWaitingTitle": False,
+    }
+    for snap in (got["pageDecClick"], got["pageDecReload"]):
+        assert snap == {"question": "Archive cedar logs?", "detailOpen": True}
+
+
+@pytest.mark.anyio
+async def test_drive_shell_typed_generic_page_hash_keeps_draft_and_cancels_on_dismiss_or_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_270.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit("page", d_a, {"title": "Outage report", "blocks": [{"kind": "text", "text": "Root cause details."}]})
+    generic_page = f"page-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Rotate archive keys?",
+                "blocks": [{"kind": "options", "options": [{"label": "Rotate"}, {"label": "Keep"}]}],
+            }
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_served = web.served
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, decA = {json.dumps(dec_a)}, genericPage = {json.dumps(generic_page)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const snap = () => ({{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        hash: win().location.hash,
+        question: doc()?.querySelector('.ds-question')?.textContent?.trim() ?? '',
+        empty: Boolean(doc()?.querySelector('.ds-empty-card')),
+        waiting: doc()?.querySelector('.ds-nav-count')?.textContent?.trim() ?? '',
+        draft: doc()?.querySelector('#ds-ask-input')?.value ?? '',
+        draftVisible: (doc()?.querySelector('#ds-ask-input')?.getBoundingClientRect()?.height ?? 0) > 0,
+        banner: Boolean(doc()?.querySelector('[data-deferred-handoff]')),
+      }});
+
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => doc()?.querySelector('.ds-nav-count')?.textContent?.trim() === '2' && doc()?.querySelector(`[data-toggle-ask="${{decA}}"]`), 'init');
+      doc().querySelector(`[data-toggle-ask="${{decA}}"]`).click();
+      await waitFor(() => doc()?.querySelector('#ds-ask-input'), 'open-ask');
+      const box = doc().querySelector('#ds-ask-input');
+      box.value = 'Hold before switching';
+      box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+
+      win().location.hash = `#/page/${{genericPage}}`;
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'blocked-banner');
+      await new Promise((r) => setTimeout(r, 150));
+      const blocked = snap();
+
+      doc().querySelector('[data-dismiss-handoff]').click();
+      await waitFor(() => !doc()?.querySelector('[data-deferred-handoff]'), 'dismissed');
+      await new Promise((r) => setTimeout(r, 150));
+      const afterDismiss = snap();
+
+      win().history.back();
+      await new Promise((r) => setTimeout(r, 150));
+      const boxAfterBack = doc().querySelector('#ds-ask-input');
+      boxAfterBack.focus();
+      boxAfterBack.value = '';
+      boxAfterBack.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      boxAfterBack.blur();
+      await new Promise((r) => setTimeout(r, 200));
+      const afterDismissBackClear = snap();
+
+      const box2 = doc().querySelector('#ds-ask-input');
+      box2.focus();
+      box2.value = 'Second unsent draft';
+      box2.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      win().location.hash = `#/page/${{genericPage}}`;
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'blocked-banner-2');
+      win().history.back();
+      await waitFor(() => !doc()?.querySelector('[data-deferred-handoff]'), 'back-canceled');
+      const box3 = doc().querySelector('#ds-ask-input');
+      box3.focus();
+      box3.value = '';
+      box3.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      box3.blur();
+      await new Promise((r) => setTimeout(r, 200));
+      const afterDirectBackClear = snap();
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        blocked, afterDismiss, afterDismissBackClear, afterDirectBackClear,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "hash-cancel", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    expected_hash = f"#/queue/{dec_a}?drive={d_a}"
+    assert got["blocked"] == {
+        "shell": "drive",
+        "hash": f"#/page/{generic_page}",
+        "question": "Keep weekly archive?",
+        "empty": False,
+        "waiting": "2",
+        "draft": "Hold before switching",
+        "draftVisible": True,
+        "banner": True,
+    }
+    assert got["afterDismiss"] == {
+        "shell": "drive",
+        "hash": expected_hash,
+        "question": "Keep weekly archive?",
+        "empty": False,
+        "waiting": "2",
+        "draft": "Hold before switching",
+        "draftVisible": True,
+        "banner": False,
+    }
+    assert got["afterDismissBackClear"] == {
+        "shell": "drive",
+        "hash": expected_hash,
+        "question": "Keep weekly archive?",
+        "empty": False,
+        "waiting": "2",
+        "draft": "",
+        "draftVisible": True,
+        "banner": False,
+    }
+    assert got["afterDirectBackClear"] == {
+        "shell": "drive",
+        "hash": expected_hash,
+        "question": "Keep weekly archive?",
+        "empty": False,
+        "waiting": "2",
+        "draft": "",
+        "draftVisible": True,
+        "banner": False,
+    }
+
+
+def test_assets_version_changes_for_each_preview_asset_edit(tmp_path: Path) -> None:
+    site = tmp_path / "site"
+    shutil.copytree(web.SITE, site)
+    probe = (
+        "import importlib, sys; from pathlib import Path; "
+        "import cc_unichat.picture as p, cc_unichat.web as w; "
+        "p.SITE = Path(sys.argv[1]); print(importlib.reload(w).ASSETS)"
+    )
+
+    def version() -> str:
+        return subprocess.run(
+            [sys.executable, "-c", probe, str(site)], text=True, capture_output=True, check=True
+        ).stdout.strip()
+
+    base = version()
+    assert base == web.ASSETS
+    for name in ("drive-shell.js", "drive-shell.css", "applet-preview.js"):
+        target = site / name
+        orig = target.read_text()
+        target.write_text(f"{orig}\n/* probe */\n")
+        try:
+            assert version() != base, f"ASSETS unchanged after editing {name}"
+        finally:
+            target.write_text(orig)
+
+
+@pytest.mark.anyio
+async def test_drive_shell_defers_asset_reload_for_unsent_ask_draft_until_sent_or_cleared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_300.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]},
+                ],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_act, orig_stream = web.served, channel.act, channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    act_posts: list[str] = []
+    hold_act, act_started, release_act = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    v2, v3, v4 = f"{web.ASSETS}-v2", f"{web.ASSETS}-v3", f"{web.ASSETS}-v4"
+    probe_html = (
+        f'<!doctype html><html><body style="margin:0">'
+        f'<iframe id="app" src="/?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}" '
+        f'style="width:1280px;height:720px;border:0"></iframe></body></html>'
+    ).encode()
+
+    def close_streams() -> None:
+        for writer in list(streams):
+            writer.close()
+        streams.clear()
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/upgrade-v2":
+            monkeypatch.setattr(web, "ASSETS", v2)
+            close_streams()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/upgrade-v3":
+            monkeypatch.setattr(web, "ASSETS", v3)
+            close_streams()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/upgrade-v4":
+            monkeypatch.setattr(web, "ASSETS", v4)
+            close_streams()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/reconnect":
+            close_streams()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/hold-act":
+            release_act.clear()
+            act_started.clear()
+            hold_act.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/act-started":
+            return 200, picture.response(200, b"1" if act_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-act":
+            release_act.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: dict[str, str], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append(body["action"])
+        if hold_act.is_set() and not release_act.is_set():
+            act_started.set()
+            await release_act.wait()
+        reply = await orig_act(body, allowed)
+        channel.flush()
+        return reply
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const d1 = {json.dumps(d1)}, dec1 = {json.dumps(dec1)};
+      const v2 = {json.dumps(v2)}, v3 = {json.dumps(v3)}, v4 = {json.dumps(v4)};
+      const cacheKey = `ccu:drive-shell:v1:live:${{d1}}`;
+      const frame = document.getElementById('app');
+      let loads = 1;
+      frame.addEventListener('load', () => {{ loads += 1; }});
+      const doc = () => frame.contentDocument;
+      const win = () => frame.contentWindow;
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const cachedAt = () => {{
+        try {{ return JSON.parse(win().localStorage.getItem(cacheKey) || 'null')?.cachedAt ?? 0; }} catch {{ return 0; }}
+      }};
+      const waitFor = (pred, label, ms = 10000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:loads=${{loads}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-toggle-ask="${{dec1}}"]`)) && cachedAt() > 0, 'init');
+      doc().querySelector(`[data-toggle-ask="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(doc()?.querySelector('#ds-ask-input')), 'open-ask');
+      const box = doc().querySelector('#ds-ask-input');
+      box.focus();
+      box.value = 'Check latency before rolling';
+      box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+
+      await new Promise((r) => setTimeout(r, 15));
+      const beforeFocused = cachedAt();
+      await fetch('/test/upgrade-v2');
+      await waitFor(() => loads > 1 || cachedAt() > beforeFocused, 'focused-upgrade');
+      await raf2();
+      const focused = {{ loads, draft: doc().querySelector('#ds-ask-input')?.value ?? '' }};
+      if (loads !== 1) {{
+        document.documentElement.dataset.probe = JSON.stringify({{ focused }});
+        return;
+      }}
+
+      doc().querySelector('#ds-ask-input').blur();
+      await raf2();
+      await new Promise((r) => setTimeout(r, 15));
+      const beforeBlurred = cachedAt();
+      await fetch('/test/reconnect');
+      await waitFor(() => loads > 1 || cachedAt() > beforeBlurred, 'blurred-reconnect');
+      await raf2();
+      const blurred = {{ loads, draft: doc().querySelector('#ds-ask-input')?.value ?? '' }};
+      if (loads !== 1) {{
+        document.documentElement.dataset.probe = JSON.stringify({{ focused, blurred }});
+        return;
+      }}
+
+      const clearBox = doc().querySelector('#ds-ask-input');
+      clearBox.focus();
+      clearBox.value = '';
+      clearBox.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      clearBox.blur();
+      await waitFor(() => loads === 2 && doc()?.querySelector('meta[name=ccu-assets]')?.content === v2 && Boolean(doc()?.querySelector(`[data-toggle-ask="${{dec1}}"]`)) && cachedAt() > 0, 'after-clear');
+      const afterClear = {{ loads, assets: doc().querySelector('meta[name=ccu-assets]')?.content ?? '' }};
+
+      doc().querySelector(`[data-toggle-ask="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(doc()?.querySelector('#ds-ask-input')), 'open-ask-2');
+      const sendBox = doc().querySelector('#ds-ask-input');
+      sendBox.focus();
+      sendBox.value = 'Ship after canary?';
+      sendBox.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      sendBox.blur();
+      await new Promise((r) => setTimeout(r, 15));
+      const beforeSendUpgrade = cachedAt();
+      await fetch('/test/upgrade-v3');
+      await waitFor(() => loads > 2 || cachedAt() > beforeSendUpgrade, 'send-upgrade');
+      await raf2();
+      const beforeSend = {{ loads, draft: doc().querySelector('#ds-ask-input')?.value ?? '' }};
+      doc().querySelector('.ask-form button[type="submit"]').click();
+      await waitFor(() => loads === 3 && doc()?.querySelector('meta[name=ccu-assets]')?.content === v3 && Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`)) && cachedAt() > 0, 'after-send');
+      const afterSend = {{ loads, assets: doc().querySelector('meta[name=ccu-assets]')?.content ?? '' }};
+
+      await fetch('/test/hold-act');
+      doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(async () => (await (await fetch('/test/act-started')).text()) === '1', 'act-started');
+      await new Promise((r) => setTimeout(r, 15));
+      const beforeHeldUpgrade = cachedAt();
+      await fetch('/test/upgrade-v4');
+      await waitFor(() => loads > 3 || cachedAt() > beforeHeldUpgrade, 'held-upgrade');
+      await raf2();
+      const whileHeld = {{ loads }};
+      await fetch('/test/release-act');
+      await waitFor(() => loads === 4 && doc()?.querySelector('meta[name=ccu-assets]')?.content === v4, 'after-release');
+      const afterRelease = {{ loads, assets: doc().querySelector('meta[name=ccu-assets]')?.content ?? '' }};
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        focused, blurred, afterClear, beforeSend, afterSend, whileHeld, afterRelease,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "draft-reload", size=(1280, 720), wait=wait_js)
+    finally:
+        release_act.set()
+        close_streams()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["focused"] == {"loads": 1, "draft": "Check latency before rolling"}
+    assert got["blurred"] == {"loads": 1, "draft": "Check latency before rolling"}
+    assert got["afterClear"] == {"loads": 2, "assets": v2}
+    assert got["beforeSend"] == {"loads": 2, "draft": "Ship after canary?"}
+    assert got["afterSend"] == {"loads": 3, "assets": v3}
+    assert got["whileHeld"] == {"loads": 3}
+    assert got["afterRelease"] == {"loads": 4, "assets": v4}
+    assert len([a for a in act_posts if a.startswith("ask:")]) == 1
+    assert [a for a in act_posts if a.startswith("answer:")] == [f"answer:{dec1}"]
+    assert daemon.state[dec1].answer == "Keep single"
+
+
+@pytest.mark.anyio
+async def test_drive_shell_uncertain_answer_rechecks_without_duplicating_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_400.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]},
+                ],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_stream = web.served, channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    act_attempts = 0
+    item_fetches = 0
+    drop_next_act = False
+    drop_next_item = False
+    probe_html = (
+        f'<!doctype html><html><body style="margin:0">'
+        f'<iframe id="app" src="/?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}" '
+        f'style="width:1280px;height:720px;border:0"></iframe></body></html>'
+    ).encode()
+
+    class ReplayReader:
+        def __init__(self, prefix: bytes, inner: asyncio.StreamReader) -> None:
+            self.buf, self.inner = prefix, inner
+
+        async def readuntil(self, sep: bytes = b"\n") -> bytes:
+            if self.buf:
+                out, self.buf = self.buf, b""
+                return out
+            return await self.inner.readuntil(sep)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal act_attempts, item_fetches, drop_next_act, drop_next_item
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        lines = head.decode("latin-1").split("\r\n")
+        first = lines[0]
+        if first.startswith("POST /act "):
+            act_attempts += 1
+            if drop_next_act:
+                drop_next_act = False
+                headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:] if line)}
+                await reader.readexactly(int(headers.get("content-length", "0")))
+                writer.close()
+                for s in list(streams):
+                    s.close()
+                streams.clear()
+                return
+        if first.startswith(f"GET /api/item/{dec1} "):
+            item_fetches += 1
+            if drop_next_item:
+                drop_next_item = False
+                writer.close()
+                return
+        await channel.handle(ReplayReader(head, reader), writer, True)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        nonlocal drop_next_act, drop_next_item
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/arm-restart-drop":
+            drop_next_act = True
+            drop_next_item = True
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/counts":
+            body = json.dumps({"acts": act_attempts, "items": item_fetches, "open": daemon.state[dec1].open}).encode()
+            return 200, picture.response(200, body)
+        if path == "/test/record-authoritative":
+            daemon.submit("decision.answered", dec1, {"answer": "Keep single", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const d1 = {json.dumps(d1)}, dec1 = {json.dumps(dec1)};
+      const cacheKey = `ccu:drive-shell:v1:live:${{d1}}`;
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument;
+      const win = () => frame.contentWindow;
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const cachedAt = () => {{
+        try {{ return JSON.parse(win().localStorage.getItem(cacheKey) || 'null')?.cachedAt ?? 0; }} catch {{ return 0; }}
+      }};
+      const counts = async () => (await fetch('/test/counts')).json();
+      const waitFor = (pred, label, ms = 10000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`)) && cachedAt() > 0, 'init');
+      await fetch('/test/arm-restart-drop');
+      await new Promise((r) => setTimeout(r, 15));
+      const beforeDrop = cachedAt();
+      doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(() => cachedAt() > beforeDrop, 'reconnect-after-drop');
+      await raf2();
+
+      const snap = () => ({{
+        receipt: doc().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+        primary: doc().querySelector('.ds-pick-btn')?.textContent?.trim() ?? '',
+        hasRecheck: Boolean(doc().querySelector(`[data-recheck="${{dec1}}"]:not([disabled])`)),
+      }});
+      const afterReconnect = {{ ...snap(), counts: await counts() }};
+      if (!afterReconnect.hasRecheck) {{
+        document.documentElement.dataset.probe = JSON.stringify({{ afterReconnect }});
+        return;
+      }}
+
+      const itemsBeforeOpenRecheck = afterReconnect.counts.items;
+      doc().querySelector(`[data-recheck="${{dec1}}"]`).click();
+      await waitFor(async () => (await counts()).items > itemsBeforeOpenRecheck && Boolean(doc()?.querySelector(`[data-recheck="${{dec1}}"]:not([disabled])`)), 'open-recheck');
+      await raf2();
+      const afterOpenRecheck = {{ ...snap(), counts: await counts() }};
+
+      await fetch('/test/record-authoritative');
+      doc().querySelector(`[data-recheck="${{dec1}}"]`).click();
+      await waitFor(() => (doc()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Saved'), 'saved-recheck');
+      await raf2();
+      const afterAuthoritativeRecheck = {{ ...snap(), counts: await counts() }};
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        afterReconnect, afterOpenRecheck, afterAuthoritativeRecheck,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "uncertain-act", size=(1280, 720), wait=wait_js)
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    after_reconnect = got["afterReconnect"]
+    assert after_reconnect["counts"]["acts"] == 1 and after_reconnect["counts"]["open"] is True
+    assert "Saving" not in after_reconnect["primary"] and "Saving" not in after_reconnect["receipt"]
+    assert "Not saved" not in after_reconnect["receipt"] and "✓ Saved" not in after_reconnect["receipt"]
+    assert "uncertain" in after_reconnect["receipt"].lower() and "open" in after_reconnect["receipt"].lower()
+    assert after_reconnect["hasRecheck"] is True
+
+    after_open = got["afterOpenRecheck"]
+    assert after_open["counts"]["acts"] == 1 and after_open["counts"]["open"] is True
+    assert after_open["counts"]["items"] > after_reconnect["counts"]["items"]
+    assert "uncertain" in after_open["receipt"].lower() and "✓ Saved" not in after_open["receipt"]
+    assert "Not saved" not in after_open["receipt"] and after_open["hasRecheck"] is True
+
+    after_saved = got["afterAuthoritativeRecheck"]
+    assert after_saved["counts"]["acts"] == 1
+    assert "✓ Saved" in after_saved["receipt"] and "Keep single" in after_saved["receipt"]
+    assert daemon.state[dec1].answer == "Keep single"
+
+
+@pytest.mark.anyio
+async def test_drive_shell_blocks_duplicate_pending_ask_and_undo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Work item", "needs": {"node": "work"}})
+    daemon.submit("decide", d1, {"doc": {**QUESTION, "title": "Allow overlap?"}})
+    dec1 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_act = web.served, channel.act
+    act_posts: list[str] = []
+    hold_act, act_started, release_act = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/hold-act":
+            release_act.clear()
+            act_started.clear()
+            hold_act.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/act-started":
+            return 200, picture.response(200, b"1" if act_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-act":
+            hold_act.clear()
+            release_act.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: dict[str, str], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append(body["action"])
+        if hold_act.is_set() and not release_act.is_set():
+            act_started.set()
+            await release_act.wait()
+        reply = await orig_act(body, allowed)
+        channel.flush()
+        return reply
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dec1 = {json.dumps(dec1)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label) => new Promise((r, rej) => {{
+        const end = performance.now() + 8000;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+
+      await window.__ccuReady();
+      await waitFor(() => document.querySelector(`[data-toggle-ask="${{dec1}}"]`), 'init');
+      document.querySelector(`[data-toggle-ask="${{dec1}}"]`).click();
+      await waitFor(() => document.querySelector('#ds-ask-input'), 'open-ask');
+      const box = document.querySelector('#ds-ask-input');
+      box.focus();
+      box.value = 'Check latency before rolling';
+      box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+
+      await fetch('/test/hold-act');
+      box.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', metaKey: true, bubbles: true, cancelable: true }}));
+      await waitFor(async () => (await (await fetch('/test/act-started')).text()) === '1', 'ask-started');
+      box.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }}));
+      await raf2();
+      await new Promise((r) => setTimeout(r, 30));
+      await fetch('/test/release-act');
+      await waitFor(() => (document.querySelector('.form-receipt')?.textContent ?? '').includes('Question sent'), 'ask-sent');
+
+      document.querySelector(`[data-answer="${{dec1}}"][data-value="Yes"]`).click();
+      await waitFor(() => document.querySelector(`[data-undo="${{dec1}}"]`), 'answer-saved');
+
+      await fetch('/test/hold-act');
+      document.querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(async () => (await (await fetch('/test/act-started')).text()) === '1', 'undo-started');
+      document.body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      document.body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      await raf2();
+      await new Promise((r) => setTimeout(r, 30));
+      await fetch('/test/release-act');
+      await waitFor(() => (document.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Undone'), 'undo-done');
+    }})()"""
+
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}",
+            tmp_path / "single-submit",
+            size=(1280, 720),
+            wait=wait_js,
+        )
+    finally:
+        release_act.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    assert (
+        len([a for a in act_posts if a.startswith("ask:")]),
+        [a for a in act_posts if a.startswith("answer:")],
+        [a for a in act_posts if a.startswith("undo:")],
+    ) == (1, [f"answer:{dec1}"], [f"undo:{dec1}"])
+    assert daemon.state[dec1].open is True
+
+
+@pytest.mark.anyio
+async def test_drive_shell_reconciles_stale_terminal_receipt_across_tabs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]},
+                ],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_stream = web.served, channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    tab_url = f"/?shell=drive#/queue/{dec1}?drive={d1}"
+    probe_html = (
+        f'<!doctype html><html><body style="margin:0;display:flex">'
+        f'<iframe id="tab-a" style="width:640px;height:720px;border:0"></iframe>'
+        f'<iframe id="tab-b" style="width:640px;height:720px;border:0"></iframe>'
+        f"</body></html>"
+    ).encode()
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/streams":
+            return 200, picture.response(200, str(len(streams)).encode(), "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dec1 = {json.dumps(dec1)}, tabUrl = {json.dumps(tab_url)};
+      localStorage.clear();
+      const frameA = document.getElementById('tab-a');
+      const frameB = document.getElementById('tab-b');
+      frameA.src = tabUrl;
+      frameB.src = tabUrl;
+      const docA = () => frameA.contentDocument;
+      const docB = () => frameB.contentDocument;
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 10000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const snap = (d) => ({{
+        receipt: d().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+        hasPick: Boolean(d().querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)),
+        recorded: [...d().querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+        state: d().querySelector('.ds-state')?.textContent?.trim() ?? '',
+      }});
+
+      await waitFor(async () => (
+        Boolean(docA()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+        && Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+        && (await (await fetch('/test/streams')).text()) === '2'
+      ), 'init');
+
+      docA().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(() => (docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Saved') && Boolean(docB()?.querySelector(`[data-undo="${{dec1}}"]`)), 'a-saved-x');
+
+      docB().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)) && (docA()?.querySelector('.ds-state')?.textContent ?? '').includes('1 waiting on you'), 'b-undid-x');
+      await raf2();
+      const afterUndo = snap(docA);
+
+      let afterAPick = null;
+      if (afterUndo.hasPick) {{
+        docA().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+        await waitFor(() => (docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Saved') && Boolean(docB()?.querySelector(`[data-undo="${{dec1}}"]`)), 'a-repicked-x');
+        await raf2();
+        afterAPick = snap(docA);
+
+        docB().querySelector(`[data-undo="${{dec1}}"]`).click();
+        await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)) && (docA()?.querySelector('.ds-state')?.textContent ?? '').includes('1 waiting on you'), 'b-undid-x-2');
+      }}
+
+      docB().querySelector(`[data-inspect-opt="${{dec1}}"][data-opt-label="Allow overlap"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]`)), 'b-focus-y');
+      docB().querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]`).click();
+      await waitFor(() => (docB()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Saved') && (docA()?.querySelector('.ds-state')?.textContent ?? '').includes('Nothing waits on you'), 'b-saved-y');
+      await raf2();
+      const afterAnswerY = snap(docA);
+
+      document.documentElement.dataset.probe = JSON.stringify({{ afterUndo, afterAPick, afterAnswerY }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "receipt-tabs", size=(1280, 720), wait=wait_js)
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["afterUndo"]["hasPick"] is True
+    assert "Saved" not in got["afterUndo"]["receipt"] and "Keep single" not in got["afterUndo"]["receipt"]
+    assert got["afterUndo"]["recorded"] == []
+    assert got["afterAPick"] is not None and "✓ Saved" in got["afterAPick"]["receipt"]
+    assert "Recorded" in got["afterAnswerY"]["receipt"] and "Allow overlap" in got["afterAnswerY"]["receipt"]
+    assert "Saved" not in got["afterAnswerY"]["receipt"] and "Keep single" not in got["afterAnswerY"]["receipt"]
+    assert got["afterAnswerY"]["recorded"] == ["Allow overlap"]
+    assert daemon.state[dec1].answer == "Allow overlap"
+
+
+@pytest.mark.anyio
+async def test_drive_shell_blocks_undo_and_handoff_while_held_answer_post_is_in_flight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    task1 = next(t.id for t in daemon.state.of(Task) if t.ask == d1)
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]}],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec1,
+        {
+            "page": f"page-{dec1}",
+            "title": "Allow overlap?",
+            "blocks": [{"kind": "text", "text": f"Evidence: {{{task1}|Replay benchmark}}"}],
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_served, orig_act, orig_stream = web.served, channel.act, channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    act_posts: list[tuple[str, str]] = []
+    hold_a, a_started, release_a = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    tab_url = f"/?shell=drive#/queue/{dec1}?drive={d1}"
+    probe_html = (
+        b'<!doctype html><html><body style="margin:0;display:flex">'
+        b'<iframe id="tab-a" style="width:640px;height:720px;border:0"></iframe>'
+        b'<iframe id="tab-b" style="width:640px;height:720px;border:0"></iframe>'
+        b"</body></html>"
+    )
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/streams":
+            return 200, picture.response(200, str(len(streams)).encode(), "text/plain")
+        if path == "/test/hold-a":
+            a_started.clear()
+            release_a.clear()
+            hold_a.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/a-started":
+            return 200, picture.response(200, b"1" if a_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-a":
+            hold_a.clear()
+            release_a.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/acts":
+            return 200, picture.response(200, json.dumps(act_posts).encode(), "application/json")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: dict[str, str], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append((body["action"], body.get("value", "")))
+        if (
+            hold_a.is_set()
+            and not release_a.is_set()
+            and body["action"] == f"answer:{dec1}"
+            and body.get("value") == "Keep single"
+        ):
+            a_started.set()
+            await release_a.wait()
+        reply = await orig_act(body, allowed)
+        channel.flush()
+        return reply
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dec1 = {json.dumps(dec1)}, task1 = {json.dumps(task1)}, tabUrl = {json.dumps(tab_url)};
+      localStorage.clear();
+      const frameA = document.getElementById('tab-a');
+      const frameB = document.getElementById('tab-b');
+      frameA.src = tabUrl;
+      frameB.src = tabUrl;
+      const docA = () => frameA.contentDocument, winA = () => frameA.contentWindow;
+      const docB = () => frameB.contentDocument;
+      const findCcLink = (route) => docA()?.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="${{route}}"]`);
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 10000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+
+      await waitFor(async () => (
+        Boolean(docA()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+        && Boolean(docA()?.querySelector('.ds-detail-fold > summary'))
+        && Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+        && (await (await fetch('/test/streams')).text()) === '2'
+      ), 'init');
+
+      docA().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink(`#/item/${{task1}}`)), 'a-evidence-link');
+
+      await fetch('/test/hold-a');
+      docA().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(async () => (await (await fetch('/test/a-started')).text()) === '1', 'a-held');
+
+      docB().querySelector(`[data-inspect-opt="${{dec1}}"][data-opt-label="Allow overlap"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]`)), 'b-focus');
+      docB().querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]`).click();
+      await waitFor(() => (
+        (docB()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Saved')
+        && (docA()?.querySelector('.ds-state')?.textContent ?? '').includes('Nothing waits on you')
+      ), 'b-answered-streamed');
+      await raf2();
+
+      docA().querySelector(`[data-undo="${{dec1}}"]`)?.click();
+      docA().body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      await raf2();
+      await new Promise((r) => setTimeout(r, 50));
+      const afterUndoAttempt = {{
+        hasUndo: Boolean(docA()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)),
+        receipt: docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+        acts: await (await fetch('/test/acts')).json(),
+      }};
+
+      findCcLink(`#/item/${{task1}}`).click();
+      await waitFor(() => Boolean(docA()?.querySelector('[data-deferred-handoff]')) || winA().location.search === '', 'handoff-attempt');
+      await raf2();
+      await new Promise((r) => setTimeout(r, 50));
+      const afterHandoffAttempt = {{
+        search: winA().location.search,
+        shell: docA()?.documentElement?.dataset?.shell ?? null,
+        notice: docA()?.querySelector('[data-deferred-handoff]')?.textContent?.trim() ?? '',
+        receipt: docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+      }};
+
+      await fetch('/test/release-a');
+      await waitFor(() => (
+        (docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Already answered')
+        && Boolean(docA()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`))
+      ), 'a-settled-conflict');
+      await raf2();
+      const afterRelease = {{
+        search: winA().location.search,
+        notice: docA()?.querySelector('[data-deferred-handoff]')?.textContent?.trim() ?? '',
+        receipt: docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+        hasUndo: Boolean(docA()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)),
+        acts: await (await fetch('/test/acts')).json(),
+      }};
+
+      docA().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => (
+        Boolean(docA()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`))
+        && (docA()?.querySelector('.ds-state')?.textContent ?? '').includes('1 waiting on you')
+      ), 'a-undo-after-settle');
+      await raf2();
+      const afterSettledUndo = {{
+        receipt: docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+        hasPick: Boolean(docA()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)),
+        acts: await (await fetch('/test/acts')).json(),
+      }};
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        afterUndoAttempt, afterHandoffAttempt, afterRelease, afterSettledUndo,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "held-post-tabs", size=(1280, 720), wait=wait_js)
+    finally:
+        release_a.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["afterUndoAttempt"]["hasUndo"] is False
+    assert "Saving" in got["afterUndoAttempt"]["receipt"]
+    assert got["afterUndoAttempt"]["acts"] == [[f"answer:{dec1}", "Keep single"], [f"answer:{dec1}", "Allow overlap"]]
+    assert got["afterHandoffAttempt"]["shell"] == "drive" and "shell=drive" in got["afterHandoffAttempt"]["search"]
+    assert "pending" in got["afterHandoffAttempt"]["notice"].lower()
+    assert "Saving" in got["afterHandoffAttempt"]["receipt"]
+    assert "shell=drive" in got["afterRelease"]["search"] and got["afterRelease"]["notice"] == ""
+    assert "Already answered" in got["afterRelease"]["receipt"] and "Allow overlap" in got["afterRelease"]["receipt"]
+    assert "Keep single" in got["afterRelease"]["receipt"] and got["afterRelease"]["hasUndo"] is True
+    assert got["afterRelease"]["acts"] == [[f"answer:{dec1}", "Keep single"], [f"answer:{dec1}", "Allow overlap"]]
+    assert got["afterSettledUndo"]["hasPick"] is True and "Undone" in got["afterSettledUndo"]["receipt"]
+    assert act_posts == [(f"answer:{dec1}", "Keep single"), (f"answer:{dec1}", "Allow overlap"), (f"undo:{dec1}", "")]
+    assert daemon.state[dec1].open is True and daemon.state[dec1].answer is None
+
+
+@pytest.mark.anyio
+async def test_drive_shell_undo_binds_answer_seq_and_reconciles_409_winner_or_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]}],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_act, orig_stream = web.served, channel.act, channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    answer_history: list[int] = []
+    undo_posts: list[Any] = []
+    hold_undo, undo_started, release_undo = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    tab_url = f"/?shell=drive#/queue/{dec1}?drive={d1}"
+    probe_html = (
+        b'<!doctype html><html><body style="margin:0;display:flex">'
+        b'<iframe id="tab-a" style="width:640px;height:720px;border:0"></iframe>'
+        b'<iframe id="tab-b" style="width:640px;height:720px;border:0"></iframe>'
+        b"</body></html>"
+    )
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/streams":
+            return 200, picture.response(200, str(len(streams)).encode(), "text/plain")
+        if path == "/test/hold-undo":
+            undo_started.clear()
+            release_undo.clear()
+            hold_undo.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/undo-started":
+            return 200, picture.response(200, b"1" if undo_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-undo":
+            hold_undo.clear()
+            release_undo.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/seqs":
+            return 200, picture.response(200, json.dumps(answer_history).encode(), "application/json")
+        if path == "/test/undos":
+            return 200, picture.response(200, json.dumps(undo_posts).encode(), "application/json")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        action = body["action"]
+        if action == f"undo:{dec1}":
+            undo_posts.append(body.get("answer_seq"))
+            if hold_undo.is_set() and not release_undo.is_set():
+                hold_undo.clear()
+                undo_started.set()
+                await release_undo.wait()
+        status, reply = await orig_act(body, allowed)
+        if status == 200 and action == f"answer:{dec1}":
+            answer_history.append(daemon.state[dec1].answer_seq)
+        channel.flush()
+        return status, reply
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const d1 = {json.dumps(d1)}, dec1 = {json.dumps(dec1)}, tabUrl = {json.dumps(tab_url)};
+      localStorage.clear();
+      const frameA = document.getElementById('tab-a');
+      const frameB = document.getElementById('tab-b');
+      frameA.src = tabUrl;
+      frameB.src = tabUrl;
+      const docA = () => frameA.contentDocument;
+      const docB = () => frameB.contentDocument;
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const seqs = async () => (await fetch('/test/seqs')).json();
+      const undos = async () => (await fetch('/test/undos')).json();
+      const waitFor = (pred, label, ms = 10000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const snap = (d) => {{
+        const cached = JSON.parse(frameA.contentWindow.localStorage.getItem(`ccu:drive-shell:v1:live:${{d1}}`) || 'null')?.view?.decisions?.[dec1];
+        return {{
+          receipt: d().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+          hasPick: Boolean(d().querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)),
+          recorded: [...d().querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+          undoLabel: d().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.textContent?.trim() ?? null,
+          undoSeq: d().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq ?? null,
+          cachedSeq: cached?.answer_seq ?? null,
+          cachedHasMeta: Boolean(cached?.answered_at != null && cached?.undo_until != null),
+          cachedOpen: cached?.open ?? null,
+        }};
+      }};
+
+      await waitFor(async () => (
+        Boolean(docA()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+        && Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+        && (await (await fetch('/test/streams')).text()) === '2'
+      ), 'init');
+
+      docA().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(async () => {{
+        const [s1] = await seqs();
+        return s1
+          && docA()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s1)
+          && docB()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s1);
+      }}, 'a-picked-1');
+
+      await fetch('/test/hold-undo');
+      docA().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(async () => (await (await fetch('/test/undo-started')).text()) === '1', 'a-undo-1-held');
+
+      docB().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'b-undid-1');
+      docB().querySelector(`[data-inspect-opt="${{dec1}}"][data-opt-label="Allow overlap"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]:not([disabled])`)), 'b-focus-2');
+      docB().querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]`).click();
+      await waitFor(async () => {{
+        const [, s2] = await seqs();
+        return s2
+          && docB()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s2)
+          && [...docA().querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].some((e) => e.textContent.trim() === 'Allow overlap');
+      }}, 'b-picked-2-streamed-to-a');
+      const undosDuringRefresh = await undos();
+
+      await fetch('/test/release-undo');
+      await waitFor(async () => {{
+        const [, s2] = await seqs();
+        return docA()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s2)
+          && (docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Undo was not applied');
+      }}, 'a-settled-winner');
+      await raf2();
+      const afterWinner = snap(docA);
+
+      await fetch('/test/hold-undo');
+      docA().body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      await waitFor(async () => (await (await fetch('/test/undo-started')).text()) === '1', 'a-hotkey-undo-held');
+
+      docB().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]:not([disabled])`)), 'b-undid-2');
+      docB().querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]`).click();
+      await waitFor(async () => {{
+        const [, , s3] = await seqs();
+        return s3 && docB()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s3);
+      }}, 'b-repicked-same-label');
+
+      await fetch('/test/release-undo');
+      await waitFor(async () => {{
+        const [, , s3] = await seqs();
+        return docA()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s3)
+          && (docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Undo was not applied');
+      }}, 'a-settled-same-label');
+      await raf2();
+      const afterSameLabel = snap(docA);
+
+      await fetch('/test/hold-undo');
+      docA().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(async () => (await (await fetch('/test/undo-started')).text()) === '1', 'a-undo-3-held');
+
+      docB().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'b-left-open');
+
+      await fetch('/test/release-undo');
+      await waitFor(() => (
+        Boolean(docA()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`))
+        && !docA()?.querySelector(`[data-undo="${{dec1}}"]`)
+      ), 'a-settled-open');
+      await raf2();
+      const afterOpen = snap(docA);
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        undosDuringRefresh, afterWinner, afterSameLabel, afterOpen,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "undo-seq-tabs", size=(1280, 720), wait=wait_js)
+    finally:
+        release_undo.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    seq1, seq2, seq3 = answer_history
+    assert seq1 < seq2 < seq3
+    assert got["undosDuringRefresh"] == [seq1, seq1]
+    assert undo_posts == [seq1, seq1, seq2, seq2, seq3, seq3]
+    assert got["afterWinner"]["hasPick"] is False
+    assert got["afterWinner"]["recorded"] == ["Allow overlap"]
+    assert got["afterWinner"]["undoLabel"] == "Undo “Allow overlap”"
+    assert got["afterWinner"]["undoSeq"] == str(seq2)
+    assert got["afterWinner"]["cachedSeq"] == seq2 and got["afterWinner"]["cachedHasMeta"] is True
+    assert "Allow overlap" in got["afterWinner"]["receipt"] and "Undo was not applied" in got["afterWinner"]["receipt"]
+    assert "Undone" not in got["afterWinner"]["receipt"] and "your tap" not in got["afterWinner"]["receipt"]
+    assert got["afterSameLabel"]["hasPick"] is False
+    assert got["afterSameLabel"]["recorded"] == ["Allow overlap"]
+    assert got["afterSameLabel"]["undoLabel"] == "Undo “Allow overlap”"
+    assert got["afterSameLabel"]["undoSeq"] == str(seq3)
+    assert got["afterSameLabel"]["cachedSeq"] == seq3 and got["afterSameLabel"]["cachedHasMeta"] is True
+    assert "Allow overlap" in got["afterSameLabel"]["receipt"] and "Undo was not applied" in got["afterSameLabel"]["receipt"]
+    assert "Undone" not in got["afterSameLabel"]["receipt"]
+    assert got["afterOpen"]["hasPick"] is True and got["afterOpen"]["recorded"] == []
+    assert got["afterOpen"]["undoLabel"] is None and got["afterOpen"]["undoSeq"] is None
+    assert got["afterOpen"]["cachedOpen"] is True and got["afterOpen"]["cachedSeq"] is None
+    assert "Undone" not in got["afterOpen"]["receipt"]
+    assert daemon.state[dec1].open is True and daemon.state[dec1].answer is None
+
+
+@pytest.mark.anyio
+async def test_drive_shell_refreshes_displayed_evidence_after_edit_and_bound_row_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Verify WAL replay", "needs": {"node": "work"}})
+    task_id = next(t.id for t in daemon.state.of(Task) if t.ask == d1)
+    run_id = next(r.id for r in daemon.state.of(Run) if r.about == task_id)
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]},
+                ],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    page_id = f"page-{dec1}"
+    daemon.submit(
+        "page",
+        dec1,
+        {
+            "page": page_id,
+            "title": "Allow overlap?",
+            "blocks": [
+                {"kind": "text", "text": "Initial evidence note"},
+                {"kind": "tasks", "scope": f"ask:{d1}"},
+            ],
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_served, orig_stream = web.served, channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    edit_seq_after_edit: list[int] = []
+    probe_html = (
+        f'<!doctype html><html><body style="margin:0">'
+        f'<iframe id="app" src="/?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}" '
+        f'style="width:960px;height:760px;border:0"></iframe></body></html>'
+    ).encode()
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/edit-page":
+            daemon.submit(
+                "page",
+                dec1,
+                {
+                    "page": page_id,
+                    "title": "Allow overlap?",
+                    "blocks": [
+                        {"kind": "text", "text": "Revised evidence after edit"},
+                        {"kind": "tasks", "scope": f"ask:{d1}"},
+                    ],
+                },
+            )
+            edit_seq_after_edit.append(daemon.state[page_id].edit)
+            channel.flush()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/bound-update":
+            daemon.submit("run.ended", run_id, {"outcome": "ok", "dollars": 0.12, "result": "WAL replay passed"})
+            daemon.submit("task", d1, {"brief": "Audit snapshot lock", "needs": {"node": "work"}})
+            channel.flush()
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = """(async () => {
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument;
+      const ccPage = () => doc()?.querySelector('#ds-cc-page');
+      const ccText = () => ccPage()?.shadowRoot?.textContent ?? '';
+      const waitFor = (pred, label, ms = 10000) => new Promise((r, rej) => {
+        const end = performance.now() + ms;
+        const tick = () => {
+          let ok = false;
+          try { ok = Boolean(pred()); } catch {}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${label}:${ccText().slice(0, 260)}`));
+          else requestAnimationFrame(tick);
+        };
+        tick();
+      });
+
+      await waitFor(() => Boolean(doc()?.querySelector('.ds-detail-fold > summary')), 'detail-fold');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => ccText().includes('Initial evidence note') && ccText().includes('Verify WAL replay'), 'initial');
+      const pageEl0 = ccPage();
+      const initial = { text: ccText(), open: Boolean(doc().querySelector('.ds-detail-fold')?.open) };
+
+      await fetch('/test/edit-page');
+      await waitFor(() => ccText().includes('Revised evidence after edit'), 'after-edit');
+      const afterEdit = {
+        text: ccText(),
+        sameEl: ccPage() === pageEl0,
+        open: Boolean(doc().querySelector('.ds-detail-fold')?.open),
+      };
+
+      await fetch('/test/bound-update');
+      await waitFor(() => ccText().includes('Audit snapshot lock'), 'after-bound');
+      const afterBound = {
+        text: ccText(),
+        sameEl: ccPage() === pageEl0,
+        open: Boolean(doc().querySelector('.ds-detail-fold')?.open),
+      };
+
+      document.documentElement.dataset.probe = JSON.stringify({ initial, afterEdit, afterBound });
+    })()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "fresh-ev", size=(960, 760), wait=wait_js)
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert "Initial evidence note" in got["initial"]["text"]
+    assert "Verify WAL replay" in got["initial"]["text"]
+    assert "Revised evidence after edit" not in got["initial"]["text"]
+    assert "Audit snapshot lock" not in got["initial"]["text"]
+    assert "Revised evidence after edit" in got["afterEdit"]["text"]
+    assert "Initial evidence note" not in got["afterEdit"]["text"]
+    assert got["afterEdit"]["sameEl"] is True and got["afterEdit"]["open"] is True
+    assert "Revised evidence after edit" in got["afterBound"]["text"]
+    assert "Audit snapshot lock" in got["afterBound"]["text"]
+    assert got["afterBound"]["sameEl"] is True and got["afterBound"]["open"] is True
+    assert edit_seq_after_edit and daemon.state[page_id].edit == edit_seq_after_edit[0]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit("owner.said", "web/db", {"text": "Linden ledger"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-linden", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Ledger replay check", "needs": {"node": "work"}})
+    task_b = next(t.id for t in daemon.state.of(Task) if t.ask == d_b)
+    doc_a = {
+        "title": "Keep weekly archive?",
+        "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}],
+    }
+    daemon.submit("decide", d_a, {"doc": doc_a})
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Keep weekly archive?",
+            "blocks": [{"kind": "text", "text": f"Evidence: {{{task_b}|Ledger task}}"}],
+        },
+    )
+    doc_b = {
+        "title": "Prune cold snapshots?",
+        "blocks": [{"kind": "options", "options": [{"label": "Prune"}, {"label": "Retain"}]}],
+    }
+    daemon.submit("decide", d_b, {"doc": doc_b})
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    d_a_streams, hold_b_stream = 0, True
+    result: dict[str, Any] = {}
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        nonlocal d_a_streams, hold_b_stream
+        streams.append(writer)
+        if f"drive={d_a}" in query:
+            d_a_streams += 1
+        if hold_b_stream and f"drive={d_b}" in query:
+            hold_b_stream = False
+            try:
+                await reader.read(1)
+            except ConnectionError:
+                pass
+            return
+        await orig_stream(reader, writer, after, query)
+
+    async def drive_bfcache(
+        devtools: picture.DevTools,
+        url: str,
+        size: tuple[int, int],
+        scale: int,
+        wait: str,
+        clip: picture.Clip | None,
+    ) -> tuple[str, bytes]:
+        target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        metrics = {"width": size[0], "height": size[1], "deviceScaleFactor": scale, "mobile": False}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        nav = await devtools.call("Page.navigate", {"url": url}, session)
+        await devtools.loaded(nav["loaderId"])
+
+        async def poll(expr: str, label: str, timeout: float = 8.0) -> Any:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    if val := await devtools.evaluate(expr, session):
+                        return val
+                except picture.PictureError:
+                    pass
+                await asyncio.sleep(0.05)
+            raise AssertionError(f"timeout:{label}")
+
+        await poll(
+            f"location.search.includes('shell=drive') && Boolean(document.querySelector('[data-answer=\"{dec_a}\"]'))"
+            " && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            "init-shell",
+        )
+        await devtools.evaluate(
+            "(() => { window.__inst = 1; window.__persisted = [];"
+            " window.addEventListener('pageshow', (e) => window.__persisted.push(e.persisted));"
+            " document.querySelector('.ds-detail-fold > summary').click(); return true; })()",
+            session,
+        )
+        cc_link = (
+            "document.querySelector('#ds-cc-page')?.shadowRoot"
+            f"?.querySelector('button.cc-link[data-cc-open=\"#/item/{task_b}\"]')"
+        )
+        await poll(f"Boolean({cc_link})", "evidence-link")
+        await devtools.evaluate(f"{cc_link}.click(); true", session)
+        await poll(
+            "location.search === ''"
+            f" && Boolean(document.querySelector('article.item-page[data-key=\"item-{task_b}\"]'))",
+            "classic-loaded",
+        )
+        await devtools.evaluate("history.back(); true", session)
+        result["restored"] = await poll(
+            "location.search.includes('shell=drive') && window.__inst === 1 && window.__persisted?.includes(true)"
+            " ? { instance: window.__inst, persisted: window.__persisted } : null",
+            "bfcache-restored",
+        )
+        end = time.monotonic() + 8.0
+        while d_a_streams < 2 or d_a not in channel.drives.values():
+            if time.monotonic() >= end:
+                raise AssertionError(f"timeout:stream-reconnected:d_a_streams={d_a_streams}")
+            await asyncio.sleep(0.05)
+
+        daemon.submit("decision.answered", dec_a, {"answer": "Keep", "source": "slack"})
+        channel.flush()
+        result["peer"] = await poll(
+            f"document.querySelector('[data-undo=\"{dec_a}\"]') ?"
+            f" document.querySelector('[data-key=\"receipt-{dec_a}\"]')?.textContent?.trim() : ''",
+            "peer-answer",
+        )
+        await devtools.evaluate(f"document.querySelector('[data-undo=\"{dec_a}\"]').click(); true", session)
+        result["undo"] = await poll(
+            f"document.querySelector('[data-answer=\"{dec_a}\"][data-value=\"Keep\"]:not([disabled])')"
+            f" && (document.querySelector('[data-key=\"receipt-{dec_a}\"]')?.textContent ?? '').includes('Undone')"
+            f" ? document.querySelector('[data-key=\"receipt-{dec_a}\"]')?.textContent?.trim() : ''",
+            "undo-arrived",
+        )
+        result["draft"] = await devtools.evaluate(
+            f"(async () => {{ document.querySelector('[data-toggle-ask=\"{dec_a}\"]').click();"
+            " const b = document.querySelector('#ds-ask-input'); b.value = 'Keep unsent draft';"
+            " b.dispatchEvent(new Event('input', { bubbles: true }));"
+            " window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));"
+            " await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));"
+            " return { instance: window.__inst, draft: document.querySelector('#ds-ask-input')?.value ?? '' }; })()",
+            session,
+        )
+        await devtools.evaluate(
+            f"(() => {{ const sw = document.querySelector('.ds-switcher'); if (sw) sw.open = true;"
+            f" document.querySelector('.drive-link[data-drive=\"{d_b}\"]').click(); return true; }})()",
+            session,
+        )
+        await poll("Boolean(document.querySelector('[data-retry-stream]'))", "retry-shown")
+        await devtools.evaluate("document.querySelector('[data-retry-stream]').click(); true", session)
+        result["switched"] = await poll(
+            "document.querySelector('.ds-question')?.textContent?.includes('Prune cold snapshots?')"
+            " ? document.querySelector('.ds-question').textContent.trim() : ''",
+            "switch-retry",
+        )
+        return "<html></html>", b""
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(picture, "drive", drive_bfcache)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_a}?drive={d_a}",
+            tmp_path / "bfcache-back",
+            size=(1280, 720),
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    assert result["restored"]["instance"] == 1 and True in result["restored"]["persisted"]
+    assert "Recorded" in result["peer"] and "Keep" in result["peer"]
+    assert "Undone" in result["undo"] and daemon.state[dec_a].open is True
+    assert result["draft"] == {"instance": 1, "draft": "Keep unsent draft"}
+    assert result["switched"] == "Prune cold snapshots?"
+
+
+@pytest.mark.anyio
+async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_hands_off_nav_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]}],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit("owner.said", "web/d2", {"text": "Orchard index"})
+    d2 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d2, {"question": "route", "lane": "lane-two", "channel": None})
+    daemon.submit("task", d2, {"brief": "Refresh shard map", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d2,
+        {
+            "doc": {
+                "title": "Keep cold replicas?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Drop"}]}],
+            }
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_served, orig_stream = web.served, channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    hold_get, get_started, release_get = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    probe_html = (
+        f'<!doctype html><html><body style="margin:0">'
+        f'<iframe id="app" src="/?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}" '
+        f'style="width:1280px;height:720px;border:0"></iframe></body></html>'
+    ).encode()
+
+    class ReplayReader:
+        def __init__(self, prefix: bytes, inner: asyncio.StreamReader) -> None:
+            self.buf, self.inner = prefix, inner
+
+        async def readuntil(self, sep: bytes = b"\n") -> bytes:
+            if self.buf:
+                out, self.buf = self.buf, b""
+                return out
+            return await self.inner.readuntil(sep)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        first = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if first.startswith(f"GET /api/item/{dec1} ") and hold_get.is_set() and not release_get.is_set():
+            stale = json.dumps(web.item_row(daemon.state, dec1, daemon.now(), daemon.log), default=sorted).encode()
+            get_started.set()
+            await release_get.wait()
+            writer.write(picture.response(200, stale))
+            await writer.drain()
+            writer.close()
+            return
+        await channel.handle(ReplayReader(head, reader), writer, True)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/hold-get":
+            get_started.clear()
+            release_get.clear()
+            hold_get.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/get-started":
+            return 200, picture.response(200, b"1" if get_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-get":
+            hold_get.clear()
+            release_get.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/bare-undo-flush":
+            daemon.submit("decision.undone", dec1, {"source": "slack"})
+            channel.flush()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/slack-win-b":
+            daemon.submit("decision.answered", dec1, {"answer": "Allow overlap", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/flush":
+            channel.flush()
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "COALESCE", 60.0)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const d1 = {json.dumps(d1)}, d2 = {json.dumps(d2)}, dec1 = {json.dumps(dec1)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const hashDrive = () => new URLSearchParams(win().location.hash.split('?')[1] || '').get('drive');
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const snap = () => ({{
+        receipt: doc().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+        undoLabel: doc().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.textContent?.trim() ?? null,
+        hasPick: Boolean(doc().querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)),
+        recorded: [...doc().querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+        state: doc().querySelector('.ds-state')?.textContent?.trim() ?? '',
+      }});
+
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`)), 'init');
+
+      // D1: confirming GET returns answered, then bare Slack Undo within the same single flush
+      doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(() => (doc()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Saved'), 'd1-get-saved');
+      await fetch('/test/bare-undo-flush');
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'd1-restored');
+      await raf2();
+      const afterFastGetUndo = snap();
+
+      // D2: confirming GET held while bare Slack Undo + single flush arrive, then stale GET resolves
+      await fetch('/test/hold-get');
+      doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(async () => (await (await fetch('/test/get-started')).text()) === '1', 'd2-get-held');
+      await fetch('/test/bare-undo-flush');
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'd2-restored');
+      await fetch('/test/release-get');
+      await new Promise((r) => setTimeout(r, 150));
+      await raf2();
+      const cached = JSON.parse(win().localStorage.getItem(`ccu:drive-shell:v1:live:${{d1}}`) || 'null');
+      const afterHeldGetUndo = {{ ...snap(), cachedOpen: cached?.view?.decisions?.[dec1]?.open ?? null }};
+
+      // W1: losing tap shows Undo explicitly tied to winning B, never hidden while u still targets B
+      await fetch('/test/slack-win-b');
+      doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(() => (
+        (doc()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Already answered')
+        && Boolean(doc()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`))
+      ), 'w1-conflict');
+      await fetch('/test/flush');
+      await raf2();
+      const conflictSnap = snap();
+
+      doc().body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'w1-key-u-undone');
+      await fetch('/test/flush');
+      await raf2();
+      const afterKeyU = snap();
+
+      // Nav routes: #/now, #/agents, #/history carry selected drive when the link lacks one
+      const navRoutes = {{}};
+      win().localStorage.setItem('ccu:drive', d2);
+      const handoffNav = async (hash, expectedPath, label) => {{
+        if (!win().location.search.includes('shell=drive')) {{
+          frame.src = `/?shell=drive#/queue/${{dec1}}?drive=${{d1}}`;
+          await waitFor(() => win().location.search.includes('shell=drive') && Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"]`)), `init-${{label}}`);
+        }}
+        win().location.hash = hash;
+        await waitFor(() => (
+          win().location.search === ''
+          && doc()?.querySelector('#navigation a.nav-link.active')?.getAttribute('href')?.split('?')[0] === expectedPath
+          && Boolean(doc()?.querySelector('.drive-link.selected'))
+        ), `nav-${{label}}`);
+        await raf2();
+        return {{
+          search: win().location.search,
+          shell: doc()?.documentElement?.dataset?.shell ?? null,
+          hashPath: win().location.hash.split('?')[0],
+          hashDrive: hashDrive(),
+          selectedDrive: doc()?.querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+          activeHref: doc()?.querySelector('#navigation a.nav-link.active')?.getAttribute('href')?.split('?')[0] ?? '',
+          hasPick: Boolean(doc()?.querySelector('.ds-pick-btn, [data-answer]')),
+        }};
+      }};
+      for (const name of ['now', 'agents', 'history']) {{
+        navRoutes[name] = await handoffNav(`#/${{name}}`, `#/${{name}}`, name);
+      }}
+      navRoutes.explicit = await handoffNav(`#/now?drive=${{d2}}`, '#/now', 'explicit');
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        afterFastGetUndo, afterHeldGetUndo, conflictSnap, afterKeyU, navRoutes,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "preview-matrix-fixes", size=(1280, 720), wait=wait_js)
+    finally:
+        release_get.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    for snap in (got["afterFastGetUndo"], got["afterHeldGetUndo"]):
+        assert snap["hasPick"] is True and snap["recorded"] == [] and snap["undoLabel"] is None
+        assert "Saved" not in snap["receipt"] and "1 waiting on you" in snap["state"]
+    assert got["afterHeldGetUndo"]["cachedOpen"] is True
+
+    conflict = got["conflictSnap"]
+    assert "Already answered: “Allow overlap”" in conflict["receipt"] and "Keep single" in conflict["receipt"]
+    assert "Saved" not in conflict["receipt"]
+    assert conflict["undoLabel"] == "Undo “Allow overlap”"
+    assert got["afterKeyU"]["hasPick"] is True and "Undone" in got["afterKeyU"]["receipt"]
+    assert daemon.state[dec1].open is True and daemon.state[dec1].answer is None
+
+    for name in ("now", "agents", "history"):
+        assert got["navRoutes"][name] == {
+            "search": "",
+            "shell": None,
+            "hashPath": f"#/{name}",
+            "hashDrive": d1,
+            "selectedDrive": d1,
+            "activeHref": f"#/{name}",
+            "hasPick": False,
+        }
+    assert got["navRoutes"]["explicit"] == {
+        "search": "",
+        "shell": None,
+        "hashPath": "#/now",
+        "hashDrive": d2,
+        "selectedDrive": d2,
+        "activeHref": "#/now",
+        "hasPick": False,
+    }
+
+
+@pytest.mark.anyio
+async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_classic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_280.0)
+    daemon.submit("owner.said", "web/cedar", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    task_a = next(t.id for t in daemon.state.of(Task) if t.ask == d_a)
+    run_a = next(r.id for r in daemon.state.of(Run) if r.about == task_a)
+
+    pr_open, pr_merged, pr_approved = "acme/cedar#11", "acme/cedar#12", "acme/cedar#13"
+    h3 = "3" * 40
+    daemon.submit("change.reported", pr_open, {"run": run_a, "head": H1})
+    daemon.submit(
+        "change.read",
+        pr_open,
+        {"asked": H1, "head": H1, **READ, "title": "feat: Add cedar index", "branch": "cedar-index"},
+    )
+    daemon.submit("change.reported", pr_merged, {"run": run_a, "head": H2})
+    daemon.submit(
+        "change.read",
+        pr_merged,
+        {"asked": H2, "head": H2, **READ, "title": "fix: Prune cedar cache", "state": "merged", "branch": "cedar-prune"},
+    )
+    daemon.submit("change.reported", pr_approved, {"run": run_a, "head": h3})
+    daemon.submit(
+        "change.read",
+        pr_approved,
+        {"asked": h3, "head": h3, **READ, "title": "feat: Rotate cedar keys", "branch": "cedar-keys"},
+    )
+    daemon.submit("change.graded", pr_approved, {"head": h3, "read": h3, "kind": None, "verdict": "green"})
+    app_id = daemon.state[pr_approved].approval
+    assert daemon.state[pr_open].approval is None and daemon.state[pr_merged].status == "merged"
+    assert app_id is not None and daemon.state[app_id].open
+
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Keep weekly archive?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": (
+                        f"PRs: {{{pr_open}|Open PR 11}} · {{{pr_merged}|Merged PR 12}} · "
+                        f"{{{pr_approved}|Approved PR 13}}"
+                    ),
+                }
+            ],
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_served, orig_act = web.served, channel.act
+    act_posts: list[str] = []
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        return (200, picture.response(200, probe_html, "text/html")) if path == "/probe.html" else orig_served(path, token, accept)
+
+    async def wrapped_act(body: dict[str, str], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append(body["action"])
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, decA = {json.dumps(dec_a)}, appId = {json.dumps(app_id)}, h3 = {json.dumps(h3)};
+      const prOpen = {json.dumps(pr_open)}, prMerged = {json.dumps(pr_merged)}, prApproved = {json.dumps(pr_approved)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const findCcLink = (route) => doc()?.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="${{route}}"]`);
+      const waitClassicPr = async (prId, title, label, expectReview = false) => {{
+        await waitFor(() => {{
+          const p = doc()?.querySelector(`article.item-page.pr-item-page[data-key="item-${{prId}}"] cc-page.pr-card-page`);
+          const reviewed = !expectReview || (doc()?.querySelector(`[data-key="receipt-review:${{prId}}"]`)?.textContent ?? '').includes('✓ Sent');
+          return win().location.search === '' && Boolean(p?.shadowRoot?.textContent?.includes(title)) && reviewed;
+        }}, label);
+        const p = doc().querySelector(`article.item-page.pr-item-page[data-key="item-${{prId}}"] cc-page.pr-card-page`);
+        const root = p.shadowRoot;
+        return {{
+          search: win().location.search,
+          hashPath: decodeURIComponent(win().location.hash.split('?')[0]),
+          hasTitle: (root?.textContent ?? '').includes(title),
+          blockOptions: p?.doc?.blocks?.[0]?.options ?? null,
+          hasPick: Boolean(doc().querySelector('.ds-pick-btn, [data-answer]')),
+          pickButtons: [...(root?.querySelectorAll('button') ?? [])].map((b) => b.textContent.trim()).filter((t) => /^(?:Merge|Hold)$/i.test(t)),
+        }};
+      }};
+      const openDecisionLinks = async (tag) => {{
+        frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+        await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), `init-${{tag}}`);
+        doc().querySelector('.ds-detail-fold > summary').click();
+        await waitFor(() => (
+          Boolean(findCcLink(`#/item/${{encodeURIComponent(prOpen)}}`))
+          && Boolean(findCcLink(`#/item/${{encodeURIComponent(prMerged)}}`))
+          && Boolean(findCcLink(`#/item/${{encodeURIComponent(prApproved)}}`))
+        ), `links-${{tag}}`);
+      }};
+
+      await openDecisionLinks('open-pr');
+      findCcLink(`#/item/${{encodeURIComponent(prOpen)}}`).click();
+      const openClick = await waitClassicPr(prOpen, 'Add cedar index', 'open-pr-classic', true);
+      win().history.back();
+      await waitFor(() => win().location.search.includes('shell=drive') && (doc().querySelector('.ds-question')?.textContent ?? '').includes('Keep weekly archive?'), 'back-from-open');
+      const afterBack = {{ shell: doc()?.documentElement?.dataset?.shell ?? null }};
+
+      await openDecisionLinks('merged-pr');
+      findCcLink(`#/item/${{encodeURIComponent(prMerged)}}`).click();
+      const mergedClick = await waitClassicPr(prMerged, 'Prune cedar cache', 'merged-pr-classic');
+
+      frame.src = `/?shell=drive&clearCache=1#/item/${{encodeURIComponent(prOpen)}}?drive=${{dA}}`;
+      const openDirect = await waitClassicPr(prOpen, 'Add cedar index', 'open-pr-direct', true);
+
+      frame.src = `/?shell=drive&clearCache=1#/item/${{encodeURIComponent(prMerged)}}?drive=${{dA}}`;
+      const mergedDirect = await waitClassicPr(prMerged, 'Prune cedar cache', 'merged-pr-direct');
+
+      await openDecisionLinks('approved-pr');
+      findCcLink(`#/item/${{encodeURIComponent(prApproved)}}`).click();
+      await waitFor(() => win().location.search.includes('shell=drive') && Boolean(doc()?.querySelector(`[data-answer="${{appId}}"][data-value="Merge"][data-head="${{h3}}"]`)), 'approved-click');
+      const approvedClick = {{
+        search: win().location.search,
+        question: doc().querySelector('.ds-question')?.textContent?.trim() ?? '',
+        answer: doc().querySelector('[data-answer]')?.dataset?.answer ?? null,
+        head: doc().querySelector('[data-answer]')?.dataset?.head ?? null,
+      }};
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        openClick, afterBack, mergedClick, openDirect, mergedDirect, approvedClick,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "pr-item-handoff", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    for key, pr_id in (("openClick", pr_open), ("openDirect", pr_open), ("mergedClick", pr_merged), ("mergedDirect", pr_merged)):
+        assert got[key] == {
+            "search": "",
+            "hashPath": f"#/item/{pr_id}",
+            "hasTitle": True,
+            "blockOptions": None,
+            "hasPick": False,
+            "pickButtons": [],
+        }
+    assert got["afterBack"] == {"shell": "drive"}
+    assert "shell=drive" in got["approvedClick"]["search"]
+    assert got["approvedClick"]["question"] == "Rotate cedar keys"
+    assert got["approvedClick"]["answer"] == app_id and got["approvedClick"]["head"] == h3
+    assert act_posts == [f"review:{pr_open}", f"review:{pr_open}"]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_wrong_drive_queue_link_never_shows_another_decisions_picks(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_285.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit("decide", d_a, {"doc": QUESTION | {"title": "Keep weekly archive?"}})
+
+    daemon.submit("owner.said", "web/db", {"text": "Linden ledger"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-linden", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Ledger replay check", "needs": {"node": "work"}})
+    daemon.submit("decide", d_b, {"doc": QUESTION | {"title": "Prune cold snapshots?"}})
+    dec_b = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = """(async () => {
+      await window.__ccuReady();
+      document.documentElement.dataset.probe = JSON.stringify({
+        id: document.querySelector('[data-missing-item]')?.dataset.missingItem ?? null,
+        hasCard: Boolean(document.querySelector('.ds-card')),
+        picks: document.querySelectorAll('[data-answer], .ds-pick-btn').length,
+      });
+    })()"""
+
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_b}?drive={d_a}", tmp_path / "wrong-drive", size=(1280, 720), wait=wait_js
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got == {"id": dec_b, "hasCard": False, "picks": 0}
 
 
 @pytest.mark.anyio

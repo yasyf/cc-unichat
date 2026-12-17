@@ -26,7 +26,7 @@ from .run import steps
 from .threads import placed
 
 PORT, TOKEN, ASSET, PAGE, SCAN = 41330, b"{{token}}", b"{{assets}}", 200, 5
-ASSETS = digest([(SITE / f).read_text() for f in "index.html app.js app.css kinds.js visuals.js package.json".split()])
+ASSETS = digest([(SITE / f).read_text() for f in "index.html app.js app.css kinds.js visuals.js package.json drive-shell.js drive-shell.css applet-preview.js".split()])
 COALESCE = 2.0
 RANKS = ("Incident", "Priority", "")
 NAV = (("queue", "Queue"), ("now", "Now"), ("agents", "Agents"), ("history", "History"))
