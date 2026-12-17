@@ -9026,3 +9026,45 @@ async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction
     finally:
         server.close()
         daemon.log.db.close()
+
+
+class MissingDriveWaiting(AssertionError): ...
+
+
+@pytest.mark.xfail(strict=True, raises=MissingDriveWaiting, reason="cold drive rows omit waiting count")
+def test_cold_drives_list_reports_waiting_counts_for_every_drive_row() -> None:
+    story = Story()
+
+    def ask(src: str, text: str, lane: str) -> str:
+        story("owner.said", src, text=text)
+        aid = f"ask-{story.state.seq}"
+        story("judge.answered", aid, question="route", lane=lane, channel=None)
+        return aid
+
+    d_waiting = ask("web/waiting", "Older drive with decisions", "lane-waiting")
+    story("task", d_waiting, brief="Work item", needs={"node": "work"})
+    story("decide", d_waiting, doc=QUESTION | {"title": "Pick rollout?"})
+    dec_open = f"dec-{story.state.seq}"
+    story("decide", d_waiting, doc=QUESTION | {"title": "Keep archive?"})
+    dec_answered = f"dec-{story.state.seq}"
+    story("decision.answered", dec_answered, answer="Yes", source="web")
+
+    d_empty = ask("web/empty", "Newer active drive", "lane-empty")
+    story("task", d_empty, brief="Active work item", needs={"node": "work"})
+
+    cold = web.project(story.state, story.at)
+    views = {d: web.project(story.state, story.at, drive=d) for d in (d_waiting, d_empty, "")}
+    assert cold["drive"] == d_waiting
+    assert [r["id"] for r in cold["drives"]] == [d_empty, d_waiting, ""]
+    assert all(v["drive"] == d and v["drives"] == cold["drives"] for d, v in views.items())
+    assert ids(views[d_waiting]["queue"]) == [dec_open]
+    answered = views[d_waiting]["decisions"][dec_answered]
+    assert not answered["open"] and answered["answer"] == "Yes" and answered["undo_until"] == story.at + 600.0
+    oracle = {d: len(v["queue"]) for d, v in views.items()}
+    assert (oracle[d_waiting], oracle[d_empty], oracle[""]) == (1, 0, 0)
+    assert all(v["band"]["decisions"] + v["band"]["changes"] == oracle[d] for d, v in views.items())
+
+    if all("waiting" not in row for row in cold["drives"]):
+        raise MissingDriveWaiting(f"cold drive rows omit waiting: {[r['id'] for r in cold['drives']]}")
+    for row in cold["drives"]:
+        assert "waiting" in row and type(row["waiting"]) is int and row["waiting"] == oracle[row["id"]]
