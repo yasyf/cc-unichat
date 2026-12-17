@@ -24494,7 +24494,11 @@ async def test_drive_shell_notice_middle_click_and_lead_citation_dismissal(
     except picture.PictureError as error:
         pytest.skip(str(error))
 
-    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_360.0)
+    async def hang(id: str, effect: Effect, state: State) -> Outcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    daemon = Daemon(Log(tmp_path / "log.db"), defaultdict(lambda: hang), now=lambda: 1_700_000_360.0)
     daemon.submit("owner.said", "web/spruce", {"text": "Spruce depot"})
     d_a = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-spruce", "channel": None})
