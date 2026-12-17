@@ -1119,8 +1119,8 @@ async def test_daemon_submit_unchanged_heartbeat_is_flat_and_switches_multi_run_
     from collections.abc import Iterator, Mapping
     from dataclasses import replace
 
-    from cc_unichat import web as web_mod
-    from cc_unichat.model import Subject, _Overlay
+    from cc_unichat import clock, web as web_mod
+    from cc_unichat.model import Post, Subject, _Overlay
 
     class Counted(Mapping[str, Subject]):
         def __init__(self, inner: Mapping[str, Subject]) -> None:
@@ -1165,8 +1165,14 @@ async def test_daemon_submit_unchanged_heartbeat_is_flat_and_switches_multi_run_
             (8.0, "task", "ask-2", {"brief": "held work"}),
         ):
             state, _ = log.append(state, at, kind, subject, data)
+        for i, p in enumerate(list(state.live(Post))):
+            ref = f"https://acme.slack.com/archives/C1/p18000000000001{i:02d}"
+            state, _ = log.append(state, 9.0, "post.published", p.id, {"ref": ref})
         assert any(r.held is not None for r in state.live(Run))
         lapsed_at = state["run-5"].wait.deadline
+        while due := [(d, sid) for d, sid in clock.deadlines(state) if d < lapsed_at]:
+            d, sid = due[0]
+            state, _ = log.append(state, d, "deadline.fired", sid, {"deadline": d})
         state, _ = log.append(state, lapsed_at, "deadline.fired", "run-5", {"deadline": lapsed_at})
         assert state["run-5"].lapses == 1
         old = [
