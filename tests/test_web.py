@@ -9256,3 +9256,269 @@ async def test_applet_preview_slack_race_shows_pending_confirmation_never_saved_
     assert "04:00 UTC rolling snapshot" in settled["html"] and "superseded-note" in settled["html"]
     assert daemon.state[dec_id].answer == "04:00 UTC rolling snapshot"
 
+
+@pytest.mark.anyio
+async def test_applet_preview_failed_confirmation_fetch_recovers_via_stream_and_keeps_ordinary_cards_isolated(
+    tmp_path: Path,
+) -> None:
+    site = (web.SITE / "app.js").read_text()
+    fixture_js = (Path(__file__).parent / "fixtures/applet-preview/fixture-runtime.js").read_text()
+    assert "replyDecision" not in site and "payload?.decision" not in site and "proveOnAct" not in fixture_js
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    assert "supersededAnswers" not in fn("choices") and "superseded-note" not in fn("choices")
+
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/1", {"text": "Backup timing rollout"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", drive, {"brief": "Work item", "needs": {"node": "work"}})
+    backup_doc = {
+        "title": "Select nightly backup window",
+        "blocks": [
+            {
+                "kind": "options",
+                "recommended": "02:00 UTC maintenance window",
+                "options": [
+                    {"label": "02:00 UTC maintenance window"},
+                    {"label": "04:00 UTC rolling snapshot"},
+                    {"label": "Continuous incremental"},
+                ],
+            }
+        ],
+    }
+    daemon.submit("decide", drive, {"doc": backup_doc})
+    dec_race = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", drive, {"doc": QUESTION | {"title": "Ship plain card?"}})
+    dec_plain = f"dec-{daemon.state.seq}"
+
+    view0 = web.project(daemon.state, now, drive)
+    fp0 = web.fingerprints(view0)
+    daemon.submit("decision.answered", dec_race, {"answer": "04:00 UTC rolling snapshot", "source": "slack"})
+    view1 = web.project(daemon.state, now + 1, drive)
+    fp1 = web.fingerprints(view1)
+    delta_race = web.diff_view(fp0, fp1, view1)
+
+    state2, _ = reduce.reduce(
+        daemon.state,
+        Event(daemon.state.seq + 1, now + 2, "decision.answered", dec_plain, {"answer": "Yes", "source": "web"}),
+    )
+    view2 = web.project(state2, now + 2, drive)
+    delta_plain = web.diff_view(fp1, web.fingerprints(view2), view2)
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    hash_race = f"#/item/{dec_race}?drive={drive}&applet=./backup-window-applet.html"
+    script = "\n".join(
+        [
+            f"const port = {port}, ccuToken = {json.dumps(channel.token)};",
+            f"const drive = {json.dumps(drive)}, decRace = {json.dumps(dec_race)},",
+            f"  decPlain = {json.dumps(dec_plain)};",
+            f"const view0 = {json.dumps(view0, default=sorted)};",
+            f"const deltaRace = {json.dumps(delta_race, default=sorted)};",
+            f"const deltaPlain = {json.dumps(delta_plain, default=sorted)};",
+            f"Date.now = () => {int((now + 2) * 1000)};",
+            "let view = null, moments = [], older = null, historyRange = null, headingNameSet = null;",
+            f"let lastHash = {json.dumps(hash_race)}, lastAnswer = null, warmed = true,",
+            "  focusId = decRace, focusIndex = 0;",
+            f"let route = {{ page: 'item', id: decRace,",
+            f"  params: new URLSearchParams('drive={drive}&applet=./backup-window-applet.html') }};",
+            "let reloads = 0, esMsg = null;",
+            "const document = { activeElement: null };",
+            f"const location = {{ href: 'http://127.0.0.1:{port}/index.html{hash_race}',",
+            f"  origin: 'http://127.0.0.1:{port}', hash: lastHash, reload() {{ reloads += 1; }} }};",
+            "const history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const CSS = { escape: (s) => String(s) };",
+            "const lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const drafts = new Map(), receipts = new Map(), docs = new Map();",
+            "const patched = {}, posts = [], itemUrls = [];",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken }",
+            "  : s === 'meta[name=ccu-assets]' ? { content: 'v1' } : null);",
+            "const setConnection = () => {}, notify = () => {}, reviewOpenItem = () => {}, inline = (t) => esc(t);",
+            "const docPage = () => '', thread = () => '', focusCard = () => '', subject = () => null;",
+            "const mergeMoments = () => [], humanizeMoments = (m) => m;",
+            "class EventSource { constructor() {} close() {}",
+            "  addEventListener(k, f) { if (k === 'message') esMsg = f; } }",
+            "let actReplyKeys = [], failRaceFetch = true, staleGate = null, releaseStale = null;",
+            "const rawFetch = globalThis.fetch;",
+            "globalThis.fetch = async (u, o = {}) => {",
+            "  const p = String(u);",
+            "  const hdrs = { ...(o.headers ?? {}), ...(p === '/act' ? { Origin: `http://127.0.0.1:${port}` } : {}) };",
+            "  if (p === '/act') {",
+            "    posts.push(JSON.parse(o.body).action);",
+            "    const res = await rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "    const txt = await res.text();",
+            "    if (!actReplyKeys.length) actReplyKeys = Object.keys(JSON.parse(txt));",
+            "    return new Response(txt, { status: res.status, headers: res.headers });",
+            "  }",
+            "  if (p.startsWith('/api/item/')) {",
+            "    itemUrls.push(p);",
+            "    if (p === `/api/item/${encodeURIComponent(decRace)}`) {",
+            "      if (failRaceFetch) { failRaceFetch = false; return new Response('{}', { status: 503 }); }",
+            "      if (staleGate) {",
+            "        await staleGate;",
+            "        const staleRow = { kind: 'decision', ...view0.decisions[decRace], open: false,",
+            "          answer: '02:00 UTC maintenance window', picked: ['02:00 UTC maintenance window'] };",
+            "        return new Response(JSON.stringify(staleRow), { status: 200 });",
+            "      }",
+            "    }",
+            "  }",
+            "  return rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "token",
+                    "readRoute",
+                    "projectFor",
+                    "queueMatches",
+                    "filteredQueue",
+                    "queueSlots",
+                    "focused",
+                    "formatWhen",
+                    "answeredText",
+                    "actionReceipt",
+                    "choices",
+                    "exitPreviewHref",
+                    "decisionPreviewHTML",
+                    "renderReceipt",
+                )
+            ),
+            "const render = () => { renderReceipt(); };",
+            fn("fetchItem", async_=True),
+            "const pendingFetches = [], rawFetchItem = fetchItem;",
+            "fetchItem = (...args) => { const p = rawFetchItem(...args); pendingFetches.push(p); return p; };",
+            fn("act", async_=True),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            "(async () => {",
+            "  connectStream(drive);",
+            "  esMsg({ data: JSON.stringify({ view: view0, assets: 'v1', history: [], more: null }) });",
+            "  const preview = appletPreviewFor(decRace);",
+            "  const raceItem = view0.queue.find((q) => q.id === decRace);",
+            "  const plainItem = view0.queue.find((q) => q.id === decPlain);",
+            "  const raceOpts = { receiptId: decRace, label: '02:00 UTC maintenance window',",
+            "    answer: true, confirm: true };",
+            "  const ok1 = await act(`answer:${decRace}`, '02:00 UTC maintenance window', raceOpts);",
+            "  await Promise.all(pendingFetches.splice(0));",
+            "  const dupOk = await act(`answer:${decRace}`, '02:00 UTC maintenance window', raceOpts);",
+            "  esMsg({ data: JSON.stringify({ view: {} }) });",
+            "  reloadPending = true;",
+            "  const reloadWhilePending = maybeReload();",
+            "  reloadPending = false;",
+            "  const afterFail = {",
+            "    ok1, dupOk, actReplyKeys, posts: [...posts], reloadWhilePending, reloads,",
+            "    confirming: Boolean(receipts.get(decRace)?.confirming),",
+            "    slotKept: answeredSlots.has(decRace),",
+            "    poisoned: fetchedItems.get(decRace) === false,",
+            "    receipt: actionReceipt(decRace),",
+            "    footer: patched['#receipt'] ?? '',",
+            "    html: decisionPreviewHTML(raceItem, preview),",
+            "  };",
+            "  staleGate = new Promise((r) => { releaseStale = r; });",
+            "  const staleReq = fetchItem(decRace, true);",
+            "  esMsg({ data: JSON.stringify({ view: deltaRace }) });",
+            "  reloadPending = true;",
+            "  const reloadAfterRecover = maybeReload();",
+            "  reloadPending = false;",
+            "  reloading = false;",
+            "  const afterStream = {",
+            "    receiptLeft: receipts.has(decRace),",
+            "    unresolved: hasUnresolved(),",
+            "    reloadAfterRecover, reloads,",
+            "    recorded: decisionOf(decRace)?.answer ?? null,",
+            "    receipt: actionReceipt(decRace),",
+            "    footer: patched['#receipt'] ?? '',",
+            "    previewHtml: decisionPreviewHTML(raceItem, preview),",
+            "    ordinaryHtml: choices(raceItem),",
+            "    posts: [...posts],",
+            "  };",
+            "  releaseStale();",
+            "  await staleReq;",
+            "  const afterStale = {",
+            "    recorded: decisionOf(decRace)?.answer ?? null,",
+            "    cached: fetchedItems.get(decRace)?.answer ?? null,",
+            "    superseded: supersededAnswers.get(decRace) ?? null,",
+            "  };",
+            "  route = { page: 'item', id: decPlain, params: new URLSearchParams(`drive=${drive}`) };",
+            "  const plainOk = await act(`answer:${decPlain}`, 'Yes',",
+            "    { receiptId: decPlain, label: 'Yes', answer: true });",
+            "  const plainImmediate = {",
+            "    plainOk,",
+            "    saved: Boolean(receipts.get(decPlain)?.saved),",
+            "    confirming: Boolean(receipts.get(decPlain)?.confirming),",
+            "    receipt: actionReceipt(decPlain),",
+            "    plainFetched: itemUrls.includes(`/api/item/${encodeURIComponent(decPlain)}`),",
+            "  };",
+            "  esMsg({ data: JSON.stringify({ view: deltaPlain, assets: 'v2' }) });",
+            "  const plainSettled = {",
+            "    receiptLeft: receipts.has(decPlain),",
+            "    unresolved: hasUnresolved(),",
+            "    reloads,",
+            "    supersededPlain: supersededAnswers.has(decPlain),",
+            "    ordinaryHtml: choices(plainItem),",
+            "  };",
+            "  console.log(JSON.stringify({ afterFail, afterStream, afterStale, plainImmediate, plainSettled }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, stderr.decode()
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(stdout.decode())
+    fail, stream_ok, stale, plain_now, plain_done = (
+        got["afterFail"],
+        got["afterStream"],
+        got["afterStale"],
+        got["plainImmediate"],
+        got["plainSettled"],
+    )
+    assert fail["ok1"] is True and fail["dupOk"] is False and fail["actReplyKeys"] == ["seq"]
+    assert fail["posts"] == [f"answer:{dec_race}"] and fail["confirming"] is True
+    assert fail["slotKept"] is True and fail["poisoned"] is False
+    assert fail["reloadWhilePending"] is False and fail["reloads"] == 0
+    assert "Pending confirmation" in fail["receipt"] and "Saved" not in fail["receipt"]
+    assert "Pending confirmation" in fail["footer"] and "Saved" not in fail["footer"]
+    assert "Saved" not in fail["html"] and " chosen" not in fail["html"]
+
+    assert stream_ok["receiptLeft"] is False and stream_ok["unresolved"] is False
+    assert stream_ok["reloadAfterRecover"] is True and stream_ok["reloads"] == 1
+    assert stream_ok["recorded"] == "04:00 UTC rolling snapshot" and stream_ok["posts"] == [f"answer:{dec_race}"]
+    assert "Saved" not in stream_ok["receipt"] and "Pending confirmation" not in stream_ok["receipt"]
+    assert "Saved" not in stream_ok["footer"] and "Pending confirmation" not in stream_ok["footer"]
+    assert "04:00 UTC rolling snapshot" in stream_ok["previewHtml"] and "superseded-note" in stream_ok["previewHtml"]
+    assert "superseded-note" not in stream_ok["ordinaryHtml"]
+
+    assert stale["recorded"] == "04:00 UTC rolling snapshot"
+    assert stale["cached"] != "02:00 UTC maintenance window"
+    assert stale["superseded"] == {
+        "attempted": "02:00 UTC maintenance window",
+        "recorded": "04:00 UTC rolling snapshot",
+    }
+
+    assert plain_now["plainOk"] is True and plain_now["saved"] is True and plain_now["confirming"] is False
+    assert "Saved" in plain_now["receipt"] and plain_now["plainFetched"] is False
+    assert plain_done["receiptLeft"] is False and plain_done["unresolved"] is False and plain_done["reloads"] == 2
+    assert plain_done["supersededPlain"] is False and "superseded-note" not in plain_done["ordinaryHtml"]
+    assert daemon.state[dec_race].answer == "04:00 UTC rolling snapshot" and daemon.state[dec_plain].answer == "Yes"
+

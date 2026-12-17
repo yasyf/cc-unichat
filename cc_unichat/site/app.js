@@ -87,6 +87,8 @@ const receipts = new Map();
 const reviewed = new Set();
 const scrolls = new Map();
 const fetchedItems = new Map();
+let fetchGen = 0;
+const itemGen = new Map();
 const fetchedOf = (id, kind) => { const got = fetchedItems.get(id); return got && got.kind === kind ? got : null; };
 const askOf = (id) => view?.asks?.[id] ?? fetchedOf(id, 'ask');
 const taskOf = (id) => { const t = view?.tasks?.[id], f = fetchedOf(id, 'task'); return t && f ? { ...f, ...t } : (t ?? f); };
@@ -214,12 +216,16 @@ const reconcileReceipt = (id, d) => {
   if (!receipt || receipt.pending || receipt.error || !d) return false;
   const transitioned = receipt.undo ? Boolean(d.open) : !d.open;
   if (!transitioned || (d === receipt.stale && !receipt.undone) || receipt.before === decisionState(d)) return false;
-  if (!receipt.undo && d.answer && receipt.label && d.answer !== receipt.label) {
-    supersededAnswers.set(id, { attempted: receipt.label, recorded: d.answer });
-  } else if (receipt.undo || d.answer === receipt.label) {
+  if (receipt.confirm) {
+    if (!receipt.undo && d.answer && receipt.label && d.answer !== receipt.label) {
+      supersededAnswers.set(id, { attempted: receipt.label, recorded: d.answer });
+    } else if (d.answer === receipt.label) {
+      supersededAnswers.delete(id);
+    }
+    if (typeof lastAnswer !== 'undefined' && lastAnswer?.id === id && d.answer) lastAnswer = { id, label: d.answer };
+  } else if (receipt.undo) {
     supersededAnswers.delete(id);
   }
-  if (typeof lastAnswer !== 'undefined' && lastAnswer?.id === id && d.answer) lastAnswer = { id, label: d.answer };
   receipts.delete(id);
   return true;
 };
@@ -231,7 +237,7 @@ const isEditing = () => {
   while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
   return Boolean(el?.matches?.('input, textarea, [contenteditable="true"]') || el?.isContentEditable);
 };
-const hasUnresolved = () => [...receipts.values()].some((r) => r.pending || r.confirming || r.uncertain || (r.decision && !r.error));
+const hasUnresolved = () => [...receipts.values()].some((r) => r.pending || r.uncertain || (r.decision && !r.error));
 function maybeReload() {
   if (!reloadPending || reloading || hasUnresolved() || isEditing()) return false;
   reloading = true;
@@ -1449,24 +1455,39 @@ async function ccLoadSteps(runId, after) {
 
 async function fetchItem(id, force = false) {
   if (!force && fetchedItems.has(id)) return;
-  if (!fetchedItems.get(id)) fetchedItems.set(id, null);
+  const gen = ++fetchGen;
+  itemGen.set(id, gen);
+  const had = fetchedItems.get(id);
+  if (!had) fetchedItems.set(id, null);
   let reconciled = false;
+  const keepOrFail = () => {
+    if (had) fetchedItems.set(id, had);
+    else if (id in (view?.decisions ?? {})) fetchedItems.delete(id);
+    else fetchedItems.set(id, false);
+  };
   try {
     const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
       headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content },
     });
+    if (itemGen.get(id) !== gen) return;
     if (!res.ok) {
-      fetchedItems.set(id, false);
+      keepOrFail();
     } else {
       const row = await res.json();
+      if (itemGen.get(id) !== gen || (row.id && row.id !== id && itemGen.get(row.id) > gen)) return;
       if (row.kind === 'run' || row.kind === 'ask' || row.kind === 'task') humanizeRow(row);
       else if (row.kind === 'page') humanizePageRows(row);
       fetchedItems.set(id, row);
       if (row.id && row.id !== id) fetchedItems.set(row.id, row);
       if (row.kind === 'decision') {
-        reconciled = reconcileReceipt(row.id ?? id, row) || (Boolean(row.id && row.id !== id) && reconcileReceipt(id, row));
         const key = row.id ?? id;
-        if (reconciled && view?.decisions && key in view.decisions) view.decisions[key] = row;
+        const previewSync = Boolean(
+          receipts.get(key)?.confirm
+          || receipts.get(id)?.confirm
+          || ((receipts.get(key)?.undo || receipts.get(id)?.undo) && (appletPreviewFor(key)?.url || appletPreviewFor(id)?.url)),
+        );
+        reconciled = reconcileReceipt(key, row) || (Boolean(row.id && row.id !== id) && reconcileReceipt(id, row));
+        if (reconciled && previewSync && view?.decisions && key in view.decisions) view.decisions[key] = row;
       }
       if (row.kind === 'ask' && route.page === 'item' && (route.id === id || route.id === row.id)) {
         for (const tid of row.tasks ?? []) if (!taskOf(tid)) fetchItem(tid);
@@ -1474,7 +1495,8 @@ async function fetchItem(id, force = false) {
       if ((row.kind === 'task' || row.kind === 'change') && row.ask && !askOf(row.ask)) fetchItem(row.ask);
     }
   } catch {
-    fetchedItems.set(id, false);
+    if (itemGen.get(id) !== gen) return;
+    keepOrFail();
   }
   if (!view) return;
   const pid = openPageId();
@@ -1993,22 +2015,18 @@ function choices(item) {
   const reopened = Boolean(receipt?.undone);
   const pending = Boolean(receipt && !receipt.error && !reopened);
   const closed = !reopened && decision && !decision.open;
-  const superseded = closed ? supersededAnswers.get(item.id) : null;
   const undoButton = canUndo(decision) ? ` <button class="text-button" data-undo="${esc(item.id)}"${pending ? ' disabled' : ''}>Undo <kbd>u</kbd></button>` : '';
   const outcome = closed && decision.answer
     ? `<p class="answered">${esc(answeredText(decision.answer, decision.answered_at ?? decision.closed_at, true))}${undoButton}</p>`
     : closed && decision.closed
       ? `<p class="answered">${esc(decision.closed)}</p>`
       : '';
-  const supersededNote = superseded && decision.answer === superseded.recorded
-    ? `<p class="superseded-note" role="status">Recorded choice is <strong>${esc(superseded.recorded)}</strong> (answered earlier; your tap “${esc(superseded.attempted)}” did not overwrite it).</p>`
-    : '';
   return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices">${options.map((label, i) => {
     const detail = block?.options.find((o) => o.label === label);
     const recommended = label === block?.recommended;
     const chosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);
     return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
-  }).join('')}</div>${actionReceipt(item.id)}${outcome}${supersededNote}</section>`;
+  }).join('')}</div>${actionReceipt(item.id)}${outcome}</section>`;
 }
 
 function exitPreviewHref() {
@@ -3667,6 +3685,10 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
   const prior = receipts.get(id);
   if (prior?.pending || (prior?.decision && !prior.error && !prior.undone && !(isUndo && prior.saved)) || (answer && !prior?.undone && decisionOf(id)?.open === false)) return false;
   const decision = Boolean(answer || isUndo);
+  if (decision) {
+    itemGen.set(id, ++fetchGen);
+    if (fetchedItems.get(id) === null) fetchedItems.delete(id);
+  }
   const existingSlot = answer ? answeredSlots.get(id) : null;
   const queued = answer ? (view?.queue?.find((q) => q.id === id) ?? existingSlot?.item ?? null) : null;
   const slotIndex = existingSlot ? existingSlot.index : (queued ? queueSlots().findIndex((q) => q.id === id) : -1);
@@ -3677,6 +3699,7 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
     pending: true,
     decision,
     undo: isUndo,
+    ...(confirm ? { confirm: true } : {}),
     before: staleOpen ? decisionState({ open: false, answer: prior.label }) : decisionState(current),
     ...(staleOpen ? { stale: current } : {}),
   };
@@ -3706,27 +3729,8 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
     }
     receipt.pending = false;
     if (answer) {
-      if (confirm) {
-        const payload = await response.json?.().catch(() => null);
-        const replyDecision = payload?.decision && typeof payload.decision === 'object' ? payload.decision : null;
-        const proved = replyDecision?.answer ?? (typeof payload?.answer === 'string' && payload.answer ? payload.answer : null);
-        if (proved === label) {
-          receipt.saved = true;
-          supersededAnswers.delete(id);
-          if (replyDecision && view?.decisions && id in view.decisions) view.decisions[id] = replyDecision;
-        } else if (proved) {
-          supersededAnswers.set(id, { attempted: label, recorded: proved });
-          if (replyDecision) {
-            fetchedItems.set(id, { kind: 'decision', ...replyDecision });
-            if (view?.decisions && id in view.decisions) view.decisions[id] = replyDecision;
-          }
-          receipt.confirming = !replyDecision;
-        } else {
-          receipt.confirming = true;
-        }
-      } else {
-        receipt.saved = true;
-      }
+      if (confirm) receipt.confirming = true;
+      else receipt.saved = true;
     }
     if (isUndo) {
       receipt.undone = true;
@@ -3734,7 +3738,9 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
       lastAnswer = null;
     }
     if (decision) reconcileReceipt(id, decisionOf(id));
-    if ((answer && confirm && receipts.get(id)?.confirming) || (isUndo && appletPreviewFor(id)?.url)) fetchItem(id, true);
+    if (((answer && confirm && receipts.get(id)?.confirming) || (isUndo && receipts.has(id) && appletPreviewFor(id)?.url)) && (id in (view?.decisions ?? {}))) {
+      fetchItem(id, true);
+    }
     refresh();
     render();
     maybeReload();
@@ -4286,6 +4292,14 @@ function connectStream(drive, about = routeAbout()) {
       if (historyRange.to == null || latest > historyRange.to) historyRange = { ...historyRange, to: latest };
     }
     headingNameSet = null;
+    for (const [id, d] of Object.entries(message.view?.decisions ?? {})) {
+      if (d === null) continue;
+      const r = receipts.get(id);
+      if (!r || decisionState(d) !== r.before) {
+        itemGen.set(id, ++fetchGen);
+        if (fetchedItems.get(id) === null || fetchedItems.get(id) === false) fetchedItems.delete(id);
+      }
+    }
     for (const [id, r] of receipts) {
       if (id in view.decisions && view.decisions[id] !== r.stale) reconcileReceipt(id, view.decisions[id]);
       else if (r.decision && !r.pending && !r.error) fetchItem(id, true);
@@ -4293,7 +4307,7 @@ function connectStream(drive, about = routeAbout()) {
     if (maybeReload()) return;
     for (const q of view.queue) {
       const r = receipts.get(q.id);
-      if (!r?.saved && !r?.pending && !r?.uncertain) {
+      if (!r?.saved && !r?.pending && !r?.confirming && !r?.uncertain) {
         answeredSlots.delete(q.id);
         if (fetchedOf(q.id, 'decision')) fetchedItems.delete(q.id);
       }

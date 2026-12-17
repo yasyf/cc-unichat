@@ -3,12 +3,14 @@
 (() => {
   const pageParams = new URLSearchParams(location.search);
   const confirmDelayMs = Math.max(0, Number(pageParams.get('delay') ?? 320));
-  const proveOnAct = pageParams.get('prove') === '1';
+  const failItem = pageParams.get('failItem') === '1';
   const origFetch = window.fetch.bind(window);
   const dataReady = origFetch('./stream.json').then((r) => r.json());
   const streams = new Set();
   const writes = [];
+  const itemFails = [];
   window.__fixtureWrites = writes;
+  window.__fixtureItemFails = itemFails;
 
   let seq = 100;
   let state = null;
@@ -156,9 +158,6 @@
             band: structuredClone(state.band),
           });
         }, confirmDelayMs);
-        if (proveOnAct) {
-          return jsonResponse(200, { seq, answer: finalDec.answer, decision: structuredClone(finalDec) });
-        }
         return jsonResponse(200, { seq });
       }
 
@@ -219,6 +218,10 @@
       await initState();
       const id = decodeURIComponent(url.pathname.slice('/api/item/'.length));
       if (id in state.decisions) {
+        if (failItem) {
+          itemFails.push(id);
+          return jsonResponse(503, { error: 'Temporary item read failure' });
+        }
         if (confirmDelayMs > 0) await new Promise((r) => setTimeout(r, confirmDelayMs));
         return jsonResponse(200, { kind: 'decision', ...structuredClone(state.decisions[id]) });
       }
