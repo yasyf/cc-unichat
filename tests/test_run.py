@@ -7863,3 +7863,38 @@ async def test_owner_prompt_builds_once_off_loop_without_blocking_reads_or_scann
         if server.timer:
             server.timer.cancel()
         server.log.db.close()
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_job_ends_everything_its_command_started_when_it_exits_or_is_stopped(stopped: bool) -> None:
+    command = "sleep 30 & echo $!" + "; wait" * stopped
+    job = subprocess.Popen([sys.executable, "-c", run.JOB_PY, command], stdout=subprocess.PIPE, text=True)
+    child = int(json.loads((job.stdout or io.StringIO()).readline())["text"])
+    if stopped:
+        job.terminate()
+    job.communicate(timeout=5)
+    deadline = time.monotonic() + 2
+    while run.living(child) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not run.living(child)
+
+
+def test_a_job_stopped_while_it_launches_ends_its_quiet_command(tmp_path: Path) -> None:
+    pid = tmp_path / "pid"
+    stop_inside_popen = (
+        "import os, signal, subprocess, time\n"
+        "popen = subprocess.Popen\n"
+        "def launch(*a, **k):\n"
+        "    child = popen(*a, **k)\n"
+        f"    while not os.path.exists({str(pid)!r}) or not os.path.getsize({str(pid)!r}): time.sleep(0.01)\n"
+        "    signal.raise_signal(signal.SIGTERM)\n"
+        "    return child\n"
+        "subprocess.Popen = launch\n"
+    )
+    command = f"sleep 30 & echo $! > {pid}; wait"
+    subprocess.run([sys.executable, "-c", stop_inside_popen + run.JOB_PY, command], capture_output=True, timeout=5)
+    child = int(pid.read_text())
+    deadline = time.monotonic() + 2
+    while run.living(child) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not run.living(child)
