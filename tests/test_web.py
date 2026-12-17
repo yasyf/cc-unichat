@@ -11320,6 +11320,106 @@ async def test_drive_shell_keeps_focused_decision_when_slack_answers_first(
 
 
 @pytest.mark.anyio
+async def test_classic_queue_keeps_withdrawn_focused_decision_against_key_and_tap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = [1_700_000_100.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Work item", "needs": {"node": "work"}})
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Compact cold index?"}})
+    a = f"dec-{daemon.state.seq}"
+    now[0] += 1.0
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Rotate backup digest?"}})
+    b = f"dec-{daemon.state.seq}"
+
+    channel, writes = web.Web(daemon), []
+    orig_act = channel.act
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        writes.append(body["action"])
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    card = "document.querySelector('.queue-layout [data-key^=\"card-\"]')?.dataset.key ?? null"
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+        metrics = {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": True}, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+        await devtools.evaluate("window.__ccuReady()", session)
+
+        async def press(key: str, code: str, vk: int) -> None:
+            for kind in ("keyDown", "keyUp"):
+                at = {"type": kind, "key": key, "code": code, "text": key, "windowsVirtualKeyCode": vk}
+                await devtools.call("Input.dispatchKeyEvent", at, session)
+            await asyncio.sleep(0.2)
+
+        x, y = await devtools.evaluate(
+            f"""(() => {{
+              const r = document.querySelector('[data-answer="{a}"][data-value="Yes"]').getBoundingClientRect();
+              return [r.x + r.width / 2, r.y + r.height / 2];
+            }})()""",
+            session,
+        )
+        daemon.submit(
+            "say", d1, {"doc": {"title": "Not needed", "blocks": [{"kind": "text", "text": "x"}]}, "withdraws": a}
+        )
+        channel.flush()
+        await _cdp_poll(
+            devtools, session, f"Boolean(document.querySelector('[data-key=\"card-{a}\"] .answered'))", "closed"
+        )
+        await press("1", "Digit1", 49)
+        for kind, points in (("touchStart", [{"x": x, "y": y}]), ("touchEnd", [])):
+            await devtools.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}, session)
+        await asyncio.sleep(0.2)
+        after = {"card": await devtools.evaluate(card, session), "writes": list(writes), "b": daemon.state[b].open}
+        await press("j", "KeyJ", 74)
+        await _cdp_poll(devtools, session, f"{card} === 'card-{b}'", "next")
+        await press("1", "Digit1", 49)
+        await _cdp_poll(
+            devtools,
+            session,
+            f"Boolean(document.querySelector('[data-key=\"receipt-{b}\"]')?.textContent.includes('Saved'))",
+            "saved",
+        )
+        return json.dumps(after), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive)
+        probe, _ = await picture.capture(f"{base}#/queue?drive={d1}", tmp_path / "withdrawn", size=(390, 844))
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert json.loads(probe) == {"card": f"card-{a}", "writes": [], "b": True}
+    assert writes == [f"key:{b}"]
+    assert daemon.state[b].answer == "Yes" and daemon.state[a].answer is None
+
+
+@pytest.mark.anyio
 async def test_classic_ignores_applet_param_and_delayed_answered_get_after_streamed_undo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

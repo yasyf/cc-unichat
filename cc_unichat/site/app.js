@@ -4063,6 +4063,9 @@ function connectStream(drive, about = routeAbout()) {
       rememberDrive(next.drive);
     }
     switching = false;
+    const shown = isQueuePage() && view?.drive === next.drive ? view.queue.find((q) => q.id === focusId) : null;
+    const gone = shown && !next.queue.some((q) => q.id === shown.id) && next.decisions[shown.id];
+    if (gone && !gone.open && !gone.answer && !answeredSlots.has(shown.id)) answeredSlots.set(shown.id, { item: shown, index: focusIndex, drive: next.drive });
     view = next;
     if (view.drives) knownDrives = view.drives;
     if (view.nav) knownNav = view.nav;
