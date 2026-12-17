@@ -9883,6 +9883,63 @@ def test_directly_linked_finished_drive_shows_manual_title() -> None:
         assert f">{expected}</h1>" in got[key]["head"] and got[key]["title"] == expected
 
 
+async def _cdp_poll(devtools: picture.DevTools, session: str, expr: str, label: str, timeout: float = 8.0) -> Any:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            if val := await devtools.evaluate(expr, session):
+                return val
+        except picture.PictureError:
+            pass
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"timeout:{label}")
+
+
+async def _cdp_hit(
+    devtools: picture.DevTools, session: str, finder: str, label: str, timeout: float = 8.0
+) -> tuple[float, float]:
+    expr = f"""(async () => {{
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const deepAt = (x, y) => {{
+        let hit = document.elementFromPoint(x, y);
+        while (hit?.shadowRoot) {{
+          const inner = hit.shadowRoot.elementFromPoint(x, y);
+          if (!inner || inner === hit) break;
+          hit = inner;
+        }}
+        return hit;
+      }};
+      const el = ({finder});
+      if (!el) return null;
+      const r0 = el.getBoundingClientRect();
+      if (r0.width <= 0 || r0.height <= 0) return null;
+      const out = r0.top < 0 || r0.bottom > window.innerHeight || r0.left < 0 || r0.right > window.innerWidth;
+      if (out || (!el.closest('.ds-header, .ds-pick-bar') && (r0.top < 72 || r0.bottom > window.innerHeight - 72))) {{
+        el.scrollIntoView({{ block: 'center', inline: 'center' }});
+        await raf2();
+      }}
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      const hit = deepAt(x, y);
+      if (!hit || !el.contains(hit)) return null;
+      return [x, y];
+    }})()"""
+    x, y = await _cdp_poll(devtools, session, expr, f"hit:{label}", timeout)
+    return float(x), float(y)
+
+
+async def _cdp_touch(devtools: picture.DevTools, session: str, x: float, y: float) -> None:
+    for kind, points in (("touchStart", [{"x": x, "y": y}]), ("touchEnd", [])):
+        await devtools.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}, session)
+
+
+async def _cdp_click(devtools: picture.DevTools, session: str, x: float, y: float) -> None:
+    for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+        at = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+        await devtools.call("Input.dispatchMouseEvent", at, session)
+
+
 @pytest.mark.anyio
 async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_reconciles_slack_race(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -9943,7 +10000,7 @@ async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_r
     dec2 = f"dec-{daemon.state.seq}"
 
     channel, release_d2 = web.Web(daemon), asyncio.Event()
-    orig_stream, orig_served = channel.stream, web.served
+    orig_stream = channel.stream
 
     async def delayed_stream(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
@@ -9952,17 +10009,7 @@ async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_r
             await release_d2.wait()
         await orig_stream(reader, writer, after, query)
 
-    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
-        if path == "/test/release-d2":
-            release_d2.set()
-            return 200, picture.response(200, b"ok", "text/plain")
-        if path == "/test/slack-win":
-            daemon.submit("decision.answered", dec_race, {"answer": "Keep single", "source": "slack"})
-            return 200, picture.response(200, b"ok", "text/plain")
-        return orig_served(path, token, accept)
-
     monkeypatch.setattr(channel, "stream", delayed_stream)
-    monkeypatch.setattr(web, "served", wrapped_served)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
 
@@ -9975,103 +10022,169 @@ async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_r
       });
     })()"""
 
-    wait_shell = f"""(async () => {{
-      const d1 = {json.dumps(d1)}, d2 = {json.dumps(d2)}, dec11 = {json.dumps(dec11)}, decRace = {json.dumps(dec_race)};
-      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const waitFor = (pred) => new Promise((r, rej) => {{
-        const end = performance.now() + 4000;
-        const tick = () => (
-          pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick)
-        );
-        tick();
-      }});
-      await window.__ccuReady();
-      await raf2();
-      const bodyText = document.body.innerText;
-      const swRect = document.querySelector('.ds-switcher .drive-trigger').getBoundingClientRect();
-      const initial = {{
-        overflow: document.documentElement.scrollWidth > window.innerWidth,
-        switcherVisible: swRect.width > 0 && swRect.height >= 44,
-        navCount: document.querySelectorAll('.ds-nav-list a').length,
-        leaks: ['Hidden task', 'holds up', d1, dec11, decRace].filter((s) => bodyText.includes(s)),
-        kbds: [...document.querySelectorAll('.ds-card kbd')].map((k) => k.textContent.trim()),
-      }};
-      // 11-option digit guard: type 1,0 and 1,1 -> no answer or saved state
-      for (const k of ['1', '0', '1', '1']) {{
-        document.body.dispatchEvent(new KeyboardEvent('keydown', {{ key: k, bubbles: true, cancelable: true }}));
-      }}
-      await new Promise((r) => setTimeout(r, 40));
-      const afterDigits = document.querySelector(`[data-key="receipt-${{dec11}}"]`)?.textContent?.trim() ?? '';
-      // Deliberately pick 10th option ("Choice 10")
-      document.querySelector(`[data-toggle-all="${{dec11}}"]`).click();
-      await raf2();
-      document.querySelector(`[data-inspect-opt="${{dec11}}"][data-opt-label="Choice 10"]`).click();
-      await raf2();
-      document.querySelector(`[data-answer="${{dec11}}"][data-value="Choice 10"]`).click();
-      const recText = (id) => document.querySelector(`[data-key="receipt-${{id}}"]`)?.textContent?.trim() ?? '';
-      await waitFor(() => recText(dec11).includes('Saved'));
-      const afterPick10 = recText(dec11);
+    async def drive_shell(devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        metrics = {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": True}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 1}, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
 
-      // Slack-race: Slack answers Keep single before web taps Allow overlap
-      document.querySelector(`.ds-nav-list a[href*="${{decRace}}"]`).click();
-      await waitFor(() => Boolean(document.querySelector(`[data-inspect-opt="${{decRace}}"]`)));
-      document.querySelector(`[data-inspect-opt="${{decRace}}"][data-opt-label="Allow overlap"]`).click();
-      await raf2();
-      await fetch('/test/slack-win');
-      document.querySelector(`[data-answer="${{decRace}}"][data-value="Allow overlap"]`).click();
-      await waitFor(() => recText(decRace).includes('Already answered'));
-      const afterRace = {{
-        receipt: recText(decRace),
-        recorded: [...document.querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
-      }};
+        async def tap(sel: str, label: str) -> None:
+            x, y = await _cdp_hit(devtools, session, f"document.querySelector({json.dumps(sel)})", label)
+            await _cdp_touch(devtools, session, x, y)
 
-      // Delayed drive switch to d2 -> immediate named loading in the click task, zero stale rows/buttons
-      document.querySelector('.ds-switcher .drive-trigger').click();
-      await raf2();
-      const metricsBeforeD2 = window.__ccuShellMetrics.length;
-      document.querySelector(`.drive-link[data-drive="${{d2}}"]`).click();
-      const duringSwitch = {{
-        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
-        mainText: document.querySelector('#main')?.innerText?.trim(),
-        hasOldDecision: document.body.innerText.includes('Allow overlap'),
-        answerBtns: document.querySelectorAll('[data-answer]').length,
-      }};
-      await raf2();
-      duringSwitch.metricsDelta = window.__ccuShellMetrics.length - metricsBeforeD2;
-      await fetch('/test/release-d2');
-      await waitFor(() => document.body.innerText.includes('Retry invoices?'));
-      const afterD2 = {{
-        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
-        question: document.querySelector('.ds-question')?.textContent?.trim(),
-      }};
-      // Cached switch back to d1 -> updates in the click task before hashchange
-      document.querySelector('.ds-switcher .drive-trigger').click();
-      await raf2();
-      const metricsBeforeBack = window.__ccuShellMetrics.length;
-      document.querySelector(`.drive-link[data-drive="${{d1}}"]`).click();
-      const backSync = {{
-        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
-        hasOldDecision: document.body.innerText.includes('Retry invoices?'),
-      }};
-      await raf2();
-      const backCached = {{
-        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
-        sync: backSync,
-        metricsDelta: window.__ccuShellMetrics.length - metricsBeforeBack,
-        lastMetric: window.__ccuShellMetrics.at(-1),
-      }};
-      document.documentElement.dataset.probe = JSON.stringify({{
-        initial, afterDigits, afterPick10, afterRace, duringSwitch, afterD2, backCached,
-      }});
-    }})()"""
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        await devtools.evaluate(
+            f"(async () => {{ await window.__ccuReady(); await {raf2};"
+            " window.__trustedClicks = 0;"
+            " window.addEventListener('click', (e) => { if (e.isTrusted) window.__trustedClicks += 1; }, true); })()",
+            session,
+        )
+        initial = await devtools.evaluate(
+            f"""(() => {{
+              const bodyText = document.body.innerText;
+              const swRect = document.querySelector('.ds-switcher .drive-trigger').getBoundingClientRect();
+              return {{
+                overflow: document.documentElement.scrollWidth > window.innerWidth,
+                switcherVisible: swRect.width > 0 && swRect.height >= 44,
+                navCount: document.querySelectorAll('.ds-nav-list a').length,
+                leaks: ['Hidden task', 'holds up', {json.dumps(d1)}, {json.dumps(dec11)}, {json.dumps(dec_race)}].filter((s) => bodyText.includes(s)),
+                kbds: [...document.querySelectorAll('.ds-card kbd')].map((k) => k.textContent.trim()),
+              }};
+            }})()""",
+            session,
+        )
+        for digit in ("1", "0", "1", "1"):
+            vk = ord(digit)
+            for kind in ("keyDown", "keyUp"):
+                key = {"type": kind, "key": digit, "code": f"Digit{digit}", "text": digit, "windowsVirtualKeyCode": vk}
+                await devtools.call("Input.dispatchKeyEvent", key, session)
+        await asyncio.sleep(0.05)
+        after_digits = await devtools.evaluate(
+            f'document.querySelector(\'[data-key="receipt-{dec11}"]\')?.textContent?.trim() ?? ""',
+            session,
+        )
+
+        await tap(f'[data-toggle-all="{dec11}"]', "toggle-all")
+        await tap(f'[data-inspect-opt="{dec11}"][data-opt-label="Choice 10"]', "inspect-10")
+        await tap(f'[data-answer="{dec11}"][data-value="Choice 10"]', "pick-10")
+        after_pick10 = await _cdp_poll(
+            devtools,
+            session,
+            f'((t) => t.includes("Saved") ? t : "")(document.querySelector(\'[data-key="receipt-{dec11}"]\')?.textContent?.trim() ?? "")',
+            "saved-10",
+        )
+
+        await tap(f'.ds-nav-list a[href*="{dec_race}"]', "nav-race")
+        await tap(f'[data-inspect-opt="{dec_race}"][data-opt-label="Allow overlap"]', "inspect-overlap")
+        rx, ry = await _cdp_hit(
+            devtools,
+            session,
+            f'document.querySelector(\'[data-answer="{dec_race}"][data-value="Allow overlap"]\')',
+            "pick-overlap",
+        )
+        daemon.submit("decision.answered", dec_race, {"answer": "Keep single", "source": "slack"})
+        await _cdp_touch(devtools, session, rx, ry)
+        after_race = await _cdp_poll(
+            devtools,
+            session,
+            f"""(() => {{
+              const receipt = document.querySelector('[data-key="receipt-{dec_race}"]')?.textContent?.trim() ?? '';
+              if (!receipt.includes('Already answered')) return null;
+              return {{
+                receipt,
+                recorded: [...document.querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+              }};
+            }})()""",
+            "race-receipt",
+        )
+
+        await tap(".ds-switcher .drive-trigger", "open-switcher-d2")
+        await devtools.evaluate(
+            """(() => {
+              window.__metricsBeforeD2 = window.__ccuShellMetrics.length;
+              window.__duringSwitch = null;
+              window.addEventListener('click', (e) => {
+                if (!e.isTrusted) return;
+                window.__duringSwitch = {
+                  trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+                  mainText: document.querySelector('#main')?.innerText?.trim(),
+                  hasOldDecision: document.body.innerText.includes('Allow overlap'),
+                  answerBtns: document.querySelectorAll('[data-answer]').length,
+                };
+              }, { once: true });
+            })()""",
+            session,
+        )
+        await tap(f'.ds-switcher[open] .drive-link[data-drive="{d2}"]', "switch-d2")
+        during_switch = await _cdp_poll(devtools, session, "window.__duringSwitch", "during-switch")
+        during_switch["metricsDelta"] = await devtools.evaluate(
+            f"(async () => {{ await {raf2}; return window.__ccuShellMetrics.length - window.__metricsBeforeD2; }})()",
+            session,
+        )
+        release_d2.set()
+        after_d2 = await _cdp_poll(
+            devtools,
+            session,
+            """(() => document.body.innerText.includes('Retry invoices?') ? ({
+              trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+              question: document.querySelector('.ds-question')?.textContent?.trim(),
+            }) : null)()""",
+            "after-d2",
+        )
+
+        await tap(".ds-switcher .drive-trigger", "open-switcher-d1")
+        await devtools.evaluate(
+            """(() => {
+              window.__metricsBeforeBack = window.__ccuShellMetrics.length;
+              window.__backSync = null;
+              window.addEventListener('click', (e) => {
+                if (!e.isTrusted) return;
+                window.__backSync = {
+                  trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+                  hasOldDecision: document.body.innerText.includes('Retry invoices?'),
+                };
+              }, { once: true });
+            })()""",
+            session,
+        )
+        await tap(f'.ds-switcher[open] .drive-link[data-drive="{d1}"]', "switch-d1")
+        await _cdp_poll(devtools, session, "window.__backSync", "back-sync")
+        back_cached = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              return {{
+                trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+                sync: window.__backSync,
+                metricsDelta: window.__ccuShellMetrics.length - window.__metricsBeforeBack,
+                lastMetric: window.__ccuShellMetrics.at(-1),
+              }};
+            }})()""",
+            session,
+        )
+        trusted_clicks = await devtools.evaluate("window.__trustedClicks", session)
+        return json.dumps(
+            {
+                "initial": initial,
+                "afterDigits": after_digits,
+                "afterPick10": after_pick10,
+                "afterRace": after_race,
+                "duringSwitch": during_switch,
+                "afterD2": after_d2,
+                "backCached": back_cached,
+                "trustedClicks": trusted_clicks,
+            }
+        ), b""
 
     try:
         dom_def, _ = await picture.capture(
             f"{base}#/queue?drive={d1}", tmp_path / "def", size=(390, 844), wait=wait_default
         )
-        dom_sh, _ = await picture.capture(
-            f"{base}?shell=drive#/queue?drive={d1}", tmp_path / "sh", size=(390, 844), wait=wait_shell
-        )
+        monkeypatch.setattr(picture, "drive", drive_shell)
+        probe_sh, _ = await picture.capture(f"{base}?shell=drive#/queue?drive={d1}", tmp_path / "sh", size=(390, 844))
     finally:
         release_d2.set()
         server.close()
@@ -10085,7 +10198,8 @@ async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_r
     def_got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom_def)[1]))
     assert def_got == {"shell": None, "hasLegacyNav": True, "hasDriveShell": False}
 
-    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom_sh)[1]))
+    got = json.loads(probe_sh)
+    assert got["trustedClicks"] == 10
     assert got["initial"] == {
         "overflow": False,
         "switcherVisible": True,
@@ -14216,101 +14330,160 @@ async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_clas
     )
 
     channel = web.Web(daemon)
-    orig_served, orig_act = web.served, channel.act
-    act_posts: list[str] = []
-    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+    orig_act = channel.act
+    act_posts: list[tuple[str, str, str | None]] = []
 
-    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
-        return (200, picture.response(200, probe_html, "text/html")) if path == "/probe.html" else orig_served(path, token, accept)
-
-    async def wrapped_act(body: dict[str, str], allowed: bool) -> tuple[int, bytes]:
-        act_posts.append(body["action"])
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append((body["action"], str(body.get("value", "")), body.get("head")))
         return await orig_act(body, allowed)
 
-    monkeypatch.setattr(web, "served", wrapped_served)
     monkeypatch.setattr(channel, "act", wrapped_act)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
 
-    wait_js = f"""(async () => {{
-      const dA = {json.dumps(d_a)}, decA = {json.dumps(dec_a)}, appId = {json.dumps(app_id)}, h3 = {json.dumps(h3)};
-      const prOpen = {json.dumps(pr_open)}, prMerged = {json.dumps(pr_merged)}, prApproved = {json.dumps(pr_approved)};
-      const frame = document.getElementById('app');
-      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
-      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
-        const end = performance.now() + ms;
-        const tick = async () => {{
-          let ok = false;
-          try {{ ok = Boolean(await pred()); }} catch {{}}
-          if (ok) r();
-          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
-          else requestAnimationFrame(tick);
-        }};
-        tick();
-      }});
-      const findCcLink = (route) => doc()?.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="${{route}}"]`);
-      const waitClassicPr = async (prId, title, label, expectReview = false) => {{
-        await waitFor(() => {{
-          const p = doc()?.querySelector(`article.item-page.pr-item-page[data-key="item-${{prId}}"] cc-page.pr-card-page`);
-          const reviewed = !expectReview || (doc()?.querySelector(`[data-key="receipt-review:${{prId}}"]`)?.textContent ?? '').includes('✓ Sent');
-          return win().location.search === '' && Boolean(p?.shadowRoot?.textContent?.includes(title)) && reviewed;
-        }}, label);
-        const p = doc().querySelector(`article.item-page.pr-item-page[data-key="item-${{prId}}"] cc-page.pr-card-page`);
-        const root = p.shadowRoot;
-        return {{
-          search: win().location.search,
-          hashPath: decodeURIComponent(win().location.hash.split('?')[0]),
-          hasTitle: (root?.textContent ?? '').includes(title),
-          blockOptions: p?.doc?.blocks?.[0]?.options ?? null,
-          hasPick: Boolean(doc().querySelector('.ds-pick-btn, [data-answer]')),
-          pickButtons: [...(root?.querySelectorAll('button') ?? [])].map((b) => b.textContent.trim()).filter((t) => /^(?:Merge|Hold)$/i.test(t)),
-        }};
-      }};
-      const openDecisionLinks = async (tag) => {{
-        frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
-        await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), `init-${{tag}}`);
-        doc().querySelector('.ds-detail-fold > summary').click();
-        await waitFor(() => (
-          Boolean(findCcLink(`#/item/${{encodeURIComponent(prOpen)}}`))
-          && Boolean(findCcLink(`#/item/${{encodeURIComponent(prMerged)}}`))
-          && Boolean(findCcLink(`#/item/${{encodeURIComponent(prApproved)}}`))
-        ), `links-${{tag}}`);
-      }};
+    async def drive_handoff(devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        metrics = {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": False}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
 
-      await openDecisionLinks('open-pr');
-      findCcLink(`#/item/${{encodeURIComponent(prOpen)}}`).click();
-      const openClick = await waitClassicPr(prOpen, 'Add cedar index', 'open-pr-classic', true);
-      win().history.back();
-      await waitFor(() => win().location.search.includes('shell=drive') && (doc().querySelector('.ds-question')?.textContent ?? '').includes('Keep weekly archive?'), 'back-from-open');
-      const afterBack = {{ shell: doc()?.documentElement?.dataset?.shell ?? null }};
+        async def goto(target: str) -> None:
+            if await devtools.evaluate("location.href", session) != "about:blank":
+                blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+                await devtools.loaded(blank["loaderId"])
+            nav = await devtools.call("Page.navigate", {"url": target}, session)
+            await devtools.loaded(nav["loaderId"])
 
-      await openDecisionLinks('merged-pr');
-      findCcLink(`#/item/${{encodeURIComponent(prMerged)}}`).click();
-      const mergedClick = await waitClassicPr(prMerged, 'Prune cedar cache', 'merged-pr-classic');
+        async def click(finder: str, label: str) -> None:
+            x, y = await _cdp_hit(devtools, session, finder, label)
+            await _cdp_click(devtools, session, x, y)
 
-      frame.src = `/?shell=drive&clearCache=1#/item/${{encodeURIComponent(prOpen)}}?drive=${{dA}}`;
-      const openDirect = await waitClassicPr(prOpen, 'Add cedar index', 'open-pr-direct', true);
+        def cc_link(pr_id: str) -> str:
+            route = f"#/item/{quote(pr_id, safe='')}"
+            return (
+                "document.querySelector('#ds-cc-page')?.shadowRoot"
+                f"?.querySelector({json.dumps(f'button.cc-link[data-cc-open=\"{route}\"]')})"
+            )
 
-      frame.src = `/?shell=drive&clearCache=1#/item/${{encodeURIComponent(prMerged)}}?drive=${{dA}}`;
-      const mergedDirect = await waitClassicPr(prMerged, 'Prune cedar cache', 'merged-pr-direct');
+        async def wait_classic_pr(pr_id: str, title: str, label: str, expect_review: bool = False) -> dict[str, Any]:
+            return await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const p = document.querySelector('article.item-page.pr-item-page[data-key="item-{pr_id}"] cc-page.pr-card-page');
+                  const root = p?.shadowRoot;
+                  const reviewed = {json.dumps(not expect_review)}
+                    || (document.querySelector('[data-key="receipt-review:{pr_id}"]')?.textContent ?? '').includes('✓ Sent');
+                  if (location.search !== '' || !root?.textContent?.includes({json.dumps(title)}) || !reviewed) return null;
+                  return {{
+                    search: location.search,
+                    hashPath: decodeURIComponent(location.hash.split('?')[0]),
+                    hasTitle: root.textContent.includes({json.dumps(title)}),
+                    blockOptions: p?.doc?.blocks?.[0]?.options ?? null,
+                    hasPick: Boolean(document.querySelector('.ds-pick-btn, [data-answer]')),
+                    pickButtons: [...root.querySelectorAll('button')].map((b) => b.textContent.trim()).filter((t) => /^(?:Merge|Hold)$/i.test(t)),
+                  }};
+                }})()""",
+                label,
+            )
 
-      await openDecisionLinks('approved-pr');
-      findCcLink(`#/item/${{encodeURIComponent(prApproved)}}`).click();
-      await waitFor(() => win().location.search.includes('shell=drive') && Boolean(doc()?.querySelector(`[data-answer="${{appId}}"][data-value="Merge"][data-head="${{h3}}"]`)), 'approved-click');
-      const approvedClick = {{
-        search: win().location.search,
-        question: doc().querySelector('.ds-question')?.textContent?.trim() ?? '',
-        answer: doc().querySelector('[data-answer]')?.dataset?.answer ?? null,
-        head: doc().querySelector('[data-answer]')?.dataset?.head ?? null,
-      }};
+        async def open_decision_links(tag: str) -> None:
+            await goto(f"{base}?shell=drive&clearCache=1#/queue/{dec_a}?drive={d_a}")
+            await _cdp_poll(
+                devtools,
+                session,
+                "location.search.includes('shell=drive') && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+                f"init-{tag}",
+            )
+            await click("document.querySelector('.ds-detail-fold > summary')", f"fold-{tag}")
+            await _cdp_poll(
+                devtools,
+                session,
+                f"Boolean({cc_link(pr_open)}) && Boolean({cc_link(pr_merged)}) && Boolean({cc_link(pr_approved)})",
+                f"links-{tag}",
+            )
 
-      document.documentElement.dataset.probe = JSON.stringify({{
-        openClick, afterBack, mergedClick, openDirect, mergedDirect, approvedClick,
-      }});
-    }})()"""
+        await open_decision_links("open-pr")
+        await click(cc_link(pr_open), "click-open-pr")
+        open_click = await wait_classic_pr(pr_open, "Add cedar index", "open-pr-classic", True)
+        await devtools.evaluate("history.back(); true", session)
+        after_back = await _cdp_poll(
+            devtools,
+            session,
+            """(() => location.search.includes('shell=drive')
+              && (document.querySelector('.ds-question')?.textContent ?? '').includes('Keep weekly archive?')
+              ? { shell: document.documentElement.dataset.shell ?? null } : null)()""",
+            "back-from-open",
+        )
 
+        await open_decision_links("merged-pr")
+        await click(cc_link(pr_merged), "click-merged-pr")
+        merged_click = await wait_classic_pr(pr_merged, "Prune cedar cache", "merged-pr-classic")
+
+        await goto(f"{base}?shell=drive&clearCache=1#/item/{quote(pr_open, safe='')}?drive={d_a}")
+        open_direct = await wait_classic_pr(pr_open, "Add cedar index", "open-pr-direct", True)
+
+        await goto(f"{base}?shell=drive&clearCache=1#/item/{quote(pr_merged, safe='')}?drive={d_a}")
+        merged_direct = await wait_classic_pr(pr_merged, "Prune cedar cache", "merged-pr-direct")
+
+        await open_decision_links("approved-pr")
+        await click(cc_link(pr_approved), "click-approved-pr")
+        merge_sel = f'[data-answer="{app_id}"][data-value="Merge"][data-head="{h3}"]'
+        approved_click = await _cdp_poll(
+            devtools,
+            session,
+            f"""(() => {{
+              const btn = document.querySelector({json.dumps(merge_sel)});
+              if (!location.search.includes('shell=drive') || !btn) return null;
+              return {{
+                search: location.search,
+                question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+                answer: btn.dataset.answer ?? null,
+                head: btn.dataset.head ?? null,
+              }};
+            }})()""",
+            "approved-click",
+        )
+        await devtools.evaluate(
+            """(() => {
+              window.__mergeTrusted = false;
+              window.addEventListener('click', (e) => {
+                if (e.target?.closest?.('[data-answer]') && e.isTrusted) window.__mergeTrusted = true;
+              }, true);
+            })()""",
+            session,
+        )
+        await click(f"document.querySelector({json.dumps(merge_sel)})", "submit-merge")
+        merged_submit = await _cdp_poll(
+            devtools,
+            session,
+            f"""(() => {{
+              const receipt = document.querySelector('[data-key="receipt-{app_id}"]')?.textContent?.trim() ?? '';
+              return receipt.includes('Saved') ? {{ receipt, trusted: Boolean(window.__mergeTrusted) }} : null;
+            }})()""",
+            "merge-saved",
+        )
+        return json.dumps(
+            {
+                "openClick": open_click,
+                "afterBack": after_back,
+                "mergedClick": merged_click,
+                "openDirect": open_direct,
+                "mergedDirect": merged_direct,
+                "approvedClick": approved_click,
+                "mergedSubmit": merged_submit,
+            }
+        ), b""
+
+    monkeypatch.setattr(picture, "drive", drive_handoff)
     try:
-        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "pr-item-handoff", size=(1280, 720), wait=wait_js)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_a}?drive={d_a}",
+            tmp_path / "pr-item-handoff",
+            size=(1280, 720),
+        )
     finally:
         server.close()
         if channel.timer:
@@ -14320,7 +14493,7 @@ async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_clas
         for task in daemon.running:
             task.cancel()
 
-    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    got = json.loads(probe)
     for key, pr_id in (("openClick", pr_open), ("openDirect", pr_open), ("mergedClick", pr_merged), ("mergedDirect", pr_merged)):
         assert got[key] == {
             "search": "",
@@ -14334,7 +14507,18 @@ async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_clas
     assert "shell=drive" in got["approvedClick"]["search"]
     assert got["approvedClick"]["question"] == "Rotate cedar keys"
     assert got["approvedClick"]["answer"] == app_id and got["approvedClick"]["head"] == h3
-    assert act_posts == [f"review:{pr_open}", f"review:{pr_open}"]
+    assert got["mergedSubmit"]["trusted"] is True
+    assert "✓ Saved · Merge" in got["mergedSubmit"]["receipt"]
+    assert act_posts == [
+        (f"review:{pr_open}", "", None),
+        (f"review:{pr_open}", "", None),
+        (f"answer:{app_id}", "Merge", h3),
+    ]
+    assert daemon.state[app_id].open is False and daemon.state[app_id].answer == "Merge"
+    assert daemon.state[pr_approved].approved == h3
+    assert daemon.state[pr_approved].tap is not None
+    assert (daemon.state[pr_approved].tap["answer"], daemon.state[pr_approved].tap["head"]) == ("Merge", h3)
+    assert daemon.state[dec_a].open is True and daemon.state[dec_a].answer is None
 
 
 @pytest.mark.anyio
