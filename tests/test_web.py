@@ -9341,7 +9341,7 @@ async def test_uncertain_answer_stays_uncertain_when_recovery_fetch_returns_open
     assert settled["decisionOpen"] is False and settled["decisionAnswer"] == "Yes"
     assert "Connection dropped" not in settled["receipt"]
     assert '<p class="answered">' in settled["choices"] and f'data-undo="{dec_1}"' in settled["choices"]
-    assert f'data-undo="{dec_1}"' in settled["footer"]
+    assert settled["footer"] == ""
     settled_btns = re.findall(pattern, settled["choices"])
     assert [(val, "chosen" in cls.split(), " disabled" in attrs) for cls, val, attrs in settled_btns] == [
         ("Yes", True, True),
