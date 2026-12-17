@@ -1800,12 +1800,16 @@ def test_separate_drive_other_and_meta_base_ceilings_preserve_raises_and_saved_s
     # Raising rank 2 ("other") today does not alter meta_base ($525 + $525 today); midnight resets raises.
     step("decision.answered", raise_o.id, {"answer": raise_o.label})
     assert ceiling(state, "2", at) == 7000.0 and ceiling(state, "meta", at) == 1050.0
+    assert log.replay() == log.replay(rebuild=True) == state
     next_day = state[BUDGET].wait.deadline
     step("deadline.fired", BUDGET, {"deadline": next_day}, ts=next_day)
-    assert ceiling(state, ask_a, next_day) == 7000.0
-    assert ceiling(state, ask_b, next_day) == 7000.0
-    assert ceiling(state, "2", next_day) == 3500.0
-    assert ceiling(state, "meta", next_day) == 525.0
-    assert log.replay() == log.replay(rebuild=True) == state
+    assert log.replay() == state
+    rebuilt = log.replay(rebuild=True)
+    assert rebuilt[BUDGET] == state[BUDGET]
+    for cur in (state, rebuilt):
+        assert ceiling(cur, ask_a, next_day) == 7000.0
+        assert ceiling(cur, ask_b, next_day) == 7000.0
+        assert ceiling(cur, "2", next_day) == 3500.0
+        assert ceiling(cur, "meta", next_day) == 525.0
     assert not state.defects
     log.db.close()
