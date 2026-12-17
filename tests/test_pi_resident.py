@@ -1189,11 +1189,7 @@ async def test_resident_and_oneshot_pi_lanes_pass_extensions_and_copy_tool_daemo
         assert r_one.outcome == "ok" and r_one.driver == pi.DRIVER
         assert "oneshot ok" in (r_one.result or "")
 
-        launches = [
-            row
-            for ln in log_file.read_text().splitlines()
-            if (row := json.loads(ln)).get("op") == "launch"
-        ]
+        launches = [row for ln in log_file.read_text().splitlines() if (row := json.loads(ln)).get("op") == "launch"]
         by_mode = {row["mode"]: row for row in launches}
         assert set(by_mode) == {"rpc", "json"}
         for mode in ("rpc", "json"):
@@ -1315,9 +1311,7 @@ async def test_missing_pi_extension_fails_loudly_naming_install_command(
     reason="opt-in live pi + capt-hook test; set LIVE_PI_TEST=1",
 )
 @pytest.mark.anyio
-async def test_live_pi_lane_refuses_capt_hook_denied_tool_call(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_live_pi_lane_refuses_capt_hook_denied_tool_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "ccu"
     home.mkdir(mode=0o700)
     monkeypatch.setattr(run, "HOME", home)
