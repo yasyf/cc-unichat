@@ -11557,9 +11557,10 @@ async def test_classic_queue_keeps_focused_decision_answered_elsewhere_against_k
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("via", ["option", "notes"])
 @pytest.mark.parametrize("width", [390, 1280])
 async def test_classic_lane_digit_on_a_hosted_card_answers_neither_it_nor_the_focused_decision(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, width: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, width: int, via: str
 ) -> None:
     try:
         picture.chrome()
@@ -11572,12 +11573,14 @@ async def test_classic_lane_digit_on_a_hosted_card_answers_neither_it_nor_the_fo
     d1 = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
 
-    def decide(title: str) -> str:
+    def decide(doc: dict[str, Any]) -> str:
         now[0] += 1.0
-        daemon.submit("decide", d1, {"doc": QUESTION | {"title": title}})
+        daemon.submit("decide", d1, {"doc": doc})
         return f"dec-{daemon.state.seq}"
 
-    a, b = decide("Compact cold index?"), decide("Rotate backup digest?")
+    notes = {"kind": "text", "id": "card-notes", "text": "Background in {#/history|the history}."}
+    a = decide(QUESTION | {"title": "Compact cold index?"})
+    b = decide(QUESTION | {"title": "Rotate backup digest?", "blocks": [*QUESTION["blocks"], notes]})
     status = {"page": "page-lane-one", "title": "Lane status", "blocks": [{"kind": "cards", "items": [a]}]}
     daemon.submit("page", "lane-one", status)
     channel, writes = web.Web(daemon), []
@@ -11591,17 +11594,12 @@ async def test_classic_lane_digit_on_a_hosted_card_answers_neither_it_nor_the_fo
     monkeypatch.setattr(channel, "act", wrapped_act)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
-    hosted = f"""(() => {{
-      const find = (root) => root.querySelector('[data-answer="{a}"]')
-        ?? [...root.querySelectorAll('*')].map((e) => e.shadowRoot && find(e.shadowRoot)).find(Boolean);
-      const lane = document.querySelector('#cc-page-lane');
-      return Boolean(lane?.shadowRoot && find(lane.shadowRoot));
-    }})()"""
     look = """(() => {
       let el = document.activeElement;
       while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
       return {
-        host: document.activeElement?.id || document.activeElement?.tagName || null,
+        host: document.activeElement?.tagName ?? null,
+        tag: el?.tagName ?? null,
         answer: el?.dataset?.answer ?? null,
         value: el?.dataset?.value ?? null,
         card: el?.closest?.('[data-key^="card-"]')?.dataset.key ?? null,
@@ -11611,6 +11609,7 @@ async def test_classic_lane_digit_on_a_hosted_card_answers_neither_it_nor_the_fo
     mobile = width < 600
     tab = {"key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "nativeVirtualKeyCode": 9}
     one = {"key": "1", "code": "Digit1", "text": "1", "windowsVirtualKeyCode": 49, "nativeVirtualKeyCode": 49}
+    on_a = {"host": "BUTTON", "tag": "BUTTON", "answer": a, "value": "Yes", "card": f"card-{a}", "queue": f"card-{b}"}
 
     async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
         target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
@@ -11628,25 +11627,29 @@ async def test_classic_lane_digit_on_a_hosted_card_answers_neither_it_nor_the_fo
             for kind in ("keyDown", "keyUp"):
                 await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
 
-        async def tab_to(dec: str) -> dict[str, Any]:
+        async def tab_to(label: str, hit: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
             for _ in range(150):
                 await press(tab)
-                if (at := await devtools.evaluate(look, session))["answer"] == dec and at["value"] == "Yes":
+                if hit(at := await devtools.evaluate(look, session)):
                     return at
-            raise AssertionError(f"tab:{dec}")
+            raise AssertionError(f"tab:{label}")
 
+        hosted = f"Boolean(document.querySelector('#cc-page-lane .choice[data-answer=\"{a}\"]'))"
         await _cdp_poll(devtools, session, hosted, "hosted")
         await _cdp_poll(devtools, session, f"{look}.queue === 'card-{b}'", "focused")
-        on_a = await tab_to(a)
+        assert await tab_to("a", lambda at: at["answer"] == a and at["value"] == "Yes") == on_a
         await press(one)
         await asyncio.sleep(0.4)
-        after_a = await devtools.evaluate(look, session) | {"writes": list(writes)}
-        on_b = await tab_to(b)
+        assert await devtools.evaluate(look, session) | {"writes": list(writes)} == on_a | {"writes": []}
+        if via == "option":
+            on_b = await tab_to("b", lambda at: at["answer"] == b and at["value"] == "Yes")
+        else:
+            on_b = await tab_to("notes", lambda at: at["card"] == "card-notes")
         await press(one)
         end = time.monotonic() + 8.0
         while daemon.state[b].answer is None and time.monotonic() < end:
             await asyncio.sleep(0.05)
-        return json.dumps({"a": on_a, "after": after_a, "b": on_b}), b""
+        return json.dumps(on_b), b""
 
     try:
         monkeypatch.setattr(picture, "drive", drive)
@@ -11662,11 +11665,11 @@ async def test_classic_lane_digit_on_a_hosted_card_answers_neither_it_nor_the_fo
             task.cancel()
         daemon.log.db.close()
 
-    got = json.loads(probe)
-    on_a = {"host": "cc-page-lane", "answer": a, "value": "Yes", "card": f"card-{a}", "queue": f"card-{b}"}
-    assert got["a"] == on_a
-    assert got["after"] == on_a | {"writes": []}
-    assert got["b"] == {"host": "BUTTON", "answer": b, "value": "Yes", "card": f"card-{b}", "queue": f"card-{b}"}
+    on_b = {
+        "option": {"answer": b, "card": f"card-{b}"},
+        "notes": {"host": "CC-PAGE", "answer": None, "value": None, "card": "card-notes"},
+    }
+    assert json.loads(probe) == on_a | on_b[via]
     assert writes == [f"key:{b}"]
     assert [daemon.state[d].answer for d in (a, b)] == [None, "Yes"]
 

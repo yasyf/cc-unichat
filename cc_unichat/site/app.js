@@ -1092,7 +1092,7 @@ function renderHostedCard(card) {
       const { blockKind: _, ...rest } = card;
       const key = `pr-inline-${prId}`;
       docs.set(key, { title: (rest.headline || rest.title || rest.key || 'PR').slice(0, 150), blocks: [{ ...rest, kind: 'change' }] });
-      return `<div class="pr-card-host" data-key="card-${esc(prId)}"><cc-page headless class="doc-page pr-card-page" data-doc="${esc(key)}" data-pr-card="${esc(rest.card ?? prId)}" data-key="pr-${esc(key)}" data-preserve></cc-page></div>`;
+      return `<div class="pr-card-host" data-key="card-${esc(prId)}" data-owner="${esc(prId)}"><cc-page headless class="doc-page pr-card-page" data-doc="${esc(key)}" data-pr-card="${esc(rest.card ?? prId)}" data-key="pr-${esc(key)}" data-preserve></cc-page></div>`;
     }
     if (!liveChange && prId && fetchedItems.get(prId) !== false) fetchItem(prId);
     const change = liveChange ? { ...card, ...liveChange } : card;
@@ -1100,7 +1100,7 @@ function renderHostedCard(card) {
     const cardId = dec?.id ?? card.card ?? change.approval;
     const receipt = cardId ? receipts.get(cardId) : null;
     const undo = `${cardId && !receipt?.undone && (canUndo(dec) || receipt?.saved) ? `<div class="pr-card-undo"><button class="text-button" ${undoAttr(cardId, dec, receipt)}${receipt?.pending && receipt?.undo ? ' disabled' : ''}>Undo${undoKey(cardId)}</button></div>` : ''}${cardId && receipt?.error && receipt.undo ? actionReceipt(cardId) : ''}`;
-    return `<div class="pr-card-host" data-key="card-${esc(prId)}">${prCardPage(change, `pr-host-${prId}`, dec)}${undo}</div>`;
+    return `<div class="pr-card-host" data-key="card-${esc(prId)}" data-owner="${esc(prId)}">${prCardPage(change, `pr-host-${prId}`, dec)}${undo}</div>`;
   }
   const dec = decisionOf(id);
   if (dec) {
@@ -1124,7 +1124,7 @@ function renderHostedCard(card) {
       : card.closed
         ? `<p class="answered">${esc(card.closed)}</p>`
         : '';
-    return `<article class="focus-card embedded-card" data-key="card-${esc(id)}"><div class="card-body">${primary ? '' : `<div class="card-top"><span class="type-label">Decision</span></div><h3 class="card-title">${esc(card.title)}</h3>`}${story ? `<div class="card-story">${story}</div>` : ''}<section class="decision-actions"><div class="choices">${buttons}</div>${outcome}</section></div></article>`;
+    return `<article class="focus-card embedded-card" data-key="card-${esc(id)}" data-owner="${esc(id)}"><div class="card-body">${primary ? '' : `<div class="card-top"><span class="type-label">Decision</span></div><h3 class="card-title">${esc(card.title)}</h3>`}${story ? `<div class="card-story">${story}</div>` : ''}<section class="decision-actions"><div class="choices">${buttons}</div>${outcome}</section></div></article>`;
   }
   return `<article class="embedded-change">${subjectRow({ id, title: card.title, status: card.status ?? (card.answered || card.closed ? 'done' : 'waiting on you'), answer: card.answered?.label, answered_at: card.answered_at ?? card.answered?.at, closed: card.closed, closed_at: card.closed_at })}</article>`;
 }
@@ -1980,14 +1980,14 @@ function focusCard(item, embedded = false) {
     const undoId = decision?.id ?? cardId;
     const receipt = receipts.get(undoId);
     const undo = `${!receipt?.undone && (canUndo(decision) || receipt?.saved) ? `<div class="pr-card-undo"><button class="text-button" ${undoAttr(undoId, decision, receipt)}${receipt?.pending && receipt?.undo ? ' disabled' : ''}>Undo${undoKey(undoId)}</button></div>` : ''}${receipt?.error && receipt.undo ? actionReceipt(undoId) : ''}`;
-    if (embedded) return `<div class="pr-card-host" data-key="card-${esc(cardId)}">${prCardPage(change, `pr-embed-${cardId}`, decision, item)}${undo}</div>`;
+    if (embedded) return `<div class="pr-card-host" data-key="card-${esc(cardId)}" data-owner="${esc(cardId)}">${prCardPage(change, `pr-embed-${cardId}`, decision, item)}${undo}</div>`;
     const head = full ? '' : `<div class="pr-focus-head"><div class="card-top"><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}Pull request</span><span class="card-position">${focusIndex + 1} <span>/ ${queueSlots().length}</span></span></div><div class="card-reason"><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div></div>`;
     const foot = !full || runs.length ? `<div class="pr-focus-foot">${full ? '' : link(itemHref(item.change || item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div>` : '';
-    return `<div class="pr-focus ${item.rank === 0 ? 'incident-card' : ''}" data-key="card-${esc(cardId)}">${head}${prCardPage(change, `pr-focus-${cardId}`, decision, item)}${undo}${actionReceipt(`ask:${cardId}`)}${foot}${thread(item.id, cardHeading, { composer: false })}</div>`;
+    return `<div class="pr-focus ${item.rank === 0 ? 'incident-card' : ''}" data-key="card-${esc(cardId)}" data-owner="${esc(cardId)}">${head}${prCardPage(change, `pr-focus-${cardId}`, decision, item)}${undo}${actionReceipt(`ask:${cardId}`)}${foot}${thread(item.id, cardHeading, { composer: false })}</div>`;
   }
   const doc = decision?.doc && full ? { ...decision.doc, blocks: decision.doc.blocks.filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${item.id}|`))) } : decision?.doc;
   const cardHeading = full ? (decision?.doc?.title || item.title) : '';
-  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}Decision</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${queueSlots().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.id), esc(item.title))}</${heading}><div class="card-reason"${decision && !decision.open && (full || !decision.answer) && !receipts.get(item.id)?.undone ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div>${choices(item)}<div class="card-story" data-key="story-${esc(item.id)}">${docPage(doc, `story-${item.id}`, { choices: false })}</div><div class="card-bottom">${full ? '' : link(itemHref(item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id, cardHeading) : ''}</article>`;
+  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" data-owner="${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}Decision</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${queueSlots().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.id), esc(item.title))}</${heading}><div class="card-reason"${decision && !decision.open && (full || !decision.answer) && !receipts.get(item.id)?.undone ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div>${choices(item)}<div class="card-story" data-key="story-${esc(item.id)}">${docPage(doc, `story-${item.id}`, { choices: false })}</div><div class="card-bottom">${full ? '' : link(itemHref(item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id, cardHeading) : ''}</article>`;
 }
 
 function activeQueueAsks() {
@@ -3874,7 +3874,7 @@ document.addEventListener('keydown', (event) => {
   const curReceipt = item && receipts.get(item.id);
   const curDecision = item && decisionOf(item.id);
   const head = item?.change && changeOf(item.change)?.head;
-  const card = event.composedPath?.().find((n) => n.dataset?.key?.startsWith('card-'))?.dataset.key.slice(5);
+  const card = event.composedPath?.().find((n) => n.dataset?.owner)?.dataset.owner;
   if (!item || (card && card !== item.id && card !== item.change) || (item.change && !head) || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;
   if (event.key === 'a' && item.kind === 'change' || /^[1-9]$/.test(event.key) && item.options?.length <= 9 && item.options[Number(event.key) - 1]) {
     event.preventDefault();
