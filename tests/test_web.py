@@ -9865,7 +9865,6 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
     daemon.submit("owner.said", "web/d2", {"text": "Meridian billing"})
     d2 = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d2, {"question": "route", "lane": "lane-two", "channel": None})
-    daemon.submit("task", d2, {"brief": "Invoice retry policy", "needs": {"node": "work"}})
     daemon.submit(
         "decide",
         d2,
@@ -9967,7 +9966,7 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
 
     wait_js = f"""(async () => {{
-      const d1 = {json.dumps(d1)}, d2 = {json.dumps(d2)}, dec1 = {json.dumps(dec1)}, dec2 = {json.dumps(dec2)};
+      const d1 = {json.dumps(d1)}, dec1 = {json.dumps(dec1)}, dec2 = {json.dumps(dec2)};
       const taskId = {json.dumps(task_id)}, runId = {json.dumps(run_id)};
       const frame = document.getElementById('app');
       const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -10070,7 +10069,7 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
       }};
       await fetch('/test/release-d1');
 
-      frame.src = `/?shell=drive#/queue/${{dec2}}?drive=${{d2}}`;
+      frame.src = `/?shell=drive#/item/${{dec2}}?drive=${{d1}}`;
       await waitFor(() => (
         doc()?.querySelector('.ds-question')?.textContent?.includes('Retry invoices?')
         && Boolean(doc()?.querySelector('.ds-detail-fold > summary'))
