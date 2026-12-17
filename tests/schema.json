@@ -318,6 +318,10 @@
       "default": true,
       "type": "tuple[str, ...]"
     },
+    "failed": {
+      "default": true,
+      "type": "str | None"
+    },
     "faithful": {
       "default": true,
       "type": "bool | None"
