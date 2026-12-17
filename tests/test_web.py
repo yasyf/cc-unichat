@@ -9865,6 +9865,7 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
     daemon.submit("owner.said", "web/d2", {"text": "Meridian billing"})
     d2 = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d2, {"question": "route", "lane": "lane-two", "channel": None})
+    daemon.submit("task", d2, {"brief": "Invoice retry policy", "needs": {"node": "work"}})
     daemon.submit(
         "decide",
         d2,
