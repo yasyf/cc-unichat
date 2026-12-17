@@ -4107,7 +4107,12 @@ function connectStream(drive, about = routeAbout()) {
 }
 
 if (!location.hash || location.hash === '#main') { history.replaceState(null, '', '#/queue'); route = readRoute(); }
-connectStream();
+if (!document.hidden) connectStream();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) return stream || connectStream();
+  stream?.close();
+  stream = null;
+});
 document.addEventListener('focusout', () => { if (reloadPending) queueMicrotask(maybeReload); });
 let resizeSeq = 0;
 let readyDeadline = 0;

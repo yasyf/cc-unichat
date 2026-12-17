@@ -7573,6 +7573,114 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("tabs", [6, 8])
+@pytest.mark.parametrize("size", [(390, 844), (1280, 720)], ids=["phone", "desktop"])
+async def test_hidden_tabs_free_their_streams_so_a_pick_lands_and_a_shown_tab_waits_for_a_fresh_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tabs: int, size: tuple[int, int]
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Ship fixes?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", "ask-1", {"brief": "fix it", "needs": {"node": "work"}})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    dec = f"dec-{daemon.state.seq}"
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    visibility = """window.shown = true;
+      Object.defineProperty(document, "hidden", { get: () => !window.shown });
+      Object.defineProperty(document, "visibilityState", { get: () => (window.shown ? "visible" : "hidden") });
+      window.show = (on) => { window.shown = on; document.dispatchEvent(new Event("visibilitychange")); };
+      window.frames = 0;
+      window.EventSource = class extends EventSource {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener("message", () => { window.frames += 1; });
+        }
+      };
+      window.raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));"""
+    button = f'[data-answer="{dec}"][data-value="Yes"]:not([disabled])'
+    restore = """(async () => {
+      const seen = [];
+      const watch = () => seen.push([frames, Boolean(document.querySelector(SEL))]);
+      new MutationObserver(watch).observe(document.body, { subtree: true, childList: true, attributes: true });
+      const before = frames;
+      show(true);
+      watch();
+      while (frames === before) await raf2();
+      await raf2();
+      const early = seen.filter(([f, has]) => f === before && has).length;
+      return { early, after: Boolean(document.querySelector(SEL)) };
+    })()""".replace("SEL", json.dumps(button))
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        sessions = []
+        for _n in range(tabs):
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            metrics = {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": size[0] < 600}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": visibility}, session)
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+            await devtools.evaluate(
+                f"(async () => {{ while (!document.querySelector({json.dumps(button)})) await raf2(); }})()", session
+            )
+            if sessions:
+                await devtools.evaluate("show(false)", sessions[-1])
+            sessions.append(session)
+        visible = sessions[-1]
+        x, y = await devtools.evaluate(
+            f"""(async () => {{
+              const el = document.querySelector({json.dumps(button)});
+              el.scrollIntoView({{ block: "center" }});
+              await raf2();
+              const r = el.getBoundingClientRect();
+              return [r.x + r.width / 2, r.y + r.height / 2];
+            }})()""",
+            visible,
+        )
+        start = time.monotonic()
+        if size[0] < 600:
+            await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": True}, visible)
+            for kind, points in (("touchStart", [{"x": x, "y": y}]), ("touchEnd", [])):
+                await devtools.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}, visible)
+        else:
+            for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                at = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+                await devtools.call("Input.dispatchMouseEvent", at, visible)
+        async with asyncio.timeout(5):
+            while daemon.state[dec].open:
+                await asyncio.sleep(0.01)
+        took = time.monotonic() - start
+        await devtools.evaluate("show(false)", visible)
+        return json.dumps({"took": took} | await devtools.evaluate(restore, sessions[0])), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        async with asyncio.timeout(60):
+            probe, _ = await picture.capture(base, tmp_path / "tabs", size=size)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+    got = json.loads(probe)
+    assert got["took"] < 1
+    assert {"early": got["early"], "after": got["after"]} == {"early": 0, "after": False}
+    assert [e.subject for e in daemon.log.events() if e.kind == "decision.answered"] == [dec]
+    assert daemon.state[dec].answer == "Yes"
+
+
+@pytest.mark.anyio
 async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immediately(tmp_path: Path) -> None:
     try:
         picture.chrome()
