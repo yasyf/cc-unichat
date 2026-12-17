@@ -2174,6 +2174,7 @@ async function fetchItem(id, force = false) {
       signal: controller.signal,
     });
     if (res.ok) row = await res.json();
+    if (itemFetchControllers.get(id) === controller) itemFetchControllers.delete(id);
     if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
     const staleDecision = row?.kind === 'decision' && (
       (decisionSeenGen.get(id) ?? 0) > genAtStart
