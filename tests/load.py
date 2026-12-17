@@ -16,20 +16,14 @@ Record = tuple[int, str, str, int, dict[str, Any] | None]
 
 PROFILE: dict[str, Any] = {
     "writes_per_min": {"mean": 1.7256, "p99": 22, "busiest": 62},
-    "open_subjects": 290,
-    "total_subjects": 24466,
+    "open_subjects": 290, "total_subjects": 24466,
     "ruling_bytes": {"p50": 276, "p90": 560, "p99": 1105, "max": 1299},
 }
 
 
 def schedule(
-    factor: int,
-    seed: int,
-    minutes: int = 1,
-    reads_per_write: float = 1,
-    *,
-    lanes: Sequence[str] = ("lane-a",),
-    subjects: Sequence[str] = (),
+    factor: int, seed: int, minutes: int = 1, reads_per_write: float = 1,
+    *, lanes: Sequence[str] = ("lane-a",), subjects: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     rng, targets, rb = random.Random(seed), tuple(subjects) or tuple(lanes), PROFILE["ruling_bytes"]
     quantiles = ((0.0, 128), (0.5, rb["p50"]), (0.9, rb["p90"]), (0.99, rb["p99"]), (1.0, rb["max"]))
@@ -52,7 +46,6 @@ def schedule(
             data = {"of": "ruling"} if slot == 4 else {"text": f"load-{rng.randrange(writes)}"} if slot == 6 else {}
             return {"kind": "log", "subject": lane if slot == 5 else "", "data": data}
         return {"kind": "spend", "subject": "", "data": {}}
-
     reqs = [ruling(i) for i in range(writes)] + [read(j) for j in range(round(writes * reads_per_write))]
     rng.shuffle(reqs)
     return reqs
@@ -88,11 +81,9 @@ async def drive(sock: Path | str, requests: Iterable[Request], clients: int = 4,
         reply = json.loads(line) if line else None
         outcome = "dropped" if reply is None else "refused" if "refused" in reply or "failed" in reply else "ok"
         return i, kind, outcome, ns, reply
-
     async def worker() -> None:
         for i, req in pending:
             records.append(await one(i, req))
-
     async with asyncio.TaskGroup() as group:
         for _ in range(clients):
             group.create_task(worker())

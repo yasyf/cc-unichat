@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import json
+import asyncio
+from json import JSONDecodeError, loads
 from pathlib import Path
 from typing import Any
 
@@ -17,13 +18,21 @@ async def test_socket_load_baseline(tmp_path: Path, cli_daemon: Any) -> None:
     assert [sum(r["kind"] == "ruling" for r in load.schedule(f, seed=7)) for f in (1, 10, 100)] == [62, 620, 6200]
     requests = [*one, {"kind": "decision.answered", "subject": "dec-1", "data": {"answer": "x"}}, "{not json"]
 
-    async with served():
-        await ccu("lane", "lane-a", "--fresh")
-        setup_seq = json.loads(await ccu("ruling", "lane-a", "seed ruling", "--source", "setup"))["seq"]
-        records = await load.drive(tmp_path / "ccu.sock", requests, clients=4)
-        logged = [json.loads(ln)["seq"] for ln in (await ccu("log", "--kind", "ruling", "--limit", "100")).splitlines()]
-        assert await ccu("log", "--kind", "decision.answered", "--limit", "10") == b""
-        shown = json.loads(await ccu("show", f"ruling-{setup_seq}"))
+    loop, prev = (lp := asyncio.get_running_loop()), lp.get_exception_handler()
+    def on_error(lp: asyncio.AbstractEventLoop, ctx: dict[str, Any]) -> None:
+        if not isinstance(ctx.get("exception"), JSONDecodeError):
+            prev(lp, ctx) if prev else lp.default_exception_handler(ctx)
+    loop.set_exception_handler(on_error)
+    try:
+        async with served():
+            await ccu("lane", "lane-a", "--fresh")
+            setup_seq = loads(await ccu("ruling", "lane-a", "seed ruling", "--source", "setup"))["seq"]
+            records = await load.drive(tmp_path / "ccu.sock", requests, clients=4)
+            logged = [loads(x)["seq"] for x in (await ccu("log", "--kind", "ruling", "--limit", "100")).splitlines()]
+            assert await ccu("log", "--kind", "decision.answered", "--limit", "10") == b""
+            shown = loads(await ccu("show", f"ruling-{setup_seq}"))
+    finally:
+        loop.set_exception_handler(prev)
 
     assert [r[0] for r in records] == list(range(len(requests)))
     accepted = [r[4]["seq"] for r in records if r[1] == "ruling" and r[2] == "ok" and r[4] is not None]
