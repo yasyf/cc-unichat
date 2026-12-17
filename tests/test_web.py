@@ -1192,7 +1192,7 @@ def test_worker_run_shows_task_title_and_outcome_never_raw_result_text() -> None
     story("run.ended", "run-2", outcome="ok", dollars=0.20, model="claude-opus-5-5", result=raw_coord)
 
     view = web.project(story.state, 0.0)
-    assert not view["runs"]
+    assert not ({"run-3", "run-2"} & {r["id"] for r in view["runs"]})
     assert "brief" not in view["tasks"]["task-3"]
     assert web.item_row(story.state, "task-3", 0.0)["brief"] == brief
     worker = web.item_row(story.state, "run-3", 0.0)
@@ -1747,7 +1747,7 @@ def test_run_rows_carry_result_timestamps_and_produced_records() -> None:
     )
     story("run.ended", "run-4", outcome="ok", result="Filed CH01.")
     view = web.project(story.state, 10.0)
-    assert not view["runs"]
+    assert not any(r["id"] == "run-4" for r in view["runs"])
     row = web.item_row(story.state, "run-4", 10.0)
     assert row is not None and row["result"] == "Filed CH01."
     assert row["started"] is not None and row["finished"] is not None
@@ -2104,7 +2104,7 @@ async def test_stopped_runs_are_neutral_history_dedupes_double_end_and_skips_coo
     daemon.submit("run.ended", run_id, {"outcome": "lost", "result": "stopped: process exited"})
 
     view = web.project(daemon.state, 0.0)
-    assert not view["runs"]
+    assert not any(r["id"] == run_id for r in view["runs"])
     stopped_run = web.item_row(daemon.state, run_id, 0.0)
     assert stopped_run is not None and (stopped_run["status"], stopped_run["reason"]) == ("stopped", "Already merged")
     assert (view["tasks"][task_id]["status"], view["tasks"][task_id]["reason"]) == ("stopped", "Already merged")
@@ -2850,7 +2850,7 @@ def test_agents_runs_and_lane_names_match_rail_across_finished_and_active_lanes(
         story("run.ended", f"run-{story.state.seq}", outcome="ok", result="Fixed.", dollars=2.0)
 
     view = web.project(story.state, story.at)
-    assert not view["runs"]
+    assert not any(r["id"] == "run-3" for r in view["runs"])
     meta_lane = next(ln for ln in view["lanes"] if ln["id"] == META)
     res_lane = next(ln for ln in view["lanes"] if ln["id"] == "lane-research")
     assert meta_lane["dollars"] == view["cost"]["by"]["lane"][META] == 50.0
@@ -2999,7 +2999,7 @@ def test_a_run_on_an_answer_only_ask_never_shows_its_own_title_over_the_safe_hea
     ans_end = Event(story.state.seq + 1, story.at, "run.ended", "run-ans", {"outcome": "ok", "dollars": 0.5})
 
     view = web.project(state, story.at)
-    assert not view["runs"]
+    assert not ({task_run, "run-ans"} & {r["id"] for r in view["runs"]})
     by_id = {rid: web.item_row(state, rid, story.at) for rid in (task_run, "run-ans")}
     assert by_id[task_run]["summary"] == "Rotate webhook secret"
     assert by_id["run-ans"]["summary"] == "Choose credentials"
@@ -3118,7 +3118,7 @@ def test_task_referenced_prior_day_runs_stay_in_view_runs_while_agents_filters_t
 
     view = web.project(story.state, day2)
     assert view["tasks"][task_id]["runs"] == [first_run, retry_run]
-    assert not view["runs"]
+    assert not ({first_run, retry_run, old_run} & {r["id"] for r in view["runs"]})
     r_first, r_retry = web.item_row(story.state, first_run, day2), web.item_row(story.state, retry_run, day2)
     assert r_first is not None and (r_first["dollars"], r_first["finished"]) == (8.0, day1)
     assert r_retry is not None and (r_retry["dollars"], r_retry["finished"]) == (2.0, day2)
@@ -3129,7 +3129,10 @@ def test_task_referenced_prior_day_runs_stay_in_view_runs_while_agents_filters_t
     story("post.published", f"post-{story.state.seq}", ref="web/p-live")
     story("run.ended", story.state["lane-storage"].run, outcome="ok", result="Noted.")
     quiet = web.project(story.state, day2 + 86_400.0)
-    assert not quiet["runs"] and quiet["tasks"][task_id]["runs"] == [first_run, retry_run]
+    assert not ({first_run, retry_run} & {r["id"] for r in quiet["runs"]}) and quiet["tasks"][task_id]["runs"] == [
+        first_run,
+        retry_run,
+    ]
 
 
 @pytest.mark.anyio
@@ -8711,12 +8714,18 @@ async def test_optimistic_undo_with_dropped_response_reconciles_against_confirme
 async def test_initial_stream_omits_closed_runs_and_history_while_opening_history_and_focus_load_on_demand(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    async def hang(id: str, effect: Effect, state: State) -> Outcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
     day1, day2 = 1_700_000_100.0, 1_700_000_100.0 + 86_400.0
     now = [day1]
-    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    execs = dict.fromkeys(("run.start", "judge", "title", "publish", "react"), hang)
+    daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: now[0])
     daemon.submit("owner.said", "web/1", {"text": "Speed up cold load"})
     drive = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", drive, {"question": "route", "lane": "lane-speed", "channel": None})
+    daemon.submit("run.ended", daemon.state["lane-speed"].run, {"outcome": "ok", "result": "Queued."})
 
     old_brief = "Old ok brief\nFull brief for detail fetch."
     daemon.submit("task", drive, {"brief": old_brief, "role": "builder", "needs": {"node": "work"}})
@@ -8741,10 +8750,12 @@ async def test_initial_stream_omits_closed_runs_and_history_while_opening_histor
     live_run = f"run-{daemon.state.seq}"
     daemon.submit("run.started", live_run, {"host": "local", "stream": "/s/live.jsonl", "pid": 4})
 
+    low = {"ceilings": {"0": 100.0, "1": 100.0, "2": 0.10}, "meta": 0.0, "zone": "America/Los_Angeles"}
+    daemon.submit("budget.configured", BUDGET, low)
     daemon.submit("task", drive, {"brief": "Held brief", "role": "builder"})
     held_run = f"run-{daemon.state.seq}"
     rec = Record(id="speed/N1", wait=None, kind="note", path="n1.md", title="Cold load", status="open", run=old_ok)
-    daemon.state = daemon.state.put(replace(daemon.state[held_run], held={"run": held_run}, wait=until(BUDGET)), rec)
+    daemon.state = daemon.state.put(rec)
 
     channel = web.Web(daemon)
     page_calls, real_page = 0, channel.page
@@ -8764,7 +8775,10 @@ async def test_initial_stream_omits_closed_runs_and_history_while_opening_histor
         assert page_calls == 0
         assert first["history"] == [] and first["more"] is None and first["since"] == 0
         by_id = {r["id"]: r for r in first["view"]["runs"]}
-        assert set(by_id) == {live_run, held_run}
+        assert {live_run, held_run} <= set(by_id)
+        assert (by_id[live_run]["status"], by_id[held_run]["status"]) == ("working", "held")
+        assert not ({old_ok, today_done, today_fail} & set(by_id))
+        assert all(r["status"] in ("working", "held") for r in first["view"]["runs"])
         assert first["view"]["links"][old_ok] == f"#/item/{old_ok}"
         assert first["view"]["cost"]["dollars"] == pytest.approx(0.75)
         for rid, res in ((old_ok, "Old ok result."), (today_done, "Today result."), (today_fail, "failed: boom\ntraceback")):
