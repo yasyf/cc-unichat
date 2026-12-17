@@ -14291,6 +14291,7 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
     daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-linden", "channel": None})
     daemon.submit("task", d_b, {"brief": "Ledger replay check", "needs": {"node": "work"}})
     task_b = next(t.id for t in daemon.state.of(Task) if t.ask == d_b)
+    run_b = next(r.id for r in daemon.state.of(Run) if r.about == task_b)
     doc_a = {
         "title": "Keep weekly archive?",
         "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}],
@@ -14311,20 +14312,24 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
         "blocks": [{"kind": "options", "options": [{"label": "Prune"}, {"label": "Retain"}]}],
     }
     daemon.submit("decide", d_b, {"doc": doc_b})
+    dec_b = f"dec-{daemon.state.seq}"
 
     channel = web.Web(daemon)
     orig_stream = channel.stream
     streams: list[asyncio.StreamWriter] = []
-    d_a_streams, hold_b_stream = 0, True
+    stream_counts = {d_a: 0, d_b: 0}
+    hold_b_stream = False
     result: dict[str, Any] = {}
 
     async def wrapped_stream(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
     ) -> None:
-        nonlocal d_a_streams, hold_b_stream
+        nonlocal hold_b_stream
         streams.append(writer)
         if f"drive={d_a}" in query:
-            d_a_streams += 1
+            stream_counts[d_a] += 1
+        if f"drive={d_b}" in query:
+            stream_counts[d_b] += 1
         if hold_b_stream and f"drive={d_b}" in query:
             hold_b_stream = False
             try:
@@ -14342,6 +14347,7 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
         wait: str,
         clip: picture.Clip | None,
     ) -> tuple[str, bytes]:
+        nonlocal hold_b_stream
         target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
         await devtools.call("Page.enable", session=session)
@@ -14362,6 +14368,15 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
                 await asyncio.sleep(0.05)
             raise AssertionError(f"timeout:{label}")
 
+        async def wait_stream(drive: str, seen: int, label: str) -> None:
+            end = time.monotonic() + 8.0
+            while stream_counts[drive] <= seen or list(channel.drives.values()) != [drive]:
+                if time.monotonic() >= end:
+                    raise AssertionError(
+                        f"timeout:{label}:seen={stream_counts[drive]}:drives={list(channel.drives.values())}"
+                    )
+                await asyncio.sleep(0.05)
+
         await poll(
             f"location.search.includes('shell=drive') && Boolean(document.querySelector('[data-answer=\"{dec_a}\"]'))"
             " && Boolean(document.querySelector('.ds-detail-fold > summary'))",
@@ -14380,21 +14395,53 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
         await poll(f"Boolean({cc_link})", "evidence-link")
         await devtools.evaluate(f"{cc_link}.click(); true", session)
         await poll(
-            "location.search === ''"
+            "location.search === '' && document.readyState === 'complete'"
             f" && Boolean(document.querySelector('article.item-page[data-key=\"item-{task_b}\"]'))",
             "classic-loaded",
         )
+        before_a = stream_counts[d_a]
+        await devtools.evaluate(
+            "(async () => { await window.__ccuReady();"
+            " await Promise.all([import('/visuals.js'),"
+            " import('/vendor/mermaid@12.3.0/mermaid.esm.min.mjs'), import('/vendor/viz@3.31.0/viz.js')]);"
+            " window.__classicInst = 1; window.__classicPersisted = [];"
+            " window.addEventListener('pageshow', (e) => window.__classicPersisted.push(e.persisted));"
+            f" location.assign({json.dumps(f'{base}?shell=drive#/queue/{dec_a}?drive={d_a}')}); return true; }})()",
+            session,
+        )
+        await poll(
+            "location.search.includes('shell=drive') && document.readyState === 'complete'"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec_a}\"]'))",
+            "classic-nav-shell",
+        )
+        await wait_stream(d_a, before_a, "classic-pagehide")
+
+        before_b = stream_counts[d_b]
+        await devtools.evaluate("history.back(); true", session)
+        result["classicRestored"] = await poll(
+            "location.search === '' && window.__classicInst === 1 && window.__classicPersisted?.includes(true)"
+            " ? { instance: window.__classicInst, persisted: window.__classicPersisted } : null",
+            "classic-bfcache-restored",
+        )
+        await wait_stream(d_b, before_b, "classic-reconnected")
+        daemon.submit("run.alive", run_b, {"progress": "Replay verified"})
+        channel.flush()
+        result["classicUpdate"] = await poll(
+            f"(document.querySelector('article.item-page[data-key=\"item-{task_b}\"] .progress-lead')"
+            "?.textContent ?? '').includes('Replay verified')"
+            f" ? document.querySelector('article.item-page[data-key=\"item-{task_b}\"] .progress-lead')"
+            ".textContent.trim() : ''",
+            "classic-fresh-update",
+        )
+
+        before_a = stream_counts[d_a]
         await devtools.evaluate("history.back(); true", session)
         result["restored"] = await poll(
             "location.search.includes('shell=drive') && window.__inst === 1 && window.__persisted?.includes(true)"
             " ? { instance: window.__inst, persisted: window.__persisted } : null",
             "bfcache-restored",
         )
-        end = time.monotonic() + 8.0
-        while d_a_streams < 2 or d_a not in channel.drives.values():
-            if time.monotonic() >= end:
-                raise AssertionError(f"timeout:stream-reconnected:d_a_streams={d_a_streams}")
-            await asyncio.sleep(0.05)
+        await wait_stream(d_a, before_a, "stream-reconnected")
 
         daemon.submit("decision.answered", dec_a, {"answer": "Keep", "source": "slack"})
         channel.flush()
@@ -14419,6 +14466,7 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
             " return { instance: window.__inst, draft: document.querySelector('#ds-ask-input')?.value ?? '' }; })()",
             session,
         )
+        hold_b_stream = True
         await devtools.evaluate(
             f"(() => {{ const sw = document.querySelector('.ds-switcher'); if (sw) sw.open = true;"
             f" document.querySelector('.drive-link[data-drive=\"{d_b}\"]').click(); return true; }})()",
@@ -14430,6 +14478,37 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
             "document.querySelector('.ds-question')?.textContent?.includes('Prune cold snapshots?')"
             " ? document.querySelector('.ds-question').textContent.trim() : ''",
             "switch-retry",
+        )
+        await devtools.evaluate(
+            "(() => { window.__persisted = [];"
+            f" location.assign({json.dumps(f'{base}#/item/{task_b}')}); return true; }})()",
+            session,
+        )
+        await poll(
+            "location.search === '' && document.readyState === 'complete'"
+            f" && Boolean(document.querySelector('article.item-page[data-key=\"item-{task_b}\"]'))",
+            "plain-nav-classic",
+        )
+        end = time.monotonic() + 8.0
+        while list(channel.drives.values()) != [d_b]:
+            if time.monotonic() >= end:
+                raise AssertionError(f"timeout:shell-pagehide:drives={list(channel.drives.values())}")
+            await asyncio.sleep(0.05)
+
+        before_b = stream_counts[d_b]
+        await devtools.evaluate("history.back(); true", session)
+        result["plainBackRestored"] = await poll(
+            "location.search.includes('shell=drive') && window.__inst === 1 && window.__persisted?.includes(true)"
+            " ? { instance: window.__inst, persisted: window.__persisted } : null",
+            "plain-back-restored",
+        )
+        await wait_stream(d_b, before_b, "plain-back-reconnected")
+        daemon.submit("decision.answered", dec_b, {"answer": "Prune", "source": "slack"})
+        channel.flush()
+        result["plainBackPeer"] = await poll(
+            f"document.querySelector('[data-undo=\"{dec_b}\"]') ?"
+            f" document.querySelector('[data-key=\"receipt-{dec_b}\"]')?.textContent?.trim() : ''",
+            "plain-back-peer-answer",
         )
         return "<html></html>", b""
 
@@ -14455,11 +14534,15 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
         for task in daemon.running:
             task.cancel()
 
+    assert result["classicRestored"]["instance"] == 1 and True in result["classicRestored"]["persisted"]
+    assert "Replay verified" in result["classicUpdate"]
     assert result["restored"]["instance"] == 1 and True in result["restored"]["persisted"]
     assert "Recorded" in result["peer"] and "Keep" in result["peer"]
     assert "Undone" in result["undo"] and daemon.state[dec_a].open is True
     assert result["draft"] == {"instance": 1, "draft": "Keep unsent draft"}
     assert result["switched"] == "Prune cold snapshots?"
+    assert result["plainBackRestored"]["instance"] == 1 and True in result["plainBackRestored"]["persisted"]
+    assert "Recorded" in result["plainBackPeer"] and "Prune" in result["plainBackPeer"]
 
 
 @pytest.mark.anyio
