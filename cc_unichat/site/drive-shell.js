@@ -399,15 +399,12 @@ function openQueueItems() {
   const openIds = new Set(open.map((q) => q.id));
   const restored = [];
   for (const [id, f] of fetchedItems) {
-    if (f?.kind !== 'decision' || !f.open || openIds.has(id)) continue;
+    if (f?.kind !== 'decision' || !f.open || openIds.has(id) || !view.decisions || !(id in view.decisions)) continue;
     const slot = answeredSlots.get(id);
-    if (slot?.drive === view.drive) restored.push(slot);
-    else if (view.decisions && id in view.decisions) {
-      restored.push({
-        item: { id: f.id, kind: f.change ? 'change' : 'decision', title: f.title, options: f.options, change: f.change },
-        index: open.length + restored.length,
-      });
-    } else continue;
+    restored.push(slot?.drive === view.drive ? slot : {
+      item: { id: f.id, kind: f.change ? 'change' : 'decision', title: f.title, options: f.options, change: f.change },
+      index: open.length + restored.length,
+    });
     openIds.add(id);
   }
   for (const s of restored.sort((a, b) => a.index - b.index)) open.splice(Math.min(s.index, open.length), 0, s.item);
@@ -1899,10 +1896,18 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
     }
   }
   view = next;
+  const isCaughtUp = (id) => {
+    const rec = receipts.get(id);
+    return !rec?.actSeq || !frameSeq || frameSeq >= rec.actSeq;
+  };
+  const isDroppedDecision = (id) => (
+    message.view?.decisions?.[id] === null
+    || (isSnapshot && !(view.decisions && id in view.decisions))
+  );
   for (const [id, item] of [...fetchedItems]) {
-    if (item && item.kind === 'decision' && view.decisions && id in view.decisions) {
-      const rec = receipts.get(id);
-      if (!rec?.actSeq || !frameSeq || frameSeq >= rec.actSeq) fetchedItems.delete(id);
+    if (item?.kind !== 'decision') continue;
+    if (((view.decisions && id in view.decisions) || isDroppedDecision(id)) && isCaughtUp(id)) {
+      fetchedItems.delete(id);
     }
   }
   if (metric && !metric.to) metric.to = view.drive;
@@ -1934,9 +1939,11 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
       }
     }
   }
-  for (const q of view?.queue ?? []) {
-    if (!isPending(q.id)) {
-      answeredSlots.delete(q.id);
+  const queuedIds = new Set((view?.queue ?? []).map((q) => q.id));
+  for (const [id, slot] of [...answeredSlots]) {
+    if (isPending(id)) continue;
+    if (queuedIds.has(id) || (slot.drive === view.drive && isDroppedDecision(id) && isCaughtUp(id))) {
+      answeredSlots.delete(id);
     }
   }
   markStalePages(message.view, isSnapshot);
@@ -2464,7 +2471,7 @@ window.__ccuReady = async () => {
   const end = performance.now() + 8000;
   for (;;) {
     await raf();
-    if ((view || switching) && !inFlight.size && document.fonts.status === 'loaded') {
+    if ((view || switching) && !inFlight.size && ![...receipts.values()].some((r) => r.checking) && document.fonts.status === 'loaded') {
       await raf();
       break;
     }
