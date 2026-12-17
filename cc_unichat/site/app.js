@@ -95,6 +95,7 @@ const answeredSlots = new Map();
 let undoTimer = null;
 const decisionOf = (id) => view?.decisions?.[id] ?? fetchedOf(id, 'decision');
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
+const namedDecision = () => currentActionItem()?.id ?? (route.page === 'page' ? pageDecisionId(pageOf(route.id)) : null);
 const slotKept = (id) => {
   const r = receipts.get(id);
   return Boolean(canUndo(decisionOf(id)) || r?.saved || r?.undone || r?.pending || r?.uncertain);
@@ -3449,12 +3450,14 @@ function renderReceipt() {
   const decision = lastAnswer && decisionOf(lastAnswer.id);
   const superseded = lastAnswer?.answer_seq != null && decision?.answer_seq != null && decision.answer_seq !== lastAnswer.answer_seq;
   if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && fetchedItems.get(lastAnswer.id) !== null && (!decision || superseded || (!current?.saved && !canUndo(decision)))) lastAnswer = null;
+  const named = lastAnswer && namedDecision();
+  const what = lastAnswer && `${lastAnswer.question ? `${esc(lastAnswer.question)} · ` : ''}${esc(lastAnswer.label)}`;
+  const undo = lastAnswer && (named == null || named === lastAnswer.id) && (current?.saved || canUndo(decision)) ? `<button ${undoAttr(lastAnswer.id, decision, current)}>Undo <kbd>u</kbd></button>` : '';
   const html = !lastAnswer ? ''
     : current?.error ? `<span class="action-error">${esc(current.error)}</span>`
       : current?.uncertain ? `<span class="muted">${esc(current.uncertain)}</span>`
         : current?.pending ? `<span class="muted">${current.undo ? 'Undoing…' : 'Sending…'}</span>`
-          : current?.saved ? `<span>✓ Saved · ${esc(lastAnswer.label)}</span><button ${undoAttr(lastAnswer.id, decision, current)}>Undo <kbd>u</kbd></button>`
-            : `<span>${esc(lastAnswer.label)}</span>${canUndo(decision) ? `<button ${undoAttr(lastAnswer.id, decision, current)}>Undo <kbd>u</kbd></button>` : ''}`;
+          : `<span>${current?.saved ? '✓ Saved · ' : ''}${what}</span>${undo}`;
   patch('#receipt', html);
 }
 
@@ -3488,7 +3491,7 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
     ...(staleOpen ? { stale: current } : {}),
   };
   receipts.set(id, receipt);
-  if (answer) lastAnswer = { id, label: label || 'Answer sent', answer_seq: null };
+  if (answer) lastAnswer = { id, label: label || 'Answer sent', answer_seq: null, question: (current ?? queued)?.title };
   if (queued && slotIndex >= 0) answeredSlots.set(id, { item: queued, index: slotIndex, drive: view.drive });
   const refresh = () => {
     const ids = new Set();
@@ -3837,9 +3840,8 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'o' && item) { event.preventDefault(); location.hash = itemHref(item.change || item.id); return; }
   if (/^[1-9au]$/.test(event.key) && event.composedPath?.().some((n) => n.matches?.('[data-cc-arch-key], dialog[open]'))) return;
   if (event.key === 'u') {
-    const picked = [item?.id, lastAnswer?.id];
-    const id = picked.find((x) => x && (canUndo(decisionOf(x)) || receipts.get(x)?.saved));
-    if (id) { event.preventDefault(); act(`key:${id}`, 'u', { receiptId: id, label: 'Undo', undo: true, answerSeq: undoSeq(id) }).then((ok) => { if (ok) undone(id); }); }
+    const id = namedDecision() ?? lastAnswer?.id;
+    if (id && (canUndo(decisionOf(id)) || receipts.get(id)?.saved)) { event.preventDefault(); act(`key:${id}`, 'u', { receiptId: id, label: 'Undo', undo: true, answerSeq: undoSeq(id) }).then((ok) => { if (ok) undone(id); }); }
     return;
   }
   const curReceipt = item && receipts.get(item.id);
