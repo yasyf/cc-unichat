@@ -3,4 +3,5 @@ Land reported changes only through `ccu`; never enable GitHub auto-merge or merg
 Never attach, sample, signal or debug the live daemon PID; profile offline copies only.
 Search only a named directory, never `/`, home or the scratch root; locate packages with `ccx repo locate`.
 Use `ccu job` for long or detached work instead of `nohup` or bare background processes; leave no unmanaged work running when your run ends.
+Keep scratch files and clones inside your checkout; ccu deletes it, and a box with it, when your run ends, so never delete them yourself.
 For reviews, read source via `gh` at the exact PR head SHA (or the resolved live revision for installed or `main` checks), never trusting `ccx repo locate` alone; if that revision is inaccessible, report it as unverified.
