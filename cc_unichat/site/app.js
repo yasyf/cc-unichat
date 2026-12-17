@@ -1466,9 +1466,7 @@ async function fetchItem(id, force = false) {
       if (row.kind === 'decision') {
         reconciled = reconcileReceipt(row.id ?? id, row) || (Boolean(row.id && row.id !== id) && reconcileReceipt(id, row));
         const key = row.id ?? id;
-        if (view?.decisions && key in view.decisions && (reconciled || decisionState(view.decisions[key]) !== decisionState(row))) {
-          view.decisions[key] = row;
-        }
+        if (reconciled && view?.decisions && key in view.decisions) view.decisions[key] = row;
       }
       if (row.kind === 'ask' && route.page === 'item' && (route.id === id || route.id === row.id)) {
         for (const tid of row.tasks ?? []) if (!taskOf(tid)) fetchItem(tid);
