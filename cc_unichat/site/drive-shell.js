@@ -5,22 +5,90 @@ const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&
 const { controlKey } = appletPreview;
 const undoControlKey = (decId, answerSeq) => controlKey('undo', decId, answerSeq ?? '');
 
-function plainLabel(text) {
-  const first = String(text ?? '').split(/\r?\n/).find((line) => line.trim()) ?? '';
-  return first
-    .replace(/\{[^|{}]+\|([^{}]+)\}/g, '$1')
-    .replace(/!?\[([^\]]+)\]\([^)]*\)/g, '$1')
+const INLINE_REF = /\{([^{}|\s]+)\|([^{}]+)\}/g;
+const MD_LINK = /(!?)\[([^\][]+)\]\(([^)\r\n]*)\)/g;
+const INLINE_TOKEN = /\{([^{}|\s]+)\|([^{}]+)\}|(!?)\[([^\][]+)\]\(([^)\r\n]*)\)/g;
+const CODE_SPAN = /`([^`]+)`/g;
+const HEADING_RE = /^\s*(#{1,6})\s+\S/;
+
+function maskCode(text, code = []) {
+  return String(text ?? '').replace(CODE_SPAN, (_, inner) => {
+    code.push(inner);
+    return `\u0005${code.length - 1}\u0005`;
+  });
+}
+
+function plainInline(text, code = null) {
+  const held = code ?? [];
+  const raw = String(text ?? '').replace(/[\r\n]+/g, ' ');
+  const masked = code ? raw : maskCode(raw, held);
+  return masked
+    .replace(INLINE_REF, (_, _target, words) => words)
+    .replace(MD_LINK, (_, _bang, label) => label)
     .replace(/^\s*#+\s*/, '')
     .replace(/(^|\s)#+\s+/g, '$1')
-    .replace(/`([^`]*)`/g, '$1')
     .replace(/`/g, '')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
     .replace(/(^|[^\w])\*([^*\n]+)\*(?!\w)/g, '$1$2')
+    .replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1$2')
     .replace(/\*\*/g, '')
+    .replace(/\u0005(\d+)\u0005/g, (_, n) => held[Number(n)] ?? '')
     .replace(/[\u00A0\u202F]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function textLines(text) {
+  const held = [];
+  const masked = String(text ?? '').replace(INLINE_TOKEN, (all) => {
+    held.push(all);
+    return `\u0000${held.length - 1}\u0000`;
+  });
+  return masked
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\u0000(\d+)\u0000/g, (_, n) => held[Number(n)] ?? '').trim())
+    .filter((line) => plainInline(line));
+}
+
+function plainLabel(text) {
+  const raw = String(text ?? '');
+  if (!/[\r\n]/.test(raw)) return plainInline(raw);
+  return plainInline(textLines(raw)[0] ?? '');
+}
+
+function lineIdentity(line) {
+  const code = [];
+  const refs = [];
+  const marked = maskCode(String(line ?? '').replace(/[\r\n]+/g, ' '), code).replace(
+    INLINE_TOKEN,
+    (_, target, words, bang, label, dest) => {
+      refs.push(
+        target != null
+          ? `\u0001r\u0002${target}\u0002${plainInline(words, code)}\u0001`
+          : `\u0001m${bang}\u0002${String(dest ?? '').trim()}\u0002${plainInline(label, code)}\u0001`,
+      );
+      return `\u0000${refs.length - 1}\u0000`;
+    },
+  );
+  return plainInline(marked, code).replace(/\u0000(\d+)\u0000/g, (_, n) => refs[Number(n)] ?? '');
+}
+
+const headingPath = (stack) => stack.map((h) => h.key).join('\u0004');
+
+function annotateLines(text, startStack = []) {
+  let stack = startStack;
+  const entries = [];
+  for (const line of textLines(text)) {
+    const key = lineIdentity(line);
+    const m = line.match(HEADING_RE);
+    const level = m ? m[1].length : 0;
+    const isHeading = level > 0;
+    if (isHeading) stack = [...stack.filter((h) => h.level < level), { level, key }];
+    const heading = headingPath(stack);
+    entries.push({ line, key, heading, level, isHeading, ctx: `${heading}\u0003${isHeading ? 'h' : 'l'}\u0003${key}` });
+  }
+  return { entries, stack };
 }
 
 const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;
@@ -377,8 +445,9 @@ function extractOptionMeta(decision, options) {
   const optBlock = blocks.find((b) => b.kind === 'options');
   const recommended = optBlock?.recommended ?? null;
   const reason = optBlock?.reason ?? '';
-  const leadBlock = blocks.find((b) => b.kind === 'text' && String(b.text ?? '').trim()) ?? null;
-  const leadText = leadBlock?.text ?? '';
+  const leadBlock = blocks.find((b) => b.kind === 'text' && textLines(b.text).length) ?? null;
+  const leadAnnotated = leadBlock ? annotateLines(leadBlock.text) : { entries: [], stack: [] };
+  const leadText = leadAnnotated.entries[0]?.line ?? '';
   const byLabel = new Map();
   for (const o of optBlock?.options ?? []) {
     if (o && typeof o === 'object' && o.label) byLabel.set(o.label, o);
@@ -395,7 +464,84 @@ function extractOptionMeta(decision, options) {
       }
     }
   }
-  const extraBlocks = blocks.filter((b) => b !== optBlock && !(b.kind === 'text' && leadBlock && b.text === leadText));
+  const leadKeys = new Set(leadAnnotated.entries.length ? [leadAnnotated.entries[0].ctx] : []);
+  const extraBlocks = [];
+  for (let i = 1; i < leadAnnotated.entries.length; i += 1) {
+    const entry = leadAnnotated.entries[i];
+    if (leadKeys.has(entry.ctx) && (!entry.isHeading || entry.heading === leadAnnotated.entries[i - 1].heading)) continue;
+    leadKeys.add(entry.ctx);
+    extraBlocks.push({
+      kind: 'text',
+      text: entry.line,
+      fromLead: true,
+      level: entry.level,
+      isHeading: entry.isHeading,
+      startsHeading: entry.isHeading,
+      levels: entry.isHeading ? [entry.level] : [],
+      ctx: entry.ctx,
+    });
+  }
+  let seenLead = !leadBlock;
+  let headingStack = leadAnnotated.stack;
+  let emittedHeading = headingPath(leadAnnotated.stack);
+  let pendingHeadings = [];
+  const flushPending = (into) => {
+    for (const h of pendingHeadings) {
+      if (h.heading !== emittedHeading && !emittedHeading.startsWith(`${h.heading}\u0004`)) {
+        if (into?.length) {
+          into.push(h);
+        } else {
+          extraBlocks.push({
+            kind: 'text',
+            text: h.line,
+            level: h.level,
+            isHeading: true,
+            startsHeading: true,
+            levels: [h.level],
+            blockKey: h.ctx,
+          });
+        }
+        emittedHeading = h.heading;
+      }
+    }
+    pendingHeadings = [];
+  };
+  for (const b of blocks) {
+    if (b === optBlock) continue;
+    if (b === leadBlock) {
+      seenLead = true;
+      continue;
+    }
+    if (b.kind === 'text') {
+      const annotated = annotateLines(b.text, headingStack);
+      if (!annotated.entries.length) continue;
+      headingStack = annotated.stack;
+      const kept = [];
+      for (const e of annotated.entries) {
+        if (seenLead && leadKeys.has(e.ctx)) {
+          if (e.isHeading) pendingHeadings = [...pendingHeadings.filter((h) => h.level < e.level), e];
+          continue;
+        }
+        if (e.isHeading) pendingHeadings = pendingHeadings.filter((h) => h.level < e.level);
+        if (pendingHeadings.length) flushPending(kept);
+        kept.push(e);
+        emittedHeading = e.heading;
+      }
+      if (!kept.length) continue;
+      extraBlocks.push({
+        kind: 'text',
+        text: kept.map((e) => e.line).join('\n'),
+        level: kept.length === 1 && kept[0].isHeading ? kept[0].level : 0,
+        isHeading: kept.length === 1 && kept[0].isHeading,
+        startsHeading: kept[0].isHeading,
+        levels: kept.filter((e) => e.isHeading).map((e) => e.level),
+        blockKey: kept.map((e) => e.ctx).join('\n'),
+      });
+      continue;
+    }
+    if (pendingHeadings.length) flushPending(null);
+    extraBlocks.push(b);
+  }
   return { recommended, reason, leadText, byLabel, tableFacts, extraBlocks };
 }
 
@@ -1320,8 +1466,6 @@ function receiptHtml(decId, decision) {
   return `<div class="ds-receipt" data-key="receipt-${esc(decId)}" role="status"></div>`;
 }
 
-const INLINE_REF = /\{([^{}|\s]+)\|([^{}]+)\}/g;
-
 function leadCiteIds(text) {
   const ids = new Set();
   for (const [, target] of String(text ?? '').matchAll(INLINE_REF)) {
@@ -1333,7 +1477,7 @@ function leadCiteIds(text) {
 function renderInline(text, lead = null) {
   const tokens = [];
   const marked = String(text ?? '').replace(INLINE_REF, (_, target, words) => {
-    const label = plainLabel(words);
+    const label = plainInline(words);
     if (citationOf(target)) {
       const open = lead?.cite === target;
       const key = lead ? controlKey('lead-cite-ref', lead.id, target) : controlKey('cite-ref', target);
@@ -1358,7 +1502,7 @@ function renderInline(text, lead = null) {
 
 function renderFallbackBlocks(blocks) {
   return (blocks ?? []).map((b) => {
-    if (b.kind === 'text' && String(b.text ?? '').trim()) return `<p>${renderInline(b.text)}</p>`;
+    if (b.kind === 'text') return textLines(b.text).map((line) => `<p>${renderInline(line)}</p>`).join('');
     if (b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)) {
       return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(plainLabel(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     }
@@ -1370,14 +1514,66 @@ function renderFallbackBlocks(blocks) {
 const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');
 
 function renderEvidenceBody(meta, decPage, pageId) {
-  const summary = String(decPage?.summary ?? '').trim();
+  const summaryAnnotated = annotateLines(decPage?.summary);
+  const summaryLines = summaryAnnotated.entries.map((e) => e.line);
   const detailBlocks = pageDetailBlocks(decPage);
-  const pageTexts = new Set(detailBlocks.filter((b) => b.kind === 'text').map((b) => String(b.text ?? '').trim()).filter(Boolean));
-  if (summary) pageTexts.add(summary);
-  const extraHtml = renderFallbackBlocks(meta.extraBlocks.filter((b) => !(b.kind === 'text' && pageTexts.has(String(b.text ?? '').trim()))));
+  const pageLineKeys = new Set(summaryAnnotated.entries.map((e) => e.ctx));
+  const pageBlockKeys = new Set(
+    summaryAnnotated.entries.length
+      ? [summaryAnnotated.entries.map((e) => e.ctx).join('\n'), ...summaryAnnotated.entries.map((e) => e.ctx)]
+      : [],
+  );
+  let pageStack = [];
+  for (const b of detailBlocks) {
+    if (b.kind !== 'text') continue;
+    const annotated = annotateLines(b.text, pageStack);
+    pageStack = annotated.stack;
+    if (!annotated.entries.length) continue;
+    pageBlockKeys.add(annotated.entries.map((e) => e.ctx).join('\n'));
+    for (const e of annotated.entries) pageLineKeys.add(e.ctx);
+  }
+  const keepExtra = meta.extraBlocks.map((b) => {
+    if (b.kind !== 'text') return true;
+    if (b.fromLead) return !pageLineKeys.has(b.ctx);
+    return Boolean(b.blockKey) && !pageBlockKeys.has(b.blockKey);
+  });
+  const active = [];
+  const flushActive = () => {
+    for (const h of active) {
+      if (h.index >= 0) {
+        keepExtra[h.index] = true;
+        h.index = -1;
+      }
+    }
+  };
+  for (let i = 0; i < meta.extraBlocks.length; i += 1) {
+    const b = meta.extraBlocks[i];
+    if (b.kind !== 'text') {
+      flushActive();
+      continue;
+    }
+    if (b.isHeading) {
+      const level = b.level;
+      while (active.length && active[active.length - 1].level >= level) active.pop();
+      if (keepExtra[i]) {
+        flushActive();
+        active.push({ level, index: -1 });
+      } else {
+        active.push({ level, index: i });
+      }
+      continue;
+    }
+    if (keepExtra[i] && !b.startsHeading) flushActive();
+    for (const level of b.levels ?? []) {
+      while (active.length && active[active.length - 1].level >= level) active.pop();
+      if (keepExtra[i]) flushActive();
+      active.push({ level, index: -1 });
+    }
+  }
+  const extraHtml = renderFallbackBlocks(meta.extraBlocks.filter((_, i) => keepExtra[i]));
   const pageHtml = decPage?.rows
-    ? (summary || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
-    : `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${renderFallbackBlocks(detailBlocks)}`;
+    ? (summaryLines.length || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
+    : `${summaryLines.map((line) => `<p><strong>${renderInline(line)}</strong></p>`).join('')}${renderFallbackBlocks(detailBlocks)}`;
   return `${extraHtml}${pageHtml}`;
 }
 
@@ -3003,12 +3199,13 @@ document.addEventListener('input', (event) => {
     const id = event.target.dataset.optFilter;
     const dec = decisionOf(id);
     const options = dec?.options ?? (view?.queue?.find((q) => q.id === id)?.options ?? []);
-    const st = uiFor(id, options, extractOptionMeta(dec, options).recommended);
+    const meta = extractOptionMeta(dec, options);
+    const st = uiFor(id, options, meta.recommended);
     st.filter = event.target.value;
     if (st.filter.trim()) {
       const q = st.filter.trim().toLowerCase();
       const firstMatch = options.find((lbl) => {
-        const info = extractOptionMeta(dec, options).byLabel.get(lbl);
+        const info = meta.byLabel.get(lbl);
         return `${lbl} ${info?.detail ?? ''} ${info?.cost ?? ''}`.toLowerCase().includes(q);
       });
       if (firstMatch) st.focused = firstMatch;
