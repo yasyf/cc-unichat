@@ -9,11 +9,14 @@ function createMemoryStorage() {
   };
 }
 
-const makeCurrent = (version, open, extra = {}) => ({
+const makeInlineCurrent = (version, open, extra = {}) => ({
+  inline: { version, open, ...extra },
+});
+
+const makeRefCurrent = (version, open) => ({
   version,
   open,
   ref: `ref-v${version}`,
-  inline: { open, ...extra },
 });
 
 async function runDropBeforeSaveAcrossReload() {
@@ -22,6 +25,7 @@ async function runDropBeforeSaveAcrossReload() {
   let seq = 0;
   const makeKey = () => `key-before-${++seq}`;
   const persistedRecords = [];
+  const sentWrites = [];
   let sendCount = 0;
   let sendMode = 'drop';
   const readQueries = [];
@@ -29,14 +33,16 @@ async function runDropBeforeSaveAcrossReload() {
 
   const send = async (payload) => {
     sendCount += 1;
+    sentWrites.push(structuredClone(payload));
     persistedRecords.push(JSON.parse(storage.getItem(storageKey)));
     if (sendMode === 'drop') throw new Error('offline drop before save');
     return {
+      type: 'key_status',
       binding: payload.binding,
       as_of: { epoch: 2, position: 20 },
-      key_status: 'recorded',
+      status: 'recorded',
       receipt: { answer: payload.answer },
-      current: makeCurrent(4, false, { option: payload.answer.option }),
+      current: makeInlineCurrent(5, false, { answer: payload.answer }),
     };
   };
   const readStatus = async (query) => {
@@ -49,7 +55,7 @@ async function runDropBeforeSaveAcrossReload() {
   const beforeReload = createAnswerRecovery({
     driveId: 'drive-harbor',
     decisionId: 'dec-rollout',
-    current: makeCurrent(3, true),
+    current: makeInlineCurrent(3, true),
     asOf: { epoch: 2, position: 10 },
     storage,
     makeKey,
@@ -65,7 +71,7 @@ async function runDropBeforeSaveAcrossReload() {
   const afterReload = createAnswerRecovery({
     driveId: 'drive-harbor',
     decisionId: 'dec-rollout',
-    current: makeCurrent(3, true),
+    current: makeInlineCurrent(3, true),
     asOf: { epoch: 2, position: 14 },
     storage,
     makeKey,
@@ -75,15 +81,15 @@ async function runDropBeforeSaveAcrossReload() {
 
   const onReloadBeforeRestore = afterReload.state();
   const blockedPickOnReload = await afterReload.pick('Move to weekend');
-  const afterOpenView = afterReload.updateCurrent(makeCurrent(3, true), { epoch: 2, position: 15 });
+  const afterOpenView = afterReload.updateCurrent(makeInlineCurrent(3, true), { epoch: 2, position: 15 });
 
   const binding = { key: 'key-before-1', drive_id: 'drive-harbor', decision_id: 'dec-rollout' };
   replies.push(
     'throw',
-    { binding, as_of: { epoch: 2, position: 15 }, key_status: 'pending' },
-    { binding, as_of: { epoch: 2, position: 16 }, key_status: 'absent', authoritative: true, current: makeCurrent(3, true) },
-    { binding, as_of: { epoch: 2, position: 17 }, key_status: 'absent', fence: { kind: 'log-cutoff', at: 17 }, current: { version: 3, open: true, ref: 'ref-v3' } },
-    { binding, as_of: { epoch: 2, position: 18 }, key_status: 'absent', fence: { kind: 'log-cutoff', at: 18 }, current: makeCurrent(3, true) },
+    { type: 'key_status', binding, as_of: { epoch: 2, position: 15 }, status: 'pending' },
+    { type: 'key_status', binding, as_of: { epoch: 2, position: 16 }, status: 'absent', authoritative: true, current: makeInlineCurrent(3, true) },
+    { type: 'key_status', binding, as_of: { epoch: 2, position: 17 }, status: 'absent', fence: { kind: 'log-cutoff', at: 17 }, current: makeRefCurrent(3, true) },
+    { type: 'key_status', binding, as_of: { epoch: 2, position: 18 }, status: 'absent', fence: { kind: 'log-cutoff', at: 18 }, current: makeInlineCurrent(4, true) },
   );
 
   await afterReload.restore();
@@ -105,6 +111,7 @@ async function runDropBeforeSaveAcrossReload() {
   return {
     initialCanPick,
     persistedRecords,
+    sentWrites,
     afterDrop,
     sendsAfterDrop,
     onReloadBeforeRestore,
@@ -131,7 +138,7 @@ async function runSavedBeforeReplyAndNewerCurrent() {
   const beforeReload = createAnswerRecovery({
     driveId: 'drive-harbor',
     decisionId: 'dec-rollout',
-    current: makeCurrent(2, true),
+    current: makeInlineCurrent(2, true),
     asOf: { epoch: 1, position: 20 },
     storage,
     makeKey: () => 'key-saved-1',
@@ -144,37 +151,39 @@ async function runSavedBeforeReplyAndNewerCurrent() {
   const afterReload = createAnswerRecovery({
     driveId: 'drive-harbor',
     decisionId: 'dec-rollout',
-    current: makeCurrent(2, true),
+    current: makeInlineCurrent(2, true),
     asOf: { epoch: 1, position: 20 },
     storage,
     makeKey: () => 'key-saved-unused',
     readStatus: async () => ({
+      type: 'key_status',
       binding,
       as_of: { epoch: 1, position: 24 },
-      key_status: 'recorded',
+      status: 'recorded',
       receipt: { answer: { action: 'pick', option: 'Keep current window' } },
-      current: makeCurrent(3, false, { option: 'Keep current window' }),
+      current: makeInlineCurrent(3, false, { answer: { action: 'pick', option: 'Keep current window' } }),
     }),
     send: async () => { sendCount += 1; throw new Error('must not resend'); },
   });
 
-  afterReload.updateCurrent(makeCurrent(4, true, { option: 'Defer to Tuesday' }), { epoch: 1, position: 24 });
+  afterReload.updateCurrent(makeInlineCurrent(4, true), { epoch: 1, position: 24 });
   await afterReload.restore();
 
   const direct = createAnswerRecovery({
     driveId: 'drive-harbor',
     decisionId: 'dec-backup',
-    current: makeCurrent(2, true),
+    current: makeInlineCurrent(2, true),
     asOf: { epoch: 1, position: 30 },
     storage: createMemoryStorage(),
     makeKey: () => 'key-saved-direct',
     readStatus: async () => { throw new Error('unused'); },
     send: async (payload) => ({
+      type: 'key_status',
       binding: payload.binding,
       as_of: { epoch: 1, position: 35 },
-      key_status: 'recorded',
-      receipt: { answer: { action: 'pick', option: 'Keep current window' } },
-      current: makeCurrent(5, false, { option: 'Defer to Tuesday' }),
+      status: 'recorded',
+      receipt: { answer: payload.answer },
+      current: makeInlineCurrent(5, false, { answer: { action: 'pick', option: 'Defer to Tuesday' } }),
     }),
   });
   await direct.pick('Keep current window');
@@ -193,48 +202,71 @@ async function runClosedElsewhereAndRefused() {
   const closedCtrl = createAnswerRecovery({
     driveId: 'drive-harbor',
     decisionId: 'dec-rollout',
-    current: makeCurrent(1, true),
+    current: makeInlineCurrent(1, true),
     asOf: { epoch: 1, position: 5 },
     storage: closedStorage,
     makeKey: () => 'key-closed-1',
     send: async () => { throw new Error('drop'); },
     readStatus: async () => ({
+      type: 'key_status',
       binding: closedBinding,
       as_of: { epoch: 1, position: 8 },
-      key_status: 'absent',
+      status: 'absent',
       fence: { kind: 'epoch-barrier', at: '2026-12-17T03:00:00Z' },
-      current: makeCurrent(2, false, { winner: 'Answered in Slack' }),
+      current: makeInlineCurrent(2, false, { answer: { action: 'pick', option: 'Move to weekend' } }),
     }),
   });
   await closedCtrl.pick('Keep current window');
   await closedCtrl.restore();
   const closedState = closedCtrl.state();
-  const closedAfterOpenUpdate = closedCtrl.updateCurrent(makeCurrent(3, true), { epoch: 1, position: 9 });
+  const closedAfterOpenUpdate = closedCtrl.updateCurrent(makeInlineCurrent(3, true), { epoch: 1, position: 9 });
 
   const refusedStorage = createMemoryStorage();
   let refusedSends = 0;
   const refusedBinding = { key: 'key-refused-1', drive_id: 'drive-harbor', decision_id: 'dec-backup' };
+  const refusedReply = {
+    type: 'key_status',
+    binding: refusedBinding,
+    as_of: { epoch: 1, position: 12 },
+    status: 'refused',
+    refusal: { reason: 'already_closed', winner: { answer: { action: 'pick', option: 'Move to weekend' }, source: 'chat' } },
+    current: makeRefCurrent(2, false),
+  };
   const refusedCtrl = createAnswerRecovery({
     driveId: 'drive-harbor',
     decisionId: 'dec-backup',
-    current: makeCurrent(1, true),
+    current: makeInlineCurrent(1, true),
     asOf: { epoch: 1, position: 10 },
     storage: refusedStorage,
     makeKey: () => 'key-refused-1',
     send: async () => { refusedSends += 1; throw new Error('drop'); },
-    readStatus: async () => ({
-      binding: refusedBinding,
-      as_of: { epoch: 1, position: 12 },
-      key_status: 'refused',
-      refusal: { reason: 'already_closed', winner: { option: 'Move to weekend', source: 'chat' } },
-      current: makeCurrent(2, false, { winner: 'Move to weekend' }),
-    }),
+    readStatus: async () => structuredClone(refusedReply),
   });
   await refusedCtrl.pick('Keep current window');
   await refusedCtrl.restore();
   const refusedState = refusedCtrl.state();
-  const refusedAfterOpenUpdate = refusedCtrl.updateCurrent(makeCurrent(3, true), { epoch: 1, position: 13 });
+  const refusedAfterOpenUpdate = refusedCtrl.updateCurrent(makeInlineCurrent(3, true), { epoch: 1, position: 13 });
   const blockedPickAfterRefused = await refusedCtrl.pick('Defer to Tuesday');
+
+  const reloadedReadQueries = [];
+  const reloadedRefusedCtrl = createAnswerRecovery({
+    driveId: 'drive-harbor',
+    decisionId: 'dec-backup',
+    current: makeInlineCurrent(1, true),
+    asOf: { epoch: 1, position: 12 },
+    storage: refusedStorage,
+    makeKey: () => 'key-refused-unused',
+    send: async () => { refusedSends += 1; throw new Error('must not write after refusal reload'); },
+    readStatus: async (query) => {
+      reloadedReadQueries.push(structuredClone(query));
+      return structuredClone(refusedReply);
+    },
+  });
+  const reloadedRefusedBeforeRestore = reloadedRefusedCtrl.state();
+  await reloadedRefusedCtrl.restore();
+  await reloadedRefusedCtrl.restore();
+  const reloadedRefusedState = reloadedRefusedCtrl.state();
+  const blockedPickAfterReload = await reloadedRefusedCtrl.pick('Defer to Tuesday');
 
   return {
     closedState,
@@ -244,7 +276,11 @@ async function runClosedElsewhereAndRefused() {
     refusedAfterOpenUpdate,
     blockedPickAfterRefused,
     refusedSends,
-    refusedStorageAfter: refusedStorage.getItem(pendingStorageKey('drive-harbor', 'dec-backup')),
+    refusedStorageAfter: JSON.parse(refusedStorage.getItem(pendingStorageKey('drive-harbor', 'dec-backup'))),
+    reloadedRefusedBeforeRestore,
+    reloadedReadQueries,
+    reloadedRefusedState,
+    blockedPickAfterReload,
   };
 }
 
@@ -258,19 +294,20 @@ async function runHungSendReadStaleAndBinding() {
 
   const readReplies = [
     null,
-    { binding: { key: 'key-other', drive_id: 'drive-harbor', decision_id: 'dec-rollout' }, as_of: { epoch: 2, position: 99 }, key_status: 'recorded', receipt: { answer: { action: 'pick', option: 'Wrong key' } }, current: makeCurrent(9, false) },
-    { binding: { key: 'key-hung-1', drive_id: 'drive-canyon', decision_id: 'dec-rollout' }, as_of: { epoch: 2, position: 99 }, key_status: 'recorded', receipt: { answer: { action: 'pick', option: 'Wrong drive' } }, current: makeCurrent(9, false) },
-    { binding: { key: 'key-hung-1', drive_id: 'drive-harbor', decision_id: 'dec-backup' }, as_of: { epoch: 2, position: 99 }, key_status: 'recorded', receipt: { answer: { action: 'pick', option: 'Wrong decision' } }, current: makeCurrent(9, false) },
-    { binding, as_of: { epoch: 2, position: 15 }, key_status: 'pending' },
-    { binding, as_of: { epoch: 2, position: 14 }, key_status: 'absent', fence: { kind: 'log-cutoff', at: 14 }, current: makeCurrent(1, true) },
-    { binding, as_of: { epoch: 1, position: 999 }, key_status: 'recorded', receipt: { answer: { action: 'pick', option: 'Stale epoch' } }, current: makeCurrent(2, false) },
-    { binding, as_of: { epoch: 3, position: 1 }, key_status: 'recorded', receipt: { answer: { action: 'pick', option: 'Keep current window' } }, current: makeCurrent(2, false, { option: 'Keep current window' }) },
+    { type: 'key_status', binding: { key: 'key-other', drive_id: 'drive-harbor', decision_id: 'dec-rollout' }, as_of: { epoch: 2, position: 99 }, status: 'recorded', receipt: { answer: { action: 'pick', option: 'Wrong key' } }, current: makeInlineCurrent(9, false) },
+    { type: 'key_status', binding: { key: 'key-hung-1', drive_id: 'drive-canyon', decision_id: 'dec-rollout' }, as_of: { epoch: 2, position: 99 }, status: 'recorded', receipt: { answer: { action: 'pick', option: 'Wrong drive' } }, current: makeInlineCurrent(9, false) },
+    { type: 'key_status', binding: { key: 'key-hung-1', drive_id: 'drive-harbor', decision_id: 'dec-backup' }, as_of: { epoch: 2, position: 99 }, status: 'recorded', receipt: { answer: { action: 'pick', option: 'Wrong decision' } }, current: makeInlineCurrent(9, false) },
+    { type: 'key_status', binding, as_of: { epoch: 2, position: 15 }, status: 'pending' },
+    { binding, as_of: { epoch: 2, position: 16 }, key_status: 'recorded', receipt: { answer: { action: 'pick', option: 'Legacy alias' } }, current: makeInlineCurrent(9, false) },
+    { type: 'key_status', binding, as_of: { epoch: 2, position: 14 }, status: 'absent', fence: { kind: 'log-cutoff', at: 14 }, current: makeInlineCurrent(1, true) },
+    { type: 'key_status', binding, as_of: { epoch: 1, position: 999 }, status: 'recorded', receipt: { answer: { action: 'pick', option: 'Stale epoch' } }, current: makeInlineCurrent(2, false) },
+    { type: 'key_status', binding, as_of: { epoch: 3, position: 1 }, status: 'recorded', receipt: { answer: { action: 'pick', option: 'Keep current window' } }, current: makeInlineCurrent(2, false, { answer: { action: 'pick', option: 'Keep current window' } }) },
   ];
 
   const ctrl = createAnswerRecovery({
     driveId: 'drive-harbor',
     decisionId: 'dec-rollout',
-    current: makeCurrent(1, true),
+    current: makeInlineCurrent(1, true),
     asOf: { epoch: 2, position: 10 },
     storage,
     makeKey: () => 'key-hung-1',
@@ -282,7 +319,7 @@ async function runHungSendReadStaleAndBinding() {
       const idx = readCallIndex++;
       if (idx === 0) {
         return new Promise((resolve) => {
-          releaseHungRead = () => resolve({ binding, as_of: { epoch: 3, position: 2 }, key_status: 'pending' });
+          releaseHungRead = () => resolve({ type: 'key_status', binding, as_of: { epoch: 3, position: 2 }, status: 'pending' });
         });
       }
       return readReplies[idx];
@@ -290,8 +327,8 @@ async function runHungSendReadStaleAndBinding() {
   });
 
   const noop = async () => ({});
-  const otherDecision = createAnswerRecovery({ driveId: 'drive-harbor', decisionId: 'dec-backup', current: makeCurrent(1, true), asOf: { epoch: 2, position: 10 }, storage, readStatus: noop, send: noop });
-  const otherDrive = createAnswerRecovery({ driveId: 'drive-canyon', decisionId: 'dec-rollout', current: makeCurrent(1, true), asOf: { epoch: 2, position: 10 }, storage, readStatus: noop, send: noop });
+  const otherDecision = createAnswerRecovery({ driveId: 'drive-harbor', decisionId: 'dec-backup', current: makeInlineCurrent(1, true), asOf: { epoch: 2, position: 10 }, storage, readStatus: noop, send: noop });
+  const otherDrive = createAnswerRecovery({ driveId: 'drive-canyon', decisionId: 'dec-rollout', current: makeInlineCurrent(1, true), asOf: { epoch: 2, position: 10 }, storage, readStatus: noop, send: noop });
 
   const hungSendPromise = ctrl.pick('Keep current window');
   const duringHungSend = ctrl.state();
@@ -303,6 +340,7 @@ async function runHungSendReadStaleAndBinding() {
   const wrongDecisionReply = await ctrl.recheck();
   await ctrl.recheck();
   const afterPending = ctrl.state();
+  const legacyReply = await ctrl.recheck();
   const stalePosReply = await ctrl.recheck();
   const staleEpochReply = await ctrl.recheck();
   await ctrl.restore();
@@ -321,6 +359,7 @@ async function runHungSendReadStaleAndBinding() {
     wrongDriveReply,
     wrongDecisionReply,
     afterPending,
+    legacyReply,
     stalePosReply,
     staleEpochReply,
     afterRecovered,

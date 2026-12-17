@@ -29,6 +29,12 @@ function matchesBinding(actual, expected) {
     && actual.decision_id === expected.decision_id;
 }
 
+function currentVersion(cur) {
+  if (!cur || typeof cur !== 'object') return null;
+  const v = cur.inline?.version ?? cur.version;
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
 function isDecisionOpen(cur) {
   if (!cur || typeof cur !== 'object') return false;
   return typeof cur.inline?.open === 'boolean' ? cur.inline.open : cur.open === true;
@@ -38,27 +44,36 @@ function isDecisionClosed(cur) {
   return !!cur && typeof cur === 'object' && (cur.inline?.open === false || cur.open === false);
 }
 
+function normalizeAnswer(value) {
+  if (!value || typeof value !== 'object' || typeof value.action !== 'string' || !value.action) return null;
+  return clone(value);
+}
+
 function extractWinner(cur) {
-  const inline = cur?.inline && typeof cur.inline === 'object' ? cur.inline : null;
-  return inline?.winner ?? inline?.answer ?? inline?.option ?? cur?.winner ?? cur?.answer ?? null;
+  if (!cur || typeof cur !== 'object' || cur.inline?.open !== false) return null;
+  return normalizeAnswer(cur.inline.answer);
 }
 
 function readPending(storage, storageKey, driveId, decisionId) {
   const raw = storage?.getItem(storageKey);
   if (!raw) return null;
   const parsed = JSON.parse(raw);
-  const { binding, answer, send_started } = parsed ?? {};
+  const { type, binding, answer, send_started } = parsed ?? {};
+  const normalizedAnswer = normalizeAnswer(answer);
   if (
-    !binding || typeof binding.key !== 'string' || !binding.key
+    type !== 'client_pending'
+    || !binding || typeof binding.key !== 'string' || !binding.key
     || binding.drive_id !== driveId || binding.decision_id !== decisionId
-    || !answer || answer.action !== 'pick' || typeof answer.option !== 'string' || !answer.option
+    || !normalizedAnswer
+    || (normalizedAnswer.action === 'pick' && (typeof normalizedAnswer.option !== 'string' || !normalizedAnswer.option))
     || typeof send_started !== 'boolean'
   ) {
     throw new Error(`Invalid pending answer record for ${storageKey}`);
   }
   return {
+    type: 'client_pending',
     binding: { key: binding.key, drive_id: binding.drive_id, decision_id: binding.decision_id },
-    answer: { action: 'pick', option: answer.option },
+    answer: normalizedAnswer,
     decision_version_seen: parsed.decision_version_seen ?? null,
     created_under: normalizeCursor(parsed.created_under),
     send_started,
@@ -68,7 +83,7 @@ function readPending(storage, storageKey, driveId, decisionId) {
 export function createAnswerRecovery({
   driveId,
   decisionId,
-  current: initialCurrent = { version: null, open: true, ref: null, inline: { open: true } },
+  current: initialCurrent = { inline: { version: null, open: true } },
   asOf = null,
   storage = globalThis.localStorage ?? null,
   readStatus,
@@ -104,7 +119,7 @@ export function createAnswerRecovery({
   let latestAsOf = maxCursor(initAsOf, pending?.created_under ?? null);
   let receipt = null;
   let refusal = null;
-  let winner = !pending && isDecisionClosed(current) ? clone(extractWinner(current)) : null;
+  let winner = !pending && isDecisionClosed(current) ? extractWinner(current) : null;
   let fence = null;
   let phase = pending ? 'unknown' : isDecisionClosed(current) ? 'closed' : 'idle';
   let requestSeq = 0;
@@ -138,14 +153,11 @@ export function createAnswerRecovery({
 
   function mergeCurrent(next) {
     if (!next || typeof next !== 'object') return;
-    if (current && typeof current.version === 'number' && typeof next.version === 'number') {
-      if (next.version < current.version) return;
-      if (next.version === current.version) {
-        const merged = clone(next);
-        if (merged.inline == null && current.inline != null) merged.inline = clone(current.inline);
-        current = merged;
-        return;
-      }
+    const curVer = currentVersion(current);
+    const nextVer = currentVersion(next);
+    if (curVer !== null && nextVer !== null) {
+      if (nextVer < curVer) return;
+      if (nextVer === curVer && next.inline == null && current.inline != null) return;
     }
     current = clone(next);
   }
@@ -161,7 +173,11 @@ export function createAnswerRecovery({
   }
 
   function finishRequest(reply, reqBinding, reqSeq, fallbackPhase) {
-    if (!matchesBinding(reply?.binding, reqBinding)) {
+    if (!reply || typeof reply !== 'object' || reply.type !== 'key_status') {
+      settlePendingPhase(reqBinding, reqSeq, fallbackPhase);
+      return { ok: false, ignored: true, reason: 'invalid_reply_type', state: state() };
+    }
+    if (!matchesBinding(reply.binding, reqBinding)) {
       settlePendingPhase(reqBinding, reqSeq, fallbackPhase);
       return { ok: false, ignored: true, reason: 'binding_mismatch', state: state() };
     }
@@ -191,7 +207,7 @@ export function createAnswerRecovery({
     }
     if (reply.current) mergeCurrent(reply.current);
 
-    const status = reply.key_status;
+    const status = reply.status;
     if (status === 'recorded') {
       receipt = clone(reply.receipt ?? null);
       refusal = null;
@@ -202,25 +218,25 @@ export function createAnswerRecovery({
     } else if (status === 'refused') {
       receipt = null;
       refusal = clone(reply.refusal ?? null);
-      winner = clone(reply.refusal?.winner ?? null);
+      winner = normalizeAnswer(reply.refusal?.winner?.answer) ?? extractWinner(current);
       fence = null;
-      clearPendingRecord();
+      pending = null;
       phase = 'refused';
     } else if (status === 'absent') {
-      const closedByReply = reply.current?.inline?.open === false || reply.current?.open === false;
+      const closedByReply = isDecisionClosed(reply.current) && isDecisionClosed(current);
       const fenced = hasFence(reply.fence);
       if (closedByReply || (fenced && isDecisionClosed(current))) {
         receipt = null;
         refusal = null;
-        winner = clone(extractWinner(current));
-        fence = fenced ? { kind: reply.fence.kind, at: clone(reply.fence.at) } : null;
+        winner = extractWinner(current);
+        fence = fenced ? clone(reply.fence) : null;
         clearPendingRecord();
         phase = 'closed';
       } else if (fenced && reply.current?.open !== false && reply.current?.inline?.open === true && !isDecisionClosed(current)) {
         receipt = null;
         refusal = null;
         winner = null;
-        fence = { kind: reply.fence.kind, at: clone(reply.fence.at) };
+        fence = clone(reply.fence);
         clearPendingRecord();
         phase = 'idle';
       } else {
@@ -255,7 +271,7 @@ export function createAnswerRecovery({
     mergeCurrent(nextCurrent);
     if (pending === null && !FINAL_PHASES.has(phase)) {
       if (isDecisionClosed(current)) {
-        winner = clone(extractWinner(current));
+        winner = extractWinner(current);
         receipt = null;
         phase = 'closed';
       } else if (isDecisionOpen(current)) {
@@ -281,11 +297,20 @@ export function createAnswerRecovery({
     }
 
     const record = {
+      type: 'client_pending',
       binding: { key, drive_id: driveId, decision_id: decisionId },
       answer: { action: 'pick', option },
-      decision_version_seen: options?.decision_version_seen !== undefined ? options.decision_version_seen : (current?.version ?? null),
+      decision_version_seen: options?.decision_version_seen !== undefined ? options.decision_version_seen : currentVersion(current),
       created_under: createdUnder,
       send_started: true,
+    };
+
+    const write = {
+      type: 'write',
+      binding: { ...record.binding },
+      answer: { ...record.answer },
+      decision_version_seen: record.decision_version_seen,
+      created_under: record.created_under ? { ...record.created_under } : null,
     };
 
     storage.setItem(storageKey, JSON.stringify(record));
@@ -299,7 +324,7 @@ export function createAnswerRecovery({
     notify();
 
     try {
-      return finishRequest(await send(clone(record)), record.binding, mySeq, 'unknown');
+      return finishRequest(await send(write), record.binding, mySeq, 'unknown');
     } catch {
       return failRequest(record.binding, mySeq);
     }
@@ -315,6 +340,7 @@ export function createAnswerRecovery({
     notify();
 
     const query = {
+      type: 'status',
       binding: { ...reqBinding },
       created_under: reqPending.created_under ? { ...reqPending.created_under } : null,
     };
