@@ -164,6 +164,10 @@ function cachedQueueCount(driveId) {
   return cached?.view?.queue ? cached.view.queue.length : null;
 }
 
+function waitingCountLabel(count, live) {
+  return live ? `${count} waiting` : `last seen ${count} waiting`;
+}
+
 const VIEW_MAPS = new Set(['pages', 'tasks', 'asks', 'decisions', 'changes', 'citations', 'links']);
 
 function applyView(current, patch) {
@@ -823,8 +827,9 @@ function renderHeader() {
     ? filteredDrives.map((d) => {
       const label = driveLabel(d.id, drives);
       const active = activeId != null && d.id === activeId;
+      const live = !switching && !refreshing && view?.drive === d.id;
       const cnt = cachedQueueCount(d.id);
-      const badge = cnt == null ? '' : `<span class="ds-drive-badge${cnt === 0 ? ' zero' : ''}">${cnt === 0 ? '0 waiting' : `${cnt} waiting`}</span>`;
+      const badge = cnt == null ? '' : `<span class="ds-drive-badge${cnt === 0 ? ' zero' : ''}${live ? '' : ' cached'}">${waitingCountLabel(cnt, live)}</span>`;
       return `<a href="${esc(withDrive('#/queue', d.id))}" class="collection-link drive-link ${active ? 'selected' : ''}" data-drive="${esc(d.id)}"${active ? ' aria-current="true"' : ''}><span class="project-symbol" aria-hidden="true"></span><span class="ds-drive-label">${esc(label)}</span>${badge}</a>`;
     }).join('')
     : '<p class="ds-switcher-empty">No matching drives.</p>';
@@ -1287,7 +1292,7 @@ function renderEmptyDriveMain() {
     .sort((a, b) => (b.count ?? -1) - (a.count ?? -1));
   const jump = others.find((d) => (d.count ?? 0) > 0) ?? others[0] ?? null;
   const jumpHtml = jump
-    ? `<a class="ds-pick-btn drive-link" href="${esc(withDrive('#/queue', jump.id))}" data-drive="${esc(jump.id)}">${esc(jump.title)}${jump.count ? ` · ${jump.count} waiting` : ''} →</a>`
+    ? `<a class="ds-pick-btn drive-link" href="${esc(withDrive('#/queue', jump.id))}" data-drive="${esc(jump.id)}">${esc(jump.title)}${jump.count ? ` · ${waitingCountLabel(jump.count, false)}` : ''} →</a>`
     : '';
   return `<section class="ds-empty-card">
     <h1 class="ds-empty-title">Nothing waits on you in ${esc(title)}</h1>
