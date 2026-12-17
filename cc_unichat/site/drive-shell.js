@@ -1159,9 +1159,17 @@ function renderInline(text, lead = null) {
   return esc(plainLabel(marked)).replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[Number(n)] ?? '');
 }
 
-function renderFallbackBlocks(blocks) {
+function renderFallbackBlocks(blocks, scope = 'fallback') {
+  const seen = new Map();
   return (blocks ?? []).map((b) => {
-    if (b.kind === 'text') return textLines(b.text).map((line) => `<p>${renderInline(line)}</p>`).join('');
+    if (b.kind === 'text') {
+      return textLines(b.text).map((line) => {
+        const key = lineIdentity(line);
+        const count = seen.get(key) ?? 0;
+        seen.set(key, count + 1);
+        return `<p data-key="${esc(controlKey('fallback-line', scope, key, count))}">${renderInline(line)}</p>`;
+      }).join('');
+    }
     if (b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)) {
       return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(plainLabel(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     }
@@ -1190,10 +1198,10 @@ function renderEvidenceBody(meta, decPage, pageId) {
     const keys = textLines(b.text).map(lineIdentity);
     if (!keys.length) return false;
     return b.fromLead ? !pageLineKeys.has(keys[0]) : !pageBlockKeys.has(keys.join('\n'));
-  }));
+  }), 'extra');
   const pageHtml = decPage?.rows
     ? (summaryLines.length || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
-    : `${summaryLines.map((line) => `<p><strong>${renderInline(line)}</strong></p>`).join('')}${renderFallbackBlocks(detailBlocks)}`;
+    : `${summaryLines.map((line) => `<p><strong>${renderInline(line)}</strong></p>`).join('')}${renderFallbackBlocks(detailBlocks, 'page')}`;
   return `${extraHtml}${pageHtml}`;
 }
 

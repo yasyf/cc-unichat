@@ -19354,3 +19354,218 @@ async def test_drive_shell_multiline_lead_sources_once_without_losing_measuremen
         assert sg["hasFold"] is False
         assert sg["diffText"] == "Confirm cedar bench delivery window."
         assert sg["overflow"] <= 1
+
+
+@pytest.mark.anyio
+async def test_drive_shell_fallback_evidence_link_focus_survives_paragraph_reorder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/pottery", {"text": "Kiln firing schedule"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-pottery", "channel": None})
+    daemon.submit("task", d1, {"brief": "Check kiln thermocouple", "needs": {"node": "work"}})
+    daemon.submit(
+        "page",
+        d1,
+        {"title": "North kiln log", "blocks": [{"kind": "text", "text": "Pyrometer ramp stayed within 3 C."}]},
+    )
+    page_a = f"page-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        d1,
+        {"title": "South glaze chart", "blocks": [{"kind": "text", "text": "Matte stoneware held through soak."}]},
+    )
+    page_b = f"page-{daemon.state.seq}"
+
+    opts = {"kind": "options", "options": [{"label": "Cone 6 slow"}, {"label": "Cone 6 medium"}]}
+    para_a = f"Review {{{page_a}|North kiln log}} before stacking shelves."
+    para_b = f"Compare {{{page_b}|South glaze chart}} for cooling slope."
+    doc_ab = {
+        "title": "Pick kiln firing profile",
+        "blocks": [
+            {"kind": "text", "text": "Pick kiln firing profile."},
+            {"kind": "text", "text": para_a},
+            {"kind": "text", "text": para_b},
+            opts,
+        ],
+    }
+    doc_ba = {
+        "title": "Pick kiln firing profile",
+        "blocks": [
+            {"kind": "text", "text": "Pick kiln firing profile."},
+            {"kind": "text", "text": para_b},
+            {"kind": "text", "text": para_a},
+            opts,
+        ],
+    }
+    daemon.submit("decide", d1, {"doc": doc_ab})
+    dec_id = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    link_a_sel = f'.ds-detail-body a.ds-evidence-link[href*="{page_a}"]'
+
+    async def drive_reorder(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        results: dict[str, Any] = {}
+        for width, height, mobile in ((390, 844, True), (1280, 720, False)):
+            daemon.submit("decide", d1, {"replaces": dec_id, "doc": doc_ab})
+            channel.flush()
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+
+            target_url = f"{base}?shell=drive&clearCache=1&vp={width}#/queue/{dec_id}?drive={d1}"
+            nav = await devtools.call("Page.navigate", {"url": target_url}, session)
+            if loader := nav.get("loaderId"):
+                await devtools.loaded(loader)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"Boolean(document.querySelector('[data-key=\"card-{dec_id}\"] .ds-detail-fold > summary'))",
+                f"card-{width}",
+            )
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+
+            x, y = await _cdp_hit(
+                devtools, session, 'document.querySelector(".ds-detail-fold > summary")', f"summary-{width}"
+            )
+            await _cdp_click(devtools, session, x, y)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const links = [...document.querySelectorAll('.ds-detail-body a.ds-evidence-link')];
+                  return Boolean(
+                    document.querySelector('.ds-detail-fold')?.open
+                    && links.length === 2
+                    && (links[0].getAttribute('href') ?? '').includes({json.dumps(page_a)})
+                  );
+                }})()""",
+                f"fold-open-{width}",
+            )
+            await devtools.evaluate('document.querySelector(".ds-detail-fold > summary")?.focus(); true', session)
+
+            for _ in range(20):
+                for kind in ("rawKeyDown", "keyUp"):
+                    tab_ev = {
+                        "type": kind,
+                        "key": "Tab",
+                        "code": "Tab",
+                        "windowsVirtualKeyCode": 9,
+                        "nativeVirtualKeyCode": 9,
+                    }
+                    await devtools.call("Input.dispatchKeyEvent", tab_ev, session)
+                if await devtools.evaluate(
+                    f"Boolean(document.activeElement?.matches?.({json.dumps(link_a_sel)}))", session
+                ):
+                    break
+            else:
+                raise AssertionError(f"tab-target-not-reached:{width}")
+
+            await devtools.evaluate("window.__keptEvidenceLink = document.activeElement; true", session)
+            daemon.submit("decide", d1, {"replaces": dec_id, "doc": doc_ba})
+            channel.flush()
+            after_reorder = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const paras = [...document.querySelectorAll('.ds-detail-body > p')];
+                  const links = [...document.querySelectorAll('.ds-detail-body a.ds-evidence-link')];
+                  if (links.length !== 2 || !(links[0].getAttribute('href') ?? '').includes({json.dumps(page_b)})) {{
+                    return null;
+                  }}
+                  return {{
+                    sameNode: document.activeElement === window.__keptEvidenceLink,
+                    activeHref: document.activeElement?.getAttribute?.('href') ?? '',
+                    order: links.map((a) => a.getAttribute('href') ?? ''),
+                    paraKeys: paras.map((p) => p.getAttribute('data-key') ?? ''),
+                  }};
+                }})()""",
+                f"reordered-{width}",
+            )
+
+            for kind in ("keyDown", "keyUp"):
+                enter_ev = {
+                    "type": kind,
+                    "key": "Enter",
+                    "code": "Enter",
+                    "text": "\r",
+                    "windowsVirtualKeyCode": 13,
+                    "nativeVirtualKeyCode": 13,
+                }
+                await devtools.call("Input.dispatchKeyEvent", enter_ev, session)
+
+            opened = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const heading = document.querySelector('#page-heading h1')?.textContent?.trim() ?? '';
+                  if (location.search !== '' || location.hash.split('?')[0] !== {json.dumps(f"#/page/{page_a}")}) {{
+                    return null;
+                  }}
+                  if (!heading.includes('North kiln log')) return null;
+                  return {{
+                    search: location.search,
+                    hashPath: location.hash.split('?')[0],
+                    heading,
+                  }};
+                }})()""",
+                f"opened-{width}",
+            )
+            results[str(width)] = {"afterReorder": after_reorder, "opened": opened}
+            await devtools.call("Target.closeTarget", {"targetId": tab})
+
+        return json.dumps(results), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_reorder)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={d1}",
+            tmp_path / "fallback-reorder",
+            size=(1280, 720),
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for width in ("390", "1280"):
+        ar = got[width]["afterReorder"]
+        assert ar["sameNode"] is True
+        assert ar["activeHref"].endswith(f"#/page/{page_a}")
+        assert [h.split("#", 1)[1] for h in ar["order"]] == [f"/page/{page_b}", f"/page/{page_a}"]
+        assert len(ar["paraKeys"]) == 2 and len(set(ar["paraKeys"])) == 2 and all(ar["paraKeys"])
+
+        opened = got[width]["opened"]
+        assert opened == {"search": "", "hashPath": f"#/page/{page_a}", "heading": "North kiln log"}
