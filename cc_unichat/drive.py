@@ -189,12 +189,13 @@ def validate_fields(
     for ck in (c["check"] for c in crit if "check" in c):
         chk(ck in seen, loc, f"unknown check {ck!r} in criteria", "unverified_criteria")
     unchecked = [{"id": c["id"], "text": c["text"]} for c in crit if "check" not in c]
-    verify = eff.get("verify")
-    want_rev, rrole = (
-        (True, verify.strip()) if isinstance(verify, str) else (verify is True or bool(unchecked), "review")
-    )
+    verify, hosted = eff.get("verify"), {r: p.get("host") for r, p in PROFILES["role"].items()}
+    on_mac = hosted.get(role) == "local"
+    rrole = verify.strip() if isinstance(verify, str) else role if on_mac and hosted["review"] != "local" else "review"
+    want_rev = isinstance(verify, str) or verify is True or bool(unchecked)
     review = None
     if want_rev and chk(rrole in TASK_ROLES, loc, f"invalid reviewer {rrole!r}"):
+        chk(not on_mac or hosted[rrole] == "local", loc, f"reviewer {rrole!r} cannot read {role}'s local files")
         if rrole == "implement" and not partial:
             report(hosts.valid_work(rrole, {"repo": repo}, local=local, roles=TASK_ROLES), "verify: ")
         extra = {k: v for k, v in (("repo", repo), ("ref", ref)) if v}

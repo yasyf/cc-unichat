@@ -450,6 +450,17 @@ def test_preflight_allows_narrow_first_generation_and_literal_commands() -> None
     assert '{"ok": 1}' in chk.brief
 
 
+def test_a_remote_review_role_never_reviews_work_left_on_the_owner_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(hosts.PROFILES["role"], "review", hosts.PROFILES["role"]["review"] | {"host": "remote"})
+    note = {"id": "note", "worker": "research", "brief": "Write a report", "criteria": [{"text": "Cited"}]}
+    story = setup_lane_story()
+    story("drive.started", "lane-a", drive={"deliverable": "Report", "items": [note]})
+    assert story.state[f"task-{story.state.seq}.note.review"].role == "research"
+    raw = {"deliverable": "Report", "items": [note | {"verify": "review"}]}
+    refused = refuse_start(setup_lane_story().state, "lane-a", raw) or ""
+    assert "reviewer 'review' cannot read research's local files" in refused
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(("name", "bad_drive", "expected_code", "offending"), make_invalid_cases())
 async def test_invalid_cases_atomic_zero_partial_events_or_workers(
