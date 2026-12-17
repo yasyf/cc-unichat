@@ -8985,13 +8985,8 @@ def test_directly_linked_finished_drive_shows_manual_title() -> None:
 async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_reconciles_slack_race(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for path in ("/applet-preview.js", "/drive-shell.js", "/drive-shell.css", "/drive-shell-fixture.json"):
+    for path in ("/applet-preview.js", "/drive-shell.js", "/drive-shell.css"):
         assert web.served(path, "t")[0] == 200
-    fixture = json.loads((web.SITE / "drive-shell-fixture.json").read_text())
-    assert len(fixture["snapshots"]) >= 2
-    assert any(
-        len(d["options"]) == 11 for snap in fixture["snapshots"].values() for d in snap["view"]["decisions"].values()
-    )
 
     try:
         picture.chrome()
@@ -9212,6 +9207,99 @@ async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_r
     assert got["backCached"]["metricsDelta"] == 1
     assert got["backCached"]["trigger"] == "Harbor sync" and got["backCached"]["lastMetric"]["cached"] is True
     assert daemon.state[dec2].open is True
+
+
+@pytest.mark.anyio
+async def test_drive_shell_ignores_fixture_query_knobs_and_omits_packaged_fixture(tmp_path: Path) -> None:
+    assert not (web.SITE / "drive-shell-fixture.json").exists()
+    assert web.served("/drive-shell-fixture.json", "t")[0] == 404
+
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_150.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/live", {"text": "Live archive rollout"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-live", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": "Keep single",
+                        "options": [{"label": "Keep single"}, {"label": "Allow overlap"}],
+                    },
+                ],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec1,
+        {
+            "page": f"page-{dec1}",
+            "title": "Allow overlap?",
+            "blocks": [{"kind": "text", "text": "Live cc-ui evidence paragraph."}],
+        },
+    )
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const dec1 = {json.dumps(dec1)};
+      const waitFor = (pred, label) => new Promise((r, rej) => {{
+        const end = performance.now() + 4000;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error(`timeout:${{label}}`)) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      await window.__ccuReady();
+      const trigger = () => document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() ?? '';
+      await waitFor(() => trigger() === 'Live archive rollout', 'trigger');
+      await waitFor(() => Boolean(document.querySelector('.ds-detail-fold > summary')), 'detail-fold');
+      document.querySelector('.ds-detail-fold > summary').click();
+      const ccText = () => document.querySelector('#ds-cc-page')?.shadowRoot?.textContent?.trim() ?? '';
+      await waitFor(() => ccText().includes('Live cc-ui evidence paragraph.'), 'cc-page');
+      document.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      const rec = () => document.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '';
+      await waitFor(() => rec().includes('Saved'), 'saved');
+      document.documentElement.dataset.probe = JSON.stringify({{
+        trigger: trigger(), ccPageText: ccText(), receipt: rec(),
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&fixture=preview&slackRace=all&delay=5000#/queue/{dec1}?drive={d1}",
+            tmp_path / "no-fixture",
+            size=(1280, 720),
+            wait=wait_js,
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["trigger"] == "Live archive rollout"
+    assert "Live cc-ui evidence paragraph." in got["ccPageText"]
+    assert "✓ Saved · Keep single" in got["receipt"]
+    assert daemon.state[dec1].answer == "Keep single"
 
 
 def test_applet_preview_sandbox_practice_isolation_and_eleven_option_guard() -> None:

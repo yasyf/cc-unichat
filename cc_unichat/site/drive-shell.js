@@ -87,18 +87,10 @@ function normalizeShellUrl() {
 
 normalizeShellUrl();
 
-const searchParams = new URLSearchParams(location.search);
-const fixtureName = searchParams.get('fixture');
-const isFixture = Boolean(fixtureName);
-const configuredDelay = searchParams.has('delay') ? Math.max(0, Number(searchParams.get('delay')) || 0) : null;
-const configuredInitialDelay = searchParams.has('initialDelay') ? Math.max(0, Number(searchParams.get('initialDelay')) || 0) : 0;
-const slackRaceTarget = searchParams.get('slackRace') || '';
-const slackFirstTarget = searchParams.get('slackFirst') || '';
-const staleFetchTarget = searchParams.get('staleFetch') || '';
-const CACHE_PREFIX = `ccu:drive-shell:v1:${isFixture ? `fixture:${fixtureName}` : 'live'}:`;
-const DRIVE_KEY = isFixture ? `ccu:drive-shell:last:${fixtureName}` : 'ccu:drive';
+const CACHE_PREFIX = 'ccu:drive-shell:v1:live:';
+const DRIVE_KEY = 'ccu:drive';
 
-if (searchParams.get('clearCache') === '1') {
+if (new URLSearchParams(location.search).get('clearCache') === '1') {
   try {
     for (const k of Object.keys(localStorage)) {
       if (k.startsWith(CACHE_PREFIX)) localStorage.removeItem(k);
@@ -619,7 +611,6 @@ function toggleCitation(trigger, id) {
 }
 
 function probeStreamSnapshot(params) {
-  if (isFixture) return Promise.resolve(null);
   return new Promise((resolve) => {
     const qs = new URLSearchParams(params);
     const source = new EventSource(`/stream?${qs}`);
@@ -649,17 +640,6 @@ async function resolveUnknownItem(id) {
   if (existingCite) return { kind: 'citation', cite: existingCite, drive: resolvedCitations.get(id)?.drive ?? view?.drive ?? null };
   const existingAlias = laneAliasBase(id);
   if (existingAlias) return { kind: 'lane', base: existingAlias };
-
-  if (isFixture) {
-    const data = await loadFixtureData();
-    for (const [did, snap] of Object.entries(data.snapshots ?? {})) {
-      const alias = laneAliasBaseFromView(snap?.view, id);
-      if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
-      const cite = snap?.view?.citations?.[id];
-      if (cite) { resolvedCitations.set(id, { cite, drive: did }); return { kind: 'citation', cite, drive: did }; }
-    }
-    return null;
-  }
 
   for (const d of view?.drives ?? knownDrives) {
     const cached = readCachedDrive(d.id)?.view;
@@ -1084,7 +1064,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
   const preview = !skipPreview && !change ? activeAppletPreview(item.id) : null;
   if (preview) {
     const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
-    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${!isFixture && decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
+    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
     const footerHtml = `<div class="ds-preview-footer">${closed && nextWaiting ? `<a class="ds-pick-btn" href="${esc(decisionHref(nextWaiting.id))}">Next waiting decision →</a>` : ''}<button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button></div>${askFormHtml}${questionsHtml}`;
     return appletPreview.renderAppletPreview({
       item,
@@ -1183,7 +1163,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
 
   const hasDetails = Boolean(meta.extraBlocks.length || decPage?.summary || decPage?.blocks?.length);
   const detailsHtml = hasDetails
-    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${!isFixture && decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}</div></details></section>`
+    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}</div></details></section>`
     : '';
 
   return `<article class="ds-card" data-key="card-${esc(item.id)}">
@@ -1314,7 +1294,6 @@ function wireCcPage(el) {
 }
 
 async function syncLiveCcPage() {
-  if (isFixture) return;
   const el = $('#ds-cc-page');
   if (!el) return;
   const pageId = el.dataset.pageId;
@@ -1491,194 +1470,6 @@ function reconcileDecisionReceipt(decId, dec) {
   return false;
 }
 
-// Fixture transport: plays a recorded stream of invented data without ever touching a daemon.
-let fixtureDataPromise = null;
-const fixtureRuntime = { snapshots: null, items: null };
-
-async function loadFixtureData() {
-  if (fixtureRuntime.snapshots) return fixtureRuntime;
-  if (!fixtureDataPromise) {
-    const file = /^[a-z0-9._-]+$/i.test(fixtureName) && fixtureName !== 'preview' ? `./${fixtureName}.json` : './drive-shell-fixture.json';
-    fixtureDataPromise = fetch(file).then((r) => {
-      if (!r.ok) throw new Error(`Fixture ${file} returned HTTP ${r.status}`);
-      return r.json();
-    }).then((data) => {
-      fixtureRuntime.snapshots = structuredClone(data.snapshots);
-      fixtureRuntime.items = structuredClone(data.items ?? {});
-      fixtureRuntime.defaultDrive = data.defaultDrive;
-      return fixtureRuntime;
-    });
-  }
-  return fixtureDataPromise;
-}
-
-function findFixtureDecision(decId) {
-  for (const snap of Object.values(fixtureRuntime.snapshots ?? {})) {
-    if (snap.view?.decisions?.[decId]) return { snap, dec: snap.view.decisions[decId] };
-  }
-  return null;
-}
-
-function recordFixtureAnswer(snap, dec, winner) {
-  const nowSec = Math.floor(Date.now() / 1000);
-  dec.open = false;
-  dec.answer = winner;
-  dec.answered_at = nowSec;
-  dec.picked = [winner];
-  dec.undo_until = nowSec + 600;
-  dec.status = 'done';
-  snap.view.queue = snap.view.queue.filter((q) => q.id !== dec.id);
-  snap.view.band.decisions = snap.view.queue.filter((q) => q.kind !== 'change').length;
-  snap.seq = (snap.seq ?? 5000) + 1;
-  return { seq: snap.seq, view: { queue: structuredClone(snap.view.queue), band: structuredClone(snap.view.band), decisions: { [dec.id]: structuredClone(dec) } } };
-}
-
-let slackFirstDone = false;
-
-function openFixtureStream(drive, about, onMessage, delayMs) {
-  let closed = false;
-  let timer = null;
-  let slackTimer = null;
-  const handle = {
-    close() {
-      closed = true;
-      if (timer != null) clearTimeout(timer);
-      if (slackTimer != null) clearTimeout(slackTimer);
-      fixtureListeners.delete(handle);
-    },
-    emit(payload) {
-      if (!closed) onMessage(payload);
-    },
-    drive: null,
-  };
-  fixtureListeners.add(handle);
-  loadFixtureData().then((data) => {
-    if (closed) return;
-    let target = drive;
-    if (target == null && about) {
-      const bare = about.replace(/^page-/, '');
-      for (const [did, snap] of Object.entries(data.snapshots)) {
-        if (snap.view.decisions?.[bare] || snap.view.pages?.[about] || snap.view.changes?.[bare]) {
-          target = did;
-          break;
-        }
-      }
-    }
-    if (!target || !data.snapshots[target]) target = data.defaultDrive;
-    handle.drive = target;
-    const deliver = () => {
-      if (closed) return;
-      const snap = structuredClone(data.snapshots[target]);
-      onMessage(snap);
-      const liveSnap = data.snapshots[target];
-      const liveDec = slackFirstTarget ? liveSnap?.view?.decisions?.[slackFirstTarget] : null;
-      if (liveDec?.open && !slackFirstDone) {
-        slackFirstDone = true;
-        slackTimer = setTimeout(() => {
-          if (closed || !liveDec.open) return;
-          const winner = (liveDec.options ?? [])[0];
-          if (!winner) return;
-          const delta = recordFixtureAnswer(liveSnap, liveDec, winner);
-          for (const h of fixtureListeners) {
-            if (h.drive === liveSnap.view.drive) h.emit(delta);
-          }
-        }, configuredDelay ?? 400);
-      }
-    };
-    if (delayMs > 0) timer = setTimeout(deliver, delayMs);
-    else deliver();
-  });
-  return handle;
-}
-
-const fixtureListeners = new Set();
-const pendingStaleFetches = new Map();
-
-async function fixtureFetchItem(id) {
-  if (pendingStaleFetches.has(id)) {
-    const entry = pendingStaleFetches.get(id);
-    pendingStaleFetches.delete(id);
-    await new Promise((r) => setTimeout(r, entry.delayMs));
-    return structuredClone(entry.row);
-  }
-  const data = await loadFixtureData();
-  if (data.items[id]) return structuredClone(data.items[id]);
-  const found = findFixtureDecision(id);
-  if (found) return { kind: 'decision', ...structuredClone(found.dec) };
-  return null;
-}
-
-async function fixtureAct(body) {
-  const data = await loadFixtureData();
-  const [verb, ...rest] = String(body.action ?? '').split(':');
-  const id = rest.join(':');
-  if (verb === 'answer') {
-    const found = findFixtureDecision(id);
-    if (!found) return { status: 404, json: { error: 'Decision not found.' } };
-    const { snap, dec } = found;
-    const shouldRace = slackRaceTarget === 'all' || slackRaceTarget === '1' || slackRaceTarget === id;
-    if (dec.open) {
-      if (staleFetchTarget === 'all' || staleFetchTarget === '1' || staleFetchTarget === id) {
-        pendingStaleFetches.set(id, { row: { kind: 'decision', ...structuredClone(dec) }, delayMs: 550 });
-      }
-      let winner = body.value;
-      if (shouldRace) {
-        winner = (dec.options ?? []).find((o) => o !== body.value) ?? body.value;
-      }
-      const delta = recordFixtureAnswer(snap, dec, winner);
-      setTimeout(() => {
-        for (const h of fixtureListeners) {
-          if (h.drive === snap.view.drive) h.emit(delta);
-        }
-      }, shouldRace ? 220 : 120);
-    }
-    // Mirrors today's web.py: returns 200 { seq } without naming which answer won.
-    return { status: 200, json: { seq: snap.seq } };
-  }
-  if (verb === 'undo') {
-    const found = findFixtureDecision(id);
-    if (!found) return { status: 404, json: { error: 'Decision not found.' } };
-    const { snap, dec } = found;
-    dec.open = true;
-    dec.answer = null;
-    dec.answered_at = null;
-    dec.picked = [];
-    dec.undo_until = null;
-    dec.status = 'waiting on you';
-    if (!snap.view.queue.some((q) => q.id === id)) {
-      snap.view.queue.unshift({
-        id: dec.id, kind: 'decision', lane: dec.lane, rank: 1, title: dec.title, ask: dec.ask,
-        runs: [], answering: false, since: Math.floor(Date.now() / 1000), project: null, change: null,
-        priorities: [], blocks: 0, unlocks: [], options: dec.options, why: '',
-      });
-    }
-    snap.seq = (snap.seq ?? 5000) + 1;
-    setTimeout(() => {
-      for (const h of fixtureListeners) {
-        if (h.drive === snap.view.drive) {
-          h.emit({ seq: snap.seq, view: { queue: structuredClone(snap.view.queue), decisions: { [id]: structuredClone(dec) } } });
-        }
-      }
-    }, 80);
-    return { status: 200, json: { seq: snap.seq } };
-  }
-  if (verb === 'ask') {
-    const [, about = ''] = rest;
-    const found = about ? findFixtureDecision(about) : null;
-    if (found) {
-      const aid = `ask-q-${Date.now()}`;
-      found.snap.view.asks[aid] = { id: aid, about, words: body.value, title: body.value, status: 'working', open: true, posts: [] };
-      for (const h of fixtureListeners) {
-        if (h.drive === found.snap.view.drive) {
-          h.emit({ seq: ++found.snap.seq, view: { asks: { [aid]: structuredClone(found.snap.view.asks[aid]) } } });
-        }
-      }
-    }
-    return { status: 200, json: { seq: 5999 } };
-  }
-  return { status: 400, json: { error: 'Unsupported action.' } };
-}
-
 async function fetchItem(id, force = false) {
   if (!id || (!force && fetchedItems.has(id))) return null;
   const seqAtStart = switchSeq;
@@ -1688,14 +1479,10 @@ async function fetchItem(id, force = false) {
   if (!fetchedItems.get(id)) fetchedItems.set(id, null);
   try {
     let row = null;
-    if (isFixture) {
-      row = await fixtureFetchItem(id);
-    } else {
-      const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
-        headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
-      });
-      if (res.ok) row = await res.json();
-    }
+    const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
+      headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
+    });
+    if (res.ok) row = await res.json();
     if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
     if (row?.kind === 'decision' && (decisionSeenGen.get(id) ?? 0) > genAtStart) {
       if (fetchedItems.get(id) === null) fetchedItems.delete(id);
@@ -1776,10 +1563,6 @@ function prefetchWaitingPages() {
 async function postAct(key, body) {
   inFlight.add(key);
   try {
-    if (isFixture) {
-      const r = await fixtureAct(body);
-      return { status: r.status, payload: r.json };
-    }
     const res = await fetch('/act', {
       method: 'POST',
       headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
@@ -1815,12 +1598,7 @@ async function submitAnswer(decId, label, head) {
       rec.checking = false;
       rec.checkFailed = false;
       render();
-      if (isFixture && (slackRaceTarget === 'all' || slackRaceTarget === '1' || slackRaceTarget === decId)) {
-        // Delay authoritative read slightly in Slack-race fixture so pending confirmation state is observable.
-        setTimeout(() => recheckDecision(decId), 180);
-      } else {
-        recheckDecision(decId);
-      }
+      recheckDecision(decId);
     } else if (!maybeReload()) {
       render();
     }
@@ -2092,12 +1870,6 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
     }
     handleStreamMessage(mySeq, message, metric);
   };
-
-  if (isFixture) {
-    const delayMs = isSwitch ? (configuredDelay ?? 350) : configuredInitialDelay;
-    stream = openFixtureStream(drive, about, onMessage, delayMs);
-    return;
-  }
 
   const qs = new URLSearchParams();
   if (drive !== null) qs.set('drive', drive);
