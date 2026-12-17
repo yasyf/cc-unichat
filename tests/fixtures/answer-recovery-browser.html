@@ -60,12 +60,33 @@
       }, null, 2);
     };
 
+    const resolveInjectedRef = (refCurrent) => {
+      const refs = window.__fixtureRefs;
+      if (typeof refs === 'function') return refs(refCurrent);
+      if (refs && typeof refs === 'object' && typeof refCurrent?.ref === 'string' && Object.hasOwn(refs, refCurrent.ref)) {
+        return refs[refCurrent.ref];
+      }
+      return undefined;
+    };
+
+    const readCurrent = async (meta) => {
+      if (typeof window.__fixtureBoot === 'function') return window.__fixtureBoot(meta);
+      if (window.__fixtureBoot && typeof window.__fixtureBoot === 'object') return window.__fixtureBoot;
+      return transport.readCurrent(meta);
+    };
+
+    const resolveCurrent = async (refCurrent, meta) => {
+      const fromWindow = resolveInjectedRef(refCurrent);
+      if (fromWindow !== undefined) return fromWindow;
+      return transport.resolveCurrent ? transport.resolveCurrent(refCurrent, meta) : null;
+    };
+
     const handle = mountDecisionFixture({
       root,
       driveId,
       decisionId,
-      current: { inline: { version, open: true } },
-      asOf: { epoch, position },
+      readCurrent,
+      resolveCurrent,
       readStatus: transport.readStatus,
       send: transport.send,
       onRender: renderTelemetry,
@@ -94,7 +115,8 @@
         handle.waitRestore().finally(renderTelemetry);
       });
       addBtn('Push Open Decision', () => {
-        handle.updateCurrent({ inline: { version, open: true } }, { epoch, position: position + 1 });
+        const srv = injected.snapshot();
+        handle.updateCurrent({ inline: { version: srv.version, open: true } }, { epoch: srv.epoch, position: srv.position + 1 });
         renderTelemetry();
       });
       addBtn('Reset Scenario', () => {
@@ -107,6 +129,9 @@
       renderTelemetry();
       handle.waitRestore().finally(renderTelemetry);
     }
+
+    await handle.waitBoot();
+    if (injected) renderTelemetry();
   </script>
 </body>
 </html>

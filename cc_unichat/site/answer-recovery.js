@@ -35,9 +35,14 @@ function currentVersion(cur) {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
 }
 
+function hasRef(cur) {
+  return !!cur && typeof cur === 'object' && cur.ref != null && cur.ref !== '';
+}
+
 function isDecisionOpen(cur) {
   if (!cur || typeof cur !== 'object') return false;
-  return typeof cur.inline?.open === 'boolean' ? cur.inline.open : cur.open === true;
+  if (typeof cur.inline?.open === 'boolean') return cur.inline.open;
+  return cur.open === true && !hasRef(cur);
 }
 
 function isDecisionClosed(cur) {
@@ -47,6 +52,20 @@ function isDecisionClosed(cur) {
 function normalizeAnswer(value) {
   if (!value || typeof value !== 'object' || typeof value.action !== 'string' || !value.action) return null;
   return clone(value);
+}
+
+function normalizeInlineCurrent(value) {
+  if (!value || typeof value !== 'object') return null;
+  const target = value.current && typeof value.current === 'object' ? value.current : value;
+  if (!target.inline && hasRef(target)) return null;
+  const body = target.inline && typeof target.inline === 'object' ? target.inline : target;
+  if (typeof body.open !== 'boolean') return null;
+  const version = typeof body.version === 'number' && Number.isFinite(body.version) ? body.version : null;
+  if (version === null) return null;
+  const inline = { version, open: body.open };
+  const answer = normalizeAnswer(body.answer);
+  if (answer) inline.answer = answer;
+  return { inline };
 }
 
 function extractWinner(cur) {
@@ -88,6 +107,7 @@ export function createAnswerRecovery({
   storage = globalThis.localStorage ?? null,
   readStatus,
   send,
+  resolveCurrent = null,
   makeKey = () => globalThis.crypto.randomUUID(),
   onChange = null,
 }) {
@@ -121,7 +141,7 @@ export function createAnswerRecovery({
   let refusal = null;
   let winner = !pending && isDecisionClosed(current) ? extractWinner(current) : null;
   let fence = null;
-  let phase = pending ? 'unknown' : isDecisionClosed(current) ? 'closed' : 'idle';
+  let phase = pending ? 'unknown' : isDecisionClosed(current) ? 'closed' : isDecisionOpen(current) ? 'idle' : 'unknown';
   let requestSeq = 0;
   let latestAppliedSeq = 0;
 
@@ -172,7 +192,7 @@ export function createAnswerRecovery({
     }
   }
 
-  function finishRequest(reply, reqBinding, reqSeq, fallbackPhase) {
+  async function finishRequest(reply, reqBinding, reqSeq, fallbackPhase) {
     if (!reply || typeof reply !== 'object' || reply.type !== 'key_status') {
       settlePendingPhase(reqBinding, reqSeq, fallbackPhase);
       return { ok: false, ignored: true, reason: 'invalid_reply_type', state: state() };
@@ -239,6 +259,57 @@ export function createAnswerRecovery({
         fence = clone(reply.fence);
         clearPendingRecord();
         phase = 'idle';
+      } else if (
+        fenced
+        && reply.current?.inline == null
+        && reply.current?.open === true
+        && hasRef(reply.current)
+        && currentVersion(reply.current) !== null
+        && typeof resolveCurrent === 'function'
+        && !isDecisionClosed(current)
+      ) {
+        const expectedVersion = currentVersion(reply.current);
+        let resolved = null;
+        try {
+          resolved = normalizeInlineCurrent(
+            await resolveCurrent(clone(reply.current), {
+              drive_id: driveId,
+              decision_id: decisionId,
+              as_of: replyAsOf ? { ...replyAsOf } : null,
+            }),
+          );
+        } catch {
+          resolved = null;
+        }
+        if (
+          FINAL_PHASES.has(phase)
+          || pending?.binding.key !== reqBinding.key
+          || reqSeq < latestAppliedSeq
+        ) {
+          return { ok: false, ignored: true, reason: 'superseded', state: state() };
+        }
+        if (resolved && currentVersion(resolved) === expectedVersion) {
+          mergeCurrent(resolved);
+          if (isDecisionClosed(current)) {
+            receipt = null;
+            refusal = null;
+            winner = extractWinner(current);
+            fence = clone(reply.fence);
+            clearPendingRecord();
+            phase = 'closed';
+          } else if (isDecisionOpen(current)) {
+            receipt = null;
+            refusal = null;
+            winner = null;
+            fence = clone(reply.fence);
+            clearPendingRecord();
+            phase = 'idle';
+          } else {
+            phase = 'unknown';
+          }
+        } else {
+          phase = 'unknown';
+        }
       } else {
         phase = 'unknown';
       }
@@ -324,7 +395,7 @@ export function createAnswerRecovery({
     notify();
 
     try {
-      return finishRequest(await send(write), record.binding, mySeq, 'unknown');
+      return await finishRequest(await send(write), record.binding, mySeq, 'unknown');
     } catch {
       return failRequest(record.binding, mySeq);
     }
@@ -347,7 +418,7 @@ export function createAnswerRecovery({
     if (options?.fence_if_absent === true) query.fence_if_absent = true;
 
     try {
-      return finishRequest(await readStatus(query), reqBinding, mySeq, priorPhase);
+      return await finishRequest(await readStatus(query), reqBinding, mySeq, priorPhase);
     } catch {
       return failRequest(reqBinding, mySeq);
     }

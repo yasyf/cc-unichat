@@ -369,9 +369,112 @@ async function runHungSendReadStaleAndBinding() {
   };
 }
 
+async function runReferencedFencedAbsentAndUnresolvedBoot() {
+  const noop = async () => ({});
+  const unresolvedNull = createAnswerRecovery({
+    driveId: 'drive-harbor',
+    decisionId: 'dec-boot-null',
+    current: null,
+    asOf: null,
+    storage: createMemoryStorage(),
+    readStatus: noop,
+    send: noop,
+  });
+  const bootNullBefore = unresolvedNull.state();
+  const bootNullAfterClosed = unresolvedNull.updateCurrent(
+    makeInlineCurrent(5, false, { answer: { action: 'pick', option: 'Move to weekend' } }),
+    { epoch: 2, position: 15 },
+  );
+
+  const unresolvedRef = createAnswerRecovery({
+    driveId: 'drive-harbor',
+    decisionId: 'dec-boot-ref',
+    current: makeRefCurrent(3, true),
+    asOf: { epoch: 2, position: 10 },
+    storage: createMemoryStorage(),
+    readStatus: noop,
+    send: noop,
+  });
+  const bootRefBefore = unresolvedRef.state();
+
+  const storage = createMemoryStorage();
+  let seq = 0;
+  let sendMode = 'drop';
+  const sentWrites = [];
+  const resolvedCalls = [];
+  const binding = { key: 'key-ref-1', drive_id: 'drive-harbor', decision_id: 'dec-ref' };
+  const refTable = {
+    'ref-v4-stale': { version: 3, open: true },
+    'ref-v4': { version: 4, open: true },
+  };
+  const replies = [
+    {
+      type: 'key_status',
+      binding,
+      as_of: { epoch: 2, position: 13 },
+      status: 'absent',
+      fence: { kind: 'log-cutoff', at: 13 },
+      current: { version: 4, open: true, ref: 'ref-v4-stale' },
+    },
+    {
+      type: 'key_status',
+      binding,
+      as_of: { epoch: 2, position: 14 },
+      status: 'absent',
+      fence: { kind: 'log-cutoff', at: 14 },
+      current: { version: 4, open: true, ref: 'ref-v4' },
+    },
+  ];
+  const ctrl = createAnswerRecovery({
+    driveId: 'drive-harbor',
+    decisionId: 'dec-ref',
+    current: makeInlineCurrent(3, true),
+    asOf: { epoch: 2, position: 10 },
+    storage,
+    makeKey: () => `key-ref-${++seq}`,
+    send: async (write) => {
+      sentWrites.push(structuredClone(write));
+      if (sendMode === 'drop') throw new Error('drop before commit');
+      return {
+        type: 'key_status',
+        binding: write.binding,
+        as_of: { epoch: 2, position: 15 },
+        status: 'recorded',
+        receipt: { answer: write.answer },
+        current: makeInlineCurrent(5, false, { answer: write.answer }),
+      };
+    },
+    readStatus: async () => replies.shift(),
+    resolveCurrent: async (refCurrent, meta) => {
+      resolvedCalls.push({ refCurrent: structuredClone(refCurrent), meta: structuredClone(meta) });
+      return refTable[refCurrent.ref] ?? null;
+    },
+  });
+
+  await ctrl.pick('Keep current window');
+  await ctrl.recheck();
+  const afterMismatchedRef = ctrl.state();
+  await ctrl.recheck();
+  const afterMatchedRef = ctrl.state();
+  sendMode = 'ok';
+  await ctrl.pick('Move to weekend');
+
+  return {
+    bootNullBefore,
+    bootNullAfterClosed,
+    bootRefBefore,
+    afterMismatchedRef,
+    afterMatchedRef,
+    afterFreshPick: ctrl.state(),
+    sentWrites,
+    resolvedCalls,
+  };
+}
+
 console.log(JSON.stringify({
   dropBeforeSave: await runDropBeforeSaveAcrossReload(),
   savedBeforeReply: await runSavedBeforeReplyAndNewerCurrent(),
   closedAndRefused: await runClosedElsewhereAndRefused(),
   hungAndGuards: await runHungSendReadStaleAndBinding(),
+  refAndBoot: await runReferencedFencedAbsentAndUnresolvedBoot(),
 }));
