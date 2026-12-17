@@ -8392,7 +8392,7 @@ async def test_boat_start_window_hold_releases_early_only_for_confirmed_included
     try:
         daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
         daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
-        ask = daemon.answer({"kind": "lane.asked", "subject": "lane-a", "data": {"words": "Check early quota release"}})
+        ask = daemon.answer({"kind": "lane.asked", "subject": "lane-a", "data": {"text": "Check early quota release"}})
         await settle_running(daemon)
         await drain_owner(daemon)
 
