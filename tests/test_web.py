@@ -7931,18 +7931,11 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
         (close, escape),
         (keys, press["a"]),
     ]
-    shell_lightbox = """(async () => {
-      let btn;
-      while (!(btn = document.querySelector("[data-answer]:not([disabled])"))) await raf2();
-      btn.click();
-      while (!document.querySelector("[data-undo]:not([disabled])")) await raf2();
-      let fold;
-      while (!(fold = document.querySelector(".ds-detail-fold"))) await raf2();
-      if (!fold.open) fold.querySelector("summary").click();
-      (await until(".cc-image-trigger")).click();
-      return await until("dialog.cc-lightbox[open] .cc-lightbox-close");
-    })()"""
-    shell_steps = [(shell_lightbox, press["u"]), (close, escape), (keys, press["u"])]
+    shell_steps = [
+        (close, press["u"]),
+        (close, escape),
+        ('document.querySelector("[data-undo]:not([disabled])")', press["u"]),
+    ]
     focus = """(async () => {
       const el = await (FIND);
       el.focus();
@@ -7950,14 +7943,43 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
       while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
       return at === el;
     })()"""
+    point = """(async () => {
+      let el;
+      while (!((el = (FIND)) && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0))
+        await raf2();
+      el.scrollIntoView({ block: "center" });
+      await raf2();
+      const r = el.getBoundingClientRect();
+      return [r.x + r.width / 2, r.y + r.height / 2];
+    })()"""
     after = """(async () => {
       await window.__ccuReady();
       return [acts.length, Boolean(inPage("dialog.cc-lightbox[open]"))];
+    })()"""
+    shell_after = """(async () => {
+      await window.__ccuReady();
+      return [
+        acts.length,
+        Boolean(inPage("dialog.cc-lightbox[open]")),
+        document.querySelector(".ds-state")?.textContent?.trim() ?? "",
+        document.querySelector(".ds-nav-count")?.textContent?.trim() ?? "",
+      ];
     })()"""
 
     async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
         tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+
+        async def press_el(find: str, touch: bool) -> None:
+            x, y = await devtools.evaluate(point.replace("FIND", find), session)
+            if touch:
+                for kind, points in (("touchStart", [{"x": x, "y": y}]), ("touchEnd", [])):
+                    await devtools.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}, session)
+            else:
+                for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                    at = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+                    await devtools.call("Input.dispatchMouseEvent", at, session)
+
         await devtools.call("Page.enable", session=session)
         await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
         await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
@@ -7978,39 +8000,44 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
             )
         classic_acts = await devtools.evaluate("acts", session)
         shell_url = f"{base}?shell=drive&clearCache=1#/item/{dec}"
-        await devtools.loaded((await devtools.call("Page.navigate", {"url": shell_url}, session))["loaderId"])
-        await devtools.evaluate(setup, session)
-        shell_seen = []
-        for find, key in shell_steps:
-            focused = await devtools.evaluate(focus.replace("FIND", find), session)
-            for kind in ("keyDown", "keyUp"):
-                await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
-            shell_seen.append([key["key"], focused, *await devtools.evaluate(after, session), daemon.state[dec].open])
-            if len(shell_seen) == 1:
-                channel.flush()
-                await devtools.evaluate(
-                    '(async () => { while (!Object.entries(localStorage).some(([k, v]) =>'
-                    ' k.startsWith("ccu:drive-shell:v1:live:") && JSON.parse(v).view.queue.length === 0))'
-                    ' await raf2(); })()',
-                    session,
+        shells = {}
+        for name, width, height, touch in (("touch390", 390, 844, True), ("pointer1280", 1280, 720, False)):
+            channel.flush()
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": touch}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": touch}, session)
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": "about:blank"}, session))["loaderId"])
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": shell_url}, session))["loaderId"])
+            await devtools.evaluate(setup, session)
+            await press_el('document.querySelector("[data-answer]:not([disabled])")', touch)
+            await devtools.evaluate(
+                '(async () => { while (!document.querySelector("[data-undo]:not([disabled])")) await raf2(); })()',
+                session,
+            )
+            channel.flush()
+            await devtools.evaluate(
+                '(async () => { while (!Object.entries(localStorage).some(([k, v]) =>'
+                ' k.startsWith("ccu:drive-shell:v1:live:") && JSON.parse(v).view.queue.length === 0))'
+                ' await raf2(); })()',
+                session,
+            )
+            if not await devtools.evaluate('Boolean(document.querySelector(".ds-detail-fold")?.open)', session):
+                await press_el('document.querySelector(".ds-detail-fold > summary")', touch)
+            await press_el('inPage(".cc-image-trigger")', touch)
+            shell_seen = []
+            for find, key in shell_steps:
+                focused = await devtools.evaluate(focus.replace("FIND", find), session)
+                for kind in ("keyDown", "keyUp"):
+                    await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
+                shell_seen.append(
+                    [key["key"], focused, *await devtools.evaluate(shell_after, session), daemon.state[dec].open]
                 )
-        shell_after_undo = await devtools.evaluate(
-            '(async () => { while (!document.querySelector("[data-answer]:not([disabled])")) await raf2();'
-            ' return [document.querySelector(".ds-state")?.textContent?.trim() ?? "",'
-            ' document.querySelector(".ds-nav-count")?.textContent?.trim() ?? ""]; })()',
-            session,
-        )
-        shell_undo_pending = channel.timer is not None
-        return json.dumps(
-            {
-                "seen": seen,
-                "acts": classic_acts,
-                "shell_seen": shell_seen,
-                "shell_acts": await devtools.evaluate("acts", session),
-                "shell_after_undo": shell_after_undo,
-                "shell_undo_pending": shell_undo_pending,
+            shells[name] = {
+                "seen": shell_seen,
+                "acts": await devtools.evaluate("acts", session),
+                "undo_pending": channel.timer is not None,
             }
-        ), b""
+        return json.dumps({"seen": seen, "acts": classic_acts, "shells": shells}), b""
 
     monkeypatch.setattr(picture, "drive", drive)
     try:
@@ -8037,14 +8064,169 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
         ["a", True, 4, False, True, H1],
     ]
     assert got["acts"] == [f"key:{dec}", f"key:{dec}", f"review:{PR}", f"key:{APPROVAL}"]
-    assert got["shell_seen"] == [
-        ["u", True, 1, True, False],
-        ["Escape", True, 1, False, False],
-        ["u", True, 2, False, True],
-    ]
-    assert got["shell_acts"] == [f"answer:{dec}", f"undo:{dec}"]
-    assert got["shell_undo_pending"] is True
-    assert "1 waiting on you" in got["shell_after_undo"][0] and got["shell_after_undo"][1] == "1"
+    for name in ("touch390", "pointer1280"):
+        sh = got["shells"][name]
+        assert [[r[0], r[1], r[2], r[3], r[6]] for r in sh["seen"]] == [
+            ["u", True, 1, True, False],
+            ["Escape", True, 1, False, False],
+            ["u", True, 2, False, True],
+        ]
+        assert sh["acts"] == [f"answer:{dec}", f"undo:{dec}"]
+        assert sh["undo_pending"] is True
+        assert "1 waiting on you" in sh["seen"][-1][4] and sh["seen"][-1][5] == "1"
+
+
+@pytest.mark.anyio
+async def test_drive_shell_drops_removed_decision_from_waiting_count_after_undo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = (web.SITE / "drive-shell.js").read_text()
+    orig_served = web.served
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    now = 1_700_000_150.0
+    source = "https://acme.slack.com/archives/C1/p1"
+    for delivery in ("deletion", "snapshot"):
+        daemon = Daemon(Log(tmp_path / f"{delivery}.db"), {}, now=lambda: now)
+        daemon.submit("owner.said", source, {"text": "Archive rollout"})
+        d1 = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-rollout", "channel": None})
+        daemon.submit("task", d1, {"brief": "Replay benchmark", "needs": {"node": "work"}})
+        daemon.submit("decide", d1, {"doc": QUESTION})
+        dec = f"dec-{daemon.state.seq}"
+        view0 = web.project(daemon.state, now, d1)
+        fp0, seq0 = web.fingerprints(view0), daemon.state.seq
+        fp1: dict[str, Any] = {}
+
+        def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+            if path == "/test/answer-delta":
+                v1 = web.project(daemon.state, now, d1)
+                fp1.clear()
+                fp1.update(web.fingerprints(v1))
+                body = json.dumps(
+                    {"view": web.diff_view(fp0, fp1, v1), "seq": daemon.state.seq}, default=sorted
+                ).encode()
+                return 200, web.response(200, body)
+            if path == "/test/drop":
+                daemon.submit("owner.deleted", source, {})
+                v_drop = web.project(daemon.state, now, d1)
+                d_drop = web.diff_view(fp1, web.fingerprints(v_drop), v_drop)
+                assert v_drop["queue"] == [] and dec not in v_drop["decisions"]
+                assert d_drop["decisions"] == {dec: None}
+                body = json.dumps(
+                    {"delta": d_drop, "snapshot": v_drop, "seq": daemon.state.seq}, default=sorted
+                ).encode()
+                return 200, web.response(200, body)
+            return orig_served(path, token, accept)
+
+        monkeypatch.setattr(web, "served", wrapped_served)
+        channel = web.Web(daemon)
+        server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        script = "\n".join(
+            [
+                f"const port = {port}, ccuToken = {json.dumps(channel.token)}, nowSec = {now};",
+                f"const d1 = {json.dumps(d1)}, dec = {json.dumps(dec)}, delivery = {json.dumps(delivery)};",
+                f"const view0 = {json.dumps(view0, default=sorted)}, seq0 = {seq0};",
+                "const VIEW_MAPS = new Set(['pages', 'tasks', 'asks', 'decisions', 'changes', 'citations', 'links']);",
+                "const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);",
+                "const fetchedItems = new Map(), itemFetchSeq = new Map(), decisionSeenGen = new Map();",
+                "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
+                "let view = null, route = { page: 'queue', id: '', params: new URLSearchParams() };",
+                "let streamDrive = null, knownDrives = [], switchSeq = 0, switching = null;",
+                "let refreshing = false, staleAsOf = null, focusId = null, reloadPending = false;",
+                "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0;",
+                "const pageAssets = '';",
+                "const isPending = (k) => inFlight.has(k) || UNRESOLVED_PHASES.has(receipts.get(k)?.phase);",
+                "const canUndo = (d) => d?.undo_until != null && nowSec < d.undo_until;",
+                "const answerSeqOf = (v) => (Number.isInteger(v) ? v : (typeof v === 'string' && /^\\d+$/.test(v) ? Number(v) : null));",
+                "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
+                "const readCachedDrive = () => null, writeCachedDrive = () => {}, stopSwitchTimer = () => {};",
+                "const syncDriveHash = () => {}, markStalePages = () => {}, maybeReload = () => false;",
+                "const markPaint = () => {}, prefetchWaitingPages = () => {}, connectStream = () => {};",
+                "const resolveUnknownItem = async () => null, applyUndoConflict = () => false;",
+                "const changeOf = () => null, citationOf = () => null, laneAliasHref = () => null;",
+                "let onRender = null; const render = () => { onRender?.(); };",
+                "const waitFor = (cond) => cond() ? Promise.resolve() : new Promise((r) => {",
+                "  const prev = onRender;",
+                "  onRender = () => { prev?.(); if (cond()) { onRender = prev; r(); } };",
+                "});",
+                "const rawFetch = globalThis.fetch;",
+                "globalThis.fetch = (u, o = {}) => rawFetch(`http://127.0.0.1:${port}${u}`, {",
+                "  ...o, headers: { ...(o.headers ?? {}), Origin: `http://127.0.0.1:${port}` },",
+                "});",
+                *(
+                    fn(n)
+                    for n in (
+                        "cachedQueueCount",
+                        "applyView",
+                        "decisionOf",
+                        "queueTargetId",
+                        "pinClosedSlot",
+                        "openQueueItems",
+                        "visibleQueueItems",
+                        "isStaleReceipt",
+                        "reconcileDecisionReceipt",
+                        "handleStreamMessage",
+                    )
+                ),
+                *(fn(n, async_=True) for n in ("fetchItem", "recheckDecision", "postAct", "submitAnswer", "submitUndo")),
+                "(async () => {",
+                "  handleStreamMessage(0, { view: view0, history: [], seq: seq0 });",
+                "  await submitAnswer(dec, 'Yes');",
+                "  const ansDelta = await (await fetch('/test/answer-delta')).json();",
+                "  handleStreamMessage(0, ansDelta);",
+                "  await submitUndo(dec, view.decisions[dec].answer_seq);",
+                "  await waitFor(() => !receipts.get(dec)?.checking);",
+                "  const afterUndo = {",
+                "    open: openQueueItems().map((q) => q.id),",
+                "    cached: cachedQueueCount(d1),",
+                "    fetchedOpen: fetchedItems.get(dec)?.open ?? null,",
+                "    hasSlot: answeredSlots.has(dec),",
+                "  };",
+                "  const dropped = await (await fetch('/test/drop')).json();",
+                "  handleStreamMessage(0, delivery === 'deletion'",
+                "    ? { view: dropped.delta, seq: dropped.seq }",
+                "    : { view: dropped.snapshot, history: [], seq: dropped.seq });",
+                "  const afterDrop = {",
+                "    open: openQueueItems().map((q) => q.id),",
+                "    visible: visibleQueueItems().map((q) => q.id),",
+                "    cached: cachedQueueCount(d1),",
+                "    hasFetched: fetchedItems.has(dec),",
+                "    hasSlot: answeredSlots.has(dec),",
+                "  };",
+                "  await fetchItem(dec, true);",
+                "  const afterRefetch = {",
+                "    open: openQueueItems().map((q) => q.id),",
+                "    cached: cachedQueueCount(d1),",
+                "    fetchedOpen: fetchedItems.get(dec)?.open ?? null,",
+                "  };",
+                "  console.log(JSON.stringify({ afterUndo, afterDrop, afterRefetch }));",
+                "})().catch((e) => { console.error(e); process.exit(1); });",
+            ]
+        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            stdout, stderr = await proc.communicate()
+            assert proc.returncode == 0, stderr.decode()
+        finally:
+            server.close()
+            if channel.timer:
+                channel.timer.cancel()
+            if daemon.timer:
+                daemon.timer.cancel()
+            for task in daemon.running:
+                task.cancel()
+
+        got = json.loads(stdout.decode())
+        assert got["afterUndo"] == {"open": [dec], "cached": 1, "fetchedOpen": True, "hasSlot": True}
+        assert got["afterDrop"] == {"open": [], "visible": [], "cached": 0, "hasFetched": False, "hasSlot": False}
+        assert got["afterRefetch"] == {"open": [], "cached": 0, "fetchedOpen": True}
 
 
 def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
