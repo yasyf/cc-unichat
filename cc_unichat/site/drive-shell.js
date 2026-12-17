@@ -2308,7 +2308,7 @@ document.addEventListener('cc-open', (event) => {
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
 });
 
-const previewPointer = { x: null, y: null, key: null, blocked: null };
+const previewPointer = { x: null, y: null, key: null, blocked: null, touchKey: undefined };
 const previewChoiceBtn = (target) => (
   (target instanceof Element ? target : target?.parentElement)?.closest?.('button.preview-choice[data-answer]') ?? null
 );
@@ -2329,7 +2329,12 @@ document.addEventListener('pointermove', (event) => {
 
 document.addEventListener('pointerdown', (event) => {
   previewPointer.blocked = null;
-  if (event.pointerType === 'touch' || event.button !== 0) return;
+  if (event.pointerType === 'touch') {
+    if (event.isPrimary) previewPointer.touchKey = previewChoiceBtn(event.target)?.dataset.key || null;
+    return;
+  }
+  previewPointer.touchKey = undefined;
+  if (event.button !== 0) return;
   const btn = previewChoiceBtn(event.target);
   if (!btn) return;
   const key = btn.dataset.key || null;
@@ -2344,7 +2349,10 @@ document.addEventListener('pointerup', (event) => {
   }
 });
 
-document.addEventListener('pointercancel', () => { previewPointer.blocked = null; });
+document.addEventListener('pointercancel', () => {
+  previewPointer.blocked = null;
+  previewPointer.touchKey = undefined;
+});
 
 document.addEventListener('pointerout', (event) => {
   if (event.target?.closest?.('.cite-link[data-cite-id]')) scheduleHideCitation();
@@ -2385,6 +2393,8 @@ function switchDrive(targetDrive) {
 }
 
 document.addEventListener('click', (event) => {
+  const touchKey = previewPointer.touchKey;
+  previewPointer.touchKey = undefined;
   const driveLink = event.target.closest('.drive-link[data-drive]');
   if (driveLink) {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
@@ -2506,7 +2516,11 @@ document.addEventListener('click', (event) => {
 
   const pickBtn = event.target.closest('[data-answer]');
   if (pickBtn) {
-    const blocked = event.detail > 0 && previewPointer.blocked === pickBtn;
+    const previewBtn = previewChoiceBtn(pickBtn);
+    const blocked = event.detail > 0 && (
+      previewPointer.blocked === pickBtn
+      || (previewBtn && touchKey !== undefined && touchKey !== (previewBtn.dataset.key || null))
+    );
     previewPointer.blocked = null;
     if (blocked) return;
     submitAnswer(pickBtn.dataset.answer, pickBtn.dataset.value, pickBtn.dataset.head || undefined);

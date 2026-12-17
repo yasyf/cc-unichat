@@ -19156,3 +19156,186 @@ async def test_preview_choice_blocks_stationary_click_after_replacement_and_allo
             (f"answer:{got['decStable']}", "Every hour"),
             (f"answer:{got['decSeven']}", "Cool noon"),
         ], (name, got)
+
+
+@pytest.mark.anyio
+async def test_preview_choice_blocks_retargeted_touch_after_reorder_and_allows_fresh_tap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    orig_served = web.served
+    applet_html = b"<!doctype html><title>Applet</title>"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    got: dict[str, Any] = {}
+
+    def doc_with(options: list[dict[str, str]], recommended: str) -> dict[str, Any]:
+        return {
+            "title": "Pick timber lot?",
+            "blocks": [
+                {"kind": "text", "text": "Choose the timber lot for this bench."},
+                {"kind": "options", "recommended": recommended, "options": options},
+            ],
+        }
+
+    now = [1_700_000_510.0]
+    daemon = Daemon(Log(tmp_path / "touch390.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "web/d1", {"text": "Timber yard"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-timber", "channel": None})
+    daemon.submit("task", d1, {"brief": "Yard lumber plan", "needs": {"node": "work"}})
+
+    now[0] += 1.0
+    daemon.submit(
+        "decide",
+        d1,
+        {"doc": doc_with([{"label": "Alder"}, {"label": "Birch"}, {"label": "Cedar"}], "Alder")},
+    )
+    dec_id = f"dec-{daemon.state.seq}"
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/preview-applet.html":
+            return 200, picture.response(200, applet_html, "text/html")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    channel = web.Web(daemon)
+    orig_stream, orig_act = channel.stream, channel.act
+    streams: list[asyncio.StreamWriter] = []
+    writes: list[dict[str, Any]] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        writes.append(dict(body))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+        metrics = {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 1}, session)
+
+        blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+        await devtools.loaded(blank["loaderId"])
+        loaded = await devtools.call("Page.navigate", {"url": url}, session)
+        await devtools.loaded(loaded["loaderId"])
+        await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+
+        await _cdp_poll(
+            devtools,
+            session,
+            'Boolean(document.querySelector(\'.preview-choice[data-value="Alder"]\'))',
+            "touch-alder-open",
+        )
+        ax, ay = await devtools.evaluate(
+            f"""(async () => {{
+              const el = document.querySelector('.preview-choice[data-value="Alder"]');
+              el.scrollIntoView({{ block: 'center', inline: 'center' }});
+              await {raf2};
+              const r = el.getBoundingClientRect();
+              return [r.left + r.width / 2, r.top + r.height / 2];
+            }})()""",
+            session,
+        )
+        ax, ay = float(ax), float(ay)
+
+        def hit_choice(label: str) -> str:
+            return (
+                f"document.elementFromPoint({ax}, {ay})?.closest('button.preview-choice')?.dataset.value"
+                f" === {json.dumps(label)}"
+            )
+
+        hit_before = await devtools.evaluate(hit_choice("Alder"), session)
+        await devtools.call(
+            "Input.dispatchTouchEvent",
+            {"type": "touchStart", "touchPoints": [{"x": ax, "y": ay, "id": 1}]},
+            session,
+        )
+
+        daemon.submit(
+            "decide",
+            d1,
+            {
+                "replaces": dec_id,
+                "doc": doc_with([{"label": "Birch"}, {"label": "Alder"}, {"label": "Cedar"}], "Birch"),
+            },
+        )
+        channel.flush()
+        await _cdp_poll(devtools, session, hit_choice("Birch"), "touch-reordered-to-birch")
+        await devtools.evaluate(raf2, session)
+
+        await devtools.call("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []}, session)
+        await asyncio.sleep(0.1)
+        await devtools.evaluate(raf2, session)
+        held_writes = len(writes)
+        held_open = daemon.state[dec_id].open
+        held_answer = daemon.state[dec_id].answer
+
+        for kind, pts in (("touchStart", [{"x": ax, "y": ay, "id": 1}]), ("touchEnd", [])):
+            await devtools.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": pts}, session)
+        await _cdp_poll(
+            devtools,
+            session,
+            f'(document.querySelector(\'[data-key="receipt-{dec_id}"]\')?.textContent ?? "").includes("Saved")',
+            "touch-fresh-tap-saved",
+        )
+        await asyncio.sleep(0.1)
+        await devtools.evaluate(raf2, session)
+
+        got.update(
+            {
+                "hitBefore": hit_before,
+                "heldWrites": held_writes,
+                "heldOpen": held_open,
+                "heldAnswer": held_answer,
+                "freshOpen": daemon.state[dec_id].open,
+                "freshAnswer": daemon.state[dec_id].answer,
+                "writes": [(w["action"], w["value"]) for w in writes],
+            }
+        )
+        return json.dumps(got), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={d1}&applet=/test/preview-applet.html",
+            tmp_path / "preview-touch-target",
+            size=(390, 844),
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert got["hitBefore"] is True, got
+    assert got["heldWrites"] == 0, got
+    assert got["heldOpen"] is True, got
+    assert got["heldAnswer"] is None, got
+    assert got["freshOpen"] is False, got
+    assert got["freshAnswer"] == "Birch", got
+    assert got["writes"] == [(f"answer:{dec_id}", "Birch")], got
