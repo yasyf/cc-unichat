@@ -418,7 +418,8 @@ async def environment(run: str, role: str, *, verify: bool = False, lane_model: 
     allow |= {"OPENAI_API_KEY"} if codex.is_codex(profile["model"]) else set()
     if pi.is_pi(role, profile, lane_model):
         provider, _ = pi.resolve_model(role, profile, lane_model)
-        allow |= pi.provider_env(provider)
+        allow |= {"OPENAI_API_KEY"} if provider == "openai" else set()
+        extra |= PROFILES["pi"].get("env", {})
     return await inherited_env(session["env"] | profile.get("env", {}) | hooks | extra, allow=allow, verify=verify)
 
 

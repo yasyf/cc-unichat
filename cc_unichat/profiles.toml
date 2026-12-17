@@ -185,8 +185,12 @@ extensions = []
 mcp = true
 exposure = "direct"
 
+[pi.env]
+AWS_PROFILE = "plat-sandbox"
+AWS_REGION = "us-east-1"
+
 [pi.aliases]
-fable = "anthropic/claude-fable-5-2"
-opus = "anthropic/claude-opus-5-5"
-sonnet = "anthropic/claude-sonnet-5-5"
-haiku = "anthropic/claude-haiku-5-5"
+fable = "amazon-bedrock/us.anthropic.claude-fable-5"
+opus = "amazon-bedrock/us.anthropic.claude-opus-5-5"
+sonnet = "amazon-bedrock/us.anthropic.claude-sonnet-5-5"
+haiku = "amazon-bedrock/us.anthropic.claude-haiku-5-5"
