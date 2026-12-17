@@ -16779,10 +16779,36 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         "title": "Archive cold snapshots?",
         "blocks": [{"kind": "options", "options": [{"label": "Archive"}, {"label": "Discard"}]}],
     }
+    doc3 = {
+        "title": "Pick retention tier?",
+        "blocks": [
+            {
+                "kind": "options",
+                "options": [
+                    {"label": lbl, "detail": f"Store cold archive copies for {lbl.lower()} across standby shards."}
+                    for lbl in ("Tier Alpha", "Tier Beta", "Tier Gamma", "Tier Delta", "Tier Epsilon")
+                ],
+            }
+        ],
+    }
     daemon.submit("decide", d1, {"doc": doc1})
     dec1 = f"dec-{daemon.state.seq}"
     daemon.submit("decide", d1, {"doc": doc2})
     dec2 = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", d1, {"doc": doc3})
+    dec3 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec3,
+        {
+            "page": f"page-{dec3}",
+            "title": "Pick retention tier?",
+            "blocks": [
+                {"kind": "text", "text": f"Cold archive tier comparison note {i} for standby shard replay."}
+                for i in range(1, 9)
+            ],
+        },
+    )
 
     channel = web.Web(daemon)
     orig_stream, orig_act, orig_served = channel.stream, channel.act, web.served
@@ -16796,7 +16822,11 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     probe_opens = 0
     probe_closed = 0
     hold_reconnect = False
+    hold_initial = False
+    fail_next_stream = 0
     probe_opened = asyncio.Event()
+    initial_opened = asyncio.Event()
+    stream_failed = asyncio.Event()
     reconnect_opened = asyncio.Event()
     release_snapshot = asyncio.Event()
     finish = asyncio.Event()
@@ -16816,7 +16846,7 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
     ) -> None:
         nonlocal open_streams, peak_streams, back_peak_streams, back_stream_opens
-        nonlocal probe_opens, probe_closed, hold_reconnect
+        nonlocal probe_opens, probe_closed, hold_reconnect, hold_initial, fail_next_stream
         open_streams += 1
         peak_streams = max(peak_streams, open_streams)
         if track_back:
@@ -16834,6 +16864,25 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
                 probe_opened.set()
                 await wait_eof(reader)
                 probe_closed += 1
+                return
+            if fail_next_stream > 0:
+                fail_next_stream -= 1
+                writer.write(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n"
+                    b"Content-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                )
+                await writer.drain()
+                stream_failed.set()
+                return
+            if hold_initial:
+                hold_initial = False
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+                    b": open\n\n"
+                )
+                await writer.drain()
+                initial_opened.set()
+                await wait_eof(reader)
                 return
             if hold_reconnect:
                 hold_reconnect = False
@@ -16862,6 +16911,19 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
             return 200, web.response(
                 200, b"<!doctype html><title>Away</title><main>Away</main>", "text/html; charset=utf-8", accept
             )
+        if path == "/test-applet.html":
+            body = (
+                b"<!doctype html><script>"
+                b"window.addEventListener('message', (e) => {"
+                b"  if (e.data === 'emit-oneshot') {"
+                b"    parent.postMessage({ type: 'ccu:applet-height', height: 612 }, '*');"
+                b"    parent.postMessage({ type: 'ccu:applet-practice', label: 'Tier Beta' }, '*');"
+                b"  }"
+                b"});"
+                b"parent.postMessage({ type: 'test-applet-ready' }, '*');"
+                b"</script><main>Synthetic practice frame</main>"
+            )
+            return 200, web.response(200, body, "text/html; charset=utf-8", accept)
         return orig_served(path, token, accept)
 
     monkeypatch.setattr(web, "COALESCE", 0.05)
@@ -16870,13 +16932,14 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     monkeypatch.setattr(channel, "act", wrapped_act)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
-    spy = """window.__es = { created: 0, opens: 0, closes: 0, messages: 0 };
+    spy = """window.__es = { created: 0, opens: 0, errors: 0, closes: 0, messages: 0 };
       const NativeEventSource = window.EventSource;
       window.EventSource = class extends NativeEventSource {
         constructor(...args) {
           super(...args);
           window.__es.created += 1;
           this.addEventListener('open', () => { window.__es.opens += 1; });
+          this.addEventListener('error', () => { window.__es.errors += 1; });
           this.addEventListener('message', () => { window.__es.messages += 1; });
         }
         close() {
@@ -16888,7 +16951,7 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     result: dict[str, Any] = {}
 
     async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
-        nonlocal hold_reconnect, track_back
+        nonlocal hold_reconnect, hold_initial, fail_next_stream, track_back
         tabs: list[tuple[str, str]] = []
 
         async def wait_js(session: str, expr: str, label: str, timeout: float = 6.0) -> Any:
@@ -16952,7 +17015,7 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
             for _, s in tabs[:5]
         ]
         tab1_target, tab1 = tabs[0]
-        _, tab6 = tabs[5]
+        tab6_target, tab6 = tabs[5]
         result["tab6Visible"] = await devtools.evaluate("document.hidden === false", tab6)
 
         await devtools.evaluate(
@@ -16983,11 +17046,14 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
             f"""(() => {{
               const sel = '.ds-shell button, .ds-shell input, .ds-shell textarea, .ds-shell select';
               const controls = [...document.querySelectorAll(sel)];
+              const retry = document.querySelector('[data-retry-stream]');
               return {{
                 hidden: document.hidden,
-                inert: Boolean(document.querySelector('.ds-shell')?.inert),
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
                 totalControls: controls.length,
-                enabledControls: controls.filter((el) => !el.disabled).length,
+                enabledNonRetry: controls.filter((el) => !el.matches('[data-retry-stream]') && !el.disabled).length,
+                retryAvailable: Boolean(retry && !retry.disabled && !retry.closest('[inert]')),
                 pickDisabled: Boolean(document.querySelector('[data-answer="{dec1}"]')?.disabled),
                 state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
                 messages: window.__es.messages,
@@ -17017,7 +17083,9 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         result["afterFresh"] = await devtools.evaluate(
             f"""(() => {{
               return {{
-                inert: Boolean(document.querySelector('.ds-shell')?.inert),
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
+                retryPresent: Boolean(document.querySelector('[data-retry-stream]')),
                 receipt: document.querySelector('[data-key="receipt-{dec1}"]')?.textContent?.trim() ?? '',
                 undoDisabled: document.querySelector('[data-undo="{dec1}"]')?.disabled ?? null,
                 askDisabled: document.querySelector('[data-toggle-ask="{dec1}"]')?.disabled ?? null,
@@ -17082,14 +17150,17 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
             f"""(() => {{
               const sel = '.ds-shell button, .ds-shell input, .ds-shell textarea, .ds-shell select';
               const controls = [...document.querySelectorAll(sel)];
+              const retry = document.querySelector('[data-retry-stream]');
               const btn = document.querySelector('[data-answer="{dec2}"][data-value="Prune"]');
               btn?.scrollIntoView({{ block: 'center' }});
               const rect = btn?.getBoundingClientRect();
               return {{
                 hidden: document.hidden,
-                inert: Boolean(document.querySelector('.ds-shell')?.inert),
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
                 totalControls: controls.length,
-                enabledControls: controls.filter((el) => !el.disabled).length,
+                enabledNonRetry: controls.filter((el) => !el.matches('[data-retry-stream]') && !el.disabled).length,
+                retryAvailable: Boolean(retry && !retry.disabled && !retry.closest('[inert]')),
                 stalePickDisabled: Boolean(btn?.disabled),
                 staleQuestion: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
                 state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
@@ -17138,7 +17209,10 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
               btn?.scrollIntoView({{ block: 'center' }});
               const rect = btn?.getBoundingClientRect();
               return {{
-                inert: Boolean(document.querySelector('.ds-shell')?.inert),
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
+                retryPresent: Boolean(document.querySelector('[data-retry-stream]')),
+                activeTag: document.activeElement?.tagName ?? null,
                 question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
                 staleBtnPresent: Boolean(document.querySelector('[data-answer="{dec2}"][data-value="Prune"]')),
                 freshBtnDisabled: btn?.disabled ?? null,
@@ -17165,9 +17239,324 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
             timeout=4.0,
         )
         await devtools.evaluate(raf2, tab1)
+        track_back = False
         result["backStreamOpens"] = back_stream_opens
         result["backPeakStreams"] = back_peak_streams
         result["finalOpenStreams"] = open_streams
+
+        phone_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        phone = (await devtools.call("Target.attachToTarget", {"targetId": phone_target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=phone)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session=phone)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True},
+            session=phone,
+        )
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session=phone)
+
+        # F1 without cache at 390: hide before first snapshot, then reconnect fails/backoffs; 'r' retries immediately.
+        hold_initial = True
+        initial_opened.clear()
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await wait_streams(0, "phone-f1-nocache-tab1-closed")
+        nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive&clearCache=1#/queue/{dec3}?drive={d1}"}, session=phone
+        )
+        await devtools.loaded(nav["loaderId"])
+        await asyncio.wait_for(initial_opened.wait(), timeout=6.0)
+        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await wait_js(phone, "document.hidden === true && window.__es.closes >= 1", "phone-f1-nocache-hidden")
+        await wait_streams(1, "phone-f1-nocache-tab6-only")
+
+        fail_next_stream = 1
+        stream_failed.clear()
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await asyncio.wait_for(stream_failed.wait(), timeout=6.0)
+        await wait_js(phone, "window.__es.errors >= 1", "phone-f1-nocache-error")
+        await devtools.evaluate(raf2, phone)
+        result["f1NoCache"] = await devtools.evaluate(
+            """(() => {
+              const retry = document.querySelector('[data-retry-stream]');
+              return {
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
+                retryAvailable: Boolean(retry && !retry.disabled && !retry.closest('[inert]')),
+              };
+            })()""",
+            phone,
+        )
+        await press_key(phone, "r", "KeyR", 82, "r")
+        await wait_js(
+            phone,
+            f"Boolean(document.querySelector('[data-answer=\"{dec3}\"]:not([disabled])'))",
+            "phone-f1-nocache-recovered",
+        )
+        result["f1NoCacheRecovered"] = await devtools.evaluate(
+            "({ retryPresent: Boolean(document.querySelector('[data-retry-stream]')),"
+            " headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert) })",
+            phone,
+        )
+
+        # F1 with cache at 390: hide before first snapshot, then reconnect fails; Retry works while locked.
+        hold_initial = True
+        initial_opened.clear()
+        nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive#/queue/{dec3}?drive={d1}"}, session=phone
+        )
+        await devtools.loaded(nav["loaderId"])
+        await asyncio.wait_for(initial_opened.wait(), timeout=6.0)
+        await wait_js(phone, f"Boolean(document.querySelector('[data-answer=\"{dec3}\"]'))", "phone-f1-cache-painted")
+        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await wait_js(phone, "document.hidden === true && window.__es.closes >= 1", "phone-f1-cache-hidden")
+        await wait_streams(1, "phone-f1-cache-tab6-only")
+
+        fail_next_stream = 1
+        stream_failed.clear()
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await asyncio.wait_for(stream_failed.wait(), timeout=6.0)
+        await wait_js(phone, "window.__es.errors >= 1", "phone-f1-cache-error")
+        await devtools.evaluate(raf2, phone)
+        result["f1Cached"] = await devtools.evaluate(
+            f"""(() => {{
+              const sel = '.ds-shell button, .ds-shell input, .ds-shell textarea, .ds-shell select';
+              const controls = [...document.querySelectorAll(sel)];
+              const retry = document.querySelector('[data-retry-stream]');
+              const rect = retry?.getBoundingClientRect();
+              return {{
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
+                enabledNonRetry: controls.filter((el) => !el.matches('[data-retry-stream]') && !el.disabled).length,
+                pickDisabled: Boolean(document.querySelector('[data-answer="{dec3}"]')?.disabled),
+                retryAvailable: Boolean(retry && !retry.disabled && !retry.closest('[inert]')),
+                rect: rect && rect.width > 0 && rect.height > 0
+                  ? {{ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }} : null,
+              }};
+            }})()""",
+            phone,
+        )
+        await devtools.evaluate(f"document.querySelector('[data-answer=\"{dec3}\"]')?.click(); true", phone)
+        await press_key(phone, "Enter", "Enter", 13, "\r")
+        await press_key(phone, " ", "Space", 32, " ")
+        result["f1CachedActsWhileLocked"] = list(acts)
+
+        retry_rect = result["f1Cached"]["rect"]
+        assert retry_rect is not None
+        hold_reconnect = True
+        reconnect_opened.clear()
+        release_snapshot.clear()
+        await mouse_click(phone, retry_rect["x"], retry_rect["y"])
+        await asyncio.wait_for(reconnect_opened.wait(), timeout=6.0)
+        await devtools.evaluate(raf2, phone)
+        result["f1CachedStillLockedDuringRetry"] = await devtools.evaluate(
+            f"({{ mainInert: Boolean(document.querySelector('#main')?.inert),"
+            f" pickDisabled: Boolean(document.querySelector('[data-answer=\"{dec3}\"]')?.disabled) }})",
+            phone,
+        )
+        release_snapshot.set()
+        await wait_js(
+            phone,
+            f"!document.querySelector('#main')?.inert && !document.querySelector('[data-retry-stream]')"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec3}\"]:not([disabled])'))",
+            "phone-f1-cache-recovered",
+        )
+
+        # F2 + F3 on ordinary hide/return at 390: preserve fetched cc-page, open evidence, scroll, and unchanged focus.
+        await devtools.evaluate(
+            f"""(() => {{
+              document.querySelector('.ds-detail-fold > summary')?.click();
+              document.querySelector('[data-toggle-ask="{dec3}"]')?.click();
+              return true;
+            }})()""",
+            phone,
+        )
+        await wait_js(
+            phone,
+            "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('Cold archive tier')"
+            " && Boolean(document.querySelector('#ds-ask-input'))",
+            "phone-f3-evidence-ready",
+        )
+        f3_prep = await devtools.evaluate(
+            f"""(async () => {{
+              const box = document.querySelector('#ds-ask-input');
+              box.value = 'Keep draft text';
+              box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+              box.focus({{ preventScroll: true }});
+              box.setSelectionRange(4, 4);
+              window.__askBox = box;
+              window.__ccPage = document.querySelector('#ds-cc-page');
+              window.scrollTo(0, 180);
+              await {raf2};
+              return {{ y0: Math.round(window.scrollY) }};
+            }})()""",
+            phone,
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", phone)
+        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await wait_js(phone, f"document.hidden === true && window.__es.closes > {closes_before}", "phone-f2-f3-hidden")
+        hold_reconnect = True
+        reconnect_opened.clear()
+        release_snapshot.clear()
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await asyncio.wait_for(reconnect_opened.wait(), timeout=6.0)
+        await devtools.evaluate(raf2, phone)
+        result["f3WhileLocked"] = await devtools.evaluate(
+            f"""(() => ({{
+              detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),
+              samePageNode: document.querySelector('#ds-cc-page') === window.__ccPage,
+              hasShadow: Boolean(document.querySelector('#ds-cc-page')?.shadowRoot),
+              scrollY: Math.round(window.scrollY),
+              y0: {f3_prep['y0']},
+            }}))()""",
+            phone,
+        )
+        release_snapshot.set()
+        await wait_js(phone, "!document.querySelector('#main')?.inert", "phone-f2-f3-unlocked")
+        await devtools.evaluate(raf2, phone)
+        result["f2TextareaAndF3"] = await devtools.evaluate(
+            f"""(() => {{
+              const a = document.activeElement;
+              return {{
+                detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),
+                samePageNode: document.querySelector('#ds-cc-page') === window.__ccPage,
+                hasShadow: Boolean(document.querySelector('#ds-cc-page')?.shadowRoot),
+                scrollY: Math.round(window.scrollY),
+                y0: {f3_prep['y0']},
+                sameTextarea: a === window.__askBox,
+                value: a?.value ?? null,
+                sel: a === window.__askBox ? [a.selectionStart, a.selectionEnd] : null,
+              }};
+            }})()""",
+            phone,
+        )
+
+        # F2 filter input restore
+        await devtools.evaluate(
+            """(() => {
+              const inp = document.querySelector('.ds-option-filter');
+              inp.value = 'Tier';
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              inp.focus({ preventScroll: true });
+              inp.setSelectionRange(2, 2);
+              window.__filterBox = inp;
+              return true;
+            })()""",
+            phone,
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", phone)
+        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await wait_js(
+            phone,
+            f"document.hidden === true && window.__es.closes > {closes_before}",
+            "phone-f2-filter-hidden",
+        )
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await wait_js(phone, "!document.hidden && !document.querySelector('#main')?.inert", "phone-f2-filter-unlocked")
+        await devtools.evaluate(raf2, phone)
+        result["f2Filter"] = await devtools.evaluate(
+            """(() => {
+              const a = document.activeElement;
+              return {
+                sameFilter: a === window.__filterBox,
+                value: a?.value ?? null,
+                sel: a === window.__filterBox ? [a.selectionStart, a.selectionEnd] : null,
+              };
+            })()""",
+            phone,
+        )
+
+        # F2 unchanged button restore
+        await devtools.evaluate(
+            f"""(() => {{
+              const btn = document.querySelector('[data-answer="{dec3}"]');
+              btn.focus({{ preventScroll: true }});
+              window.__pickBtn = btn;
+              return true;
+            }})()""",
+            phone,
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", phone)
+        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await wait_js(phone, f"document.hidden === true && window.__es.closes > {closes_before}", "phone-f2-btn-hidden")
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await wait_js(phone, "!document.hidden && !document.querySelector('#main')?.inert", "phone-f2-btn-unlocked")
+        await devtools.evaluate(raf2, phone)
+        result["f2Button"] = await devtools.evaluate("document.activeElement === window.__pickBtn", phone)
+
+        # F2 non-restorable link must not restore focus
+        await devtools.evaluate(
+            "(() => { const a = document.querySelector('a.ds-nav-item');"
+            " a.focus({ preventScroll: true }); return document.activeElement === a; })()",
+            phone,
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", phone)
+        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await wait_js(
+            phone,
+            f"document.hidden === true && window.__es.closes > {closes_before}",
+            "phone-f2-link-hidden",
+        )
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await wait_js(phone, "!document.hidden && !document.querySelector('#main')?.inert", "phone-f2-link-unlocked")
+        await devtools.evaluate(raf2, phone)
+        result["f2LinkTag"] = await devtools.evaluate("document.activeElement?.tagName ?? null", phone)
+
+        # F4 one-shot practice and height iframe messages while hidden/locked are preserved with zero real actions
+        await devtools.evaluate(
+            f"""(() => {{
+              window.__appletReady = false;
+              window.addEventListener('message', (e) => {{
+                if (e.data?.type === 'test-applet-ready') window.__appletReady = true;
+              }});
+              location.hash = '#/queue/{dec3}?drive={d1}&applet=/test-applet.html';
+              return true;
+            }})()""",
+            phone,
+        )
+        await wait_js(
+            phone,
+            "window.__appletReady === true && Boolean(document.querySelector('iframe.applet-frame'))",
+            "phone-f4-applet-ready",
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", phone)
+        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await wait_js(
+            phone,
+            f"document.hidden === true && window.__es.closes > {closes_before}"
+            " && Boolean(document.querySelector('#main')?.inert)",
+            "phone-f4-hidden-locked",
+        )
+        await devtools.evaluate(
+            "document.querySelector('iframe.applet-frame').contentWindow.postMessage('emit-oneshot', '*'); true",
+            phone,
+        )
+        await wait_js(
+            phone,
+            "document.querySelector('iframe.applet-frame')?.style.height === '612px'"
+            " && (document.querySelector('.practice-banner')?.textContent ?? '').includes('Tier Beta')",
+            "phone-f4-oneshot-applied-while-locked",
+        )
+        result["f4WhileLocked"] = await devtools.evaluate(
+            f"""(() => ({{
+              mainInert: Boolean(document.querySelector('#main')?.inert),
+              realDisabled: Boolean(document.querySelector('[data-answer="{dec3}"]')?.disabled),
+              height: document.querySelector('iframe.applet-frame')?.style.height ?? '',
+              banner: document.querySelector('.practice-banner')?.textContent?.trim() ?? '',
+            }}))()""",
+            phone,
+        )
+        await devtools.call("Target.activateTarget", {"targetId": phone_target})
+        await wait_js(phone, "!document.hidden && !document.querySelector('#main')?.inert", "phone-f4-unlocked")
+        await devtools.evaluate(raf2, phone)
+        result["f4AfterFresh"] = await devtools.evaluate(
+            """(() => ({
+              height: document.querySelector('iframe.applet-frame')?.style.height ?? '',
+              banner: document.querySelector('.practice-banner')?.textContent?.trim() ?? '',
+            }))()""",
+            phone,
+        )
+        result["f4Acts"] = list(acts)
+        result["f4Dec3Answer"] = daemon.state[dec3].answer
         return json.dumps(result), b""
 
     monkeypatch.setattr(picture, "drive", drive)
@@ -17198,13 +17587,15 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     assert daemon.state[dec1].answer == "Keep"
     assert result["tabHideProbe"] == {"opens": 1, "closed": 1}
     assert result["beforeFresh"]["hidden"] is False
-    assert result["beforeFresh"]["inert"] is True
-    assert result["beforeFresh"]["totalControls"] > 0 and result["beforeFresh"]["enabledControls"] == 0
+    assert result["beforeFresh"]["mainInert"] is True and result["beforeFresh"]["headerLeftInert"] is True
+    assert result["beforeFresh"]["totalControls"] > 0 and result["beforeFresh"]["enabledNonRetry"] == 0
+    assert result["beforeFresh"]["retryAvailable"] is True
     assert result["beforeFresh"]["pickDisabled"] is True
     assert "refreshing…" in result["beforeFresh"]["state"] and "last seen" in result["beforeFresh"]["state"]
     assert result["askOpenedWhileLocked"] is False
     assert result["actsWhileLocked"] == [(f"answer:{dec1}", "Keep")]
-    assert result["afterFresh"]["inert"] is False
+    assert result["afterFresh"]["mainInert"] is False and result["afterFresh"]["headerLeftInert"] is False
+    assert result["afterFresh"]["retryPresent"] is False
     assert "Recorded" in result["afterFresh"]["receipt"] and "Keep" in result["afterFresh"]["receipt"]
     assert result["afterFresh"]["undoDisabled"] is False
     assert result["afterFresh"]["askDisabled"] is False
@@ -17213,8 +17604,9 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     assert result["pagehideProbe"] == {"opens": 2, "closed": 2}
     assert result["backRestored"]["instance"] == 1 and True in result["backRestored"]["persisted"]
     assert result["backBeforeFresh"]["hidden"] is False
-    assert result["backBeforeFresh"]["inert"] is True
-    assert result["backBeforeFresh"]["totalControls"] > 0 and result["backBeforeFresh"]["enabledControls"] == 0
+    assert result["backBeforeFresh"]["mainInert"] is True and result["backBeforeFresh"]["headerLeftInert"] is True
+    assert result["backBeforeFresh"]["totalControls"] > 0 and result["backBeforeFresh"]["enabledNonRetry"] == 0
+    assert result["backBeforeFresh"]["retryAvailable"] is True
     assert result["backBeforeFresh"]["stalePickDisabled"] is True
     assert result["backBeforeFresh"]["staleQuestion"] == "Prune cold snapshots?"
     assert "refreshing…" in result["backBeforeFresh"]["state"] and "last seen" in result["backBeforeFresh"]["state"]
@@ -17224,7 +17616,9 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     assert result["backActsWhileLocked"] == [(f"answer:{dec1}", "Keep")]
     assert result["backDec2AnswerWhileLocked"] is None
 
-    assert result["backAfterFresh"]["inert"] is False
+    assert result["backAfterFresh"]["mainInert"] is False and result["backAfterFresh"]["headerLeftInert"] is False
+    assert result["backAfterFresh"]["retryPresent"] is False
+    assert result["backAfterFresh"]["activeTag"] == "BODY"
     assert result["backAfterFresh"]["question"] == "Archive cold snapshots?"
     assert result["backAfterFresh"]["staleBtnPresent"] is False
     assert result["backAfterFresh"]["freshBtnDisabled"] is False
@@ -17241,3 +17635,30 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     assert result["backStreamOpens"] == 1
     assert result["backPeakStreams"] == 1
     assert result["finalOpenStreams"] == 1
+
+    assert result["f1NoCache"] == {"mainInert": False, "headerLeftInert": True, "retryAvailable": True}
+    assert result["f1NoCacheRecovered"] == {"retryPresent": False, "headerLeftInert": False}
+    assert result["f1Cached"]["mainInert"] is True and result["f1Cached"]["headerLeftInert"] is True
+    assert result["f1Cached"]["enabledNonRetry"] == 0 and result["f1Cached"]["pickDisabled"] is True
+    assert result["f1Cached"]["retryAvailable"] is True
+    assert result["f1CachedActsWhileLocked"] == [(f"answer:{dec1}", "Keep"), (f"answer:{dec2}", "Archive")]
+    assert result["f1CachedStillLockedDuringRetry"] == {"mainInert": True, "pickDisabled": True}
+
+    assert result["f3WhileLocked"]["y0"] > 0
+    assert result["f3WhileLocked"]["detailOpen"] is True
+    assert result["f3WhileLocked"]["samePageNode"] is True and result["f3WhileLocked"]["hasShadow"] is True
+    assert result["f3WhileLocked"]["scrollY"] == result["f3WhileLocked"]["y0"]
+    assert result["f2TextareaAndF3"]["detailOpen"] is True
+    assert result["f2TextareaAndF3"]["samePageNode"] is True and result["f2TextareaAndF3"]["hasShadow"] is True
+    assert result["f2TextareaAndF3"]["scrollY"] == result["f2TextareaAndF3"]["y0"]
+    assert result["f2TextareaAndF3"]["sameTextarea"] is True
+    assert result["f2TextareaAndF3"]["value"] == "Keep draft text" and result["f2TextareaAndF3"]["sel"] == [4, 4]
+    assert result["f2Filter"] == {"sameFilter": True, "value": "Tier", "sel": [2, 2]}
+    assert result["f2Button"] is True
+    assert result["f2LinkTag"] == "BODY"
+
+    assert result["f4WhileLocked"]["mainInert"] is True and result["f4WhileLocked"]["realDisabled"] is True
+    assert result["f4WhileLocked"]["height"] == "612px" and "Tier Beta" in result["f4WhileLocked"]["banner"]
+    assert result["f4AfterFresh"]["height"] == "612px" and "Tier Beta" in result["f4AfterFresh"]["banner"]
+    assert result["f4Acts"] == [(f"answer:{dec1}", "Keep"), (f"answer:{dec2}", "Archive")]
+    assert result["f4Dec3Answer"] is None

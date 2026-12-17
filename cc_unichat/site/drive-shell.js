@@ -222,6 +222,8 @@ let switchTimer = null;
 let refreshing = false;
 let staleAsOf = null;
 let awaitingFreshView = false;
+let controlsWereLocked = false;
+let savedFocus = null;
 let focusId = null;
 let navSelectedId = null;
 let switcherFilter = '';
@@ -262,7 +264,63 @@ function closePreviewStreams() {
   for (const abort of [...activeProbes]) abort();
 }
 
+function retryStream() {
+  if (document.hidden || reloading) return;
+  connectStream(streamDrive ?? undefined, routeAbout(), Boolean(switching));
+}
+
+function isRestorableFocus(el, root) {
+  if (!(el instanceof Element) || !root.contains(el) || el.matches('[data-retry-stream]')) return false;
+  if (el.tagName === 'TEXTAREA' || el.tagName === 'BUTTON') return true;
+  return el.matches('input.ds-option-filter, input.preview-filter');
+}
+
+function focusSignature(el) {
+  const attrs = [...el.attributes]
+    .filter((a) => a.name !== 'disabled' && a.name !== 'data-ds-locked' && !(el.tagName === 'INPUT' && a.name === 'value'))
+    .map((a) => `${a.name}=${a.value}`)
+    .sort()
+    .join('\0');
+  const scope = el.closest('[data-ds-ask]')?.dataset.dsAsk
+    ?? el.closest('.ds-card, .applet-preview')?.getAttribute('data-key')
+    ?? '';
+  const question = el.tagName === 'BUTTON'
+    ? (el.closest('.ds-card, .applet-preview')?.querySelector('.ds-question')?.textContent?.trim() ?? '')
+    : '';
+  return `${el.tagName}\0${scope}\0${question}\0${attrs}\0${el.tagName === 'BUTTON' ? el.textContent.trim() : ''}`;
+}
+
+function captureFocusForLock() {
+  if (savedFocus) return;
+  const root = $('.ds-shell');
+  const el = document.activeElement;
+  if (!root || !isRestorableFocus(el, root)) return;
+  savedFocus = {
+    el,
+    sig: focusSignature(el),
+    start: 'selectionStart' in el ? el.selectionStart : null,
+    end: 'selectionEnd' in el ? el.selectionEnd : null,
+    dir: 'selectionDirection' in el ? el.selectionDirection : undefined,
+  };
+}
+
+function restoreFocusAfterUnlock() {
+  const pending = savedFocus;
+  savedFocus = null;
+  if (!pending) return;
+  const { el, sig, start, end, dir } = pending;
+  const cur = document.activeElement;
+  if (cur && cur !== document.body && cur !== document.documentElement && cur.isConnected && !cur.matches?.('[data-retry-stream]')) return;
+  if (!el.isConnected || el.disabled || el.closest('[inert], [hidden], details:not([open])')) return;
+  if (focusSignature(el) !== sig) return;
+  el.focus({ preventScroll: true });
+  if (start != null && end != null && typeof el.setSelectionRange === 'function') {
+    try { el.setSelectionRange(start, end, dir); } catch {}
+  }
+}
+
 function suspendPreview() {
+  captureFocusForLock();
   awaitingFreshView = true;
   switchSeq += 1;
   closePreviewStreams();
@@ -276,13 +334,25 @@ function suspendPreview() {
   render();
 }
 
-function syncControlsLock() {
+function syncControlsLock(allowRestore = false) {
   const root = $('.ds-shell');
   if (!root) return;
   const locked = controlsLocked();
-  root.inert = locked;
+  if (locked) {
+    if (!controlsWereLocked) captureFocusForLock();
+    controlsWereLocked = true;
+  }
+  const headerLeft = $('.ds-header-left', root);
+  if (headerLeft) headerLeft.inert = locked;
+  const handoff = $('[data-deferred-handoff]', root);
+  if (handoff) handoff.inert = locked;
+  const nav = $('#ds-nav', root);
+  if (nav) nav.inert = locked;
+  const main = $('#main', root);
+  if (main) main.inert = locked && Boolean(view && !switching);
   if (locked) {
     for (const el of root.querySelectorAll('button, input, textarea, select')) {
+      if (el.matches('[data-retry-stream]')) continue;
       if (!el.disabled) {
         el.disabled = true;
         el.dataset.dsLocked = '1';
@@ -292,6 +362,10 @@ function syncControlsLock() {
     for (const el of root.querySelectorAll('[data-ds-locked]')) {
       delete el.dataset.dsLocked;
       el.disabled = false;
+    }
+    if (allowRestore && controlsWereLocked) {
+      controlsWereLocked = false;
+      restoreFocusAfterUnlock();
     }
   }
 }
@@ -924,6 +998,10 @@ function renderHeader() {
     stateHtml = '<span class="ds-state-refresh">Connecting…</span>';
   }
 
+  const retryHtml = view && !switching && awaitingFreshView
+    ? '<button type="button" class="text-button" data-key="retry-stream" data-retry-stream="1">Retry</button>'
+    : '';
+
   const host = $('#ds-header');
   appletPreview.patchDom(host, `<div class="ds-header-inner">
     <div class="ds-header-left">
@@ -941,6 +1019,7 @@ function renderHeader() {
     </div>
     <div class="ds-header-right">
       <p class="ds-state" role="status" aria-live="polite">${stateHtml}</p>
+      ${retryHtml}
       <button type="button" class="ds-keys-btn" data-command="keys" aria-label="Keyboard shortcuts" title="Keyboard shortcuts"><kbd>?</kbd></button>
     </div>
   </div>${deferredHandoffHtml()}`);
@@ -948,7 +1027,7 @@ function renderHeader() {
   if (filterInp && filterInp.value !== switcherFilter) filterInp.value = switcherFilter;
   document.title = title;
   syncHeaderOffset();
-  syncControlsLock();
+  syncControlsLock(false);
 }
 
 function renderNav(ctx) {
@@ -1551,7 +1630,7 @@ function render() {
   try {
     renderBody();
   } finally {
-    syncControlsLock();
+    syncControlsLock(true);
   }
 }
 
@@ -2049,20 +2128,27 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   let remember = (drive === undefined || drive === null) && !route.params.has('drive') && !about;
   if (drive === undefined) drive = route.params.has('drive') ? route.params.get('drive') : about ? null : savedDrive();
 
-  const fromDrive = view?.drive ?? streamDrive;
-  const fromTitle = fromDrive != null ? driveLabel(fromDrive) : null;
+  const fromDrive = switching?.fromDrive ?? view?.drive ?? streamDrive;
+  const fromTitle = switching?.fromTitle ?? (fromDrive != null ? driveLabel(fromDrive) : null);
+  const sameDriveReturn = !isSwitch && Boolean(view) && (drive == null || drive === view.drive);
   if (view?.drives) knownDrives = view.drives;
 
-  const prev = stream;
   closePreviewStreams();
   stopSwitchTimer();
   switchSeq += 1;
   lastStreamSeq = 0;
   const mySeq = switchSeq;
-  fetchedItems.clear();
-  stalePages.clear();
-  resolvedCitations.clear();
-  resolvedLaneAliases.clear();
+  if (sameDriveReturn) {
+    for (const [id, item] of [...fetchedItems]) {
+      if (item === null) fetchedItems.delete(id);
+    }
+    stalePages.clear();
+  } else {
+    fetchedItems.clear();
+    stalePages.clear();
+    resolvedCitations.clear();
+    resolvedLaneAliases.clear();
+  }
   hideCitation(true);
   streamDrive = drive;
   if (document.hidden) awaitingFreshView = true;
@@ -2070,22 +2156,28 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   const cached = drive != null ? readCachedDrive(drive) : null;
   const metric = startMetric(isSwitch ? 'switch' : 'initial', fromDrive, drive, Boolean(cached));
 
-  if (cached) {
+  if (sameDriveReturn) {
+    switching = null;
+    refreshing = true;
+    staleAsOf ??= cached?.cachedAt ?? Date.now();
+    render();
+  } else if (cached) {
     switching = null;
     view = structuredClone(cached.view);
     if (view.drives) knownDrives = view.drives;
     refreshing = true;
     staleAsOf = cached.cachedAt;
     render();
-  } else if (isSwitch || prev || view) {
+  } else if (isSwitch || view) {
+    const backDrive = fromDrive != null && fromDrive !== drive ? fromDrive : null;
     view = null;
     refreshing = false;
     staleAsOf = null;
     switching = {
       drive,
       title: driveLabel(drive),
-      fromDrive,
-      fromTitle,
+      fromDrive: backDrive,
+      fromTitle: backDrive != null ? fromTitle : null,
       startedAt: performance.now(),
       elapsedSec: 0,
     };
@@ -2232,7 +2324,7 @@ window.addEventListener('pageshow', (event) => {
 });
 
 window.addEventListener('message', (event) => {
-  if (controlsLocked()) return;
+  if (reloading) return;
   appletPreview.handleAppletMessage(event, previewStore, () => render());
 });
 
@@ -2289,6 +2381,10 @@ function switchDrive(targetDrive) {
 }
 
 document.addEventListener('click', (event) => {
+  if (event.target.closest('[data-retry-stream]')) {
+    retryStream();
+    return;
+  }
   if (controlsLocked()) {
     if (event.target.closest('a[href], summary, button, input, textarea, select')) event.preventDefault();
     return;
@@ -2423,11 +2519,6 @@ document.addEventListener('click', (event) => {
     return;
   }
 
-  if (event.target.closest('[data-retry-stream]')) {
-    connectStream(streamDrive, routeAbout(), true);
-    return;
-  }
-
   const cmd = event.target.closest('[data-command]');
   if (cmd) {
     if (cmd.dataset.command === 'keys') $('#keys-dialog')?.showModal();
@@ -2485,7 +2576,15 @@ document.addEventListener('submit', async (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (controlsLocked()) {
-    if (event.key === 'Enter' || event.key === ' ') event.preventDefault();
+    if (!document.hidden && !reloading && !event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat && !$('dialog[open]') && event.key === 'r') {
+      event.preventDefault();
+      retryStream();
+      return;
+    }
+    if (event.key === 'Enter' || event.key === ' ') {
+      const origin = event.composedPath?.()[0] ?? event.target;
+      if (!(origin instanceof Element && origin.closest('[data-retry-stream]'))) event.preventDefault();
+    }
     return;
   }
   const origin = event.composedPath?.()[0] ?? event.target;
@@ -2567,9 +2666,9 @@ document.addEventListener('keydown', (event) => {
     switchDrive(switching.fromDrive);
     return;
   }
-  if (event.key === 'r' && switching) {
+  if (event.key === 'r' && (switching || !view || refreshing)) {
     event.preventDefault();
-    connectStream(streamDrive, routeAbout(), true);
+    retryStream();
     return;
   }
   if (!view) return;
