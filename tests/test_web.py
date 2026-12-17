@@ -10209,6 +10209,7 @@ async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_a
     daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
     d_a = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
     daemon.submit("page", d_a, {"title": "Outage report", "blocks": [{"kind": "text", "text": "Root cause details."}]})
     generic_page = f"page-{daemon.state.seq}"
 
@@ -10238,20 +10239,20 @@ async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_a
             "blocks": [
                 {
                     "kind": "text",
-                    "text": f"Evidence: {{{task_b}|Ledger task}} · {{{generic_page}|Outage report}}",
+                    "text": f"Evidence: {{{task_b}|Ledger task}} · {{{generic_page}|Outage report}} · [Report](#/page/{generic_page})",
                 }
             ],
         },
     )
     daemon.submit(
         "decide",
-        d_a,
+        d_b,
         {
             "doc": {
                 "title": "Prune cold snapshots?",
                 "blocks": [
                     {"kind": "text", "text": "Decide snapshot pruning."},
-                    {"kind": "text", "text": f"See {{{task_b}|WAL benchmark}} and {{{generic_page}|Outage report}}"},
+                    {"kind": "text", "text": f"See {{{task_b}|WAL benchmark}}"},
                     {"kind": "options", "options": [{"label": "Prune"}, {"label": "Retain"}]},
                 ],
             }
@@ -10316,7 +10317,7 @@ async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_a
 
       // 1. Draft on cc-open evidence click defers departure with visible feedback, then completes after clear + blur
       frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
-      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-toggle-ask="${{decA}}"]`), 'init-draft');
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-toggle-ask="${{decA}}"]`) && doc()?.querySelector('.ds-detail-fold > summary'), 'init-draft');
       doc().querySelector(`[data-toggle-ask="${{decA}}"]`).click();
       await waitFor(() => doc()?.querySelector('#ds-ask-input'), 'open-ask');
       const box = doc().querySelector('#ds-ask-input');
@@ -10346,8 +10347,8 @@ async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_a
       }};
 
       // 2. Fallback a.ds-evidence-link click with draft also defers instead of native document departure
-      frame.src = `/?shell=drive&clearCache=1#/queue/${{decFb}}?drive=${{dA}}`;
-      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-toggle-ask="${{decFb}}"]`), 'init-fb-draft');
+      frame.src = `/?shell=drive&clearCache=1#/item/${{decFb}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-toggle-ask="${{decFb}}"]`) && doc()?.querySelector('.ds-detail-fold > summary'), 'init-fb-draft');
       doc().querySelector(`[data-toggle-ask="${{decFb}}"]`).click();
       await waitFor(() => doc()?.querySelector('#ds-ask-input'), 'open-fb-ask');
       const fbBox = doc().querySelector('#ds-ask-input');
@@ -10364,9 +10365,49 @@ async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_a
         hasNotice: Boolean(doc()?.querySelector('[data-deferred-handoff]')),
       }};
 
-      // 3. Held POST on evidence click defers departure without interrupting write, then completes after release
+      // 3. Generic #/page/<id> (direct and clicked) routes to classic page, never unrelated Pick (decA is open)
+      frame.src = `/?shell=drive#/page/${{genericPage}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#cc-page-view') && doc()?.querySelector('#page-heading h1')?.textContent?.includes('Outage report'), 'generic-direct');
+      const genericDirect = {{
+        search: win().location.search,
+        heading: doc().querySelector('#page-heading h1')?.textContent?.trim() ?? '',
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn')),
+      }};
+
       frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
-      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-answer="${{decA}}"][data-value="Keep"]`), 'init-held');
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'init-generic-click');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink(`#/page/${{genericPage}}`)), 'generic-link');
+      findCcLink(`#/page/${{genericPage}}`).click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#cc-page-view') && doc()?.querySelector('#page-heading h1')?.textContent?.includes('Outage report'), 'generic-click');
+      const genericClick = {{
+        search: win().location.search,
+        heading: doc().querySelector('#page-heading h1')?.textContent?.trim() ?? '',
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn')),
+      }};
+
+      // 4. Normal cross-drive evidence click opens owning drive and Browser Back returns to original drive-shell decision
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-question')?.textContent?.includes('Keep weekly archive?') && doc()?.querySelector('.ds-detail-fold > summary'), 'init-back');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink(`#/item/${{taskB}}`)), 'xdrive-link');
+      findCcLink(`#/item/${{taskB}}`).click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector(`article.item-page[data-key="item-${{taskB}}"]`) && doc().querySelector('.drive-link.selected'), 'xdrive-classic');
+      const xdriveClassic = {{
+        hashDrive: hashDrive(),
+        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+      }};
+      win().history.back();
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-question')?.textContent?.includes('Keep weekly archive?'), 'xdrive-back');
+      const afterBack = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        hashDrive: hashDrive(),
+        question: doc().querySelector('.ds-question')?.textContent?.trim() ?? '',
+      }};
+
+      // 5. Held POST on evidence click defers departure without interrupting write, then completes after release
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-answer="${{decA}}"][data-value="Keep"]`) && doc()?.querySelector('.ds-detail-fold > summary'), 'init-held');
       doc().querySelector('.ds-detail-fold > summary').click();
       await waitFor(() => Boolean(findCcLink(`#/item/${{taskB}}`)), 'cc-task-link-held');
       await fetch('/test/hold-act');
@@ -10386,46 +10427,6 @@ async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_a
         search: win().location.search,
         hashDrive: hashDrive(),
         selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
-      }};
-
-      // 4. Generic #/page/<id> (direct and clicked) routes to classic page, never unrelated Pick (decFb is still open)
-      frame.src = `/?shell=drive#/page/${{genericPage}}?drive=${{dA}}`;
-      await waitFor(() => win().location.search === '' && doc()?.querySelector('#cc-page-view') && doc()?.querySelector('#page-heading h1')?.textContent?.includes('Outage report'), 'generic-direct');
-      const genericDirect = {{
-        search: win().location.search,
-        heading: doc().querySelector('#page-heading h1')?.textContent?.trim() ?? '',
-        hasPick: Boolean(doc().querySelector('.ds-pick-btn')),
-      }};
-
-      frame.src = `/?shell=drive&clearCache=1#/queue/${{decFb}}?drive=${{dA}}`;
-      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'init-generic-click');
-      doc().querySelector('.ds-detail-fold > summary').click();
-      await waitFor(() => [...doc().querySelectorAll('a.ds-evidence-link')].some((a) => a.hash === `#/page/${{genericPage}}`), 'generic-link');
-      [...doc().querySelectorAll('a.ds-evidence-link')].find((a) => a.hash === `#/page/${{genericPage}}`).click();
-      await waitFor(() => win().location.search === '' && doc()?.querySelector('#cc-page-view') && doc()?.querySelector('#page-heading h1')?.textContent?.includes('Outage report'), 'generic-click');
-      const genericClick = {{
-        search: win().location.search,
-        heading: doc().querySelector('#page-heading h1')?.textContent?.trim() ?? '',
-        hasPick: Boolean(doc().querySelector('.ds-pick-btn')),
-      }};
-
-      // 5. Normal cross-drive evidence click opens owning drive and Browser Back returns to original drive-shell decision
-      frame.src = `/?shell=drive&clearCache=1#/queue/${{decFb}}?drive=${{dA}}`;
-      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-question')?.textContent?.includes('Prune cold snapshots?'), 'init-back');
-      doc().querySelector('.ds-detail-fold > summary').click();
-      await waitFor(() => [...doc().querySelectorAll('a.ds-evidence-link')].some((a) => a.hash === `#/item/${{taskB}}`), 'xdrive-link');
-      [...doc().querySelectorAll('a.ds-evidence-link')].find((a) => a.hash === `#/item/${{taskB}}`).click();
-      await waitFor(() => win().location.search === '' && doc()?.querySelector(`article.item-page[data-key="item-${{taskB}}"]`) && doc().querySelector('.drive-link.selected'), 'xdrive-classic');
-      const xdriveClassic = {{
-        hashDrive: hashDrive(),
-        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
-      }};
-      win().history.back();
-      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-question')?.textContent?.includes('Prune cold snapshots?'), 'xdrive-back');
-      const afterBack = {{
-        shell: doc()?.documentElement?.dataset?.shell ?? null,
-        hashDrive: hashDrive(),
-        question: doc().querySelector('.ds-question')?.textContent?.trim() ?? '',
       }};
 
       document.documentElement.dataset.probe = JSON.stringify({{
@@ -10460,7 +10461,7 @@ async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_a
     assert got["genericDirect"] == {"search": "", "heading": "Outage report", "hasPick": False}
     assert got["genericClick"] == {"search": "", "heading": "Outage report", "hasPick": False}
     assert got["xdriveClassic"] == {"hashDrive": d_b, "selectedDrive": d_b}
-    assert got["afterBack"] == {"shell": "drive", "hashDrive": d_a, "question": "Prune cold snapshots?"}
+    assert got["afterBack"] == {"shell": "drive", "hashDrive": d_a, "question": "Keep weekly archive?"}
 
 
 def test_assets_version_changes_for_each_preview_asset_edit(tmp_path: Path) -> None:
