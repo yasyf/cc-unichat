@@ -1028,10 +1028,16 @@ function restoreActionFocus(main, ctx) {
     const active = document.activeElement;
     if (active && active !== document.body && active !== document.documentElement && !main.contains(active)) return;
     const id = CSS.escape(decId);
-    const selectors = (target.kind === 'undo' ? cur?.phase !== 'error' : cur?.phase === 'error')
+    const wantOpen = target.kind === 'undo' ? cur?.phase !== 'error' : (target.kind === 'answer' && cur?.phase === 'error');
+    const selectors = wantOpen
       ? [...(target.value ? [`[data-answer="${id}"][data-value="${CSS.escape(target.value)}"]`] : []), `[data-answer="${id}"]`]
       : [`[data-undo="${id}"]`, 'a.ds-pick-btn', `[data-toggle-ask="${id}"]`];
-    visibleFocusable(main, selectors)?.focus();
+    const el = visibleFocusable(main, selectors);
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    const r = el.getBoundingClientRect();
+    const head = $('.ds-header')?.getBoundingClientRect().bottom ?? 0;
+    if (r.top < head + 8 || r.bottom > window.innerHeight - 8) el.scrollIntoView({ block: 'center', inline: 'nearest' });
   });
 }
 
@@ -2061,6 +2067,21 @@ document.addEventListener('keydown', (event) => {
     return;
   }
   if (!view) return;
+  if (event.key === 'Enter' && !event.shiftKey) {
+    const answeredLink = origin instanceof Element ? origin.closest('.ds-answered-list a[href]') : null;
+    if (answeredLink) {
+      const href = answeredLink.getAttribute('href');
+      const decId = readRoute(href).id;
+      if (decId) {
+        event.preventDefault();
+        pendingFocus = { decId, kind: 'reopen' };
+        if (location.hash !== href) location.hash = href;
+        route = readRoute();
+        render();
+      }
+      return;
+    }
+  }
   if (event.key === 'j' || event.key === 'k') { event.preventDefault(); stepDecision(event.key === 'j' ? 1 : -1); return; }
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); moveFocusedOption(event.key === 'ArrowDown' ? 1 : -1); return; }
   if (event.key === '/') {

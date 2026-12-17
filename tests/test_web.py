@@ -10790,9 +10790,18 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
       const emptyHash = location.hash;
       const emptyJ = await step('j');
       const emptyK = await step('k');
+      document.querySelector('.ds-answered-fold > summary').click();
+      await raf2();
+      const savedRow = document.querySelector('.ds-answered-list a[href*="dec-42"]');
+      savedRow.focus();
+      key('Enter');
+      await waitFor(() => shown() === 'dec-42');
+      await raf2();
+      const afterReopen = check('button[data-undo="dec-42"]');
       document.documentElement.dataset.probe = JSON.stringify({
         afterAnswer,
         afterUndo,
+        afterReopen,
         steps: { twoJ, twoK, oneJ, oneK, emptyJ, emptyK, emptySameHash: location.hash === emptyHash },
       });
     })()"""
@@ -10801,7 +10810,7 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
         for name, size in (("phone", (390, 844)), ("desktop", (1200, 900))):
             dom, _ = await picture.capture(url, tmp_path / name, size=size, wait=wait)
             got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
-            for step in (got["afterAnswer"], got["afterUndo"]):
+            for step in (got["afterAnswer"], got["afterUndo"], got["afterReopen"]):
                 assert step["ok"] and step["head"] <= step["top"] < step["bottom"] <= step["vh"], (name, got)
             assert got["steps"] == {
                 "twoJ": "dec-43",
