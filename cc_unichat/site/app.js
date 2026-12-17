@@ -95,7 +95,12 @@ const answeredSlots = new Map();
 let undoTimer = null;
 const decisionOf = (id) => view?.decisions?.[id] ?? fetchedOf(id, 'decision');
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
-const namedDecision = () => currentActionItem()?.id ?? (route.page === 'page' ? pageDecisionId(pageOf(route.id)) : null);
+function namedDecision() {
+  if (route.page === 'page') return pageDecisionId(pageOf(route.id)) ?? (pageOf(route.id)?.rows ? null : route.id.slice(5));
+  if (route.page !== 'item') return currentActionItem()?.id ?? null;
+  const s = subject(route.id);
+  return !s ? route.id : s.kind === 'Pull request' ? s.data.approval_id ?? null : s.kind === 'Decision' ? s.data.id ?? route.id : null;
+}
 const slotKept = (id) => {
   const r = receipts.get(id);
   return Boolean(canUndo(decisionOf(id)) || r?.saved || r?.undone || r?.pending || r?.uncertain);
@@ -3119,8 +3124,8 @@ function itemHTML() {
   if (item.kind === 'Pull request') {
     const closed = ['merged', 'closed'].includes(data.status);
     const queued = closed ? null : view.queue.find((q) => q.change === route.id);
-    const decision = queued ? decisionOf(queued.id) : (data.approval ? decisionOf(data.approval) : null);
-    const cardId = decision?.id ?? data.approval ?? route.id;
+    const decision = queued ? decisionOf(queued.id) : (data.approval_id ? decisionOf(data.approval_id) : null);
+    const cardId = decision?.id ?? data.approval_id ?? route.id;
     const questions = closed ? [] : entries(view.asks).filter(([, ask]) => [route.id, data.approval].includes(ask.about));
     const reviewSubjects = new Set([route.id, ...questions.flatMap(([id, ask]) => [id, ...ask.tasks])]);
     const reviewRuns = closed ? [] : view.runs.filter((r) => reviewSubjects.has(r.about));
