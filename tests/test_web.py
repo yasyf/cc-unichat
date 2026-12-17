@@ -12987,10 +12987,11 @@ async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_clas
         tick();
       }});
       const findCcLink = (route) => doc()?.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="${{route}}"]`);
-      const waitClassicPr = async (prId, title, label) => {{
+      const waitClassicPr = async (prId, title, label, expectReview = false) => {{
         await waitFor(() => {{
           const p = doc()?.querySelector(`article.item-page.pr-item-page[data-key="item-${{prId}}"] cc-page.pr-card-page`);
-          return win().location.search === '' && Boolean(p?.shadowRoot?.textContent?.includes(title));
+          const reviewed = !expectReview || (doc()?.querySelector(`[data-key="receipt-review:${{prId}}"]`)?.textContent ?? '').includes('✓ Sent');
+          return win().location.search === '' && Boolean(p?.shadowRoot?.textContent?.includes(title)) && reviewed;
         }}, label);
         const p = doc().querySelector(`article.item-page.pr-item-page[data-key="item-${{prId}}"] cc-page.pr-card-page`);
         const root = p.shadowRoot;
@@ -13016,7 +13017,7 @@ async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_clas
 
       await openDecisionLinks('open-pr');
       findCcLink(`#/item/${{encodeURIComponent(prOpen)}}`).click();
-      const openClick = await waitClassicPr(prOpen, 'Add cedar index', 'open-pr-classic');
+      const openClick = await waitClassicPr(prOpen, 'Add cedar index', 'open-pr-classic', true);
       win().history.back();
       await waitFor(() => win().location.search.includes('shell=drive') && (doc().querySelector('.ds-question')?.textContent ?? '').includes('Keep weekly archive?'), 'back-from-open');
       const afterBack = {{ shell: doc()?.documentElement?.dataset?.shell ?? null }};
@@ -13026,7 +13027,7 @@ async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_clas
       const mergedClick = await waitClassicPr(prMerged, 'Prune cedar cache', 'merged-pr-classic');
 
       frame.src = `/?shell=drive&clearCache=1#/item/${{encodeURIComponent(prOpen)}}?drive=${{dA}}`;
-      const openDirect = await waitClassicPr(prOpen, 'Add cedar index', 'open-pr-direct');
+      const openDirect = await waitClassicPr(prOpen, 'Add cedar index', 'open-pr-direct', true);
 
       frame.src = `/?shell=drive&clearCache=1#/item/${{encodeURIComponent(prMerged)}}?drive=${{dA}}`;
       const mergedDirect = await waitClassicPr(prMerged, 'Prune cedar cache', 'merged-pr-direct');
@@ -13071,7 +13072,7 @@ async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_clas
     assert "shell=drive" in got["approvedClick"]["search"]
     assert got["approvedClick"]["question"] == "Rotate cedar keys"
     assert got["approvedClick"]["answer"] == app_id and got["approvedClick"]["head"] == h3
-    assert act_posts == []
+    assert act_posts == [f"review:{pr_open}", f"review:{pr_open}"]
 
 
 @pytest.mark.anyio

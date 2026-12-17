@@ -411,14 +411,10 @@ function openApprovalOf(ch) {
   return app?.open ? app : null;
 }
 
-const needsApprovalFetch = (ch) => Boolean(
-  ch?.approval && !['merged', 'closed'].includes(ch.status) && !decisionOf(ch.approval) && fetchedItems.get(ch.approval) !== false
-);
-
 function isClassicChangeRoute(r) {
   if (r?.page !== 'item' || !r.id || visibleQueueItems().some((q) => q.id === r.id || q.change === r.id)) return false;
   const ch = changeOf(r.id);
-  return Boolean(ch && !openApprovalOf(ch) && !needsApprovalFetch(ch));
+  return Boolean(ch && !openApprovalOf(ch));
 }
 
 function activeDecisionContext() {
@@ -442,7 +438,6 @@ function activeDecisionContext() {
         focusId = app.id;
         return { item: { id: app.id, kind: 'change', title: ch.title, change: ch.id, options: app.options }, index: -1, total: list.length, fromQueue: false };
       }
-      if (needsApprovalFetch(ch)) return { loadingItem: ch.approval };
       return null;
     }
     const cite = citationOf(route.id);
@@ -747,18 +742,6 @@ function openEvidenceRoute(href, trigger = null) {
   }
   if (isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed)) {
     if (!openClassicRoute(href)) render();
-    return;
-  }
-  if (parsed.page === 'item' && parsed.id && !decisionOf(parsed.id) && !changeOf(parsed.id) && /^[\w.-]+\/[\w.-]+#\d+/i.test(parsed.id)) {
-    const seqAtStart = switchSeq;
-    fetchItem(parsed.id).then(() => {
-      if (switchSeq !== seqAtStart) return;
-      if (isClassicChangeRoute(parsed)) {
-        if (!openClassicRoute(href)) render();
-      } else {
-        location.hash = href;
-      }
-    });
     return;
   }
   if (parsed.page === 'item' && parsed.id && !decisionOf(parsed.id) && !changeOf(parsed.id) && !/^(?:dec-|page-|[\w.-]+\/[\w.-]+#\d+)/i.test(parsed.id)) {
