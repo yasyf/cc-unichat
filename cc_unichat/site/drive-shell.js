@@ -468,7 +468,7 @@ function activeDecisionContext() {
     return { item: direct, index: list.indexOf(direct), total: list.length, fromQueue: true };
   }
   if (requested) {
-    const dec = view.decisions?.[requested] ? decisionOf(requested) : null;
+    const dec = decisionOf(requested);
     if (dec) {
       focusId = dec.id;
       return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false };
@@ -737,18 +737,14 @@ function openClassicRoute(hashHref, replace = false, returnHash = deferredClassi
 }
 
 function openEvidenceRoute(href, trigger = null) {
-  const target = view?.links?.[href] ?? href;
-  if (typeof target !== 'string') return;
-  if (!target.startsWith('#/')) {
+  if (typeof href !== 'string') return;
+  if (!href.startsWith('#/')) {
     try {
-      const url = new URL(target);
-      if (url.protocol === 'https:' && !/(^|\.)slack\.com$/i.test(url.hostname)) {
-        window.open(url.href, '_blank', 'noopener,noreferrer');
-      }
+      const url = new URL(href);
+      if (url.protocol === 'https:' && !/(^|\.)slack\.com$/i.test(url.hostname)) window.open(url.href, '_blank', 'noopener,noreferrer');
     } catch {}
     return;
   }
-  href = target;
   const citeId = citedItemId(href);
   if (citeId) {
     const anchor = trigger?.tagName === 'CC-PAGE'
@@ -1098,11 +1094,11 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
   const pageId = `page-${item.id}`;
   const decPage = pageOf(pageId);
-  if ((decPage || expandPage) && !view?.pages?.[pageId]?.rows) {
+  if (decPage && !view?.pages?.[pageId]?.rows) {
     if (stalePages.has(pageId)) {
       stalePages.delete(pageId);
       fetchItem(pageId, true);
-    } else if (!decPage?.rows && fetchedItems.get(pageId) !== false && fetchedItems.get(pageId) !== null) {
+    } else if (!decPage.rows && fetchedItems.get(pageId) !== false && fetchedItems.get(pageId) !== null) {
       fetchItem(pageId);
     }
   }
@@ -1892,8 +1888,7 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   if (view.drives) knownDrives = view.drives;
   streamDrive = view.drive;
   const unresolvedItem = !route.params.has('drive') && route.page === 'item' && route.id
-    && !decisionOf(route.id) && !changeOf(route.id) && !citationOf(route.id) && !laneAliasHref(route)
-    && !(route.id.startsWith('page-dec-') && (decisionOf(route.id.slice(5)) || pageOf(route.id)));
+    && !decisionOf(route.id) && !changeOf(route.id) && !citationOf(route.id) && !laneAliasHref(route);
   if (!unresolvedItem) syncDriveHash(view.drive);
   writeCachedDrive(view.drive, view);
   const toRecheck = [];
@@ -2448,7 +2443,7 @@ window.__ccuReady = async () => {
   const end = performance.now() + 8000;
   for (;;) {
     await raf();
-    if ((view || switching) && document.fonts.status === 'loaded') {
+    if ((view || switching) && !inFlight.size && document.fonts.status === 'loaded') {
       await raf();
       break;
     }
