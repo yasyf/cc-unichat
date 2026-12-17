@@ -1960,6 +1960,10 @@ function thread(id, pageTitle = '', { composer: showComposer = true } = {}) {
 function focusCard(item, embedded = false) {
   const decision = decisionOf(item.id);
   const change = item.change ? changeOf(item.change) : null;
+  if (item.change && !change && fetchedItems.get(item.change) !== false) {
+    fetchItem(item.change);
+    return `<div class="empty-state" data-key="card-${esc(item.change)}"><h2>Loading…</h2></div>`;
+  }
   const runs = item.runs.map((id) => view.runs.find((r) => r.id === id)).filter(Boolean);
   const heading = embedded ? 'h3' : 'h2';
   const full = (!embedded && route.page === 'item') || isPrimaryDecision(item.id);
@@ -3857,10 +3861,11 @@ document.addEventListener('keydown', (event) => {
   }
   const curReceipt = item && receipts.get(item.id);
   const curDecision = item && decisionOf(item.id);
-  if (!item || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;
+  const head = item?.change && changeOf(item.change)?.head;
+  if (!item || (item.change && !head) || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;
   if (event.key === 'a' && item.kind === 'change' || /^[1-9]$/.test(event.key) && item.options?.length <= 9 && item.options[Number(event.key) - 1]) {
     event.preventDefault();
-    act(`key:${item.id}`, event.key, { receiptId: item.id, label: event.key === 'a' ? 'Merge' : item.options[Number(event.key) - 1], answer: true, head: view.changes[item.change]?.head });
+    act(`key:${item.id}`, event.key, { receiptId: item.id, label: event.key === 'a' ? 'Merge' : item.options[Number(event.key) - 1], answer: true, head });
   }
 });
 
