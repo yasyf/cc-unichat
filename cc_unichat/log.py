@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import Any
 
 from .model import Effect, Event, Run, State, Subject, Undo, Wait, until
-from .reduce import reduce
+from .reduce import quiet_alive, reduce
 
 SCHEMA = """
 pragma journal_mode = wal; pragma synchronous = normal;
@@ -190,16 +190,20 @@ class Log:
         *,
         full: bool = False,
         refresh: Mapping[str, Mapping[str, str]] | None = None,
+        only: str | None = None,
     ) -> None:
         if full:
             self.db.execute("delete from subjects")
             self.db.execute("delete from state where key like 'sent:%'")
         if full or after.subjects is not before.subjects:
             bsub, bget, asub = before.subjects, before.subjects.get, after.subjects
-            changed = list(asub.values()) if full else [s for k, s in asub.items() if s is not bget(k)]
+            if only is not None and not full:
+                changed = [s] if (s := asub.get(only)) is not None and s is not bget(only) else []
+            else:
+                changed = list(asub.values()) if full else [s for k, s in asub.items() if s is not bget(k)]
             if changed:
                 self.db.executemany(UPSERT_SUB, [row(s) for s in changed])
-            if not full and len(bsub) - len(asub) + sum(s.id not in bsub for s in changed):
+            if not full and only is None and len(bsub) - len(asub) + sum(s.id not in bsub for s in changed):
                 self.db.executemany("delete from subjects where id = ?", [(i,) for i in bsub.keys() - asub.keys()])
         meta = [("seq", json.dumps(after.seq))]
         if full or refresh is not None or not before.seq:
@@ -272,12 +276,14 @@ class Log:
         self.db.execute("begin immediate")
         with self.db:
             seq = self.db.execute("insert into events values(null,?,?,?,?)", (at, kind, subject, encoded)).lastrowid
-            after, effects = reduce(state, Event(seq, at, kind, subject, json.loads(encoded)))
+            ev = Event(seq, at, kind, subject, json.loads(encoded))
+            after, effects = reduce(state, ev)
             box = [(f"{seq}.{index}", effect) for index, effect in enumerate(effects)]
             self.db.executemany("insert into outbox values(?,?,?)", [(i, e.kind, json.dumps(e.data)) for i, e in box])
             self.db.execute("delete from outbox where id = ?", (done,))
             self.db.execute("delete from inbox where id = ?", (queued,))
-            self.persist(state, after, projected(began) if (began := owned(after, effects)) else {})
+            only = subject if quiet_alive(state, after, ev, effects) else None
+            self.persist(state, after, projected(began) if (began := owned(after, effects)) else {}, only=only)
         return after, box
 
     def pending(self, kind: str = "%") -> Outbox:
