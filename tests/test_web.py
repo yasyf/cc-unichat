@@ -10300,6 +10300,274 @@ async def test_drive_shell_cross_drive_evidence_opens_owning_drive(
     assert got["explicit"] == {"hashDrive": d_a, "selectedDrive": d_a}
 
 
+@pytest.mark.anyio
+async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_and_preserves_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_260.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit("page", d_a, {"title": "Outage report", "blocks": [{"kind": "text", "text": "Root cause details."}]})
+    generic_page = f"page-{daemon.state.seq}"
+
+    daemon.submit("owner.said", "web/db", {"text": "Linden ledger"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-linden", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Ledger replay check", "needs": {"node": "work"}})
+    task_b = next(t.id for t in daemon.state.of(Task) if t.ask == d_b)
+
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Keep weekly archive?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": f"Evidence: {{{task_b}|Ledger task}} · {{{generic_page}|Outage report}} · [Report](#/page/{generic_page})",
+                }
+            ],
+        },
+    )
+    daemon.submit(
+        "decide",
+        d_b,
+        {
+            "doc": {
+                "title": "Prune cold snapshots?",
+                "blocks": [
+                    {"kind": "text", "text": "Decide snapshot pruning."},
+                    {"kind": "text", "text": f"See {{{task_b}|WAL benchmark}}"},
+                    {"kind": "options", "options": [{"label": "Prune"}, {"label": "Retain"}]},
+                ],
+            }
+        },
+    )
+    dec_fb = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_act = web.served, channel.act
+    hold_act, act_started, release_act = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    act_posts: list[str] = []
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/hold-act":
+            release_act.clear()
+            act_started.clear()
+            hold_act.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/act-started":
+            return 200, picture.response(200, b"1" if act_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-act":
+            release_act.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: dict[str, str], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append(body["action"])
+        if hold_act.is_set() and not release_act.is_set():
+            act_started.set()
+            await release_act.wait()
+        reply = await orig_act(body, allowed)
+        channel.flush()
+        return reply
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, dB = {json.dumps(d_b)};
+      const decA = {json.dumps(dec_a)}, decFb = {json.dumps(dec_fb)};
+      const taskB = {json.dumps(task_b)}, genericPage = {json.dumps(generic_page)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const hashDrive = () => new URLSearchParams(win().location.hash.split('?')[1] || '').get('drive');
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const findCcLink = (route) => doc()?.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="${{route}}"]`);
+
+      // 1. Draft on cc-open evidence click defers departure with visible feedback, then completes after clear + blur
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-toggle-ask="${{decA}}"]`) && doc()?.querySelector('.ds-detail-fold > summary'), 'init-draft');
+      doc().querySelector(`[data-toggle-ask="${{decA}}"]`).click();
+      await waitFor(() => doc()?.querySelector('#ds-ask-input'), 'open-ask');
+      const box = doc().querySelector('#ds-ask-input');
+      box.value = 'Verify snapshot layout';
+      box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink(`#/item/${{taskB}}`)), 'cc-task-link');
+      findCcLink(`#/item/${{taskB}}`).click();
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'draft-notice');
+      await new Promise((r) => setTimeout(r, 150));
+      const draftDeferred = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        draft: doc()?.querySelector('#ds-ask-input')?.value ?? '',
+        notice: doc()?.querySelector('[data-deferred-handoff]')?.textContent?.trim() ?? '',
+        newTabHref: doc()?.querySelector('[data-handoff-new-tab]')?.getAttribute('href') ?? '',
+      }};
+      const clearBox = doc().querySelector('#ds-ask-input');
+      clearBox.focus();
+      clearBox.value = '';
+      clearBox.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      clearBox.blur();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector(`article.item-page[data-key="item-${{taskB}}"]`), 'draft-cleared-handoff');
+      const afterDraftClear = {{
+        search: win().location.search,
+        hashDrive: hashDrive(),
+        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+      }};
+
+      // 2. Fallback a.ds-evidence-link click with draft also defers instead of native document departure
+      frame.src = `/?shell=drive&clearCache=1#/item/${{decFb}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-toggle-ask="${{decFb}}"]`) && doc()?.querySelector('.ds-detail-fold > summary'), 'init-fb-draft');
+      doc().querySelector(`[data-toggle-ask="${{decFb}}"]`).click();
+      await waitFor(() => doc()?.querySelector('#ds-ask-input'), 'open-fb-ask');
+      const fbBox = doc().querySelector('#ds-ask-input');
+      fbBox.value = 'Keep inline draft';
+      fbBox.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => doc()?.querySelector('a.ds-evidence-link'), 'fb-link');
+      doc().querySelector('a.ds-evidence-link').click();
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'fb-draft-notice');
+      await new Promise((r) => setTimeout(r, 150));
+      const fallbackDraftDeferred = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        draft: doc()?.querySelector('#ds-ask-input')?.value ?? '',
+        hasNotice: Boolean(doc()?.querySelector('[data-deferred-handoff]')),
+      }};
+
+      // 3. Generic #/page/<id> (direct and clicked) routes to classic page, never unrelated Pick (decA is open)
+      frame.src = `/?shell=drive#/page/${{genericPage}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#cc-page-view') && doc()?.querySelector('#page-heading h1')?.textContent?.includes('Outage report'), 'generic-direct');
+      const genericDirect = {{
+        search: win().location.search,
+        heading: doc().querySelector('#page-heading h1')?.textContent?.trim() ?? '',
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn')),
+      }};
+
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'init-generic-click');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink(`#/page/${{genericPage}}`)), 'generic-link');
+      findCcLink(`#/page/${{genericPage}}`).click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#cc-page-view') && doc()?.querySelector('#page-heading h1')?.textContent?.includes('Outage report'), 'generic-click');
+      const genericClick = {{
+        search: win().location.search,
+        heading: doc().querySelector('#page-heading h1')?.textContent?.trim() ?? '',
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn')),
+      }};
+
+      // 4. Normal cross-drive evidence click opens owning drive and Browser Back returns to original drive-shell decision
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-question')?.textContent?.includes('Keep weekly archive?') && doc()?.querySelector('.ds-detail-fold > summary'), 'init-back');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink(`#/item/${{taskB}}`)), 'xdrive-link');
+      findCcLink(`#/item/${{taskB}}`).click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector(`article.item-page[data-key="item-${{taskB}}"]`) && doc().querySelector('.drive-link.selected'), 'xdrive-classic');
+      const xdriveClassic = {{
+        hashDrive: hashDrive(),
+        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+      }};
+      win().history.back();
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-question')?.textContent?.includes('Keep weekly archive?'), 'xdrive-back');
+      const afterBack = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        hashDrive: hashDrive(),
+        question: doc().querySelector('.ds-question')?.textContent?.trim() ?? '',
+      }};
+
+      // 5. Held POST on evidence click defers departure without interrupting write, then completes after release
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector(`[data-answer="${{decA}}"][data-value="Keep"]`) && doc()?.querySelector('.ds-detail-fold > summary'), 'init-held');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink(`#/item/${{taskB}}`)), 'cc-task-link-held');
+      await fetch('/test/hold-act');
+      doc().querySelector(`[data-answer="${{decA}}"][data-value="Keep"]`).click();
+      await waitFor(async () => (await (await fetch('/test/act-started')).text()) === '1', 'act-started');
+      findCcLink(`#/item/${{taskB}}`).click();
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'held-notice');
+      await new Promise((r) => setTimeout(r, 150));
+      const heldDeferred = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        receipt: doc()?.querySelector(`[data-key="receipt-${{decA}}"]`)?.textContent?.trim() ?? '',
+        notice: doc()?.querySelector('[data-deferred-handoff]')?.textContent?.trim() ?? '',
+      }};
+      await fetch('/test/release-act');
+      await waitFor(() => win().location.search === '' && doc()?.querySelector(`article.item-page[data-key="item-${{taskB}}"]`), 'held-released-handoff');
+      const afterHeldRelease = {{
+        search: win().location.search,
+        hashDrive: hashDrive(),
+        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+      }};
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        draftDeferred, afterDraftClear, fallbackDraftDeferred, heldDeferred, afterHeldRelease,
+        genericDirect, genericClick, xdriveClassic, afterBack,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "safe-handoff", size=(1280, 720), wait=wait_js)
+    finally:
+        release_act.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["draftDeferred"]["shell"] == "drive"
+    assert got["draftDeferred"]["draft"] == "Verify snapshot layout"
+    assert "draft" in got["draftDeferred"]["notice"].lower()
+    assert f"#/item/{task_b}" in got["draftDeferred"]["newTabHref"] and "shell=drive" not in got["draftDeferred"]["newTabHref"]
+    assert got["afterDraftClear"] == {"search": "", "hashDrive": d_b, "selectedDrive": d_b}
+    assert got["fallbackDraftDeferred"] == {"shell": "drive", "draft": "Keep inline draft", "hasNotice": True}
+    assert got["heldDeferred"]["shell"] == "drive"
+    assert "Saving" in got["heldDeferred"]["receipt"] and "pending" in got["heldDeferred"]["notice"].lower()
+    assert got["afterHeldRelease"] == {"search": "", "hashDrive": d_b, "selectedDrive": d_b}
+    assert act_posts == [f"answer:{dec_a}"] and daemon.state[dec_a].answer == "Keep"
+    assert got["genericDirect"] == {"search": "", "heading": "Outage report", "hasPick": False}
+    assert got["genericClick"] == {"search": "", "heading": "Outage report", "hasPick": False}
+    assert got["xdriveClassic"] == {"hashDrive": d_b, "selectedDrive": d_b}
+    assert got["afterBack"] == {"shell": "drive", "hashDrive": d_a, "question": "Keep weekly archive?"}
+
+
 def test_assets_version_changes_for_each_preview_asset_edit(tmp_path: Path) -> None:
     site = tmp_path / "site"
     shutil.copytree(web.SITE, site)

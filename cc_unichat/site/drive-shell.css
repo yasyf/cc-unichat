@@ -431,6 +431,10 @@ html[data-shell="drive"] .app-shell {
   gap: 10px;
 }
 
+.ds-handoff-notice {
+  margin-top: 8px;
+}
+
 .ds-workbench {
   display: grid;
   grid-template-columns: minmax(0, 0.94fr) minmax(0, 1.06fr);
