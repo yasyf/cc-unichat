@@ -1395,6 +1395,7 @@ async function fetchItem(id, force = false) {
       const row = await res.json();
       if (row.kind === 'run' || row.kind === 'ask' || row.kind === 'task') humanizeRow(row);
       else if (row.kind === 'page') humanizePageRows(row);
+      if (row.kind === 'task') for (const r of row.run_rows ?? []) humanizeRun(r);
       fetchedItems.set(id, row);
       if (row.id && row.id !== id) fetchedItems.set(row.id, row);
       if (row.kind === 'decision') {
@@ -3116,7 +3117,7 @@ function itemHTML() {
     const queued = closed ? null : view.queue.find((q) => q.change === route.id);
     const decision = queued ? decisionOf(queued.id) : (data.approval ? decisionOf(data.approval) : null);
     const cardId = decision?.id ?? data.approval ?? route.id;
-    const questions = closed ? [] : entries(view.asks).filter(([, ask]) => [route.id, data.approval].includes(ask.about));
+    const questions = closed ? [] : entries(view.asks).filter(([, ask]) => [route.id, data.approval].filter(Boolean).includes(ask.about));
     const reviewSubjects = new Set([route.id, ...questions.flatMap(([id, ask]) => [id, ...ask.tasks])]);
     const reviewRuns = closed ? [] : view.runs.filter((r) => reviewSubjects.has(r.about));
     const receipt = receipts.get(cardId);
@@ -3165,12 +3166,15 @@ function itemHTML() {
   }
   if (item.kind === 'Task') {
     const st = data.status ?? (data.open ? 'working' : 'done');
+    const byId = new Map((data.run_rows ?? []).map((r) => [r.id, r]));
+    const taskRun = (id) => runOf(id) ?? byId.get(id);
     if (data.ask && !askOf(data.ask) && fetchedItems.get(data.ask) !== false) fetchItem(data.ask);
-    if (!('brief' in data) && fetchedItems.get(data.id) !== false) fetchItem(data.id);
-    for (const rid of data.runs ?? []) if (!runOf(rid) && fetchedItems.get(rid) !== false) fetchItem(rid);
+    const missingRuns = (data.runs ?? []).some((rid) => !taskRun(rid));
+    if ((!('brief' in data) || (missingRuns && !('run_rows' in data))) && fetchedItems.get(data.id) !== false) fetchItem(data.id);
+    else if ('run_rows' in data) for (const rid of data.runs ?? []) if (!taskRun(rid) && fetchedItems.get(rid) !== false) fetchItem(rid);
     const attempts = (data.attempts ?? []).map((a, i) => attemptNoteHTML(a, `${route.id}-att-${i}`)).join('');
     const brief = data.brief ? `<details class="brief-disclosure" data-key="task-brief-${esc(route.id)}"><summary>Full brief</summary>${markdown(data.brief, `task-brief-${route.id}`)}</details>` : '';
-    return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${errorFold(route.id, data.raw_reason)}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${data.open && data.role !== 'parent' ? `<button class="subtle-button" data-stop="${esc(route.id)}">Stop</button>${actionReceipt(`stop:${route.id}`)}` : ''}${attempts}${brief}${data.runs.map((id) => runOf(id)).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask')}${thread(route.id, headingCase(item.title))}</article>`;
+    return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${errorFold(route.id, data.raw_reason)}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${data.open && data.role !== 'parent' ? `<button class="subtle-button" data-stop="${esc(route.id)}">Stop</button>${actionReceipt(`stop:${route.id}`)}` : ''}${attempts}${brief}${data.runs.map(taskRun).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask')}${thread(route.id, headingCase(item.title))}</article>`;
   }
   const task = data.about && taskOf(data.about);
   const taskBrief = task?.brief || data.task_brief;
@@ -4096,6 +4100,19 @@ function connectStream(drive, about = routeAbout()) {
     for (const [id, s] of answeredSlots) {
       const d = s.drive === view.drive ? view.decisions[id] : null;
       if (d && !d.open) fetchedItems.set(id, { ...d, kind: 'decision' });
+    }
+    for (const u of Object.values(message.runs ?? {})) {
+      humanizeRun(u);
+      const idx = todayRuns.findIndex((r) => r.id === u.id);
+      if (idx >= 0) todayRuns[idx] = u;
+      else if (todayRunsLoaded && u.finished != null && dayOf(u.finished) === view.cost.day) todayRuns.push(u);
+      const cached = fetchedOf(u.id, 'run');
+      if (cached) fetchedItems.set(u.id, { ...cached, ...u });
+      const ct = u.about && fetchedOf(u.about, 'task');
+      if (ct?.run_rows) {
+        const j = ct.run_rows.findIndex((r) => r.id === u.id);
+        if (j >= 0) ct.run_rows[j] = u;
+      }
     }
     const runClosed = Boolean(
       message.moments?.some((m) => m.kind === 'run.ended')
