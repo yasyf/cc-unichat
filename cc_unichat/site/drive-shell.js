@@ -384,7 +384,8 @@ function extractOptionMeta(decision, options) {
       }
     }
   }
-  const extraBlocks = blocks.filter((b) => b !== optBlock && b !== leadBlock);
+  const leadDiagrams = leadText ? splitTextDiagrams(leadText).filter((b) => b.kind === 'visual') : [];
+  const extraBlocks = [...leadDiagrams, ...blocks.filter((b) => b !== optBlock && b !== leadBlock)];
   return { recommended, reason, leadText, byLabel, tableFacts, extraBlocks };
 }
 
@@ -1027,26 +1028,128 @@ function renderInline(text) {
   return esc(plainLabel(marked)).replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[Number(n)] ?? '');
 }
 
-function renderFallbackBlocks(blocks) {
-  return (blocks ?? []).map((b) => {
-    if (b.kind === 'text' && String(b.text ?? '').trim()) return `<p>${renderInline(b.text)}</p>`;
-    if (b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)) {
-      return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(plainLabel(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+const DIAGRAM_FENCE = /^[ \t]*```(arch|mermaid|dot|chart|compare)[ \t]*\n([\s\S]*?)\n[ \t]*```[ \t]*$/gm;
+const fallbackDocs = new Map();
+
+function splitTextDiagrams(text) {
+  const out = [];
+  const raw = String(text ?? '');
+  let at = 0;
+  for (const m of raw.matchAll(DIAGRAM_FENCE)) {
+    const before = raw.slice(at, m.index);
+    if (before.trim()) out.push({ kind: 'text', text: before });
+    out.push({ kind: 'visual', visual: m[1], source: m[2] });
+    at = m.index + m[0].length;
+  }
+  const rest = raw.slice(at);
+  if (rest.trim()) out.push({ kind: 'text', text: rest });
+  return out;
+}
+
+function fallbackChangeBlock(block) {
+  const ref = block.change || block.key || (block.repo && block.number != null ? `${block.repo}#${block.number}` : '');
+  const ch = ref ? changeOf(ref) : null;
+  if (!ch && ref && fetchedItems.get(ref) !== false && fetchedItems.get(ref) !== null) fetchItem(ref);
+  const { card: _c, options: _o, answered: _a, ...rest } = block;
+  if (!ch) {
+    const key = rest.key || (rest.repo && rest.number != null ? `${rest.repo.split('/').pop()}#${rest.number}` : ref || 'PR');
+    return {
+      ...rest,
+      kind: 'change',
+      key,
+      title: rest.title || rest.headline || key,
+      ...(ref && !rest.href ? { href: `#/item/${encodeURIComponent(ref)}` } : {}),
+    };
+  }
+  const key = ch.repo && ch.number != null ? `${ch.repo.split('/').pop()}#${ch.number}` : (ch.id || ref || 'PR');
+  const status = ch.status === 'merged' ? { status: 'merged', tone: 'good' }
+    : ch.status === 'closed' ? { status: 'closed', tone: 'plain' }
+    : ch.verdict === 'red' ? { status: 'checks failed', tone: 'bad' }
+    : ch.ready ? { status: 'ready', tone: 'good' }
+    : { status: ch.status || 'working', tone: 'plain' };
+  const checks = ch.checks && typeof ch.checks === 'object' && !Array.isArray(ch.checks) && Object.keys(ch.checks).length
+    ? ch.checks
+    : (ch.verdict === 'green' ? 'pass' : ch.verdict === 'red' ? 'fail' : ch.verdict === 'pending' ? 'pending' : undefined);
+  const lead = ch.lead ? Object.fromEntries(['why', 'what', 'downstream'].filter((k) => ch.lead[k]).map((k) => [k, ch.lead[k]])) : {};
+  return {
+    ...rest,
+    kind: 'change',
+    key,
+    title: ch.sections?.title || formatPrTitle(ch.title || ch.id || key),
+    ...status,
+    href: `#/item/${encodeURIComponent(ch.id)}`,
+    ...(ch.repo ? { repo: ch.repo } : {}),
+    ...(ch.number > 0 ? { number: ch.number } : {}),
+    ...(ch.url ? { url: ch.url } : {}),
+    ...(ch.base ? { base: ch.base } : {}),
+    ...(ch.branch ? { branch: ch.branch } : {}),
+    ...(ch.head ? { head: ch.head } : {}),
+    ...(checks ? { checks } : {}),
+    ...(Object.keys(lead).length ? { lead } : {}),
+    ...(ch.sections && Object.keys(ch.sections).length ? { sections: ch.sections } : {}),
+    ...(ch.files?.length ? { files: ch.files } : {}),
+    ...(ch.refused && !['merged', 'closed'].includes(ch.status) ? { refused: ch.refused } : {}),
+  };
+}
+
+function fallbackDisplayBlock(block) {
+  if (block.kind === 'visual') return block.visual && block.source ? block : null;
+  if (block.kind === 'diagram' || block.kind === 'graph' || block.kind === 'compare') return block;
+  if (block.kind === 'story' && (block.happened || block.matters || block.beats?.length)) return block;
+  if (block.kind === 'status' && (block.state || block.text || block.items?.length)) return block;
+  if (block.kind === 'change' && (block.change || block.key || block.repo || block.title || block.headline)) return fallbackChangeBlock(block);
+  return null;
+}
+
+function renderFallbackBlocks(blocks, scopeKey = 'fb') {
+  const out = [];
+  let richRun = [];
+  let richIdx = 0;
+  const flushRich = () => {
+    if (!richRun.length) return;
+    const docId = `${scopeKey}-${richIdx++}`;
+    fallbackDocs.set(docId, { title: 'Details', blocks: richRun });
+    out.push(`<cc-page class="ds-fallback-doc" headless data-fallback-doc="${esc(docId)}" data-key="fb-${esc(docId)}" data-preserve></cc-page>`);
+    richRun = [];
+  };
+  for (const raw of blocks ?? []) {
+    const items = raw?.kind === 'text' ? splitTextDiagrams(raw.text) : [raw];
+    for (const b of items) {
+      if (!b) continue;
+      if (b.kind === 'text' && String(b.text ?? '').trim()) {
+        flushRich();
+        out.push(`<p>${renderInline(b.text)}</p>`);
+        continue;
+      }
+      if (b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)) {
+        flushRich();
+        out.push(`<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(plainLabel(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`);
+        continue;
+      }
+      const display = fallbackDisplayBlock(b);
+      if (display) {
+        richRun.push(display);
+        continue;
+      }
+      if (b.kind === 'visual' && b.caption) {
+        flushRich();
+        out.push(`<p class="muted">${esc(b.caption)}</p>`);
+      }
     }
-    if (b.kind === 'visual' && b.caption) return `<p class="muted">${esc(b.caption)}</p>`;
-    return '';
-  }).filter(Boolean).join('');
+  }
+  flushRich();
+  return out.join('');
 }
 
 const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');
 
 function renderEvidenceBody(meta, decPage, pageId) {
-  const extraHtml = renderFallbackBlocks(meta.extraBlocks);
+  const extraHtml = renderFallbackBlocks(meta.extraBlocks, `extra-${pageId}`);
   const summary = String(decPage?.summary ?? '').trim();
   const detailBlocks = pageDetailBlocks(decPage);
   const pageHtml = decPage?.rows
     ? (summary || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
-    : `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${renderFallbackBlocks(detailBlocks)}`;
+    : `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${renderFallbackBlocks(detailBlocks, `page-${pageId}`)}`;
   return `${extraHtml}${pageHtml}`;
 }
 
@@ -1350,6 +1453,8 @@ function decorateCitations(el) {
 function wireCcPage(el) {
   if (!el || el._dsWired || !el.shadowRoot) return;
   el._dsWired = true;
+  syncShadowPageStyles(el.shadowRoot);
+  el.visualRenderer = ccVisualRenderer;
   const root = el.shadowRoot;
   root.addEventListener('pointerover', (e) => {
     const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
@@ -1375,36 +1480,153 @@ function wireCcPage(el) {
   }, true);
 }
 
+const CC_PAGE_STYLE = `
+.cc-visual-failed,.cc-visual-loading{margin:0;padding:12px 14px;border:1px solid var(--cc-line,#e5e9e5);border-radius:8px;background:#fafbf9;color:var(--cc-muted,#747e79);font-size:12px}
+.cc-hosted-visual{display:grid;gap:8px;max-width:100%;min-width:0}
+.cc-visual-frame{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%;border:1px solid var(--cc-line,#e5e9e5);border-radius:10px;background:#fcfdfb;padding:10px}
+.cc-visual-frame svg.cc-diagram-svg{display:block;width:var(--cc-diagram-w,auto);max-width:100%;height:auto}
+.cc-hosted-visual .visual-code,.cc-hosted-visual .visual-option{max-width:100%}
+@media (max-width:720px){
+  .cc-visual-frame svg.cc-diagram-svg{width:100%;min-width:var(--cc-diagram-min,0px);max-width:var(--cc-diagram-max,none)}
+  .smap-hint,.smap-readout:not(:has(> :not(.smap-hint))){display:none!important}
+}
+`;
+const ccVisualCache = new WeakMap();
+const ccStyledRoots = new WeakSet();
+
+function syncShadowPageStyles(root) {
+  if (!(root instanceof ShadowRoot)) return;
+  if (!root.querySelector('style[data-ccu-visual]')) {
+    const style = document.createElement('style');
+    style.dataset.ccuVisual = '1';
+    style.textContent = CC_PAGE_STYLE;
+    root.appendChild(style);
+  }
+  for (const node of document.head.querySelectorAll('link[href*="highlight.js"], style')) {
+    if (node.tagName === 'LINK' && !root.querySelector(`link[href="${node.getAttribute('href')}"]`)) root.appendChild(node.cloneNode(true));
+    else if (node.tagName === 'STYLE' && node.textContent?.includes('.visual-code') && ![...root.querySelectorAll('style:not([data-ccu-visual])')].some((s) => s.textContent?.includes('.visual-code'))) root.appendChild(node.cloneNode(true));
+  }
+}
+
+function sizeDiagramSvg(frame, kind) {
+  if (!['mermaid', 'dot', 'chart'].includes(kind)) return;
+  const svg = frame.querySelector('svg');
+  if (!svg) return;
+  const vbW = svg.viewBox?.baseVal?.width || Number(svg.getAttribute('width')) || 0;
+  if (!vbW) return;
+  const baseFont = kind === 'mermaid' ? 13 : kind === 'dot' ? 12 : 11;
+  const natW = Math.ceil(vbW);
+  const minW = Math.min(natW, Math.ceil(vbW * 11 / baseFont));
+  svg.classList.add('cc-diagram-svg');
+  svg.removeAttribute('width');
+  if (svg.viewBox?.baseVal?.height) svg.removeAttribute('height');
+  svg.style.removeProperty('width');
+  svg.style.removeProperty('max-width');
+  svg.style.removeProperty('min-width');
+  svg.style.setProperty('--cc-diagram-w', `${Math.min(natW, 960)}px`);
+  svg.style.setProperty('--cc-diagram-min', `${minW}px`);
+  svg.style.setProperty('--cc-diagram-max', `${Math.max(minW, natW)}px`);
+}
+
+async function ccVisualRenderer(fig, kind, source) {
+  const root = fig.getRootNode();
+  if (root instanceof ShadowRoot && !ccStyledRoots.has(root)) { ccStyledRoots.add(root); syncShadowPageStyles(root); }
+  const sig = `${kind}\0${source}`;
+  let entry = ccVisualCache.get(fig);
+  if (!entry || entry.sig !== sig) {
+    const body = document.createElement('div');
+    body.className = 'cc-hosted-visual';
+    body.dataset.key = 'cc-hosted-visual';
+    const box = document.createElement('div');
+    box.className = 'cc-scroll-box';
+    box.dataset.ccScrollBox = '';
+    const frame = document.createElement('div');
+    frame.className = 'cc-visual-frame cc-scroll-track';
+    frame.dataset.ccScrollTrack = '';
+    const hint = document.createElement('span');
+    hint.className = 'cc-scroll-hint';
+    hint.setAttribute('aria-hidden', 'true');
+    hint.textContent = 'Scroll →';
+    box.append(frame, hint);
+    body.appendChild(box);
+    const loading = document.createElement('p');
+    loading.className = 'cc-visual-loading';
+    loading.textContent = 'Drawing…';
+    const next = { sig, body, loading, done: false, state: 'loading', pending: null };
+    next.pending = (visualsModulePromise ??= import('./visuals.js')).then(({ draw }) => draw(frame, kind, source)).then(() => {
+      sizeDiagramSvg(frame, kind);
+      next.state = 'ready';
+      next.done = true;
+      syncShadowPageStyles(root);
+    }, () => {
+      const notice = document.createElement('p');
+      notice.className = 'cc-visual-failed';
+      notice.textContent = 'Picture could not be drawn.';
+      body.replaceChildren(notice);
+      next.state = 'failed';
+      next.done = true;
+      syncShadowPageStyles(root);
+    });
+    entry = next;
+    ccVisualCache.set(fig, entry);
+  }
+  const mount = (node) => {
+    const cap = fig.querySelector('figcaption');
+    for (const child of [...fig.childNodes]) if (child !== cap && child !== node) child.remove();
+    if (node.parentNode !== fig) fig.insertBefore(node, cap);
+  };
+  if (!entry.done) {
+    mount(entry.loading);
+    fig.dataset.ccVisualState = 'loading';
+    await entry.pending;
+  }
+  if (ccVisualCache.get(fig) !== entry) return;
+  mount(entry.body);
+  fig.dataset.ccVisualState = entry.state;
+}
+
 async function syncLiveCcPage() {
   const el = $('#ds-cc-page');
-  if (!el) return;
-  const pageId = el.dataset.pageId;
-  const page = pageOf(pageId);
-  if (!page?.rows) return;
+  const pageId = el?.dataset.pageId;
+  const page = pageId ? pageOf(pageId) : null;
+  const livePage = page?.rows ? el : null;
+  const fallbackEls = [...document.querySelectorAll('cc-page[data-fallback-doc]')].filter((node) => fallbackDocs.has(node.dataset.fallbackDoc));
+  if (!livePage && !fallbackEls.length) return;
   try {
     await (ccPageModulePromise ??= import('./node_modules/cc-ui/dist/cc-page.js'));
     const { hosted } = await (kindsModulePromise ??= import('./kinds.js'));
-    if ($('#ds-cc-page') !== el || el.dataset.pageId !== pageId) return;
-    const latest = pageOf(pageId);
-    if (!latest?.rows) return;
-    wireCcPage(el);
-    const blocks = pageDetailBlocks(latest).map(hosted);
-    el.visualRenderer = async (fig, kind, source) => {
-      const { draw } = await (visualsModulePromise ??= import('./visuals.js'));
-      const frame = document.createElement('div');
-      await draw(frame, kind, source);
-      fig.replaceChildren(frame);
-    };
-    const summary = String(latest.summary ?? '').trim();
-    const doc = { title: cleanLabel(latest.title, 'Decision'), ...(summary ? { summary: latest.summary } : {}), blocks };
-    const docKey = JSON.stringify([pageId, doc]);
-    el.now = Date.now();
-    if (el._docKey !== docKey) {
-      el._docKey = docKey;
-      el.doc = doc;
+    if (livePage && $('#ds-cc-page') === livePage && livePage.dataset.pageId === pageId) {
+      const latest = pageOf(pageId);
+      if (latest?.rows) {
+        wireCcPage(livePage);
+        const blocks = pageDetailBlocks(latest).map(hosted);
+        const summary = String(latest.summary ?? '').trim();
+        const doc = { title: cleanLabel(latest.title, 'Decision'), ...(summary ? { summary: latest.summary } : {}), blocks };
+        const docKey = JSON.stringify([pageId, doc]);
+        livePage.now = Date.now();
+        if (livePage._docKey !== docKey) {
+          livePage._docKey = docKey;
+          livePage.doc = doc;
+        }
+        livePage.updateRows(latest.rows);
+        decorateCitations(livePage);
+      }
     }
-    el.updateRows(latest.rows);
-    decorateCitations(el);
+    for (const node of fallbackEls) {
+      if (!node.isConnected) continue;
+      const id = node.dataset.fallbackDoc;
+      const raw = fallbackDocs.get(id);
+      if (!raw) continue;
+      wireCcPage(node);
+      const doc = { title: raw.title, blocks: raw.blocks.map(hosted) };
+      const docKey = JSON.stringify([id, doc]);
+      if (node._docKey !== docKey) {
+        node.now = Date.now();
+        node._docKey = docKey;
+        node.doc = doc;
+      }
+      decorateCitations(node);
+    }
   } catch {}
 }
 
@@ -1464,6 +1686,7 @@ function render() {
   }
   const activeFilter = document.activeElement?.matches?.('.ds-option-filter') ? document.activeElement.dataset.optFilter : null;
   const selStart = activeFilter ? document.activeElement.selectionStart : null;
+  fallbackDocs.clear();
   appletPreview.patchDom(main, ctx ? renderDecisionCard(ctx) : renderEmptyDriveMain());
   if (activeFilter) {
     const inp = $(`.ds-option-filter[data-opt-filter="${CSS.escape(activeFilter)}"]`, main);

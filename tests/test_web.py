@@ -14527,6 +14527,173 @@ async def test_drive_shell_omits_empty_automatic_fold_and_renders_authored_evide
 
 
 @pytest.mark.anyio
+async def test_drive_shell_draws_fallback_decision_pictures_and_supporting_blocks(
+    tmp_path: Path,
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    arch = {
+        "arch": 1,
+        "name": "quartz",
+        "title": "Backup layout",
+        "nodes": [
+            {"id": "writer", "kind": "worker", "name": "Writer", "role": "Emits chunks"},
+            {"id": "vault", "kind": "store", "name": "Vault", "role": "Stores chunks", "medium": "bucket"},
+        ],
+        "edges": [{"from": "writer", "to": "vault", "label": "uploads"}],
+        "stories": [{"id": "upload", "label": "Upload", "steps": [{"from": "writer", "to": "vault", "say": "Uploads"}]}],
+    }
+    compare = {
+        "options": [
+            {"name": "Direct stream", "recommended": True, "points": ["+ Lower lag"]},
+            {"name": "Batch copy", "points": ["- Higher peak disk"]},
+        ]
+    }
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Quartz backup layout"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-quartz", "channel": None})
+    daemon.submit("task", d1, {"brief": "Compare backup paths", "needs": {"node": "work"}})
+    task_id = next(t.id for t in daemon.state.of(Task) if t.ask == d1)
+    run_id = next(r.id for r in daemon.state.of(Run) if r.about == task_id)
+    pr_id = "acme/quartz#42"
+    daemon.submit("change.reported", pr_id, {"run": run_id, "head": H1})
+    daemon.submit(
+        "change.read",
+        pr_id,
+        {"asked": H1, "head": H1, **READ, "title": "feat: Stream backup checksums", "branch": "backup-checksums"},
+    )
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Stream nightly chunks?",
+                "blocks": [
+                    {"kind": "text", "text": "Compare replication paths before changing the nightly batch."},
+                    {
+                        "kind": "story",
+                        "happened": "Nightly batch spiked local scratch disk.",
+                        "matters": "Streaming avoids holding a second copy on disk.",
+                    },
+                    {"kind": "status", "state": "waiting", "text": "Waiting for rollout sign-off"},
+                    {
+                        "kind": "visual",
+                        "visual": "mermaid",
+                        "source": "flowchart LR\n  A[Writer] --> B[Replica]",
+                        "caption": "Primary flow diagram",
+                    },
+                    {
+                        "kind": "text",
+                        "text": "Fallback flow:\n```mermaid\nflowchart LR\n  C[Queue] --> D[Worker]\n```",
+                    },
+                    {
+                        "kind": "visual",
+                        "visual": "compare",
+                        "source": json.dumps(compare),
+                        "caption": "Replication compare",
+                    },
+                    {
+                        "kind": "visual",
+                        "visual": "arch",
+                        "source": json.dumps(arch),
+                        "caption": "Backup architecture",
+                    },
+                    {"kind": "change", "change": pr_id},
+                    {
+                        "kind": "options",
+                        "recommended": "Direct stream",
+                        "reason": "Avoids scratch spikes",
+                        "options": [{"label": "Direct stream"}, {"label": "Batch copy"}],
+                    },
+                ],
+            }
+        },
+    )
+    dec_id = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = """(async () => {
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 12000) => new Promise((r, rej) => {
+        const end = performance.now() + ms;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error(`timeout:${label}`)) : requestAnimationFrame(tick)
+        );
+        tick();
+      });
+      const roots = () => [...document.querySelectorAll('cc-page[data-fallback-doc]')].map((el) => el.shadowRoot).filter(Boolean);
+      const qAll = (sel) => roots().flatMap((r) => [...r.querySelectorAll(sel)]);
+      const vis = (el) => {
+        if (!el) return false;
+        const b = el.getBoundingClientRect();
+        return b.width > 0 && b.height > 0;
+      };
+      await window.__ccuReady();
+      await waitFor(() => Boolean(document.querySelector('.ds-detail-fold > summary')), 'fold');
+      document.querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => (
+        qAll('figure[data-cc-visual="mermaid"] svg').filter(vis).length === 2
+        && qAll('figure[data-cc-visual="compare"] .visual-option').filter(vis).length === 2
+        && qAll('.cc-arch-host[data-arch-state="ready"] .smap svg.smap-svg').some(vis)
+        && qAll('.cc-story-doc').some(vis)
+        && qAll('.cc-status-line').some(vis)
+        && qAll('.cc-pr-card').some(vis)
+      ), 'fallback-drawn');
+      await raf2();
+      const captions = qAll('figure figcaption').map((c) => c.textContent.trim());
+      document.documentElement.dataset.probe = JSON.stringify({
+        mermaids: qAll('figure[data-cc-visual="mermaid"] svg').filter(vis).length,
+        compareOpts: qAll('figure[data-cc-visual="compare"] .visual-option').filter(vis).length,
+        archSvgs: qAll('.cc-arch-host[data-arch-state="ready"] .smap svg.smap-svg').filter(vis).length,
+        captions,
+        story: qAll('.cc-story-doc').map((e) => e.textContent.trim()).join(' '),
+        status: qAll('.cc-status-line').map((e) => e.textContent.trim()).join(' '),
+        change: qAll('.cc-pr-card').map((e) => e.textContent.trim()).join(' '),
+        extraAnswers: qAll('[data-cc-answer]').length,
+        extraForms: qAll('form').length,
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+      });
+    })()"""
+
+    try:
+        probes = {}
+        for label, size in (("desktop", (1280, 720)), ("phone", (390, 844))):
+            dom, _ = await picture.capture(
+                f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={d1}",
+                tmp_path / f"fallback-{label}",
+                size=size,
+                wait=wait_js,
+            )
+            probes[label] = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    for label, got in probes.items():
+        assert got["mermaids"] == 2, label
+        assert got["compareOpts"] == 2, label
+        assert got["archSvgs"] == 1, label
+        assert {"Primary flow diagram", "Replication compare", "Backup architecture"} <= set(got["captions"]), label
+        assert "Nightly batch spiked local scratch disk." in got["story"], label
+        assert "Streaming avoids holding a second copy on disk." in got["story"], label
+        assert "Waiting for rollout sign-off" in got["status"], label
+        assert "Stream backup checksums" in got["change"], label
+        assert got["extraAnswers"] == 0 and got["extraForms"] == 0, label
+        assert got["overflow"] is False, label
+
+
+@pytest.mark.anyio
 async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_stream(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

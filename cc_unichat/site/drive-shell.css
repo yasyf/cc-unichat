@@ -765,6 +765,7 @@ html[data-shell="drive"] .app-shell {
   margin-top: 16px;
   display: grid;
   gap: 12px;
+  min-width: 0;
 }
 
 .ds-detail-fold {
@@ -772,6 +773,7 @@ html[data-shell="drive"] .app-shell {
   border: 1px solid var(--line);
   border-radius: 12px;
   padding: 12px 16px;
+  min-width: 0;
 }
 
 .ds-detail-fold > summary {
@@ -786,9 +788,15 @@ html[data-shell="drive"] .app-shell {
   margin-top: 12px;
   display: grid;
   gap: 12px;
+  min-width: 0;
   font-size: 13px;
   line-height: 1.55;
   color: #424e46;
+}
+
+.ds-detail-body cc-page {
+  display: block;
+  min-width: 0;
 }
 
 .ds-evidence-link {
