@@ -874,7 +874,7 @@ async def test_defect_05_06_idempotent_start_watermark_and_busy_reattach(
         assert pi.span_started(stream, r1.id) is True
 
         d.submit("cci.record", "cci:ccu", {"seq": 1, "to": [lane_id], "text": "arrived later"})
-        await wait_until(lambda: len(d.state[r1.id].inbox) >= 1)
+        await wait_until(lambda: d.state[r1.id].read >= 1)
 
         eff_id = stream.stem
         eff = Effect("run.start", {"run": r1.id, "role": "owner", "about": lane_id, "lane": lane_id, "events": [2]})
