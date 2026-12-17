@@ -28,7 +28,7 @@ from .picture import MODULES, SITE
 from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, undo_until, unheard
 from .spend import BUDGET, Raise, answered_card, clock, lane_of, summary
 
-COST, DASHBOARD, OK = "cost", "http://127.0.0.1:41330/", ("ok", "handoff", "due", "forwarded", "answered")
+COST, DASHBOARD, OK = "cost", "http://127.0.0.1:41330/", ("ok", "due", "forwarded", "answered")
 BOUND = set("cards live progress tasks waits approve stack staging path change cost metrics custom".split())
 KINDS = json.loads((SITE / "kinds.schema.json").read_text())
 STOP = frozenset("a an and for from in of on the to with".split())

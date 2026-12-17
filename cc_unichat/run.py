@@ -1175,13 +1175,14 @@ def ending(
     fields = {"input": "inputTokens", "output": "outputTokens", "cache_read": "cacheReadInputTokens"}
     fields |= {"cache_write": "cacheCreationInputTokens"}
     tokens = {f"{m}/{k}": c.get(f, 0) for m, c in usage.items() for k, f in fields.items()}
-    ok = result.get("subtype") == "success" and not result.get("is_error") and code == 0
+    text = result.get("result") or (why if code is None else None)
+    blocked = (text or "").lstrip("*_ ").startswith("Blocked:")
+    ok = result.get("subtype") == "success" and not result.get("is_error") and code == 0 and not blocked
     dollars = sum(c.get("costUSD", 0.0) for c in usage.values())
     out = {"outcome": "lost" if code is None else "ok" if ok else "failed", "tokens": tokens, "dollars": dollars}
     out |= {"model": max(usage, key=lambda m: usage[m].get("costUSD", 0.0), default=None)}
     last = codex.token_usage(HOME / "codex", sid, kind="last") if (sid := result.get("session_id")) else {}
     out |= ({"context": last["input_tokens"]} if last else {}) | ({"scoped": True} if result.get("scoped") else {})
-    text = result.get("result") or (why if code is None else None)
     return out | {"session": sid, "result": text, "offset": offset}
 
 

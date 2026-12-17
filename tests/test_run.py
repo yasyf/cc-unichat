@@ -657,6 +657,12 @@ def test_fable_usage_is_priced_at_fable_rates() -> None:
     }
 
 
+def test_a_worker_reply_opening_blocked_ends_failed_so_it_skips_review() -> None:
+    blocked = {"subtype": "success", "is_error": False, "result": "**Blocked: the reviewed link is unpublished.**"}
+    assert run.ending(blocked, 0, 5)["outcome"] == "failed"
+    assert run.ending(blocked | {"result": "Done; nothing Blocked: here."}, 0, 5)["outcome"] == "ok"
+
+
 def test_ending_sums_model_usage_cost_and_resumed_runs_subtract_prior_session_spend() -> None:
     first = {
         "subtype": "success",
@@ -1322,7 +1328,7 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
     else:
         assert profile["model"] in ("opus", "sonnet")
         assert "--advisor" not in argv
-        assert argv[argv.index("--disallowedTools") + 1] == "AskUserQuestion,EnterPlanMode,ExitPlanMode"
+        assert argv[argv.index("--disallowedTools") + 1] == "AskUserQuestion,EnterPlanMode,ExitPlanMode,Workflow"
         assert ("--strict-mcp-config" in argv) is (role not in ("operator", "research"))
         settings = json.loads(argv[argv.index("--settings") + 1])
         assert settings["autoMemoryEnabled"] is False
@@ -1371,7 +1377,7 @@ def test_a_roles_configured_mcp_servers_and_denied_tools_reach_it_and_a_builder_
     assert json.loads(owner[owner.index("--mcp-config") + 1])["mcpServers"] == SEARCH
     assert json.loads(builder[builder.index("--mcp-config") + 1]) == {"mcpServers": {}}
     assert [owner[i + 1] for i, arg in enumerate(owner) if arg == "--disallowedTools"] == [
-        "AskUserQuestion,EnterPlanMode,ExitPlanMode",
+        "AskUserQuestion,EnterPlanMode,ExitPlanMode,Workflow",
         "mcp__plugin_metrics__delete_*,mcp__plugin_metrics__edit_*",
     ]
 
