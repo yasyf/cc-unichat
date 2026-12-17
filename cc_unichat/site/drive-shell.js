@@ -82,7 +82,7 @@ function normalizeShellUrl() {
   if (changed) {
     const hashPath = `#/${parsed.page}${parsed.id ? `/${encodeURIComponent(parsed.id)}` : ''}`;
     const nextHash = `${hashPath}${parsed.params.size ? `?${parsed.params}` : ''}`;
-    history.replaceState(null, '', `${location.pathname}${search.size ? `?${search}` : ''}${nextHash}`);
+    history.replaceState(history.state, '', `${location.pathname}${search.size ? `?${search}` : ''}${nextHash}`);
   }
 }
 
@@ -231,6 +231,7 @@ let undoTimer = null;
 let ccPageModulePromise = null;
 let kindsModulePromise = null;
 let visualsModulePromise = null;
+let liveCcVisualsPending = 0;
 let decisionGen = 0;
 let itemFetchGen = 0;
 let streamMsgGen = 0;
@@ -250,6 +251,9 @@ const answeredSlots = new Map();
 const decisionUi = new Map();
 const askDrafts = new Map();
 const previewStore = appletPreview.createPreviewStore();
+const PREVIEW_HANDOFF_KEY = 'ccuPreviewHandoff';
+let pendingPreviewRestore = null;
+let savedScrollRestoration = null;
 const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);
 const isPending = (key) => inFlight.has(key) || UNRESOLVED_PHASES.has(receipts.get(key)?.phase);
 
@@ -749,11 +753,184 @@ function syncRoute(hash = location.hash) {
   routeHash = hash || '#/queue';
 }
 
+function routeDecisionId(r) {
+  if (!r?.id) return r?.page === 'queue' ? (r.params?.get('focus') || null) : null;
+  if ((r.page === 'page' || r.page === 'item') && r.id.startsWith('page-')) return r.id.slice(5);
+  return r.id;
+}
+
+function previewMaxScroll() {
+  return Math.max(0, Math.round(document.documentElement.scrollHeight - window.innerHeight));
+}
+
+function releasePreviewScrollRestoration() {
+  if (savedScrollRestoration == null) return;
+  try {
+    if ('scrollRestoration' in history) history.scrollRestoration = savedScrollRestoration;
+  } catch {}
+  savedScrollRestoration = null;
+}
+
+function clearPendingPreviewRestore(pending = pendingPreviewRestore, force = false) {
+  if (!pending || pendingPreviewRestore !== pending) return;
+  pending.scrollY = 0;
+  pending.finishing = false;
+  releasePreviewScrollRestoration();
+  if (force || (!pending.originalOpen && !pending.drawerOpen)) pendingPreviewRestore = null;
+}
+
+function previewHandoffSnapshot() {
+  if (!route.params.has('applet')) return null;
+  const ctx = activeDecisionContext();
+  const decId = ctx?.item?.id;
+  if (!decId) return null;
+  const preview = activeAppletPreview(decId);
+  if (!preview || preview.error) return null;
+  const pick = previewStore.practicePicks.get(decId) ?? null;
+  const frame = $('iframe.applet-frame');
+  const frameKey = frame?.dataset?.key || null;
+  const height = frameKey ? (previewStore.heights.get(frameKey) ?? null) : null;
+  const pending = pendingPreviewRestore?.decId === decId ? pendingPreviewRestore : null;
+  return {
+    decId,
+    drive: view?.drive ?? route.params.get('drive') ?? null,
+    applet: route.params.get('applet'),
+    practiceMode: appletPreview.isPracticeMode(previewStore, decId, route),
+    practicePick: pick ? { label: pick.label, source: pick.source === 'applet' ? 'applet' : 'host' } : null,
+    originalOpen: Boolean(pending?.originalOpen || $('.preview-original')?.open),
+    drawerOpen: Boolean(pending?.drawerOpen || $('.preview-option-drawer')?.open),
+    frameKey,
+    height,
+    scrollY: pending && !pending.userScrolled && pending.scrollY > 0
+      ? pending.scrollY
+      : Math.max(0, Math.round(window.scrollY || 0)),
+  };
+}
+
+function savePreviewHandoffState() {
+  const snap = previewHandoffSnapshot();
+  if (!snap) return;
+  try {
+    const base = history.state && typeof history.state === 'object' ? history.state : {};
+    history.replaceState({ ...base, [PREVIEW_HANDOFF_KEY]: snap }, '');
+  } catch {}
+}
+
+function restorePreviewHandoffState() {
+  const saved = history.state?.[PREVIEW_HANDOFF_KEY];
+  if (!saved || typeof saved !== 'object' || typeof saved.decId !== 'string' || !saved.decId) return;
+  if (!route.params.has('applet') || saved.applet !== route.params.get('applet')) return;
+  const explicitId = routeDecisionId(route);
+  if (explicitId && explicitId !== saved.decId) return;
+  const routeDrive = route.params.get('drive');
+  if (routeDrive != null && saved.drive != null && routeDrive !== saved.drive) return;
+  if (typeof saved.practiceMode === 'boolean') {
+    appletPreview.setPracticeMode(previewStore, saved.decId, saved.practiceMode);
+  }
+  if (saved.practicePick && typeof saved.practicePick.label === 'string' && saved.practicePick.label.trim()) {
+    const source = saved.practicePick.source === 'applet' ? 'applet' : 'host';
+    appletPreview.recordPracticePick(previewStore, saved.decId, saved.practicePick.label, source);
+  }
+  if (typeof saved.frameKey === 'string' && Number.isFinite(saved.height) && saved.height >= 280) {
+    previewStore.heights.set(saved.frameKey, Math.min(2400, Math.max(280, Math.round(saved.height))));
+  }
+  if (route.page === 'queue' && !route.id && !route.params.get('focus')) focusId = saved.decId;
+  const scrollY = Number.isFinite(saved.scrollY) && saved.scrollY > 0 ? Math.round(saved.scrollY) : 0;
+  if (saved.originalOpen || saved.drawerOpen || scrollY > 0) {
+    if (scrollY > 0 && 'scrollRestoration' in history) {
+      try {
+        savedScrollRestoration = history.scrollRestoration;
+        history.scrollRestoration = 'manual';
+      } catch {}
+    }
+    pendingPreviewRestore = {
+      decId: saved.decId,
+      originalOpen: Boolean(saved.originalOpen),
+      drawerOpen: Boolean(saved.drawerOpen),
+      scrollY,
+      userScrolled: false,
+      finishing: false,
+    };
+  }
+}
+
+function isPreviewRestoreSettled(ctx) {
+  const pending = pendingPreviewRestore;
+  if (!ctx?.item || refreshing || document.readyState !== 'complete') return false;
+  if (document.fonts && document.fonts.status !== 'loaded') return false;
+  if (pending?.originalOpen && $('.preview-original') && !$('.preview-original').open) return false;
+  if (pending?.drawerOpen && $('.preview-option-drawer') && !$('.preview-option-drawer').open) return false;
+  const pageId = `page-${ctx.item.id}`;
+  const decPage = pageOf(pageId);
+  if (decPage && !view?.pages?.[pageId]?.rows) {
+    if (stalePages.has(pageId) || itemFetchSeq.has(pageId) || !fetchedItems.has(pageId) || fetchedItems.get(pageId) === null) {
+      return false;
+    }
+  }
+  const ccPage = $('#ds-cc-page');
+  if (ccPage && ccPage.dataset.pageId === pageId && (!ccPage._docKey || liveCcVisualsPending > 0)) return false;
+  return true;
+}
+
+function restorePreviewScroll(ctx = activeDecisionContext()) {
+  const pending = pendingPreviewRestore;
+  if (!pending || pending.userScrolled || !pending.scrollY) return;
+  if (!ctx?.item || ctx.item.id !== pending.decId || !activeAppletPreview(ctx.item.id)) return;
+  const target = Math.min(pending.scrollY, previewMaxScroll());
+  window.scrollTo(0, target);
+  if (!isPreviewRestoreSettled(ctx) || pending.finishing) return;
+  pending.finishing = true;
+  const settle = (remaining, prevMax, stable) => {
+    if (pendingPreviewRestore !== pending || pending.userScrolled) return;
+    const latestCtx = activeDecisionContext();
+    if (!isPreviewRestoreSettled(latestCtx)) {
+      pending.finishing = false;
+      return;
+    }
+    const maxScroll = previewMaxScroll();
+    const goal = Math.min(pending.scrollY, maxScroll);
+    const drifted = Math.abs(window.scrollY - goal) > 2;
+    if (drifted) window.scrollTo(0, goal);
+    const nextStable = !drifted && Math.abs(window.scrollY - goal) <= 2 && maxScroll === prevMax ? stable + 1 : 0;
+    if (nextStable >= 2 || remaining <= 0) {
+      clearPendingPreviewRestore(pending, true);
+      return;
+    }
+    requestAnimationFrame(() => settle(remaining - 1, maxScroll, nextStable));
+  };
+  requestAnimationFrame(() => settle(12, previewMaxScroll(), 0));
+}
+
+function applyPendingPreviewRestore(ctx) {
+  const pending = pendingPreviewRestore;
+  if (!pending || !ctx?.item || ctx.item.id !== pending.decId || !activeAppletPreview(ctx.item.id)) return;
+  const main = $('#main');
+  if (pending.originalOpen) {
+    const orig = $('.preview-original', main);
+    if (orig) {
+      orig.open = true;
+      pending.originalOpen = false;
+    }
+  }
+  if (pending.drawerOpen) {
+    const drawer = $('.preview-option-drawer', main);
+    if (drawer) {
+      drawer.open = true;
+      pending.drawerOpen = false;
+    }
+  }
+  if (!pending.scrollY || pending.userScrolled) {
+    if (!pending.originalOpen && !pending.drawerOpen) clearPendingPreviewRestore(pending);
+    return;
+  }
+  restorePreviewScroll(ctx);
+}
+
 function cancelDeferredClassic() {
   const prev = deferredClassic;
   deferredClassic = null;
   if (prev?.returnHash && location.hash !== prev.returnHash) {
-    history.replaceState(null, '', prev.returnHash);
+    history.replaceState(history.state, '', prev.returnHash);
   }
 }
 
@@ -763,6 +940,7 @@ function openClassicRoute(hashHref, replace = false, returnHash = deferredClassi
     deferredClassic = { href: hashHref, replace: replace || Boolean(returnHash), returnHash };
     return false;
   }
+  if (!replace) savePreviewHandoffState();
   deferredClassic = null;
   reloading = true;
   stream?.close();
@@ -1451,10 +1629,16 @@ async function syncLiveCcPage() {
     wireCcPage(el);
     const blocks = pageDetailBlocks(latest).map(hosted);
     el.visualRenderer = async (fig, kind, source) => {
-      const { draw } = await (visualsModulePromise ??= import('./visuals.js'));
-      const frame = document.createElement('div');
-      await draw(frame, kind, source);
-      fig.replaceChildren(frame);
+      liveCcVisualsPending += 1;
+      try {
+        const { draw } = await (visualsModulePromise ??= import('./visuals.js'));
+        const frame = document.createElement('div');
+        await draw(frame, kind, source);
+        fig.replaceChildren(frame);
+      } finally {
+        liveCcVisualsPending = Math.max(0, liveCcVisualsPending - 1);
+        restorePreviewScroll();
+      }
     };
     const summary = String(latest.summary ?? '').trim();
     const doc = { title: cleanLabel(latest.title, 'Decision'), ...(summary ? { summary: latest.summary } : {}), blocks };
@@ -1466,6 +1650,7 @@ async function syncLiveCcPage() {
     }
     el.updateRows(latest.rows);
     decorateCitations(el);
+    requestAnimationFrame(() => restorePreviewScroll());
   } catch {}
 }
 
@@ -1526,6 +1711,7 @@ function render() {
   const activeFilter = document.activeElement?.matches?.('.ds-option-filter') ? document.activeElement.dataset.optFilter : null;
   const selStart = activeFilter ? document.activeElement.selectionStart : null;
   appletPreview.patchDom(main, ctx ? renderDecisionCard(ctx) : renderEmptyDriveMain());
+  applyPendingPreviewRestore(ctx);
   if (activeFilter) {
     const inp = $(`.ds-option-filter[data-opt-filter="${CSS.escape(activeFilter)}"]`, main);
     if (inp) {
@@ -1692,12 +1878,19 @@ async function fetchItem(id, force = false) {
       fetchedItems.set(id, row);
       if (row.kind === 'decision') reconcileDecisionReceipt(id, row);
     }
+    if (itemFetchSeq.get(id) === myFetch) itemFetchSeq.delete(id);
     if (maybeReload()) return row;
     if (view) render();
     return row;
   } catch {
-    if (switchSeq === seqAtStart && itemFetchSeq.get(id) === myFetch && !fetchedItems.get(id)) fetchedItems.set(id, false);
+    if (switchSeq === seqAtStart && itemFetchSeq.get(id) === myFetch) {
+      if (!fetchedItems.get(id)) fetchedItems.set(id, false);
+      itemFetchSeq.delete(id);
+      restorePreviewScroll();
+    }
     return null;
+  } finally {
+    if (itemFetchSeq.get(id) === myFetch) itemFetchSeq.delete(id);
   }
 }
 
@@ -1914,7 +2107,7 @@ function stopSwitchTimer() {
 function syncDriveHash(drive) {
   if (drive == null || route.params.get('drive') === drive || deferredClassic?.returnHash) return;
   const next = withDrive(location.hash || '#/queue', drive);
-  history.replaceState(null, '', next);
+  history.replaceState(history.state, '', next);
   syncRoute();
 }
 
@@ -2052,6 +2245,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   lastStreamSeq = 0;
   const mySeq = switchSeq;
   fetchedItems.clear();
+  itemFetchSeq.clear();
   stalePages.clear();
   resolvedCitations.clear();
   resolvedLaneAliases.clear();
@@ -2180,6 +2374,7 @@ function mountShell() {
 }
 
 window.addEventListener('hashchange', () => {
+  clearPendingPreviewRestore(pendingPreviewRestore, true);
   closeSwitcher(false);
   hideCitation(true);
   const nextRoute = readRoute();
@@ -2216,8 +2411,33 @@ window.addEventListener('pageshow', (event) => {
 });
 
 window.addEventListener('message', (event) => {
-  appletPreview.handleAppletMessage(event, previewStore, () => render());
+  if (appletPreview.handleAppletMessage(event, previewStore, () => { render(); savePreviewHandoffState(); })) {
+    if (event?.data?.type === 'ccu:applet-height') {
+      savePreviewHandoffState();
+      restorePreviewScroll();
+    }
+  }
 });
+
+const cancelPendingPreviewScroll = () => {
+  if (!pendingPreviewRestore) return;
+  pendingPreviewRestore.userScrolled = true;
+  clearPendingPreviewRestore(pendingPreviewRestore);
+};
+window.addEventListener('wheel', cancelPendingPreviewScroll, { passive: true });
+window.addEventListener('touchstart', cancelPendingPreviewScroll, { passive: true });
+window.addEventListener('pointerdown', cancelPendingPreviewScroll, { passive: true });
+window.addEventListener('keydown', (event) => {
+  if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
+    cancelPendingPreviewScroll();
+  }
+});
+window.addEventListener('load', () => restorePreviewScroll());
+document.fonts?.ready?.then(() => restorePreviewScroll());
+
+document.addEventListener('toggle', (event) => {
+  if (event.target?.matches?.('.preview-original, .preview-option-drawer')) savePreviewHandoffState();
+}, true);
 
 document.addEventListener('cc-open', (event) => {
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
@@ -2259,6 +2479,11 @@ function switchDrive(targetDrive) {
 }
 
 document.addEventListener('click', (event) => {
+  const navLink = event.composedPath?.().find((n) => n instanceof Element && n.matches?.('a[href]'))
+    ?? event.target?.closest?.('a[href]');
+  if (navLink && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0 && navLink.target !== '_blank') {
+    savePreviewHandoffState();
+  }
   const driveLink = event.target.closest('.drive-link[data-drive]');
   if (driveLink) {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
@@ -2313,7 +2538,7 @@ document.addEventListener('click', (event) => {
     setTimeout(() => { cancelDeferredClassic(); render(); }, 0);
     return;
   }
-  if (appletPreview.handleAppletClick(event, previewStore, () => render())) return;
+  if (appletPreview.handleAppletClick(event, previewStore, () => { render(); savePreviewHandoffState(); })) return;
 
   const inspect = event.target.closest('[data-inspect-opt]');
   if (inspect) {
@@ -2563,7 +2788,7 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'u') {
     const ctx = activeDecisionContext();
     const preview = ctx?.item ? activeAppletPreview(ctx.item.id) : null;
-    if (appletPreview.handleAppletKeydown(event, { item: ctx?.item, preview, store: previewStore, route, onUpdate: () => render(), allowDigitPractice: false })) return;
+    if (appletPreview.handleAppletKeydown(event, { item: ctx?.item, preview, store: previewStore, route, onUpdate: () => { render(); savePreviewHandoffState(); }, allowDigitPractice: false })) return;
     const dec = ctx?.item ? decisionOf(ctx.item.id) : null;
     if (ctx?.item && canUndo(dec)) { event.preventDefault(); submitUndo(ctx.item.id, dec?.answer_seq); }
   }
@@ -2594,7 +2819,8 @@ window.__ccuReady = async () => {
 
 mountShell();
 if (!location.hash || location.hash === '#main') {
-  history.replaceState(null, '', '#/queue');
+  history.replaceState(history.state, '', '#/queue');
   syncRoute();
 }
+restorePreviewHandoffState();
 if (!(isUnsupportedRoute(route) && openClassicRoute(location.hash, true))) connectStream();
