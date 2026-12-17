@@ -7184,12 +7184,12 @@ async def test_digit_pressed_on_a_decision_map_leaves_it_unanswered(
         if (String(args[0]) === "/act") acts.push(JSON.parse(args[1].body).action);
         return origFetch(...args);
       };
-      document.addEventListener("keydown", (e) => { window.pressed = e; }, true);
+      document.addEventListener("keydown", (e) => { window.pressed = [e.isTrusted, e.composedPath()[0]]; }, true);
     })()"""
     targets = {
         "chip": 'until(".smap .smap-chip")',
-        "opener": 'until(".smap .smap-open")',
-        "dialog": '(await until(".smap .smap-open")).click(), await until("dialog.smap-dialog[open]")',
+        "opener": 'until(".smap [data-z=open]")',
+        "dialog": '(await until(".smap [data-z=open]")).click(), await until("dialog.smap-dialog[open]")',
         "dialogChip": 'until("dialog.smap-dialog[open] .smap-chip")',
         "button": '(await until("dialog.smap-dialog[open]")).close(), document.querySelector("[data-command=keys]")',
     }
@@ -7203,7 +7203,7 @@ async def test_digit_pressed_on_a_decision_map_leaves_it_unanswered(
     })()"""
     after = """(async () => {
       await raf2();
-      return [pressed.isTrusted, pressed.composedPath()[0] === target, acts.length];
+      return [pressed[0], pressed[1] === target, acts.length];
     })()"""
     key = {"key": "1", "code": "Digit1", "text": "1", "windowsVirtualKeyCode": 49}
 
