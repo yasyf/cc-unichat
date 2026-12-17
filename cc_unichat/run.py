@@ -708,12 +708,12 @@ async def cleanup_checkouts(id: str, gate: Path) -> None:
             await output("git", "-C", str(target.clone), "worktree", "prune")
 
 
-async def git_ro(*argv: str) -> tuple[int, str]:
+async def git_ro(*argv: str, stdin: str = "") -> tuple[int, str]:
     env = os.environ | {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
-    return await spawned("git", *argv, stdin="", env=env)
+    return await spawned("git", "-c", "core.quotepath=true", *argv, stdin=stdin, env=env)
 
 
-async def worktree_common(child: Path) -> Path | None:
+async def worktree_common(child: Path) -> tuple[Path, Path] | None:
     if (dotgit := child / ".git").is_symlink() or not dotgit.is_file():
         return None
     try:
@@ -723,7 +723,8 @@ async def worktree_common(child: Path) -> Path | None:
         if (raw_admin := child / rel).is_symlink() or not raw_admin.is_dir():
             return None
         admin = raw_admin.resolve()
-        if admin.parent.name != "worktrees" or (admin / "locked").exists():
+        bad_admin = os.path.lexists(admin / "locked") or os.path.lexists(admin / "modules")
+        if admin.parent.name != "worktrees" or bad_admin or ((refs := admin / "refs").is_dir() and any(refs.iterdir())):
             return None
         if (back := admin / "gitdir").is_symlink() or not back.is_file():
             return None
@@ -740,33 +741,46 @@ async def worktree_common(child: Path) -> Path | None:
         lines = [ln for ln in block.splitlines() if ln]
         if lines and lines[0].startswith("worktree ") and Path(lines[0].removeprefix("worktree ")).resolve() == target:
             bad = any(ln == "bare" or ln.split(" ", 1)[0] in ("locked", "prunable") for ln in lines[1:])
-            return None if bad else common
+            return None if bad else (common, admin)
     return None
 
 
 async def disposable_child(child: Path) -> tuple[str, Path | None] | None:
-    if (dotgit := child / ".git").is_symlink() or not dotgit.exists():
+    if (dotgit := child / ".git").is_symlink() or not dotgit.exists() or os.path.lexists(child / ".gitmodules"):
         return None
     if dotgit.is_file():
-        if (common := await worktree_common(child)) is None:
+        if (found := await worktree_common(child)) is None:
             return None
-        kind, extra = "worktree", ()
+        kind, (common, gitdir) = "worktree", found
     elif dotgit.is_dir() and (dotgit / "HEAD").is_file():
-        if os.path.lexists(dotgit / "worktrees") or await git_ro("-C", str(child), "stash", "list") != (0, ""):
+        bad_clone = os.path.lexists(dotgit / "worktrees") or os.path.lexists(dotgit / "modules")
+        if bad_clone or await git_ro("-C", str(child), "stash", "list") != (0, ""):
             return None
         code, listed = await git_ro("-C", str(child), "worktree", "list", "--porcelain")
         wts = [ln.removeprefix("worktree ") for ln in listed.splitlines() if ln.startswith("worktree ")]
         if code or len(wts) != 1 or Path(wts[0]).resolve() != child.resolve():
             return None
-        kind, common, extra = "clone", None, ("--all",)
+        kind, common, gitdir = "clone", None, dotgit
     else:
         return None
     status = ("status", "--porcelain", "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none")
     if await git_ro("-C", str(child), *status) != (0, ""):
         return None
+    code, index = await git_ro("-C", str(child), "ls-files", "-v", "-s")
+    if code or any(not ln.startswith("H ") or ln.startswith(("H 160000 ", "H 040000 ")) for ln in index.splitlines()):
+        return None
     if (await git_ro("-C", str(child), "rev-parse", "--verify", "HEAD"))[0]:
         return None
-    code, ahead = await git_ro("-C", str(child), "rev-list", "--count", "HEAD", *extra, "--not", "--remotes")
+    orig = ("ORIG_HEAD",) if (gitdir / "ORIG_HEAD").is_file() else ()
+    if kind == "clone":
+        args = ("HEAD", "--all", "--reflog", *orig, "--not", "--remotes")
+        code, ahead = await git_ro("-C", str(child), "rev-list", "--count", *args)
+    else:
+        code, reflog = await git_ro("-C", str(child), "log", "-g", "--format=%H", "HEAD")
+        if code:
+            return None
+        revs = "\n".join(dict.fromkeys(("HEAD", *orig, *reflog.splitlines()))) + "\n"
+        code, ahead = await git_ro("-C", str(child), "rev-list", "--count", "--stdin", "--not", "--remotes", stdin=revs)
     return (kind, common) if not code and ahead.strip() == "0" else None
 
 

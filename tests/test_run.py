@@ -7864,7 +7864,10 @@ async def test_missed_end_cleanup_and_bounded_daemon_reap_reclaim_only_confirmed
 
     def git(*argv: str) -> str:
         res = subprocess.run(
-            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True, text=True
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "protocol.file.allow=always", *argv],
+            check=True,
+            capture_output=True,
+            text=True,
         )
         return res.stdout.strip()
 
@@ -7959,6 +7962,43 @@ async def test_missed_end_cleanup_and_bounded_daemon_reap_reclaim_only_confirmed
         linked_clone = add_clone("23.0")
         linked_tree = tmp_path / "linked-tree"
         git("-C", str(linked_clone), "worktree", "add", "-q", "--detach", str(linked_tree))
+        base_sha = git("-C", str(clone), "rev-parse", "HEAD")
+        reflog_clone = add_clone("24.0")
+        git("-C", str(reflog_clone), "checkout", "-q", "--detach")
+        git("-C", str(reflog_clone), "commit", "-q", "--allow-empty", "-m", "reflog only")
+        git("-C", str(reflog_clone), "checkout", "-q", "-")
+        reflog_wt = add_wt("25.0")
+        git("-C", str(reflog_wt), "commit", "-q", "--allow-empty", "-m", "wt reflog only")
+        git("-C", str(reflog_wt), "checkout", "-q", base_sha)
+        assume_wt = add_wt("26.0")
+        git("-C", str(assume_wt), "update-index", "--assume-unchanged", ".gitignore")
+        (assume_wt / ".gitignore").write_text("*.log\n.scratch/\nassume edit\n")
+        skip_clone = add_clone("27.0")
+        git("-C", str(skip_clone), "update-index", "--skip-worktree", ".gitignore")
+        (skip_clone / ".gitignore").write_text("*.log\n.scratch/\nskip edit\n")
+        sub_b, sub_a, sup = tmp_path / "sub-b.git", tmp_path / "sub-a.git", tmp_path / "sup.git"
+        for bare in (sub_b, sub_a, sup):
+            git("init", "-q", "--bare", str(bare))
+        b_src, a_src, sup_src = tmp_path / "b-src", tmp_path / "a-src", tmp_path / "sup-src"
+        git("clone", "-q", str(sub_b), str(b_src))
+        (b_src / "b.txt").write_text("b\n")
+        git("-C", str(b_src), "add", "b.txt")
+        git("-C", str(b_src), "commit", "-q", "-m", "b")
+        git("-C", str(b_src), "push", "-q", "origin", "HEAD")
+        git("clone", "-q", str(sub_a), str(a_src))
+        git("-C", str(a_src), "submodule", "add", "-q", str(sub_b), "sub_b")
+        git("-C", str(a_src), "commit", "-q", "-m", "add sub_b")
+        git("-C", str(a_src), "push", "-q", "origin", "HEAD")
+        git("clone", "-q", str(sup), str(sup_src))
+        git("-C", str(sup_src), "submodule", "add", "-q", str(sub_a), "sub_a")
+        git("-C", str(sup_src), "commit", "-q", "-m", "add sub_a")
+        git("-C", str(sup_src), "push", "-q", "origin", "HEAD")
+        nested_clone = home / "checkouts" / "28.0" / "nested"
+        nested_clone.parent.mkdir(parents=True, exist_ok=True)
+        git("clone", "-q", "--recurse-submodules", str(sup), str(nested_clone))
+        git("-C", str(nested_clone / "sub_a" / "sub_b"), "checkout", "-q", "-b", "wip")
+        git("-C", str(nested_clone / "sub_a" / "sub_b"), "commit", "-q", "--allow-empty", "-m", "nested unpushed")
+        git("-C", str(nested_clone / "sub_a" / "sub_b"), "checkout", "-q", "-")
         (home / "checkouts" / ".prepared").mkdir()
         (home / "checkouts" / ".prepared" / "cache").write_text("keep\n")
         probe_wt = add_wt("probe-1")
@@ -8006,6 +8046,11 @@ async def test_missed_end_cleanup_and_bounded_daemon_reap_reclaim_only_confirmed
             closed_run("run-21", "21.0"),
             closed_run("run-22", "22.0"),
             closed_run("run-23", "23.0"),
+            closed_run("run-24", "24.0"),
+            closed_run("run-25", "25.0"),
+            closed_run("run-26", "26.0"),
+            closed_run("run-27", "27.0"),
+            closed_run("run-28", "28.0"),
         )
 
         more, _ = await run.reap_checkouts(
@@ -8027,6 +8072,10 @@ async def test_missed_end_cleanup_and_bounded_daemon_reap_reclaim_only_confirmed
         assert dirty_wt.exists() and ahead_wt.exists() and ahead_clone.exists()
         assert tagged_clone.exists() and noted_clone.exists() and linked_clone.exists() and linked_tree.exists()
         assert git("-C", str(linked_tree), "rev-parse", "--verify", "HEAD")
+        assert reflog_clone.exists() and reflog_wt.exists()
+        assert assume_wt.exists() and "assume edit" in (assume_wt / ".gitignore").read_text()
+        assert skip_clone.exists() and "skip edit" in (skip_clone / ".gitignore").read_text()
+        assert nested_clone.exists() and (nested_clone / "sub_a" / "sub_b" / "b.txt").is_file()
         assert (ignored_wt / ".scratch" / "report.md").is_file() and (ignored_clone / "notes.log").is_file()
         assert locked_wt.exists() and reused.exists() and live_wt.exists() and queued_wt.exists()
         assert (home / "checkouts" / ".prepared" / "cache").is_file() and probe_wt.exists() and unowned_wt.exists()
@@ -8041,7 +8090,7 @@ async def test_missed_end_cleanup_and_bounded_daemon_reap_reclaim_only_confirmed
         await until_true(lambda: not (home / "checkouts" / "17.0").exists())
         assert reused.exists() and locked_wt.exists() and dirty_wt.exists() and ahead_wt.exists()
         assert (ignored_wt / ".scratch" / "report.md").is_file() and (ignored_clone / "notes.log").is_file()
-        assert worktrees(clone) == 8
+        assert worktrees(clone) == 10
     finally:
         hold.set()
         if srv.reaper:
