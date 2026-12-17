@@ -25,7 +25,7 @@ from cc_unichat.changes import Approval, Change
 from cc_unichat.clock import deadlines
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
-from cc_unichat.hosts import META
+from cc_unichat.hosts import CAPS, META
 from cc_unichat.log import Log
 from cc_unichat.meta import Defect
 from cc_unichat.model import (
@@ -15089,6 +15089,232 @@ async def test_drive_shell_phone_packs_decision_card_below_nav(tmp_path: Path) -
     got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
     assert got["banner"] is False
     assert 0 <= got["gap"] <= 16
+
+
+@pytest.mark.anyio
+async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_310.0)
+    daemon.submit("owner.said", "web/da", {"text": "Harbor archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Initial archive pass", "needs": {"node": "work"}})
+    tall_doc = {
+        "title": "Keep weekly archive?",
+        "blocks": [
+            {
+                "kind": "text",
+                "text": "Weekly snapshots retain cold audit checkpoints across archive rotations.",
+            },
+            {
+                "kind": "options",
+                "recommended": "Weekly",
+                "reason": "Balances retention with predictable storage overhead.",
+                "options": [
+                    {
+                        "label": name,
+                        "detail": f"Run {name.lower()} archive snapshots across active replicas and retain checksums.",
+                        "cost": f"Predictable {name.lower()} storage and verification overhead across shards.",
+                    }
+                    for name in ("Weekly", "Daily", "Monthly", "Manual")
+                ],
+            },
+            {
+                "kind": "table",
+                "columns": ["Option", "Retention", "Recovery", "Storage"],
+                "rows": [
+                    ["Weekly", "90 days across cold buckets", "Under 15 minutes from last checkpoint", "1.4 TB/mo"],
+                    ["Daily", "30 days across warm buckets", "Under 3 minutes from last checkpoint", "4.8 TB/mo"],
+                    ["Monthly", "365 days across glacier buckets", "Under 2 hours from last checkpoint", "0.4 TB/mo"],
+                    ["Manual", "Operator-managed retention", "Depends on last manual snapshot", "Variable"],
+                ],
+            },
+        ],
+    }
+    daemon.submit("decide", d_a, {"doc": tall_doc})
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", d_a, {"doc": QUESTION | {"title": "Prune stale shards?"}})
+    dec2 = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", d_a, {"doc": QUESTION | {"title": "Verify manifest digest?"}})
+    dec_ans = f"dec-{daemon.state.seq}"
+    daemon.submit("decision.answered", dec_ans, {"answer": "Yes", "source": "web"})
+
+    daemon.submit("owner.said", "web/db", {"text": "Linden ledger"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-linden", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Ledger replay check", "needs": {"node": "work"}})
+    daemon.submit("decide", d_b, {"doc": QUESTION | {"title": "Rotate ledger key?"}})
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setitem(CAPS, 2, 10)
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    runs = 1
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_focus(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        nonlocal runs
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+
+        async def send_tab() -> None:
+            for kind in ("rawKeyDown", "keyUp"):
+                key = {"type": kind, "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "nativeVirtualKeyCode": 9}
+                await devtools.call("Input.dispatchKeyEvent", key, session)
+
+        async def open_at(width: int, height: int, mobile: bool) -> None:
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            target = url.replace("clearCache=1", f"clearCache=1&vp={width}")
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": target}, session))["loaderId"])
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+
+        async def check(
+            selector: str,
+            next_selector: str | None = None,
+            *,
+            open_switcher: bool = False,
+            scroll_y: int = 0,
+            add_decision: bool = False,
+        ) -> dict[str, Any]:
+            nonlocal runs
+            prep = await devtools.evaluate(
+                f"""(async () => {{
+                  const sw = document.querySelector('.ds-switcher');
+                  if (sw) sw.open = {json.dumps(open_switcher)};
+                  window.scrollTo(0, {scroll_y});
+                  await {raf2};
+                  const el = document.querySelector({json.dumps(selector)});
+                  el.focus({{ preventScroll: true }});
+                  window.__kept = el;
+                  return {{ focused: document.activeElement === el, y0: Math.round(window.scrollY) }};
+                }})()""",
+                session,
+            )
+            if add_decision:
+                daemon.submit("decide", d_a, {"doc": QUESTION | {"title": "Compact index?"}})
+                channel.flush()
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    'document.querySelector(".ds-nav-count")?.textContent?.trim() === "3"',
+                    "nav-count-3",
+                )
+            else:
+                runs += 1
+                daemon.submit("task", d_a, {"brief": f"Background check {runs}", "needs": {"node": "work"}})
+                channel.flush()
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f'document.querySelector(".ds-state-runs")?.textContent?.trim() === "{runs} running"',
+                    f"runs-{runs}",
+                )
+            after = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  return {{
+                    sameNode: document.activeElement === window.__kept,
+                    switcherOpen: Boolean(document.querySelector('.ds-switcher')?.open),
+                    y1: Math.round(window.scrollY),
+                  }};
+                }})()""",
+                session,
+            )
+            tab_ok = None
+            tab_after = None
+            if next_selector is not None:
+                await send_tab()
+                tab_after = await devtools.evaluate(
+                    "(() => { const a = document.activeElement; return a ? `${a.tagName}:${a.className}` : null; })()",
+                    session,
+                )
+                tab_ok = await devtools.evaluate(
+                    f"document.activeElement === document.querySelector({json.dumps(next_selector)})",
+                    session,
+                )
+            return {
+                "focused": prep["focused"],
+                "sameNode": after["sameNode"],
+                "switcherOpen": after["switcherOpen"],
+                "y0": prep["y0"],
+                "scrollDelta": after["y1"] - prep["y0"],
+                "tabOk": tab_ok,
+                "tabAfter": tab_after,
+            }
+
+        nav1 = f'.ds-nav-list li[data-key="nav-{dec1}"] a'
+        nav2 = f'.ds-nav-list li[data-key="nav-{dec2}"] a'
+        await open_at(1280, 720, False)
+        desktop = {
+            "switcher": await check(".ds-switcher > .ds-trigger", ".ds-keys-btn"),
+            "switcherRow": await check(f'.ds-switcher .drive-link[data-drive="{d_b}"]', open_switcher=True),
+            "shortcuts": await check(".ds-keys-btn", nav1),
+            "waitingRow": await check(nav1, nav2),
+            "answeredHeading": await check(".ds-answered-fold > summary", add_decision=True),
+        }
+        await open_at(390, 844, True)
+        phone = {
+            "switcher": await check(".ds-switcher > .ds-trigger", nav1, scroll_y=140),
+            "switcherRow": await check(
+                f'.ds-switcher .drive-link[data-drive="{d_b}"]', open_switcher=True, scroll_y=140
+            ),
+            "waitingRow": await check(nav1, nav2),
+        }
+        return json.dumps({"desktop": desktop, "phone": phone}), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_focus)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue?drive={d_a}", tmp_path / "focus", size=(1280, 720)
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for name, res in got["desktop"].items():
+        assert res["focused"] is True and res["sameNode"] is True and res["scrollDelta"] == 0, (name, res)
+        if name == "switcherRow":
+            assert res["switcherOpen"] is True
+        if name in ("switcher", "shortcuts", "waitingRow"):
+            assert res["tabOk"] is True, (name, res["tabAfter"])
+    for name, res in got["phone"].items():
+        assert res["focused"] is True and res["sameNode"] is True and res["scrollDelta"] == 0, (name, res)
+        if name == "switcherRow":
+            assert res["switcherOpen"] is True
+        if name in ("switcher", "waitingRow"):
+            assert res["tabOk"] is True, (name, res["tabAfter"])
+        if name in ("switcher", "switcherRow"):
+            assert res["y0"] > 0, (name, res)
 
 
 @pytest.mark.anyio

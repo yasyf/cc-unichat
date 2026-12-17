@@ -322,8 +322,10 @@ function reconcileNodes(parent, template) {
 export function patchDom(host, html) {
   if (!host) return;
   if (host._html === html && (!html || host.childNodes.length > 0)) return;
+  const active = host.contains?.(document.activeElement) ? document.activeElement : null;
   const template = document.createElement('template');
   template.innerHTML = html;
   reconcileNodes(host, template.content);
+  if (active?.isConnected && document.activeElement !== active) active.focus({ preventScroll: true });
   host._html = html;
 }
