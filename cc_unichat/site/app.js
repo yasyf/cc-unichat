@@ -3863,7 +3863,7 @@ document.addEventListener('keydown', (event) => {
   if (event.key === '/') { event.preventDefault(); openComposer(route.page === 'item' ? route.id : pageDec || item?.id || ''); return; }
   if (event.key === 'j' || event.key === 'k') { if (isQueuePage()) event.preventDefault(); step(event.key === 'j' ? 1 : -1); return; }
   if (event.key === 'o' && item) { event.preventDefault(); location.hash = itemHref(item.change || item.id); return; }
-  if (/^[1-9au]$/.test(event.key) && (citeState.id || event.composedPath?.().some((n) => n.matches?.('[data-cc-arch-key], dialog[open]'))) return;
+  if (/^[1-9au]$/.test(event.key) && (citeState.id || event.composedPath?.().some((n) => n.matches?.('[data-cc-arch-key], dialog[open]')))) return;
   if (event.key === 'u') {
     const id = namedDecision() ?? lastAnswer?.id;
     const onScreen = (r) => r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
