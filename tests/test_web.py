@@ -25170,7 +25170,7 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
             await wait_classic(f"{name}-bfb-page-1")
             await devtools.evaluate("history.back()", session)
             bfb_page_1 = await wait_applet(f"#/queue/{dec_ans}", f"{name}-bfb-page-back1", need_undo=True)
-            await devtools.evaluate("history.forward()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.forward()); true", session)
             await wait_classic(f"{name}-bfb-page-fwd")
             await devtools.evaluate("history.back()", session)
             bfb_page_2 = await wait_applet(f"#/queue/{dec_ans}", f"{name}-bfb-page-back2", need_undo=True)
