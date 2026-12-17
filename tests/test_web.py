@@ -7259,9 +7259,11 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("size", [(390, 844), (1280, 800)], ids=["phone", "desktop"])
-@pytest.mark.parametrize("stage", ["pending", "approved", "merged"])
-async def test_a_saved_queue_link_to_a_closed_approval_shows_it_closed_and_answers_nothing_else(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, size: tuple[int, int]
+@pytest.mark.parametrize("mode", ["key", "click"])
+@pytest.mark.parametrize("stage", ["pending", "merged", "closes"])
+@pytest.mark.parametrize("link", [f"#/queue/{APPROVAL}", f"#/lane/lane-hot?focus={APPROVAL}"], ids=["queue", "focus"])
+async def test_a_link_naming_one_item_answers_only_that_item_and_shows_it_once_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link: str, stage: str, mode: str, size: tuple[int, int]
 ) -> None:
     try:
         picture.chrome()
@@ -7269,23 +7271,25 @@ async def test_a_saved_queue_link_to_a_closed_approval_shows_it_closed_and_answe
         pytest.skip(str(error))
 
     story = board()
-    if stage != "pending":
-        story("decision.answered", APPROVAL, answer="Merge", head=H1, source="slack")
     if stage == "merged":
+        story("decision.answered", APPROVAL, answer="Merge", head=H1, source="slack")
         story("github", "o/r", guid="g1", event="pull_request", numbers=[7], state="merged", head=H1)
     (daemon := Daemon(Log(tmp_path / "log.db"), {})).finish(story.state)
-    assert daemon.state["dec-9"].open and daemon.state[APPROVAL].open == (stage == "pending")
 
     channel = web.Web(daemon)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
     setup = """(async () => {
       window.raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      await window.__ccuReady();
       const screen = document.getElementById("screen");
-      const shown = () => screen.querySelector("[data-answer]") || location.hash.startsWith("#/item/");
-      while (screen.textContent.includes("Loading") || !shown()) await raf2();
+      const all = (sel) => [screen, ...screen.querySelectorAll("cc-page")].flatMap((n) => [...((n.shadowRoot ?? n).querySelectorAll(sel))]);
+      window.controls = () => all("[data-answer], [data-cc-answer]");
+      window.live = () => controls().filter((el) => !el.disabled);
+      window.text = () => [screen, ...screen.querySelectorAll("cc-page")].map((n) => (n.shadowRoot ?? n).textContent).join(" ");
+      window.closedShown = () => location.hash.startsWith("#/item/") && !live().length && text().includes("Merge");
+      window.settle = async () => { await raf2(); await Promise.allSettled(sent); await raf2(); return acts; };
       await window.__ccuReady();
+      while (screen.textContent.includes("Loading") || !(live().length || closedShown())) await raf2();
       window.acts = [];
       window.sent = [];
       const origFetch = window.fetch;
@@ -7295,17 +7299,15 @@ async def test_a_saved_queue_link_to_a_closed_approval_shows_it_closed_and_answe
         sent.push(p);
         return p;
       };
-      return {
-        hash: location.hash,
-        text: screen.textContent,
-        live: screen.querySelectorAll("[data-answer]:not([disabled])").length,
-        targets: [...document.querySelectorAll("#screen [data-answer], #page-heading h1")].map((el) => {
-          const r = el.getBoundingClientRect();
-          return [r.x + r.width / 2, r.y + r.height / 2];
-        }),
-      };
     })()"""
-    settle = "(async () => { await raf2(); await Promise.allSettled(sent); await raf2(); return acts; })()"
+    closed = "(async () => { while (!closedShown()) await raf2(); })()"
+    seen = """(() => ({
+      hash: location.hash,
+      text: text(),
+      live: live().length,
+      targets: [...(live().length ? live().slice(0, 1) : controls()), document.querySelector("#page-heading h1")]
+        .filter(Boolean).map((el) => { const r = el.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }),
+    }))()"""
     key = {"key": "1", "code": "Digit1", "text": "1", "windowsVirtualKeyCode": 49}
 
     async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
@@ -7316,19 +7318,23 @@ async def test_a_saved_queue_link_to_a_closed_approval_shows_it_closed_and_answe
         metrics = {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": False}
         await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
         await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
-        shown = await devtools.evaluate(setup, session)
-        for kind in ("keyDown", "keyUp"):
-            await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
-        await devtools.evaluate(settle, session)
-        for x, y in shown["targets"]:
+        await devtools.evaluate(setup, session)
+        if stage == "closes":
+            daemon.submit("decision.answered", APPROVAL, {"answer": "Merge", "head": H1, "source": "slack"})
+            await devtools.evaluate(closed, session)
+        shown = await devtools.evaluate(seen, session)
+        if mode == "key":
+            for kind in ("keyDown", "keyUp"):
+                await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
+        for x, y in shown["targets"] if mode == "click" else []:
             for kind in ("mousePressed", "mouseReleased"):
                 click = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
                 await devtools.call("Input.dispatchMouseEvent", click, session)
-        return json.dumps(shown | {"acts": await devtools.evaluate(settle, session)}), b""
+        return json.dumps(shown | {"acts": await devtools.evaluate("settle()", session)}), b""
 
     monkeypatch.setattr(picture, "drive", drive)
     try:
-        probe, _ = await picture.capture(f"{base}#/queue/{APPROVAL}", tmp_path / "saved-link", size=size)
+        probe, _ = await picture.capture(base + link, tmp_path / "link", size=size)
     finally:
         server.close()
         if channel.timer:
@@ -7342,12 +7348,10 @@ async def test_a_saved_queue_link_to_a_closed_approval_shows_it_closed_and_answe
     assert daemon.state["dec-9"].open and daemon.state["dec-9"].answer is None
     assert daemon.state[APPROVAL].answer == "Merge"
     if stage == "pending":
-        assert got["hash"].startswith(f"#/queue/{APPROVAL}") and got["live"] > 0
-        assert got["acts"] and all(a.endswith(f":{APPROVAL}") for a in got["acts"])
+        assert got["live"] > 0 and got["acts"] and all(a.endswith(f":{APPROVAL}") for a in got["acts"])
     else:
         assert got["hash"].startswith(f"#/item/{quote(APPROVAL, safe='')}")
-        assert (got["live"], got["acts"]) == (0, [])
-        assert "Merge" in got["text"] and "Roll back?" not in got["text"]
+        assert (got["live"], got["acts"]) == (0, []) and "Roll back?" not in got["text"]
 
 
 @pytest.mark.anyio

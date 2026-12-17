@@ -3461,8 +3461,9 @@ function renderReceipt() {
 function render() {
   if (!view) return;
   pruneAnsweredSlots();
-  if (route.page === 'queue' && route.id && !queueSlots().some((q) => q.id === route.id)) {
-    history.replaceState(null, '', lastHash = itemHref(route.id));
+  const named = route.page === 'queue' ? route.id : route.params.get('focus');
+  if (named && !queueSlots().some((q) => q.id === named)) {
+    history.replaceState(null, '', lastHash = itemHref(named));
     route = readRoute();
     syncDriveHash(view.drive);
   }
