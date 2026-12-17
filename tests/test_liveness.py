@@ -1113,3 +1113,95 @@ def test_property_live_runs_never_stalls(seed: int) -> None:
         state, _ = reduce(state, Event(step, float(step), kind, subject, data))
         assert dangling(state) == [], (seed, step, kind)
         assert stalled(state) == [], (seed, step, kind)
+
+
+async def test_unchanged_heartbeat_updates_liveness_without_full_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Iterator, Mapping
+    from dataclasses import replace
+
+    from cc_unichat.model import Subject
+    from cc_unichat.web import Web
+
+    scans = puts = 0
+
+    class Counted(Mapping[str, Subject]):
+        def __init__(self, inner: Mapping[str, Subject]) -> None:
+            self.inner = inner
+
+        def __getitem__(self, key: str) -> Subject:
+            return self.inner[key]
+
+        def __iter__(self) -> Iterator[str]:
+            nonlocal scans
+            scans += 1
+            return iter(self.inner)
+
+        def __len__(self) -> int:
+            return len(self.inner)
+
+    db = tmp_path / "hb.db"
+    log, state = Log(db), State()
+    link = "https://acme.slack.com/archives/C1/p1800000000000100"
+    cfg = {"ceilings": {0: 100.0, 1: 100.0, 2: 0.4}, "meta": 0.15, "zone": "America/New_York", "caps": 2}
+    for at, kind, subject, data in (
+        (1.0, "budget.configured", BUDGET, cfg),
+        (2.0, "owner.said", link, {"text": "keep running", "channel": "C1"}),
+        (3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (4.0, "run.ended", "run-3", {"outcome": "ok"}),
+        (5.0, "task", "ask-2", {"brief": "work 1"}),
+        (6.0, "run.started", "run-5", {"host": "local", "stream": "/s/5.jsonl", "pid": 11}),
+        (7.0, "run.alive", "run-5", {"progress": "working", "dollars": 0.5, "tokens": {"opus/input": 100}}),
+        (8.0, "task", "ask-2", {"brief": "held work"}),
+    ):
+        state, _ = log.append(state, at, kind, subject, data)
+    assert any(r.held is not None for r in state.live(Run))
+    lapsed_at = state["run-5"].wait.deadline
+    state, _ = log.append(state, lapsed_at, "deadline.fired", "run-5", {"deadline": lapsed_at})
+    assert state["run-5"].lapses == 1
+
+    daemon = Daemon(log, {})
+    daemon.state = state
+    web = Web(daemon)
+    ev = asyncio.Event()
+    web.streams[ev], web.drives[ev] = {}, ""
+
+    def counted_put(self: State, *subjects: Subject) -> State:
+        nonlocal puts
+        puts += 1
+        base = self.subjects.inner if isinstance(self.subjects, Counted) else self.subjects
+        return replace(self, subjects=Counted({**base, **{s.id: s for s in subjects}}))
+
+    monkeypatch.setattr(State, "put", counted_put)
+    before = replace(state, subjects=Counted(state.subjects))
+    hb_at = lapsed_at + 10.0
+    hb = {"offset": 42, "progress": "working", "dollars": 0.5, "tokens": {"opus/input": 100}, "pid": 99}
+    after, box = log.append(before, hb_at, "run.alive", "run-5", hb)
+    web.changed(before, after, Event(after.seq, hb_at, "run.alive", "run-5", hb))
+
+    assert scans == 0 and puts == 1
+    assert web.timer is None
+    assert [e.kind for _, e in box] == ["run.follow"] and box[0][1].data["offset"] == 42
+    got = after["run-5"]
+    assert (got.wait.deadline, got.lapses, got.pid) == (hb_at + RUN_LEASE, 0, 99)
+    assert (got.progress, got.dollars, got.tokens) == ("working", 0.5, {"opus/input": 100})
+    monkeypatch.undo()
+    reloaded_log = Log(db)
+    try:
+        reloaded = reloaded_log.replay()
+        assert (reloaded["run-5"].wait.deadline, reloaded["run-5"].lapses, reloaded["run-5"].pid) == (
+            hb_at + RUN_LEASE,
+            0,
+            99,
+        )
+    finally:
+        reloaded_log.db.close()
+
+    changed_at = hb_at + 10.0
+    after2, box2 = log.append(reloaded, changed_at, "run.alive", "run-5", {"progress": "testing"})
+    web.changed(reloaded, after2, Event(after2.seq, changed_at, "run.alive", "run-5", {"progress": "testing"}))
+    assert any(e.kind == "status" and e.data["text"] == "testing" for _, e in box2)
+    assert after2["ask-2"].doing == "testing" and web.timer is not None
+    web.timer.cancel()
+    log.db.close()

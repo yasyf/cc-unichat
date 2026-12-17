@@ -293,12 +293,10 @@ def test_a_lane_that_still_owes_him_an_answer_starts_its_run_past_the_local_cap(
         Lane(id="lane-w", wait=until("run-5000"), channel="C1", run="run-5000"),
         Run(id="run-5000", wait=until("run-3"), role="owner", about="lane-w", lane="lane-w", held=HELD),
     )
-    story("run.alive", "run-2", offset=1)
-    assert story.state["run-5000"].held is not None
-    story.state = story.state.put(
-        Ask(id="ask-77", wait=until("task-77"), words="fix it", source="C1/77.0", lane="lane-w")
-    )
-    effects = story("run.alive", "run-2", offset=2)
+    state, _ = gate(story.state, story.state, Event(story.state.seq + 1, story.at, "run.held", "run-5000", HELD), [])
+    assert state["run-5000"].held is not None
+    state = state.put(Ask(id="ask-77", wait=until("task-77"), words="fix it", source="C1/77.0", lane="lane-w"))
+    _, effects = gate(state, state, Event(state.seq + 1, story.at, "run.held", "run-5000", HELD), [])
     assert "run-5000" in [e.data["run"] for e in effects if e.kind == "run.start"]
 
 
