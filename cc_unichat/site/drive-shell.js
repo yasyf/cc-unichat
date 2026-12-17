@@ -2175,13 +2175,19 @@ function reconcileDecisionReceipt(decId, dec) {
   return false;
 }
 
-async function fetchItem(id, force = false) {
+function streamAtOrPast(rev, streamSeq, streamDec) {
+  if (!rev) return true;
+  if (streamSeq > 0 && streamSeq < rev) return false;
+  const decSeq = answerSeqOf(streamDec?.answer_seq);
+  return !(streamDec && !streamDec.open && decSeq != null && decSeq < rev);
+}
+
+async function fetchItem(id, force = false, conflict = null) {
   if (!id || (!force && fetchedItems.has(id))) return null;
   const seqAtStart = switchSeq;
   const genAtStart = decisionSeenGen.get(id) ?? 0;
   const msgGenAtStart = streamMsgGen;
-  const recAtStart = receipts.get(id);
-  const actSeqAtStart = recAtStart?.actSeq ?? 0;
+  const actSeqAtStart = receipts.get(id)?.actSeq ?? 0;
   const myFetch = ++itemFetchGen;
   itemFetchSeq.set(id, myFetch);
   if (!fetchedItems.get(id)) fetchedItems.set(id, null);
@@ -2193,19 +2199,21 @@ async function fetchItem(id, force = false) {
     if (res.ok) row = await res.json();
     if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
     const rowSeq = row?.kind === 'decision' ? answerSeqOf(row.answer_seq) : null;
-    const viewSeq = answerSeqOf(view?.decisions?.[id]?.answer_seq);
-    const fresherConflict = Boolean(
-      recAtStart?.undo && recAtStart.phase === 'conflict' && receipts.get(id) === recAtStart
-      && actSeqAtStart && lastStreamSeq > 0 && lastStreamSeq < actSeqAtStart
-      && !row?.open && row?.answer && rowSeq != null && rowSeq >= actSeqAtStart
-      && (viewSeq == null || rowSeq > viewSeq)
-    );
+    const rowRev = conflict && row?.kind === 'decision'
+      ? (!row.open && row.answer && rowSeq != null && rowSeq >= conflict.minSeq
+        ? rowSeq
+        : (row.open || (!row.answer && rowSeq == null)) ? conflict.reopenSeq : 0)
+      : 0;
     const staleDecision = row?.kind === 'decision' && (
-      (!fresherConflict && (decisionSeenGen.get(id) ?? 0) > genAtStart)
-      || (view?.decisions && id in view.decisions && (
-        (actSeqAtStart && lastStreamSeq >= actSeqAtStart)
-        || (!actSeqAtStart && streamMsgGen > msgGenAtStart)
-      ))
+      rowRev
+        ? Boolean(view?.decisions && id in view.decisions) && streamAtOrPast(rowRev, lastStreamSeq, view.decisions[id])
+        : (
+          (decisionSeenGen.get(id) ?? 0) > genAtStart
+          || (view?.decisions && id in view.decisions && (
+            (actSeqAtStart && lastStreamSeq >= actSeqAtStart)
+            || (!actSeqAtStart && streamMsgGen > msgGenAtStart)
+          ))
+        )
     );
     if (staleDecision) {
       if (fetchedItems.get(id) === null) fetchedItems.delete(id);
@@ -2224,6 +2232,7 @@ async function fetchItem(id, force = false) {
         fetchedItems.set(id, false);
       }
     } else {
+      if (rowRev) Object.defineProperty(row, '_rev', { value: rowRev });
       fetchedItems.set(id, row);
       if (row.kind === 'decision') reconcileDecisionReceipt(id, row);
     }
@@ -2378,7 +2387,13 @@ async function submitUndo(decId, capturedSeq) {
       const needsFetch = applyUndoConflict(decId, rec, payload);
       if (!maybeReload()) {
         render();
-        if (needsFetch) fetchItem(decId, true);
+        if (needsFetch) {
+          const currentSeq = answerSeqOf(payload.answer_seq);
+          const conflict = currentSeq != null
+            ? { minSeq: currentSeq, reopenSeq: currentSeq + 1 }
+            : (answerSeq != null ? { minSeq: answerSeq + 1, reopenSeq: answerSeq + 1 } : null);
+          fetchItem(decId, true, conflict);
+        }
       }
       return;
     }
@@ -2522,7 +2537,8 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   view = next;
   const isCaughtUp = (id) => {
     const rec = receipts.get(id);
-    return !rec?.actSeq || !frameSeq || frameSeq >= rec.actSeq;
+    if (rec?.actSeq && frameSeq && frameSeq < rec.actSeq) return false;
+    return streamAtOrPast(fetchedItems.get(id)?._rev, frameSeq, view.decisions?.[id]);
   };
   const isDroppedDecision = (id) => (
     message.view?.decisions?.[id] === null
@@ -2568,7 +2584,7 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   for (const [id, slot] of [...answeredSlots]) {
     if (isPending(id)) continue;
     const dec = decisionOf(id);
-    if (queuedIds.has(id) || (dec && !dec.open && !dec.answer && id !== activeId) || (slot.drive === view.drive && isDroppedDecision(id) && isCaughtUp(id))) {
+    if ((queuedIds.has(id) && isCaughtUp(id)) || (dec && !dec.open && !dec.answer && id !== activeId) || (slot.drive === view.drive && isDroppedDecision(id) && isCaughtUp(id))) {
       answeredSlots.delete(id);
     }
   }
