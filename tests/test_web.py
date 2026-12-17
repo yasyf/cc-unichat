@@ -8315,11 +8315,11 @@ async def test_drive_shell_drops_removed_decision_from_waiting_count_after_undo(
                 "const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);",
                 "const fetchedItems = new Map(), itemFetchSeq = new Map(), decisionSeenGen = new Map();",
                 "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
-                "const resolvedCitations = new Map();",
+                "const resolvedCitations = new Map(), itemFetchControllers = new Map();",
                 "let view = null, route = { page: 'queue', id: '', params: new URLSearchParams() };",
                 "let streamDrive = null, knownDrives = [], switchSeq = 0, switching = null;",
                 "let refreshing = false, staleAsOf = null, awaitingFreshView = false;",
-                "let focusId = null, reloadPending = false;",
+                "let focusId = null, reloadPending = false, reloading = false;",
                 "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0;",
                 "const pageAssets = '';",
                 "const isPending = (k) => inFlight.has(k) || UNRESOLVED_PHASES.has(receipts.get(k)?.phase);",
@@ -24797,13 +24797,19 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
 
         hold_evidence = False
         release_evidence.set()
-        await devtools.evaluate("document.querySelector('.ds-detail-fold > summary')?.click(); true", tab)
         await wait_js(
             tab,
-            "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
+            "Boolean(document.querySelector('.ds-detail-fold > summary'))"
+            " && (document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '')"
             ".includes('Synthetic cedar cadence comparison detail.')",
             "evidence-loaded",
         )
+        await devtools.evaluate(
+            "(() => { const d = document.querySelector('.ds-detail-fold');"
+            " if (d && !d.open) d.querySelector(':scope > summary')?.click(); return true; })()",
+            tab,
+        )
+        await wait_js(tab, "document.querySelector('.ds-detail-fold')?.open === true", "detail-opened")
 
         await devtools.evaluate("document.querySelector('.ds-toggle-all')?.click(); true", tab)
         await wait_js(
@@ -24813,17 +24819,24 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
             " && l.scrollHeight > l.clientHeight); })()",
             "opt-list-expanded",
         )
-        scroll_before = await devtools.evaluate(
+        result["beforeOpenSummaryHide"] = await devtools.evaluate(
             """(() => {
               const l = document.querySelector('.ds-opt-list');
+              const d = document.querySelector('.ds-detail-fold');
+              const s = d?.querySelector(':scope > summary');
               l.scrollTop = Math.min(180, l.scrollHeight - l.clientHeight);
-              const s = document.querySelector('.ds-detail-fold > summary');
               s.focus({ preventScroll: true });
               window.__foldSummary = s;
-              return Math.round(l.scrollTop);
+              return {
+                scrollBefore: Math.round(l.scrollTop),
+                detailOpen: Boolean(d?.open),
+                sameSummary: document.activeElement === s,
+                activeTag: document.activeElement?.tagName ?? null,
+              };
             })()""",
             tab,
         )
+        scroll_before = result["beforeOpenSummaryHide"]["scrollBefore"]
         closes_before = await devtools.evaluate("window.__es.closes", tab)
         await devtools.call("Target.activateTarget", {"targetId": away_target})
         await wait_js(tab, f"document.hidden === true && window.__es.closes > {closes_before}", "scroll-hide")
@@ -24834,6 +24847,7 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
             f"""(() => ({{
               scrollBefore: {scroll_before},
               scrollAfter: Math.round(document.querySelector('.ds-opt-list')?.scrollTop ?? -1),
+              detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),
               sameSummary: document.activeElement === window.__foldSummary,
               activeTag: document.activeElement?.tagName ?? null,
             }}))()""",
@@ -24841,7 +24855,20 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
         )
 
         await devtools.evaluate(
-            "(() => { const s = window.__foldSummary; s.click(); s.focus({ preventScroll: true }); return true; })()",
+            "(() => { const d = document.querySelector('.ds-detail-fold'), s = window.__foldSummary;"
+            " if (d?.open) s.click(); s.focus({ preventScroll: true }); return true; })()",
+            tab,
+        )
+        await wait_js(
+            tab,
+            "document.querySelector('.ds-detail-fold')?.open === false"
+            " && document.activeElement === window.__foldSummary",
+            "detail-closed",
+        )
+        result["beforeClosedSummaryHide"] = await devtools.evaluate(
+            "({ detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),"
+            " sameSummary: document.activeElement === window.__foldSummary,"
+            " activeTag: document.activeElement?.tagName ?? null })",
             tab,
         )
         closes_before = await devtools.evaluate("window.__es.closes", tab)
@@ -24903,10 +24930,15 @@ async def test_drive_shell_aborts_obsolete_item_reads_on_hide_and_preserves_read
     assert result["totalReads"] == 9
     assert result["fetchesAfterCycles"]["itemAborts"] >= 8
     assert result["metricsAfterCycles"] == result["metricsInitial"]
+    assert result["beforeOpenSummaryHide"]["detailOpen"] is True
+    assert result["beforeOpenSummaryHide"]["sameSummary"] is True
+    assert result["beforeOpenSummaryHide"]["activeTag"] == "SUMMARY"
     assert result["afterOpenSummaryReturn"]["scrollBefore"] > 0
     assert result["afterOpenSummaryReturn"]["scrollAfter"] == result["afterOpenSummaryReturn"]["scrollBefore"]
+    assert result["afterOpenSummaryReturn"]["detailOpen"] is True
     assert result["afterOpenSummaryReturn"]["sameSummary"] is True
     assert result["afterOpenSummaryReturn"]["activeTag"] == "SUMMARY"
+    assert result["beforeClosedSummaryHide"] == {"detailOpen": False, "sameSummary": True, "activeTag": "SUMMARY"}
     assert result["afterClosedSummaryReturn"] == {"detailOpen": False, "sameSummary": True, "activeTag": "SUMMARY"}
     assert result["afterActReturn"]["fetches"]["actAborts"] == 0
     assert result["afterActReturn"]["fetches"]["actCompleted"] == 1
