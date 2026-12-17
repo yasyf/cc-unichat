@@ -8705,54 +8705,393 @@ async def test_optimistic_undo_with_dropped_response_reconciles_against_confirme
     assert daemon.state[dec_1].open is True and daemon.state[dec_1].answer is None
 
 
-def test_project_slims_only_older_completed_non_held_runs_and_keeps_item_detail() -> None:
+@pytest.mark.anyio
+async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_old_js_stay_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def hang(id: str, effect: Effect, state: State) -> Outcome:
+        await asyncio.Event().wait()
+        raise AssertionError
+
     day1, day2 = 1_700_000_100.0, 1_700_000_100.0 + 86_400.0
-    story = Story()
-    story.at = day1
-    story("owner.said", "web/1", text="Speed up cold load")
-    story("judge.answered", "ask-1", question="route", lane="lane-speed", channel=None)
+    now = [day1]
+    execs = dict.fromkeys(("run.start", "judge", "title", "publish", "react"), hang)
+    daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: now[0])
+    daemon.submit("owner.said", "web/1", {"text": "Speed up cold load"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": "lane-speed", "channel": None})
+    daemon.submit("run.ended", daemon.state["lane-speed"].run, {"outcome": "ok", "result": "Queued."})
 
-    story("task", "ask-1", brief="Old ok brief\nFull brief for detail fetch.", role="builder")
-    old_ok = f"run-{story.state.seq}"
-    story("run.started", old_ok, host="local", attach=("tmux", "a"), stream="/s/ok.jsonl", pid=1)
-    story("run.ended", old_ok, outcome="ok", dollars=1.5, tokens={"opus/input": 100}, result="Old ok result.")
+    old_brief = "Old ok brief\nFull brief for detail fetch."
+    daemon.submit("task", drive, {"brief": old_brief, "role": "builder", "needs": {"node": "work"}})
+    multi_task, old_ok = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
+    daemon.submit("run.started", old_ok, {"host": "local", "stream": "/s/ok.jsonl", "pid": 1})
+    daemon.submit(
+        "run.ended",
+        old_ok,
+        {"outcome": "lost", "dollars": 8.0, "tokens": {"opus/input": 100}, "result": "Old ok result."},
+    )
+    retry_run = next(r.id for r in daemon.state.live(Run) if r.about == multi_task)
+    daemon.submit("say", drive, {"doc": {"blocks": [{"kind": "text", "text": f"See {{{old_ok}|old run}}"}]}})
 
-    story("task", "ask-1", brief="Old failed brief\nFailed detail fetch.", role="builder")
-    old_fail = f"run-{story.state.seq}"
-    story("run.started", old_fail, host="local", attach=("tmux", "b"), stream="/s/fail.jsonl", pid=2)
-    story("run.ended", old_fail, outcome="failed", dollars=0.5, result="failed: boom\ntraceback")
+    now[0] = day2
+    daemon.submit("run.started", retry_run, {"host": "local", "stream": "/s/retry.jsonl", "pid": 2})
+    daemon.submit("run.ended", retry_run, {"outcome": "ok", "dollars": 2.0, "result": "Built index."})
 
-    story.at = day2
-    story("task", "ask-1", brief="Today done brief", role="builder")
-    today_done = f"run-{story.state.seq}"
-    story("run.started", today_done, host="local", stream="/s/today.jsonl", pid=3)
-    story("run.ended", today_done, outcome="ok", dollars=0.25, result="Today result.")
+    today_brief = "Today done brief\nFull today detail."
+    daemon.submit("task", drive, {"brief": today_brief, "role": "builder"})
+    today_task, today_done = f"task-{daemon.state.seq}", f"run-{daemon.state.seq}"
+    daemon.submit("run.started", today_done, {"host": "local", "stream": "/s/today.jsonl", "pid": 3})
+    daemon.submit("run.ended", today_done, {"outcome": "ok", "dollars": 0.25, "result": "Today result."})
 
-    story("task", "ask-1", brief="Live brief", role="builder")
-    live_run = f"run-{story.state.seq}"
-    story("run.started", live_run, host="local", stream="/s/live.jsonl", pid=4)
+    daemon.submit("task", drive, {"brief": "Today failed brief", "role": "builder"})
+    today_fail = f"run-{daemon.state.seq}"
+    daemon.submit("run.started", today_fail, {"host": "local", "stream": "/s/fail.jsonl", "pid": 4})
+    daemon.submit("run.ended", today_fail, {"outcome": "failed", "dollars": 0.50, "result": "failed: boom\ntraceback"})
 
-    story("task", "ask-1", brief="Held brief", role="builder")
-    held_run = f"run-{story.state.seq}"
+    daemon.submit("task", drive, {"brief": "Live brief", "role": "builder"})
+    live_run = f"run-{daemon.state.seq}"
+    daemon.submit("run.started", live_run, {"host": "local", "stream": "/s/live.jsonl", "pid": 5})
+
+    low = {"ceilings": {"0": 100.0, "1": 100.0, "2": 0.10}, "meta": 0.0, "zone": "America/Los_Angeles"}
+    daemon.submit("budget.configured", BUDGET, low)
+    daemon.submit("task", drive, {"brief": "Held brief", "role": "builder"})
+    held_run = f"run-{daemon.state.seq}"
     rec = Record(id="speed/N1", wait=None, kind="note", path="n1.md", title="Cold load", status="open", run=old_ok)
-    story.state = story.state.put(replace(story.state[held_run], held={"run": held_run}, wait=until(BUDGET)), rec)
+    judge = Run(
+        id="run-999999",
+        wait=None,
+        role="judge",
+        about=drive,
+        lane="lane-speed",
+        outcome="ok",
+        dollars=0.10,
+        started=day2,
+        finished=day2,
+    )
+    daemon.state = daemon.state.put(rec, judge)
 
-    view = web.project(story.state, day2)
-    by_id = {r["id"]: r for r in view["runs"]}
-    assert {old_ok, old_fail, today_done, live_run, held_run} <= set(by_id)
+    channel = web.Web(daemon)
+    page_calls, real_page = 0, channel.page
 
-    assert not web.SLIM_RUN_DROPS & set(by_id[old_ok]) and by_id[old_ok]["tokens"] == {"opus/input": 100}
-    assert by_id[old_fail]["result"] == "failed: boom\ntraceback"
-    for rid in (old_ok, old_fail):
-        detail = web.item_row(story.state, rid, day2)
-        assert detail is not None and "result" in detail and "task_brief" in detail and "for_title" in detail
-    assert (by_id[old_ok]["dollars"], by_id[old_ok]["finished"], by_id[old_ok]["status"]) == (1.5, day1, "done")
-    assert [p["title"] for p in by_id[old_ok]["produced"]] == ["Cold load"]
-    assert by_id[old_fail]["status"] == "failed" and by_id[old_fail]["reason"]
+    def counted_page(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal page_calls
+        page_calls += 1
+        return real_page(*args, **kwargs)
 
-    for rid in (today_done, live_run, held_run):
-        assert {"for_title", "summary", "tokens", "host", "has_steps", "task_title"} <= set(by_id[rid])
-    assert by_id[held_run]["status"] == "held" and by_id[held_run]["held"]
+    monkeypatch.setattr(channel, "page", counted_page)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    r_slim, w_slim = await asyncio.open_connection("127.0.0.1", port)
+    r_old, w_old = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        w_slim.write(f"GET /stream?drive={drive}&slim=1 HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        first_slim = await frames(r_slim)
+        assert page_calls == 0
+        assert first_slim["history"] == [] and first_slim["more"] is None and first_slim["since"] == 0
+        slim_ids = {r["id"]: r for r in first_slim["view"]["runs"]}
+        assert {live_run, held_run} <= set(slim_ids)
+        assert (slim_ids[live_run]["status"], slim_ids[held_run]["status"]) == ("working", "held")
+        assert not ({old_ok, retry_run, today_done, today_fail} & set(slim_ids))
+        assert all(r["status"] in ("working", "held") for r in first_slim["view"]["runs"])
+        assert first_slim["view"]["links"][old_ok] == f"#/item/{old_ok}"
+        assert first_slim["view"]["cost"]["dollars"] == pytest.approx(2.85)
+        assert first_slim["view"]["cost"]["by"]["lane"]["lane-speed"] == pytest.approx(2.85)
+        assert first_slim["view"]["cost"]["by"]["ask"][drive] == pytest.approx(2.85)
+        lane_row = next(ln for ln in first_slim["view"]["lanes"] if ln["id"] == "lane-speed")
+        assert lane_row["dollars"] == pytest.approx(2.85)
+        mt = first_slim["view"]["tasks"][multi_task]
+        assert (mt["dollars"], mt["started"], mt["finished"]) == (pytest.approx(10.0), day1, day2)
+        assert mt["record"] and mt["record"]["title"] == "Cold load" and mt["record"]["href"] == "#/item/speed/N1"
+        for rid, res in (
+            (old_ok, "Old ok result."),
+            (today_done, "Today result."),
+            (today_fail, "failed: boom\ntraceback"),
+        ):
+            detail = web.item_row(daemon.state, rid, day2)
+            assert detail is not None and detail["result"] == res and "task_brief" in detail and "for_title" in detail
+        assert [p["title"] for p in web.item_row(daemon.state, old_ok, day2)["produced"]] == ["Cold load"]
+
+        # Unsigned /api/runs is rejected.
+        r_unauth, w_unauth = await asyncio.open_connection("127.0.0.1", port)
+        w_unauth.write(f"GET /api/runs?drive={drive} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        unauth = (await r_unauth.read()).decode()
+        w_unauth.close()
+        assert unauth.startswith("HTTP/1.1 403 ")
+
+        # Old JS client connects without slim=1 and receives initial history + closed runs.
+        w_old.write(f"GET /stream?drive={drive} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        first_old = await frames(r_old)
+        assert page_calls == 1 and len(first_old["history"]) >= 4
+        old_ids = {r["id"] for r in first_old["view"]["runs"]}
+        assert {old_ok, retry_run, today_done, today_fail, live_run, held_run} <= old_ids
+
+        site = (web.SITE / "app.js").read_text()
+
+        def fn(name: str, async_: bool = False) -> str:
+            prefix = f"{'async ' if async_ else ''}function {name}("
+            return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+        hash_fn = site.split("window.addEventListener('hashchange'", 1)[1].split("\ndocument.addEventListener", 1)[0]
+        hist_labels = "const HISTORY_LABELS" + site.split("const HISTORY_LABELS", 1)[1].split("\n\nfunction momentDisplay", 1)[0]
+        agents_block = "const agentRuns" + site.split("const agentRuns", 1)[1].split("\nfunction scopeHTML", 1)[0]
+        harness = [
+            f"const port = {port}, token = {json.dumps(channel.token)}, drive = {json.dumps(drive)};",
+            "let view = null, moments = [], older = null, historyRange = null, onHash = null;",
+            "let lastHash = `#/queue?drive=${drive}`, lastAnswer = null, warmed = true;",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams(`drive=${drive}`) };",
+            "let routeFromCustom = false, pendingCustomHash = null, focusId = null, focusIndex = 0;",
+            "let mapSelected = null, historyLimit = 60, inflight = 0, lastDrawn = null, esMsg = null, esUrl = null;",
+            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
+            "const window = { addEventListener(_k, f) { onHash = f; }, scrollY: 0, scrollTo() {} };",
+            "const CSS = { escape: (s) => String(s) };",
+            "const scrolls = new Map(), lastRunProgress = new Map(), lastTaskProgress = new Map();",
+            "const receipts = new Map(), docs = new Map(), urls = [], patched = {};",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const document = { title: '', querySelectorAll: () => [],",
+            "  documentElement: { classList: { contains: () => false } } };",
+            "const stubEl = { querySelectorAll: () => [], classList: { toggle() {} },",
+            "  hidden: false, open: false, close() {} };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: token }",
+            "  : s === '#cc-page-run' ? { id: 'cc-page-run' }",
+            "  : s === '#cc-page-ask-tasks' ? { id: 'cc-page-ask-tasks' }",
+            "  : s.startsWith('[data-key=') ? null : stubEl);",
+            "const syncCcPage = (el, doc, rows) => { lastDrawn = { el: el?.id, doc, rows }; };",
+            "const renderChrome = () => {}, renderDocs = () => {}, renderMap = () => {}, renderContext = () => {};",
+            "const setConnection = () => {}, notify = () => {}, hideCitation = () => {}, reviewOpenItem = () => {};",
+            "const shouldShowMap = () => false, filteredQueue = () => [], queueHTML = () => '', filters = () => '';",
+            "const scopeAsks = () => [], collectionName = (id) => id, projectFor = () => null;",
+            "const nowHTML = () => '', scopeHTML = () => '';",
+            "const markdown = (t) => esc(t), inline = (t) => esc(t), actionReceipt = () => '';",
+            "const runChip = (r) => `<span class='chip'>${esc(r.id)}</span>`, relatedItems = () => '';",
+            "const thread = () => '', focusCard = () => '', wordsDisclosure = () => '', askLeadPage = () => null;",
+            "const pageLabel = (p) => p.title, postPage = () => '', expandedUpdates = new Set();",
+            "class EventSource { constructor(u) { esUrl = u; } addEventListener(k, f) { if (k === 'message') esMsg = f; } close() {} }",
+            "const rawFetch = globalThis.fetch;",
+            "globalThis.fetch = async (u, o = {}) => {",
+            "  const p = String(u); urls.push(p); inflight += 1;",
+            "  let r; try { r = await rawFetch(`http://127.0.0.1:${port}${p}`, o); }",
+            "  catch (e) { setTimeout(() => { inflight -= 1; }, 0); throw e; }",
+            "  if (!r.ok) { setTimeout(() => { inflight -= 1; }, 0); return r; }",
+            "  const j = r.json.bind(r); let done = false;",
+            "  r.json = async () => { try { return await j(); }",
+            "    finally { if (!done) { done = true; setTimeout(() => { inflight -= 1; }, 0); } } };",
+            "  return r;",
+            "};",
+            "const settle = async () => {",
+            "  for (let i = 0; i < 4; i++) {",
+            "    while (inflight > 0) await new Promise((r) => setTimeout(r, 10));",
+            "    await new Promise((r) => setTimeout(r, 10));",
+            "  }",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction readRoute", 1)[0],
+            hist_labels,
+            *(
+                fn(n)
+                for n in (
+                    "readRoute",
+                    "safeHref",
+                    "link",
+                    "taskCounts",
+                    "countScopeText",
+                    "tasksCountText",
+                    "runRowHTML",
+                    "groupRuns",
+                    "formatWhen",
+                    "formatTimeRange",
+                    "toCcRunRow",
+                    "pageDecisionId",
+                    "historyDays",
+                    "historyShortSpan",
+                    "historyHours",
+                    "historyHref",
+                    "historyRangeLabel",
+                    "momentDisplay",
+                    "foldHistoryMoments",
+                    "prRef",
+                    "momentTitleHTML",
+                    "momentGroupHTML",
+                    "historyHTML",
+                    "subject",
+                    "guessKind",
+                    "itemHTML",
+                    "renderPage",
+                    "headingPageRows",
+                    "renderCcPages",
+                    "render",
+                    "isFinishedTestMoment",
+                    "mergeMoments",
+                )
+            ),
+            agents_block,
+            fn("fetchItem", async_=True),
+            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
+            f"window.addEventListener('hashchange'{hash_fn}",
+        ]
+
+        async def run_bun(body: list[str]) -> dict[str, Any]:
+            proc = await asyncio.create_subprocess_exec(
+                "bun", "-e", "\n".join([*harness, *body]), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            stdout, stderr = await proc.communicate()
+            assert proc.returncode == 0, stderr.decode()
+            return json.loads(stdout.decode())
+
+        got = await run_bun(
+            [
+                f"const first = {json.dumps(first_slim, default=sorted)};",
+                "(async () => {",
+                "  connectStream(drive, '');",
+                "  esMsg({ data: JSON.stringify(first) });",
+                "  await settle();",
+                "  const landingUrls = [...urls];",
+                "  const open = async (href) => { lastDrawn = null; location.hash = href; onHash(); await settle();",
+                "    return { screen: patched['#screen'], drawn: lastDrawn, head: patched['#page-heading'] }; };",
+                f"  const ask = await open(`#/item/{drive}?drive=${{drive}}`);",
+                "  const askUrls = [...urls];",
+                "  const agents = await open(`#/agents?drive=${drive}`);",
+                "  await open(`#/queue?drive=${drive}`);",
+                "  await open(`#/agents?drive=${drive}`);",
+                "  const hist = await open(`#/history?drive=${drive}`);",
+                "  await open(`#/queue?drive=${drive}`);",
+                "  await open(`#/history?drive=${drive}`);",
+                f"  const task = await open(`#/item/{today_task}?drive=${{drive}}`);",
+                f"  const run = await open(`#/item/{old_ok}?drive=${{drive}}`);",
+                "  console.log(JSON.stringify({ esUrl, landingUrls, askUrls, urls, ask, agents, hist, task, run }));",
+                "})().catch((e) => { console.error(e); process.exit(1); });",
+            ]
+        )
+        assert "slim=1" in got["esUrl"]
+        assert got["landingUrls"] == [] and got["askUrls"] == []
+        assert got["urls"].count(f"/api/runs?drive={drive}") == 1
+        assert got["urls"].count(f"/history?drive={drive}") == 1 and page_calls == 2
+        ask_tasks = {t["id"]: t for t in got["ask"]["drawn"]["rows"]["b0"]["tasks"]}
+        assert got["ask"]["drawn"]["el"] == "cc-page-ask-tasks"
+        assert (ask_tasks[multi_task]["dollars"], ask_tasks[multi_task]["started"], ask_tasks[multi_task]["finished"]) == (
+            pytest.approx(10.0),
+            day1,
+            day2,
+        )
+        assert ask_tasks[multi_task]["record"]["title"] == "Cold load"
+        assert ask_tasks[multi_task]["record"]["href"] == "#/item/speed/N1"
+        assert "$2.85 today" in got["agents"]["screen"] and "$2.85" in got["agents"]["screen"]
+        assert "3 finished runs · 1 failed" in got["agents"]["screen"]
+        assert "Today done brief" in got["agents"]["screen"] and "boom" in got["agents"]["screen"]
+        assert f"#/item/{today_done}" in got["hist"]["screen"] and "Today done brief" in got["hist"]["screen"]
+        assert "Old ok brief" in got["hist"]["screen"] and "Today failed brief" in got["hist"]["screen"]
+        assert f"<span class='chip'>{today_done}</span>" in got["task"]["screen"]
+        assert old_brief in got["run"]["screen"]
+        assert got["run"]["drawn"]["rows"]["b0"]["runs"][0]["result"] == "Old ok result."
+
+        # Live close: failing live_run, then completing the last open held_run.
+        pre_close_runs = web.today_runs(daemon.state, day2, drive)
+        daemon.submit("run.ended", live_run, {"outcome": "failed", "dollars": 1.25, "result": "failed: oom\nstack"})
+        channel.flush()
+        delta_slim1, delta_old1 = await frames(r_slim), await frames(r_old)
+        assert delta_slim1["view"]["runs"][live_run] is None
+        assert (delta_old1["view"]["runs"][live_run]["status"], delta_old1["view"]["runs"][live_run]["dollars"]) == (
+            "failed",
+            pytest.approx(1.25),
+        )
+        after_fail = await run_bun(
+            [
+                f"const first = {json.dumps(first_slim, default=sorted)}, pre = {json.dumps(pre_close_runs, default=sorted)};",
+                f"const delta1 = {json.dumps(delta_slim1, default=sorted)};",
+                "(async () => {",
+                "  connectStream(drive, '');",
+                "  esMsg({ data: JSON.stringify(first) });",
+                "  await settle();",
+                "  todayRuns = pre.map((r) => { humanizeRun(r); return r; }); todayRunsLoaded = true; todayRunsStale = false;",
+                "  location.hash = `#/agents?drive=${drive}`; onHash();",
+                "  urls.length = 0;",
+                "  esMsg({ data: JSON.stringify(delta1) });",
+                "  await settle();",
+                "  console.log(JSON.stringify({ screen: patched['#screen'], urls }));",
+                "})().catch((e) => { console.error(e); process.exit(1); });",
+            ]
+        )
+        assert f"/api/runs?drive={drive}" in after_fail["urls"]
+        assert "4 finished runs · 2 failed" in after_fail["screen"]
+        assert "$4.10 today" in after_fail["screen"] and "oom" in after_fail["screen"]
+
+        pre_last_runs = web.today_runs(daemon.state, day2, drive)
+        daemon.submit("budget.configured", BUDGET, {**low, "ceilings": {"0": 100.0, "1": 100.0, "2": 100.0}})
+        daemon.submit("run.ended", held_run, {"outcome": "ok", "dollars": 0.40, "result": "Finished after unhold."})
+        channel.flush()
+        delta_slim2, delta_old2 = await frames(r_slim), await frames(r_old)
+        assert delta_slim2["view"]["runs"][held_run] is None
+        after_all_closed = await run_bun(
+            [
+                f"const first = {json.dumps(first_slim, default=sorted)}, pre = {json.dumps(pre_last_runs, default=sorted)};",
+                f"const d1 = {json.dumps(delta_slim1, default=sorted)}, d2 = {json.dumps(delta_slim2, default=sorted)};",
+                "(async () => {",
+                "  connectStream(drive, '');",
+                "  esMsg({ data: JSON.stringify(first) });",
+                "  esMsg({ data: JSON.stringify(d1) });",
+                "  await settle();",
+                "  todayRuns = pre.map((r) => { humanizeRun(r); return r; }); todayRunsLoaded = true; todayRunsStale = false;",
+                "  location.hash = `#/agents?drive=${drive}`; onHash();",
+                "  urls.length = 0;",
+                "  esMsg({ data: JSON.stringify(d2) });",
+                "  await settle();",
+                "  console.log(JSON.stringify({ screen: patched['#screen'], openCount: view.runs.length, urls }));",
+                "})().catch((e) => { console.error(e); process.exit(1); });",
+            ]
+        )
+        assert after_all_closed["openCount"] == 0 and f"/api/runs?drive={drive}" in after_all_closed["urls"]
+        assert "No agents running." not in after_all_closed["screen"]
+        assert "5 finished runs · 2 failed" in after_all_closed["screen"]
+        assert "$4.50 today" in after_all_closed["screen"]
+
+        # Old JS behavior (reads only view.runs + initial history; ignores task_spent fields) against new daemon frames.
+        old_js = await run_bun(
+            [
+                f"const first = {json.dumps(first_old, default=sorted)};",
+                f"const d1 = {json.dumps(delta_old1, default=sorted)}, d2 = {json.dumps(delta_old2, default=sorted)};",
+                "(async () => {",
+                "  view = applyView(null, first.view);",
+                "  moments = mergeMoments([], humanizeMoments(first.history));",
+                "  const oldAskRow = (tid) => {",
+                "    const t = view.tasks[tid];",
+                "    const rs = (t.runs ?? []).map((id) => view.runs.find((r) => r.id === id)).filter(Boolean);",
+                "    return { dollars: rs.reduce((s, r) => s + (r.dollars ?? 0), 0),",
+                "      started: Math.min(...rs.map((r) => r.started)), finished: Math.max(...rs.map((r) => r.finished)),",
+                "      record: rs.flatMap((r) => r.produced ?? [])[0] };",
+                "  };",
+                f"  const askRow = oldAskRow({json.dumps(multi_task)});",
+                "  route = { page: 'history', id: '', params: new URLSearchParams() };",
+                "  const hist = historyHTML();",
+                "  route = { page: 'agents', id: '', params: new URLSearchParams() };",
+                "  const agentsOpen = agentsHTML();",
+                "  view = applyView(view, d1.view);",
+                "  const agentsFail = agentsHTML();",
+                "  view = applyView(view, d2.view);",
+                "  const agentsAllDone = agentsHTML();",
+                "  console.log(JSON.stringify({ askRow, hist, agentsOpen, agentsFail, agentsAllDone }));",
+                "})().catch((e) => { console.error(e); process.exit(1); });",
+            ]
+        )
+        assert (old_js["askRow"]["dollars"], old_js["askRow"]["started"], old_js["askRow"]["finished"]) == (
+            pytest.approx(10.0),
+            day1,
+            day2,
+        )
+        assert old_js["askRow"]["record"]["title"] == "Cold load"
+        assert "Today done brief" in old_js["hist"] and "Old ok brief" in old_js["hist"]
+        assert "3 finished runs · 1 failed" in old_js["agentsOpen"] and "$2.85 today" in old_js["agentsOpen"]
+        assert "4 finished runs · 2 failed" in old_js["agentsFail"] and "$4.10 today" in old_js["agentsFail"]
+        assert "5 finished runs · 2 failed" in old_js["agentsAllDone"] and "$4.50 today" in old_js["agentsAllDone"]
+        assert "No agents running." not in old_js["agentsAllDone"]
+    finally:
+        w_slim.close()
+        w_old.close()
+        server.close()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
 
 
 @pytest.mark.anyio
