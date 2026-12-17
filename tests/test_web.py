@@ -18295,13 +18295,16 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
     except picture.PictureError as error:
         pytest.skip(str(error))
 
-    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_420.0)
+    now = time.time()
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
     daemon.submit("owner.said", "web/beacon", {"text": "Harbor beacon roster"})
     d1 = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-beacon", "channel": None})
+    daemon.submit("task", d1, {"brief": "Harbor beacon checks", "needs": {"node": "work"}})
     daemon.submit("owner.said", "web/dock", {"text": "North dock schedule"})
     d2 = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d2, {"question": "route", "lane": "lane-dock", "channel": None})
+    daemon.submit("task", d2, {"brief": "North dock checks", "needs": {"node": "work"}})
 
     long_words = " ".join(
         f"Beacon check {i}: verify lamp oil reserve before dusk watch." for i in range(1, 17)
@@ -18530,6 +18533,13 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
           };
         })()"""
 
+        async def open_page(target_url: str) -> None:
+            blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+            await devtools.loaded(blank["loaderId"])
+            loaded = await devtools.call("Page.navigate", {"url": target_url}, session)
+            await devtools.loaded(loaded["loaderId"])
+            await devtools.evaluate("window.__ccuReady()", session)
+
         for idx, (vp_name, width, height, touch, dec_fold, dec_page, dec_orig) in enumerate(vp_cases, start=1):
             acts_start = len(acts)
             metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": touch}
@@ -18539,8 +18549,7 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
             # 1. Deep evidence fold: duplicate keys, reveal, return on Escape, covered key guard,
             #    lead/supporting switching, Escape priority, visible Pick + global u suppression.
             fold_url = f"{base}?shell=drive&clearCache=1#/queue/{quote(dec_fold, safe='')}?drive={d1}"
-            await devtools.loaded((await devtools.call("Page.navigate", {"url": fold_url}, session))["loaderId"])
-            await devtools.evaluate("window.__ccuReady()", session)
+            await open_page(fold_url)
             await tap_finder("document.querySelector('.ds-detail-fold > summary')", f"{vp_name}-fold-open", touch)
             await _cdp_poll(
                 devtools,
@@ -18739,8 +18748,7 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
             # 2. Authored cc-page: deep 50-paragraph activation, dedup/extras, duplicate shadow keys,
             #    shadow modal Escape priority, reordered shadow references, and clear on removal.
             page_url = f"{base}?shell=drive&clearCache=1#/queue/{quote(dec_page, safe='')}?drive={d1}"
-            await devtools.loaded((await devtools.call("Page.navigate", {"url": page_url}, session))["loaderId"])
-            await devtools.evaluate("window.__ccuReady()", session)
+            await open_page(page_url)
             await tap_finder("document.querySelector('.ds-detail-fold > summary')", f"{vp_name}-page-fold", touch)
             await _cdp_poll(
                 devtools,
@@ -18890,8 +18898,7 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 f"{base}?shell=drive&clearCache=1#/queue/{quote(dec_orig, safe='')}"
                 f"?drive={d1}&applet={quote('/test/applet.html', safe='')}"
             )
-            await devtools.loaded((await devtools.call("Page.navigate", {"url": orig_url}, session))["loaderId"])
-            await devtools.evaluate("window.__ccuReady()", session)
+            await open_page(orig_url)
             await tap_finder("document.querySelector('.preview-original > summary')", f"{vp_name}-orig-fold", touch)
             orig_ref = "document.querySelector('.preview-original-body .cite-link[data-cite-id=\"ruling-beacon-a\"]')"
             await tap_finder(orig_ref, f"{vp_name}-orig-ref", touch)
@@ -18943,7 +18950,6 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 "orig_return": orig_return,
                 "all_acts": list(acts[acts_start:]),
             }
-            await devtools.loaded((await devtools.call("Page.navigate", {"url": "about:blank"}, session))["loaderId"])
         return json.dumps(results), b""
 
     monkeypatch.setattr(picture, "drive", drive)

@@ -657,14 +657,6 @@ function isControlExposed(el) {
   return false;
 }
 
-function hasOpenModal(event = null) {
-  if ($('dialog[open]')) return true;
-  for (const page of document.querySelectorAll('cc-page')) {
-    if (page.shadowRoot?.querySelector('dialog[open]')) return true;
-  }
-  return Boolean(event?.composedPath?.().some((n) => n?.matches?.('dialog[open]')));
-}
-
 function revealElement(el, preferCenter = false) {
   if (!(el instanceof Element) || !el.isConnected) return;
   const topSafe = Math.ceil($('#ds-header')?.getBoundingClientRect().bottom ?? 0) + 10;
@@ -2769,7 +2761,11 @@ document.addEventListener('submit', async (event) => {
 
 document.addEventListener('keydown', (event) => {
   const origin = event.composedPath?.()[0] ?? event.target;
-  const modalOpen = hasOpenModal(event);
+  const modalOpen = Boolean(
+    $('dialog[open]')
+    || (typeof document !== 'undefined' && [...document.querySelectorAll('cc-page')].some((p) => p.shadowRoot?.querySelector('dialog[open]')))
+    || event.composedPath?.().some((n) => n?.matches?.('dialog[open]'))
+  );
   if (event.key === 'Escape') {
     if (modalOpen) return;
     if ($('.ds-switcher')?.open) {
@@ -2790,7 +2786,7 @@ document.addEventListener('keydown', (event) => {
       event.preventDefault();
       const id = origin.dataset.optFilter;
       const st = decisionUi.get(id);
-      if (st?.filter) { st.filter = ''; render(); }
+      if (st?.filter) { st.filter = ''; origin.value = ''; render(); }
       else origin.blur();
       return;
     }
@@ -2885,18 +2881,11 @@ document.addEventListener('keydown', (event) => {
     return;
   }
   if (event.key === 'u') {
-    if (hasOpenCitation()) return;
+    if (typeof document !== 'undefined' && hasOpenCitation()) return;
     const ctx = activeDecisionContext();
     const dec = ctx?.item ? decisionOf(ctx.item.id) : null;
-    const withdrawn = Boolean(dec && !dec.open && !dec.answer);
     const preview = ctx?.item ? activeAppletPreview(ctx.item.id, ctx.item) : null;
-    if (ctx?.item && preview?.url && !withdrawn && appletPreview.isPracticeMode(previewStore, ctx.item.id, route)) {
-      const clearBtns = [...document.querySelectorAll('[data-practice-clear]')].filter((el) => el.dataset.practiceClear === ctx.item.id);
-      if (!clearBtns.length || clearBtns.some(isControlExposed)) {
-        appletPreview.handleAppletKeydown(event, { item: ctx.item, preview, store: previewStore, route, withdrawn, onUpdate: () => render(), allowDigitPractice: false });
-      }
-      return;
-    }
+    if (appletPreview.handleAppletKeydown(event, { item: ctx?.item, preview, store: previewStore, route, withdrawn: Boolean(dec && !dec.open && !dec.answer), onUpdate: () => render(), allowDigitPractice: false })) return;
     const undoBtn = ctx?.item
       ? [...document.querySelectorAll('[data-undo]')].find((el) => el.dataset.undo === ctx.item.id && isControlExposed(el))
       : null;
