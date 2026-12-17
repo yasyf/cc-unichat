@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Offline Answer Recovery Decision Fixture</title>
+  <style>
+    body { font: 15px/1.5 -apple-system, BlinkMacSystemFont, sans-serif; max-width: 680px; margin: 24px auto; padding: 0 16px; color: #1a1c19; background: #f7f8f6; }
+    main { background: #fff; border: 1px solid #d8dcd6; border-radius: 10px; padding: 20px; }
+    h1 { font-size: 19px; margin: 0 0 10px; }
+    [data-role="status"] { margin: 0 0 16px; padding: 10px 12px; border-radius: 8px; background: #f1f4ef; font-weight: 500; }
+    [data-role="options"], [data-role="actions"], .replay-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid #b8c0b4; background: #fff; cursor: pointer; }
+    button[data-chosen="true"] { border-color: #266b5c; background: #e8f3f0; font-weight: 600; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .replay { margin-top: 16px; padding: 14px 16px; border: 1px dashed #c2c8bf; border-radius: 10px; font-size: 13px; background: #fcfdfb; }
+    .replay pre { margin: 10px 0 0; overflow-x: auto; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <main id="decision"></main>
+  <section id="replay" class="replay" hidden></section>
+  <script type="module">
+    import {
+      createHttpTransport,
+      createInjectedFixtureTransport,
+      mountDecisionFixture,
+    } from './answer-recovery-browser.mjs';
+
+    const params = new URLSearchParams(location.search);
+    const transportMode = params.get('transport') || 'injected';
+    const scenario = params.get('scenario') || 'drop-before-commit';
+    const driveId = params.get('drive') || 'drive-harbor';
+    const decisionId = params.get('decision') || (scenario === 'save-before-reply' ? 'dec-rollout-save' : 'dec-rollout-drop');
+    const version = Number(params.get('version') ?? (scenario === 'save-before-reply' ? 2 : 3));
+    const epoch = Number(params.get('epoch') ?? (scenario === 'save-before-reply' ? 1 : 2));
+    const position = Number(params.get('pos') ?? (scenario === 'save-before-reply' ? 20 : 10));
+
+    const root = document.getElementById('decision');
+    const replayBox = document.getElementById('replay');
+    const injected = transportMode === 'http'
+      ? null
+      : createInjectedFixtureTransport({ scenario, driveId, decisionId, initialVersion: version, epoch, initialPosition: position });
+    const transport = transportMode === 'http' ? createHttpTransport() : injected;
+
+    let telemetryEl = null;
+    const renderTelemetry = () => {
+      if (!telemetryEl || !injected || !window.__fixture) return;
+      const s = window.__fixture.state();
+      const srv = injected.snapshot();
+      telemetryEl.textContent = JSON.stringify({
+        scenario,
+        phase: s.phase,
+        canPick: s.canPick,
+        canRecheck: s.canRecheck,
+        pendingKey: s.pending?.binding.key ?? null,
+        serverCommits: srv.commits,
+        serverWrites: srv.writes,
+        serverStatuses: srv.statuses,
+      }, null, 2);
+    };
+
+    const handle = mountDecisionFixture({
+      root,
+      driveId,
+      decisionId,
+      current: { inline: { version, open: true } },
+      asOf: { epoch, position },
+      readStatus: transport.readStatus,
+      send: transport.send,
+      onRender: renderTelemetry,
+    });
+
+    window.__fixture = {
+      ...handle,
+      mounted: true,
+      serverState: () => (injected ? injected.snapshot() : null),
+    };
+
+    if (injected) {
+      replayBox.hidden = false;
+      const controls = document.createElement('div');
+      controls.className = 'replay-controls';
+      const addBtn = (label, onClick) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.addEventListener('click', onClick);
+        controls.append(b);
+      };
+      addBtn('Reload Page', () => location.reload());
+      addBtn('Simulate Reconnect (online)', () => {
+        window.dispatchEvent(new Event('online'));
+        handle.waitRestore().finally(renderTelemetry);
+      });
+      addBtn('Push Open Decision', () => {
+        handle.updateCurrent({ inline: { version, open: true } }, { epoch, position: position + 1 });
+        renderTelemetry();
+      });
+      addBtn('Reset Scenario', () => {
+        localStorage.removeItem(handle.storageKey);
+        injected.reset();
+        location.reload();
+      });
+      telemetryEl = document.createElement('pre');
+      replayBox.append(controls, telemetryEl);
+      renderTelemetry();
+      handle.waitRestore().finally(renderTelemetry);
+    }
+  </script>
+</body>
+</html>

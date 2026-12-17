@@ -1,0 +1,282 @@
+import { createAnswerRecovery } from '../../cc_unichat/site/answer-recovery.js';
+
+const PHASE_COPY = {
+  idle: (s) => (s.fence ? 'Previous request did not land (fenced). Choose an option to pick again.' : 'Open · Choose an option.'),
+  sending: () => 'Sending pick…',
+  checking: () => 'Checking original pending key…',
+  pending: () => 'Pending · Original request may still commit. Recheck only.',
+  unknown: () => 'Status unknown · Original request may still commit. Recheck only.',
+  recorded: (s) => `Recorded · ${s.receipt?.answer?.option ?? ''}`,
+  refused: (s) => `Refused · Winner: ${s.winner?.option ?? 'none'}`,
+  closed: (s) => `Closed${s.winner?.option ? ` · ${s.winner.option}` : ''}`,
+};
+
+export function createHttpTransport({
+  writeUrl = '/fixture/write',
+  statusUrl = '/fixture/status',
+  fetchImpl = globalThis.fetch.bind(globalThis),
+} = {}) {
+  async function postJson(url, payload) {
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}`);
+    return res.json();
+  }
+  return {
+    send: (write) => postJson(writeUrl, write),
+    readStatus: (query) => postJson(statusUrl, query),
+  };
+}
+
+export function createInjectedFixtureTransport({
+  scenario = 'drop-before-commit',
+  driveId = 'drive-harbor',
+  decisionId = 'dec-rollout',
+  initialVersion = 3,
+  epoch = 2,
+  initialPosition = 10,
+  storage = globalThis.localStorage,
+} = {}) {
+  const serverKey = `ccu:fixture-server:${encodeURIComponent(scenario)}:${encodeURIComponent(driveId)}:${encodeURIComponent(decisionId)}`;
+  const defaults = () => ({
+    scenario,
+    commits: 0,
+    writes: 0,
+    statuses: 0,
+    recheckStep: 0,
+    committedKey: null,
+    committedOption: null,
+    version: initialVersion,
+    epoch,
+    position: initialPosition,
+  });
+  const load = () => {
+    const raw = storage?.getItem(serverKey);
+    return raw ? { ...defaults(), ...JSON.parse(raw) } : defaults();
+  };
+  const save = (st) => {
+    storage?.setItem(serverKey, JSON.stringify(st));
+    return st;
+  };
+
+  return {
+    snapshot: load,
+    reset: () => {
+      storage?.removeItem(serverKey);
+      return defaults();
+    },
+    async send(write) {
+      const st = load();
+      st.writes += 1;
+      if (scenario === 'drop-before-commit' && st.writes === 1) {
+        save(st);
+        throw new Error('Injected drop before commit');
+      }
+      if (scenario === 'save-before-reply' && st.writes === 1) {
+        st.commits += 1;
+        st.committedKey = write.binding.key;
+        st.committedOption = write.answer.option;
+        st.version += 1;
+        st.position += 1;
+        save(st);
+        throw new Error('Injected drop after save before reply');
+      }
+      if (scenario === 'save-before-reply') {
+        save(st);
+        throw new Error('Unexpected resend after save-before-reply');
+      }
+      st.commits += 1;
+      st.committedKey = write.binding.key;
+      st.committedOption = write.answer.option;
+      st.version += 1;
+      st.position += 1;
+      save(st);
+      return {
+        type: 'key_status',
+        binding: write.binding,
+        as_of: { epoch: st.epoch, position: st.position },
+        status: 'recorded',
+        receipt: { answer: write.answer },
+        current: { inline: { version: st.version, open: false, answer: write.answer } },
+      };
+    },
+    async readStatus(query) {
+      const st = load();
+      st.statuses += 1;
+      st.recheckStep += 1;
+      if (st.recheckStep === 1) {
+        save(st);
+        throw new Error('Injected offline status read on reload');
+      }
+      if (scenario === 'save-before-reply') {
+        st.position += 1;
+        save(st);
+        const answer = { action: 'pick', option: st.committedOption };
+        return {
+          type: 'key_status',
+          binding: query.binding,
+          as_of: { epoch: st.epoch, position: st.position },
+          status: 'recorded',
+          receipt: { answer },
+          current: { inline: { version: st.version, open: false, answer } },
+        };
+      }
+      st.position += 1;
+      if (st.recheckStep === 2) {
+        save(st);
+        return {
+          type: 'key_status',
+          binding: query.binding,
+          as_of: { epoch: st.epoch, position: st.position },
+          status: 'pending',
+          current: { inline: { version: st.version, open: true } },
+        };
+      }
+      if (st.recheckStep === 3) {
+        save(st);
+        return {
+          type: 'key_status',
+          binding: query.binding,
+          as_of: { epoch: st.epoch, position: st.position },
+          status: 'absent',
+          current: { inline: { version: st.version, open: true } },
+        };
+      }
+      st.version += 1;
+      save(st);
+      return {
+        type: 'key_status',
+        binding: query.binding,
+        as_of: { epoch: st.epoch, position: st.position },
+        status: 'absent',
+        fence: { kind: 'log-cutoff', at: st.position },
+        current: { inline: { version: st.version, open: true } },
+      };
+    },
+  };
+}
+
+export function mountDecisionFixture({
+  root,
+  driveId = 'drive-harbor',
+  decisionId = 'dec-rollout',
+  title = 'Choose the maintenance window for Harbor rollout',
+  options = ['Keep current window', 'Move to weekend', 'Defer to Tuesday'],
+  current = { inline: { version: 3, open: true } },
+  asOf = { epoch: 2, position: 10 },
+  storage = globalThis.localStorage,
+  readStatus,
+  send,
+  makeKey,
+  autoRestore = true,
+  onRender = null,
+  win = globalThis.window,
+}) {
+  const doc = root.ownerDocument;
+  root.replaceChildren();
+
+  const heading = doc.createElement('h1');
+  heading.textContent = title;
+  const statusEl = doc.createElement('p');
+  statusEl.dataset.role = 'status';
+  statusEl.setAttribute('role', 'status');
+
+  const optionsWrap = doc.createElement('div');
+  optionsWrap.dataset.role = 'options';
+  const pickButtons = new Map();
+
+  const actionsWrap = doc.createElement('div');
+  actionsWrap.dataset.role = 'actions';
+  const recheckBtn = doc.createElement('button');
+  recheckBtn.type = 'button';
+  recheckBtn.dataset.action = 'recheck';
+  recheckBtn.textContent = 'Recheck';
+  actionsWrap.append(recheckBtn);
+
+  let lastAction = Promise.resolve();
+  let lastRestore = Promise.resolve();
+  let ctrl = null;
+
+  for (const option of options) {
+    const btn = doc.createElement('button');
+    btn.type = 'button';
+    btn.dataset.pickOption = option;
+    btn.textContent = option;
+    btn.disabled = true;
+    btn.addEventListener('click', () => {
+      if (ctrl) lastAction = Promise.resolve(ctrl.pick(option));
+    });
+    pickButtons.set(option, btn);
+    optionsWrap.append(btn);
+  }
+
+  recheckBtn.addEventListener('click', () => {
+    if (ctrl) lastAction = Promise.resolve(ctrl.recheck());
+  });
+
+  root.append(heading, statusEl, optionsWrap, actionsWrap);
+
+  function render(s) {
+    root.dataset.phase = s.phase;
+    root.dataset.canPick = String(s.canPick);
+    root.dataset.canRecheck = String(s.canRecheck);
+    root.dataset.pendingKey = s.pending?.binding.key ?? '';
+    statusEl.textContent = (PHASE_COPY[s.phase] ?? PHASE_COPY.unknown)(s);
+    for (const [option, btn] of pickButtons) {
+      btn.disabled = !s.canPick;
+      const chosen = (s.phase === 'recorded' && s.receipt?.answer?.option === option)
+        || ((s.phase === 'closed' || s.phase === 'refused') && s.winner?.option === option);
+      btn.dataset.chosen = String(chosen);
+    }
+    recheckBtn.hidden = !s.canRecheck;
+    recheckBtn.disabled = !s.canRecheck;
+    onRender?.(s);
+  }
+
+  ctrl = createAnswerRecovery({
+    driveId,
+    decisionId,
+    current,
+    asOf,
+    storage,
+    readStatus,
+    send,
+    ...(makeKey ? { makeKey } : {}),
+    onChange: render,
+  });
+
+  render(ctrl.state());
+  const initialSnapshot = {
+    phase: root.dataset.phase,
+    canPick: root.dataset.canPick === 'true',
+    canRecheck: root.dataset.canRecheck === 'true',
+    pendingKey: root.dataset.pendingKey || null,
+    pickDisabled: [...pickButtons.values()].map((b) => b.disabled),
+    recheckHidden: recheckBtn.hidden,
+  };
+
+  const onReconnect = () => {
+    if (ctrl.state().pending !== null) lastRestore = Promise.resolve(ctrl.restore());
+    return lastRestore;
+  };
+  win?.addEventListener?.('online', onReconnect);
+
+  if (autoRestore && ctrl.state().pending !== null) {
+    lastRestore = Promise.resolve(ctrl.restore());
+  }
+
+  return {
+    ctrl,
+    storageKey: ctrl.storageKey,
+    initialSnapshot,
+    state: () => ctrl.state(),
+    updateCurrent: (next, nextAsOf = null) => ctrl.updateCurrent(next, nextAsOf),
+    reconnect: onReconnect,
+    waitAction: () => lastAction,
+    waitRestore: () => lastRestore,
+    destroy: () => win?.removeEventListener?.('online', onReconnect),
+  };
+}
