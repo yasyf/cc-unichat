@@ -9256,7 +9256,7 @@ async def test_slim_stream_renders_ask_totals_open_pr_failed_review_and_late_usa
     daemon.submit(
         "run.ended",
         review_run,
-        {"outcome": "failed", "dollars": 0.75, "model": "claude-sonnet-4-6", "result": "failed: check red\ndetails"},
+        {"outcome": "failed", "dollars": 0.75, "model": "claude-sonnet-4-6", "result": "failed: lint error in app.js\ndetails"},
     )
     rec = Record(id="speed/N1", wait=None, kind="note", path="n1.md", title="Cold load", status="open", run=old_ok)
     daemon.state = daemon.state.put(rec)
@@ -9348,7 +9348,7 @@ async def test_slim_stream_renders_ask_totals_open_pr_failed_review_and_late_usa
     assert f'data-key="chip-{review_run}"' in got["reviewHtml"]
     assert f'data-key="chip-{today_done}"' not in got["reviewHtml"]
     assert f'data-key="chip-{today_fail}"' not in got["reviewHtml"]
-    assert "check red" in got["reviewText"] and "$0.75" in got["reviewText"]
+    assert "Lint error in app.js" in got["reviewText"] and "$0.75" in got["reviewText"]
     assert "box-rv1" in got["reviewText"] and "claude-sonnet-4-6" in got["reviewText"]
     assert "$3.50 today" in got["agentsBefore"] and "$0.25" in got["todayRowBefore"]
     assert "$0.25" in got["runBefore"] and "Today result." in got["runBefore"]
