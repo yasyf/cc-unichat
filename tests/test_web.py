@@ -7601,6 +7601,8 @@ async def link_probe(
         picture.chrome()
     except picture.PictureError as error:
         pytest.skip(str(error))
+    if closes:
+        monkeypatch.setattr(web, "COALESCE", 0.01)
 
     (daemon := Daemon(Log(tmp_path / "log.db"), {})).finish(story.state)
 
