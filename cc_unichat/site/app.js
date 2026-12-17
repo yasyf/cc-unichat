@@ -430,6 +430,7 @@ function applyView(current, patch) {
           seen.add(r.id);
           const u = patch.runs[r.id];
           if (u !== null) { humanizeRun(u); merged.push(u); }
+          else if (fetchedOf(r.id, 'run')) fetchedItems.delete(r.id);
         } else {
           merged.push(r);
         }
@@ -2215,7 +2216,23 @@ function groupRuns(list) {
   return [...groups.values()];
 }
 
-const agentRuns = () => view.runs.filter((r) => r.live || r.status === 'held' || (r.finished != null && dayOf(r.finished) === view.cost.day));
+const agentRuns = () => {
+  const out = [];
+  const seen = new Set();
+  for (const r of view.runs) {
+    if (r.live || r.status === 'held' || (r.finished != null && dayOf(r.finished) === view.cost.day)) {
+      seen.add(r.id);
+      out.push(r);
+    }
+  }
+  for (const r of typeof todayRuns !== 'undefined' ? todayRuns : []) {
+    if (!seen.has(r.id) && r.finished != null && dayOf(r.finished) === view.cost.day) {
+      seen.add(r.id);
+      out.push(r);
+    }
+  }
+  return out;
+};
 
 function agentsHTML() {
   const runs = agentRuns();
@@ -2225,7 +2242,7 @@ function agentsHTML() {
     if (!byLane.has(laneId)) byLane.set(laneId, []);
     byLane.get(laneId).push(r);
   }
-  if (!byLane.size) return '<div class="empty-state"><h2>No agents running.</h2><p>Workstreams and active runs will appear here.</p></div>';
+  if (!byLane.size) return typeof todayRunsLoading !== 'undefined' && todayRunsLoading ? '<div class="empty-state"><h2>Loading…</h2></div>' : '<div class="empty-state"><h2>No agents running.</h2><p>Workstreams and active runs will appear here.</p></div>';
   const latestStart = (runs) => Math.max(0, ...runs.map((r) => r.started ?? 0));
   const laneCards = [...byLane.entries()].sort(([la, a], [lb, b]) => {
     const liveDiff = b.filter((r) => r.live).length - a.filter((r) => r.live).length;
@@ -3325,15 +3342,15 @@ function renderCcPages() {
       const runs = (t.runs ?? []).map((rid) => runOf(rid)).filter(Boolean);
       const starts = runs.map((r) => r.started).filter((x) => x != null);
       const ends = runs.map((r) => r.finished).filter((x) => x != null);
-      const record = runs.flatMap((r) => r.produced ?? [])[0];
+      const record = t.record ?? runs.flatMap((r) => r.produced ?? [])[0];
       return {
         id: t.id,
         title: headingCase(t.title),
         role: runs[0]?.label || roleLabel(runs[0]?.role || t.role || 'builder'),
         state: t.status ?? (t.open ? 'working' : 'done'),
-        started: starts.length ? Math.min(...starts) : undefined,
-        finished: !t.open && ends.length ? Math.max(...ends) : undefined,
-        dollars: runs.reduce((sum, r) => sum + (r.dollars ?? 0), 0),
+        started: t.started ?? (starts.length ? Math.min(...starts) : undefined),
+        finished: !t.open ? (t.finished ?? (ends.length ? Math.max(...ends) : undefined)) : undefined,
+        dollars: t.dollars ?? runs.reduce((sum, r) => sum + (r.dollars ?? 0), 0),
         record,
         progress: t.progress,
         reason: t.reason,
@@ -3635,6 +3652,7 @@ window.addEventListener('hashchange', () => {
   }
   if (!view) return switching && renderLoading(streamDrive);
   if (route.page === 'history' && !historyLoaded && !historyLoading) loadHistory();
+  if (route.page === 'agents' && (!todayRunsLoaded || todayRunsStale)) loadAgentRuns();
   refreshOpenPage();
   render();
   window.scrollTo(0, scrolls.get(lastHash) ?? 0);
@@ -3864,9 +3882,41 @@ let stream = null;
 let streamDrive = null;
 let historyLoaded = false;
 let historyLoading = false;
+let todayRuns = [];
+let todayRunsLoaded = false;
+let todayRunsLoading = false;
+let todayRunsStale = false;
 let knownDrives = [];
 let knownNav = [];
 let switching = false;
+
+async function loadAgentRuns() {
+  const current = stream;
+  if (todayRunsLoading) {
+    todayRunsStale = true;
+    return;
+  }
+  todayRunsLoading = true;
+  todayRunsStale = false;
+  const qs = new URLSearchParams({ drive: streamDrive });
+  try {
+    const res = await fetch(`/api/runs?${qs}`, {
+      headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content },
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (stream !== current || !view) return;
+    todayRuns = (data.runs ?? []).map((r) => { humanizeRun(r); return r; });
+    todayRunsLoaded = true;
+  } catch {
+    return;
+  } finally {
+    if (stream === current) todayRunsLoading = false;
+  }
+  if (stream !== current || !view) return;
+  if (todayRunsStale && route.page === 'agents') return loadAgentRuns();
+  if (route.page === 'agents') renderPage();
+}
 
 async function loadHistory(before = null) {
   const current = stream;
@@ -3909,7 +3959,7 @@ const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes
 function inView(page, id) {
   if (page === 'queue') return view.queue.some((q) => q.id === id) || answeredSlots.get(id)?.drive === view.drive;
   if (page === 'page') return Boolean(view.pages?.[id] || view.listed?.some((p) => p.id === id));
-  if (page === 'item') return Boolean(view.asks[id] || view.tasks[id] || view.changes[id] || view.decisions[id] || view.pages[id] || view.citations?.[id] || view.runs.some((r) => r.id === id) || Object.values(view.tasks).some((t) => t.runs?.includes(id)));
+  if (page === 'item') return Boolean(view.asks[id] || view.tasks[id] || view.changes[id] || view.decisions[id] || view.pages[id] || view.citations?.[id] || view.runs.some((r) => r.id === id) || todayRuns.some((r) => r.id === id) || Object.values(view.tasks).some((t) => t.runs?.includes(id)));
   return true;
 }
 
@@ -3972,6 +4022,10 @@ function connectStream(drive, about = routeAbout()) {
   streamDrive = drive;
   historyLoaded = false;
   historyLoading = false;
+  todayRuns = [];
+  todayRunsLoaded = false;
+  todayRunsLoading = false;
+  todayRunsStale = false;
   if (prev || hadView) {
     view = null;
     scheduleUndoExpiry();
@@ -3979,7 +4033,7 @@ function connectStream(drive, about = routeAbout()) {
     switching = true;
     renderLoading(drive);
   }
-  const qs = new URLSearchParams();
+  const qs = new URLSearchParams({ slim: '1' });
   if (drive !== null) qs.set('drive', drive);
   if (about) qs.set('about', about);
   const source = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
@@ -4042,7 +4096,13 @@ function connectStream(drive, about = routeAbout()) {
       const d = s.drive === view.drive ? view.decisions[id] : null;
       if (d && !d.open) fetchedItems.set(id, { ...d, kind: 'decision' });
     }
+    const runClosed = Boolean(
+      message.moments?.some((m) => m.kind === 'run.ended')
+      || (message.view?.runs && !Array.isArray(message.view.runs) && Object.values(message.view.runs).includes(null))
+    );
+    if (('history' in message && todayRunsLoaded) || runClosed) todayRunsStale = true;
     if (route.page === 'history' && !historyLoaded && !historyLoading) loadHistory();
+    if (route.page === 'agents' && (!todayRunsLoaded || todayRunsStale)) loadAgentRuns();
     refreshOpenPage();
     render();
     if (!warmed) {
@@ -4068,7 +4128,7 @@ window.__ccuReady = async (keep = false) => {
   };
   const settled = () => {
     const s = document.getElementById('screen');
-    if (!view || !s || historyLoading || [...fetchedItems.values()].includes(null) || document.fonts.status !== 'loaded') return false;
+    if (!view || !s || historyLoading || todayRunsLoading || [...fetchedItems.values()].includes(null) || document.fonts.status !== 'loaded') return false;
     return [...document.querySelectorAll('cc-page')].every((p) => {
       const cs = p.dataset.ccState;
       if (cs === 'drawing') return false;
