@@ -12656,6 +12656,198 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
 
 
 @pytest.mark.anyio
+async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_classic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_280.0)
+    daemon.submit("owner.said", "web/cedar", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    task_a = next(t.id for t in daemon.state.of(Task) if t.ask == d_a)
+    run_a = next(r.id for r in daemon.state.of(Run) if r.about == task_a)
+
+    pr_open, pr_merged, pr_approved = "acme/cedar#11", "acme/cedar#12", "acme/cedar#13"
+    h3 = "3" * 40
+    daemon.submit("change.reported", pr_open, {"run": run_a, "head": H1})
+    daemon.submit(
+        "change.read",
+        pr_open,
+        {"asked": H1, "head": H1, **READ, "title": "feat: add cedar index", "branch": "cedar-index"},
+    )
+    daemon.submit("change.reported", pr_merged, {"run": run_a, "head": H2})
+    daemon.submit(
+        "change.read",
+        pr_merged,
+        {"asked": H2, "head": H2, **READ, "title": "fix: prune cedar cache", "state": "merged", "branch": "cedar-prune"},
+    )
+    daemon.submit("change.reported", pr_approved, {"run": run_a, "head": h3})
+    daemon.submit(
+        "change.read",
+        pr_approved,
+        {"asked": h3, "head": h3, **READ, "title": "feat: rotate cedar keys", "branch": "cedar-keys"},
+    )
+    daemon.submit("change.graded", pr_approved, {"head": h3, "read": h3, "kind": None, "verdict": "green"})
+    app_id = daemon.state[pr_approved].approval
+    assert daemon.state[pr_open].approval is None and daemon.state[pr_merged].status == "merged"
+    assert app_id is not None and daemon.state[app_id].open
+
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Keep weekly archive?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": (
+                        f"PRs: {{{pr_open}|Open PR 11}} · {{{pr_merged}|Merged PR 12}} · "
+                        f"{{{pr_approved}|Approved PR 13}}"
+                    ),
+                }
+            ],
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_served, orig_act = web.served, channel.act
+    act_posts: list[str] = []
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        return (200, picture.response(200, probe_html, "text/html")) if path == "/probe.html" else orig_served(path, token, accept)
+
+    async def wrapped_act(body: dict[str, str], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append(body["action"])
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, decA = {json.dumps(dec_a)}, appId = {json.dumps(app_id)}, h3 = {json.dumps(h3)};
+      const prOpen = {json.dumps(pr_open)}, prMerged = {json.dumps(pr_merged)}, prApproved = {json.dumps(pr_approved)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const findCcLink = (route) => doc()?.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="${{route}}"]`);
+      const waitClassicPr = async (prId, title, label) => {{
+        await waitFor(() => {{
+          const p = doc()?.querySelector(`article.item-page.pr-item-page[data-key="item-${{prId}}"] cc-page.pr-card-page`);
+          return win().location.search === '' && Boolean(p?.shadowRoot?.textContent?.includes(title));
+        }}, label);
+        const p = doc().querySelector(`article.item-page.pr-item-page[data-key="item-${{prId}}"] cc-page.pr-card-page`);
+        const root = p.shadowRoot;
+        return {{
+          search: win().location.search,
+          hashPath: decodeURIComponent(win().location.hash.split('?')[0]),
+          hasTitle: (root?.textContent ?? '').includes(title),
+          blockOptions: p?.doc?.blocks?.[0]?.options ?? null,
+          hasPick: Boolean(doc().querySelector('.ds-pick-btn, [data-answer]')),
+          pickButtons: [...(root?.querySelectorAll('button') ?? [])].map((b) => b.textContent.trim()).filter((t) => /^(?:Merge|Hold)$/i.test(t)),
+        }};
+      }};
+      const openDecisionLinks = async (tag) => {{
+        frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+        await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), `init-${{tag}}`);
+        doc().querySelector('.ds-detail-fold > summary').click();
+        await waitFor(() => (
+          Boolean(findCcLink(`#/item/${{encodeURIComponent(prOpen)}}`))
+          && Boolean(findCcLink(`#/item/${{encodeURIComponent(prMerged)}}`))
+          && Boolean(findCcLink(`#/item/${{encodeURIComponent(prApproved)}}`))
+        ), `links-${{tag}}`);
+      }};
+
+      await openDecisionLinks('open-pr');
+      findCcLink(`#/item/${{encodeURIComponent(prOpen)}}`).click();
+      const openClick = await waitClassicPr(prOpen, 'Add cedar index', 'open-pr-classic');
+      win().history.back();
+      await waitFor(() => win().location.search.includes('shell=drive') && (doc().querySelector('.ds-question')?.textContent ?? '').includes('Keep weekly archive?'), 'back-from-open');
+      const afterBack = {{ shell: doc()?.documentElement?.dataset?.shell ?? null }};
+
+      await openDecisionLinks('merged-pr');
+      findCcLink(`#/item/${{encodeURIComponent(prMerged)}}`).click();
+      const mergedClick = await waitClassicPr(prMerged, 'Prune cedar cache', 'merged-pr-classic');
+
+      frame.src = `/?shell=drive&clearCache=1#/item/${{encodeURIComponent(prOpen)}}?drive=${{dA}}`;
+      const openDirect = await waitClassicPr(prOpen, 'Add cedar index', 'open-pr-direct');
+
+      frame.src = `/?shell=drive&clearCache=1#/item/${{encodeURIComponent(prMerged)}}?drive=${{dA}}`;
+      const mergedDirect = await waitClassicPr(prMerged, 'Prune cedar cache', 'merged-pr-direct');
+
+      await openDecisionLinks('approved-pr');
+      findCcLink(`#/item/${{encodeURIComponent(prApproved)}}`).click();
+      await waitFor(() => win().location.search.includes('shell=drive') && Boolean(doc()?.querySelector(`[data-answer="${{appId}}"][data-value="Merge"][data-head="${{h3}}"]`)), 'approved-click');
+      const approvedClick = {{
+        search: win().location.search,
+        question: doc().querySelector('.ds-question')?.textContent?.trim() ?? '',
+        answer: doc().querySelector('[data-answer]')?.dataset?.answer ?? null,
+        head: doc().querySelector('[data-answer]')?.dataset?.head ?? null,
+      }};
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        openClick, afterBack, mergedClick, openDirect, mergedDirect, approvedClick,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "pr-item-handoff", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    for key, pr_id in (("openClick", pr_open), ("openDirect", pr_open), ("mergedClick", pr_merged), ("mergedDirect", pr_merged)):
+        assert got[key] == {
+            "search": "",
+            "hashPath": f"#/item/{pr_id}",
+            "hasTitle": True,
+            "blockOptions": None,
+            "hasPick": False,
+            "pickButtons": [],
+        }
+    assert got["afterBack"] == {"shell": "drive"}
+    assert "shell=drive" in got["approvedClick"]["search"]
+    assert got["approvedClick"]["question"] == "Rotate cedar keys"
+    assert got["approvedClick"]["answer"] == app_id and got["approvedClick"]["head"] == h3
+    assert act_posts == []
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("n", [1, 1000])
 async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction(n: int, tmp_path: Path) -> None:
     retry_brief, secret, tok = "Rebuild parser index", "ghp_1234567890abcdef", {"opus/input": 100}
