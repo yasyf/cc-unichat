@@ -634,6 +634,10 @@
     }
   },
   "Hold": {
+    "check": {
+      "default": true,
+      "type": "float | None"
+    },
     "id": {
       "default": false,
       "type": "str"

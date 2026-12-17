@@ -8356,3 +8356,209 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         if daemon.timer is not None:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+async def test_boat_start_window_hold_wakes_early_on_verified_usable_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1797462000.0]
+    frees = [
+        (1797465600.0, "2026-12-17T00:00:00Z"),
+        (1797469200.0, "2026-12-17T01:00:00Z"),
+        (1797472800.0, "2026-12-17T02:00:00Z"),
+    ]
+    quota_err = (
+        "cc-remote: boat api HTTP 429 (start_window_exhausted): day start window exhausted "
+        "(limit 924, cause plan, freesAt {frees}); the provider returned no machine ID for ccu-1"
+    )
+    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "REPOS", {})
+    monkeypatch.setattr(run, "HOLD_CHECK_TIMEOUT", 0.02)
+    monkeypatch.setattr(run, "detach", lambda *_, **__: 42)
+    monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
+    monkeypatch.setattr(run, "refresh_remote_config", lambda *_, **__: asyncio.sleep(0))
+    monkeypatch.setattr(run, "identities", lambda: ("true", {}))
+
+    for bad in (
+        "{}",
+        json.dumps({"ok": True, "canStart": True}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": None}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": "0"}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": False}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": -0.05}),
+        json.dumps({"ok": True, "canStart": False, "nextStartDollars": 0}),
+        json.dumps({"ok": False, "canStart": True, "nextStartDollars": 0}),
+        json.dumps({"ok": True, "canStart": False, "nextStartDollars": 0.05}),
+        {"ok": True, "canStart": True, "nextStartDollars": float("nan")},
+        {"ok": True, "canStart": True, "nextStartDollars": float("inf")},
+    ):
+        assert not run.usable_capacity(bad), bad
+    for good in (
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0}),
+        json.dumps({"canStart": True, "nextStartDollars": 0.0}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0.05}),
+        {"ok": True, "canStart": True, "nextStartDollars": 0.05},
+    ):
+        assert run.usable_capacity(good), good
+
+    claims, checks = [], []
+    claim_blocked, claim_iso = [True], [frees[0][1]]
+    replies: list[Any] = [
+        (0, json.dumps({"ok": True, "canStart": True, "nextStartDollars": None})),
+        (0, json.dumps({"ok": True, "canStart": False, "nextStartDollars": 0.05})),
+        (1, "boat: unavailable"),
+        "timeout",
+        (0, json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0.05})),
+        (0, json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0})),
+        (0, json.dumps({"ok": True, "canStart": False, "nextStartDollars": 0})),
+    ]
+
+    async def fake_spawned(*argv: str, **_: Any) -> tuple[int, str]:
+        if argv[:3] == ("cc-remote", "pool", "claim"):
+            claims.append(argv[3])
+            if claim_blocked[0]:
+                return 1, quota_err.format(frees=claim_iso[0])
+            return 0, json.dumps({"workspace": f"ws-{len(claims)}", "machine": f"bx_{len(claims)}"})
+        if argv == ("boat", "limits", "--json", "--no-update"):
+            checks.append(now[0])
+            reply = replies.pop(0)
+            if reply == "timeout":
+                await asyncio.get_running_loop().create_future()
+            return reply
+        return 0, ""
+
+    monkeypatch.setattr(run, "spawned", fake_spawned)
+
+    async def start_exec(effect_id: str, effect: Effect, state: State) -> Outcome:
+        task = state.subjects.get(effect.data["about"])
+        if isinstance(task, Task) and hosts.boxed(task):
+            return await run.start(effect_id, effect, state)
+        started = {"stream": str(tmp_path / f"{effect_id}.jsonl"), "pid": None, "host": "local"}
+        return "run.started", effect.data["run"], started
+
+    async def noop(*_: Any) -> Outcome:
+        return None
+
+    async def settle_running(d: Daemon) -> None:
+        while d.running:
+            await asyncio.gather(*list(d.running))
+
+    async def drain_owner(d: Daemon) -> None:
+        while owner_run := d.state["lane-a"].run:
+            d.submit("run.ended", owner_run, {"outcome": "ok", "result": "noted"})
+            await settle_running(d)
+
+    def add_box_job(d: Daemon, ask_id: str, label: str) -> str:
+        task = {"role": "job", "brief": label, "needs": {"command": f"echo {label}"}}
+        d.answer({"kind": "task", "subject": ask_id, "data": task})
+        return f"task-{d.state.seq}"
+
+    execs = {
+        "run.start": start_exec,
+        "run.follow": noop,
+        "host.release": noop,
+        "hold.check": run.hold_check,
+        "judge": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: now[0])
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        ask = daemon.answer({"kind": "lane.asked", "subject": "lane-a", "data": {"text": "Check demand wake"}})
+        await settle_running(daemon)
+        await drain_owner(daemon)
+
+        # No boat limits checks while unheld.
+        now[0] += 120.0
+        daemon.drain()
+        await settle_running(daemon)
+        assert checks == []
+
+        # First box job hits 429 and sets hold-box; a second box job joins the hold without extra claim attempts.
+        j1 = add_box_job(daemon, ask["id"], "box1")
+        await settle_running(daemon)
+        j2 = add_box_job(daemon, ask["id"], "box2")
+        await settle_running(daemon)
+        hold = daemon.state[hosts.HOLD_BOX]
+        assert isinstance(hold, Hold) and hold.open and hold.wait.deadline == frees[0][0] and len(claims) == 1
+        assert daemon.state[j1].wait == until(hosts.HOLD_BOX) and daemon.state[j2].wait == until(hosts.HOLD_BOX)
+        now[0] += 30.0
+        daemon.drain()
+        await settle_running(daemon)
+        assert checks == []
+
+        # Null nextStartDollars, refused canStart, CLI error, and timeout all keep the hold at <= 1 check/min.
+        for expected in range(1, 5):
+            now[0] += 30.0
+            daemon.drain()
+            await settle_running(daemon)
+            assert len(checks) == expected and daemon.state[hosts.HOLD_BOX].open and len(claims) == 1
+            assert not daemon.state.defects
+            now[0] += 30.0
+            daemon.drain()
+            await settle_running(daemon)
+            assert len(checks) == expected
+        assert all(b - a >= 60.0 for a, b in zip(checks, checks[1:]))
+
+        # Verified paid capacity wakes waiting jobs early before freesAt without requiring whole-group included room.
+        claim_blocked[0] = False
+        now[0] += 30.0
+        assert now[0] < frees[0][0]
+        daemon.drain()
+        await settle_running(daemon)
+        assert len(checks) == 5 and not daemon.state[hosts.HOLD_BOX].open and len(claims) == 3
+        for tid in (j1, j2):
+            daemon.submit("run.ended", live_run(daemon.state, tid), {"outcome": "ok", "result": f"{tid} ok"})
+        await settle_running(daemon)
+        await drain_owner(daemon)
+
+        # Once released, no further status reads occur.
+        now[0] += 180.0
+        daemon.drain()
+        await settle_running(daemon)
+        assert len(checks) == 5
+
+        # Included capacity (nextStartDollars=0) also wakes early before freesAt.
+        claim_blocked[0], claim_iso[0] = True, frees[1][1]
+        j3 = add_box_job(daemon, ask["id"], "box3")
+        await settle_running(daemon)
+        assert daemon.state[hosts.HOLD_BOX].open and daemon.state[hosts.HOLD_BOX].wait.deadline == frees[1][0]
+        claim_blocked[0] = False
+        now[0] += 60.0
+        assert now[0] < frees[1][0]
+        daemon.drain()
+        await settle_running(daemon)
+        assert len(checks) == 6 and not daemon.state[hosts.HOLD_BOX].open and len(claims) == 5
+        daemon.submit("run.ended", live_run(daemon.state, j3), {"outcome": "ok", "result": "j3 ok"})
+        await settle_running(daemon)
+        await drain_owner(daemon)
+
+        # Timed deadline fallback still releases at freesAt when boat limits keeps refusing.
+        claim_blocked[0], claim_iso[0] = True, frees[2][1]
+        j4 = add_box_job(daemon, ask["id"], "box4")
+        await settle_running(daemon)
+        assert daemon.state[hosts.HOLD_BOX].open and daemon.state[hosts.HOLD_BOX].wait.deadline == frees[2][0]
+        now[0] += 60.0
+        daemon.drain()
+        await settle_running(daemon)
+        assert len(checks) == 7 and daemon.state[hosts.HOLD_BOX].open
+        claim_blocked[0] = False
+        now[0] = frees[2][0]
+        daemon.drain()
+        await settle_running(daemon)
+        assert not daemon.state[hosts.HOLD_BOX].open and len(claims) == 7 and len(checks) == 7
+        daemon.submit("run.ended", live_run(daemon.state, j4), {"outcome": "ok", "result": "j4 ok"})
+        await settle_running(daemon)
+        await drain_owner(daemon)
+        assert all(not daemon.state[tid].open and daemon.state[tid].outcome == "ok" for tid in (j1, j2, j3, j4))
+        assert not daemon.state.defects and not dangling(daemon.state) and not stalled(daemon.state)
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*daemon.running, return_exceptions=True)
+        if daemon.timer is not None:
+            daemon.timer.cancel()
+        daemon.log.db.close()
