@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .hosts import PROFILES, parse_json
+from .hosts import PROFILES, parse_json, price
 
 PACKAGE, PRICES = Path(__file__).parent, PROFILES["prices"]
 OAIAPI = (
@@ -101,9 +101,13 @@ def dollars(
     output: int,
     prices: Mapping[str, Mapping[str, float]] = PRICES,
 ) -> float:
-    r = prices[model]
-    keys = ("input_tokens", "cache_read_input_tokens", "cache_write_input_tokens", "output_tokens")
-    return sum(n * r[k] for n, k in zip((uncached, cache_read, cache_write, output), keys)) / 1_000_000
+    usage = {
+        "input_tokens": uncached,
+        "cache_read_input_tokens": cache_read,
+        "cache_write_input_tokens": cache_write,
+        "output_tokens": output,
+    }
+    return price(model, usage, prices)
 
 
 class Translator:
