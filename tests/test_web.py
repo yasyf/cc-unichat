@@ -17786,42 +17786,72 @@ async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_expose
         await _cdp_poll(
             devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "cite-pop-open"
         )
-        cite_cover = await devtools.evaluate(
+        cite_panel = await devtools.evaluate(
             f"""(async () => {{
               const pick = document.querySelector({json.dumps(pick_sel)});
               const pop = document.querySelector('#cite-popover');
+              const cite = {cite_expr};
+              const popFocused = document.activeElement === pop;
+              pick.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+              await {raf2};
               pick.focus({{ preventScroll: true }});
               await {raf2};
               const pr = pick.getBoundingClientRect(), cr = pop.getBoundingClientRect();
               const hit = document.elementFromPoint(pr.left + pr.width / 2, pr.top + pr.height / 2);
               return {{
                 role: pop.getAttribute('role'),
-                fullyCovered: cr.left <= pr.left && cr.right >= pr.right && cr.top <= pr.top && cr.bottom >= pr.bottom,
+                inFold: Boolean(pop.closest('.ds-detail-body')),
+                popFocused,
+                expanded: cite.getAttribute('aria-expanded'),
+                overlap: cr.left < pr.right && cr.right > pr.left && cr.top < pr.bottom && cr.bottom > pr.top,
+                hitIsPick: Boolean(hit && pick.contains(hit)),
                 hitInPopover: Boolean(hit?.closest('#cite-popover')),
                 activeIsPick: document.activeElement === pick,
               }};
             }})()""",
             session,
         )
-        assert cite_cover == {"role": "dialog", "fullyCovered": True, "hitInPopover": True, "activeIsPick": True}
+        assert cite_panel == {
+            "role": "region",
+            "inFold": True,
+            "popFocused": True,
+            "expanded": "true",
+            "overlap": False,
+            "hitIsPick": True,
+            "hitInPopover": False,
+            "activeIsPick": True,
+        }
         await press("Enter", "Enter", "\r", 13)
         await press(" ", "Space", " ", 32)
         await asyncio.sleep(0.12)
-        after_covered_pick = {
+        after_cite_pick = {
             "posts": len(act_posts),
             "popStillOpen": await devtools.evaluate(
                 "Boolean(document.querySelector('#cite-popover:not([hidden])'))", session
             ),
-            "feedback": await feedback_state(),
         }
 
         await press("Escape", "Escape", "", 27)
         await _cdp_poll(
             devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "cite-pop-closed"
         )
-        exposed_pick = await devtools.evaluate(
+        after_cite_esc = await devtools.evaluate(
             f"""(() => {{
+              const cite = {cite_expr};
+              return {{
+                activeIsCite: cite.getRootNode().activeElement === cite,
+                expanded: cite.getAttribute('aria-expanded'),
+              }};
+            }})()""",
+            session,
+        )
+        exposed_pick = await devtools.evaluate(
+            f"""(async () => {{
               const pick = document.querySelector({json.dumps(pick_sel)});
+              pick.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+              await {raf2};
+              pick.focus({{ preventScroll: true }});
+              await {raf2};
               const pr = pick.getBoundingClientRect();
               const hit = document.elementFromPoint(pr.left + pr.width / 2, pr.top + pr.height / 2);
               return {{ hitIsPick: Boolean(hit && pick.contains(hit)), activeIsPick: document.activeElement === pick }};
@@ -17927,8 +17957,9 @@ async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_expose
 
         return json.dumps(
             {
-                "citeCover": cite_cover,
-                "afterCoveredPick": after_covered_pick,
+                "citePanel": cite_panel,
+                "afterCitePick": after_cite_pick,
+                "afterCiteEsc": after_cite_esc,
                 "exposedPick": exposed_pick,
                 "afterExposedPick": after_exposed_pick,
                 "undoCover": undo_cover,
@@ -17958,10 +17989,18 @@ async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_expose
         daemon.log.db.close()
 
     got = json.loads(probe)
-    assert got["citeCover"] == {"role": "dialog", "fullyCovered": True, "hitInPopover": True, "activeIsPick": True}
-    assert got["afterCoveredPick"]["posts"] == 0 and got["afterCoveredPick"]["popStillOpen"] is True
-    assert got["afterCoveredPick"]["feedback"]["visible"] is True
-    assert "Esc" in got["afterCoveredPick"]["feedback"]["text"]
+    assert got["citePanel"] == {
+        "role": "region",
+        "inFold": True,
+        "popFocused": True,
+        "expanded": "true",
+        "overlap": False,
+        "hitIsPick": True,
+        "hitInPopover": False,
+        "activeIsPick": True,
+    }
+    assert got["afterCitePick"] == {"posts": 0, "popStillOpen": True}
+    assert got["afterCiteEsc"] == {"activeIsCite": True, "expanded": "false"}
     assert got["exposedPick"] == {"hitIsPick": True, "activeIsPick": True}
     assert got["afterExposedPick"] == {"posts": 1}
     assert got["undoCover"] == {"underHeader": True, "hitInHeader": True}
@@ -18390,8 +18429,8 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
         await click_sel(".preview-original > summary", "open-preview-original")
         await _cdp_poll(devtools, session, f"Boolean({cite_expr})", "preview-cite-ready")
 
-        # 7a. Full header + popover occlusion (zero gap) refuses Enter/Space with visible feedback
-        zero_cite_x, zero_cite_y = await devtools.evaluate(
+        # 7a. Inline supporting citation in preview blocks keyboard Pick until dismissed, then zero-gap overlay refuses
+        cite_x, cite_y = await devtools.evaluate(
             f"""(async () => {{
               const cite = {cite_expr};
               const docTop = cite.getBoundingClientRect().top + window.scrollY;
@@ -18402,24 +18441,80 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
             }})()""",
             session,
         )
-        await _cdp_click(devtools, session, float(zero_cite_x), float(zero_cite_y))
+        await _cdp_click(devtools, session, float(cite_x), float(cite_y))
         await _cdp_poll(
-            devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "zero-gap-pop"
+            devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "preview-cite-pop"
         )
+        preview_cite_panel = await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector({json.dumps(pick_sel)});
+              const pop = document.querySelector('#cite-popover');
+              const cite = {cite_expr};
+              const popFocused = document.activeElement === pop;
+              btn.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+              await {raf2};
+              btn.focus({{ preventScroll: true }});
+              await {raf2};
+              const br = btn.getBoundingClientRect(), cr = pop.getBoundingClientRect();
+              return {{
+                role: pop.getAttribute('role'),
+                inOriginal: Boolean(pop.closest('.preview-original-body')),
+                popFocused,
+                expanded: cite.getAttribute('aria-expanded'),
+                overlap: cr.left < br.right && cr.right > br.left && cr.top < br.bottom && cr.bottom > br.top,
+                activeIsChoice: document.activeElement === btn,
+              }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await press(" ", "Space", " ", 32)
+        await asyncio.sleep(0.12)
+        after_cite_open = {
+            "posts": len(act_posts),
+            "popStillOpen": await devtools.evaluate(
+                "Boolean(document.querySelector('#cite-popover:not([hidden])'))", session
+            ),
+        }
+        await press("Escape", "Escape", "", 27)
+        await _cdp_poll(
+            devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "preview-cite-closed"
+        )
+        after_cite_close = await devtools.evaluate(
+            f"""(() => {{
+              const cite = {cite_expr};
+              return {{
+                activeIsCite: cite.getRootNode().activeElement === cite,
+                expanded: cite.getAttribute('aria-expanded'),
+              }};
+            }})()""",
+            session,
+        )
+
         zero_gap_geom = await devtools.evaluate(
             f"""(async () => {{
               const btn = document.querySelector({json.dumps(pick_sel)});
-              const pop = document.querySelector('#cite-popover').getBoundingClientRect();
               const hr = document.querySelector('#ds-header').getBoundingClientRect();
+              document.querySelector('#test-bottom-overlay')?.remove();
+              const ov = document.createElement('div');
+              ov.id = 'test-bottom-overlay';
+              ov.style.cssText = (
+                `position:fixed;left:0;right:0;top:${{Math.max(0, Math.floor(hr.bottom) - 2)}}px;`
+                + 'bottom:0;z-index:40;background:#ffffff;'
+              );
+              document.body.appendChild(ov);
+              await {raf2};
+              const or = ov.getBoundingClientRect();
               const cur = btn.getBoundingClientRect();
-              window.scrollBy(0, cur.bottom - (pop.bottom - 6));
+              window.scrollBy(0, Math.max(cur.top + 12, cur.bottom - (or.bottom - 6)));
               await {raf2};
               btn.focus({{ preventScroll: true }});
               await {raf2};
               const r = btn.getBoundingClientRect();
+              const h2 = document.querySelector('#ds-header').getBoundingClientRect();
               return {{
-                popOverlapsHeader: pop.top <= hr.bottom,
-                choiceSpansBoth: r.top <= 0 && r.bottom <= pop.bottom,
+                overlayOverlapsHeader: or.top <= h2.bottom,
+                choiceSpansBoth: r.top <= 0 && r.bottom <= or.bottom,
                 activeIsChoice: document.activeElement === btn,
               }};
             }})()""",
@@ -18430,44 +18525,32 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
         await asyncio.sleep(0.12)
         after_zero_gap = {
             "posts": len(act_posts),
-            "popStillOpen": await devtools.evaluate(
-                "Boolean(document.querySelector('#cite-popover:not([hidden])'))", session
-            ),
             "feedback": await feedback_state(),
         }
-        await press("Escape", "Escape", "", 27)
-        await _cdp_poll(
-            devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "zero-gap-closed"
-        )
+        await devtools.evaluate("document.querySelector('#test-bottom-overlay')?.remove()", session)
 
-        # 7b. Narrow ~40px exposed strip between sticky header and pinned popover activates on trusted Enter
-        strip_cite_x, strip_cite_y = await devtools.evaluate(
-            f"""(async () => {{
-              const cite = {cite_expr};
-              const hr = document.querySelector('#ds-header').getBoundingClientRect();
-              const cur = cite.getBoundingClientRect();
-              window.scrollBy(0, cur.bottom - (hr.bottom + 32));
-              await {raf2};
-              const r = cite.getBoundingClientRect();
-              return [r.left + r.width / 2, r.top + r.height / 2];
-            }})()""",
-            session,
-        )
-        await _cdp_click(devtools, session, float(strip_cite_x), float(strip_cite_y))
-        await _cdp_poll(
-            devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "strip-pop"
-        )
+        # 7b. Narrow ~40px exposed strip between sticky header and bottom overlay activates on trusted Enter
         narrow_strip_geom = await devtools.evaluate(
             f"""(async () => {{
               const btn = document.querySelector({json.dumps(pick_sel)});
-              const pop = document.querySelector('#cite-popover').getBoundingClientRect();
               const hr = document.querySelector('#ds-header').getBoundingClientRect();
+              document.querySelector('#test-bottom-overlay')?.remove();
+              const ov = document.createElement('div');
+              ov.id = 'test-bottom-overlay';
+              ov.style.cssText = (
+                `position:fixed;left:0;right:0;top:${{Math.round(hr.bottom + 40)}}px;`
+                + 'bottom:0;z-index:40;background:#ffffff;'
+              );
+              document.body.appendChild(ov);
+              await {raf2};
+              const or = ov.getBoundingClientRect();
               const cur = btn.getBoundingClientRect();
-              window.scrollBy(0, cur.bottom - (pop.bottom - 6));
+              window.scrollBy(0, Math.max(cur.top + 12, cur.bottom - (or.bottom - 6)));
               await {raf2};
               btn.focus({{ preventScroll: true }});
               await {raf2};
               const r = btn.getBoundingClientRect();
+              const h2 = document.querySelector('#ds-header').getBoundingClientRect();
               const top = Math.max(0, r.top), bottom = Math.min(window.innerHeight, r.bottom);
               const h = bottom - top, cx = r.left + r.width / 2;
               const fixedYs = [top + h / 2, bottom - 1, top + 1, top + h * 0.25, top + h * 0.75];
@@ -18475,13 +18558,13 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
                 const hit = document.elementFromPoint(cx, y);
                 return Boolean(hit && btn.contains(hit));
               }});
-              const stripMidY = (hr.bottom + pop.top) / 2;
+              const stripMidY = (h2.bottom + or.top) / 2;
               const stripHit = document.elementFromPoint(cx, stripMidY);
               return {{
-                stripHeight: Math.round(pop.top - hr.bottom),
+                stripHeight: Math.round(or.top - h2.bottom),
                 choiceTop: Math.round(r.top),
                 choiceBottom: Math.round(r.bottom),
-                popBottom: Math.round(pop.bottom),
+                overlayBottom: Math.round(or.bottom),
                 fixedGridHitsChoice,
                 stripMidHitsChoice: Boolean(stripHit && btn.contains(stripHit)),
                 activeIsChoice: document.activeElement === btn,
@@ -18493,11 +18576,8 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
         await _cdp_poll(
             devtools, session, f"Boolean(document.querySelector({json.dumps(undo_sel)}))", "narrow-strip-saved"
         )
+        await devtools.evaluate("document.querySelector('#test-bottom-overlay')?.remove()", session)
         posts_after_narrow_strip = len(act_posts)
-        await press("Escape", "Escape", "", 27)
-        await _cdp_poll(
-            devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "strip-pop-closed"
-        )
 
         # 7c. Painted feedback covers Undo: Enter reveals then activates; covered click uncovers, 2nd activates
         async def cover_undo_with_feedback() -> dict[str, Any]:
@@ -18769,6 +18849,9 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
                 "postsAfterSecondSpace": posts_after_second_space,
                 "partialMerge": partial_merge,
                 "postsAfterPartialMerge": posts_after_partial_merge,
+                "previewCitePanel": preview_cite_panel,
+                "afterCiteOpen": after_cite_open,
+                "afterCiteClose": after_cite_close,
                 "zeroGapGeom": zero_gap_geom,
                 "afterZeroGap": after_zero_gap,
                 "narrowStripGeom": narrow_strip_geom,
@@ -18836,12 +18919,22 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
     assert got["undoAfterFirstSpace"]["feedback"]["visible"] is True
     assert got["postsAfterSecondSpace"] == 4
     assert got["postsAfterPartialMerge"] == 5
-    assert got["zeroGapGeom"] == {"popOverlapsHeader": True, "choiceSpansBoth": True, "activeIsChoice": True}
-    assert got["afterZeroGap"]["posts"] == 5 and got["afterZeroGap"]["popStillOpen"] is True
+    assert got["previewCitePanel"] == {
+        "role": "region",
+        "inOriginal": True,
+        "popFocused": True,
+        "expanded": "true",
+        "overlap": False,
+        "activeIsChoice": True,
+    }
+    assert got["afterCiteOpen"] == {"posts": 5, "popStillOpen": True}
+    assert got["afterCiteClose"] == {"activeIsCite": True, "expanded": "false"}
+    assert got["zeroGapGeom"] == {"overlayOverlapsHeader": True, "choiceSpansBoth": True, "activeIsChoice": True}
+    assert got["afterZeroGap"]["posts"] == 5
     assert got["afterZeroGap"]["feedback"]["visible"] is True
     assert 24 <= got["narrowStripGeom"]["stripHeight"] <= 56, got["narrowStripGeom"]
     assert got["narrowStripGeom"]["choiceTop"] <= 0
-    assert got["narrowStripGeom"]["choiceBottom"] <= got["narrowStripGeom"]["popBottom"]
+    assert got["narrowStripGeom"]["choiceBottom"] <= got["narrowStripGeom"]["overlayBottom"]
     assert got["narrowStripGeom"]["fixedGridHitsChoice"] is False
     assert got["narrowStripGeom"]["stripMidHitsChoice"] is True
     assert got["narrowStripGeom"]["activeIsChoice"] is True
@@ -18998,6 +19091,13 @@ async def test_drive_shell_keyboard_pins_citation_covered_by_own_preview(
                 }
                 await devtools.call("Input.dispatchKeyEvent", ev, session)
 
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        deep_hit_js = (
+            "(el) => { const r = el.getBoundingClientRect(); const x = r.left + r.width / 2, y = r.top + r.height / 2;"
+            " let h = document.elementFromPoint(x, y);"
+            " while (h && !el.contains(h) && h.shadowRoot) { const n = h.shadowRoot.elementFromPoint(x, y);"
+            " if (!n || n === h) break; h = n; } return Boolean(h && el.contains(h)); }"
+        )
         sum_sel = f'[data-key="detail-{dec_id}"] > summary'
         cite_expr = (
             "document.querySelector('#ds-cc-page')?.shadowRoot"
@@ -19009,30 +19109,50 @@ async def test_drive_shell_keyboard_pins_citation_covered_by_own_preview(
         await _cdp_poll(devtools, session, f"Boolean({cite_expr})", "page-cite")
         await devtools.evaluate(f"document.querySelector({json.dumps(sum_sel)}).focus()", session)
         await press("Tab", "Tab", "", 9)
-        await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "page-pop")
+        await _cdp_poll(devtools, session, f"({cite_expr})?.getRootNode()?.activeElement === ({cite_expr})", "page-tab")
         after_tab = await devtools.evaluate(
-            f"""(() => {{
+            f"""(async () => {{
+              await {raf2};
               const cite = {cite_expr};
               const pop = document.querySelector('#cite-popover');
-              const lr = cite.getBoundingClientRect(), cr = pop.getBoundingClientRect();
-              const hit = document.elementFromPoint(lr.left + lr.width / 2, lr.top + lr.height / 2);
               return {{
                 activeIsCite: cite.getRootNode().activeElement === cite,
-                fullyCovered:
-                  cr.left <= lr.left + 1 && cr.right >= lr.right - 1
-                  && cr.top <= lr.top && cr.bottom >= lr.bottom,
-                hitInPopover: Boolean(hit?.closest('#cite-popover')),
+                popHidden: Boolean(!pop || pop.hidden),
+                expanded: cite.getAttribute('aria-expanded'),
+                hitIsCite: ({deep_hit_js})(cite),
               }};
             }})()""",
             session,
         )
         await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "page-pop")
+        after_enter = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              const cite = {cite_expr};
+              const pop = document.querySelector('#cite-popover');
+              const lr = cite.getBoundingClientRect(), cr = pop.getBoundingClientRect();
+              const hb = Math.ceil(document.querySelector('#ds-header')?.getBoundingClientRect().bottom ?? 0);
+              return {{
+                role: pop.getAttribute('role'),
+                inFold: Boolean(pop.closest('.ds-detail-body')),
+                popFocused: document.activeElement === pop,
+                expanded: cite.getAttribute('aria-expanded'),
+                overlap: cr.left < lr.right && cr.right > lr.left && cr.top < lr.bottom && cr.bottom > lr.top,
+                panelInView: cr.top >= hb && cr.bottom <= window.innerHeight,
+                hasWords: (pop.textContent ?? '').includes('Record every scheduled retention exception'),
+              }};
+            }})()""",
+            session,
+        )
         await press("Tab", "Tab", "", 9, modifiers=8)
         await asyncio.sleep(0.28)
         after_shift_tab = await devtools.evaluate(
             f"""(() => {{
               const cite = {cite_expr};
+              const sum = document.querySelector({json.dumps(sum_sel)});
               return {{
+                focusedSummary: document.activeElement === sum,
                 leftCite: cite.getRootNode().activeElement !== cite,
                 popOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
               }};
@@ -19041,7 +19161,52 @@ async def test_drive_shell_keyboard_pins_citation_covered_by_own_preview(
         )
         await press("Escape", "Escape", "", 27)
         await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "page-close")
-        return json.dumps({"afterTab": after_tab, "afterShiftTab": after_shift_tab}), b""
+        after_esc = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              const cite = {cite_expr};
+              return {{
+                activeIsCite: cite.getRootNode().activeElement === cite,
+                expanded: cite.getAttribute('aria-expanded'),
+                hitIsCite: ({deep_hit_js})(cite),
+              }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(
+            devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "page-reopen"
+        )
+        close_reached = False
+        for _ in range(3):
+            await press("Tab", "Tab", "", 9)
+            if await devtools.evaluate("Boolean(document.activeElement?.matches?.('[data-close-cite]'))", session):
+                close_reached = True
+                break
+        await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "page-hide-btn")
+        after_hide_btn = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              const cite = {cite_expr};
+              return {{
+                closeReached: {json.dumps(close_reached)},
+                activeIsCite: cite.getRootNode().activeElement === cite,
+                expanded: cite.getAttribute('aria-expanded'),
+                hitIsCite: ({deep_hit_js})(cite),
+              }};
+            }})()""",
+            session,
+        )
+        return json.dumps(
+            {
+                "afterTab": after_tab,
+                "afterEnter": after_enter,
+                "afterShiftTab": after_shift_tab,
+                "afterEsc": after_esc,
+                "afterHideBtn": after_hide_btn,
+            }
+        ), b""
 
     monkeypatch.setattr(picture, "drive", drive_citation)
     try:
@@ -19061,8 +19226,19 @@ async def test_drive_shell_keyboard_pins_citation_covered_by_own_preview(
         daemon.log.db.close()
 
     got = json.loads(probe)
-    assert got["afterTab"] == {"activeIsCite": True, "fullyCovered": True, "hitInPopover": True}
-    assert got["afterShiftTab"] == {"leftCite": True, "popOpen": True}
+    assert got["afterTab"] == {"activeIsCite": True, "popHidden": True, "expanded": "false", "hitIsCite": True}
+    assert got["afterEnter"] == {
+        "role": "region",
+        "inFold": True,
+        "popFocused": True,
+        "expanded": "true",
+        "overlap": False,
+        "panelInView": True,
+        "hasWords": True,
+    }
+    assert got["afterShiftTab"] == {"focusedSummary": True, "leftCite": True, "popOpen": True}
+    assert got["afterEsc"] == {"activeIsCite": True, "expanded": "false", "hitIsCite": True}
+    assert got["afterHideBtn"] == {"closeReached": True, "activeIsCite": True, "expanded": "false", "hitIsCite": True}
     assert act_posts == []
     assert daemon.state[dec_id].open is True
 
