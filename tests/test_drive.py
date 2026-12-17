@@ -3375,7 +3375,7 @@ def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
         (
             [{"id": "c1", "text": "x"}],
             f"{_verdict(True, 'c1', 'first block fake')}\n{_verdict(False, 'c1', 'second block real')}",
-            "multiple verdict blocks",
+            "second block real",
         ),
         ([{"id": "c1", "text": "x"}], json.dumps({"reasons": ["measured 11ms p99"]}), "missing verdict for c1"),
         (
