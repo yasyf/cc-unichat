@@ -791,10 +791,6 @@ html[data-shell="drive"] .app-shell {
   text-underline-offset: 2px;
 }
 
-.ds-evidence-link:hover {
-  text-decoration-thickness: 2px;
-}
-
 .ds-table-wrap {
   overflow-x: auto;
   border: 1px solid var(--line);

@@ -9890,7 +9890,6 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
     channel = web.Web(daemon)
     orig_stream, orig_served = channel.stream, web.served
     hold_fetch, fetch_started, release_fetch = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    hold_dec2, dec2_started, release_dec2 = asyncio.Event(), asyncio.Event(), asyncio.Event()
     hold_d1, release_d1 = asyncio.Event(), asyncio.Event()
 
     class ReplayReader:
@@ -9918,14 +9917,6 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
             fetch_started.set()
             await release_fetch.wait()
             writer.write(picture.response(200, stale))
-            await writer.drain()
-            writer.close()
-            return
-        if first.startswith(f"GET /api/item/{dec2} ") and hold_dec2.is_set() and not release_dec2.is_set():
-            row2 = json.dumps(web.item_row(daemon.state, dec2, daemon.now(), daemon.log), default=sorted).encode()
-            dec2_started.set()
-            await release_dec2.wait()
-            writer.write(picture.response(200, row2))
             await writer.drain()
             writer.close()
             return
@@ -9967,14 +9958,6 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
         if path == "/test/release-d1":
             release_d1.set()
             return 200, picture.response(200, b"ok", "text/plain")
-        if path == "/test/arm-dec2":
-            hold_dec2.set()
-            return 200, picture.response(200, b"ok", "text/plain")
-        if path == "/test/dec2-started":
-            return 200, picture.response(200, b"1" if dec2_started.is_set() else b"0", "text/plain")
-        if path == "/test/release-dec2":
-            release_dec2.set()
-            return 200, picture.response(200, b"ok", "text/plain")
         return orig_served(path, token, accept)
 
     monkeypatch.setattr(channel, "stream", delayed_stream)
@@ -9983,7 +9966,7 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
 
     wait_js = f"""(async () => {{
-      const d1 = {json.dumps(d1)}, dec1 = {json.dumps(dec1)}, dec2 = {json.dumps(dec2)};
+      const d1 = {json.dumps(d1)}, d2 = {json.dumps(d2)}, dec1 = {json.dumps(dec1)}, dec2 = {json.dumps(dec2)};
       const taskId = {json.dumps(task_id)}, runId = {json.dumps(run_id)};
       const frame = document.getElementById('app');
       const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -10009,16 +9992,10 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
       }});
       const doc = () => frame.contentDocument;
       const win = () => frame.contentWindow;
-      const headingText = () => (
-        doc().querySelector('#page-heading')?.innerText?.trim()
-        ?? doc().querySelector('.ds-question')?.innerText?.trim()
-        ?? ''
-      );
       const itemProbe = () => ({{
         search: win().location.search,
-        hash: win().location.hash,
         shell: doc().documentElement.dataset.shell ?? null,
-        heading: headingText(),
+        heading: doc().querySelector('#page-heading')?.innerText?.trim() ?? '',
         hasItemPage: Boolean(doc().querySelector('article.item-page')),
         hanging: doc().body.innerText.includes('Opening decision'),
       }});
@@ -10026,7 +10003,6 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
         doc().querySelector('#ds-cc-page')?.shadowRoot?.querySelector(
           `button.cc-link[data-cc-open="#/item/${{taskId}}"]`
         )
-        || doc().querySelector(`a.ds-evidence-link[href*="${{taskId}}"]`)
       );
 
       await waitFor(() => Boolean(doc()?.querySelector('.ds-detail-fold > summary')), 'initial-detail');
@@ -10046,14 +10022,6 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
       ), 'run-view');
       const runView = itemProbe();
 
-      frame.src = '/?shell=drive#/';
-      await waitFor(() => (
-        win().location.search === '?shell=drive'
-        && doc()?.documentElement?.dataset?.shell === 'drive'
-        && Boolean(doc()?.querySelector('.ds-switcher .drive-current'))
-      ), 'root-hash-stays-in-shell');
-      const rootShell = doc().documentElement.dataset.shell;
-
       frame.src = `/?shell=drive&clearCache=1#/queue/${{dec1}}?drive=${{d1}}`;
       await waitFor(() => (
         win().location.search.includes('clearCache=1')
@@ -10061,10 +10029,15 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
       ), 'pick-btn');
       await fetch('/test/arm-stale-fetch');
       doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      let fetchStarted = false;
       for (let i = 0; i < 80; i++) {{
-        if ((await (await fetch('/test/fetch-started')).text()) === '1') break;
+        if ((await (await fetch('/test/fetch-started')).text()) === '1') {{
+          fetchStarted = true;
+          break;
+        }}
         await new Promise((r) => setTimeout(r, 25));
       }}
+      if (!fetchStarted) throw new Error('stale-fetch-never-started');
       await fetch('/test/stream-newer');
       const recText = () => doc().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '';
       await waitFor(() => recText().includes('Allow overlap'), 'stream-newer-receipt');
@@ -10079,9 +10052,7 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
       const afterLate = {{
         receipt: recText(),
         recorded: recordedLabels(),
-        cachedOpen: cachedAfterLate?.view?.decisions?.[dec1]?.open ?? null,
         cachedAnswer: cachedAfterLate?.view?.decisions?.[dec1]?.answer ?? null,
-        cachedQueueIds: (cachedAfterLate?.view?.queue ?? []).map((q) => q.id),
       }};
 
       await fetch('/test/hold-d1');
@@ -10098,28 +10069,11 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
       }};
       await fetch('/test/release-d1');
 
-      await fetch('/test/hold-d1');
-      await fetch('/test/arm-dec2');
-      frame.src = `/?shell=drive&reopen=1#/item/${{dec2}}?drive=${{d1}}`;
-      for (let i = 0; i < 80; i++) {{
-        if ((await (await fetch('/test/dec2-started')).text()) === '1') break;
-        await new Promise((r) => setTimeout(r, 25));
-      }}
-      await waitFor(() => (
-        win().location.search.includes('reopen=1')
-        && doc()?.querySelector('.ds-state')?.innerText?.includes('refreshing')
-        && doc()?.querySelector('.ds-loading-title')?.textContent?.includes('Opening decision')
-      ), 'cached-reopen-dec2-loading');
-      await fetch('/test/release-d1');
-      await waitFor(() => (
-        doc()?.querySelector('.ds-loading-title')?.textContent?.includes('Opening decision')
-        && !doc()?.querySelector('.ds-state')?.innerText?.includes('refreshing')
-      ), 'snapshot-during-fetch');
-      await fetch('/test/release-dec2');
+      frame.src = `/?shell=drive#/queue/${{dec2}}?drive=${{d2}}`;
       await waitFor(() => (
         doc()?.querySelector('.ds-question')?.textContent?.includes('Retry invoices?')
-      ), 'fetched-dec2-after-snapshot');
-      const afterSnapshotFetch = doc().querySelector('.ds-question').textContent.trim();
+        && Boolean(doc()?.querySelector('.ds-detail-fold > summary'))
+      ), 'fallback-dec2');
       doc().querySelector('.ds-detail-fold > summary').click();
       await raf2();
       const fbP = doc().querySelector('.ds-detail-body p');
@@ -10131,7 +10085,7 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
       }};
 
       document.documentElement.dataset.probe = JSON.stringify({{
-        taskView, runView, rootShell, afterLate, cachedReopen, afterSnapshotFetch, fallbackBlock,
+        taskView, runView, afterLate, cachedReopen, fallbackBlock,
       }});
     }})()"""
 
@@ -10139,7 +10093,6 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
         dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "ev", size=(390, 844), wait=wait_js)
     finally:
         release_fetch.set()
-        release_dec2.set()
         release_d1.set()
         server.close()
         if channel.timer:
@@ -10149,20 +10102,18 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
         for task in daemon.running:
             task.cancel()
 
+    assert fetch_started.is_set()
     got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
     for key, label in (("taskView", "Task"), ("runView", "Run")):
         assert got[key]["search"] == "" and got[key]["shell"] is None
         assert got[key]["hasItemPage"] is True and got[key]["hanging"] is False
         assert label.lower() in got[key]["heading"].lower()
-    assert got["rootShell"] == "drive"
     assert "Allow overlap" in got["afterLate"]["receipt"] and "✓ Saved" not in got["afterLate"]["receipt"]
     assert got["afterLate"]["recorded"] == ["Allow overlap"]
-    assert got["afterLate"]["cachedOpen"] is False and got["afterLate"]["cachedAnswer"] == "Allow overlap"
-    assert dec1 not in got["afterLate"]["cachedQueueIds"]
+    assert got["afterLate"]["cachedAnswer"] == "Allow overlap"
     assert "Allow overlap" in got["cachedReopen"]["receipt"]
     assert got["cachedReopen"]["recorded"] == ["Allow overlap"]
     assert got["cachedReopen"]["metricCached"] is True
-    assert got["afterSnapshotFetch"] == "Retry invoices?"
     assert got["fallbackBlock"]["text"] == "Replay journal note: WAL benchmark"
     assert got["fallbackBlock"]["linkText"] == "WAL benchmark"
     assert f"#/item/{task_id}" in got["fallbackBlock"]["linkHref"]

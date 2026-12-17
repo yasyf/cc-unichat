@@ -935,7 +935,7 @@
         },
         {
           "kind": "text",
-          "text": "Evidence: [WAL crash-recovery benchmark](#/item/task-5019) · [Replay verification run](#/item/run-5019) · [Harbor sync overview](#/item/ask-501) · [Payload compression decision](#/item/dec-5008)."
+          "text": "Evidence: {task-5019|WAL crash-recovery benchmark} · {run-5019|Replay verification run} · {ask-501|Harbor sync overview} · {dec-5008|Payload compression decision}."
         }
       ],
       "rows": {}
