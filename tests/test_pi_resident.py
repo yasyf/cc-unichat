@@ -414,6 +414,18 @@ async def wait_until(pred: Any, *, timeout: float = 15.0) -> Any:
         await asyncio.sleep(0.005)
 
 
+def make_bridge(root: Path, *, daemons: str | None = None, entry: bool = True) -> Path:
+    if entry:
+        target = root / pi.BRIDGE_ENTRY
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("export default function() {}\n")
+    if daemons is not None:
+        cfg = root / pi.TOOL_DAEMONS
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(daemons)
+    return root
+
+
 def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path, Path]:
     home = tmp_path / "ccu"
     home.mkdir(mode=0o700, exist_ok=True)
@@ -421,6 +433,7 @@ def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
     log_file = tmp_path / "pi.log"
     gate_dir = tmp_path / "gates"
     gate_dir.mkdir(exist_ok=True)
+    bridge_dir = make_bridge(tmp_path / "bridge")
     fake_bin = tmp_path / "fake-pi"
     fake_bin.write_text(f"#!{sys.executable}\n{FAKE_PI}")
     fake_bin.chmod(0o755)
@@ -432,7 +445,9 @@ def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
     monkeypatch.setenv("FAKE_PI_GATES", str(gate_dir))
     monkeypatch.delenv("PI_CC_EXTENSION", raising=False)
     monkeypatch.setitem(
-        hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "binary": str(fake_bin), "mcp": False, "extensions": []}
+        hosts.PROFILES,
+        "pi",
+        {**hosts.PROFILES["pi"], "binary": str(fake_bin), "mcp": False, "bridge": str(bridge_dir), "extensions": []},
     )
     return home, reg_dir, log_file, gate_dir
 
@@ -1075,6 +1090,19 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
         assert r4.pid != pid3
         assert not pi.pid_alive(pid3)
         assert r4.session == sid1
+
+        pid4 = r4.pid
+        bridge2 = make_bridge(tmp_path / "bridge-2")
+        monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "bridge": str(bridge2)})
+        d.submit("lane.asked", lane_id, {"text": "ECHO_META fifth"})
+        seen = (r1.id, r2.id, r3.id, r4.id)
+        r5 = await wait_until(
+            lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and x.id not in seen and not x.open), None)
+        )
+        assert r5.outcome == "ok"
+        assert r5.pid != pid4
+        assert not pi.pid_alive(pid4)
+        assert r5.session == sid1
     finally:
         await cleanup_daemon(d, home, lane_id)
 
@@ -1122,13 +1150,20 @@ async def test_defect_03_live_steer_stops_at_failed_delivery(tmp_path: Path, mon
         await cleanup_daemon(d, home, lane_id)
 
 
-def test_pi_extensions_defaults_and_non_local_schemes(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pi_extensions_defaults_and_non_local_schemes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PI_CC_EXTENSION", raising=False)
     pi_cfg = hosts.PROFILES["pi"]
-    want_dir = str(Path("~/.pi/agent/git/github.com/yasyf/agent-core").expanduser())
-    assert pi_cfg["extensions"] == ["builtin:tool-search", "~/.pi/agent/git/github.com/yasyf/agent-core"]
-    assert pi_cfg["install"] == "pi install git:github.com/yasyf/agent-core@ee2efee0b468a055588566e6c3b882597d5965d4"
-    assert pi.resolve_extensions({}) == ("builtin:tool-search", want_dir)
+    assert pi_cfg["extensions"] == ["builtin:tool-search"]
+    assert "bridge" not in pi_cfg and "install" not in pi_cfg
+
+    bridge = make_bridge(tmp_path / "pi-bridge")
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**pi_cfg, "bridge": str(bridge)})
+    assert pi.resolve_extensions({}) == (str(bridge), "builtin:tool-search")
+    assert pi.resolve_extensions({"pi_extensions": []}) == (str(bridge),)
+
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**pi_cfg, "bridge": str(bridge), "extensions": []})
+    assert pi.resolve_extensions({}) == (str(bridge),)
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**pi_cfg, "bridge": str(bridge)})
 
     mixed = {
         "pi_extensions": [
@@ -1140,6 +1175,7 @@ def test_pi_extensions_defaults_and_non_local_schemes(monkeypatch: pytest.Monkey
         ]
     }
     assert pi.resolve_extensions(mixed) == (
+        str(bridge),
         "builtin:tool-search",
         "https://example.com/ext.ts",
         "npm:@scope/ext@1.0.0",
@@ -1148,15 +1184,15 @@ def test_pi_extensions_defaults_and_non_local_schemes(monkeypatch: pytest.Monkey
     )
 
     monkeypatch.setenv("PI_CC_EXTENSION", "builtin:tool-search")
-    assert pi.resolve_extensions({}) == ("builtin:tool-search", want_dir)
+    assert pi.resolve_extensions({}) == (str(bridge), "builtin:tool-search")
     monkeypatch.setenv("PI_CC_EXTENSION", "builtin:extra")
-    assert pi.resolve_extensions({}) == ("builtin:tool-search", want_dir, "builtin:extra")
+    assert pi.resolve_extensions({}) == (str(bridge), "builtin:tool-search", "builtin:extra")
     monkeypatch.delenv("PI_CC_EXTENSION", raising=False)
 
     cmd, _ = run.command("owner", None, True, "pi:haiku", "", root=True)
     pairs = [(cmd[i], cmd[i + 1]) for i in range(len(cmd) - 1) if cmd[i] == "-e"]
+    assert ("-e", str(bridge)) in pairs
     assert ("-e", "builtin:tool-search") in pairs
-    assert ("-e", want_dir) in pairs
 
 
 @pytest.mark.anyio
@@ -1164,15 +1200,16 @@ async def test_resident_and_oneshot_pi_lanes_pass_extensions_and_copy_tool_daemo
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
-    ext_dir = tmp_path / "agent-core"
-    cfg_dir = ext_dir / "packages" / "pi-cc" / "config"
-    cfg_dir.mkdir(parents=True)
     daemons_body = json.dumps({"daemons": {"ccx": {"exposure": "direct"}, "cci": {"exposure": "deferred"}}}) + "\n"
-    (cfg_dir / "tool-daemons.json").write_text(daemons_body)
-    (cfg_dir / "settings.json").write_text('{"packages": ["npm:@tintinweb/pi-subagents@0.27.0"]}\n')
-    want_exts = ["builtin:tool-search", str(ext_dir)]
-    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "extensions": want_exts})
-    find_pi = {**hosts.PROFILES["role"]["find"], "model": "pi:claude-haiku-5-5"}
+    bridge = make_bridge(tmp_path / "pi-bridge", daemons=daemons_body)
+    (bridge / "packages" / "pi-cc" / "config" / "settings.json").write_text('{"packages": ["npm:other@1.0.0"]}\n')
+    opt_ext = make_bridge(tmp_path / "opt-ext", daemons='{"daemons": {"wrong": {}}}\n', entry=False)
+    monkeypatch.setitem(
+        hosts.PROFILES,
+        "pi",
+        {**hosts.PROFILES["pi"], "bridge": str(bridge), "extensions": ["builtin:tool-search", str(opt_ext)]},
+    )
+    find_pi = {**hosts.PROFILES["role"]["find"], "model": "pi:claude-haiku-5-5", "pi_extensions": []}
     monkeypatch.setitem(hosts.PROFILES["role"], "find", find_pi)
 
     d = make_test_daemon(home)
@@ -1192,16 +1229,26 @@ async def test_resident_and_oneshot_pi_lanes_pass_extensions_and_copy_tool_daemo
         launches = [row for ln in log_file.read_text().splitlines() if (row := json.loads(ln)).get("op") == "launch"]
         by_mode = {row["mode"]: row for row in launches}
         assert set(by_mode) == {"rpc", "json"}
+        assert by_mode["rpc"]["exts"] == [str(bridge), "builtin:tool-search", str(opt_ext)]
+        assert by_mode["json"]["exts"] == [str(bridge)]
         for mode in ("rpc", "json"):
             row = by_mode[mode]
-            assert row["exts"] == want_exts
             assert row["permission_mode"] == "bypassPermissions"
             assert row["argv"].index("--no-extensions") < row["argv"].index("-e")
             agent_dir = Path(row["agent_dir"])
             assert (agent_dir / "tool-daemons.json").read_text() == daemons_body
-            assert "subagents" not in (agent_dir / "settings.json").read_text()
+            assert "other" not in (agent_dir / "settings.json").read_text()
+            for fname in ("settings.json", "tool-daemons.json"):
+                assert stat.S_IMODE((agent_dir / fname).stat().st_mode) == 0o600
     finally:
         await cleanup_daemon(d, home, lane_id)
+
+    plain_bridge = make_bridge(tmp_path / "plain-bridge")
+    monkeypatch.setitem(
+        hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "bridge": str(plain_bridge), "extensions": [str(opt_ext)]}
+    )
+    agent_dir, _ = pi.prepare_home(home / "pi", "owner", {}, ())
+    assert not (agent_dir / "tool-daemons.json").exists()
 
 
 @pytest.mark.anyio
@@ -1258,25 +1305,29 @@ async def test_oneshot_pi_follow_and_inspect_wait_for_head_and_exit(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_missing_pi_extension_fails_loudly_naming_install_command(
+async def test_missing_or_invalid_pi_bridge_fails_closed_without_home_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
-    missing = tmp_path / "missing-agent-core"
-    install_cmd = hosts.PROFILES["pi"]["install"]
-    missing_pi = {**hosts.PROFILES["pi"], "extensions": ["builtin:tool-search", str(missing)]}
-    monkeypatch.setitem(hosts.PROFILES, "pi", missing_pi)
+    fake_home = tmp_path / "fakehome"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    install_cmd = "pi install git:example.com/org/pi-bridge"
     find_pi = {**hosts.PROFILES["role"]["find"], "model": "pi:claude-haiku-5-5"}
     monkeypatch.setitem(hosts.PROFILES["role"], "find", find_pi)
 
-    with pytest.raises(FileNotFoundError, match=r"pi install git:github\.com/yasyf/agent-core@ee2efee0b468"):
+    no_bridge = {k: v for k, v in hosts.PROFILES["pi"].items() if k not in ("bridge", "install")}
+    monkeypatch.setitem(hosts.PROFILES, "pi", no_bridge)
+    with pytest.raises(FileNotFoundError) as exc_plain:
         pi.prepare_home(home / "pi", "owner", {}, ())
+    assert "[pi].bridge" in str(exc_plain.value) and "; run:" not in str(exc_plain.value)
 
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**no_bridge, "install": install_cmd})
     d = make_test_daemon(home)
     lane_id = "lane-pi"
     try:
         d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER})
-        d.submit("lane.asked", lane_id, {"text": "fail on missing ext"})
+        d.submit("lane.asked", lane_id, {"text": "fail on missing bridge"})
         await wait_until(
             lambda: (
                 d.state[lane_id].run is None
@@ -1287,22 +1338,85 @@ async def test_missing_pi_extension_fails_loudly_naming_install_command(
         )
         runs = [x for x in d.state.of(Run) if x.lane == lane_id]
         assert runs and all(
-            r.outcome == "unstarted" and str(missing) in (r.result or "") and install_cmd in (r.result or "")
+            r.outcome == "unstarted" and "[pi].bridge" in (r.result or "") and install_cmd in (r.result or "")
             for r in runs
         )
         assert not log_file.exists()
     finally:
         await cleanup_daemon(d, home, lane_id)
 
+    bad_dir = fake_home / "bad-bridge"
+    bad_dir.mkdir()
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**no_bridge, "bridge": str(bad_dir), "install": install_cmd})
+    with pytest.raises(FileNotFoundError) as exc_bad:
+        pi.prepare_home(home / "pi", "owner", {}, ())
+    msg = str(exc_bad.value)
+    assert "[pi].bridge" in msg and "~/bad-bridge" in msg and pi.BRIDGE_ENTRY in msg and install_cmd in msg
+    assert str(fake_home) not in msg
+
     s = State()
     s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "lookup", "channel": "C1"})
     s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": lane_id})
-    s, effs = step(s, 3, "task", "ask-1", {"brief": "oneshot missing ext", "role": "find"})
+    s, effs = step(s, 3, "task", "ask-1", {"brief": "oneshot bad bridge", "role": "find"})
     eff = next(e for e in effs if e.kind == "run.start" and e.data["role"] == "find")
+    kind, _, data = await run.start("3.0", eff, s)
+    assert kind == "run.ended" and data["outcome"] == "unstarted"
+    assert "~/bad-bridge" in data["result"] and install_cmd in data["result"] and str(fake_home) not in data["result"]
+    assert not log_file.exists()
+
+
+def test_prepare_home_replaces_symlinked_destinations_without_following(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, _, _ = setup_fake_env(tmp_path, monkeypatch)
+    daemons_body = '{"daemons": {"ccx": {"exposure": "direct"}}}\n'
+    bridge = make_bridge(tmp_path / "pi-bridge", daemons=daemons_body)
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "bridge": str(bridge), "mcp": True})
+
+    agent_dir = home / "pi" / "agents" / "owner"
+    agent_dir.mkdir(parents=True)
+    victims: dict[str, Path] = {}
+    for fname in ("settings.json", "mcp.json", "tool-daemons.json"):
+        victim = tmp_path / f"victim-{fname}"
+        victim.write_text(f"sentinel-{fname}\n")
+        victims[fname] = victim
+        (agent_dir / fname).symlink_to(victim)
+
+    pi.prepare_home(home / "pi", "owner", {}, ("show",))
+    for fname, victim in victims.items():
+        dst = agent_dir / fname
+        assert not dst.is_symlink() and dst.is_file()
+        assert stat.S_IMODE(dst.stat().st_mode) == 0o600
+        assert victim.read_text() == f"sentinel-{fname}\n"
+
+    dangling = tmp_path / "dangling-target"
+    (agent_dir / "settings.json").unlink()
+    (agent_dir / "settings.json").symlink_to(dangling)
+    pi.prepare_home(home / "pi", "owner", {}, ("show",))
+    assert not dangling.exists()
+    assert not (agent_dir / "settings.json").is_symlink() and (agent_dir / "settings.json").is_file()
+    assert stat.S_IMODE((agent_dir / "settings.json").stat().st_mode) == 0o600
+
+
+@pytest.mark.anyio
+async def test_remote_pi_role_refuses_unstarted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
+    builder_pi = {**hosts.PROFILES["role"]["builder"], "model": "pi:claude-haiku-5-5"}
+    monkeypatch.setitem(hosts.PROFILES["role"], "builder", builder_pi)
+
+    async def boom(*_: Any, **__: Any) -> dict[str, Any]:
+        raise AssertionError("claim_box should not be called for remote pi")
+
+    monkeypatch.setattr(run, "claim_box", boom)
+    s = State()
+    s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "build", "channel": "C1"})
+    s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
+    s, effs = step(s, 3, "task", "ask-1", {"brief": "remote pi check", "role": "builder"})
+    eff = next(e for e in effs if e.kind == "run.start" and e.data["role"] == "builder")
     kind, _, data = await run.start("3.0", eff, s)
     assert kind == "run.ended"
     assert data["outcome"] == "unstarted"
-    assert str(missing) in data["result"] and install_cmd in data["result"]
+    assert "remote pi" in data["result"].lower()
     assert not log_file.exists()
 
 
@@ -1317,6 +1431,8 @@ async def test_live_pi_lane_refuses_capt_hook_denied_tool_call(tmp_path: Path, m
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(cli, "HOME", home)
     monkeypatch.delenv("PI_CC_EXTENSION", raising=False)
+    if bridge := os.environ.get("PI_CC_BRIDGE"):
+        monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "bridge": bridge})
     monkeypatch.setitem(hosts.PROFILES["role"], "operator", {**hosts.PROFILES["role"]["operator"], "model": "pi:haiku"})
 
     proj = tmp_path / "proj"

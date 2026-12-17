@@ -400,10 +400,6 @@ async def inherited_env(
 async def environment(run: str, role: str, *, verify: bool = False, lane_model: str | None = None) -> dict[str, str]:
     session, profile = PROFILES["session"], PROFILES["role"][role]
     extra = {"CODEX_HOME": str(codex.prepare_home(HOME / "codex"))} if codex.is_codex(profile["model"]) else {}
-    if pi.is_pi(role, profile, lane_model) and not pi.is_resident(role, profile, lane_model):
-        verbs = () if role == "owner" else profile.get("verbs", ("show", "problem", "tell"))
-        agent_dir, sess_dir = pi.prepare_home(HOME / "pi", role, profile, verbs)
-        extra |= {"PI_CODING_AGENT_DIR": str(agent_dir), "PI_CODING_AGENT_SESSION_DIR": str(sess_dir)}
     packs = os.pathsep.join([*session["packs"], *([str(PLUGIN)] if profile.get("plugin") else [])])
     repos = os.pathsep.join(str(r.clone) for r in REPOS.values() if r.clone)
     hooks = {
@@ -417,8 +413,11 @@ async def environment(run: str, role: str, *, verify: bool = False, lane_model: 
     allow = set(re.findall(r"\$\{([A-Za-z_]\w*)(?::?-[^}]*)?\}", json.dumps(profile.get("mcp", {}))))
     allow |= {"OPENAI_API_KEY"} if codex.is_codex(profile["model"]) else set()
     if pi.is_pi(role, profile, lane_model):
-        provider, _ = pi.resolve_model(role, profile, lane_model)
-        allow |= {"OPENAI_API_KEY"} if provider == "openai" else set()
+        if not pi.is_resident(role, profile, lane_model):
+            verbs = () if role == "owner" else profile.get("verbs", ("show", "problem", "tell"))
+            agent_dir, sess_dir = pi.prepare_home(HOME / "pi", role, profile, verbs)
+            extra |= {"PI_CODING_AGENT_DIR": str(agent_dir), "PI_CODING_AGENT_SESSION_DIR": str(sess_dir)}
+        allow |= {"OPENAI_API_KEY"} if pi.resolve_model(role, profile, lane_model)[0] == "openai" else set()
         extra |= PROFILES["pi"].get("env", {})
     return await inherited_env(session["env"] | profile.get("env", {}) | hooks | extra, allow=allow, verify=verify)
 
@@ -1103,7 +1102,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
     stream.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if data["role"] == JOB:
         return await start_job(id, data, state, stream, gate, head)
-    profile = PROFILES["role"][data["role"]]
+    role, profile = data["role"], PROFILES["role"][data["role"]]
     read = len(cur.inbox)
     bound = lane if isinstance(lane := state.subjects.get(data.get("lane") or ""), Lane) else None
     found: tuple[str, dict[str, Any]] | None = None
@@ -1164,21 +1163,17 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
                 write_private(stream, json.dumps(head) + "\n")
             started = {"stream": str(stream), "pid": None, "host": head["host"], "model": head["model"], "read": read}
             return "run.started", data["run"], started
-        sprite, step = profile["host"] == "remote", "ccu-" + id.replace(".", "-")
-        owner = data["role"] == "owner"
+        sprite, step, owner = profile["host"] == "remote", "ccu-" + id.replace(".", "-"), role == "owner"
         picked = bound.model if bound and owner else None
-        local = (
-            {} if sprite else await environment(data["run"], data["role"], verify=not gate.exists(), lane_model=picked)
-        )
+        if (is_pi := pi.is_pi(role, profile, picked)) and sprite:
+            raise ValueError(f"remote pi is unsupported (role {role!r})")
+        local = {} if sprite else await environment(data["run"], role, verify=not gate.exists(), lane_model=picked)
         since = bound.curated if owner and bound else 0.0
         prior = warm_run(state, data["about"], time.time(), since=since) if resuming and not sprite else None
         resume, events_only, sent = prior.session if prior else None, False, None
         if owner and prior is not None:
             sent_run, prior_sent = SENT.get(data["about"], (None, {}))
-            if sent_run == prior.id:
-                events_only, sent = True, prior_sent
-            else:
-                resume = None
+            resume, events_only, sent = (resume, True, prior_sent) if sent_run == prior.id else (None, False, None)
         current, body = await prepare_prompt(
             state, data, bound, events_only=events_only, prior_sent=sent, read_limit=read
         )
@@ -1186,10 +1181,10 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         found = await kept(state, data["about"]) if sprite and not head and not fresh else None
         resume = found["session"] if found and not found["step"] else resume
         fork = live_session(state[data["fork"]]) if data.get("fork") else None
-        argv, lead = command(data["role"], resume, not sprite, picked, rules, root=root, fork=fork, effort=effort)
+        argv, lead = command(role, resume, not sprite, picked, rules, root=root, fork=fork, effort=effort)
         if not sprite:
             head = {"type": "ccu.start", "host": "local"}
-            head |= {"driver": pi.DRIVER} if pi.is_pi(data["role"], profile, picked) else {}
+            head |= {"driver": pi.DRIVER} if is_pi else {}
             head |= {"model": profile["model"]} if codex.is_codex(profile["model"]) else {}
             head |= {"base": codex.token_usage(HOME / "codex", fork)} if fork else {}
         elif found:
@@ -1242,8 +1237,7 @@ async def start(id: str, effect: Effect, state: State) -> Outcome:
         held = quota_hold(str(error)) if profile["host"] == "remote" and not found and "workspace" not in head else {}
         return "run.ended", data["run"], {"outcome": outcome, "result": f"{type(error).__name__}: {error}"} | held
     extra = {"workspace": head["workspace"], "attach": remote("attach", head["workspace"])} if sprite else {}
-    if not sprite and pi.is_pi(data["role"], profile, picked):
-        extra |= {"driver": pi.DRIVER}
+    extra |= {"driver": pi.DRIVER} if is_pi else {}
     return "run.started", data["run"], {"stream": str(stream), "pid": pid, "host": head["host"], "read": read} | extra
 
 
