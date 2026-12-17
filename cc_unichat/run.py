@@ -849,13 +849,14 @@ def guard_stopped(state: State, run: Run) -> None:
 
 @executor("run.start")
 async def start(id: str, effect: Effect, state: State) -> Outcome:
-    data, stream = effect.data, HOME / "runs" / f"{id}.jsonl"
+    data, id = effect.data, effect.data.get("effect") or id
+    stream = HOME / "runs" / f"{id}.jsonl"
     gate, head, cur = stream.with_suffix(".pid"), header(stream)[0], state[data["run"]]
     if not gate.exists() and not head.get("agent_id") and (not cur.open or reduce.task_stopped(state, cur)):
         extra = reduce.stopped_outcome(state, cur) or {"outcome": "stopped", "result": "stopped before start"}
         return "run.ended", data["run"], extra
     if not (gate.exists() or head.get("agent_id") or head.get("workspace")) and spend.stopped(state, cur, time.time()):
-        return "run.held", data["run"], dict(data)
+        return "run.held", data["run"], dict(data) | {"effect": id}
     stream.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if data["role"] == JOB:
         return await start_job(id, data, state, stream, gate, head)
