@@ -7268,7 +7268,7 @@ async def test_checkout_keeps_configured_clones_and_falls_back_to_isolated_publi
 
         do_GET = do_POST = handle_git
 
-    # HTTPServer's bind looks up 127.0.0.1's name, which took 40 s on macOS runners.
+    # HTTPServer's bind looks up 127.0.0.1's name, which took 35 s on macOS runners.
     srv = ThreadingTCPServer(("127.0.0.1", 0), Handler)
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
