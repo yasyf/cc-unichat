@@ -302,3 +302,43 @@ praised = "speed"
 def test_a_live_case_lane_keeps_its_own_channel() -> None:
     state = live.fixture({"lanes": [{"id": "lane-main"}, {"id": "lane-meta", "channel": "web/lane-meta"}]})
     assert (state["lane-main"].channel, state["lane-meta"].channel) == ("C1", "web/lane-meta")
+
+
+async def test_a_sim_run_that_crashes_ends_every_resident_it_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cc_unichat import pi
+
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    async def crash(scenario: Scenario, home: Path, executors: Any = None) -> None:
+        resident = subprocess.Popen(["sh", "-c", "sleep 60 & wait"], start_new_session=True)
+        spawned.append(resident)
+        pi.write_meta(home, "lane-main", {"pgid": resident.pid})
+        raise RuntimeError("sim crashed")
+
+    monkeypatch.setattr(live, "play", crash)
+    with pytest.raises(RuntimeError, match="sim crashed"):
+        await live.fronted({"name": "status", "said": "status?", "answer_s": 30})
+    assert spawned[0].wait(timeout=5) is not None
+    with pytest.raises(ProcessLookupError):
+        os.killpg(spawned[0].pid, 0)
+
+
+async def test_prefix_tokens_reads_bedrock_usage_with_no_iterations(monkeypatch: pytest.MonkeyPatch) -> None:
+    import spawnllm
+    from spawnllm.backends.claude import ClaudeCliBackend
+
+    totals = iter(
+        [
+            {"input_tokens": 10, "cache_creation_input_tokens": 90, "cache_read_input_tokens": 0},
+            {"input_tokens": 5, "cache_creation_input_tokens": 15, "cache_read_input_tokens": 0},
+        ]
+    )
+
+    async def fake_run(spec: Any, backend: Any) -> Any:
+        return type("R", (), {"output": type("O", (), {"raw": ""})()})()
+
+    monkeypatch.setattr(spawnllm, "run", fake_run)
+    monkeypatch.setattr(ClaudeCliBackend, "accounting", lambda self, raw: (None, next(totals) | {"iterations": []}))
+    assert await live.prefix_tokens() == 80

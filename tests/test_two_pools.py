@@ -284,6 +284,7 @@ async def test_box_and_local_jobs_run_through_stage1_machinery_and_survive_resta
     assert "lane-a" in woke
     cc_calls = (fakes / "cc-remote").read_text()
     assert "pool claim" in cc_calls and "destroy w-1" in cc_calls
+    assert f"step m-1 --config c.yaml -- uv tool install -q -p 3.13 {run.CCU}" in cc_calls.splitlines()
 
     # 2. Failing box job exits non-zero -> outcome="failed" with captured output, box still destroyed, lane woken.
     woke.clear()

@@ -1206,11 +1206,18 @@ async function ccVisualRenderer(fig, kind, source) {
     const body = document.createElement('div');
     body.className = 'cc-hosted-visual';
     body.dataset.key = 'cc-hosted-visual';
-    body.dataset.ccScrollBox = '';
+    const box = document.createElement('div');
+    box.className = 'cc-scroll-box';
+    box.dataset.ccScrollBox = '';
     const frame = document.createElement('div');
-    frame.className = 'cc-visual-frame';
+    frame.className = 'cc-visual-frame cc-scroll-track';
     frame.dataset.ccScrollTrack = '';
-    body.appendChild(frame);
+    const hint = document.createElement('span');
+    hint.className = 'cc-scroll-hint';
+    hint.setAttribute('aria-hidden', 'true');
+    hint.textContent = 'Scroll →';
+    box.append(frame, hint);
+    body.appendChild(box);
     const loading = document.createElement('p');
     loading.className = 'cc-visual-loading';
     loading.textContent = 'Drawing…';
@@ -1953,6 +1960,10 @@ function thread(id, pageTitle = '', { composer: showComposer = true } = {}) {
 function focusCard(item, embedded = false) {
   const decision = decisionOf(item.id);
   const change = item.change ? changeOf(item.change) : null;
+  if (item.change && !change && fetchedItems.get(item.change) !== false) {
+    fetchItem(item.change);
+    return `<div class="empty-state" data-key="card-${esc(item.change)}"><h2>Loading…</h2></div>`;
+  }
   const runs = item.runs.map((id) => view.runs.find((r) => r.id === id)).filter(Boolean);
   const heading = embedded ? 'h3' : 'h2';
   const full = (!embedded && route.page === 'item') || isPrimaryDecision(item.id);
@@ -3461,6 +3472,12 @@ function renderReceipt() {
 function render() {
   if (!view) return;
   pruneAnsweredSlots();
+  const named = route.page === 'queue' ? route.id : route.params.get('focus');
+  if (named && !queueSlots().some((q) => q.id === named)) {
+    history.replaceState(null, '', lastHash = itemHref(named));
+    route = readRoute();
+    syncDriveHash(view.drive);
+  }
   renderChrome();
   renderPage();
   scheduleUndoExpiry();
@@ -3844,10 +3861,11 @@ document.addEventListener('keydown', (event) => {
   }
   const curReceipt = item && receipts.get(item.id);
   const curDecision = item && decisionOf(item.id);
-  if (!item || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;
+  const head = item?.change && changeOf(item.change)?.head;
+  if (!item || (item.change && !head) || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;
   if (event.key === 'a' && item.kind === 'change' || /^[1-9]$/.test(event.key) && item.options?.length <= 9 && item.options[Number(event.key) - 1]) {
     event.preventDefault();
-    act(`key:${item.id}`, event.key, { receiptId: item.id, label: event.key === 'a' ? 'Merge' : item.options[Number(event.key) - 1], answer: true, head: view.changes[item.change]?.head });
+    act(`key:${item.id}`, event.key, { receiptId: item.id, label: event.key === 'a' ? 'Merge' : item.options[Number(event.key) - 1], answer: true, head });
   }
 });
 
@@ -4088,7 +4106,7 @@ window.__ccuReady = async (keep = false) => {
   };
   const settled = () => {
     const s = document.getElementById('screen');
-    if (!view || !s || [...fetchedItems.values()].includes(null) || document.fonts.status !== 'loaded') return false;
+    if (!view || !s || [...fetchedItems.values()].includes(null) || [...receipts.values()].some((r) => r.pending) || document.fonts.status !== 'loaded') return false;
     return [...document.querySelectorAll('cc-page')].every((p) => {
       const cs = p.dataset.ccState;
       if (cs === 'drawing') return false;

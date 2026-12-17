@@ -6406,18 +6406,15 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
         footerUndo: Boolean(document.querySelector(`#receipt [data-undo="${{decId}}"]`)),
       }});
       await window.__ccuReady();
-      const waiters = [];
-      const nextAct = () => new Promise((r) => waiters.push(r));
+      const statuses = [];
       const origFetch = window.fetch;
       window.fetch = async (...args) => {{
         const res = await origFetch(...args);
-        if (String(args[0]) === "/act" && waiters.length) waiters.shift()(res.status);
+        if (String(args[0]) === "/act") statuses.push(res.status);
         return res;
       }};
-      const first = nextAct();
       document.querySelector(`[data-answer="${{decId}}"][data-value="Yes"]`).click();
-      const status = await first;
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await window.__ccuReady();
       const immediate = snap();
       if (!document.querySelector(".answered")) {{
         await new Promise((r) => {{
@@ -6428,12 +6425,10 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
         }});
       }}
       const settled = snap();
-      const undoWait = nextAct();
       document.querySelector(`[data-key="card-${{decId}}"] [data-undo="${{decId}}"]`).click();
-      const undoStatus = await undoWait;
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await window.__ccuReady();
       const undone = snap();
-      document.documentElement.dataset.probe = JSON.stringify({{ status, undoStatus, immediate, settled, undone }});
+      document.documentElement.dataset.probe = JSON.stringify({{ statuses, immediate, settled, undone }});
     }})()"""
     try:
         dom, _ = await picture.capture(f"{base}#/item/{dec_id}", tmp_path / "saved-tap", size=(1280, 720), wait=wait_js)
@@ -6449,7 +6444,7 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
     match = re.search(r'data-probe="([^"]*)"', dom)
     assert match is not None
     probed = json.loads(html.unescape(match[1]))
-    assert probed["status"] == 200 and probed["undoStatus"] == 200
+    assert probed["statuses"] == [200, 200]
     assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
     imm, settled, undone = probed["immediate"], probed["settled"], probed["undone"]
     assert imm["answered"] == "" and imm["cardUndo"] is True and imm["footerUndo"] is True
@@ -7009,6 +7004,88 @@ async def test_mermaid_hides_raw_source_while_rendering(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
+async def test_wide_mermaid_shows_scroll_cue_and_fade_at_390(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    wide = (
+        "flowchart LR\n"
+        "  A[Receive order] --> B[Validate items] --> C[Reserve stock]"
+        " --> D[Authorize card] --> E[Write ledger] --> F[Publish event] --> G[Send receipt]"
+    )
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Show pipeline"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit(
+        "page",
+        "ask-1",
+        {"title": "Pipeline", "blocks": [{"kind": "visual", "visual": "mermaid", "source": wide}]},
+    )
+    page_id = f"page-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = """(async () => {
+      await window.__ccuReady();
+      const fig = document.querySelector("#cc-page-view")?.shadowRoot?.querySelector('[data-cc-visual="mermaid"]');
+      const box = fig?.querySelector("[data-cc-scroll-box]"), track = box?.querySelector("[data-cc-scroll-track]");
+      const hint = box?.querySelector(":scope > .cc-scroll-hint"), bar = fig?.querySelector(".cc-visual-bar");
+      const settle = async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        if (box) await Promise.all(box.getAnimations({ subtree: true }).map((a) => a.finished.catch(() => {})));
+        await new Promise((r) => requestAnimationFrame(r));
+      };
+      const snap = () => {
+        const before = box ? getComputedStyle(box, "::before") : null;
+        const after = box ? getComputedStyle(box, "::after") : null;
+        const hR = hint?.getBoundingClientRect(), tR = track?.getBoundingClientRect(), bR = bar?.getBoundingClientRect();
+        return {
+          boxClass: Boolean(box?.classList.contains("cc-scroll-box")),
+          barOutside: Boolean(box && bar && !box.contains(bar)),
+          clientW: track?.clientWidth ?? 0, scrollW: track?.scrollWidth ?? 0,
+          left: box?.dataset.scrollLeft ?? null, right: box?.dataset.scrollRight ?? null,
+          hintText: hint?.textContent ?? null, hintDisplay: hint ? getComputedStyle(hint).display : null,
+          hintW: hR ? Math.round(hR.width) : 0,
+          stacked: Boolean(hR && tR && bR && hR.top >= tR.bottom && bR.top >= hR.bottom),
+          before: [before?.content ?? null, before?.opacity ?? null],
+          after: [after?.content ?? null, after?.opacity ?? null, after?.backgroundImage?.includes("linear-gradient")],
+        };
+      };
+      await settle();
+      const start = snap();
+      if (track) track.scrollLeft = track.scrollWidth;
+      await settle();
+      document.documentElement.dataset.probe = JSON.stringify({ start, end: snap() });
+    })()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{base}#/page/{page_id}", tmp_path / "mermaid-scroll-390", size=(390, 720), wait=wait_js
+        )
+    finally:
+        server.close()
+        for timer in (channel.timer, daemon.timer):
+            if timer:
+                timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    probed = json.loads(html.unescape(match[1]))
+    start, end = probed["start"], probed["end"]
+    assert start["boxClass"] is True and start["barOutside"] is True and start["stacked"] is True
+    assert 0 < start["clientW"] < 390 and start["scrollW"] > start["clientW"] + 100
+    assert (start["left"], start["right"]) == (None, "1")
+    assert start["hintText"] == "Scroll →" and start["hintDisplay"] == "flex" and start["hintW"] > 0
+    assert start["before"] == ['""', "0"] and start["after"] == ['""', "1", True]
+    assert (end["left"], end["right"], end["hintDisplay"]) == ("1", None, "none")
+    assert end["before"] == ['""', "1"] and end["after"] == ['""', "0", True]
+
+
+@pytest.mark.anyio
 async def test_drive_switch_shows_destination_loading_and_retires_old_stream(tmp_path: Path) -> None:
     now = 1_700_000_100.0
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
@@ -7169,22 +7246,19 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
         cardUndo: Boolean(document.querySelector(`[data-key="card-${{dec1}}"] [data-undo="${{dec1}}"]`)),
       }});
       await window.__ccuReady();
-      const acts = [], waiters = [];
-      const nextAct = () => new Promise((r) => waiters.push(r));
+      const acts = [], statuses = [];
       const origFetch = window.fetch;
       window.fetch = async (...args) => {{
         if (String(args[0]) === "/act") acts.push(JSON.parse(args[1].body).action);
         const res = await origFetch(...args);
-        if (String(args[0]) === "/act" && waiters.length) waiters.shift()(res.status);
+        if (String(args[0]) === "/act") statuses.push(res.status);
         return res;
       }};
       const btn = document.querySelector(`[data-answer="${{dec1}}"][data-value="Yes"]`);
       const rect = btn.getBoundingClientRect();
       const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
-      const ansWait = nextAct();
       btn.click();
-      const ansStatus = await ansWait;
-      await raf2();
+      await window.__ccuReady();
       const immediate = snap();
       await waitDom(() => (
         document.querySelector(`[data-key="card-${{dec1}}"] .answered`)
@@ -7200,22 +7274,18 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
       const actsAfterSecondClick = [...acts];
       document.querySelector('[data-step="1"]').click();
       await waitDom(() => document.querySelector(`[data-key="card-${{dec2}}"]`));
-      const ans2Wait = nextAct();
       document.querySelector(`[data-answer="${{dec2}}"][data-value="Yes"]`).click();
-      const ans2Status = await ans2Wait;
       await waitDom(() => document.querySelector(`[data-key="card-${{dec2}}"] .answered`));
       const railOrder = [...document.querySelectorAll(".queue-rail li")].map((el) => el.dataset.key);
       document.querySelector(`[data-key="rail-${{dec1}}"] a`).click();
       await waitDom(() => document.querySelector(`[data-key="card-${{dec1}}"]`));
-      const undoWait = nextAct();
       document.querySelector(`[data-key="card-${{dec1}}"] [data-undo="${{dec1}}"]`).click();
-      const undoStatus = await undoWait;
-      await raf2();
+      await window.__ccuReady();
       const undoImmediate = snap();
       await waitDom(() => document.querySelector(".nav-count")?.textContent?.trim() === "1");
       const undoSettled = snap();
       document.documentElement.dataset.probe = JSON.stringify({{
-        ansStatus, ans2Status, undoStatus, immediate, settled, hitCard, hitAnswer, dec2InDom,
+        statuses, immediate, settled, hitCard, hitAnswer, dec2InDom,
         actsAfterSecondClick, railOrder, acts, undoImmediate, undoSettled,
       }});
     }})()"""
@@ -7233,7 +7303,7 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
     match = re.search(r'data-probe="([^"]*)"', dom)
     assert match is not None
     got = json.loads(html.unescape(match[1]))
-    assert got["ansStatus"] == 200 and got["ans2Status"] == 200 and got["undoStatus"] == 200
+    assert got["statuses"] == [200, 200, 200]
     assert got["immediate"]["card"] == f"card-{dec_1}" and got["immediate"]["cardUndo"] is True
     assert got["immediate"]["receipt"].startswith("✓ Saved · Yes")
     assert got["settled"]["card"] == f"card-{dec_1}" and got["settled"]["nav"] == "1"
@@ -7257,6 +7327,138 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
     assert got["undoSettled"]["btns"] == got["undoImmediate"]["btns"]
     assert daemon.state[dec_1].open is True and daemon.state[dec_1].answer is None
     assert daemon.state[dec_2].open is False and daemon.state[dec_2].answer == "Yes"
+
+
+async def link_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    story: Story,
+    link: str,
+    mode: str,
+    size: tuple[int, int],
+    *,
+    closes: bool = False,
+) -> tuple[dict[str, Any], Daemon]:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    (daemon := Daemon(Log(tmp_path / "log.db"), {})).finish(story.state)
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    setup = """(async () => {
+      window.raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const screen = document.getElementById("screen");
+      const all = (sel) => [screen, ...screen.querySelectorAll("cc-page")].flatMap((n) => [...((n.shadowRoot ?? n).querySelectorAll(sel))]);
+      window.controls = () => all("[data-answer], [data-cc-answer]");
+      window.live = () => controls().filter((el) => !el.disabled);
+      window.text = () => [screen, ...screen.querySelectorAll("cc-page")].map((n) => (n.shadowRoot ?? n).textContent).join(" ");
+      window.closedShown = () => location.hash.startsWith("#/item/") && !live().length && text().includes("Merge");
+      window.settle = async () => { await raf2(); await Promise.allSettled(sent); await raf2(); return acts; };
+      await window.__ccuReady();
+      while (screen.textContent.includes("Loading") || !(live().length || closedShown())) await raf2();
+      window.acts = [];
+      window.sent = [];
+      const origFetch = window.fetch;
+      window.fetch = (...args) => {
+        if (String(args[0]) === "/act") acts.push(JSON.parse(args[1].body).action);
+        const p = origFetch(...args);
+        sent.push(p);
+        return p;
+      };
+    })()"""
+    closed = "(async () => { while (!closedShown()) await raf2(); })()"
+    seen = """(() => ({
+      hash: location.hash,
+      text: text(),
+      live: live().length,
+      targets: [...(live().length ? live().slice(0, 1) : controls()), document.querySelector("#page-heading h1")]
+        .filter(Boolean).map((el) => { const r = el.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }),
+    }))()"""
+    key = {"key": "1", "code": "Digit1", "text": "1", "windowsVirtualKeyCode": 49}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        metrics = {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": False}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+        await devtools.evaluate(setup, session)
+        if closes:
+            daemon.submit("decision.answered", APPROVAL, {"answer": "Merge", "head": H1, "source": "slack"})
+            await devtools.evaluate(closed, session)
+        shown = await devtools.evaluate(seen, session)
+        if mode == "key":
+            for kind in ("keyDown", "keyUp"):
+                await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
+        for x, y in shown["targets"] if mode == "click" else []:
+            for kind in ("mousePressed", "mouseReleased"):
+                click = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+                await devtools.call("Input.dispatchMouseEvent", click, session)
+        return json.dumps(shown | {"acts": await devtools.evaluate("settle()", session)}), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        probe, _ = await picture.capture(base + link, tmp_path / "link", size=size)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+    return json.loads(probe), daemon
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("size", [(390, 844), (1280, 800)], ids=["phone", "desktop"])
+@pytest.mark.parametrize("mode", ["key", "click"])
+@pytest.mark.parametrize("stage", ["pending", "merged", "closes"])
+@pytest.mark.parametrize("link", [f"#/queue/{APPROVAL}", f"#/lane/lane-hot?focus={APPROVAL}"], ids=["queue", "focus"])
+async def test_a_link_naming_one_item_answers_only_that_item_and_shows_it_once_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link: str, stage: str, mode: str, size: tuple[int, int]
+) -> None:
+    story = board()
+    if stage == "merged":
+        story("decision.answered", APPROVAL, answer="Merge", head=H1, source="slack")
+        story("github", "o/r", guid="g1", event="pull_request", numbers=[7], state="merged", head=H1)
+    got, daemon = await link_probe(tmp_path, monkeypatch, story, link, mode, size, closes=stage == "closes")
+    assert daemon.state["dec-9"].open and daemon.state["dec-9"].answer is None
+    assert daemon.state[APPROVAL].answer == "Merge"
+    if stage == "pending":
+        assert got["live"] > 0 and got["acts"] and all(a.endswith(f":{APPROVAL}") for a in got["acts"])
+    else:
+        assert got["hash"].startswith(f"#/item/{quote(APPROVAL, safe='')}")
+        assert (got["live"], got["acts"]) == (0, []) and "Roll back?" not in got["text"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["key", "click"])
+@pytest.mark.parametrize(
+    "link",
+    [
+        f"#/queue/{APPROVAL}?drive=ask-7",
+        f"#/lane/lane-a?focus={APPROVAL}&drive=ask-7",
+        f"#/queue/{APPROVAL}?show=decisions&drive=ask-7",
+    ],
+    ids=["queue", "focus", "decisions"],
+)
+async def test_an_approval_opened_in_another_drive_merges_at_its_change_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link: str, mode: str
+) -> None:
+    story = board()
+    for ask in ("ask-1", "ask-7"):
+        story("task", ask, brief="Work", needs={"node": "work"})
+    got, daemon = await link_probe(tmp_path, monkeypatch, story, link, mode, (1280, 800))
+    assert got["acts"] and all(a.endswith(f":{APPROVAL}") for a in got["acts"])
+    assert (daemon.state[APPROVAL].answer, daemon.state[PR].approved) == ("Merge", H1)
+    assert daemon.state["dec-9"].open and daemon.state["dec-9"].answer is None
 
 
 @pytest.mark.anyio
@@ -7389,14 +7591,10 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
       window.until = async (sel) => { let el; while (!(el = inPage(sel))) await raf2(); return el; };
       await window.__ccuReady();
       window.acts = [];
-      window.statuses = [];
       const origFetch = window.fetch;
-      window.fetch = async (...args) => {
-        if (String(args[0]) !== "/act") return origFetch(...args);
-        acts.push(JSON.parse(args[1].body).action);
-        const res = await origFetch(...args);
-        statuses.push(res.status);
-        return res;
+      window.fetch = (...args) => {
+        if (String(args[0]) === "/act") acts.push(JSON.parse(args[1].body).action);
+        return origFetch(...args);
       };
     })()"""
     close = 'until("dialog.cc-lightbox[open] .cc-lightbox-close")'
@@ -7440,8 +7638,7 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
       return at === el;
     })()"""
     after = """(async () => {
-      await raf2();
-      while (statuses.length < acts.length) await raf2();
+      await window.__ccuReady();
       return [acts.length, Boolean(inPage("dialog.cc-lightbox[open]"))];
     })()"""
 
