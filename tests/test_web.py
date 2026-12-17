@@ -17665,11 +17665,12 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
 
 
 @pytest.mark.anyio
+@pytest.mark.own_chrome
 async def test_drive_shell_locks_cached_preview_choices_on_rebuilt_back_until_fresh_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     try:
-        picture.chrome()
+        chrome_bin = picture.chrome()
     except picture.PictureError as error:
         pytest.skip(str(error))
 
@@ -17834,17 +17835,7 @@ async def test_drive_shell_locks_cached_preview_choices_on_rebuilt_back_until_fr
             f"'[data-answer=\"{dec1}\"][data-value=\"Keep weekly\"]:not([disabled])'))",
             "initial-cached",
         )
-        # Hold a Web Lock so Chromium discards the page on navigation and performs a rebuilt Back.
-        await devtools.evaluate(
-            """new Promise((resolve) => {
-              window.__inst = 1;
-              navigator.locks.request('rebuilt-back', () => {
-                resolve(true);
-                return new Promise(() => {});
-              });
-            })""",
-            session,
-        )
+        await devtools.evaluate("window.__inst = 1; true", session)
 
         await devtools.evaluate(f"location.assign({json.dumps(f'{base}plain-away')}); true", session)
         await wait_js("location.pathname === '/plain-away' && document.readyState === 'complete'", "plain-away-loaded")
@@ -17988,6 +17979,13 @@ async def test_drive_shell_locks_cached_preview_choices_on_rebuilt_back_until_fr
         await devtools.evaluate(raf2, session)
         return json.dumps(result), b""
 
+    orig_exec = asyncio.create_subprocess_exec
+
+    async def launch_no_bfcache(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        extra = ("--disable-back-forward-cache", "--disable-features=BackForwardCache") if chrome_bin in args else ()
+        return await orig_exec(*args, *extra, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch_no_bfcache)
     monkeypatch.setattr(picture, "drive", drive)
     try:
         await picture.capture(
