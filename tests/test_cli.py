@@ -1857,13 +1857,12 @@ async def test_synthetic_restart_preserves_multiple_active_http_box_followers_wh
     real_start, real_daemon = asyncio.start_server, cli.Daemon
 
     async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
-        if port == web.PORT:
-            server = await real_start(callback, host, 0, **kw)
-            local_ports.append(server.sockets[0].getsockname()[1])
-            return server
-        if local_ports and port == local_ports[-1]:
+        if host == "100.64.0.1":
             return await real_start(callback, "127.0.0.1", http_port, **kw)
-        return await real_start(callback, host, 0, **kw)
+        server = await real_start(callback, host, 0, **kw)
+        if port == web.PORT:
+            local_ports.append(server.sockets[0].getsockname()[1])
+        return server
 
     async def subscribed(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
         return "transport.up", intake.TRANSPORT, {"attempt": effect.data["attempt"]}
@@ -1907,7 +1906,7 @@ async def test_synthetic_restart_preserves_multiple_active_http_box_followers_wh
         return daemon
 
     async def fake_tailscale() -> dict[str, Any]:
-        return {"name": "mac.tail.ts.net", "addresses": ["127.0.0.1"], "login": "u@x", "https": False}
+        return {"name": "mac.tail.ts.net", "addresses": ["100.64.0.1"], "login": "u@x", "https": False}
 
     async def fake_whois(*args: str) -> str:
         return json.dumps({"Node": {"Name": "w-rem.tail.ts.net"}})
@@ -1965,6 +1964,8 @@ async def test_synthetic_restart_preserves_multiple_active_http_box_followers_wh
         assert len(d1.followers) == 3
 
         http_idle.connect(("127.0.0.1", http_port))
+        while not d1.reading:
+            await asyncio.sleep(0)
         sse_sock.connect(("127.0.0.1", local_ports[-1]))
         sse_sock.sendall(b"GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         assert await asyncio.wait_for(asyncio.to_thread(sse_sock.recv, 64), 5.0)
