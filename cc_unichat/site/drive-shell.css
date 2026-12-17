@@ -339,6 +339,7 @@ html[data-shell="drive"] .app-shell {
   padding: 18px 22px 20px;
   box-shadow: 0 4px 18px #1c352608;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   min-width: 0;
 }
@@ -368,13 +369,49 @@ html[data-shell="drive"] .app-shell {
 
 .ds-lead {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
+  min-width: 0;
 }
 
 .ds-diff {
   font-size: 13.5px;
   line-height: 1.48;
   color: #3f4b43;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ds-diff .cite-link,
+.ds-detail-body .cite-link {
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.ds-lead-cite {
+  padding: 10px 12px;
+  border: 1px solid #d5ddd6;
+  border-radius: 10px;
+  background: #f9fbf8;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ds-lead-cite-body {
+  max-height: min(30vh, 200px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.ds-lead-cite-foot {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .ds-rec-banner {
@@ -791,15 +828,18 @@ html[data-shell="drive"] .app-shell {
   margin-top: 12px;
   display: grid;
   gap: 12px;
+  min-width: 0;
   font-size: 13px;
   line-height: 1.55;
   color: #424e46;
+  overflow-wrap: anywhere;
 }
 
 .ds-evidence-link {
   color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 2px;
+  overflow-wrap: anywhere;
 }
 
 .ds-table-wrap {
@@ -1083,6 +1123,9 @@ html[data-shell="drive"] .app-shell {
 
   .ds-diff {
     font-size: 12px;
+  }
+
+  .ds-diff:not(:has(a, button)) {
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
