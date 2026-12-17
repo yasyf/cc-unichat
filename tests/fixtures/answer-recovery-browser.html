@@ -69,11 +69,16 @@
       return undefined;
     };
 
-    const readCurrent = async (meta) => {
-      if (typeof window.__fixtureBoot === 'function') return window.__fixtureBoot(meta);
-      if (window.__fixtureBoot && typeof window.__fixtureBoot === 'object') return window.__fixtureBoot;
-      return transport.readCurrent(meta);
-    };
+    let initialBoot = null;
+    if (window.__fixtureBoot && typeof window.__fixtureBoot === 'object') {
+      initialBoot = window.__fixtureBoot;
+    } else if (injected && typeof window.__fixtureBoot !== 'function') {
+      initialBoot = injected.readCurrent();
+    }
+
+    const readCurrent = initialBoot
+      ? null
+      : async (meta) => (typeof window.__fixtureBoot === 'function' ? window.__fixtureBoot(meta) : transport.readCurrent(meta));
 
     const resolveCurrent = async (refCurrent, meta) => {
       const fromWindow = resolveInjectedRef(refCurrent);
@@ -85,6 +90,8 @@
       root,
       driveId,
       decisionId,
+      current: initialBoot ? (initialBoot.current !== undefined ? initialBoot.current : initialBoot) : null,
+      asOf: initialBoot ? (initialBoot.as_of ?? initialBoot.asOf ?? null) : null,
       readCurrent,
       resolveCurrent,
       readStatus: transport.readStatus,

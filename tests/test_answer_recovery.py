@@ -499,14 +499,20 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
     wait_js = """(async () => {
       const frame = document.getElementById("fixture");
-      const loadUrl = (url) => new Promise((resolve) => {
-        frame.addEventListener("load", () => resolve(), { once: true });
-        frame.src = url;
-      });
-      const reloadFrame = () => new Promise((resolve) => {
-        frame.addEventListener("load", () => resolve(), { once: true });
-        frame.contentWindow.location.reload();
-      });
+      const loadUrl = async (url) => {
+        await new Promise((resolve) => {
+          frame.addEventListener("load", () => resolve(), { once: true });
+          frame.src = url;
+        });
+        await frame.contentWindow.__fixture.waitBoot();
+      };
+      const reloadFrame = async () => {
+        await new Promise((resolve) => {
+          frame.addEventListener("load", () => resolve(), { once: true });
+          frame.contentWindow.location.reload();
+        });
+        await frame.contentWindow.__fixture.waitBoot();
+      };
       const metrics = async (decision) => (await fetch(`/fixture/metrics?decision=${decision}`)).json();
       const snap = () => {
         const win = frame.contentWindow;
