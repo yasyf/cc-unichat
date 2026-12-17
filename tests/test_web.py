@@ -20594,6 +20594,7 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
     orig_stream = channel.stream
     streams: list[asyncio.StreamWriter] = []
     held_lane: str | None = None
+    closing = False
     probe_started, release_probe, probe_closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def wrapped_stream(
@@ -20604,11 +20605,13 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             probe_started.set()
             await release_probe.wait()
             try:
-                await orig_stream(reader, writer, after, query)
+                if not closing and not writer.is_closing():
+                    await orig_stream(reader, writer, after, query)
             finally:
                 probe_closed.set()
             return
-        await orig_stream(reader, writer, after, query)
+        if not closing and not writer.is_closing():
+            await orig_stream(reader, writer, after, query)
 
     monkeypatch.setattr(web, "COALESCE", 0.05)
     monkeypatch.setattr(channel, "stream", wrapped_stream)
@@ -20710,15 +20713,6 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                       window.__citeTrusted.push({{ open: hit.dataset.ccOpen, mode: e.detail > 0 ? 'pointer' : 'key' }});
                     }}
                   }}, true);
-                  for (const kind of ['pointerover', 'focusin']) {{
-                    window.addEventListener(kind, (e) => {{
-                      if (!e.isTrusted) return;
-                      const hit = e.composedPath?.().find(
-                        (n) => n instanceof Element && n.matches?.('.cc-cite-link[data-cc-open]'),
-                      );
-                      if (hit) window.__citeInspect.push({{ open: hit.dataset.ccOpen, kind }});
-                    }}, true);
-                  }}
                   const fold = document.querySelector('.ds-detail-fold');
                   if (fold && !fold.open) fold.querySelector('summary')?.click();
                   if ({json.dumps(with_draft)}) {{
@@ -20746,6 +20740,21 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                   );
                 }})()""",
                 f"ready:{tag}",
+            )
+            await devtools.evaluate(
+                """(() => {
+                  const root = document.querySelector('#ds-cc-page').shadowRoot;
+                  for (const kind of ['pointerover', 'focusin']) {
+                    root.addEventListener(kind, (e) => {
+                      if (!e.isTrusted) return;
+                      const hit = e.composedPath?.().find(
+                        (n) => n instanceof Element && n.matches?.('.cc-cite-link[data-cc-open]'),
+                      );
+                      if (hit) window.__citeInspect.push({ open: hit.dataset.ccOpen, kind });
+                    }, true);
+                  }
+                })()""",
+                session,
             )
             if with_draft:
                 await devtools.evaluate(
@@ -20785,7 +20794,11 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                 )
             elif mode == "hover":
                 x, y = await shadow_link_point(cite_route, f"cite:{tag}")
-                await devtools.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, session)
+                await devtools.call(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0, "pointerType": "mouse"},
+                    session,
+                )
                 cite_check = (
                     "window.__citeInspect.some("
                     f"(e) => e.open === {json.dumps(cite_route)} && e.kind === 'pointerover')"
@@ -20819,7 +20832,11 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             )
             if dismiss:
                 if mode == "hover":
-                    await devtools.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 4, "y": 4}, session)
+                    await devtools.call(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mouseMoved", "x": 4, "y": 4, "button": "none", "buttons": 0, "pointerType": "mouse"},
+                        session,
+                    )
                 else:
                     await press(esc_key)
                 await _cdp_poll(
@@ -20875,11 +20892,17 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             size=(1280, 720),
         )
     finally:
+        closing = True
         held_lane = None
         release_probe.set()
         for s in list(streams):
             s.close()
         server.close()
+        if probe_started.is_set() and not probe_closed.is_set():
+            try:
+                await asyncio.wait_for(probe_closed.wait(), timeout=1.0)
+            except TimeoutError:
+                pass
         if channel.timer:
             channel.timer.cancel()
         if daemon.timer:
