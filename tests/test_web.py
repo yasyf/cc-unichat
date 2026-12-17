@@ -18594,7 +18594,8 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 session,
             )
 
-            # Re-open deep occurrence 2 via trusted Enter key, then try Enter + Space on offscreen and header-covered Pick.
+            # Re-open deep occurrence 2 via trusted Enter key, then try Enter + Space on offscreen, header-covered,
+            # and exposed Pick plus j/k while supporting source is open; verify reference and Hide keys still work.
             await press("Enter", "Enter", 13, "\r")
             await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-fold-key-open")
             await devtools.evaluate(
@@ -18623,7 +18624,77 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
             await devtools.evaluate(raf2, session)
             await press("Enter", "Enter", 13, "\r")
             await press(" ", "Space", 32, " ")
+            exposed_pick_ready = await devtools.evaluate(
+                f"""(async () => {{
+                  const pick = document.querySelector('.ds-pick-btn[data-answer="{dec_fold}"]');
+                  pick.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  const r = pick.getBoundingClientRect();
+                  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                  pick.focus({{ preventScroll: true }});
+                  return Boolean(hit && pick.contains(hit) && document.activeElement === pick);
+                }})()""",
+                session,
+            )
+            await press("Enter", "Enter", 13, "\r")
+            await press(" ", "Space", 32, " ")
+            await devtools.evaluate("document.querySelector('#cite-popover')?.focus({ preventScroll: true }); true", session)
+            await press("j", "KeyJ", 74, "j")
+            await press("k", "KeyK", 75, "k")
+            source_open_key_guard = await devtools.evaluate(
+                f"""({{
+                  supportHidden: document.querySelector('#cite-popover')?.hidden === true,
+                  sameDecision: location.hash.includes({json.dumps(dec_fold)}),
+                }})""",
+                session,
+            )
             acts_after_covered = list(acts[acts_start:])
+
+            await devtools.evaluate(
+                f"""(async () => {{
+                  const occ1 = document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id="ruling-beacon-a"]')[0];
+                  occ1.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  occ1.focus({{ preventScroll: true }});
+                }})()""",
+                session,
+            )
+            await press("Enter", "Enter", 13, "\r")
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id=\"ruling-beacon-a\"]')[0]?.getAttribute('aria-expanded') === 'true'",
+                f"{vp_name}-key-switch-ref",
+            )
+            await devtools.evaluate(
+                f"""(async () => {{
+                  const closeBtn = document.querySelector('[data-close-cite]');
+                  closeBtn.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  closeBtn.focus({{ preventScroll: true }});
+                }})()""",
+                session,
+            )
+            await press("Enter", "Enter", 13, "\r")
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === true", f"{vp_name}-key-hide")
+            key_hide_return = await devtools.evaluate(
+                """(() => {
+                  const occ1 = document.querySelectorAll('.ds-detail-body .cite-link[data-cite-id="ruling-beacon-a"]')[0];
+                  return {
+                    supportHidden: document.querySelector('#cite-popover')?.hidden === true,
+                    focusedOcc1: document.activeElement === occ1,
+                  };
+                })()""",
+                session,
+            )
+
+            # Outside pointer click dismisses supporting source.
+            await tap_finder(occ2_finder, f"{vp_name}-reopen-occ2-outside", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-occ2-outside-open")
+            await tap_finder("document.querySelector('.ds-question')", f"{vp_name}-outside-click", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === true", f"{vp_name}-outside-dismiss")
+            await tap_finder(occ2_finder, f"{vp_name}-reopen-occ2-switch", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-occ2-switch-open")
 
             # Mutually exclusive switching: supporting -> lead -> supporting without restoring previous focus.
             await tap_finder("document.querySelector('[data-lead-cite=\"ruling-beacon-lead\"]')", f"{vp_name}-switch-lead", touch)
@@ -18653,10 +18724,19 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 session,
             )
 
-            # Escape priority: modal -> switcher -> citation -> filter.
+            # Outside pointer click on input dismisses source without stealing focus; then verify Escape priority.
             await tap_finder("document.querySelector('.ds-option-filter')", f"{vp_name}-focus-filter", touch)
+            input_dismiss = await devtools.evaluate(
+                """({
+                  supportHidden: document.querySelector('#cite-popover')?.hidden === true,
+                  focusedFilter: document.activeElement === document.querySelector('.ds-option-filter'),
+                })""",
+                session,
+            )
             await devtools.call("Input.insertText", {"text": "solar"}, session)
             await devtools.evaluate(raf2, session)
+            await tap_finder(occ1_finder, f"{vp_name}-esc-reopen-occ1", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-esc-occ1-open")
             await devtools.evaluate("document.querySelector('#cite-popover')?.focus({ preventScroll: true }); true", session)
             await press("?", "Slash", 191, "?")
             await _cdp_poll(devtools, session, "Boolean(document.querySelector('#keys-dialog[open]'))", f"{vp_name}-keys-open")
@@ -18669,7 +18749,7 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 })""",
                 session,
             )
-            await tap_finder("document.querySelector('.ds-switcher .ds-trigger')", f"{vp_name}-switcher-open", touch)
+            await press("s", "KeyS", 83, "s")
             await _cdp_poll(devtools, session, "Boolean(document.querySelector('.ds-switcher')?.open)", f"{vp_name}-switcher-opened")
             await press("Escape", "Escape", 27)
             esc_after_switcher = await devtools.evaluate(
@@ -18695,7 +18775,8 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 "document.querySelector('.ds-option-filter')?.value ?? ''", session
             )
 
-            # Deliberate visible Pick while supporting citation is open + global u suppression during citation.
+            # Deliberate visible pointer Pick dismisses supporting source first and saves once;
+            # reopening source blocks keyboard Undo (Enter/Space/u) until closed.
             await tap_finder(occ1_finder, f"{vp_name}-reopen-occ1", touch)
             await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-occ1-open")
             pick_clear = await devtools.evaluate(
@@ -18719,11 +18800,22 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 f"Boolean(document.querySelector('[data-undo=\"{dec_fold}\"]:not([disabled])'))",
                 f"{vp_name}-undo-visible",
             )
+            pick_dismissed_source = await devtools.evaluate(
+                "document.querySelector('#cite-popover')?.hidden === true", session
+            )
+            await tap_finder(occ1_finder, f"{vp_name}-reopen-occ1-undo", touch)
+            await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-occ1-undo-open")
             await devtools.evaluate(
-                f"document.querySelector('[data-undo=\"{dec_fold}\"]').scrollIntoView({{ block: 'center' }}); true",
+                f"""(async () => {{
+                  const undo = document.querySelector('[data-undo="{dec_fold}"]');
+                  undo.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  undo.focus({{ preventScroll: true }});
+                }})()""",
                 session,
             )
-            await devtools.evaluate(raf2, session)
+            await press("Enter", "Enter", 13, "\r")
+            await press(" ", "Space", 32, " ")
             await press("u", "KeyU", 85, "u")
             u_during_cite_acts = list(acts[acts_start:])
             await tap_finder("document.querySelector('[data-close-cite]')", f"{vp_name}-close-btn", touch)
@@ -18744,6 +18836,13 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 f"{vp_name}-u-undone",
             )
             u_after_close_acts = list(acts[acts_start:])
+            await press("j", "KeyJ", 74, "j")
+            j_after_close = await _cdp_poll(
+                devtools,
+                session,
+                f"location.hash.startsWith('#/queue/dec-') && !location.hash.includes({json.dumps(dec_fold)})",
+                f"{vp_name}-j-after-close",
+            )
 
             # 2. Authored cc-page: deep 50-paragraph activation, dedup/extras, duplicate shadow keys,
             #    shadow modal Escape priority, reordered shadow references, and clear on removal.
@@ -18929,17 +19028,23 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 "fold_keys": fold_keys,
                 "fold_open": fold_open,
                 "fold_return": fold_return,
+                "exposed_pick_ready": exposed_pick_ready,
+                "source_open_key_guard": source_open_key_guard,
                 "acts_after_covered": acts_after_covered,
+                "key_hide_return": key_hide_return,
                 "switch_to_lead": switch_to_lead,
                 "switch_to_support": switch_to_support,
+                "input_dismiss": input_dismiss,
                 "esc_after_modal": esc_after_modal,
                 "esc_after_switcher": esc_after_switcher,
                 "esc_after_cite": esc_after_cite,
                 "esc_after_filter": esc_after_filter,
                 "pick_clear": pick_clear,
+                "pick_dismissed_source": pick_dismissed_source,
                 "u_during_cite_acts": u_during_cite_acts,
                 "u_offscreen_acts": u_offscreen_acts,
                 "u_after_close_acts": u_after_close_acts,
+                "j_after_close": j_after_close,
                 "page_meta": page_meta,
                 "shadow_open": shadow_open,
                 "shadow_modal_esc": shadow_modal_esc,
@@ -18987,17 +19092,23 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
         assert got["orig_open"]["inOriginal"] is True, vp_name
         assert got["fold_open"]["expanded"] == ["false", "true"], vp_name
         assert got["fold_return"] == {"focusedOcc2": True, "inView": True}, vp_name
+        assert got["exposed_pick_ready"] is True, vp_name
+        assert got["source_open_key_guard"] == {"supportHidden": False, "sameDecision": True}, vp_name
         assert got["acts_after_covered"] == [], vp_name
+        assert got["key_hide_return"] == {"supportHidden": True, "focusedOcc1": True}, vp_name
         assert got["switch_to_lead"] == {"leadOpen": True, "supportHidden": True, "focusedOldOcc2": False}, vp_name
         assert got["switch_to_support"] == {"leadOpen": False, "supportHidden": False, "focusedOldLead": False}, vp_name
+        assert got["input_dismiss"] == {"supportHidden": True, "focusedFilter": True}, vp_name
         assert got["esc_after_modal"] == {"modal": False, "supportHidden": False, "filter": "solar"}, vp_name
         assert got["esc_after_switcher"] == {"switcher": False, "supportHidden": False, "filter": "solar"}, vp_name
         assert got["esc_after_cite"] == {"supportHidden": True, "filter": "solar"}, vp_name
         assert got["esc_after_filter"] == "", vp_name
         assert got["pick_clear"] == {"overlap": False, "pickHit": True}, vp_name
+        assert got["pick_dismissed_source"] is True, vp_name
         assert got["u_during_cite_acts"] == [(f"answer:{dec_fold}", "Switch solar")], vp_name
         assert got["u_offscreen_acts"] == [(f"answer:{dec_fold}", "Switch solar")], vp_name
         assert got["u_after_close_acts"] == [(f"answer:{dec_fold}", "Switch solar"), (f"undo:{dec_fold}", "")], vp_name
+        assert got["j_after_close"] is True, vp_name
         assert got["all_acts"] == [(f"answer:{dec_fold}", "Switch solar"), (f"undo:{dec_fold}", "")], vp_name
 
         assert got["page_meta"]["hasDedupedInLight"] is False, vp_name

@@ -711,6 +711,12 @@ function hasOpenCitation(decId = activeDecisionContext()?.item?.id ?? null) {
   return Boolean(decId && decisionUi.get(decId)?.leadCite && panel && controlRects(panel).length);
 }
 
+function isKeyBlockedButton(btn) {
+  return !isControlExposed(btn) || (
+    hasOpenSupportingCitation() && btn.matches('[data-answer], [data-undo], [data-ds-ask] button[type="submit"]')
+  );
+}
+
 function citationHTML(cite) {
   const head = cite.kind === 'ruling'
     ? (cite.scope ? `Your ruling · ${cite.scope}` : 'Your ruling')
@@ -2527,7 +2533,7 @@ document.addEventListener('click', (event) => {
   const kbdBtn = event.isTrusted && event.detail === 0 && !event.pointerType && origin instanceof Element
     ? origin.closest('button')
     : null;
-  if (kbdBtn && (kbdBtn === suppressKeyBtn || !isControlExposed(kbdBtn))) {
+  if (kbdBtn && (kbdBtn === suppressKeyBtn || isKeyBlockedButton(kbdBtn))) {
     event.preventDefault();
     event.stopPropagation();
   }
@@ -2582,6 +2588,9 @@ document.addEventListener('click', (event) => {
     event.stopPropagation();
     closeLeadCitation(closeLeadCite.dataset.closeLeadCite);
     return;
+  }
+  if (citeState.id && !(event.isTrusted && event.detail === 0 && !event.pointerType) && !event.target.closest('#cite-popover')) {
+    hideCitation(false);
   }
   const evidenceLink = event.target.closest('a.ds-evidence-link[href]');
   if (evidenceLink) {
@@ -2838,14 +2847,17 @@ document.addEventListener('keydown', (event) => {
   if (editable) {
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
       const form = editable.closest('form');
-      if (form) { event.preventDefault(); form.requestSubmit(); }
+      if (form) {
+        event.preventDefault();
+        if (typeof document === 'undefined' || !hasOpenSupportingCitation()) form.requestSubmit();
+      }
     }
     return;
   }
 
   if ((event.key === 'Enter' || event.key === ' ') && !event.metaKey && !event.ctrlKey && !event.altKey) {
     const btn = origin instanceof Element ? origin.closest('button') : null;
-    if (btn && ((event.repeat && btn === suppressKeyBtn) || !isControlExposed(btn))) {
+    if (btn && ((event.repeat && btn === suppressKeyBtn) || (typeof document !== 'undefined' && isKeyBlockedButton(btn)))) {
       event.preventDefault();
       event.stopPropagation();
       if (!event.repeat) suppressKeyBtn = btn;
@@ -2873,7 +2885,12 @@ document.addEventListener('keydown', (event) => {
     return;
   }
   if (!view) return;
-  if (event.key === 'j' || event.key === 'k') { event.preventDefault(); stepDecision(event.key === 'j' ? 1 : -1); return; }
+  if (event.key === 'j' || event.key === 'k') {
+    if (typeof document !== 'undefined' && hasOpenSupportingCitation()) return;
+    event.preventDefault();
+    stepDecision(event.key === 'j' ? 1 : -1);
+    return;
+  }
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); moveFocusedOption(event.key === 'ArrowDown' ? 1 : -1); return; }
   if (event.key === '/') {
     const inp = $('.ds-option-filter');
@@ -2897,7 +2914,7 @@ document.addEventListener('keyup', (event) => {
   if (event.key !== ' ' && event.key !== 'Enter') return;
   const origin = event.composedPath?.()[0] ?? event.target;
   const btn = origin instanceof Element ? origin.closest('button') : null;
-  if (event.key === ' ' && btn && (btn === suppressKeyBtn || !isControlExposed(btn))) {
+  if (event.key === ' ' && btn && (btn === suppressKeyBtn || isKeyBlockedButton(btn))) {
     event.preventDefault();
     event.stopPropagation();
   }
