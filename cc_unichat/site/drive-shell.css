@@ -1,3 +1,7 @@
+html[data-shell="drive"] {
+  scroll-padding-top: calc(var(--ds-header-height, 65px) + 12px);
+}
+
 html[data-shell="drive"] body {
   background: var(--bg);
   color: var(--ink);
@@ -1303,5 +1307,40 @@ html[data-shell="drive"] .app-shell {
   .applet-answer-card { padding: 10px 12px; }
   .applet-answer-head { margin-bottom: 8px; gap: 4px 8px; }
   .preview-choices, .preview-spotlight, .preview-drawer-list { grid-template-columns: 1fr; }
+}
+
+.ds-nav-item,
+.ds-opt-select,
+.ds-opt-compare,
+.preview-choice,
+.ds-pick-btn,
+.ds-secondary-btn,
+.ds-detail-fold > summary,
+.preview-original > summary,
+.preview-drawer-toggle {
+  scroll-margin-top: calc(var(--ds-header-height, 65px) + 12px);
+}
+
+.ds-kbd-feedback {
+  position: fixed;
+  inset-inline: 0;
+  bottom: 16px;
+  width: fit-content;
+  margin-inline: auto;
+  z-index: 95;
+  max-width: min(440px, calc(100vw - 24px));
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid #c2d6c8;
+  background: #17251e;
+  color: #f7f8f6;
+  font-size: 12.5px;
+  font-weight: 540;
+  line-height: 1.4;
+  box-shadow: 0 8px 24px #14281b33;
+}
+
+.ds-kbd-feedback[hidden] {
+  display: none;
 }
 
