@@ -2909,8 +2909,9 @@ async def test_held_pending_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             assert [before[k] for k in keys] == [H1, {"test": "in_progress", "lint": "success"}, "pending", True, *held]
             assert (await row(d, APPROVAL))["closed"] == "withdrawn" and sum(k == "publish" for k, _ in seen) == 2
             d.submit("run.ended", holder, {"outcome": "ok"})
-            d.submit("inbox.read", rid := d.state["lane-a"].run, {"read": len(d.state[rid].inbox)})
-            d.submit("run.ended", rid, {"outcome": "ok"})
+            while rid := d.state["lane-a"].run:
+                d.submit("inbox.read", rid, {"read": len(d.state[rid].inbox)})
+                d.submit("run.ended", rid, {"outcome": "ok"})
             await drain(d)
             seen[:], gh_calls[:], mark, rollup[0] = [], [], d.state.seq, {"name": "test", "conclusion": "SUCCESS"}
             if mode == "hourly":
