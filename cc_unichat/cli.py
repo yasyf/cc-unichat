@@ -291,7 +291,7 @@ def decide(ask: str, doc: Any, item: str | None, replaces: str | None, apart: bo
     click.echo(json.dumps(said | {"decision": replaces or f"dec-{said['seq']}"}, default=sorted))
 
 
-@main.command(context_settings={"ignore_unknown_options": True})
+@main.command(context_settings={"allow_interspersed_args": False})
 @click.option("--ref", help="The branch or commit you pushed; the machine checks it out first.")
 @click.option("--repo", help="The repository as owner/repo; defaults to the task's repo or the box checkout.")
 @click.option("--follow", "task", metavar="TASK", help="Follow a box job started earlier instead of a new one.")
