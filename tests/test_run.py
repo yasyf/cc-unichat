@@ -7180,7 +7180,8 @@ async def test_checkout_keeps_configured_clones_and_falls_back_to_isolated_publi
     fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from http.server import BaseHTTPRequestHandler
+    from socketserver import ThreadingTCPServer
     from urllib.parse import urlsplit
 
     real_git = shutil.which("git")
@@ -7267,7 +7268,8 @@ async def test_checkout_keeps_configured_clones_and_falls_back_to_isolated_publi
 
         do_GET = do_POST = handle_git
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    # HTTPServer's bind looks up 127.0.0.1's name, which took 40 s on macOS runners.
+    srv = ThreadingTCPServer(("127.0.0.1", 0), Handler)
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     monkeypatch.setattr(run, "PUBLIC_GIT", f"http://127.0.0.1:{port}")
