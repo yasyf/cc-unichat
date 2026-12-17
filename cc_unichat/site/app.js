@@ -1391,7 +1391,6 @@ async function ccLoadSteps(runId, after) {
 
 async function fetchItem(id, force = false, expectedDecision = null) {
   if (!force && fetchedItems.has(id)) return;
-  const hadFetched = fetchedItems.has(id);
   if (!expectedDecision && !fetchedItems.get(id)) fetchedItems.set(id, null);
   let reconciled = false;
   let updatedView = false;
@@ -1409,7 +1408,7 @@ async function fetchItem(id, force = false, expectedDecision = null) {
         if (row.kind === 'decision' && view?.decisions?.[id] === expectedDecision) {
           const { kind: _, ...dec } = row;
           view.decisions[id] = dec;
-          if (hadFetched && fetchedOf(id, 'decision')) fetchedItems.set(id, row);
+          if (fetchedOf(id, 'decision')) fetchedItems.set(id, row);
           updatedView = true;
         }
       } else {
@@ -1440,7 +1439,6 @@ async function fetchItem(id, force = false, expectedDecision = null) {
         || (route.page === 'item' && (askOf(route.id)?.tasks?.includes(id) || currentItem?.data?.ask === id))))
     || Boolean(openPage?.blocks?.some((b) => b.kind === 'run' && (!b.run || b.run === id)))
     || reconciled
-    || receipts.has(id)
     || answeredSlots.has(id)
     || lastAnswer?.id === id
     || Boolean($(`[data-key="card-${CSS.escape(id)}"]`));
