@@ -8299,3 +8299,126 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         if daemon.timer is not None:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+async def test_remote_workspace_header_replays_across_hold_box_restart_without_reclaiming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1797462000.0]
+    frees_at, frees_iso = 1797465600.0, "2026-12-17T00:00:00Z"
+    quota_err = (
+        "cc-remote: boat api HTTP 429 (start_window_exhausted): day start window exhausted "
+        f"(limit 924, cause plan, freesAt {frees_iso}); the provider returned no machine ID for ccu-1"
+    )
+    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "REPOS", {})
+    monkeypatch.setattr(run, "refresh_remote_config", lambda *_, **__: asyncio.sleep(0))
+
+    claims: list[str] = []
+    keyed_entered, keyed_release = asyncio.Event(), asyncio.Event()
+
+    async def fake_spawned(*argv: str, **_: Any) -> tuple[int, str]:
+        if argv[:3] == ("cc-remote", "pool", "claim"):
+            claims.append(argv[3])
+            if len(claims) == 1:
+                return 0, json.dumps({"workspace": "ws-1", "machine": "bx_1"})
+            if now[0] < frees_at:
+                return 1, quota_err
+            return 0, json.dumps({"workspace": f"ws-{len(claims)}", "machine": f"bx_{len(claims)}"})
+        return 0, ""
+
+    async def fake_keyed(*_: Any, **__: Any) -> None:
+        keyed_entered.set()
+        await keyed_release.wait()
+
+    def fake_detach(_argv: list[str], _stream: Path, _stdin: bytes, gate: Path, *_: Any) -> int:
+        gate.write_text("42\n")
+        return 42
+
+    async def noop(*_: Any) -> Outcome:
+        return None
+
+    async def settle_running(d: Daemon) -> None:
+        while d.running:
+            await asyncio.gather(*list(d.running))
+
+    monkeypatch.setattr(run, "spawned", fake_spawned)
+    monkeypatch.setattr(run, "keyed", fake_keyed)
+    monkeypatch.setattr(run, "detach", fake_detach)
+
+    execs = {"run.start": run.start, "run.follow": noop, "host.release": noop, "judge": noop, "title": noop}
+    db = tmp_path / "log.db"
+    daemon = Daemon(Log(db), execs, now=lambda: now[0])
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        defn = {
+            "deliverable": "Replay recorded remote workspace header across hold-box restart",
+            "items": [
+                {"id": "j1", "worker": "job", "command": "echo 1", "brief": "First box job"},
+                {"id": "j2", "worker": "job", "command": "echo 2", "brief": "Second box job hits 429"},
+                {"id": "j3", "worker": "job", "command": "echo 3", "brief": "Third box job needs new claim"},
+            ],
+        }
+        st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        j1, j2, j3 = (st["tasks"][k] for k in ("j1", "j2", "j3"))
+        await keyed_entered.wait()
+        id1, eff1 = next(
+            (i, e)
+            for i, e in daemon.log.pending()
+            if e.kind == "run.start" and (tmp_path / "runs" / f"{i}.jsonl").is_file()
+        )
+        run1 = eff1.data["run"]
+        other_box = j2 if eff1.data["about"] == j1 else j1
+        while other := [t for t in daemon.running if t.get_name() != id1]:
+            await asyncio.gather(*other)
+
+        header_path = tmp_path / "runs" / f"{id1}.jsonl"
+        assert run.header(header_path)[0]["workspace"] == "ws-1"
+        assert not header_path.with_suffix(".pid").exists()
+        assert isinstance(daemon.state[hosts.HOLD_BOX], Hold) and daemon.state[hosts.HOLD_BOX].open
+        assert len(claims) == 2
+        run3 = live_run(daemon.state, j3)
+        assert daemon.state[run3].held is not None and daemon.state[run3].wait == until(hosts.HOLD_BOX)
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*daemon.running, return_exceptions=True)
+        if daemon.timer is not None:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+    keyed_release.set()
+    restarted = Daemon(Log(db), execs, now=lambda: now[0])
+    try:
+        assert any(i == id1 for i, _ in restarted.log.pending())
+        restarted.started()
+        restarted.resume()
+        await settle_running(restarted)
+
+        assert restarted.state[hosts.HOLD_BOX].open
+        r1 = restarted.state[run1]
+        assert r1.open and r1.held is None and r1.stream == str(header_path)
+        assert r1.workspace == "ws-1" and r1.host == "bx_1" and header_path.with_suffix(".pid").exists()
+        assert len(claims) == 2
+        assert restarted.state[run3].held is not None and restarted.state[run3].wait == until(hosts.HOLD_BOX)
+
+        now[0] = frees_at
+        restarted.drain()
+        await settle_running(restarted)
+        assert not restarted.state[hosts.HOLD_BOX].open
+        assert len(claims) == 4
+        assert restarted.state[run1].workspace == "ws-1" and restarted.state[run1].stream == str(header_path)
+        later = {restarted.state[live_run(restarted.state, other_box)].workspace, restarted.state[run3].workspace}
+        assert later == {"ws-3", "ws-4"}
+        assert not restarted.state.defects and not dangling(restarted.state) and not stalled(restarted.state)
+    finally:
+        for t in list(restarted.running):
+            t.cancel()
+        if restarted.running:
+            await asyncio.gather(*restarted.running, return_exceptions=True)
+        if restarted.timer is not None:
+            restarted.timer.cancel()
+        restarted.log.db.close()
