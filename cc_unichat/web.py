@@ -199,9 +199,10 @@ def item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[s
     if isinstance(s, Task):
         ask_tasks = [t.id for t in state.of(Task) if t.ask == s.ask] if s.ask else [s.id]
         _, absorbed = pages.units(state, ask_tasks)
-        runs = [r for r in state.of(Run) if r.role != "judge" and r.about == s.id]
-        spent = pages.task_spent(s, runs, pages.produced(state))
-        return {"kind": "task"} | task_row(state, s, runs, absorbed.get(s.id, ()), at) | spent
+        runs, made = [r for r in state.of(Run) if r.role != "judge" and r.about == s.id], pages.produced(state)
+        rows = [run_row(state, r, lane_names(state), made, full=False) for r in runs if not r.open]
+        spent = pages.task_spent(s, runs, made)
+        return {"kind": "task", "run_rows": rows} | task_row(state, s, runs, absorbed.get(s.id, ()), at) | spent
     if isinstance(s, Change):
         return {"kind": "change"} | change_row(state, s, lane_names(state))
     if isinstance(s, Run):
@@ -256,7 +257,13 @@ def today_runs(state: State, at: float, drive: str | None = None) -> list[dict[s
 
 
 def project(
-    state: State, at: float, drive: str | None = None, about: str | None = None, *, slim: bool = False
+    state: State,
+    at: float,
+    drive: str | None = None,
+    about: str | None = None,
+    *,
+    slim: bool = False,
+    spent: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Everything the dashboard draws for one drive at time `at`, as one JSON value: a pure function of state."""
     all_posts, live_asks = pages.posts_by(state), list(state.live(Ask))
@@ -364,7 +371,11 @@ def project(
         )
     ]
     runs_by, made_by = pages.grouped(staff, lambda r: r.about), pages.produced(state)
-    keep = set() if slim else today_ids | {r.id for t in tasks for r in runs_by[t.id]}
+    pr_on = {x for c in live_changes for x in (c.id, c.approval) if x}
+    q_asks = {a.id for a in asks if a.about in pr_on}
+    pr_about = {c.id for c in live_changes} | q_asks | {t.id for t in tasks if t.ask in q_asks}
+    pr_keep = {r.id for a in pr_about for r in runs_by[a]}
+    keep = pr_keep if slim else today_ids | pr_keep | {r.id for t in tasks for r in runs_by[t.id]}
     runs = [run_row(state, r, names, made_by, full=False) for r in staff if r.open or r.id in keep]
     inc = [
         {"id": a.id, "title": pages.ask_heading(state, a, 72), "drive": homes[a.id]}
@@ -404,9 +415,16 @@ def project(
         )
         for a in asks
     }
+    def task_cost(t: Task, rs: Sequence[Run]) -> dict[str, Any]:
+        if spent is not None and (hit := spent.get(t.id)) is not None and hit[0] == t.open:
+            return hit[1]
+        got = pages.task_spent(t, rs, made_by)
+        if spent is not None:
+            spent[t.id] = (t.open, got)
+        return got
+
     out["tasks"] = {
-        t.id: task_row(state, t, rs := runs_by[t.id], absorbed.get(t.id, ()), at, full=False)
-        | pages.task_spent(t, rs, made_by)
+        t.id: task_row(state, t, rs := runs_by[t.id], absorbed.get(t.id, ()), at, full=False) | task_cost(t, rs)
         for t in tasks
     }
     out |= {"runs": runs, "changes": {c.id: change_row(state, c, names) for c in live_changes}}
@@ -640,6 +658,7 @@ class Web:
         self.daemon, self.owner = daemon, owner
         self.drives: dict[asyncio.Event, str] = {}
         self.slim: dict[asyncio.Event, bool] = {}
+        self.spent: dict[str, tuple[bool, dict[str, Any]]] = {}
         self.token = webhook.secret(daemon.log.path.parent, "web-token").decode()
         self.streams: dict[asyncio.Event, dict[str, Any]] = {}
         self.digests: dict[asyncio.Event, list[dict[str, Any]]] = {}
@@ -673,8 +692,19 @@ class Web:
 
     def changed(self, before: State, after: State, event: Event) -> None:
         if not self.streams:
+            self.spent.clear()
             return
-        m = moment(event, after, lane_names(after))
+        was_sub, cur_sub = before.subjects.get(event.subject), after.subjects.get(event.subject)
+        if event.kind.startswith(("context.", "change.")) or event.kind == "github":
+            self.spent.clear()
+        elif isinstance(cur_sub, Run) and (
+            not isinstance(was_sub, Run)
+            or (was_sub.started, was_sub.finished, was_sub.dollars)
+            != (cur_sub.started, cur_sub.finished, cur_sub.dollars)
+        ):
+            self.spent.pop(cur_sub.about, None)
+        names = lane_names(after)
+        m = moment(event, after, names)
         was = before.subjects.get(m["subject"]) if m and m["kind"] in ("merged", "run.ended") else None
         told, said = news(before, after), [m] if m and not (isinstance(was, Change | Run) and not was.open) else []
         m_drive = moment_drive(after, live_drives(after), said[0]) if said else None
@@ -683,6 +713,13 @@ class Web:
                 p["news"] = [*p.get("news", []), *told][-PAGE:]
             if said and self.drives[woke] == m_drive:
                 p["moments"] = [*p.get("moments", []), *said][-PAGE:]
+        late = event.kind == "run.usage" and isinstance(cur_sub, Run) and not cur_sub.open and cur_sub.role != "judge"
+        if late and cur_sub != was_sub:
+            u_drive = run_home(after, live_drives(after), cur_sub)
+            u_row = run_row(after, cur_sub, names, pages.produced(after), full=False)
+            for woke, p in self.streams.items():
+                if self.slim[woke] and self.drives[woke] == u_drive:
+                    p.setdefault("runs", {})[cur_sub.id] = u_row
         if self.timer is None:
             self.timer = asyncio.get_running_loop().call_later(COALESCE, self.flush)
 
@@ -692,11 +729,11 @@ class Web:
             self.timer = None
         after, now = self.daemon.state, self.daemon.now()
         keys = {(self.drives[w], self.slim[w]) for w in self.streams}
-        views = {k: (v := project(after, now, k[0], **({"slim": True} if k[1] else {})), fingerprints(v)) for k in keys}
+        views = {k: (v := project(after, now, k[0], slim=k[1], spent=self.spent), fingerprints(v)) for k in keys}
         for woke, p in self.streams.items():
             sent, (view, shown) = self.digests[woke], views[(self.drives[woke], self.slim[woke])]
-            told, said = p.get("news", []), p.get("moments", [])
-            if shown == sent[1] and not told and not said:
+            told, said, updated = p.get("news", []), p.get("moments", []), p.get("runs", {})
+            if shown == sent[1] and not told and not said and not updated:
                 continue
             delta = diff_view(sent[0], shown, view)
             p |= {"seq": after.seq, "view": delta, "news": told, "moments": said}
@@ -759,6 +796,7 @@ class Web:
             method, target, _ = head[0].split(" ", 2)
             headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:] if line)}
             path, _, query = target.partition("?")
+            accept = headers.get("accept-encoding", "")
             signed = secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
             if path == "/box":  # a box caller rides through a restart: hold it till ready
                 await self.daemon.wait_ready()
@@ -779,7 +817,8 @@ class Web:
             elif method == "GET" and path == "/history":
                 qs = parse_qs(query, keep_blank_values=True)
                 b, drive = (qs[k][0] if k in qs else None for k in ("before", "drive"))
-                reply = response(200, json.dumps(self.page(before=int(b) if b else None, drive=drive)).encode())
+                body = json.dumps(self.page(before=int(b) if b else None, drive=drive)).encode()
+                reply = response(200, body, accept=accept)
             elif method == "GET" and api:
                 s, out = self.daemon.state, {"error": FORBIDDEN}
                 if signed and path == "/api/runs":
@@ -793,7 +832,7 @@ class Web:
                 elif signed:
                     out = item_row(s, unquote(path[10:]), self.daemon.now(), self.daemon.log)
                 body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
-                reply = response(403 if not signed else 200 if out else 404, body)
+                reply = response(403 if not signed else 200 if out else 404, body, accept=accept)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
                 body = json.loads(await reader.readexactly(int(headers.get("content-length", "0"))))
                 raw = None if local else await run("tailscale", "whois", "--json", writer.get_extra_info("peername")[0])
@@ -815,7 +854,7 @@ class Web:
                     owns = local or (who is not None and who["UserProfile"]["LoginName"] == self.owner)
                     _, reply = await self.act(body, same and signed and owns)
             else:
-                _, reply = served(path, self.token, headers.get("accept-encoding", ""))
+                _, reply = served(path, self.token, accept)
             writer.write(reply)
             await writer.drain()
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -843,7 +882,8 @@ class Web:
         drive, about, slim = (qs[k][0] if k in qs else None for k in ("drive", "about", "slim"))
         woke, pending, gz, compact = asyncio.Event(), {}, zlib.compressobj(4, wbits=31), bool(slim)
         about = replaced(self.daemon.state, about, self.daemon.log) if about else None
-        shown = fingerprints(view := project(self.daemon.state, self.daemon.now(), drive, about, slim=compact))
+        view = project(self.daemon.state, self.daemon.now(), drive, about, slim=compact, spent=self.spent)
+        shown = fingerprints(view)
         digests, raw = [shown, shown], self.snapshot(view, after, slim=compact)
         writer.write(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
