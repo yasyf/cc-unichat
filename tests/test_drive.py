@@ -6724,6 +6724,7 @@ async def test_check_result_handoff_ccu_result_and_worker_exit_commit_on_local_a
     assert real_git is not None
     home = tmp_path / "home"
     home.mkdir()
+    (home / "config.toml").write_text("[remote]\n")
     monkeypatch.setattr(run, "HOME", home)
     monkeypatch.setattr(run.effects, "HOME", home)
     monkeypatch.setattr(run.effects, "URL", "")
@@ -6854,6 +6855,7 @@ async def test_check_result_handoff_ccu_result_and_worker_exit_commit_on_local_a
         "elif args[:1] == ['step']:\n"
         f"    open({json.dumps(str(step_args_log))}, 'a').write(json.dumps(args) + '\\n')\n"
         "    cmd = args[args.index('--') + 1 :]\n"
+        "    if cmd[0] == 'uv': raise SystemExit(0)\n"
         "    with tempfile.TemporaryDirectory() as box_home:\n"
         "        env = {k: v for k, v in os.environ.items() if not k.startswith('CCU_')}\n"
         "        env['HOME'] = box_home\n"
@@ -8491,6 +8493,8 @@ async def test_remote_claim_interrupted_before_reply_replays_same_step_across_re
     claim_entered, claim_release, claim_stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def fake_spawned(*argv: str, **_: Any) -> tuple[int, str]:
+        if argv[1:2] == ("step",):
+            return 0, ""
         assert argv[:3] == ("cc-remote", "pool", "claim")
         claims.append(step := argv[3])
         n = len(allocated) + 1
