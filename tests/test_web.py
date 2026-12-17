@@ -17812,3 +17812,275 @@ async def test_drive_shell_drops_focus_when_answer_or_next_target_changes(
 
     assert got["nextUnchanged"] == {"sameNode": True}
     assert dec3 in got["hashAfterUnchangedNext"]
+
+
+@pytest.mark.anyio
+async def test_applet_preview_original_card_lead_links_and_citations_navigate_without_overlay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/da", {"text": "Harbor replica sync"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Check replica lag", "needs": {"node": "work"}})
+    daemon.submit("page", d_a, {"title": "Harbor status", "blocks": [{"kind": "text", "text": "Replica lag is steady."}]})
+    status_page = f"page-{daemon.state.seq}"
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-9",
+                wait=None,
+                words="Keep batch ceiling under 50.",
+                scope="harbor-cap",
+                at=1_700_000_100.0,
+                source="note-9",
+            )
+        )
+    )
+    lead = (
+        f"Per {{ruling-9|Standing ceiling}}, check {{{status_page}|Harbor status}} "
+        "and {not-a-route|plain note} before deciding."
+    )
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep nightly sync?",
+                "blocks": [
+                    {"kind": "text", "text": lead},
+                    {"kind": "options", "options": [{"label": "Keep"}, {"label": "Hourly"}]},
+                ],
+            }
+        },
+    )
+    dec = f"dec-{daemon.state.seq}"
+    daemon.submit("decision.answered", dec, {"answer": "Keep", "source": "slack"})
+
+    channel = web.Web(daemon)
+    orig_served, orig_act = web.served, channel.act
+    act_posts: list[tuple[str, str]] = []
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/harbor-applet.html":
+            return 200, picture.response(200, b"<!doctype html><html><body>Harbor applet</body></html>", "text/html")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append((str(body.get("action", "")), str(body.get("value", ""))))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    start_url = f"{base}?shell=drive&clearCache=1#/queue/{dec}?drive={d_a}&applet=/test/harbor-applet.html"
+    cite_href, page_href = "#/item/ruling-9", f"/#/page/{status_page}"
+    lead_link = ".preview-original-body .ds-diff a.ds-evidence-link"
+    cite_sel = f"document.querySelector({json.dumps(f'{lead_link}[href=\"{cite_href}\"]')})"
+    page_sel = f"document.querySelector({json.dumps(f'{lead_link}[href=\"{page_href}\"]')})"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    results: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+
+        async def click(finder: str, label: str) -> None:
+            x, y = await _cdp_hit(devtools, session, finder, label)
+            await _cdp_click(devtools, session, x, y)
+
+        async def wait_applet(label: str) -> dict[str, Any]:
+            return await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const undo = document.querySelector('[data-undo]');
+                  const links = document.querySelectorAll('.preview-original-body .ds-diff a.ds-evidence-link');
+                  const hashPath = location.hash.split('?')[0];
+                  if (
+                    !location.search.includes('shell=drive')
+                    || hashPath !== {json.dumps(f"#/queue/{dec}")}
+                    || !document.querySelector('iframe.applet-frame')
+                    || !undo
+                    || links.length < 2
+                  ) return null;
+                  return {{
+                    shell: document.documentElement.dataset.shell ?? null,
+                    hasUndo: Boolean(undo),
+                    citeOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+                  }};
+                }})()""",
+                label,
+            )
+
+        async def open_fold(label: str) -> None:
+            if not await devtools.evaluate("Boolean(document.querySelector('.preview-original')?.open)", session):
+                await click("document.querySelector('.preview-original > summary')", label)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"Boolean(document.querySelector('.preview-original')?.open) && Boolean({cite_sel}) && Boolean({page_sel})",
+                f"{label}-open",
+            )
+
+        async def wait_citation(label: str) -> dict[str, Any]:
+            return await _cdp_poll(
+                devtools,
+                session,
+                """(() => {
+                  const card = document.querySelector('#main [data-citation-id="ruling-9"]');
+                  const hashPath = location.hash.split('?')[0];
+                  if (!location.search.includes('shell=drive') || hashPath !== '#/item/ruling-9' || !card) return null;
+                  return {
+                    search: location.search,
+                    hashPath,
+                    citeId: card.dataset.citationId ?? null,
+                    text: card.textContent.trim(),
+                    hasApplet: Boolean(document.querySelector('.applet-preview')),
+                    citeOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+                  };
+                })()""",
+                label,
+            )
+
+        for name, width, height, mobile in (("phone390", 390, 844, True), ("desktop1280", 1280, 720, False)):
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            for target in ("about:blank", url):
+                await devtools.loaded((await devtools.call("Page.navigate", {"url": target}, session))["loaderId"])
+            await wait_applet(f"{name}-init")
+            await open_fold(f"{name}-fold-1")
+            lead_info = await devtools.evaluate(
+                """(() => {
+                  const diffs = [...document.querySelectorAll('.preview-original-body .ds-diff')];
+                  const links = [...diffs[0].querySelectorAll('a.ds-evidence-link')].map((a) => ({
+                    text: a.textContent.trim(),
+                    href: a.getAttribute('href'),
+                  }));
+                  return {
+                    diffCount: diffs.length,
+                    text: diffs[0].textContent.trim(),
+                    links,
+                    cites: diffs[0].querySelectorAll('.cite-link').length,
+                    citeOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+                  };
+                })()""",
+                session,
+            )
+            cx, cy = await _cdp_hit(devtools, session, cite_sel, f"{name}-cite-hover")
+            await devtools.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy}, session)
+            await devtools.evaluate(f"{cite_sel}.focus()", session)
+            await devtools.evaluate(raf2, session)
+            focused_state = await devtools.evaluate(
+                f"""({{
+                  focused: document.activeElement === {cite_sel},
+                  citeOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+                }})""",
+                session,
+            )
+            await _cdp_hit(devtools, session, "document.querySelector('[data-undo]')", f"{name}-undo-clear")
+            await devtools.evaluate(
+                f"(() => {{ const a = {cite_sel}; a.scrollIntoView({{ block: 'center' }}); a.focus(); }})()",
+                session,
+            )
+            await devtools.evaluate(raf2, session)
+            for kind in ("keyDown", "keyUp"):
+                key = {"type": kind, "key": "Enter", "code": "Enter", "text": "\r", "windowsVirtualKeyCode": 13}
+                await devtools.call("Input.dispatchKeyEvent", key, session)
+            cite_key = await wait_citation(f"{name}-cite-key")
+            await devtools.evaluate("history.back()", session)
+            back_key = await wait_applet(f"{name}-back-key")
+
+            await open_fold(f"{name}-fold-2")
+            await click(cite_sel, f"{name}-cite-press")
+            cite_press = await wait_citation(f"{name}-cite-press-card")
+            await devtools.evaluate("history.back()", session)
+            back_press = await wait_applet(f"{name}-back-press")
+
+            await open_fold(f"{name}-fold-3")
+            await click(page_sel, f"{name}-page-press")
+            classic = await _cdp_poll(
+                devtools,
+                session,
+                """(() => {
+                  const h1 = document.querySelector('#page-heading h1');
+                  if (
+                    location.search !== ''
+                    || !document.querySelector('#cc-page-view')
+                    || !(h1?.textContent ?? '').includes('Harbor status')
+                  ) return null;
+                  return {
+                    search: location.search,
+                    hashPath: location.hash.split('?')[0],
+                    heading: h1.textContent.trim(),
+                    hasApplet: Boolean(document.querySelector('.applet-preview')),
+                    citeOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+                  };
+                })()""",
+                f"{name}-classic-page",
+            )
+            await devtools.evaluate("history.back()", session)
+            back_page = await wait_applet(f"{name}-back-page")
+            results[name] = {
+                "lead": lead_info,
+                "focused": focused_state,
+                "citeKey": cite_key,
+                "backKey": back_key,
+                "citePress": cite_press,
+                "backPress": back_press,
+                "classic": classic,
+                "backPage": back_page,
+            }
+        return json.dumps(results), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(start_url, tmp_path / "applet-lead-cite", size=(1280, 720))
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    expected_lead = {
+        "diffCount": 1,
+        "text": "Per Standing ceiling, check Harbor status and plain note before deciding.",
+        "links": [
+            {"text": "Standing ceiling", "href": cite_href},
+            {"text": "Harbor status", "href": page_href},
+        ],
+        "cites": 0,
+        "citeOpen": False,
+    }
+    expected_back = {"shell": "drive", "hasUndo": True, "citeOpen": False}
+    for name in ("phone390", "desktop1280"):
+        got = results[name]
+        assert got["lead"] == expected_lead, name
+        assert got["focused"] == {"focused": True, "citeOpen": False}, name
+        for key in ("citeKey", "citePress"):
+            assert "shell=drive" in got[key]["search"] and got[key]["hashPath"] == cite_href, (name, key)
+            assert got[key]["citeId"] == "ruling-9" and "Keep batch ceiling under 50." in got[key]["text"], (name, key)
+            assert got[key]["hasApplet"] is False and got[key]["citeOpen"] is False, (name, key)
+        assert got["classic"] == {
+            "search": "",
+            "hashPath": f"#/page/{status_page}",
+            "heading": "Harbor status",
+            "hasApplet": False,
+            "citeOpen": False,
+        }, name
+        assert got["backKey"] == expected_back
+        assert got["backPress"] == expected_back
+        assert got["backPage"] == expected_back
+    assert act_posts == [] and daemon.state[dec].open is False and daemon.state[dec].answer == "Keep"
