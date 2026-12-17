@@ -11874,6 +11874,128 @@ async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_a
 
 
 @pytest.mark.anyio
+async def test_drive_shell_decision_lead_page_link_opens_classic_and_returns_on_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_262.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit(
+        "page",
+        d_a,
+        {"title": "Archive status", "blocks": [{"kind": "text", "text": "Current replication health."}]},
+    )
+    status_page = f"page-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [
+                    {
+                        "kind": "text",
+                        "text": f"Check {{{status_page}|the status page}} and {{not-a-route|plain note}} before deciding.",
+                    },
+                    {"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]},
+                ],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served = web.served
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, decA = {json.dumps(dec_a)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => {{
+          let ok = false;
+          try {{ ok = Boolean(pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-lead .ds-diff a.ds-evidence-link'), 'lead-link');
+      const leadP = doc().querySelector('.ds-lead .ds-diff');
+      const links = [...leadP.querySelectorAll('a.ds-evidence-link')];
+      const lead = {{
+        text: leadP.textContent.trim(),
+        links: links.map((a) => ({{ text: a.textContent.trim(), href: a.getAttribute('href') }})),
+      }};
+      links[0].click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#cc-page-view') && doc()?.querySelector('#page-heading h1')?.textContent?.includes('Archive status'), 'classic-page');
+      const classic = {{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        heading: doc().querySelector('#page-heading h1')?.textContent?.trim() ?? '',
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn')),
+      }};
+      win().history.back();
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-question')?.textContent?.includes('Keep weekly archive?') && doc()?.querySelector('.ds-lead .ds-diff a.ds-evidence-link'), 'back-decision');
+      const afterBack = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        question: doc().querySelector('.ds-question')?.textContent?.trim() ?? '',
+        leadHref: doc().querySelector('.ds-lead .ds-diff a.ds-evidence-link')?.getAttribute('href') ?? '',
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{ lead, classic, afterBack }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "lead-page-link", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["lead"] == {
+        "text": "Check the status page and plain note before deciding.",
+        "links": [{"text": "the status page", "href": f"/#/page/{status_page}"}],
+    }
+    assert got["classic"] == {
+        "search": "",
+        "hashPath": f"#/page/{status_page}",
+        "heading": "Archive status",
+        "hasPick": False,
+    }
+    assert got["afterBack"] == {
+        "shell": "drive",
+        "question": "Keep weekly archive?",
+        "leadHref": f"/#/page/{status_page}",
+    }
+
+
+@pytest.mark.anyio
 async def test_drive_shell_hands_off_generated_and_direct_collection_links_to_classic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

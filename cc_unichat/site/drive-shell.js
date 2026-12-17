@@ -1234,7 +1234,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     <div class="ds-meta"><div>${posParts.join(' · ')}</div></div>
     <h1 class="ds-question">${esc(title)}</h1>
     <div class="ds-lead">
-      ${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}
+      ${leadLine ? `<p class="ds-diff">${renderInline(leadLine)}</p>` : ''}
       ${prInfoHtml}
       ${recBanner}
     </div>
