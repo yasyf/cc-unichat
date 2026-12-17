@@ -253,11 +253,15 @@ const inFlight = new Set();
 const answeredSlots = new Map();
 const decisionUi = new Map();
 const askDrafts = new Map();
+const decisionCardSigs = new Map();
+const decisionOptionSigs = new Map();
+const programmaticOpen = new WeakMap();
 const previewStore = appletPreview.createPreviewStore();
 const PREVIEW_HANDOFF_KEY = 'ccuPreviewHandoff';
 const RETURN_STATE_KEY = 'ccuReturnLink';
 let pendingPreviewRestore = null;
 let pendingReturn = null;
+let boundBareApplet = null;
 let savedScrollRestoration = null;
 const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);
 const isPending = (key) => inFlight.has(key) || UNRESOLVED_PHASES.has(receipts.get(key)?.phase);
@@ -523,19 +527,24 @@ function activeDecisionContext() {
     return { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change, ...(applet ? { applet } : {}) };
   };
   const requested = queueTargetId();
-  const direct = requested ? list.find((q) => q.id === requested) : null;
+  const pinnedDec = requested ? null : pinnedPreviewDecisionId();
+  const targetId = requested || pinnedDec;
+  const direct = targetId ? list.find((q) => q.id === targetId) : null;
   if (direct) {
     focusId = direct.id;
     return { item: direct, index: list.indexOf(direct), total: list.length, fromQueue: true };
   }
-  if (requested) {
-    const dec = decisionOf(requested);
+  if (targetId) {
+    const dec = decisionOf(targetId);
     if (dec) {
       focusId = dec.id;
       return { item: closedItem(dec), index: -1, total: list.length, fromQueue: false };
     }
+    if (pinnedDec && (refreshing || fetchedItems.get(pinnedDec) !== false)) {
+      return { loadingItem: pinnedDec };
+    }
     focusId = null;
-    return { missingItem: requested };
+    return { missingItem: targetId };
   }
   const picked = list.find((q) => q.id === focusId) ?? null;
   if (picked) {
@@ -822,12 +831,126 @@ function releasePreviewScrollRestoration() {
   savedScrollRestoration = null;
 }
 
+function decisionOptionsSignature(item, dec = item ? decisionOf(item.id) : null) {
+  if (!item?.id) return null;
+  const options = (item.options?.length ? item.options : (dec?.options ?? [])).map((o) => String(o ?? ''));
+  return JSON.stringify(options);
+}
+
+function decisionCardSignature(item, dec = item ? decisionOf(item.id) : null) {
+  if (!item?.id) return null;
+  const change = item.change ? changeOf(item.change) : null;
+  const title = String(change ? (change.title || item.title) : (dec?.title ?? item.title ?? '')).trim();
+  return JSON.stringify([title, decisionOptionsSignature(item, dec)]);
+}
+
+function setDetailsOpen(el, open) {
+  if (!el || el.open === open) return;
+  programmaticOpen.set(el, open);
+  el.open = open;
+}
+
+function currentAskDraft(decId) {
+  if (!decId) return '';
+  const box = $(`[data-ds-ask="${CSS.escape(decId)}"] textarea`);
+  const raw = box ? box.value : (askDrafts.get(decId) ?? '');
+  return String(raw ?? '').trim() ? String(raw) : '';
+}
+
+function pinnedPreviewDecisionId() {
+  if (route.page !== 'queue' || queueTargetId() || !route.params.has('applet')) return null;
+  const routeApplet = route.params.get('applet');
+  const routeDrive = route.params.get('drive');
+  const saved = history.state?.[PREVIEW_HANDOFF_KEY];
+  if (
+    saved
+    && typeof saved === 'object'
+    && typeof saved.decId === 'string'
+    && saved.decId
+    && saved.applet === routeApplet
+    && (routeDrive == null || saved.drive == null || routeDrive === saved.drive)
+    && (!view || saved.drive == null || view.drive === saved.drive)
+  ) {
+    return saved.decId;
+  }
+  if (
+    boundBareApplet
+    && boundBareApplet.applet === routeApplet
+    && (routeDrive == null || boundBareApplet.drive == null || routeDrive === boundBareApplet.drive)
+    && (!view || boundBareApplet.drive == null || view.drive === boundBareApplet.drive)
+  ) {
+    return boundBareApplet.decId;
+  }
+  return null;
+}
+
+function clearSavedCardState(decId, keepBarePin = false) {
+  const saved = history.state?.[PREVIEW_HANDOFF_KEY];
+  if (!saved || typeof saved !== 'object' || saved.decId !== decId) return;
+  try {
+    const base = history.state && typeof history.state === 'object' ? { ...history.state } : {};
+    if (
+      keepBarePin
+      && route.page === 'queue'
+      && !queueTargetId()
+      && route.params.has('applet')
+      && saved.applet === route.params.get('applet')
+    ) {
+      base[PREVIEW_HANDOFF_KEY] = { decId: saved.decId, drive: saved.drive ?? null, applet: saved.applet };
+    } else {
+      delete base[PREVIEW_HANDOFF_KEY];
+    }
+    history.replaceState(Object.keys(base).length ? base : null, '');
+  } catch {}
+}
+
+function invalidateDecisionCardState(decId, { clearReturn = false } = {}) {
+  if (!decId) return;
+  previewStore.practiceModes.delete(decId);
+  previewStore.practicePicks.delete(decId);
+  previewStore.filters.delete(decId);
+  decisionUi.delete(decId);
+  askDrafts.delete(decId);
+  if (pendingPreviewRestore?.decId === decId) clearPendingPreviewRestore(pendingPreviewRestore, true);
+  if (clearReturn && pendingReturn?.decId === decId) clearPendingReturn();
+  const main = $('#main');
+  if (main) {
+    for (const key of [`preview-orig-${decId}`, `preview-drawer-${decId}`, `detail-${decId}`]) {
+      const fold = $(`details[data-key="${CSS.escape(key)}"]`, main);
+      if (fold) {
+        if (fold.contains(document.activeElement)) document.activeElement.blur();
+        setDetailsOpen(fold, false);
+      }
+    }
+  }
+  clearSavedCardState(decId, true);
+}
+
+function syncDecisionCardIdentity(ctx) {
+  if (!ctx?.item?.id) return;
+  const decId = ctx.item.id;
+  const dec = decisionOf(decId);
+  const sig = decisionCardSignature(ctx.item, dec);
+  const optSig = decisionOptionsSignature(ctx.item, dec);
+  if (!sig) return;
+  const prevSig = decisionCardSigs.get(decId);
+  const prevOptSig = decisionOptionSigs.get(decId);
+  if (prevSig && prevSig !== sig) {
+    invalidateDecisionCardState(decId, { clearReturn: Boolean(prevOptSig && prevOptSig !== optSig) });
+  }
+  decisionCardSigs.set(decId, sig);
+  decisionOptionSigs.set(decId, optSig);
+}
+
 function clearPendingPreviewRestore(pending = pendingPreviewRestore, force = false) {
   if (!pending || pendingPreviewRestore !== pending) return;
   pending.scrollY = 0;
   pending.finishing = false;
+  pending.returnFocus = null;
   releasePreviewScrollRestoration();
-  if (force || (!pending.originalOpen && !pending.drawerOpen)) pendingPreviewRestore = null;
+  if (force || (!pending.originalOpen && !pending.drawerOpen && !pending.detailOpen && !pending.askOpen && !pending.askDraft)) {
+    pendingPreviewRestore = null;
+  }
 }
 
 function navigationType() {
@@ -839,9 +962,10 @@ function navigationType() {
 
 const isHistoryTraversal = () => navigationType() === 'back_forward';
 
-function pendingPreviewTargetStatus(pending, ctx = activeDecisionContext()) {
+function pendingPreviewTargetStatus(pending, ctx = activeDecisionContext(), requireFrame = true) {
   if (!pending) return 'mismatch';
-  if (!route.params.has('applet') || route.params.get('applet') !== pending.applet) return 'mismatch';
+  const routeApplet = route.params.has('applet') ? route.params.get('applet') : null;
+  if (routeApplet !== (pending.applet ?? null)) return 'mismatch';
   const routeDrive = route.params.get('drive');
   if (routeDrive != null && pending.drive != null && routeDrive !== pending.drive) return 'mismatch';
   if (switching) return pending.drive != null && switching.drive !== pending.drive ? 'mismatch' : 'waiting';
@@ -849,10 +973,16 @@ function pendingPreviewTargetStatus(pending, ctx = activeDecisionContext()) {
   if (pending.drive != null && view.drive !== pending.drive) return 'mismatch';
   if (ctx?.loadingItem === pending.decId) return 'waiting';
   if (!ctx?.item || ctx.item.id !== pending.decId) return refreshing ? 'waiting' : 'mismatch';
-  const preview = activeAppletPreview(ctx.item.id);
-  if (!preview || preview.error) return refreshing ? 'waiting' : 'mismatch';
-  if (pending.frameKey && $('iframe.applet-frame')?.dataset?.key !== pending.frameKey) {
-    return refreshing ? 'waiting' : 'mismatch';
+  if (pending.cardSig) {
+    const sig = decisionCardSignature(ctx.item, decisionOf(ctx.item.id));
+    if (sig && sig !== pending.cardSig) return refreshing ? 'waiting' : 'mismatch';
+  }
+  if (pending.applet != null) {
+    const preview = activeAppletPreview(ctx.item.id, ctx.item);
+    if (!preview || preview.error) return refreshing ? 'waiting' : 'mismatch';
+    if (requireFrame && pending.frameKey && $('iframe.applet-frame')?.dataset?.key !== pending.frameKey) {
+      return refreshing ? 'waiting' : 'mismatch';
+    }
   }
   return 'match';
 }
@@ -864,29 +994,40 @@ function retireMismatchedPreviewRestore(pending = pendingPreviewRestore, ctx = a
 }
 
 function previewHandoffSnapshot() {
-  if (!route.params.has('applet')) return null;
   const ctx = activeDecisionContext();
   const decId = ctx?.item?.id;
   if (!decId) return null;
-  const preview = activeAppletPreview(decId);
-  if (!preview || preview.error) return null;
-  const pick = previewStore.practicePicks.get(decId) ?? null;
-  const frame = $('iframe.applet-frame');
+  const dec = decisionOf(decId);
+  const routeApplet = route.params.has('applet') ? route.params.get('applet') : null;
+  const preview = routeApplet != null ? activeAppletPreview(decId, ctx.item) : null;
+  if (routeApplet != null && (!preview || preview.error)) return null;
+  const pick = preview ? (previewStore.practicePicks.get(decId) ?? null) : null;
+  const frame = preview ? $('iframe.applet-frame') : null;
   const frameKey = frame?.dataset?.key || null;
   const height = frameKey ? (previewStore.heights.get(frameKey) ?? null) : null;
-  const pending = pendingPreviewRestore && pendingPreviewTargetStatus(pendingPreviewRestore, ctx) === 'match'
+  const pending = pendingPreviewRestore && pendingPreviewTargetStatus(pendingPreviewRestore, ctx, false) === 'match'
     ? pendingPreviewRestore
     : null;
+  const askOpen = Boolean(pending?.askOpen || decisionUi.get(decId)?.askOpen);
+  const askDraft = pending?.askDraft || currentAskDraft(decId);
   return {
     decId,
     drive: view?.drive ?? route.params.get('drive') ?? null,
-    applet: route.params.get('applet'),
-    practiceMode: appletPreview.isPracticeMode(previewStore, decId, route),
-    practicePick: pick ? { label: pick.label, source: pick.source === 'applet' ? 'applet' : 'host' } : null,
-    originalOpen: Boolean(pending?.originalOpen || $('.preview-original')?.open),
-    drawerOpen: Boolean(pending?.drawerOpen || $('.preview-option-drawer')?.open),
-    frameKey,
-    height,
+    applet: routeApplet,
+    cardSig: decisionCardSignature(ctx.item, dec),
+    optionsSig: decisionOptionsSignature(ctx.item, dec),
+    ...(preview ? {
+      practiceMode: appletPreview.isPracticeMode(previewStore, decId, route),
+      practicePick: pick ? { label: pick.label, source: pick.source === 'applet' ? 'applet' : 'host' } : null,
+      originalOpen: Boolean(pending?.originalOpen || $('.preview-original')?.open),
+      drawerOpen: Boolean(pending?.drawerOpen || $('.preview-option-drawer')?.open),
+      frameKey,
+      height,
+    } : {
+      detailOpen: Boolean(pending?.detailOpen || $(`details[data-key="${CSS.escape(`detail-${decId}`)}"]`)?.open),
+    }),
+    askOpen,
+    askDraft,
     scrollY: pending && !pending.userScrolled && pending.scrollY > 0
       ? pending.scrollY
       : Math.max(0, Math.round(window.scrollY || 0)),
@@ -902,47 +1043,89 @@ function savePreviewHandoffState() {
   } catch {}
 }
 
-function restorePreviewHandoffState() {
+function restorePreviewHandoffState(fromHistory = false) {
   const saved = history.state?.[PREVIEW_HANDOFF_KEY];
   if (!saved || typeof saved !== 'object' || typeof saved.decId !== 'string' || !saved.decId) return;
-  if (!route.params.has('applet') || saved.applet !== route.params.get('applet')) return;
+  const routeApplet = route.params.has('applet') ? route.params.get('applet') : null;
+  if ((saved.applet ?? null) !== routeApplet) return;
   const explicitId = routeDecisionId(route);
   if (explicitId && explicitId !== saved.decId) return;
   const routeDrive = route.params.get('drive');
   if (routeDrive != null && saved.drive != null && routeDrive !== saved.drive) return;
-  if (typeof saved.practiceMode === 'boolean') {
-    appletPreview.setPracticeMode(previewStore, saved.decId, saved.practiceMode);
+  if (view && saved.drive != null && view.drive !== saved.drive) return;
+  const liveDec = view && !refreshing ? decisionOf(saved.decId) : null;
+  const liveItem = liveDec ? { id: liveDec.id, title: liveDec.title, options: liveDec.options, change: liveDec.change } : null;
+  const liveSig = liveItem ? decisionCardSignature(liveItem, liveDec) : null;
+  const liveOptSig = liveItem ? decisionOptionsSignature(liveItem, liveDec) : null;
+  if (saved.cardSig && liveSig && saved.cardSig !== liveSig) {
+    invalidateDecisionCardState(saved.decId, { clearReturn: Boolean(saved.optionsSig && liveOptSig && saved.optionsSig !== liveOptSig) });
+    decisionCardSigs.set(saved.decId, liveSig);
+    decisionOptionSigs.set(saved.decId, liveOptSig);
+    return;
   }
-  if (saved.practicePick && typeof saved.practicePick.label === 'string' && saved.practicePick.label.trim()) {
-    const source = saved.practicePick.source === 'applet' ? 'applet' : 'host';
-    appletPreview.recordPracticePick(previewStore, saved.decId, saved.practicePick.label, source);
-  }
-  if (typeof saved.frameKey === 'string' && Number.isFinite(saved.height) && saved.height >= 280) {
-    previewStore.heights.set(saved.frameKey, Math.min(2400, Math.max(280, Math.round(saved.height))));
+  if (typeof saved.cardSig === 'string' && saved.cardSig) decisionCardSigs.set(saved.decId, saved.cardSig);
+  if (typeof saved.optionsSig === 'string' && saved.optionsSig) decisionOptionSigs.set(saved.decId, saved.optionsSig);
+  if (routeApplet != null) {
+    if (typeof saved.practiceMode === 'boolean') {
+      appletPreview.setPracticeMode(previewStore, saved.decId, saved.practiceMode);
+    }
+    if (saved.practicePick && typeof saved.practicePick.label === 'string' && saved.practicePick.label.trim()) {
+      const source = saved.practicePick.source === 'applet' ? 'applet' : 'host';
+      appletPreview.recordPracticePick(previewStore, saved.decId, saved.practicePick.label, source);
+    }
+    if (typeof saved.frameKey === 'string' && Number.isFinite(saved.height) && saved.height >= 280) {
+      previewStore.heights.set(saved.frameKey, Math.min(2400, Math.max(280, Math.round(saved.height))));
+    }
   }
   if (route.page === 'queue' && !route.id && !route.params.get('focus')) focusId = saved.decId;
-  const scrollY = isHistoryTraversal() && Number.isFinite(saved.scrollY) && saved.scrollY > 0
+  const isTraversal = fromHistory || isHistoryTraversal();
+  const scrollY = isTraversal && Number.isFinite(saved.scrollY) && saved.scrollY > 0
     ? Math.round(saved.scrollY)
     : 0;
-  if (saved.originalOpen || saved.drawerOpen || scrollY > 0) {
+  const detailOpen = isTraversal && Boolean(saved.detailOpen);
+  const askOpen = isTraversal && Boolean(saved.askOpen);
+  const askDraft = isTraversal && typeof saved.askDraft === 'string' && saved.askDraft.trim() ? saved.askDraft : '';
+  if (saved.originalOpen || saved.drawerOpen || detailOpen || askOpen || askDraft || scrollY > 0) {
     if (scrollY > 0 && 'scrollRestoration' in history) {
       try {
-        savedScrollRestoration = history.scrollRestoration;
+        if (savedScrollRestoration == null) savedScrollRestoration = history.scrollRestoration;
         history.scrollRestoration = 'manual';
       } catch {}
     }
     pendingPreviewRestore = {
       decId: saved.decId,
       drive: saved.drive ?? null,
-      applet: saved.applet ?? null,
+      applet: routeApplet,
+      cardSig: typeof saved.cardSig === 'string' && saved.cardSig ? saved.cardSig : null,
+      optionsSig: typeof saved.optionsSig === 'string' && saved.optionsSig ? saved.optionsSig : null,
       frameKey: typeof saved.frameKey === 'string' && saved.frameKey ? saved.frameKey : null,
       originalOpen: Boolean(saved.originalOpen),
       drawerOpen: Boolean(saved.drawerOpen),
+      detailOpen,
+      askOpen,
+      askDraft,
       scrollY,
+      returnFocus: null,
       userScrolled: false,
       finishing: false,
     };
   }
+}
+
+function applyPendingCardState(ctx) {
+  const pending = pendingPreviewRestore;
+  if (!pending || pendingPreviewTargetStatus(pending, ctx, false) !== 'match') return '';
+  if (!pending.askOpen && !pending.askDraft) return '';
+  const decId = ctx.item.id;
+  const dec = decisionOf(decId);
+  const options = ctx.item.options?.length ? ctx.item.options : (dec?.options ?? []);
+  const st = uiFor(decId, options, extractOptionMeta(dec, options).recommended);
+  if (pending.askOpen) st.askOpen = true;
+  const draft = pending.askDraft;
+  if (draft) askDrafts.set(decId, draft);
+  pending.askOpen = false;
+  pending.askDraft = '';
+  return draft;
 }
 
 function isPreviewRestoreSettled(ctx) {
@@ -951,6 +1134,9 @@ function isPreviewRestoreSettled(ctx) {
   if (document.fonts && document.fonts.status !== 'loaded') return false;
   if (pending?.originalOpen && $('.preview-original') && !$('.preview-original').open) return false;
   if (pending?.drawerOpen && $('.preview-option-drawer') && !$('.preview-option-drawer').open) return false;
+  const detailFold = $(`details[data-key="${CSS.escape(`detail-${ctx.item.id}`)}"]`);
+  if (pending?.detailOpen && detailFold && !detailFold.open) return false;
+  if (pending?.askOpen && !$(`[data-ds-ask="${CSS.escape(ctx.item.id)}"] textarea`)) return false;
   const pageId = `page-${ctx.item.id}`;
   const decPage = pageOf(pageId);
   if (decPage && !view?.pages?.[pageId]?.rows) {
@@ -989,7 +1175,11 @@ function restorePreviewScroll(ctx = activeDecisionContext()) {
     if (drifted) window.scrollTo(0, goal);
     const nextStable = !drifted && Math.abs(window.scrollY - goal) <= 2 && maxScroll === prevMax ? stable + 1 : 0;
     if (nextStable >= 2 || remaining <= 0) {
+      const focusEl = pending.returnFocus;
       clearPendingPreviewRestore(pending, true);
+      if (focusEl?.isConnected && document.activeElement === focusEl && !controlVis(focusEl).exposed) {
+        revealTabFocused(focusEl);
+      }
       return;
     }
     requestAnimationFrame(() => settle(remaining - 1, maxScroll, nextStable));
@@ -1004,19 +1194,28 @@ function applyPendingPreviewRestore(ctx) {
   if (pending.originalOpen) {
     const orig = $('.preview-original', main);
     if (orig) {
-      orig.open = true;
+      setDetailsOpen(orig, true);
       pending.originalOpen = false;
     }
   }
   if (pending.drawerOpen) {
     const drawer = $('.preview-option-drawer', main);
     if (drawer) {
-      drawer.open = true;
+      setDetailsOpen(drawer, true);
       pending.drawerOpen = false;
     }
   }
+  if (pending.detailOpen) {
+    const detail = $(`details[data-key="${CSS.escape(`detail-${ctx.item.id}`)}"]`, main);
+    if (detail) {
+      setDetailsOpen(detail, true);
+      pending.detailOpen = false;
+    }
+  }
   if (!pending.scrollY || pending.userScrolled) {
-    if (!pending.originalOpen && !pending.drawerOpen) clearPendingPreviewRestore(pending);
+    if (!pending.originalOpen && !pending.drawerOpen && !pending.detailOpen && !pending.askOpen && !pending.askDraft) {
+      clearPendingPreviewRestore(pending);
+    }
     return;
   }
   restorePreviewScroll(ctx);
@@ -1166,8 +1365,19 @@ function restoreReturnTarget(main, ctx) {
     return;
   }
   clearPendingReturn();
-  for (const fold of folds) fold.open = true;
-  target.focus();
+  for (const fold of folds) setDetailsOpen(fold, true);
+  const hasPendingScroll = Boolean(
+    pendingPreviewRestore
+    && !pendingPreviewRestore.userScrolled
+    && pendingPreviewRestore.scrollY > 0
+    && pendingPreviewTargetStatus(pendingPreviewRestore, ctx) === 'match'
+  );
+  target.focus({ preventScroll: true });
+  if (hasPendingScroll) {
+    pendingPreviewRestore.returnFocus = target;
+  } else if (!controlVis(target).exposed) {
+    revealTabFocused(target);
+  }
 }
 
 function openClassicRoute(hashHref, replace = false, returnHash = deferredClassic?.returnHash ?? null, returnTarget = null) {
@@ -1230,12 +1440,14 @@ function openEvidenceRoute(href, trigger = null, allowPopover = true) {
       } else if (allowPopover && resolved?.kind === 'citation') {
         toggleCitation(trigger, parsed.id);
       } else {
+        savePreviewHandoffState();
         saveReturnTarget(returnTarget);
         location.hash = href;
       }
     });
     return;
   }
+  savePreviewHandoffState();
   saveReturnTarget(returnTarget);
   location.hash = href;
 }
@@ -2064,10 +2276,22 @@ function render() {
     }
     return;
   }
+  syncDecisionCardIdentity(ctx);
+  const restoredDraft = applyPendingCardState(ctx);
   const activeFilter = document.activeElement?.matches?.('.ds-option-filter') ? document.activeElement.dataset.optFilter : null;
   const selStart = activeFilter ? document.activeElement.selectionStart : null;
   appletPreview.patchDom(main, ctx ? renderDecisionCard(ctx) : renderEmptyDriveMain());
+  if (restoredDraft && ctx?.item?.id) {
+    const box = $(`[data-ds-ask="${CSS.escape(ctx.item.id)}"] textarea`, main);
+    if (box && box.value !== restoredDraft) box.value = restoredDraft;
+  }
   applyPendingPreviewRestore(ctx);
+  if (ctx?.item?.id && route.page === 'queue' && !queueTargetId() && route.params.has('applet')) {
+    boundBareApplet = { decId: ctx.item.id, drive: view.drive, applet: route.params.get('applet') };
+    if (!refreshing && !history.state?.[PREVIEW_HANDOFF_KEY]) savePreviewHandoffState();
+  } else if (route.page !== 'queue' || queueTargetId() || !route.params.has('applet')) {
+    boundBareApplet = null;
+  }
   syncBoundUndo(ctx, main);
   if (activeFilter) {
     const inp = $(`.ds-option-filter[data-opt-filter="${CSS.escape(activeFilter)}"]`, main);
@@ -2481,6 +2705,7 @@ async function submitAsk(decId, text) {
       box.value = '';
       if ((reloadPending || deferredClassic) && document.activeElement === box) box.blur();
     }
+    savePreviewHandoffState();
     receipts.set(key, { sent: true });
     if (!maybeReload()) render();
     return true;
@@ -2795,6 +3020,7 @@ window.addEventListener('hashchange', () => {
   for (const [id, item] of fetchedItems) {
     if (item === 'error') fetchedItems.delete(id);
   }
+  restorePreviewHandoffState(true);
   if (
     route.page === 'queue'
     && !queueTargetId()
@@ -2876,7 +3102,14 @@ document.fonts?.ready?.then(() => restorePreviewScroll());
 
 document.addEventListener('toggle', (event) => {
   if (event.target?.matches?.('.ds-switcher')) clearPendingReturn();
-  if (event.target?.matches?.('.preview-original, .preview-option-drawer')) savePreviewHandoffState();
+  if (event.target?.matches?.('.preview-original, .preview-option-drawer, .ds-detail-fold[data-key]')) {
+    if (programmaticOpen.get(event.target) === event.target.open) {
+      programmaticOpen.delete(event.target);
+      return;
+    }
+    programmaticOpen.delete(event.target);
+    savePreviewHandoffState();
+  }
 }, true);
 
 document.addEventListener('cc-open', (event) => {
@@ -2904,6 +3137,7 @@ document.addEventListener('focusout', (event) => {
 function switchDrive(targetDrive) {
   evidenceNavSeq += 1;
   clearPendingReturn();
+  boundBareApplet = null;
   deferredClassic = null;
   hideCitation(true);
   clearKbdFeedback();
@@ -3229,6 +3463,7 @@ document.addEventListener('click', (event) => {
     const st = uiFor(id, options, extractOptionMeta(dec, options).recommended);
     st.askOpen = !st.askOpen;
     render();
+    savePreviewHandoffState();
     if (st.askOpen) $('#ds-ask-input')?.focus();
     return;
   }
@@ -3289,6 +3524,7 @@ document.addEventListener('input', (event) => {
     const value = event.target.value;
     if (value.trim()) askDrafts.set(askForm.dataset.dsAsk, value);
     else askDrafts.delete(askForm.dataset.dsAsk);
+    savePreviewHandoffState();
     maybeReload();
   }
 });
