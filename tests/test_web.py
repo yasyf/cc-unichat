@@ -15687,3 +15687,192 @@ async def test_drive_shell_labels_remembered_inactive_waiting_counts_as_last_see
         "Cache cleanup", "last seen 2 waiting", "ds-drive-badge cached"
     )
     assert got["activeAfterRefresh"][ids["active"]] == row("Cache cleanup", "2 waiting", "ds-drive-badge")
+
+
+@pytest.mark.anyio
+async def test_drive_shell_marks_active_counts_last_seen_across_disconnect_and_reconnect_until_first_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_300.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor archive"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d1, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Keep weekly archive?"}})
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Prune cold snapshots?"}})
+    dec2 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    all_gates: list[dict[str, Any]] = []
+    gates: dict[str, Any] = {}
+
+    def new_gates() -> dict[str, Any]:
+        g = {
+            "num": 0,
+            "drop": asyncio.Event(),
+            "open": asyncio.Event(),
+            "frame": asyncio.Event(),
+            "finish": asyncio.Event(),
+        }
+        all_gates.append(g)
+        return g
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        g = gates
+        g["num"] += 1
+        n = g["num"]
+        if n == 1:
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+                b"retry: 50\n\n"
+                + channel.snapshot(web.project(daemon.state, now, d1), after)
+            )
+            await writer.drain()
+            await g["drop"].wait()
+            return
+        await g["open"].wait()
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n: open\n\n")
+        await writer.drain()
+        await g["frame"].wait()
+        writer.write(channel.snapshot(web.project(daemon.state, now, d1), after))
+        await writer.drain()
+        await g["finish"].wait()
+
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = """window.__es = { opens: 0, errors: 0, messages: 0, state: -1 };
+      const NativeEventSource = window.EventSource;
+      window.EventSource = class extends NativeEventSource {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener('open', () => { window.__es.opens += 1; window.__es.state = this.readyState; });
+          this.addEventListener('error', () => { window.__es.errors += 1; window.__es.state = this.readyState; });
+          this.addEventListener('message', () => { window.__es.messages += 1; window.__es.state = this.readyState; });
+        }
+      };"""
+    snap_js = f"""(() => {{
+      const badge = document.querySelector(`.ds-switcher .drive-link[data-drive="{d1}"] .ds-drive-badge`);
+      const wait = document.querySelector('.ds-state-wait');
+      const state = document.querySelector('.ds-state');
+      return {{
+        badge: badge ? {{ cls: badge.className, text: badge.textContent.trim(), visible: badge.getBoundingClientRect().width > 0 }} : null,
+        wait: wait ? {{ cls: wait.className, text: wait.textContent.trim() }} : null,
+        state: state?.textContent?.trim() ?? '',
+        es: {{ ...window.__es }},
+      }};
+    }})()"""
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    results: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        nonlocal gates
+        target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session)
+
+        async def wait_js(expr: str, label: str, timeout: float = 8.0) -> None:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                if await devtools.evaluate(expr, session):
+                    return
+                await asyncio.sleep(0.02)
+            raise AssertionError(f"timeout:{label}")
+
+        for name, width, height, mobile in (("phone390", 390, 844, True), ("desktop1280", 1280, 720, False)):
+            if not daemon.state[dec2].open:
+                daemon.submit("decision.undone", dec2, {"source": "slack"})
+            gates = new_gates()
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+            await devtools.evaluate("window.__ccuReady()", session)
+            await wait_js("window.__es.messages === 1", f"{name}-live")
+            await devtools.evaluate("document.querySelector('.ds-switcher').open = true", session)
+            await devtools.evaluate(raf2, session)
+            live = await devtools.evaluate(snap_js, session)
+
+            daemon.submit("decision.answered", dec2, {"answer": "Yes", "source": "slack"})
+            gates["drop"].set()
+            await wait_js("window.__es.errors >= 1", f"{name}-disconnect")
+            await devtools.evaluate(raf2, session)
+            disconnected = await devtools.evaluate(snap_js, session)
+
+            gates["open"].set()
+            await wait_js("window.__es.opens >= 2", f"{name}-reconnect")
+            await devtools.evaluate(raf2, session)
+            reconnected = await devtools.evaluate(snap_js, session)
+
+            gates["frame"].set()
+            await wait_js("window.__es.messages >= 2", f"{name}-first-frame")
+            await devtools.evaluate(raf2, session)
+            fresh = await devtools.evaluate(snap_js, session)
+
+            results[name] = {
+                "live": live,
+                "disconnected": disconnected,
+                "reconnected": reconnected,
+                "fresh": fresh,
+            }
+            gates["finish"].set()
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": "about:blank"}, session))["loaderId"])
+        return json.dumps(results), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue?drive={d1}", tmp_path / "stale-reconnect", size=(390, 844)
+        )
+    finally:
+        for g in all_gates:
+            for key in ("drop", "open", "frame", "finish"):
+                g[key].set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    for name in ("phone390", "desktop1280"):
+        got = results[name]
+        assert got["live"]["badge"] == {"cls": "ds-drive-badge", "text": "2 waiting", "visible": True}
+        assert got["live"]["wait"] == {"cls": "ds-state-wait", "text": "2 waiting on you"}
+        assert "last seen" not in got["live"]["state"] and "refreshing…" not in got["live"]["state"]
+
+        assert got["disconnected"]["badge"] == {
+            "cls": "ds-drive-badge cached",
+            "text": "last seen 2 waiting",
+            "visible": True,
+        }
+        assert got["disconnected"]["wait"] == {"cls": "ds-state-wait cached", "text": "last seen 2 waiting on you"}
+        assert "refreshing…" in got["disconnected"]["state"]
+        assert got["disconnected"]["es"]["opens"] == 1 and got["disconnected"]["es"]["messages"] == 1
+
+        assert got["reconnected"]["badge"] == {
+            "cls": "ds-drive-badge cached",
+            "text": "last seen 2 waiting",
+            "visible": True,
+        }
+        assert got["reconnected"]["wait"] == {"cls": "ds-state-wait cached", "text": "last seen 2 waiting on you"}
+        assert got["reconnected"]["es"]["opens"] == 2
+        assert got["reconnected"]["es"]["state"] == 1
+        assert got["reconnected"]["es"]["messages"] == 1
+
+        assert got["fresh"]["badge"] == {"cls": "ds-drive-badge", "text": "1 waiting", "visible": True}
+        assert got["fresh"]["wait"] == {"cls": "ds-state-wait", "text": "1 waiting on you"}
+        assert "last seen" not in got["fresh"]["state"] and "refreshing…" not in got["fresh"]["state"]
+        assert got["fresh"]["es"]["messages"] == 2
+
