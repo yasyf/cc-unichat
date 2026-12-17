@@ -1,4 +1,5 @@
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+export const controlKey = (...parts) => JSON.stringify(parts);
 
 function token(text) {
   let hash = 2166136261;
@@ -129,7 +130,7 @@ export function renderAppletPreview({
 }) {
   const decId = item.id;
   if (preview.error) {
-    return `${headerHtml}<section class="applet-refused" data-key="applet-refused-${esc(decId)}" role="alert"><div><strong>Applet preview blocked</strong><p>${esc(preview.error)}</p></div><a class="subtle-button" href="${esc(exitHref)}">Exit preview</a></section>${fallbackHtml}`;
+    return `${headerHtml}<section class="applet-refused" data-key="applet-refused-${esc(decId)}" role="alert"><div><strong>Applet preview blocked</strong><p>${esc(preview.error)}</p></div><a class="subtle-button" data-key="${esc(controlKey('applet-refused-exit', decId, exitHref))}" href="${esc(exitHref)}">Exit preview</a></section>${fallbackHtml}`;
   }
   const block = decision?.doc?.blocks?.find((b) => b.kind === 'options');
   const options = item.options?.length ? item.options : (decision?.options ?? []);
@@ -167,7 +168,7 @@ export function renderAppletPreview({
         : explored
           ? '<span class="explored-tag">Practice pick in applet</span>'
           : '';
-    const choiceKey = JSON.stringify([practiceOn ? 'practice-choice' : 'real-choice', decId, label, practiceOn ? '' : headAttr]);
+    const choiceKey = controlKey(practiceOn ? 'practice-choice' : 'real-choice', decId, label, practiceOn ? '' : headAttr);
     return `<button type="button" class="${cls}" data-key="${esc(choiceKey)}" ${actionAttr}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${showKbd ? `<kbd>${i + 1}</kbd>` : ''}</span>${badge}${rec ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
   };
 
@@ -185,7 +186,7 @@ export function renderAppletPreview({
     if (!spotlight.length && options.length) addSpot(options[0]);
     const allButtons = options.map((label, i) => {
       const hidden = filterQuery && !label.toLowerCase().includes(filterQuery) ? ' hidden' : '';
-      return `<div class="preview-drawer-item" data-key="${esc(JSON.stringify(['drawer-item', decId, label]))}" data-option-label="${esc(label.toLowerCase())}"${hidden}>${choiceButton(label, i)}</div>`;
+      return `<div class="preview-drawer-item" data-key="${esc(controlKey('drawer-item', decId, label))}" data-option-label="${esc(label.toLowerCase())}"${hidden}>${choiceButton(label, i)}</div>`;
     }).join('');
     controlsHTML = `<div class="preview-spotlight">${spotlight.map((label) => choiceButton(label, options.indexOf(label))).join('')}</div><details class="preview-option-drawer" data-key="preview-drawer-${esc(decId)}"><summary class="preview-drawer-toggle">Choose from all ${options.length} options</summary><div class="preview-drawer-body"><div class="preview-filter-wrap"><label class="sr-only" for="filter-${token(decId)}">Filter options</label><input id="filter-${token(decId)}" class="preview-filter" type="search" placeholder="Filter ${options.length} options…" data-preview-filter="${esc(decId)}" value="${esc(filterRaw)}"></div><div class="preview-choices preview-drawer-list">${allButtons}</div></div></details>`;
   }
@@ -194,7 +195,7 @@ export function renderAppletPreview({
     ? `<p class="superseded-note" role="status">Recorded choice is <strong>${esc(superseded.recorded)}</strong> (answered earlier; your tap “${esc(superseded.attempted)}” did not overwrite it).</p>`
     : '';
   const practiceBanner = practicePick
-    ? `<div class="practice-banner" role="status"><strong>Practice pick · ${esc(practicePick.label)}</strong> — ${practicePick.source === 'applet' ? 'selected inside applet, ' : 'local only, '}never sent to ccu. <button type="button" class="text-button" data-key="${esc(JSON.stringify(['practice-clear', decId, practicePick.label]))}" data-practice-clear="${esc(decId)}">Clear practice pick</button></div>`
+    ? `<div class="practice-banner" role="status"><strong>Practice pick · ${esc(practicePick.label)}</strong> — ${practicePick.source === 'applet' ? 'selected inside applet, ' : 'local only, '}never sent to ccu. <button type="button" class="text-button" data-key="${esc(controlKey('practice-clear', decId, practicePick.label))}" data-practice-clear="${esc(decId)}">Clear practice pick</button></div>`
     : '';
   const original = originalHtml
     ? `<details class="preview-original" data-key="preview-orig-${esc(decId)}"><summary>Original card details</summary><div class="preview-original-body">${originalHtml}</div></details>`
@@ -210,7 +211,7 @@ export function renderAppletPreview({
   const badgeCls = practiceOn ? 'practice' : (withdrawn ? '' : 'live');
   const badgeText = practiceOn ? 'Practice picks · not sent' : (withdrawn ? 'Closed decision' : 'Your call · Real answer');
 
-  return `<div class="applet-preview" data-key="applet-preview-${esc(driveKey)}-${esc(decId)}"${withdrawn ? ' tabindex="-1"' : ''}>${headerHtml}<div class="applet-bar"><div class="applet-bar-id"><span class="applet-badge">Applet preview</span><span class="applet-origin" title="${esc(preview.url)}">${esc(preview.host)} · sandboxed</span></div><div class="applet-bar-actions"><div class="applet-mode-switch" role="group" aria-label="Answer mode"><button type="button" class="mode-pill ${!practiceOn ? 'active' : ''}" data-preview-mode="real" data-preview-id="${esc(decId)}" aria-pressed="${!practiceOn}"${withdrawn ? ' disabled' : ''}>Real answer</button><button type="button" class="mode-pill practice ${practiceOn ? 'active' : ''}" data-preview-mode="practice" data-preview-id="${esc(decId)}" aria-pressed="${practiceOn}"${withdrawn ? ' disabled' : ''}>Practice picks</button></div><a class="applet-link" href="${esc(preview.url)}" target="_blank" rel="noopener noreferrer">Open applet ↗</a><a class="applet-link" href="${esc(exitHref)}">Exit preview</a></div></div><section class="applet-stage" aria-label="Sandboxed decision applet"><div class="applet-stage-head"><span class="applet-badge practice">Practice frame</span><span class="applet-stage-note">Isolated · clicks here never write to ccu</span></div><iframe class="applet-frame" data-key="${esc(frameKey)}" data-applet-frame="${esc(decId)}" data-preserve src="${esc(preview.url)}" sandbox="${esc(preview.sandbox)}" referrerpolicy="no-referrer" title="${esc(`Decision applet preview: ${item.title || 'Decision'}`)}"${customHeight ? ` style="height:${customHeight}px"` : ''}></iframe></section><section class="applet-answer-card ${practiceOn ? 'practice-mode' : 'live-mode'}" data-key="choices-${esc(decId)}" aria-label="${cardLabel}"><div class="applet-answer-head"><span class="applet-badge${badgeCls ? ` ${badgeCls}` : ''}">${badgeText}</span><span class="applet-answer-note">${esc(modeNote)}</span></div>${controlsHTML}${practiceBanner}${practiceOn ? '' : receiptHtml}${outcomeHtml}${supersededNote}</section>${original}${footerHtml}</div>`;
+  return `<div class="applet-preview" data-key="applet-preview-${esc(driveKey)}-${esc(decId)}"${withdrawn ? ' tabindex="-1"' : ''}>${headerHtml}<div class="applet-bar"><div class="applet-bar-id"><span class="applet-badge">Applet preview</span><span class="applet-origin" title="${esc(preview.url)}">${esc(preview.host)} · sandboxed</span></div><div class="applet-bar-actions"><div class="applet-mode-switch" role="group" aria-label="Answer mode"><button type="button" class="mode-pill ${!practiceOn ? 'active' : ''}" data-preview-mode="real" data-preview-id="${esc(decId)}" aria-pressed="${!practiceOn}"${withdrawn ? ' disabled' : ''}>Real answer</button><button type="button" class="mode-pill practice ${practiceOn ? 'active' : ''}" data-preview-mode="practice" data-preview-id="${esc(decId)}" aria-pressed="${practiceOn}"${withdrawn ? ' disabled' : ''}>Practice picks</button></div><a class="applet-link" data-key="${esc(controlKey('applet-open', decId, preview.url))}" href="${esc(preview.url)}" target="_blank" rel="noopener noreferrer">Open applet ↗</a><a class="applet-link" data-key="${esc(controlKey('applet-exit', decId, exitHref))}" href="${esc(exitHref)}">Exit preview</a></div></div><section class="applet-stage" aria-label="Sandboxed decision applet"><div class="applet-stage-head"><span class="applet-badge practice">Practice frame</span><span class="applet-stage-note">Isolated · clicks here never write to ccu</span></div><iframe class="applet-frame" data-key="${esc(frameKey)}" data-applet-frame="${esc(decId)}" data-preserve src="${esc(preview.url)}" sandbox="${esc(preview.sandbox)}" referrerpolicy="no-referrer" title="${esc(`Decision applet preview: ${item.title || 'Decision'}`)}"${customHeight ? ` style="height:${customHeight}px"` : ''}></iframe></section><section class="applet-answer-card ${practiceOn ? 'practice-mode' : 'live-mode'}" data-key="choices-${esc(decId)}" aria-label="${cardLabel}"><div class="applet-answer-head"><span class="applet-badge${badgeCls ? ` ${badgeCls}` : ''}">${badgeText}</span><span class="applet-answer-note">${esc(modeNote)}</span></div>${controlsHTML}${practiceBanner}${practiceOn ? '' : receiptHtml}${outcomeHtml}${supersededNote}</section>${original}${footerHtml}</div>`;
 }
 
 export function handleAppletMessage(event, store, onPractice, isWithdrawn = null) {

@@ -18284,3 +18284,472 @@ async def test_drive_shell_withdrawn_view_and_practice_undo_after_external_answe
         assert got["practice_after_u"]["practicePressed"] == "true"
         assert got["practice_after_u"]["recordedTag"] == "Real recorded answer"
         assert got["dec3_open"] is False and got["dec3_answer"] == "No"
+
+
+@pytest.mark.anyio
+async def test_drive_shell_drops_focused_link_on_href_change_and_keeps_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    def make_view(
+        *,
+        drive: str = "d1",
+        cite_url: str = "https://example.com/cite/v1",
+        cite_words: str = "Keep local index warm",
+        pr_url: str = "https://example.com/pr/101",
+        pr_verdict: str = "pending",
+        applet_url: str = "",
+        applet_title: str = "Choose retention window?",
+    ) -> dict[str, Any]:
+        pr_opts = ["Merge", "Hold"]
+        app_opts = ["Keep 7 days", "Keep 30 days"]
+        pr_doc = {
+            "title": "Approve cache patch?",
+            "blocks": [{"kind": "options", "options": [{"label": o} for o in pr_opts]}],
+        }
+        app_doc = {
+            "title": applet_title,
+            "blocks": [{"kind": "options", "options": [{"label": o} for o in app_opts]}],
+        }
+        return {
+            "drive": drive,
+            "drives": [{"id": "d1", "title": "Cedar cache"}, {"id": "d2", "title": "Birch index"}],
+            "queue": [
+                {
+                    "id": "dec-pr",
+                    "kind": "change",
+                    "title": "Approve cache patch?",
+                    "options": pr_opts,
+                    "change": "o/r#101",
+                },
+                {
+                    "id": "dec-app",
+                    "kind": "decision",
+                    "title": applet_title,
+                    "options": app_opts,
+                    "applet": applet_url,
+                },
+            ],
+            "decisions": {
+                "dec-pr": {
+                    "id": "dec-pr",
+                    "open": True,
+                    "title": "Approve cache patch?",
+                    "options": pr_opts,
+                    "change": "o/r#101",
+                    "doc": pr_doc,
+                },
+                "dec-app": {
+                    "id": "dec-app",
+                    "open": True,
+                    "title": applet_title,
+                    "options": app_opts,
+                    "applet": applet_url,
+                    "doc": app_doc,
+                },
+            },
+            "changes": {
+                "o/r#101": {
+                    "id": "o/r#101",
+                    "title": "Cache patch",
+                    "url": pr_url,
+                    "head": "abc123",
+                    "verdict": pr_verdict,
+                }
+            },
+            "citations": {
+                "rec-1": {
+                    "id": "rec-1",
+                    "kind": "doc",
+                    "title": "Cache guide",
+                    "words": cite_words,
+                    "url": cite_url,
+                }
+            },
+            "pages": {},
+            "asks": {},
+            "tasks": {},
+            "runs": [],
+            "lanes": [],
+            "priorities": [],
+            "links": {},
+        }
+
+    streams: list[asyncio.StreamWriter] = []
+    state: dict[str, Any] = {"seq": 1, "view": make_view()}
+
+    def sse_frame() -> bytes:
+        payload = json.dumps({"seq": state["seq"], "assets": web.ASSETS, "history": [], "view": state["view"]})
+        return f"id: {state['seq']}\ndata: {payload}\n\n".encode()
+
+    async def push(next_view: dict[str, Any]) -> None:
+        state["view"] = next_view
+        state["seq"] += 1
+        frame = sse_frame()
+        for w in list(streams):
+            if w.is_closing():
+                streams.remove(w)
+                continue
+            try:
+                w.write(frame)
+                await w.drain()
+            except OSError:
+                streams.remove(w)
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (asyncio.IncompleteReadError, ConnectionError, asyncio.LimitOverrunError):
+            writer.close()
+            return
+        parts = head.split(b"\r\n", 1)[0].decode("latin1").split()
+        path = (parts[1] if len(parts) >= 2 else "/").split("?", 1)[0]
+        if path == "/stream":
+            streams.append(writer)
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                b"Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
+            )
+            writer.write(sse_frame())
+            await writer.drain()
+            try:
+                await reader.read()
+            except OSError:
+                pass
+            finally:
+                if writer in streams:
+                    streams.remove(writer)
+                writer.close()
+            return
+        static = {
+            "/app.css": "text/css; charset=utf-8",
+            "/drive-shell.css": "text/css; charset=utf-8",
+            "/drive-shell.js": "text/javascript; charset=utf-8",
+            "/applet-preview.js": "text/javascript; charset=utf-8",
+        }
+        if path == "/":
+            body = (
+                (web.SITE / "index.html")
+                .read_text()
+                .replace("{{token}}", "t")
+                .replace("{{assets}}", web.ASSETS)
+                .encode()
+            )
+            ctype = "text/html; charset=utf-8"
+        elif path in ("/applet-a.html", "/applet-b.html"):
+            body, ctype = b"<!doctype html><title>Applet</title><p>Applet</p>", "text/html; charset=utf-8"
+        elif path in static:
+            body, ctype = (web.SITE / path.lstrip("/")).read_bytes(), static[path]
+        else:
+            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            return
+        hdr = f"HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+        writer.write(hdr.encode() + body)
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    app_a, app_b = f"{base}applet-a.html", f"{base}applet-b.html"
+    state["view"] = make_view(applet_url=app_a)
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_focus(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+        metrics = {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+        await devtools.evaluate(
+            f"""(async () => {{
+              await window.__ccuReady();
+              await {raf2};
+              window.__extClicks = [];
+              document.addEventListener('click', (e) => {{
+                const a = e.target?.closest?.('a[target="_blank"]');
+                if (a) {{
+                  window.__extClicks.push({{ trusted: e.isTrusted, href: a.getAttribute('href') }});
+                  e.preventDefault();
+                }}
+              }});
+            }})()""",
+            session,
+        )
+
+        async def send_enter() -> None:
+            for kind in ("keyDown", "keyUp"):
+                key = {"type": kind, "key": "Enter", "code": "Enter", "text": "\r", "windowsVirtualKeyCode": 13}
+                await devtools.call("Input.dispatchKeyEvent", key, session)
+
+        async def focus_link(selector: str, slot: str) -> bool:
+            return bool(
+                await devtools.evaluate(
+                    f"""(() => {{
+                      const el = document.querySelector({json.dumps(selector)});
+                      el.focus({{ preventScroll: true }});
+                      window[{json.dumps(slot)}] = el;
+                      return document.activeElement === el;
+                    }})()""",
+                    session,
+                )
+            )
+
+        async def check_link(
+            name: str,
+            selector: str,
+            on_changed: Callable[[], Awaitable[None]],
+            wait_changed: str,
+            on_unchanged: Callable[[], Awaitable[None]],
+            wait_unchanged: str,
+            *,
+            wait_nav: str | None = None,
+        ) -> dict[str, Any]:
+            focused_before = await focus_link(selector, "__oldLink")
+            clicks_before = int(await devtools.evaluate("window.__extClicks.length", session))
+            await on_changed()
+            await _cdp_poll(devtools, session, wait_changed, f"{name}-changed")
+            changed_state = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const el = document.querySelector({json.dumps(selector)});
+                  return {{
+                    stillOnLink: document.activeElement === el,
+                    oldConnected: window.__oldLink.isConnected,
+                    activeTag: document.activeElement?.tagName ?? null,
+                    hashBeforeEnter: location.hash,
+                  }};
+                }})()""",
+                session,
+            )
+            await send_enter()
+            await asyncio.sleep(0.1)
+            after_changed = await devtools.evaluate(
+                f"(async () => {{ await {raf2};"
+                " return { clicks: window.__extClicks.length, hash: location.hash }; })()",
+                session,
+            )
+            focused_kept = await focus_link(selector, "__keptLink")
+            await on_unchanged()
+            await _cdp_poll(devtools, session, wait_unchanged, f"{name}-unchanged")
+            same_node = bool(
+                await devtools.evaluate(
+                    f"(async () => {{ await {raf2}; return document.activeElement === window.__keptLink; }})()",
+                    session,
+                )
+            )
+            await send_enter()
+            if wait_nav is not None:
+                await _cdp_poll(devtools, session, wait_nav, f"{name}-nav")
+                after_unchanged: Any = await devtools.evaluate("location.hash", session)
+            else:
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f"window.__extClicks.length === {after_changed['clicks'] + 1}",
+                    f"{name}-enter",
+                )
+                after_unchanged = await devtools.evaluate("window.__extClicks[window.__extClicks.length - 1]", session)
+            return {
+                "focusedBefore": focused_before,
+                "changed": changed_state,
+                "clicksAddedOnChanged": after_changed["clicks"] - clicks_before,
+                "hashAfterChanged": after_changed["hash"],
+                "focusedKept": focused_kept,
+                "sameNode": same_node,
+                "afterUnchanged": after_unchanged,
+            }
+
+        results: dict[str, Any] = {}
+
+        await _cdp_poll(
+            devtools,
+            session,
+            'document.querySelector(".cite-ext")?.getAttribute("href") === "https://example.com/cite/v1"',
+            "cite-src-init",
+        )
+        results["citeSource"] = await check_link(
+            "cite-src",
+            ".cite-ext",
+            lambda: push(make_view(drive="d1", cite_url="https://example.com/cite/v2", applet_url=app_a)),
+            'document.querySelector(".cite-ext")?.getAttribute("href") === "https://example.com/cite/v2"',
+            lambda: push(
+                make_view(
+                    drive="d1",
+                    cite_url="https://example.com/cite/v2",
+                    cite_words="Keep local index warm v2",
+                    applet_url=app_a,
+                )
+            ),
+            '(document.querySelector(".cite-words")?.textContent ?? "").includes("Keep local index warm v2")',
+        )
+
+        results["citeBack"] = await check_link(
+            "cite-back",
+            ".cite-card .ds-secondary-btn",
+            lambda: push(
+                make_view(
+                    drive="d2",
+                    cite_url="https://example.com/cite/v2",
+                    cite_words="Keep local index warm v2",
+                    applet_url=app_a,
+                )
+            ),
+            'document.querySelector(".cite-card .ds-secondary-btn")?.getAttribute("href") === "#/queue?drive=d2"',
+            lambda: push(
+                make_view(
+                    drive="d2",
+                    cite_url="https://example.com/cite/v2",
+                    cite_words="Keep local index warm v3",
+                    applet_url=app_a,
+                )
+            ),
+            '(document.querySelector(".cite-words")?.textContent ?? "").includes("Keep local index warm v3")',
+            wait_nav='location.hash === "#/queue?drive=d2"',
+        )
+
+        state["view"] = make_view(drive="d1", applet_url=app_a)
+        await devtools.evaluate('localStorage.clear(); location.hash = "#/queue/missing-9?drive=d1";', session)
+        await _cdp_poll(
+            devtools,
+            session,
+            'document.querySelector(\'[data-missing-item="missing-9"] .ds-secondary-btn\')'
+            '?.getAttribute("href") === "#/queue?drive=d1"',
+            "missing-init",
+        )
+        results["missingBack"] = await check_link(
+            "missing-back",
+            '[data-missing-item="missing-9"] .ds-secondary-btn',
+            lambda: push(make_view(drive="d2", applet_url=app_a)),
+            'document.querySelector(\'[data-missing-item="missing-9"] .ds-secondary-btn\')'
+            '?.getAttribute("href") === "#/queue?drive=d2"',
+            lambda: push(make_view(drive="d2", applet_url=app_a, applet_title="Choose retention window v2?")),
+            '(document.querySelector(".ds-nav-list")?.textContent ?? "").includes("Choose retention window v2?")',
+            wait_nav='location.hash === "#/queue?drive=d2"',
+        )
+
+        state["view"] = make_view(
+            drive="d1", pr_url="https://example.com/pr/101", pr_verdict="pending", applet_url=app_a
+        )
+        await devtools.evaluate('localStorage.clear(); location.hash = "#/queue/dec-pr?drive=d1";', session)
+        await _cdp_poll(
+            devtools,
+            session,
+            'document.querySelector(".ds-pr-checks a.text-button")?.getAttribute("href")'
+            ' === "https://example.com/pr/101"',
+            "pr-init",
+        )
+        results["prLink"] = await check_link(
+            "pr-link",
+            ".ds-pr-checks a.text-button",
+            lambda: push(
+                make_view(drive="d1", pr_url="https://example.com/pr/102", pr_verdict="pending", applet_url=app_a)
+            ),
+            'document.querySelector(".ds-pr-checks a.text-button")?.getAttribute("href")'
+            ' === "https://example.com/pr/102"',
+            lambda: push(
+                make_view(drive="d1", pr_url="https://example.com/pr/102", pr_verdict="green", applet_url=app_a)
+            ),
+            '(document.querySelector(".ds-pr-badge")?.textContent ?? "").includes("Checks passing")',
+        )
+
+        await devtools.evaluate('location.hash = "#/queue/dec-app?drive=d1&applet=auto";', session)
+        await _cdp_poll(
+            devtools,
+            session,
+            f'document.querySelector(\'a.applet-link[target="_blank"]\')?.getAttribute("href") === {json.dumps(app_a)}',
+            "applet-open-init",
+        )
+        results["appletOpen"] = await check_link(
+            "applet-open",
+            'a.applet-link[target="_blank"]',
+            lambda: push(make_view(drive="d1", applet_url=app_b)),
+            f'document.querySelector(\'a.applet-link[target="_blank"]\')?.getAttribute("href") === {json.dumps(app_b)}',
+            lambda: push(make_view(drive="d1", applet_url=app_b, applet_title="Choose retention window v2?")),
+            '(document.querySelector(".ds-question")?.textContent ?? "").includes("Choose retention window v2?")',
+        )
+
+        async def change_applet_exit() -> None:
+            await devtools.evaluate(
+                'history.replaceState(null, "", location.pathname + location.search'
+                ' + "#/queue/dec-app?drive=d1&tab=2&applet=auto");',
+                session,
+            )
+            await push(make_view(drive="d1", applet_url=app_b, applet_title="Choose retention window v3?"))
+
+        results["appletExit"] = await check_link(
+            "applet-exit",
+            ".applet-bar-actions a.applet-link:not([target])",
+            change_applet_exit,
+            'document.querySelector(".applet-bar-actions a.applet-link:not([target])")'
+            '?.getAttribute("href") === "#/queue/dec-app?drive=d1&tab=2"',
+            lambda: push(make_view(drive="d1", applet_url=app_b, applet_title="Choose retention window v4?")),
+            '(document.querySelector(".ds-question")?.textContent ?? "").includes("Choose retention window v4?")',
+            wait_nav='location.hash === "#/queue/dec-app?drive=d1&tab=2"',
+        )
+
+        await devtools.evaluate(
+            'location.hash = "#/queue/dec-app?drive=d1&applet=http://example.com/blocked";', session
+        )
+        await _cdp_poll(
+            devtools,
+            session,
+            'document.querySelector(".applet-refused a.subtle-button")?.getAttribute("href")'
+            ' === "#/queue/dec-app?drive=d1"',
+            "applet-refused-init",
+        )
+        results["appletRefusedExit"] = await check_link(
+            "applet-refused-exit",
+            ".applet-refused a.subtle-button",
+            lambda: push(make_view(drive="d2", applet_url=app_b, applet_title="Choose retention window v4?")),
+            'document.querySelector(".applet-refused a.subtle-button")?.getAttribute("href")'
+            ' === "#/queue/dec-app?drive=d2"',
+            lambda: push(make_view(drive="d2", applet_url=app_b, applet_title="Choose retention window v5?")),
+            '(document.querySelector(".ds-question")?.textContent ?? "").includes("Choose retention window v5?")',
+            wait_nav='location.hash === "#/queue/dec-app?drive=d2"',
+        )
+
+        return json.dumps(results), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_focus)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/item/rec-1?drive=d1", tmp_path / "link-focus", size=(1280, 720)
+        )
+    finally:
+        for w in list(streams):
+            w.close()
+        server.close()
+
+    got = json.loads(probe)
+    for key, expected_href in (
+        ("citeSource", "https://example.com/cite/v2"),
+        ("prLink", "https://example.com/pr/102"),
+        ("appletOpen", app_b),
+    ):
+        row = got[key]
+        assert row["focusedBefore"] is True and row["focusedKept"] is True and row["sameNode"] is True
+        assert row["changed"]["stillOnLink"] is False and row["changed"]["oldConnected"] is False
+        assert row["changed"]["activeTag"] == "BODY" and row["clicksAddedOnChanged"] == 0
+        assert row["afterUnchanged"] == {"trusted": True, "href": expected_href}
+
+    for key, expected_hash in (
+        ("citeBack", "#/queue?drive=d2"),
+        ("missingBack", "#/queue?drive=d2"),
+        ("appletExit", "#/queue/dec-app?drive=d1&tab=2"),
+        ("appletRefusedExit", "#/queue/dec-app?drive=d2"),
+    ):
+        row = got[key]
+        assert row["focusedBefore"] is True and row["focusedKept"] is True and row["sameNode"] is True
+        assert row["changed"]["stillOnLink"] is False and row["changed"]["oldConnected"] is False
+        assert row["changed"]["activeTag"] == "BODY"
+        assert row["hashAfterChanged"] == row["changed"]["hashBeforeEnter"]
+        assert row["afterUnchanged"] == expected_hash
