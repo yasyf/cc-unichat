@@ -15214,3 +15214,83 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
         assert 'data-undo="dec-2" data-answer-seq="22"' in host["html"]
 
     assert "answered" not in got["prOpen"]
+
+
+def test_drive_shell_labels_remembered_inactive_waiting_counts_as_last_seen() -> None:
+    site = (web.SITE / "drive-shell.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    script = "\n".join(
+        [
+            "const CACHE_PREFIX = 'ccu:drive-shell:v1:live:', RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;",
+            "const esc = (v) => String(v ?? '').replace(/[&<>\"']/g, (c) => "
+            "({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));",
+            "const cleanLabel = (t, f) => { const c = plainLabel(t); return !c || RAW_ID.test(c) ? f : c; };",
+            "const driveCache = new Map(), store = new Map(), host = { innerHTML: '' };",
+            "const localStorage = { getItem: (k) => store.get(k) ?? null };",
+            "const $ = (s) => (s === '#ds-header' ? host : null), document = { activeElement: null, title: '' };",
+            "const money = (n) => `$${n}`, clockMs = () => '10:00 AM', deferredHandoffHtml = () => '';",
+            "const openQueueItems = () => view?.queue ?? [];",
+            "let view = null, streamDrive = null, knownDrives = [], switching = null;",
+            "let refreshing = false, staleAsOf = null, switcherFilter = '';",
+            *(
+                fn(n)
+                for n in (
+                    "plainLabel",
+                    "withDrive",
+                    "readCachedDrive",
+                    "cachedQueueCount",
+                    "waitingCountLabel",
+                    "driveLabel",
+                    "visibleDrives",
+                    "renderHeader",
+                    "renderEmptyDriveMain",
+                )
+            ),
+            "const drives = [",
+            "  { id: 'ask-active', title: 'Cache cleanup' }, { id: 'ask-stale', title: 'Billing sync' },",
+            "  { id: 'ask-zero', title: 'Log archive' }, { id: 'ask-unseen', title: 'Metric export' },",
+            "];",
+            "store.set(`${CACHE_PREFIX}ask-stale`, JSON.stringify({",
+            "  view: { drive: 'ask-stale', queue: [{ id: 'dec-stale', kind: 'decision' }] }, cachedAt: 1000 }));",
+            "store.set(`${CACHE_PREFIX}ask-zero`, JSON.stringify({",
+            "  view: { drive: 'ask-zero', queue: [] }, cachedAt: 1000 }));",
+            "const badges = () => Object.fromEntries(",
+            "  [...host.innerHTML.matchAll(/<a\\b[^>]*data-drive=\"([^\"]*)\"[^>]*>([\\s\\S]*?)<\\/a>/g)]",
+            "    .map(([, id, s]) => { const m = s.match(/<span class=\"([^\"]*ds-drive-badge[^\"]*)\">([^<]*)<\\/span>/);",
+            "      return [id, m ? { cls: m[1], text: m[2] } : null]; }));",
+            "const jump = (s) => { const m = s.match(",
+            "  /<a\\b[^>]*class=\"ds-pick-btn drive-link\"[^>]*data-drive=\"([^\"]*)\"[^>]*>([^<]*)<\\/a>/);",
+            "  return m ? { drive: m[1], text: m[2] } : null; };",
+            "view = { drive: 'ask-active', drives, runs: [], cost: { dollars: 0 },",
+            "  queue: [{ id: 'dec-1', kind: 'decision' }, { id: 'dec-2', kind: 'decision' }] };",
+            "renderHeader(); const activeWithQueue = badges();",
+            "refreshing = true; staleAsOf = 1000; renderHeader(); const activeRefreshing = badges();",
+            "refreshing = false; staleAsOf = null;",
+            "view = { drive: 'ask-active', drives, runs: [], cost: { dollars: 0 }, queue: [] };",
+            "renderHeader(); const activeEmpty = badges(), jumpStale = jump(renderEmptyDriveMain());",
+            "view = { drive: 'ask-active', drives: [drives[0], drives[3]], runs: [], cost: { dollars: 0 }, queue: [] };",
+            "const jumpUnseen = jump(renderEmptyDriveMain());",
+            "console.log(JSON.stringify({ activeWithQueue, activeRefreshing, activeEmpty, jumpStale, jumpUnseen }));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+
+    assert got["activeWithQueue"] == {
+        "ask-active": {"cls": "ds-drive-badge", "text": "2 waiting"},
+        "ask-stale": {"cls": "ds-drive-badge cached", "text": "last seen 1 waiting"},
+        "ask-zero": {"cls": "ds-drive-badge zero cached", "text": "last seen 0 waiting"},
+        "ask-unseen": None,
+    }
+    assert got["activeRefreshing"]["ask-active"] == {"cls": "ds-drive-badge cached", "text": "last seen 2 waiting"}
+    assert got["activeEmpty"] == {
+        "ask-active": {"cls": "ds-drive-badge zero", "text": "0 waiting"},
+        "ask-stale": {"cls": "ds-drive-badge cached", "text": "last seen 1 waiting"},
+        "ask-zero": {"cls": "ds-drive-badge zero cached", "text": "last seen 0 waiting"},
+        "ask-unseen": None,
+    }
+    assert got["jumpStale"] == {"drive": "ask-stale", "text": "Billing sync · last seen 1 waiting →"}
+    assert got["jumpUnseen"] == {"drive": "ask-unseen", "text": "Metric export →"}
