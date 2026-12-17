@@ -947,10 +947,22 @@ function renderNav(ctx) {
     : '';
 
   const openCount = openQueueItems().length;
+  const phone = window.innerWidth <= 720;
+  const prevScrollLeft = phone ? ($('.ds-nav-list', nav)?.scrollLeft ?? 0) : 0;
   nav.innerHTML = `${list.length ? `<div class="ds-nav-head"><span class="eyebrow">Waiting on you</span><span class="ds-nav-count">${openCount}</span></div><ol class="ds-nav-list">${rowsHtml}</ol>` : ''}${answeredHtml}`;
-  const selectedChip = $('.ds-nav-item.selected', nav);
-  if (selectedChip && window.innerWidth <= 720) {
-    selectedChip.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  const navList = phone ? $('.ds-nav-list', nav) : null;
+  if (navList) {
+    navList.scrollLeft = prevScrollLeft;
+    const selectedChip = $('.ds-nav-item.selected', navList);
+    if (selectedChip && navList.scrollWidth > navList.clientWidth) {
+      const rowRect = navList.getBoundingClientRect();
+      const chipRect = selectedChip.getBoundingClientRect();
+      if (chipRect.left < rowRect.left || chipRect.width >= rowRect.width) {
+        navList.scrollLeft = Math.max(0, Math.floor(navList.scrollLeft + chipRect.left - rowRect.left));
+      } else if (chipRect.right > rowRect.right) {
+        navList.scrollLeft = Math.ceil(navList.scrollLeft + chipRect.right - rowRect.right);
+      }
+    }
   }
 }
 
