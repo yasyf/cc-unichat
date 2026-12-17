@@ -2862,3 +2862,62 @@ def test_an_open_card_rereads_its_change_hourly_so_a_merge_outside_the_card_clea
     effects = read(story, state="merged")
     assert Effect("publish", {"post": CARD}) in effects and story.state.defects == {}
     assert not story.state[APPROVAL].open and not story.state[PR].open
+
+
+@pytest.mark.anyio
+async def test_a_merged_change_with_missed_closure_closes_once_and_ignores_late_notices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = "yasyf/cc-unichat#202"
+    ok = {"name": "Socket", "conclusion": "SUCCESS", "status": "COMPLETED", "detailsUrl": "https://socket.dev"}
+    calls = rollup_gh(monkeypatch, [ok], {})
+    base_gh, merged = changes.gh, False
+
+    async def fake_gh(*argv: str) -> str:
+        out = await base_gh(*argv)
+        return out.replace('"state": "OPEN"', '"state": "MERGED"', 1) if merged else out
+
+    monkeypatch.setattr(changes, "gh", fake_gh)
+    story = free_story()
+    story("change.reported", FREE, run="run-4", head=H1)
+    assert enqueues(await read_and_grade(story)) == []
+    assert enqueues(story("change.reported", FREE, run="run-4", head=H1, ready=True)) == [{"change": FREE, "head": H1}]
+
+    story.at = 10.0
+    story("change.reported", other, run="run-4", head=H2)
+    read(story, H2, other, node="PR_202", home="yasyf/cc-unichat", branch="other", checks={"Socket": "in_progress"})
+    grade(story, H2, kind="no approval", verdict="pending", pr=other)
+    quiet(story)
+
+    landed = await changes.enqueuing("e.0", Effect("enqueue", {"change": FREE, "head": H1}), story.state)
+    assert landed == ("change.landing", FREE, {"head": H1})
+    merged, post_land = True, len(calls)
+    landing_effects = story(*landed[:2], **landed[2])
+    assert all(e.kind not in ("enqueue", "withdraw") and e.data.get("change") != other for e in landing_effects)
+
+    story.at = deadline = story.state[FREE].wait.deadline
+    deadline_effects = story("deadline.fired", FREE, deadline=deadline)
+    reads = [e for e in deadline_effects if e.kind == "change.read"]
+    assert reads == [Effect("change.read", {"change": FREE, "head": H1})]
+    assert [e.data["events"] for e in deadline_effects if e.kind == "run.start"] == [[story.state.seq]]
+    assert not ({"enqueue", "withdraw"} & set(story.kinds(deadline_effects)))
+    quiet(story)
+
+    out = await changes.reading("e.1", reads[0], story.state)
+    closure_effects = story(*out[:2], **out[2])
+    assert not story.state[FREE].open and story.state[FREE].status == "merged" and story.state[FREE].wait is None
+    assert [e.data["events"] for e in closure_effects if e.kind == "run.start"] == [[story.state.seq]]
+    assert not ({"enqueue", "withdraw", "publish"} & set(story.kinds(closure_effects)))
+    assert story.state[other].open and story.state[other].verdict == "pending"
+
+    quiet(story)
+    before = story.state.subjects
+    for guid in ("g-late-1", "g-late-1", "g-late-2"):
+        assert story("github", "yasyf/cc-unichat", **pull(guid, H1, action="closed", state="merged", number=201)) == []
+        assert story.state.subjects == before
+
+    assert [c for c in calls if c[:2] == ("pr", "merge")] == [
+        ("pr", "merge", story.state[FREE].url, "--admin", "--squash", "--match-head-commit", H1)
+    ]
+    post_reads = [c[-1] for c in calls[post_land:] if c[:2] == ("api", "graphql") and "mergeStateStatus" not in c[-1]]
+    assert len(calls[post_land:]) == len(post_reads) == 1 and f'node(id: "{story.state[FREE].node}")' in post_reads[0]
