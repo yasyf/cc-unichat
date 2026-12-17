@@ -19010,3 +19010,302 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
         assert got["shadow_removed"] == {"supportHidden": True, "activeCiteId": None}, vp_name
         assert got["orig_return"] == {"focusedRef": True, "inView": True}, vp_name
 
+
+@pytest.mark.anyio
+async def test_drive_shell_preview_redraw_keeps_ask_and_questions_after_citation_dismissal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = time.time()
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/dome", {"text": "Observatory shutter schedule"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-dome", "channel": None})
+    daemon.submit("task", d1, {"brief": "Observatory shutter checks", "needs": {"node": "work"}})
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-shutter-wind",
+                wait=None,
+                words="Wind limit rule: pause shutter opening above 28 knots.",
+                scope="shutter-wind",
+                at=1_700_000_200.0,
+            )
+        )
+    )
+
+    viewports = (("phone390", 390, 844, True), ("desktop1280", 1280, 800, False))
+    cases: list[tuple[str, int, int, bool, str, str]] = []
+    for idx, (vp_name, width, height, touch) in enumerate(viewports, start=1):
+        for dismiss in ("hide", "escape"):
+            daemon.submit(
+                "decide",
+                d1,
+                {
+                    "doc": {
+                        "title": f"Select observatory shutter cycle {idx} ({dismiss})?",
+                        "blocks": [
+                            {"kind": "text", "text": "Review dome weather notes before picking a shutter cycle."},
+                            {
+                                "kind": "options",
+                                "options": [
+                                    {
+                                        "label": "Hourly check",
+                                        "detail": "Follow {ruling-shutter-wind|Wind limit} before reopening.",
+                                    },
+                                    {
+                                        "label": "Manual latch",
+                                        "detail": "Keep dome latched until morning inspection.",
+                                    },
+                                ],
+                            },
+                        ],
+                    }
+                },
+            )
+            dec_id = f"dec-{daemon.state.seq}"
+            daemon.submit(
+                "owner.said",
+                f"web/dome-q1-{vp_name}-{dismiss}",
+                {"text": "Does the anemometer alarm pause automatically?", "about": dec_id},
+            )
+            cases.append((vp_name, width, height, touch, dismiss, dec_id))
+
+    channel = web.Web(daemon)
+    orig_served, orig_act = web.served, channel.act
+    acts: list[tuple[str, str]] = []
+    applet_html = b"<!doctype html><html><body><p>Sandboxed observatory preview</p></body></html>"
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/applet.html":
+            return 200, picture.response(200, applet_html, "text/html")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        acts.append((str(body.get("action", "")), str(body.get("value", ""))))
+        res = await orig_act(body, allowed)
+        channel.flush()
+        return res
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    monkeypatch.setattr(web, "COALESCE", 0.02)
+
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    draft = "\n".join(
+        [
+            "Line 1 verify shutter seal",
+            "Line 2 verify wind gauge",
+            "Line 3 verify latch pin",
+            "Line 4 verify dome gear",
+            "Line 5 verify frost sensor",
+            "Line 6 verify relay board",
+            "Line 7 verify backup battery",
+            "Line 8 verify TARGET note",
+        ]
+    )
+    results: dict[str, dict[str, Any]] = {}
+
+    async def drive(devtools: picture.DevTools, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+
+        async def press(key: str, code: str, vk: int, text: str | None = None) -> None:
+            base_ev: dict[str, Any] = {
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": vk,
+                "nativeVirtualKeyCode": vk,
+            }
+            down = base_ev | {"type": "keyDown"} | ({"text": text} if text is not None else {})
+            await devtools.call("Input.dispatchKeyEvent", down, session)
+            await devtools.call("Input.dispatchKeyEvent", base_ev | {"type": "keyUp"}, session)
+            await devtools.evaluate(raf2, session)
+
+        async def tap_finder(finder: str, label: str, touch: bool) -> None:
+            expr = f"""(async () => {{
+              const el = ({finder});
+              if (!el) return null;
+              const hb = Math.ceil(document.querySelector('#ds-header')?.getBoundingClientRect().bottom ?? 0);
+              const r0 = el.getClientRects()[0] ?? el.getBoundingClientRect();
+              if (!r0 || r0.width <= 0 || r0.height <= 0) return null;
+              if (r0.top < hb + 8 || r0.bottom > window.innerHeight - 12) {{
+                el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                await {raf2};
+                const r1 = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                if (r1.top < hb + 8) {{
+                  window.scrollBy(0, r1.top - (hb + 12));
+                  await {raf2};
+                }}
+              }}
+              const r = el.getClientRects()[0] ?? el.getBoundingClientRect();
+              if (!r || r.width <= 0 || r.height <= 0) return null;
+              const x = r.left + r.width / 2, y = r.top + r.height / 2;
+              const hit = document.elementFromPoint(x, y);
+              if (!hit || !el.contains(hit)) return null;
+              return [x, y];
+            }})()"""
+            x, y = await _cdp_poll(devtools, session, expr, f"hit:{label}")
+            if touch:
+                await _cdp_touch(devtools, session, float(x), float(y))
+            else:
+                await _cdp_click(devtools, session, float(x), float(y))
+            await devtools.evaluate(raf2, session)
+
+        for vp_name, width, height, touch, dismiss, dec_id in cases:
+            case_key = f"{vp_name}:{dismiss}"
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": touch}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": touch}, session)
+            blank = await devtools.call("Page.navigate", {"url": "about:blank"}, session)
+            await devtools.loaded(blank["loaderId"])
+            url = (
+                f"{base}?shell=drive&clearCache=1#/queue/{quote(dec_id, safe='')}"
+                f"?drive={d1}&applet={quote('/test/applet.html', safe='')}"
+            )
+            loaded = await devtools.call("Page.navigate", {"url": url}, session)
+            await devtools.loaded(loaded["loaderId"])
+            await devtools.evaluate("window.__ccuReady()", session)
+
+            await tap_finder("document.querySelector('[data-toggle-ask]')", f"{case_key}-ask", touch)
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('#ds-ask-input'))",
+                f"{case_key}-ask-open",
+            )
+            await devtools.evaluate(
+                f"""(() => {{
+                  const box = document.querySelector('#ds-ask-input');
+                  box.value = {json.dumps(draft)};
+                  box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                  return true;
+                }})()""",
+                session,
+            )
+
+            cite_sel = "document.querySelector('.applet-answer-card .cite-link[data-cite-id=\"ruling-shutter-wind\"]')"
+            await tap_finder(cite_sel, f"{case_key}-cite", touch)
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('.applet-preview > #cite-popover:not([hidden])'))",
+                f"{case_key}-cite-open",
+            )
+            if dismiss == "hide":
+                await tap_finder("document.querySelector('[data-close-cite]')", f"{case_key}-hide", touch)
+            else:
+                await press("Escape", "Escape", 27)
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelector('.applet-preview > #cite-popover')?.hidden === true",
+                f"{case_key}-cite-hidden",
+            )
+
+            q_sel = ".applet-preview > section.ds-details > details.ds-detail-fold"
+            await tap_finder(f"document.querySelector('{q_sel} > summary')", f"{case_key}-close-q", touch)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('{q_sel}')?.open === false",
+                f"{case_key}-q-closed",
+            )
+
+            before = await devtools.evaluate(
+                f"""(async () => {{
+                  const box = document.querySelector('#ds-ask-input');
+                  const q = document.querySelector('.applet-preview > section.ds-details > details.ds-detail-fold');
+                  box.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                  await {raf2};
+                  box.focus({{ preventScroll: true }});
+                  const start = box.value.indexOf('TARGET');
+                  const end = start + 6;
+                  box.setSelectionRange(start, end);
+                  box.scrollTop = box.scrollHeight;
+                  await {raf2};
+                  window.__askEl = box;
+                  window.__qDetails = q;
+                  return {{
+                    selStart: box.selectionStart,
+                    selEnd: box.selectionEnd,
+                    scrollTop: box.scrollTop,
+                    panelInPreview: document.querySelector('.applet-preview > #cite-popover')?.hidden === true,
+                    questionsOpen: Boolean(q?.open),
+                  }};
+                }})()""",
+                session,
+            )
+
+            daemon.submit(
+                "owner.said",
+                f"web/dome-q2-{vp_name}-{dismiss}",
+                {"text": "Log the gust sensor reading on the next pass.", "about": dec_id},
+            )
+            channel.flush()
+            await _cdp_poll(
+                devtools,
+                session,
+                """Boolean(
+                  document.querySelector('.applet-preview > section.ds-details > details.ds-detail-fold > summary')
+                    ?.textContent?.includes('(2)')
+                  && document.querySelector('.preview-original-body #cite-popover[hidden]')
+                  && !document.querySelector('.applet-preview > #cite-popover')
+                )""",
+                f"{case_key}-redraw",
+            )
+            after = await devtools.evaluate(
+                """(() => {
+                  const box = document.querySelector('#ds-ask-input');
+                  const q = document.querySelector('.applet-preview > section.ds-details > details.ds-detail-fold');
+                  return {
+                    sameAsk: box === window.__askEl,
+                    sameQuestions: q === window.__qDetails,
+                    questionsOpen: Boolean(q?.open),
+                    focused: document.activeElement === box,
+                    selStart: box?.selectionStart ?? -1,
+                    selEnd: box?.selectionEnd ?? -1,
+                    scrollTop: box?.scrollTop ?? -1,
+                  };
+                })()""",
+                session,
+            )
+            await press("z", "KeyZ", 90, "z")
+            after_type = await devtools.evaluate("document.querySelector('#ds-ask-input')?.value ?? ''", session)
+            results[case_key] = {"before": before, "after": after, "after_type": after_type}
+        return json.dumps(results), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(base, tmp_path / "preview-question-continuity", size=(1280, 800))
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert set(results) == {"phone390:hide", "phone390:escape", "desktop1280:hide", "desktop1280:escape"}
+    assert acts == []
+    for case_key, got in results.items():
+        before, after = got["before"], got["after"]
+        assert before["panelInPreview"] is True and before["questionsOpen"] is False, case_key
+        assert before["scrollTop"] > 0, case_key
+        assert after["sameAsk"] is True and after["sameQuestions"] is True, case_key
+        assert after["questionsOpen"] is False and after["focused"] is True, case_key
+        assert after["selStart"] == before["selStart"] and after["selEnd"] == before["selEnd"], case_key
+        assert after["scrollTop"] > 0 and abs(after["scrollTop"] - before["scrollTop"]) <= 1, case_key
+        assert got["after_type"] == draft.replace("TARGET", "z"), case_key
+
+
