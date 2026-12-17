@@ -3801,6 +3801,7 @@ document.addEventListener('keydown', (event) => {
     if (id) { event.preventDefault(); act(`key:${id}`, 'u', { receiptId: id, label: 'Undo', undo: true }).then((ok) => { if (ok) undone(id); }); }
     return;
   }
+  if (/^[1-9]$/.test(event.key) && event.composedPath?.().some((n) => n.matches?.('[data-cc-arch-key], [data-smap], .smap, dialog.smap-dialog'))) return;
   const curReceipt = item && receipts.get(item.id);
   const curDecision = item && decisionOf(item.id);
   if (!item || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;

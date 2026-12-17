@@ -7183,6 +7183,49 @@ def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
 
 
 def digit_key_probe(options: list[str], keys: list[str]) -> dict[str, Any]:
+def test_digit_pressed_inside_a_shadow_map_leaves_the_decision_unanswered() -> None:
+    site = (web.SITE / "app.js").read_text()
+    lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
+    key_fn = site.rsplit("document.addEventListener('keydown', ", 1)[1].split("\n});\n", 1)[0] + "\n}"
+    script = "\n".join(
+        [
+            "let view = { drive: 'd1', decisions: {}, changes: {}, pages: {} };",
+            "let lastAnswer = null, goKey = 0;",
+            "let route = { page: 'item', id: 'dec-map', params: new URLSearchParams() };",
+            "const receipts = new Map(), acts = [];",
+            "const $ = () => null;",
+            "const Element = Object;",
+            "const currentActionItem = () => ({ id: 'dec-map', kind: 'decision', options: ['Bucket', 'Disk'] });",
+            "const pageDecisionId = () => null, openComposer = () => {}, isQueuePage = () => false;",
+            "const step = () => {}, undone = () => {};",
+            "const act = (action, value, opts) => { acts.push([action, opts.label]); return Promise.resolve(true); };",
+            "const node = (tag, cls = '') => ({",
+            "  closest: () => null,",
+            "  matches: (sel) => cls !== '' && sel.split(', ').some((s) => s === `.${cls}` || s === `${tag}.${cls}`),",
+            "});",
+            "const dialog = node('dialog', 'smap-dialog');",
+            "const outside = [node('div'), {}, node('cc-page'), node('body'), {}, {}];",
+            "const paths = {",
+            "  chip: [node('button', 'smap-chip'), node('div', 'smap'), ...outside],",
+            "  opener: [node('button', 'smap-open'), node('div', 'smap-glimpse'), node('div', 'smap'), ...outside],",
+            "  dialog: [dialog, ...outside],",
+            "  dialogChip: [node('button', 'smap-chip'), node('div', 'smap'), dialog, ...outside],",
+            "  plain: [node('button', 'cc-btn'), node('section'), ...outside],",
+            "};",
+            lookups,
+            "const seen = {};",
+            "for (const [name, path] of Object.entries(paths)) {",
+            f"  ({key_fn})({{ key: '1', composedPath: () => path, preventDefault() {{}} }});",
+            "  seen[name] = acts.length;",
+            "}",
+            "console.log(JSON.stringify({ seen, acts }));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], capture_output=True, text=True, check=True).stdout)
+    assert got["seen"] == {"chip": 0, "opener": 0, "dialog": 0, "dialogChip": 0, "plain": 1}
+    assert got["acts"] == [["key:dec-map", "Bucket"]]
+
+
     site = (web.SITE / "app.js").read_text()
 
     def fn(name: str) -> str:
