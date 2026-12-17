@@ -7257,23 +7257,21 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
     assert daemon.state[dec_2].open is False and daemon.state[dec_2].answer == "Yes"
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("size", [(390, 844), (1280, 800)], ids=["phone", "desktop"])
-@pytest.mark.parametrize("mode", ["key", "click"])
-@pytest.mark.parametrize("stage", ["pending", "merged", "closes"])
-@pytest.mark.parametrize("link", [f"#/queue/{APPROVAL}", f"#/lane/lane-hot?focus={APPROVAL}"], ids=["queue", "focus"])
-async def test_a_link_naming_one_item_answers_only_that_item_and_shows_it_once_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link: str, stage: str, mode: str, size: tuple[int, int]
-) -> None:
+async def link_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    story: Story,
+    link: str,
+    mode: str,
+    size: tuple[int, int],
+    *,
+    closes: bool = False,
+) -> tuple[dict[str, Any], Daemon]:
     try:
         picture.chrome()
     except picture.PictureError as error:
         pytest.skip(str(error))
 
-    story = board()
-    if stage == "merged":
-        story("decision.answered", APPROVAL, answer="Merge", head=H1, source="slack")
-        story("github", "o/r", guid="g1", event="pull_request", numbers=[7], state="merged", head=H1)
     (daemon := Daemon(Log(tmp_path / "log.db"), {})).finish(story.state)
 
     channel = web.Web(daemon)
@@ -7319,7 +7317,7 @@ async def test_a_link_naming_one_item_answers_only_that_item_and_shows_it_once_c
         await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
         await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
         await devtools.evaluate(setup, session)
-        if stage == "closes":
+        if closes:
             daemon.submit("decision.answered", APPROVAL, {"answer": "Merge", "head": H1, "source": "slack"})
             await devtools.evaluate(closed, session)
         shown = await devtools.evaluate(seen, session)
@@ -7343,8 +7341,22 @@ async def test_a_link_naming_one_item_answers_only_that_item_and_shows_it_once_c
             daemon.timer.cancel()
         for task in daemon.running:
             task.cancel()
+    return json.loads(probe), daemon
 
-    got = json.loads(probe)
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("size", [(390, 844), (1280, 800)], ids=["phone", "desktop"])
+@pytest.mark.parametrize("mode", ["key", "click"])
+@pytest.mark.parametrize("stage", ["pending", "merged", "closes"])
+@pytest.mark.parametrize("link", [f"#/queue/{APPROVAL}", f"#/lane/lane-hot?focus={APPROVAL}"], ids=["queue", "focus"])
+async def test_a_link_naming_one_item_answers_only_that_item_and_shows_it_once_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link: str, stage: str, mode: str, size: tuple[int, int]
+) -> None:
+    story = board()
+    if stage == "merged":
+        story("decision.answered", APPROVAL, answer="Merge", head=H1, source="slack")
+        story("github", "o/r", guid="g1", event="pull_request", numbers=[7], state="merged", head=H1)
+    got, daemon = await link_probe(tmp_path, monkeypatch, story, link, mode, size, closes=stage == "closes")
     assert daemon.state["dec-9"].open and daemon.state["dec-9"].answer is None
     assert daemon.state[APPROVAL].answer == "Merge"
     if stage == "pending":
@@ -7352,6 +7364,29 @@ async def test_a_link_naming_one_item_answers_only_that_item_and_shows_it_once_c
     else:
         assert got["hash"].startswith(f"#/item/{quote(APPROVAL, safe='')}")
         assert (got["live"], got["acts"]) == (0, []) and "Roll back?" not in got["text"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["key", "click"])
+@pytest.mark.parametrize(
+    "link",
+    [
+        f"#/queue/{APPROVAL}?drive=ask-7",
+        f"#/lane/lane-a?focus={APPROVAL}&drive=ask-7",
+        f"#/queue/{APPROVAL}?show=decisions&drive=ask-7",
+    ],
+    ids=["queue", "focus", "decisions"],
+)
+async def test_an_approval_opened_in_another_drive_merges_at_its_change_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link: str, mode: str
+) -> None:
+    story = board()
+    for ask in ("ask-1", "ask-7"):
+        story("task", ask, brief="Work", needs={"node": "work"})
+    got, daemon = await link_probe(tmp_path, monkeypatch, story, link, mode, (1280, 800))
+    assert got["acts"] and all(a.endswith(f":{APPROVAL}") for a in got["acts"])
+    assert (daemon.state[APPROVAL].answer, daemon.state[PR].approved) == ("Merge", H1)
+    assert daemon.state["dec-9"].open and daemon.state["dec-9"].answer is None
 
 
 @pytest.mark.anyio
