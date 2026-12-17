@@ -332,6 +332,13 @@ def task_info(
     return ("held" if held else "working"), held, progress, attempts
 
 
+def task_spent(task: Task, runs: Sequence[Run], made: Mapping[str, Sequence[dict[str, Any]]]) -> dict[str, Any]:
+    started = min((r.started for r in runs if r.started is not None), default=None)
+    finished = None if task.open else max((r.finished for r in runs if r.finished is not None), default=None)
+    rec = next((x for r in runs for x in made.get(r.id, ())), None)
+    return {"started": started, "finished": finished, "dollars": sum(r.dollars for r in runs), "record": rec}
+
+
 def slotless(state: State, task: Task) -> list[Run]:
     ids = task.wait.until if task.wait else ()
     if not ids or any(not isinstance(r := state.subjects.get(id), Run) or r.about == task.id for id in ids):
@@ -581,10 +588,7 @@ def rows(
     for item, s in ((i, state[i["id"]]) for i in items):
         runs = by.get(s.id, ())
         if isinstance(s, Task):
-            ended = max((r.finished for r in runs if r.finished), default=None) if not s.open else None
-            spent = {"started": min((r.started for r in runs if r.started), default=None), "finished": ended}
-            rec = next((x for r in runs for x in made.get(r.id, ())), None)
-            spent |= {"dollars": sum(r.dollars for r in runs), "record": rec, "role": role_name(s.role)}
+            spent = task_spent(s, runs, made) | {"role": role_name(s.role)}
             row = {k: v for k, v in item.items() if k != "brief"} if tasks_only else item
             out["tasks"].append(row | spent | {"state": item["status"], "href": f"#/item/{s.id}"})
         elif isinstance(s, Change) and (s.open or named):
