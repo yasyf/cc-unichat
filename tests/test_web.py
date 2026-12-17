@@ -7034,46 +7034,34 @@ async def test_wide_mermaid_shows_scroll_cue_and_fade_at_390(tmp_path: Path) -> 
     wait_js = """(async () => {
       await window.__ccuReady();
       const fig = document.querySelector("#cc-page-view")?.shadowRoot?.querySelector('[data-cc-visual="mermaid"]');
-      const box = fig?.querySelector("[data-cc-scroll-box]");
-      const track = box?.querySelector("[data-cc-scroll-track]");
+      const box = fig?.querySelector("[data-cc-scroll-box]"), track = box?.querySelector("[data-cc-scroll-track]");
+      const hint = box?.querySelector(":scope > .cc-scroll-hint"), bar = fig?.querySelector(".cc-visual-bar");
       const settle = async () => {
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         if (box) await Promise.all(box.getAnimations({ subtree: true }).map((a) => a.finished.catch(() => {})));
         await new Promise((r) => requestAnimationFrame(r));
       };
       const snap = () => {
-        const hint = box?.querySelector(":scope > .cc-scroll-hint") ?? null;
-        const bar = fig?.querySelector(".cc-visual-bar") ?? null;
         const before = box ? getComputedStyle(box, "::before") : null;
         const after = box ? getComputedStyle(box, "::after") : null;
-        const hRect = hint?.getBoundingClientRect() ?? null;
-        const tRect = track?.getBoundingClientRect() ?? null;
-        const bRect = bar?.getBoundingClientRect() ?? null;
+        const hR = hint?.getBoundingClientRect(), tR = track?.getBoundingClientRect(), bR = bar?.getBoundingClientRect();
         return {
-          hasBoxClass: Boolean(box?.classList.contains("cc-scroll-box")),
-          barOutsideBox: Boolean(box && bar && !box.contains(bar)),
-          clientWidth: track?.clientWidth ?? 0,
-          scrollWidth: track?.scrollWidth ?? 0,
-          scrollLeft: box?.dataset.scrollLeft ?? null,
-          scrollRight: box?.dataset.scrollRight ?? null,
-          hintText: hint?.textContent ?? null,
-          hintDisplay: hint ? getComputedStyle(hint).display : null,
-          hintWidth: hRect ? Math.round(hRect.width) : 0,
-          hintBelowFrame: Boolean(hRect && tRect && hRect.top >= tRect.bottom),
-          barBelowHint: Boolean(bRect && hRect && bRect.top >= hRect.bottom),
-          beforeContent: before?.content ?? null,
-          beforeOpacity: before?.opacity ?? null,
-          afterContent: after?.content ?? null,
-          afterOpacity: after?.opacity ?? null,
-          afterBg: after?.backgroundImage ?? null,
+          boxClass: Boolean(box?.classList.contains("cc-scroll-box")),
+          barOutside: Boolean(box && bar && !box.contains(bar)),
+          clientW: track?.clientWidth ?? 0, scrollW: track?.scrollWidth ?? 0,
+          left: box?.dataset.scrollLeft ?? null, right: box?.dataset.scrollRight ?? null,
+          hintText: hint?.textContent ?? null, hintDisplay: hint ? getComputedStyle(hint).display : null,
+          hintW: hR ? Math.round(hR.width) : 0,
+          stacked: Boolean(hR && tR && bR && hR.top >= tR.bottom && bR.top >= hR.bottom),
+          before: [before?.content ?? null, before?.opacity ?? null],
+          after: [after?.content ?? null, after?.opacity ?? null, after?.backgroundImage?.includes("linear-gradient")],
         };
       };
       await settle();
       const start = snap();
       if (track) track.scrollLeft = track.scrollWidth;
       await settle();
-      const end = snap();
-      document.documentElement.dataset.probe = JSON.stringify({ start, end });
+      document.documentElement.dataset.probe = JSON.stringify({ start, end: snap() });
     })()"""
     try:
         dom, _ = await picture.capture(
@@ -7081,10 +7069,9 @@ async def test_wide_mermaid_shows_scroll_cue_and_fade_at_390(tmp_path: Path) -> 
         )
     finally:
         server.close()
-        if channel.timer:
-            channel.timer.cancel()
-        if daemon.timer:
-            daemon.timer.cancel()
+        for timer in (channel.timer, daemon.timer):
+            if timer:
+                timer.cancel()
         for task in daemon.running:
             task.cancel()
 
@@ -7092,15 +7079,13 @@ async def test_wide_mermaid_shows_scroll_cue_and_fade_at_390(tmp_path: Path) -> 
     assert match is not None
     probed = json.loads(html.unescape(match[1]))
     start, end = probed["start"], probed["end"]
-    assert start["hasBoxClass"] is True and start["barOutsideBox"] is True
-    assert 0 < start["clientWidth"] < 390 and start["scrollWidth"] > start["clientWidth"] + 100
-    assert start["scrollLeft"] is None and start["scrollRight"] == "1"
-    assert start["hintText"] == "Scroll →" and start["hintDisplay"] == "flex" and start["hintWidth"] > 0
-    assert start["hintBelowFrame"] is True and start["barBelowHint"] is True
-    assert start["afterContent"] == '""' and start["afterOpacity"] == "1" and "linear-gradient" in start["afterBg"]
-    assert start["beforeContent"] == '""' and start["beforeOpacity"] == "0"
-    assert end["scrollLeft"] == "1" and end["scrollRight"] is None and end["hintDisplay"] == "none"
-    assert end["beforeOpacity"] == "1" and end["afterOpacity"] == "0"
+    assert start["boxClass"] is True and start["barOutside"] is True and start["stacked"] is True
+    assert 0 < start["clientW"] < 390 and start["scrollW"] > start["clientW"] + 100
+    assert (start["left"], start["right"]) == (None, "1")
+    assert start["hintText"] == "Scroll →" and start["hintDisplay"] == "flex" and start["hintW"] > 0
+    assert start["before"] == ['""', "0"] and start["after"] == ['""', "1", True]
+    assert (end["left"], end["right"], end["hintDisplay"]) == ("1", None, "none")
+    assert end["before"] == ['""', "1"] and end["after"] == ['""', "0", True]
 
 
 @pytest.mark.anyio
