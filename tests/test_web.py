@@ -10790,6 +10790,7 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
       const emptyHash = location.hash;
       const emptyJ = await step('j');
       const emptyK = await step('k');
+      const emptySameHash = location.hash === emptyHash;
       document.querySelector('.ds-answered-fold > summary').click();
       await raf2();
       const savedRow = document.querySelector('.ds-answered-list a[href*="dec-42"]');
@@ -10802,7 +10803,7 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
         afterAnswer,
         afterUndo,
         afterReopen,
-        steps: { twoJ, twoK, oneJ, oneK, emptyJ, emptyK, emptySameHash: location.hash === emptyHash },
+        steps: { twoJ, twoK, oneJ, oneK, emptyJ, emptyK, emptySameHash },
       });
     })()"""
 
