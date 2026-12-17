@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import os
+import select
 import signal
 import socket
 import stat
@@ -19,6 +20,20 @@ from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Effect, Event, Run, State
+from tests.test_run import ticking
+
+
+@pytest.fixture(autouse=True)
+def linux_watch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run, "SENT", {})
+    monkeypatch.setattr(run, "STEERING", {})
+    monkeypatch.setattr(run, "REFRESHING", {})
+    monkeypatch.setattr(run, "STEP", 0.02)
+    monkeypatch.setattr(run, "ALIVE", 0.2)
+    monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+    if not hasattr(select, "kqueue"):
+        monkeypatch.setattr(run, "watched", ticking)
+
 
 FAKE_PI = r"""
 import json, os, pathlib, queue, select, signal, socket, subprocess, sys, threading, time, uuid
@@ -48,15 +63,20 @@ gate_dir.mkdir(parents=True, exist_ok=True)
 reg_dir = pathlib.Path(os.environ["AGENT_CORE_SESSIONS_DIR"])
 reg_dir.mkdir(parents=True, exist_ok=True)
 
+def write_gate(name, text):
+    tmp = gate_dir / f".{name}.tmp"
+    tmp.write_text(text)
+    os.replace(tmp, gate_dir / name)
+
 if os.environ.get("FAKE_PI_EXIT_EARLY"):
     sys.stderr.write("injected early boot failure\n")
     sys.stderr.flush()
     sys.exit(int(os.environ["FAKE_PI_EXIT_EARLY"]))
 
 if boot_tag := os.environ.get("FAKE_PI_HOLD_BOOT"):
-    (gate_dir / f"{boot_tag}.boot").write_text(str(os.getpid()))
+    write_gate(f"{boot_tag}.boot", str(os.getpid()))
     while not (gate_dir / f"{boot_tag}.bootgo").exists():
-        time.sleep(0.05)
+        time.sleep(0.005)
 
 sess_dir = sess_dir or pathlib.Path(os.environ.get("PI_CODING_AGENT_SESSION_DIR", "."))
 sess_dir.mkdir(parents=True, exist_ok=True)
@@ -87,9 +107,7 @@ def pid_started_ms():
         return int(dt.timestamp() * 1000)
     return int(time.time() * 1000)
 
-sock_dir = reg_dir / "sockets"
-sock_dir.mkdir(parents=True, exist_ok=True)
-sock_path = sock_dir / f"{sid[:24]}.sock"
+sock_path = reg_dir / f"{sid[:8]}.s"
 if sock_path.exists():
     sock_path.unlink()
 reg_path = reg_dir / f"{sid}.json"
@@ -149,8 +167,7 @@ srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(str(sock_path))
 os.chmod(sock_path, 0o600)
 srv.listen(32)
-srv.settimeout(0.2)
-write_reg("idle")
+srv.settimeout(0.05)
 
 def handle_conn(conn):
     global idle
@@ -174,6 +191,7 @@ def handle_conn(conn):
             key = (req.get("source"), req.get("subject_id"), req.get("seq"))
             seq_no = req.get("seq")
             if seq_no in current_fail_seqs():
+                record({"pid": os.getpid(), "sid": sid, "op": "deliver_fail", "subject_id": req.get("subject_id"), "seq": seq_no})
                 resp = {"v": 1, "type": "message.ack", "id": req.get("id"), "ok": False, "error": f"injected fail {seq_no}"}
             else:
                 with state_lock:
@@ -211,7 +229,7 @@ def sock_loop():
 def stdin_loop():
     global aborted
     while not stop_ev.is_set():
-        r, _, _ = select.select([sys.stdin], [], [], 0.1)
+        r, _, _ = select.select([sys.stdin], [], [], 0.02)
         if not r:
             continue
         line = sys.stdin.readline()
@@ -228,11 +246,12 @@ def stdin_loop():
 
 threading.Thread(target=sock_loop, daemon=True).start()
 threading.Thread(target=stdin_loop, daemon=True).start()
+write_reg("idle")
 
 turn_no = len(history)
 while not stop_ev.is_set():
     try:
-        req = turn_q.get(timeout=0.1)
+        req = turn_q.get(timeout=0.02)
     except queue.Empty:
         continue
     msg = req.get("content", "")
@@ -271,7 +290,7 @@ while not stop_ev.is_set():
     consumed_steers = []
     if "HOLD:" in msg:
         tag = msg.split("HOLD:", 1)[1].split()[0].strip('",}]')
-        (gate_dir / f"{tag}.ready").write_text(str(os.getpid()))
+        write_gate(f"{tag}.ready", str(os.getpid()))
         while not (gate_dir / f"{tag}.go").exists() and not aborted:
             if not drop_steers and "DROP_STEER" not in msg:
                 with state_lock:
@@ -286,12 +305,12 @@ while not stop_ev.is_set():
                             "content": m.get("content", ""),
                         },
                     })
-            time.sleep(0.03)
+            time.sleep(0.005)
     if "CRASH:" in msg and not resumed:
         tag = msg.split("CRASH:", 1)[1].split()[0].strip('",}]')
-        (gate_dir / f"{tag}.ready").write_text(str(os.getpid()))
+        write_gate(f"{tag}.ready", str(os.getpid()))
         while not (gate_dir / f"{tag}.go").exists():
-            time.sleep(0.05)
+            time.sleep(0.005)
     with state_lock:
         was_aborted = aborted
         if not drop_steers and "DROP_STEER" not in msg:
@@ -357,13 +376,13 @@ async def wait_until(pred: Any, *, timeout: float = 15.0) -> Any:
             return val
         if asyncio.get_running_loop().time() >= deadline:
             raise TimeoutError("condition not met before timeout")
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.005)
 
 
 def setup_fake_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path, Path]:
     home = tmp_path / "ccu"
     home.mkdir(mode=0o700, exist_ok=True)
-    reg_dir = tmp_path / "reg"
+    reg_dir = tmp_path / "r"
     log_file = tmp_path / "pi.log"
     gate_dir = tmp_path / "gates"
     gate_dir.mkdir(exist_ok=True)
@@ -398,13 +417,16 @@ def make_test_daemon(home: Path, lane_id: str = "lane-pi") -> Daemon:
 
 
 async def cleanup_daemon(d: Daemon, home: Path, lane_id: str = "lane-pi") -> None:
-    meta = pi.read_meta(home, lane_id)
-    reg = pi.read_registry(meta.get("session")) if meta.get("session") else None
-    await pi.terminate_resident(reg, meta)
-    for t in list(d.running):
+    pending = list(d.running)
+    for t in pending:
         t.cancel()
     if d.timer:
         d.timer.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    meta = pi.read_meta(home, lane_id)
+    reg = pi.read_registry(meta.get("session")) if meta.get("session") else None
+    await pi.terminate_resident(reg, meta)
     d.log.db.close()
 
 
@@ -719,9 +741,14 @@ async def test_resident_six_scenarios_and_defect_09_crash_spend(
         assert r4.outcome == "ok" and r4.pid != crash_pid and r4.session == sid1
         assert "resumed=True" in (r4.result or "")
 
-        d.log.db.close()
-        for t in list(d.running):
+        pending = list(d.running)
+        for t in pending:
             t.cancel()
+        if d.timer:
+            d.timer.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        d.log.db.close()
         d2 = make_test_daemon(home)
         d = d2
         d2.submit("daemon.started", "daemon", {"following": [], "stopping": []})
@@ -915,9 +942,17 @@ async def test_defect_08_failed_launch_no_fd_or_process_leak(tmp_path: Path, mon
     try:
         d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER})
         d.submit("lane.asked", lane_id, {"text": "fail on boot"})
-        r1 = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None))
-        assert r1.outcome == "unstarted"
-        assert "injected early boot failure" in (r1.result or "")
+        await wait_until(
+            lambda: (
+                d.state[lane_id].run is None
+                and not d.running
+                and (runs := [x for x in d.state.of(Run) if x.lane == lane_id])
+                and all(not x.open for x in runs)
+            )
+        )
+        runs = [x for x in d.state.of(Run) if x.lane == lane_id]
+        assert len(runs) == 2
+        assert all(r.outcome == "unstarted" and "injected early boot failure" in (r.result or "") for r in runs)
         assert pi.read_meta(home, lane_id) == {}
         pi_dir = home / "pi"
         assert not list(pi_dir.glob("*.in"))
@@ -1007,7 +1042,18 @@ async def test_defect_03_live_steer_stops_at_failed_delivery(tmp_path: Path, mon
         s1 = d.submit("cci.record", "cci:ccu", {"seq": 1, "to": [lane_id], "text": "fail me"})
         assert s1.seq == fail_seq
         s2 = d.submit("cci.record", "cci:ccu", {"seq": 2, "to": [lane_id], "text": "after failure"})
-        await asyncio.sleep(0.3)
+        await wait_until(
+            lambda: (
+                log_file.is_file()
+                and sum(
+                    1
+                    for ln in log_file.read_text().splitlines()
+                    if (row := json.loads(ln)).get("op") == "deliver_fail" and row.get("seq") == fail_seq
+                )
+                >= 2
+                and not ((lk := run.STEERING.get(r1.id)) and lk.locked())
+            )
+        )
         assert d.state[r1.id].read == 0
         (gate_dir / "failseq.go").write_text("go")
         r2 = await wait_until(
