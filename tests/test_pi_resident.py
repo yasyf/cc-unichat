@@ -632,7 +632,10 @@ def test_defect_12_pi_lane_model_only_overrides_owner() -> None:
     assert pi.is_pi("owner", owner_prof, "pi:haiku") is True
     assert pi.is_resident("owner", owner_prof, "pi:haiku") is True
     assert pi.resolve_model("owner", owner_prof, "pi:haiku") == ("amazon-bedrock", "us.anthropic.claude-haiku-5-5")
-    assert pi.resolve_model("owner", owner_prof, "pi:claude-sonnet-5-5") == ("amazon-bedrock", "us.anthropic.claude-sonnet-5-5")
+    assert pi.resolve_model("owner", owner_prof, "pi:claude-sonnet-5-5") == (
+        "amazon-bedrock",
+        "us.anthropic.claude-sonnet-5-5",
+    )
 
     for role in ("find", "operator", "research", "review", "side"):
         prof = hosts.PROFILES["role"][role]
@@ -1021,6 +1024,21 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
         assert not pi.pid_alive(pid2)
         assert r3.session == sid1
         assert "think=low" in (r3.result or "")
+
+        pid3 = r3.pid
+        pi_env = {**hosts.PROFILES["pi"]["env"], "PI_CC_PERMISSION_MODE": "default"}
+        monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "env": pi_env})
+        d.submit("lane.asked", lane_id, {"text": "ECHO_META fourth"})
+        r4 = await wait_until(
+            lambda: next(
+                (x for x in d.state.of(Run) if x.lane == lane_id and x.id not in (r1.id, r2.id, r3.id) and not x.open),
+                None,
+            )
+        )
+        assert r4.outcome == "ok"
+        assert r4.pid != pid3
+        assert not pi.pid_alive(pid3)
+        assert r4.session == sid1
     finally:
         await cleanup_daemon(d, home, lane_id)
 
