@@ -10833,6 +10833,7 @@ def test_applet_preview_sandbox_practice_isolation_and_eleven_option_guard() -> 
             "const pageOf = () => null, visibleQueueItems = () => view.queue, canUndo = () => true;",
             "const activeDecisionContext = () => ({ item: view.queue.find((q) => q.id === route.id) ?? view.queue[0] });",
             "const submitUndo = (id) => acts.push({ undo: id }), render = () => {};",
+            "const savePreviewHandoffState = () => {};",
             "const stepDecision = () => {}, moveFocusedOption = () => {}, openSwitcher = () => {};",
             "const switchDrive = () => {}, connectStream = () => {}, routeAbout = () => '';",
             *(fn(n) for n in ("withDrive", "previewParamsFor", "decisionHref", "activeAppletPreview")),
