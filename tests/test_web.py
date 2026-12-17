@@ -16392,6 +16392,10 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
     runs = sum(1 for r in web.project(daemon.state, daemon.now(), d_a)["runs"] if r["live"])
     raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
     href_a, href_b = "/#/lane/lane-linden", f"/#/item/{task_a}"
+    origin = base.rstrip("/")
+
+    def handoff_opened(target_url: str, suffix: str) -> bool:
+        return target_url in (f"{origin}{suffix}", f"{origin}{suffix}?drive={d_a}")
 
     async def drive_focus(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
         nonlocal runs
@@ -16427,10 +16431,11 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
             while time.monotonic() < end:
                 now = await page_targets()
                 opened = [(tid, u) for tid, u in now.items() if tid not in before]
-                if any(u.endswith(suffix) for _, u in opened):
+                if any(handoff_opened(u, suffix) for _, u in opened):
                     for tid, _ in opened:
                         await devtools.call("Target.closeTarget", {"targetId": tid})
                     await devtools.call("Page.bringToFront", {}, session)
+                    await devtools.evaluate(raf2, session)
                     return [u for _, u in opened]
                 await asyncio.sleep(0.05)
             raise AssertionError(f"timeout:new-tab:{suffix}")
@@ -16531,19 +16536,25 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
                 }})()""",
                 session,
             )
-            await _cdp_poll(
-                devtools,
-                session,
-                f"""(() => {{
-                  const root = document.querySelector('#ds-cc-page')?.shadowRoot;
-                  return Boolean(
-                    document.querySelector('#ds-ask-input')
-                    && root?.querySelector('button.cc-link[data-cc-open="#/item/lane-linden"]')
-                    && root?.querySelector({json.dumps(f'button.cc-link[data-cc-open="#/item/{task_a}"]')})
-                  );
-                }})()""",
-                "handoff-links",
-            )
+            async def wait_handoff_links(label: str) -> None:
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f"""(() => {{
+                      const root = document.querySelector('#ds-cc-page')?.shadowRoot;
+                      return Boolean(
+                        !document.hidden
+                        && !document.querySelector('.ds-shell')?.inert
+                        && !document.querySelector('.ds-state-wait.cached, .ds-state-refresh')
+                        && document.querySelector('#ds-ask-input')
+                        && root?.querySelector('button.cc-link[data-cc-open="#/item/lane-linden"]')
+                        && root?.querySelector({json.dumps(f'button.cc-link[data-cc-open="#/item/{task_a}"]')})
+                      );
+                    }})()""",
+                    label,
+                )
+
+            await wait_handoff_links("handoff-links")
             await devtools.evaluate(
                 """(() => {
                   const box = document.querySelector('#ds-ask-input');
@@ -16603,6 +16614,7 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
             r_clicks = await devtools.evaluate("window.__handoffClicks.splice(0)", session)
             redraw = r_prep | {"sameNode": r_same, "opened": r_opened, "clicks": r_clicks}
 
+            await wait_handoff_links("handoff-links-ready")
             hold_probe.set()
             await click_link("#/item/lane-linden")
             await asyncio.wait_for(probe_started.wait(), timeout=5.0)
@@ -16730,7 +16742,7 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
     redraw = got["handoff"]["redraw"]
     assert redraw["focused"] is True and redraw["sameNode"] is True, redraw
     assert redraw["noticeKey"] == f"deferred-handoff-{href_b}" and redraw["linkKey"] == f"handoff-link-{href_b}", redraw
-    assert any(u.endswith(href_b) for u in redraw["opened"]) and redraw["clicks"] == [href_b], redraw
+    assert any(handoff_opened(u, href_b) for u in redraw["opened"]) and redraw["clicks"] == [href_b], redraw
     changed = got["handoff"]["targetChange"]
     assert changed["focused"] is True and changed["sameNode"] is False and changed["focusedNew"] is False, changed
     assert changed["keptConnected"] is False and changed["activeTag"] == "BODY", changed
