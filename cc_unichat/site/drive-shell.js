@@ -221,6 +221,7 @@ let switchTimer = null;
 let refreshing = false;
 let staleAsOf = null;
 let focusId = null;
+let navSelectedId = null;
 let switcherFilter = '';
 let reloadPending = false;
 let reloading = false;
@@ -813,7 +814,7 @@ function deferredHandoffHtml() {
     : pending
       ? 'your pending action finishes'
       : 'your unsent question draft is sent or cleared';
-  return `<div class="ds-receipt pending ds-handoff-notice" data-deferred-handoff="1" role="status"><span>Paused opening in classic view until ${why}.</span><span class="ds-receipt-actions"><a class="text-button" href="${esc(classicViewUrl(deferredClassic.href))}" target="_blank" rel="noopener noreferrer" data-handoff-new-tab="1">Open in new tab ↗</a><button type="button" class="text-button" data-dismiss-handoff="1">Dismiss</button></span></div>`;
+  return `<div class="ds-receipt pending ds-handoff-notice" data-key="deferred-handoff" data-deferred-handoff="1" role="status"><span>Paused opening in classic view until ${why}.</span><span class="ds-receipt-actions"><a class="text-button" href="${esc(classicViewUrl(deferredClassic.href))}" target="_blank" rel="noopener noreferrer" data-handoff-new-tab="1">Open in new tab ↗</a><button type="button" class="text-button" data-dismiss-handoff="1">Dismiss</button></span></div>`;
 }
 
 function syncHeaderOffset() {
@@ -834,7 +835,6 @@ function renderHeader() {
   const drives = visibleDrives(view?.drives ?? knownDrives, activeId);
   const q = switcherFilter.trim().toLowerCase();
   const filteredDrives = q ? drives.filter((d) => driveLabel(d.id, drives).toLowerCase().includes(q)) : drives;
-  const switcherOpen = $('.ds-switcher')?.open ?? false;
   const optionsHtml = filteredDrives.length
     ? filteredDrives.map((d) => {
       const label = driveLabel(d.id, drives);
@@ -842,7 +842,7 @@ function renderHeader() {
       const live = !switching && !refreshing && view?.drive === d.id;
       const cnt = cachedQueueCount(d.id);
       const badge = cnt == null ? '' : `<span class="ds-drive-badge${cnt === 0 ? ' zero' : ''}${live ? '' : ' cached'}">${waitingCountLabel(cnt, live)}</span>`;
-      return `<a href="${esc(withDrive('#/queue', d.id))}" class="collection-link drive-link ${active ? 'selected' : ''}" data-drive="${esc(d.id)}"${active ? ' aria-current="true"' : ''}><span class="project-symbol" aria-hidden="true"></span><span class="ds-drive-label">${esc(label)}</span>${badge}</a>`;
+      return `<a href="${esc(withDrive('#/queue', d.id))}" class="collection-link drive-link ${active ? 'selected' : ''}" data-key="drive-${esc(d.id)}" data-drive="${esc(d.id)}"${active ? ' aria-current="true"' : ''}><span class="project-symbol" aria-hidden="true"></span><span class="ds-drive-label">${esc(label)}</span>${badge}</a>`;
     }).join('')
     : '<p class="ds-switcher-empty">No matching drives.</p>';
 
@@ -871,11 +871,9 @@ function renderHeader() {
   }
 
   const host = $('#ds-header');
-  const prevFilterFocused = document.activeElement?.classList?.contains('ds-switcher-filter');
-  const prevSelStart = prevFilterFocused ? document.activeElement.selectionStart : null;
-  host.innerHTML = `<div class="ds-header-inner">
+  appletPreview.patchDom(host, `<div class="ds-header-inner">
     <div class="ds-header-left">
-      <details class="drive-switcher ds-switcher" data-key="drive-switcher"${switcherOpen ? ' open' : ''}>
+      <details class="drive-switcher ds-switcher" data-key="drive-switcher">
         <summary class="drive-trigger ds-trigger" aria-label="Switch drive: ${esc(title)}">
           <span class="project-symbol" aria-hidden="true"></span>
           <span class="drive-current">${esc(title)}</span>
@@ -891,14 +889,9 @@ function renderHeader() {
       <p class="ds-state" role="status" aria-live="polite">${stateHtml}</p>
       <button type="button" class="ds-keys-btn" data-command="keys" aria-label="Keyboard shortcuts" title="Keyboard shortcuts"><kbd>?</kbd></button>
     </div>
-  </div>${deferredHandoffHtml()}`;
-  if (prevFilterFocused) {
-    const inp = $('.ds-switcher-filter', host);
-    if (inp) {
-      inp.focus();
-      if (prevSelStart != null) inp.setSelectionRange(prevSelStart, prevSelStart);
-    }
-  }
+  </div>${deferredHandoffHtml()}`);
+  const filterInp = $('.ds-switcher-filter', host);
+  if (filterInp && filterInp.value !== switcherFilter) filterInp.value = switcherFilter;
   document.title = title;
   syncHeaderOffset();
 }
@@ -908,7 +901,8 @@ function renderNav(ctx) {
   const body = $('#ds-body');
   if (switching || !view) {
     nav.hidden = true;
-    nav.innerHTML = '';
+    appletPreview.patchDom(nav, '');
+    navSelectedId = null;
     body.classList.add('ds-body-single');
     return;
   }
@@ -916,7 +910,8 @@ function renderNav(ctx) {
   const answered = Object.values(view.decisions ?? {}).filter((d) => d && !d.open && d.answer && !list.some((q) => q.id === d.id));
   if (!list.length && !answered.length) {
     nav.hidden = true;
-    nav.innerHTML = '';
+    appletPreview.patchDom(nav, '');
+    navSelectedId = null;
     body.classList.add('ds-body-single');
     return;
   }
@@ -942,16 +937,18 @@ function renderNav(ctx) {
   const answeredHtml = answered.length
     ? `<details class="ds-answered-fold" data-key="ds-answered"><summary><span>Answered</span><span>${answered.length}</span></summary><div class="ds-answered-list">${answered.map((d) => {
       const selected = ctx?.item?.id === d.id;
-      return `<a href="${esc(itemDecisionHref(d.id))}" class="ds-nav-item ${selected ? 'selected' : ''}"${selected ? ' aria-current="true"' : ''}><span class="ds-nav-title">${esc(cleanLabel(d.title, 'Decision'))}</span><span class="ds-nav-meta answered">${esc(d.answer)}</span></a>`;
+      return `<a href="${esc(itemDecisionHref(d.id))}" class="ds-nav-item ${selected ? 'selected' : ''}" data-key="answered-${esc(d.id)}"${selected ? ' aria-current="true"' : ''}><span class="ds-nav-title">${esc(cleanLabel(d.title, 'Decision'))}</span><span class="ds-nav-meta answered">${esc(d.answer)}</span></a>`;
     }).join('')}</div></details>`
     : '';
 
   const openCount = openQueueItems().length;
-  nav.innerHTML = `${list.length ? `<div class="ds-nav-head"><span class="eyebrow">Waiting on you</span><span class="ds-nav-count">${openCount}</span></div><ol class="ds-nav-list">${rowsHtml}</ol>` : ''}${answeredHtml}`;
+  appletPreview.patchDom(nav, `${list.length ? `<div class="ds-nav-head" data-key="nav-head"><span class="eyebrow">Waiting on you</span><span class="ds-nav-count">${openCount}</span></div><ol class="ds-nav-list" data-key="nav-list">${rowsHtml}</ol>` : ''}${answeredHtml}`);
+  const selectedId = ctx?.item?.id ?? null;
   const selectedChip = $('.ds-nav-item.selected', nav);
-  if (selectedChip && window.innerWidth <= 720) {
+  if (selectedChip && selectedId !== navSelectedId && window.innerWidth <= 720) {
     selectedChip.scrollIntoView({ inline: 'nearest', block: 'nearest' });
   }
+  navSelectedId = selectedId;
 }
 
 function receiptHtml(decId, decision) {
@@ -2102,7 +2099,9 @@ function closeSwitcher(restoreFocus = false) {
   const details = $('.ds-switcher');
   if (!details) return;
   details.open = false;
+  const hadFilter = Boolean(switcherFilter);
   switcherFilter = '';
+  if (hadFilter) renderHeader();
   if (restoreFocus) $('.ds-trigger', details)?.focus();
 }
 
