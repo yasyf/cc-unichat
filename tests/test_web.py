@@ -16457,8 +16457,17 @@ async def test_drive_shell_phone_nav_keeps_scrolled_and_focused_chip_across_redr
     daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Pin regional mirror sync cadence?"}})
     dec_c = f"dec-{daemon.state.seq}"
     daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Prune stale preview manifest records?"}})
+    dec_d = f"dec-{daemon.state.seq}"
 
     channel = web.Web(daemon)
+    orig_act = channel.act
+    writes: list[dict[str, Any]] = []
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        writes.append(dict(body))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(channel, "act", wrapped_act)
     monkeypatch.setitem(CAPS, 2, 12)
     monkeypatch.setattr(web, "COALESCE", 0.05)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
@@ -16468,6 +16477,7 @@ async def test_drive_shell_phone_nav_keeps_scrolled_and_focused_chip_across_redr
     sel_a = f'.ds-nav-list li[data-key="nav-{dec_a}"] a'
     sel_b = f'.ds-nav-list li[data-key="nav-{dec_b}"] a'
     sel_c = f'.ds-nav-list li[data-key="nav-{dec_c}"] a'
+    sel_d = f'.ds-nav-list li[data-key="nav-{dec_d}"] a'
 
     async def drive_nav(devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object) -> tuple[str, bytes]:
         nonlocal runs
@@ -16497,16 +16507,20 @@ async def test_drive_shell_phone_nav_keeps_scrolled_and_focused_chip_across_redr
                   const row = document.querySelector('.ds-nav-list');
                   const a = document.querySelector({json.dumps(sel_a)});
                   const c = document.querySelector({json.dumps(sel_c)});
-                  const sel = row.querySelector('.ds-nav-item.selected')?.closest('li')?.dataset.key ?? null;
+                  const selEl = row.querySelector('.ds-nav-item.selected');
+                  const sel = selEl?.closest('li')?.dataset.key ?? null;
                   const rr = row.getBoundingClientRect();
                   const ar = a.getBoundingClientRect();
                   const cr = c.getBoundingClientRect();
+                  const sr = selEl?.getBoundingClientRect();
                   return {{
+                    scrollY: Math.round(window.scrollY),
                     rowScrollLeft: Math.round(row.scrollLeft),
                     rowRight: rr.right,
                     rowMidY: rr.top + rr.height / 2,
                     aOffscreen: ar.right <= rr.left,
                     cInRow: cr.left >= rr.left - 1 && cr.right <= rr.right + 1,
+                    selectedInRow: Boolean(sr) && sr.left >= rr.left - 1 && sr.right <= rr.right + 1,
                     cCenter: [cr.left + cr.width / 2, cr.top + cr.height / 2],
                     focusedIsC: document.activeElement === c,
                     selectedKey: sel,
@@ -16578,6 +16592,20 @@ async def test_drive_shell_phone_nav_keeps_scrolled_and_focused_chip_across_redr
         await devtools.evaluate(raf2, session)
         after_select = await measure()
 
+        await devtools.evaluate(f"location.hash = {json.dumps(f'#/queue/{dec_d}?drive={d1}')}", session)
+        await _cdp_poll(
+            devtools, session, f"Boolean(document.querySelector({json.dumps(sel_d + '.selected')}))", "hash-d"
+        )
+        await devtools.evaluate(raf2, session)
+        after_hash_d = await measure()
+
+        await devtools.evaluate(f"location.hash = {json.dumps(f'#/queue/{dec_a}?drive={d1}')}", session)
+        await _cdp_poll(
+            devtools, session, f"Boolean(document.querySelector({json.dumps(sel_a + '.selected')}))", "hash-a"
+        )
+        await devtools.evaluate(raf2, session)
+        after_hash_a = await measure()
+
         return (
             json.dumps(
                 {
@@ -16588,6 +16616,8 @@ async def test_drive_shell_phone_nav_keeps_scrolled_and_focused_chip_across_redr
                     "beforeTab": before_tab,
                     "afterTab": after_tab,
                     "afterSelect": after_select,
+                    "afterHashD": after_hash_d,
+                    "afterHashA": after_hash_a,
                 }
             ),
             b"",
@@ -16619,12 +16649,21 @@ async def test_drive_shell_phone_nav_keeps_scrolled_and_focused_chip_across_redr
     assert got["hitIsC"] is True and got["trustedClicks"] >= 1
 
     before_tab, after_tab, after_select = got["beforeTab"], got["afterTab"], got["afterSelect"]
+    after_hash_d, after_hash_a = got["afterHashD"], got["afterHashA"]
     assert before_tab["focusedIsC"] is True and before_tab["rowScrollLeft"] > 0
     assert before_tab["aOffscreen"] is True and before_tab["cInRow"] is True
     assert after_tab["focusedIsC"] is True and after_tab["aOffscreen"] is True and after_tab["cInRow"] is True
     assert after_tab["rowScrollLeft"] == before_tab["rowScrollLeft"]
     assert after_select["focusedIsC"] is True and after_select["selectedKey"] == f"nav-{dec_b}"
-    assert after_select["cInRow"] is True and after_select["rowScrollLeft"] == before_tab["rowScrollLeft"]
+    assert after_select["selectedInRow"] is True and after_select["rowScrollLeft"] < before_tab["rowScrollLeft"]
+    assert after_select["scrollY"] == before_tab["scrollY"]
+    assert after_hash_d["focusedIsC"] is True and after_hash_d["selectedKey"] == f"nav-{dec_d}"
+    assert after_hash_d["selectedInRow"] is True and after_hash_d["aOffscreen"] is True
+    assert after_hash_d["scrollY"] == before_tab["scrollY"]
+    assert after_hash_a["focusedIsC"] is True and after_hash_a["selectedKey"] == f"nav-{dec_a}"
+    assert after_hash_a["selectedInRow"] is True and after_hash_a["rowScrollLeft"] < after_hash_d["rowScrollLeft"]
+    assert after_hash_a["scrollY"] == before_tab["scrollY"]
+    assert writes == []
 
 
 @pytest.mark.anyio

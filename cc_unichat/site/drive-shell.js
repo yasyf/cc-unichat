@@ -1002,8 +1002,9 @@ function renderNav(ctx) {
     navSelectedId = null;
     navListKey = '';
   } else {
-    if (navList.scrollWidth > navList.clientWidth && (selectedId !== navSelectedId || (listKey !== navListKey && wasTargetVisible))) {
-      const focusedChip = document.activeElement?.closest?.('.ds-nav-item');
+    const selectionChanged = selectedId !== navSelectedId;
+    if (navList.scrollWidth > navList.clientWidth && (selectionChanged || (listKey !== navListKey && wasTargetVisible))) {
+      const focusedChip = selectionChanged ? null : document.activeElement?.closest?.('.ds-nav-item');
       const targetChip = focusedChip && navList.contains(focusedChip) ? focusedChip : $('.ds-nav-item.selected', navList);
       if (targetChip) {
         const rowRect = navList.getBoundingClientRect();
