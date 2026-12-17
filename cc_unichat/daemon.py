@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import changes, clock, context, curate, doc, drive, hosts, picture, prcard, reduce, spend
-from . import run as runs
+from . import run as run_mod
 from .changes import Change
 from .effects import Executor, Refused
 from .log import Log
@@ -250,7 +250,7 @@ class Daemon:
                             task.cancel()
                 if r.stream and hosts.local(r):
                     self._reap_seen.pop(Path(r.stream).stem, None)
-                    self.schedule_reap(runs.REAP_GRACE)
+                    self.schedule_reap(run_mod.REAP_GRACE)
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()
@@ -286,8 +286,8 @@ class Daemon:
         if effect.kind == "run.follow" and not self.state[effect.data["run"]].open:
             self.log.drop(id)
             return
-        tok = runs.PROGRESS.set(self.progress) if effect.kind == "run.follow" else None
-        cur = runs.CURRENT.set(lambda: self.state) if effect.kind == "run.start" else None
+        tok = run_mod.PROGRESS.set(self.progress) if effect.kind == "run.follow" else None
+        cur = run_mod.CURRENT.set(lambda: self.state) if effect.kind == "run.start" else None
         try:
             if effect.kind == "run.follow" and (me := asyncio.current_task()) is not None:
                 self.follows[id] = me
@@ -305,9 +305,9 @@ class Daemon:
             self.follows.pop(id, None)
             self.publishing.pop(id, None)
             if tok is not None:
-                runs.PROGRESS.reset(tok)
+                run_mod.PROGRESS.reset(tok)
             if cur is not None:
-                runs.CURRENT.reset(cur)
+                run_mod.CURRENT.reset(cur)
         if outcome is not None and outcome[0] == "run.ended" and not (run := self.state[outcome[1]]).open:
             outcome = ("run.usage", run.id, paid) if (paid := spend.late_usage(run, outcome[2])) else None
         if outcome is None:
@@ -364,7 +364,7 @@ class Daemon:
         runs = {r.id for r in state.live(Run) if not r.lapses and not reduce.task_stopped(state, r)}
         self.drop({id for id, e in pending if e.kind in RETIRED or (e.kind == "run.stop" and e.data["run"] in runs)})
         self._reap_seen.clear()
-        self.schedule_reap(runs.REAP_PACE)
+        self.schedule_reap(run_mod.REAP_PACE)
         return state
 
     def schedule_reap(self, delay: float) -> None:
@@ -389,14 +389,14 @@ class Daemon:
             task.add_done_callback(self.running.discard)
 
     async def reap(self) -> None:
-        more, wait = await runs.reap_checkouts(
+        more, wait = await run_mod.reap_checkouts(
             self.log.path.parent,
             lambda: self.state,
             lambda: {eid for eid, _ in self.log.pending("run.start")},
             self.now,
             self._reap_seen,
         )
-        if (next_delay := runs.REAP_PACE if more else wait) is not None:
+        if (next_delay := run_mod.REAP_PACE if more else wait) is not None:
             self.schedule_reap(next_delay)
 
     async def listen(self, socket: Path) -> asyncio.Server:
@@ -424,7 +424,7 @@ class Daemon:
                     return asdict(found) | {"runs": runs, "generation": gen} | ({"blocked_by": blk} if blk else {})
                 if isinstance(found, Change) and not data.get("json"):
                     return short_change(found)
-                return asdict(found) | runs.ask_facts(self.state, found)
+                return asdict(found) | run_mod.ask_facts(self.state, found)
             bare = spend.hosts if data.get("json") else lambda s, t: {"text": spend.live(s, t)}
             return {"unknown": subject} if subject else bare(self.state, self.now())
         if kind == "inbox":

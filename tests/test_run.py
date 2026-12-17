@@ -7800,7 +7800,7 @@ async def test_missed_end_cleanup_and_bounded_daemon_reap_reclaim_only_confirmed
         srv.drop({pending_eid})
 
         srv.submit("task", ask_id, {"brief": "queued start", "role": "research", "repo": "o/mono"})
-        [queued_eid] = [eid for eid, _ in srv.log.pending("run.start")]
+        [queued_eid] = [eid for eid, e in srv.log.pending("run.start") if e.data["role"] == "research"]
         queued_wt = add_wt(queued_eid)
 
         add_wt("10.0")
