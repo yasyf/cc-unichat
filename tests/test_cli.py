@@ -5,6 +5,8 @@ import contextlib
 import json
 import os
 import re
+import signal
+import socket
 import subprocess
 import threading
 import time
@@ -1661,3 +1663,117 @@ def test_cli_check_validates_page_say_and_decide_offline_without_side_effects(
 
     # Nothing written to HOME (no log.db, no ccu.sock, no state)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.anyio
+async def test_normal_shutdown_flushes_large_reply_and_incomplete_reply_is_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    servers: list[asyncio.Server] = []
+    daemons: list[Daemon] = []
+    ready, writing, closing, handle_done = asyncio.Event(), asyncio.Event(), asyncio.Event(), asyncio.Event()
+    real_start, real_daemon = asyncio.start_server, cli.Daemon
+
+    async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
+        server = await real_start(callback, host, 0, **kw)
+        servers.append(server)
+        return server
+
+    async def subscribed(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return "transport.up", intake.TRANSPORT, {"attempt": effect.data["attempt"]}
+
+    async def noop_ui(daemon: Daemon) -> None:
+        ready.set()
+
+    def make_daemon(*args: Any, **kw: Any) -> Daemon:
+        daemon = real_daemon(*args, **kw)
+        real_handle, real_listen = daemon.handle, daemon.listen
+
+        async def watched_handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            real_drain = writer.drain
+
+            async def watched_drain() -> None:
+                if writer.transport.get_write_buffer_size() > 0:
+                    writing.set()
+                await real_drain()
+
+            writer.drain = watched_drain  # type: ignore[method-assign]
+            try:
+                await real_handle(reader, writer)
+            finally:
+                if writing.is_set():
+                    handle_done.set()
+
+        async def watched_listen(sock: Path) -> asyncio.Server:
+            server = await real_listen(sock)
+            real_close = server.close
+
+            def watched_close() -> None:
+                closing.set()
+                real_close()
+
+            server.close = watched_close  # type: ignore[method-assign]
+            return server
+
+        daemon.handle = watched_handle  # type: ignore[method-assign]
+        daemon.listen = watched_listen  # type: ignore[method-assign]
+        daemons.append(daemon)
+        return daemon
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", {})
+    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "install_ui", noop_ui)
+    monkeypatch.setattr(changes, "REPOS", {})
+    monkeypatch.setattr(intake, "subscriber", lambda *_: subscribed)
+    monkeypatch.setattr(web, "tailscale", lambda: asyncio.sleep(0, result=None))
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+
+    payload = "x" * 2_000_000
+    serve_task = asyncio.create_task(cli.serve())
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        await asyncio.wait_for(ready.wait(), 5.0)
+        ruling = daemons[0].submit("ruling", "flush", {"words": payload, "source": "test"})
+        client.connect(str(tmp_path / "ccu.sock"))
+        client.sendall(json.dumps({"kind": "show", "subject": f"ruling-{ruling.seq}", "data": {}}).encode() + b"\n")
+        await asyncio.wait_for(writing.wait(), 5.0)
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.wait_for(closing.wait(), 5.0)
+        assert not serve_task.done() and not handle_done.is_set()
+        with pytest.raises(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.connect(str(tmp_path / "ccu.sock"))
+        with client.makefile() as stream:
+            raw = await asyncio.to_thread(stream.readline)
+        await asyncio.wait_for(serve_task, 5.0)
+        assert handle_done.is_set() and raw.endswith("\n") and json.loads(raw)["words"] == payload
+    finally:
+        client.close()
+        if not serve_task.done():
+            serve_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await serve_task
+        for daemon in daemons:
+            pending = list(daemon.running)
+            for running_task in pending:
+                running_task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if daemon.timer:
+                daemon.timer.cancel()
+            daemon.log.db.close()
+        for server in servers:
+            server.close()
+
+    async def truncated(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readline()
+        writer.write(b'{"seq": 330772, "items": [{"id": "a')
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_unix_server(truncated, tmp_path / "ccu.sock"):
+        result = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show"])
+    assert result.exit_code == 1
+    assert "incomplete daemon reply" in result.output and "mutation may have applied" in result.output
+    assert "never replay" in result.output
