@@ -16747,3 +16747,109 @@ async def test_drive_shell_drops_focus_when_answer_or_next_target_changes(
 
     assert got["nextUnchanged"] == {"sameNode": True}
     assert dec3 in got["hashAfterUnchangedNext"]
+
+
+def test_drive_shell_multiline_lead_exposes_second_line_citation_once() -> None:
+    shell_js = (web.SITE / "drive-shell.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{shell_js.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    opts = ["02:00 UTC", "04:00 UTC"]
+    opt_block = {"kind": "options", "options": [{"label": o} for o in opts]}
+    lead_multi = "Pick when automated backups start.\nPer {ruling-42|the nightly window note}."
+    dec_multi = {
+        "id": "dec-1",
+        "open": True,
+        "title": "Choose nightly backup window",
+        "options": opts,
+        "doc": {
+            "title": "Choose nightly backup window",
+            "blocks": [{"kind": "text", "text": lead_multi}, opt_block],
+        },
+    }
+    dec_paged = {**dec_multi, "id": "dec-2"}
+    dec_single = {
+        **dec_multi,
+        "id": "dec-3",
+        "doc": {
+            "title": "Choose nightly backup window",
+            "blocks": [{"kind": "text", "text": "Pick when automated backups start."}, opt_block],
+        },
+    }
+    view = {
+        "drive": "ask-1",
+        "asks": {},
+        "changes": {},
+        "links": {},
+        "citations": {
+            "ruling-42": {
+                "id": "ruling-42",
+                "kind": "ruling",
+                "scope": "backups",
+                "words": "Run automated backups after midnight UTC.",
+            }
+        },
+        "decisions": {"dec-1": dec_multi, "dec-2": dec_paged, "dec-3": dec_single},
+        "pages": {
+            "page-dec-2": {
+                "id": "page-dec-2",
+                "rows": [[{"kind": "text", "text": "Backup comparison notes."}]],
+            }
+        },
+    }
+    script = "\n".join(
+        [
+            f"const view = {json.dumps(view)};",
+            "const esc = (v) => String(v ?? '').replace(/[&<>\"']/g, (c) => "
+            "({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));",
+            "const controlKey = (...parts) => JSON.stringify(parts);",
+            "const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;",
+            "const cleanLabel = (t, fb) => { const c = plainLabel(t); return !c || RAW_ID.test(c) ? fb : c; };",
+            "const decisionUi = new Map(), receipts = new Map(), askDrafts = new Map();",
+            "const stalePages = new Set(), fetchedItems = new Map();",
+            "const decisionOf = (id) => view.decisions[id] ?? null;",
+            "const changeOf = () => null, pageOf = (id) => view.pages[id] ?? null;",
+            "const citationOf = (id) => view.citations[id] ?? null, laneAliasBase = () => null;",
+            "const isUnsupportedRoute = () => false, isClassicChangeRoute = () => false;",
+            "const classicViewUrl = (raw) => raw;",
+            "const readRoute = () => ({ page: 'queue', id: '', params: new URLSearchParams() });",
+            "const receiptFor = () => null, isPending = () => false, openQueueItems = () => [];",
+            "const receiptHtml = () => '', fetchItem = () => {}, activeAppletPreview = () => null;",
+            *(
+                fn(n)
+                for n in (
+                    "plainLabel",
+                    "uiFor",
+                    "extractOptionMeta",
+                    "renderInline",
+                    "renderFallbackBlocks",
+                    "renderComparisonPane",
+                    "renderDecisionCard",
+                )
+            ),
+            "const render = (dec) => renderDecisionCard(",
+            "  { item: { id: dec.id, title: dec.title, options: dec.options },",
+            "    index: 0, total: 1, expandPage: false },",
+            "  true,",
+            ");",
+            "console.log(JSON.stringify({",
+            "  multi: render(view.decisions['dec-1']),",
+            "  paged: render(view.decisions['dec-2']),",
+            "  single: render(view.decisions['dec-3']),",
+            "}));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    cite = (
+        '<button type="button" class="cite-link" data-cite-id="ruling-42" '
+        'aria-haspopup="dialog">the nightly window note</button>'
+    )
+    assert '<p class="ds-diff">Pick when automated backups start.</p>' in got["multi"]
+    assert "ds-detail-fold" in got["multi"]
+    assert got["multi"].count(cite) == 1
+    assert got["multi"].count("Pick when automated backups start.") == 1
+    assert '<cc-page id="ds-cc-page"' in got["paged"]
+    assert got["paged"].count(cite) == 1
+    assert "ds-detail-fold" not in got["single"]
