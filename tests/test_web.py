@@ -25697,7 +25697,7 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
             "let switchSeq = 0, switching = null, streamDrive = 'ask-birch', focusId = null;",
             "let itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0, evidenceNavSeq = 0;",
             "let pendingPreviewRestore = null, deferredClassic = null, pendingReturn = null, refreshing = false;",
-            "let boundBareApplet = null;",
+            "let pinnedBarePreview = null;",
             "const knownDrives = [",
             "  { id: 'ask-birch', title: 'Birch archive' },",
             "  { id: 'ask-cedar', title: 'Cedar index' },",
