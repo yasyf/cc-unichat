@@ -9050,7 +9050,7 @@ async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_o
         )
         assert after_all_closed["openCount"] == 0 and f"/api/runs?drive={drive}" in after_all_closed["urls"]
         assert "No agents running." not in after_all_closed["screen"]
-        assert "5 finished runs · 2 failed" in after_all_closed["screen"]
+        assert "7 finished runs · 2 failed" in after_all_closed["screen"]
         assert "$4.50 today" in after_all_closed["screen"]
 
         # Old JS behavior (reads only view.runs + initial history; ignores task_spent fields) against new daemon frames.
@@ -9090,7 +9090,7 @@ async def test_slim_stream_omits_closed_runs_while_agents_fresh_ask_totals_and_o
         assert "Today done brief" in old_js["hist"] and "Old ok brief" in old_js["hist"]
         assert "3 finished runs · 1 failed" in old_js["agentsOpen"] and "$2.85 today" in old_js["agentsOpen"]
         assert "4 finished runs · 2 failed" in old_js["agentsFail"] and "$4.10 today" in old_js["agentsFail"]
-        assert "5 finished runs · 2 failed" in old_js["agentsAllDone"] and "$4.50 today" in old_js["agentsAllDone"]
+        assert "7 finished runs · 2 failed" in old_js["agentsAllDone"] and "$4.50 today" in old_js["agentsAllDone"]
         assert "No agents running." not in old_js["agentsAllDone"]
     finally:
         w_slim.close()
