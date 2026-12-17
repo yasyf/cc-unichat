@@ -15166,7 +15166,7 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
     monkeypatch.setattr(channel, "stream", wrapped_stream)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
-    runs = 1
+    runs = sum(1 for r in web.project(daemon.state, daemon.now(), d_a)["runs"] if r["live"])
     raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
 
     async def drive_focus(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
