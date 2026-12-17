@@ -9,7 +9,7 @@ import time
 import weakref
 import zlib
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -2119,6 +2119,23 @@ async def test_stopped_runs_are_neutral_history_dedupes_double_end_and_skips_coo
         task.cancel()
 
 
+async def serve_get(daemon: Daemon) -> tuple[web.Web, asyncio.Server, Callable[..., Awaitable[tuple[bytes, bytes]]]]:
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def get(path: str, token: str | None) -> tuple[bytes, bytes]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        hdr = "" if token is None else f"X-Ccu-Token: {token}\r\n"
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
+        raw = await reader.read()
+        writer.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        return head.split(b"\r\n")[0], body
+
+    return channel, server, get
+
+
 @pytest.mark.anyio
 async def test_closed_run_api_serves_run_row_with_task_title_and_brief_on_demand(tmp_path: Path) -> None:
     daemon = Daemon(Log(tmp_path / "log.db"), {})
@@ -2142,18 +2159,7 @@ async def test_closed_run_api_serves_run_row_with_task_title_and_brief_on_demand
 
     assert not any(r["id"] == old_run for r in web.project(daemon.state, 0.0)["runs"])
 
-    channel = web.Web(daemon)
-    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-
-    async def get(path: str, token: str | None) -> tuple[bytes, bytes]:
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        hdr = "" if token is None else f"X-Ccu-Token: {token}\r\n"
-        writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}\r\n".encode())
-        raw = await reader.read()
-        writer.close()
-        head, _, body = raw.partition(b"\r\n\r\n")
-        return head.split(b"\r\n")[0], body
+    channel, server, get = await serve_get(daemon)
 
     try:
         assert (await get(f"/api/item/{old_run}", None))[0] == b"HTTP/1.1 403 Forbidden"
@@ -8971,3 +8977,52 @@ def test_directly_linked_finished_drive_shows_manual_title() -> None:
         assert expected in summary and did not in summary and did.capitalize() not in summary
         assert f'data-drive="{d_live}"' in menu and 'data-drive=""' in menu and did not in menu
         assert f">{expected}</h1>" in got[key]["head"] and got[key]["title"] == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("n", [1, 1000])
+async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction(n: int, tmp_path: Path) -> None:
+    retry_brief, secret, tok = "Rebuild parser index", "ghp_1234567890abcdef", {"opus/input": 100}
+    fail_tid, retry_tid, retry_rid, late_rid = f"task-{n + 1}", f"task-{n + 2}", f"run-{n + 2}", f"run-{n + 3}"
+
+    def pair(i: int, brief: str, outcome: str = "ok", **kw: Any) -> tuple[Task, Run]:
+        t = Task(id=f"task-{i}", wait=None, brief=brief, ask="ask-1", lane=MAIN, outcome=outcome)
+        return t, Run(id=f"run-{i}", wait=None, role="builder", about=t.id, lane=MAIN, outcome=outcome, **kw)
+
+    pairs = [
+        *(pair(i, f"implement item {i}", dollars=0.25, tokens=tok) for i in range(1, n + 1)),
+        pair(n + 1, retry_brief, "failed", result="timeout", dollars=0.1, tokens=tok),
+        pair(n + 2, retry_brief, result=f"fixed {secret}", dollars=0.2, tokens=tok),
+        pair(n + 3, "Audit late usage", "lost", finished=10.0),
+    ]
+    lane = Lane(id=MAIN, wait=None, channel="web://lane-main")
+    ask = Ask(id="ask-1", wait=None, words="Ship release", source="web/1", lane=MAIN)
+    state, kept = State().put(lane, ask, *(s for p in pairs for s in p)), [p for p in pairs if p[0].id != fail_tid]
+    ask_row = web.item_row(state, "ask-1", 0.0)
+    assert ask_row is not None and (ask_row["kind"], ask_row["open"], ask_row["his"]) == ("ask", False, True)
+    assert ask_row["tasks"] == [t.id for t, _ in kept]
+    attempt = [{"id": fail_tid, "role": "Builder", "status": "failed", "reason": "failed: timeout"}]
+    for t, r in kept:
+        row = web.item_row(state, t.id, 0.0)
+        want = ("task", [r.id], "done" if t.outcome == "ok" else "stopped", t.outcome, t.brief)
+        assert row is not None and tuple(row[k] for k in ("kind", "runs", "status", "outcome", "brief")) == want
+        assert t.id != retry_tid or row["attempts"] == attempt
+    story = Story()
+    story.state = state
+    assert (before := web.item_row(story.state, late_rid, 0.0)) is not None and before["dollars"] == 0.0
+    assert story("run.usage", late_rid, dollars=1.25, tokens=tok, model="opus") == []
+    after = web.item_row(story.state, late_rid, 0.0)
+    assert after is not None and (after["dollars"], after["tokens"]) == (pytest.approx(1.25), tok)
+    assert (after["model"], after["outcome"], after["finished"]) == ("opus", "lost", 10.0)
+    assert story("run.usage", late_rid, dollars=9.99, tokens={"opus/input": 999}, model="sonnet") == []
+    assert web.item_row(story.state, late_rid, 0.0) == after
+    (daemon := Daemon(Log(tmp_path / "log.db"), {})).finish(story.state)
+    channel, server, get = await serve_get(daemon)
+    try:
+        status, body = await get(f"/api/item/{retry_rid}", channel.token)
+        assert status == b"HTTP/1.1 200 OK" and secret.encode() not in body
+        got = json.loads(body)
+        assert (got["kind"], got["result"], got["task_brief"]) == ("run", "fixed …", retry_brief)
+    finally:
+        server.close()
+        daemon.log.db.close()
