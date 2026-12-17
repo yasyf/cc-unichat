@@ -242,7 +242,7 @@ const itemFetchSeq = new Map();
 const stalePages = new Set();
 const resolvedCitations = new Map();
 const resolvedLaneAliases = new Map();
-const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
+const citeState = { trigger: null, id: null, decId: null };
 const decisionSeenGen = new Map();
 const receipts = new Map();
 const inFlight = new Set();
@@ -582,21 +582,6 @@ function laneAliasHref(r) {
   return r.params?.size ? `${base}?${r.params}` : base;
 }
 
-function citePopover() {
-  let pop = $('#cite-popover');
-  if (!pop) {
-    pop = document.createElement('div');
-    pop.id = 'cite-popover';
-    pop.className = 'cite-pop';
-    pop.setAttribute('role', 'dialog');
-    pop.hidden = true;
-    pop.addEventListener('pointerenter', () => clearTimeout(citeState.timer));
-    pop.addEventListener('pointerleave', () => scheduleHideCitation());
-    document.body.appendChild(pop);
-  }
-  return pop;
-}
-
 function citationHTML(cite) {
   const head = cite.kind === 'ruling'
     ? (cite.scope ? `Your ruling · ${cite.scope}` : 'Your ruling')
@@ -610,51 +595,91 @@ function citationHTML(cite) {
   return `<div class="cite-head"><span>${esc(head)}</span>${gh}</div><blockquote class="cite-words">${esc(cite.words || cite.title || cite.id)}</blockquote>${meta ? `<p class="cite-meta">${esc(meta)}</p>` : ''}`;
 }
 
-function showCitation(trigger, id, pin = false) {
+function citePanelContent(cite) {
+  return `<div class="ds-cite-body">${citationHTML(cite)}</div><div class="ds-cite-foot"><button type="button" class="text-button" data-key="${esc(controlKey('close-cite', cite.id))}" data-close-cite="1">Hide citation</button></div>`;
+}
+
+function citePanelHtml(decId) {
+  const cite = citeState.id && citeState.decId === decId ? citationOf(citeState.id) : null;
+  return `<div id="cite-popover" class="ds-cite-panel" data-key="cite-popover" role="region" aria-label="Supporting citation"${cite ? '' : ' hidden'}>${cite ? citePanelContent(cite) : ''}</div>`;
+}
+
+function citeHost(trigger) {
+  const el = trigger instanceof Element ? trigger : null;
+  const rootHost = el?.getRootNode?.()?.host ?? null;
+  return (
+    el?.closest?.('.ds-detail-body, .preview-original-body')
+    ?? rootHost?.closest?.('.ds-detail-body, .preview-original-body')
+    ?? $('#main .ds-detail-body, #main .preview-original-body')
+    ?? el?.closest?.('.applet-preview')
+    ?? $('#main')
+  );
+}
+
+function citePopover(trigger = null) {
+  let pop = $('#cite-popover');
+  if (!pop) {
+    const host = citeHost(trigger);
+    if (!host) return null;
+    pop = document.createElement('div');
+    pop.id = 'cite-popover';
+    pop.className = 'ds-cite-panel';
+    pop.dataset.key = 'cite-popover';
+    pop.setAttribute('role', 'region');
+    pop.setAttribute('aria-label', 'Supporting citation');
+    pop.hidden = true;
+    if (host.matches('.ds-detail-body, .preview-original-body')) host.prepend(pop);
+    else host.append(pop);
+  }
+  return pop;
+}
+
+function syncCiteExpanded() {
+  for (const root of [document, $('#ds-cc-page')?.shadowRoot]) {
+    for (const el of root?.querySelectorAll?.('[data-cite-id]') ?? []) {
+      el.setAttribute('aria-expanded', String(citeState.id === el.dataset.citeId));
+    }
+  }
+}
+
+function showCitation(trigger, id) {
   const cite = citationOf(id);
   if (!cite) return;
-  clearTimeout(citeState.timer);
-  const pop = citePopover();
-  pop.innerHTML = citationHTML(cite);
+  const anchor = trigger instanceof Element ? trigger : null;
+  const pop = citePopover(anchor);
+  if (!pop) return;
+  pop.innerHTML = citePanelContent(cite);
   pop.hidden = false;
-  const anchor = trigger && typeof trigger.getBoundingClientRect === 'function' ? trigger : null;
-  const r = anchor ? anchor.getBoundingClientRect() : { left: 24, top: 72, bottom: 72 };
-  const pw = Math.min(360, window.innerWidth - 24);
-  pop.style.width = `${pw}px`;
-  const ph = pop.offsetHeight || 120;
-  const left = Math.max(12, Math.min(r.left, window.innerWidth - pw - 12));
-  const below = r.bottom + 8 + ph <= window.innerHeight - 12;
-  const top = below ? r.bottom + 8 : Math.max(12, r.top - ph - 8);
-  pop.style.left = `${left}px`;
-  pop.style.top = `${top}px`;
   citeState.trigger = anchor;
   citeState.id = id;
-  citeState.pinned = pin || citeState.pinned;
+  citeState.decId = activeDecisionContext()?.item?.id ?? null;
+  syncCiteExpanded();
+  const main = $('#main');
+  if (main) main._html = null;
 }
 
-function hideCitation(force = false) {
-  clearTimeout(citeState.timer);
-  if (!force && citeState.pinned) return;
+function hideCitation(restoreFocus = false) {
+  const prev = restoreFocus ? citeState.trigger : null;
   const pop = $('#cite-popover');
-  if (pop) pop.hidden = true;
+  if (pop) {
+    pop.hidden = true;
+    pop.innerHTML = '';
+  }
   citeState.trigger = null;
   citeState.id = null;
-  citeState.pinned = false;
-}
-
-function scheduleHideCitation() {
-  if (citeState.pinned) return;
-  clearTimeout(citeState.timer);
-  citeState.timer = setTimeout(() => hideCitation(false), 180);
+  citeState.decId = null;
+  syncCiteExpanded();
+  const main = $('#main');
+  if (main) main._html = null;
+  if (prev?.isConnected) prev.focus();
 }
 
 function toggleCitation(trigger, id) {
-  const anchor = trigger && typeof trigger.getBoundingClientRect === 'function' ? trigger : null;
-  if (citeState.pinned && citeState.id === id && (!anchor || citeState.trigger === anchor)) {
-    hideCitation(true);
+  const anchor = trigger instanceof Element ? trigger : null;
+  if (citeState.id === id && (!anchor || citeState.trigger === anchor)) {
+    hideCitation();
   } else {
-    citeState.pinned = false;
-    showCitation(anchor, id, true);
+    showCitation(anchor, id);
   }
 }
 
@@ -779,7 +804,7 @@ function openEvidenceRoute(href, trigger = null) {
     toggleCitation(anchor, citeId);
     return;
   }
-  hideCitation(true);
+  hideCitation();
   const parsed = readRoute(href);
   const alias = laneAliasHref(parsed);
   if (alias) {
@@ -1030,7 +1055,8 @@ function renderInline(text) {
   const marked = String(text ?? '').replace(/\{([^{}|\s]+)\|([^{}]+)\}/g, (_, target, words) => {
     const label = plainLabel(words);
     if (citationOf(target)) {
-      tokens.push(`<button type="button" class="cite-link" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(label)}</button>`);
+      const open = citeState.id === target;
+      tokens.push(`<button type="button" class="cite-link" data-key="${esc(controlKey('cite-ref', target))}" data-cite-id="${esc(target)}" aria-expanded="${open}" aria-controls="cite-popover">${esc(label)}</button>`);
       return `\u0000${tokens.length - 1}\u0000`;
     }
     const raw = view?.links?.[target] ?? laneAliasBase(target) ?? (RAW_ID.test(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
@@ -1156,7 +1182,8 @@ function renderDecisionCard(ctx, skipPreview = false) {
   const preview = !skipPreview && !change ? activeAppletPreview(item.id) : null;
   if (preview) {
     const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
-    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
+    const originalContent = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
+    const originalBody = originalContent ? `${citePanelHtml(item.id)}${originalContent}` : '';
     const footerHtml = `<div class="ds-preview-footer">${closed ? nextLinkHtml : ''}${askToggleHtml}</div>${askFormHtml}${questionsHtml}`;
     return appletPreview.renderAppletPreview({
       item,
@@ -1255,7 +1282,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
 
   const hasDetails = Boolean(meta.extraBlocks.length || decPage?.summary || decPage?.blocks?.length);
   const detailsHtml = hasDetails
-    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}</div></details></section>`
+    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${citePanelHtml(item.id)}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}</div></details></section>`
     : '';
 
   return `<article class="ds-card" data-key="card-${esc(item.id)}">
@@ -1349,11 +1376,13 @@ function decorateCitations(el) {
     if (id) {
       btn.classList.add('cc-cite-link');
       btn.dataset.citeId = id;
-      btn.setAttribute('aria-haspopup', 'dialog');
+      btn.setAttribute('aria-expanded', String(citeState.id === id));
+      btn.setAttribute('aria-controls', 'cite-popover');
     } else {
       btn.classList.remove('cc-cite-link');
       delete btn.dataset.citeId;
-      btn.removeAttribute('aria-haspopup');
+      btn.removeAttribute('aria-expanded');
+      btn.removeAttribute('aria-controls');
     }
   }
 }
@@ -1361,22 +1390,7 @@ function decorateCitations(el) {
 function wireCcPage(el) {
   if (!el || el._dsWired || !el.shadowRoot) return;
   el._dsWired = true;
-  const root = el.shadowRoot;
-  root.addEventListener('pointerover', (e) => {
-    const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
-    if (btn && !citeState.pinned) showCitation(btn, btn.dataset.citeId, false);
-  });
-  root.addEventListener('pointerout', (e) => {
-    if (e.target?.closest?.('.cc-cite-link[data-cite-id]')) scheduleHideCitation();
-  });
-  root.addEventListener('focusin', (e) => {
-    const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
-    if (btn && !citeState.pinned) showCitation(btn, btn.dataset.citeId, false);
-  });
-  root.addEventListener('focusout', (e) => {
-    if (e.target?.closest?.('.cc-cite-link[data-cite-id]')) scheduleHideCitation();
-  });
-  root.addEventListener('click', (e) => {
+  el.shadowRoot.addEventListener('click', (e) => {
     const btn = e.target?.closest?.('[data-cc-open]');
     const id = btn && (btn.dataset.citeId || citedItemId(btn.dataset.ccOpen));
     if (!id) return;
@@ -2004,7 +2018,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   stalePages.clear();
   resolvedCitations.clear();
   resolvedLaneAliases.clear();
-  hideCitation(true);
+  hideCitation();
   streamDrive = drive;
 
   const cached = drive != null ? readCachedDrive(drive) : null;
@@ -2130,7 +2144,7 @@ function mountShell() {
 
 window.addEventListener('hashchange', () => {
   closeSwitcher(false);
-  hideCitation(true);
+  hideCitation();
   const nextRoute = readRoute();
   const aliasHref = laneAliasHref(nextRoute);
   if (aliasHref) {
@@ -2172,27 +2186,9 @@ document.addEventListener('cc-open', (event) => {
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
 });
 
-document.addEventListener('pointerover', (event) => {
-  const cite = event.target?.closest?.('.cite-link[data-cite-id]');
-  if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
-});
-
-document.addEventListener('pointerout', (event) => {
-  if (event.target?.closest?.('.cite-link[data-cite-id]')) scheduleHideCitation();
-});
-
-document.addEventListener('focusin', (event) => {
-  const cite = event.target?.closest?.('.cite-link[data-cite-id]');
-  if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
-});
-
-document.addEventListener('focusout', (event) => {
-  if (event.target?.closest?.('.cite-link[data-cite-id]')) scheduleHideCitation();
-});
-
 function switchDrive(targetDrive) {
   deferredClassic = null;
-  hideCitation(true);
+  hideCitation();
   rememberDrive(targetDrive);
   switcherFilter = '';
   closeSwitcher(false);
@@ -2222,6 +2218,11 @@ document.addEventListener('click', (event) => {
     toggleCitation(cite, cite.dataset.citeId);
     return;
   }
+  if (event.target.closest('[data-close-cite]')) {
+    event.preventDefault();
+    hideCitation(true);
+    return;
+  }
   const evidenceLink = event.target.closest('a.ds-evidence-link[href]');
   if (evidenceLink) {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
@@ -2232,7 +2233,6 @@ document.addEventListener('click', (event) => {
       return;
     }
   }
-  if (citeState.id && !event.target.closest('#cite-popover')) hideCitation(true);
   if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main')?.focus(); return; }
   if (event.target.closest('[data-dismiss-handoff]')) {
     cancelDeferredClassic();
