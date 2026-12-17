@@ -2219,9 +2219,13 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   const source = new EventSource(`/stream${qs.size ? `?${qs}` : ''}`);
   stream = source;
   source.addEventListener('error', () => {
-    if (mySeq !== switchSeq || stream !== source || !view || refreshing) return;
+    if (mySeq !== switchSeq || stream !== source || !view || (awaitingFreshView && refreshing)) return;
+    captureFocusForLock();
+    awaitingFreshView = true;
     refreshing = true;
-    staleAsOf = readCachedDrive(view.drive)?.cachedAt ?? Date.now();
+    staleAsOf ??= readCachedDrive(view.drive)?.cachedAt ?? Date.now();
+    closeSwitcher(false);
+    hideCitation(true);
     renderHeader();
   });
   source.addEventListener('message', (event) => {
