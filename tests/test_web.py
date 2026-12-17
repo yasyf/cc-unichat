@@ -7372,7 +7372,7 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
     dec = f"dec-{daemon.state.seq}"
     daemon.submit("page", dec, {"title": "Roll back?", "blocks": [{"kind": "image", "src": pixel, "alt": "Errors"}]})
     daemon.submit("task", "ask-1", {"brief": "fix it"})
-    daemon.submit("change.reported", PR, {"run": "run-3", "head": H1})
+    daemon.submit("change.reported", PR, {"run": f"run-{daemon.state.seq}", "head": H1})
     body = "## Show me\n![Errors](https://127.0.0.1:9/errors.png)"
     daemon.submit("change.read", PR, {"asked": H1, "head": H1, **(READ | {"body": body})})
     daemon.submit("change.graded", PR, {"head": H1, "read": H1, "kind": None, "verdict": "green"})
