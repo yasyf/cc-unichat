@@ -692,7 +692,7 @@ class Web:
             self.timer = None
         after, now = self.daemon.state, self.daemon.now()
         keys = {(self.drives[w], self.slim[w]) for w in self.streams}
-        views = {k: (v := project(after, now, k[0], slim=k[1]), fingerprints(v)) for k in keys}
+        views = {k: (v := project(after, now, k[0], **({"slim": True} if k[1] else {})), fingerprints(v)) for k in keys}
         for woke, p in self.streams.items():
             sent, (view, shown) = self.digests[woke], views[(self.drives[woke], self.slim[woke])]
             told, said = p.get("news", []), p.get("moments", [])
