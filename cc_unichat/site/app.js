@@ -3461,6 +3461,11 @@ function renderReceipt() {
 function render() {
   if (!view) return;
   pruneAnsweredSlots();
+  if (route.page === 'queue' && route.id && !queueSlots().some((q) => q.id === route.id)) {
+    history.replaceState(null, '', lastHash = itemHref(route.id));
+    route = readRoute();
+    syncDriveHash(view.drive);
+  }
   renderChrome();
   renderPage();
   scheduleUndoExpiry();
