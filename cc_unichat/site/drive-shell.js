@@ -1726,9 +1726,11 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
 
 function stepDecision(delta) {
   const list = waitingQueueItems();
-  if (list.length < 2) return;
+  if (!list.length) return;
   const idx = list.findIndex((q) => q.id === focusId);
-  const next = list[Math.max(0, Math.min(list.length - 1, (idx === -1 ? 0 : idx) + delta))];
+  const next = idx === -1
+    ? list[delta > 0 ? 0 : list.length - 1]
+    : list[Math.max(0, Math.min(list.length - 1, idx + delta))];
   if (next && next.id !== focusId) location.hash = decisionHref(next.id);
 }
 

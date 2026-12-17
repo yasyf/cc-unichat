@@ -10553,7 +10553,18 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
         );
         tick();
       });
-      const receipt = () => document.querySelector('[data-key="receipt-dec-42"]')?.textContent ?? '';
+      const receipt = (id = 'dec-42') => document.querySelector(`[data-key="receipt-${id}"]`)?.textContent ?? '';
+      const shown = () => document.querySelector('.applet-preview')?.dataset.key?.replace(/^applet-preview-ask-1-/, '') ?? null;
+      const hashId = () => location.hash.split('?')[0].split('/')[2] ?? null;
+      const key = (k) => (document.activeElement || document.body)
+        .dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+      const step = async (k) => {
+        const prev = location.hash;
+        key(k);
+        if (location.hash !== prev) await waitFor(() => shown() === hashId());
+        await raf2();
+        return shown();
+      };
       const check = (sel) => {
         const el = document.activeElement;
         const r = el?.getBoundingClientRect();
@@ -10577,12 +10588,46 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
       await new Promise((r) => setTimeout(r, 120));
       await raf2();
       const afterAnswer = check('button[data-undo="dec-42"]');
-      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'u', bubbles: true, cancelable: true }));
+      key('u');
       await waitFor(() => receipt().includes('Undone'));
       await new Promise((r) => setTimeout(r, 120));
       await raf2();
       const afterUndo = check(pickSel);
-      document.documentElement.dataset.probe = JSON.stringify({ afterAnswer, afterUndo });
+
+      document.querySelector(pickSel).click();
+      await waitFor(() => !document.querySelector('.ds-nav-list li[data-key="nav-dec-42"]') && receipt().includes('Saved'));
+      await raf2();
+      const dec42Hash = location.hash;
+      const twoJ = await step('j');
+      location.hash = dec42Hash;
+      await waitFor(() => shown() === 'dec-42');
+      await raf2();
+      const twoK = await step('k');
+
+      await step('k');
+      await waitFor(() => Boolean(document.querySelector('button[data-answer="dec-43"]')));
+      document.querySelector('button[data-answer="dec-43"]').click();
+      await waitFor(() => !document.querySelector('.ds-nav-list li[data-key="nav-dec-43"]') && receipt('dec-43').includes('Saved'));
+      await raf2();
+      const dec43Hash = location.hash;
+      const oneJ = await step('j');
+      location.hash = dec43Hash;
+      await waitFor(() => shown() === 'dec-43');
+      await raf2();
+      const oneK = await step('k');
+
+      await waitFor(() => Boolean(document.querySelector('button[data-answer="dec-44"]')));
+      document.querySelector('button[data-answer="dec-44"]').click();
+      await waitFor(() => !document.querySelector('.ds-nav-list li'));
+      await raf2();
+      const emptyHash = location.hash;
+      const emptyJ = await step('j');
+      const emptyK = await step('k');
+      document.documentElement.dataset.probe = JSON.stringify({
+        afterAnswer,
+        afterUndo,
+        steps: { twoJ, twoK, oneJ, oneK, emptyJ, emptyK, emptySameHash: location.hash === emptyHash },
+      });
     })()"""
 
     try:
@@ -10591,6 +10636,15 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
             got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
             for step in (got["afterAnswer"], got["afterUndo"]):
                 assert step["ok"] and step["head"] <= step["top"] < step["bottom"] <= step["vh"], (name, got)
+            assert got["steps"] == {
+                "twoJ": "dec-43",
+                "twoK": "dec-44",
+                "oneJ": "dec-44",
+                "oneK": "dec-44",
+                "emptyJ": "dec-44",
+                "emptyK": "dec-44",
+                "emptySameHash": True,
+            }, (name, got)
     finally:
         server.close()
 
