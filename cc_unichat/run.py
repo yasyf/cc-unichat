@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import math
 import os
@@ -1197,9 +1198,9 @@ def review_verdict(stream: Path, end: int) -> str | None:
     return None
 
 
-def turn_replies(results: Sequence[Mapping[str, Any]]) -> str:
-    texts = [t for r in results if isinstance(t := r.get("result"), str) and t.strip()]
-    return "\n\n".join(t for i, t in enumerate(texts) if t not in texts[:i])
+def turn_reply(prev: Mapping[str, Any] | None, event: Mapping[str, Any]) -> Mapping[str, Any]:
+    old, new = prev["result"] if prev else "", event.get("result") or ""
+    return event | {"result": old if new.strip() in old else f"{old}\n\n{new}" if old else new}
 
 
 def ended_from(run: Run, info: Spool, stream: Path | None = None) -> Outcome | None:
@@ -1595,7 +1596,6 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
     loop, tr, paid = asyncio.get_running_loop(), codex.Translator(), {}
     emit, reported, since, start, pos, held = PROGRESS.get(), run.progress, loop.time(), offset, 0, b""
     result = at = exited = progress = None
-    results: list[Mapping[str, Any]] = []
     spool.seek(0)
     while True:
         *lines, held = (held + spool.read()).split(b"\n")
@@ -1606,8 +1606,7 @@ async def appended(spool: BinaryIO, run: Run, offset: int, wake: Callable[[], Aw
                 paid[event["message"].get("id")] = cost(event["message"])
             match event.get("type"):
                 case "result":
-                    results.append(event)
-                    result = event | {"result": turn_replies(results)}
+                    result = turn_reply(result, event)
                 case "ccu.head":
                     at = event.get("head")
                 case "ccu.exit":
@@ -1666,8 +1665,7 @@ def inspect_stream(stream: Path, *, seen: set[str] | None = None) -> Spool:
     events = [tr.translate(parse_json(line)) for line in raw.splitlines()]
     head, skip = (events[0], len(first) + 1) if sep and events else ({}, len(raw))
     rev = list(reversed(events))
-    results = [e for e in events if e.get("type") == "result"]
-    result = results[-1] | {"result": turn_replies(results)} if results else None
+    result = functools.reduce(turn_reply, (e for e in events if e.get("type") == "result"), None)
     exited = next((e for e in rev if e.get("type") == "ccu.exit"), None)
     if exited and (at := next((e.get("head") for e in rev if e.get("type") == "ccu.head"), None)):
         exited = {"head": at} | exited
