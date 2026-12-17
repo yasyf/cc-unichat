@@ -10581,6 +10581,7 @@ async def test_drive_shell_typed_generic_page_hash_keeps_draft_and_cancels_on_di
     daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
     d_a = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
     daemon.submit("page", d_a, {"title": "Outage report", "blocks": [{"kind": "text", "text": "Root cause details."}]})
     generic_page = f"page-{daemon.state.seq}"
     daemon.submit(
