@@ -16437,6 +16437,202 @@ async def test_drive_shell_phone_nav_scrolls_row_without_resetting_document_scro
 
 
 @pytest.mark.anyio
+async def test_drive_shell_phone_nav_keeps_scrolled_and_focused_chip_across_redraws(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_320.0)
+    daemon.submit("owner.said", "web/d1", {"text": "Cedar catalog"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d1, {"brief": "Initial catalog check", "needs": {"node": "work"}})
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Keep quarterly catalog snapshot archive?"}})
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Archive expired vendor release drafts?"}})
+    dec_b = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Pin regional mirror sync cadence?"}})
+    dec_c = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Prune stale preview manifest records?"}})
+
+    channel = web.Web(daemon)
+    monkeypatch.setitem(CAPS, 2, 12)
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    runs = sum(1 for r in web.project(daemon.state, daemon.now(), d1)["runs"] if r["live"])
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    sel_a = f'.ds-nav-list li[data-key="nav-{dec_a}"] a'
+    sel_b = f'.ds-nav-list li[data-key="nav-{dec_b}"] a'
+    sel_c = f'.ds-nav-list li[data-key="nav-{dec_c}"] a'
+
+    async def drive_nav(devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object) -> tuple[str, bytes]:
+        nonlocal runs
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+        metrics = {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": True}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 1}, session)
+
+        async def open_url(tag: str) -> None:
+            target = url.replace("clearCache=1", f"clearCache=1&vp={tag}")
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": target}, session))["loaderId"])
+            await devtools.evaluate(
+                f"(async () => {{ await window.__ccuReady(); await {raf2};"
+                " window.__trustedClicks = 0;"
+                " window.addEventListener('click', (e) => {"
+                " if (e.isTrusted) window.__trustedClicks += 1; }, true); })()",
+                session,
+            )
+
+        async def measure() -> dict[str, Any]:
+            return await devtools.evaluate(
+                f"""(() => {{
+                  const row = document.querySelector('.ds-nav-list');
+                  const a = document.querySelector({json.dumps(sel_a)});
+                  const c = document.querySelector({json.dumps(sel_c)});
+                  const sel = row.querySelector('.ds-nav-item.selected')?.closest('li')?.dataset.key ?? null;
+                  const rr = row.getBoundingClientRect();
+                  const ar = a.getBoundingClientRect();
+                  const cr = c.getBoundingClientRect();
+                  return {{
+                    rowScrollLeft: Math.round(row.scrollLeft),
+                    rowRight: rr.right,
+                    rowMidY: rr.top + rr.height / 2,
+                    aOffscreen: ar.right <= rr.left,
+                    cInRow: cr.left >= rr.left - 1 && cr.right <= rr.right + 1,
+                    cCenter: [cr.left + cr.width / 2, cr.top + cr.height / 2],
+                    focusedIsC: document.activeElement === c,
+                    selectedKey: sel,
+                  }};
+                }})()""",
+                session,
+            )
+
+        async def trigger_redraw() -> None:
+            nonlocal runs
+            runs += 1
+            daemon.submit("task", d1, {"brief": f"Background check {runs}", "needs": {"node": "work"}})
+            channel.flush()
+            await _cdp_poll(
+                devtools,
+                session,
+                f'document.querySelector(".ds-state-runs")?.textContent?.trim() === "{runs} running"',
+                f"runs-{runs}",
+            )
+            await devtools.evaluate(raf2, session)
+
+        await open_url("swipe")
+        for _ in range(4):
+            snap = await measure()
+            if snap["aOffscreen"] and snap["cInRow"]:
+                break
+            await devtools.call(
+                "Input.synthesizeScrollGesture",
+                {
+                    "x": snap["rowRight"] - 20,
+                    "y": snap["rowMidY"],
+                    "xDistance": -220,
+                    "yDistance": 0,
+                    "preventFling": True,
+                    "speed": 1200,
+                    "gestureSourceType": "touch",
+                },
+                session,
+            )
+            await devtools.evaluate(raf2, session)
+        before_swipe = await measure()
+        await trigger_redraw()
+        after_swipe = await measure()
+        cx, cy = before_swipe["cCenter"]
+        hit_expr = (
+            f"document.elementFromPoint({cx}, {cy})?.closest('.ds-nav-item')"
+            f" === document.querySelector({json.dumps(sel_c)})"
+        )
+        hit_is_c = await devtools.evaluate(hit_expr, session)
+        await _cdp_touch(devtools, session, cx, cy)
+        await _cdp_poll(
+            devtools, session, f"Boolean(document.querySelector({json.dumps(sel_c + '.selected')}))", "tap-c"
+        )
+        trusted_clicks = await devtools.evaluate("window.__trustedClicks", session)
+
+        await open_url("tab")
+        is_c_focused = f"document.activeElement === document.querySelector({json.dumps(sel_c)})"
+        for _ in range(12):
+            for kind in ("rawKeyDown", "keyUp"):
+                key = {"type": kind, "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "nativeVirtualKeyCode": 9}
+                await devtools.call("Input.dispatchKeyEvent", key, session)
+            if await devtools.evaluate(is_c_focused, session):
+                break
+        await devtools.evaluate(raf2, session)
+        before_tab = await measure()
+        await trigger_redraw()
+        after_tab = await measure()
+        for kind in ("keyDown", "keyUp"):
+            key = {"type": kind, "key": "j", "code": "KeyJ", "text": "j", "windowsVirtualKeyCode": 74}
+            await devtools.call("Input.dispatchKeyEvent", key, session)
+        await _cdp_poll(
+            devtools, session, f"Boolean(document.querySelector({json.dumps(sel_b + '.selected')}))", "select-b"
+        )
+        await devtools.evaluate(raf2, session)
+        after_select = await measure()
+
+        return (
+            json.dumps(
+                {
+                    "beforeSwipe": before_swipe,
+                    "afterSwipe": after_swipe,
+                    "hitIsC": hit_is_c,
+                    "trustedClicks": trusted_clicks,
+                    "beforeTab": before_tab,
+                    "afterTab": after_tab,
+                    "afterSelect": after_select,
+                }
+            ),
+            b"",
+        )
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_nav)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_a}?drive={d1}",
+            tmp_path / "phone-nav-input",
+            size=(390, 844),
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    before_swipe, after_swipe = got["beforeSwipe"], got["afterSwipe"]
+    assert before_swipe["rowScrollLeft"] > 0 and before_swipe["aOffscreen"] is True and before_swipe["cInRow"] is True
+    assert before_swipe["selectedKey"] == f"nav-{dec_a}"
+    assert after_swipe["rowScrollLeft"] == before_swipe["rowScrollLeft"]
+    assert after_swipe["aOffscreen"] is True and after_swipe["cInRow"] is True
+    assert got["hitIsC"] is True and got["trustedClicks"] >= 1
+
+    before_tab, after_tab, after_select = got["beforeTab"], got["afterTab"], got["afterSelect"]
+    assert before_tab["focusedIsC"] is True and before_tab["rowScrollLeft"] > 0
+    assert before_tab["aOffscreen"] is True and before_tab["cInRow"] is True
+    assert after_tab["focusedIsC"] is True and after_tab["aOffscreen"] is True and after_tab["cInRow"] is True
+    assert after_tab["rowScrollLeft"] == before_tab["rowScrollLeft"]
+    assert after_select["focusedIsC"] is True and after_select["selectedKey"] == f"nav-{dec_b}"
+    assert after_select["cInRow"] is True and after_select["rowScrollLeft"] == before_tab["rowScrollLeft"]
+
+
+@pytest.mark.anyio
 async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

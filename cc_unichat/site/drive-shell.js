@@ -222,6 +222,8 @@ let switchTimer = null;
 let refreshing = false;
 let staleAsOf = null;
 let focusId = null;
+let navSelectedId = null;
+let navListKey = '';
 let switcherFilter = '';
 let reloadPending = false;
 let reloading = false;
@@ -936,6 +938,8 @@ function renderNav(ctx) {
   if (switching || !view) {
     nav.hidden = true;
     appletPreview.patchDom(nav, '');
+    navSelectedId = null;
+    navListKey = '';
     body.classList.add('ds-body-single');
     return;
   }
@@ -944,6 +948,8 @@ function renderNav(ctx) {
   if (!list.length && !answered.length) {
     nav.hidden = true;
     appletPreview.patchDom(nav, '');
+    navSelectedId = null;
+    navListKey = '';
     body.classList.add('ds-body-single');
     return;
   }
@@ -973,20 +979,44 @@ function renderNav(ctx) {
     }).join('')}</div></details>`
     : '';
 
+  const selectedId = ctx?.item?.id ?? null;
+  const listKey = list.map((q) => q.id).join('\0');
+  const prevList = window.innerWidth <= 720 && selectedId === navSelectedId && listKey !== navListKey
+    ? $('.ds-nav-list', nav)
+    : null;
+  let wasTargetVisible = false;
+  if (prevList) {
+    const prevFocused = document.activeElement?.closest?.('.ds-nav-item');
+    const prevTarget = prevFocused && prevList.contains(prevFocused) ? prevFocused : $('.ds-nav-item.selected', prevList);
+    if (prevTarget) {
+      const r = prevList.getBoundingClientRect();
+      const c = prevTarget.getBoundingClientRect();
+      wasTargetVisible = c.left >= r.left - 1 && c.right <= r.right + 1;
+    }
+  }
+
   const openCount = openQueueItems().length;
   appletPreview.patchDom(nav, `${list.length ? `<div class="ds-nav-head" data-key="nav-head"><span class="eyebrow">Waiting on you</span><span class="ds-nav-count">${openCount}</span></div><ol class="ds-nav-list" data-key="nav-list">${rowsHtml}</ol>` : ''}${answeredHtml}`);
   const navList = window.innerWidth <= 720 ? $('.ds-nav-list', nav) : null;
-  if (navList && navList.scrollWidth > navList.clientWidth) {
-    const selectedChip = $('.ds-nav-item.selected', navList);
-    if (selectedChip) {
-      const rowRect = navList.getBoundingClientRect();
-      const chipRect = selectedChip.getBoundingClientRect();
-      if (chipRect.left < rowRect.left || chipRect.width >= rowRect.width) {
-        navList.scrollLeft = Math.max(0, Math.floor(navList.scrollLeft + chipRect.left - rowRect.left));
-      } else if (chipRect.right > rowRect.right) {
-        navList.scrollLeft = Math.ceil(navList.scrollLeft + chipRect.right - rowRect.right);
+  if (!navList) {
+    navSelectedId = null;
+    navListKey = '';
+  } else {
+    if (navList.scrollWidth > navList.clientWidth && (selectedId !== navSelectedId || (listKey !== navListKey && wasTargetVisible))) {
+      const focusedChip = document.activeElement?.closest?.('.ds-nav-item');
+      const targetChip = focusedChip && navList.contains(focusedChip) ? focusedChip : $('.ds-nav-item.selected', navList);
+      if (targetChip) {
+        const rowRect = navList.getBoundingClientRect();
+        const chipRect = targetChip.getBoundingClientRect();
+        if (chipRect.left < rowRect.left || chipRect.width >= rowRect.width) {
+          navList.scrollLeft = Math.floor(navList.scrollLeft + chipRect.left - rowRect.left);
+        } else if (chipRect.right > rowRect.right) {
+          navList.scrollLeft = Math.ceil(navList.scrollLeft + chipRect.right - rowRect.right);
+        }
       }
     }
+    navSelectedId = selectedId;
+    navListKey = listKey;
   }
 }
 
