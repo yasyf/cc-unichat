@@ -15766,6 +15766,175 @@ async def test_drive_shell_partial_header_visible_space_and_offscreen_reveal(
 
 
 @pytest.mark.anyio
+async def test_drive_shell_keyboard_pins_citation_covered_by_own_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/maple", {"text": "Maple retention"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-maple", "channel": None})
+    daemon.submit("task", d1, {"brief": "Verify maple snapshots", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep nightly snapshot?",
+                "blocks": [
+                    {"kind": "options", "options": [{"label": "Keep nightly"}, {"label": "Drop nightly"}]},
+                    {"kind": "text", "text": "Choose whether to keep nightly snapshots."},
+                ],
+            }
+        },
+    )
+    dec_id = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_id,
+        {
+            "page": f"page-{dec_id}",
+            "title": "Keep nightly snapshot?",
+            "blocks": [{"kind": "text", "text": "{ruling-9|Retention policy} governs nightly snapshots."}],
+        },
+    )
+    long_words = (
+        "Keep at least fourteen nightly snapshots before pruning cold archives, verify checksums after every "
+        "compaction pass, retain one weekly checkpoint across month boundaries, keep audit metadata for two "
+        "billing cycles, confirm restore drills pass before lowering retention, record replica lag before "
+        "deleting any warm segment, keep rollback manifests aligned with storage tiers, and require a clean "
+        "dry run before shortening any backup window.\n\n"
+        "Document each archive cutoff with its manifest digest, preserve point-in-time recovery indexes until "
+        "all downstream consumers advance past the checkpoint, keep warm replica snapshots intact while any "
+        "rebalance runs, verify cold tier readability from a clean host before expiring older copies, and "
+        "leave the final monthly checkpoint locked until compliance review signs off on the next cycle.\n\n"
+        "Record every scheduled retention exception alongside its expiry date, keep immutable verification logs "
+        "for cross-region restores, and hold deletion batches whenever any replica trails the latest checkpoint."
+    )
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-9",
+                wait=None,
+                words=long_words,
+                scope="maple-retention",
+                at=1_700_000_100.0,
+                source="note-9",
+            )
+        )
+    )
+
+    channel = web.Web(daemon)
+    orig_act = channel.act
+    act_posts: list[tuple[str, str]] = []
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append((body["action"], str(body.get("value", ""))))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    async def drive_citation(
+        devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object
+    ) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": False},
+            session,
+        )
+        await devtools.call("Page.navigate", {"url": url}, session)
+
+        async def press(key: str, code: str, text: str, vk: int, modifiers: int = 0) -> None:
+            for kind in ("keyDown", "keyUp"):
+                ev = {
+                    "type": kind,
+                    "key": key,
+                    "code": code,
+                    "text": text,
+                    "windowsVirtualKeyCode": vk,
+                    "modifiers": modifiers,
+                }
+                await devtools.call("Input.dispatchKeyEvent", ev, session)
+
+        sum_sel = f'[data-key="detail-{dec_id}"] > summary'
+        cite_expr = (
+            "document.querySelector('#ds-cc-page')?.shadowRoot"
+            "?.querySelector('.cc-cite-link[data-cite-id=\"ruling-9\"]')"
+        )
+        await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(sum_sel)}))", "page-sum")
+        x, y = await _cdp_hit(devtools, session, f"document.querySelector({json.dumps(sum_sel)})", "page-open")
+        await _cdp_click(devtools, session, x, y)
+        await _cdp_poll(devtools, session, f"Boolean({cite_expr})", "page-cite")
+        await devtools.evaluate(f"document.querySelector({json.dumps(sum_sel)}).focus()", session)
+        await press("Tab", "Tab", "", 9)
+        await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "page-pop")
+        after_tab = await devtools.evaluate(
+            f"""(() => {{
+              const cite = {cite_expr};
+              const pop = document.querySelector('#cite-popover');
+              const lr = cite.getBoundingClientRect(), cr = pop.getBoundingClientRect();
+              const hit = document.elementFromPoint(lr.left + lr.width / 2, lr.top + lr.height / 2);
+              return {{
+                activeIsCite: cite.getRootNode().activeElement === cite,
+                fullyCovered:
+                  cr.left <= lr.left + 1 && cr.right >= lr.right - 1
+                  && cr.top <= lr.top && cr.bottom >= lr.bottom,
+                hitInPopover: Boolean(hit?.closest('#cite-popover')),
+              }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await press("Tab", "Tab", "", 9, modifiers=8)
+        await asyncio.sleep(0.28)
+        after_shift_tab = await devtools.evaluate(
+            f"""(() => {{
+              const cite = {cite_expr};
+              return {{
+                leftCite: cite.getRootNode().activeElement !== cite,
+                popOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+              }};
+            }})()""",
+            session,
+        )
+        await press("Escape", "Escape", "", 27)
+        await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "page-close")
+        return json.dumps({"afterTab": after_tab, "afterShiftTab": after_shift_tab}), b""
+
+    monkeypatch.setattr(picture, "drive", drive_citation)
+    try:
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={d1}",
+            tmp_path / "citation-pin",
+            size=(1280, 800),
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    assert got["afterTab"] == {"activeIsCite": True, "fullyCovered": True, "hitInPopover": True}
+    assert got["afterShiftTab"] == {"leftCite": True, "popOpen": True}
+    assert act_posts == []
+    assert daemon.state[dec_id].open is True
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("n", [1, 1000])
 async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction(n: int, tmp_path: Path) -> None:
     retry_brief, secret, tok = "Rebuild parser index", "ghp_1234567890abcdef", {"opus/input": 100}

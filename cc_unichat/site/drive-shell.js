@@ -2192,6 +2192,13 @@ function hitControlPoint(el, x, y) {
   return Boolean(hit && el.contains(hit));
 }
 
+function ownCitationPopover(el) {
+  if (!citeState.id || citeState.trigger !== el) return null;
+  if (!el.matches('.cite-link[data-cite-id], .cc-cite-link[data-cite-id]') || el.dataset.citeId !== citeState.id) return null;
+  const pop = $('#cite-popover');
+  return pop && !pop.hidden ? pop : null;
+}
+
 function isControlExposed(el) {
   const r = controlVisible(el);
   if (!r) return false;
@@ -2202,10 +2209,17 @@ function isControlExposed(el) {
   const ix = Math.min(1, w / 4), iy = Math.min(1, h / 4);
   const xs = [left + w / 2, left + w * 0.25, left + w * 0.75, left + ix, right - ix];
   const ys = [top + h / 2, bottom - iy, top + iy, top + h * 0.25, top + h * 0.75];
-  for (const y of ys) {
-    for (const x of xs) if (hitControlPoint(el, x, y)) return true;
+  const ownPop = ownCitationPopover(el);
+  const prevPointerEvents = ownPop ? ownPop.style.pointerEvents : '';
+  if (ownPop) ownPop.style.pointerEvents = 'none';
+  try {
+    for (const y of ys) {
+      for (const x of xs) if (hitControlPoint(el, x, y)) return true;
+    }
+    return false;
+  } finally {
+    if (ownPop) ownPop.style.pointerEvents = prevPointerEvents;
   }
-  return false;
 }
 
 function revealIfOffscreen(el) {
