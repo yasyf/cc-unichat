@@ -758,7 +758,7 @@ function openClassicRoute(hashHref, replace = false, returnHash = deferredClassi
   return true;
 }
 
-function openEvidenceRoute(href, trigger = null) {
+function openEvidenceRoute(href, trigger = null, allowPopover = true) {
   if (typeof href !== 'string') return;
   if (!href.startsWith('#/')) {
     try {
@@ -767,7 +767,7 @@ function openEvidenceRoute(href, trigger = null) {
     } catch {}
     return;
   }
-  const citeId = citedItemId(href);
+  const citeId = allowPopover ? citedItemId(href) : null;
   if (citeId) {
     const anchor = trigger?.tagName === 'CC-PAGE'
       ? trigger.shadowRoot?.querySelector(`[data-cc-open="${CSS.escape(href)}"]`) ?? trigger
@@ -786,14 +786,14 @@ function openEvidenceRoute(href, trigger = null) {
     if (!openClassicRoute(href)) render();
     return;
   }
-  if (parsed.page === 'item' && parsed.id && !decisionOf(parsed.id) && !changeOf(parsed.id) && !/^(?:dec-|page-|[\w.-]+\/[\w.-]+#\d+)/i.test(parsed.id)) {
+  if (parsed.page === 'item' && parsed.id && !decisionOf(parsed.id) && !changeOf(parsed.id) && !citationOf(parsed.id) && !/^(?:dec-|page-|[\w.-]+\/[\w.-]+#\d+)/i.test(parsed.id)) {
     const seqAtStart = switchSeq;
     resolveUnknownItem(parsed.id).then((resolved) => {
       if (switchSeq !== seqAtStart) return;
       if (resolved?.kind === 'lane') {
         const target = parsed.params.size ? `${resolved.base}?${parsed.params}` : resolved.base;
         if (!openClassicRoute(target)) render();
-      } else if (resolved?.kind === 'citation') {
+      } else if (allowPopover && resolved?.kind === 'citation') {
         toggleCitation(trigger, parsed.id);
       } else {
         location.hash = href;
@@ -1022,15 +1022,15 @@ function receiptHtml(decId, decision) {
   return `<div class="ds-receipt" data-key="receipt-${esc(decId)}" role="status"></div>`;
 }
 
-function renderInline(text) {
+function renderInline(text, linkOnly = false) {
   const tokens = [];
   const marked = String(text ?? '').replace(/\{([^{}|\s]+)\|([^{}]+)\}/g, (_, target, words) => {
     const label = plainLabel(words);
-    if (citationOf(target)) {
+    if (!linkOnly && citationOf(target)) {
       tokens.push(`<button type="button" class="cite-link" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(label)}</button>`);
       return `\u0000${tokens.length - 1}\u0000`;
     }
-    const raw = view?.links?.[target] ?? laneAliasBase(target) ?? (RAW_ID.test(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
+    const raw = view?.links?.[target] ?? laneAliasBase(target) ?? (RAW_ID.test(target) || citationOf(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
     const parsed = raw.startsWith('#/') ? readRoute(raw) : null;
     const html = parsed
       ? `<a class="ds-evidence-link" href="${esc(isUnsupportedRoute(parsed) || isClassicChangeRoute(parsed) ? classicViewUrl(raw) : raw)}">${esc(label)}</a>`
@@ -1148,7 +1148,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
   const preview = !skipPreview && !change ? activeAppletPreview(item.id) : null;
   if (preview) {
     const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
-    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
+    const originalBody = `${leadLine ? `<p class="ds-diff">${renderInline(leadLine, true)}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
     const footerHtml = `<div class="ds-preview-footer">${closed && nextWaiting ? `<a class="ds-pick-btn" href="${esc(decisionHref(nextWaiting.id))}">Next waiting decision →</a>` : ''}<button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button></div>${askFormHtml}${questionsHtml}`;
     return appletPreview.renderAppletPreview({
       item,
@@ -2217,7 +2217,7 @@ document.addEventListener('click', (event) => {
     const hash = evidenceLink.hash;
     if (hash.startsWith('#/')) {
       event.preventDefault();
-      openEvidenceRoute(hash, evidenceLink);
+      openEvidenceRoute(hash, evidenceLink, false);
       return;
     }
   }
