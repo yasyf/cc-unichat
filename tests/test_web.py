@@ -9605,7 +9605,7 @@ async def test_uncertain_answer_stays_uncertain_when_recovery_fetch_returns_open
     assert open_fetch["receiptLeft"] is True and open_fetch["unresolved"] is True
     assert "Connection dropped before confirmation" in open_fetch["uncertain"]
     assert "Connection dropped before confirmation" in open_fetch["receipt"]
-    assert "Connection dropped before confirmation" in open_fetch["footer"]
+    assert "Ship now? · Yes: Connection dropped before confirmation" in open_fetch["footer"]
     for text in (open_fetch["receipt"], open_fetch["footer"]):
         assert "Saved" not in text and "✓ Sent" not in text and ">Yes<" not in text and "data-undo=" not in text
     open_btns = re.findall(pattern, open_fetch["choices"])

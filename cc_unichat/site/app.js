@@ -3473,7 +3473,7 @@ function renderReceipt() {
   const undo = lastAnswer && (current?.saved || canUndo(decision)) ? `<button ${undoAttr(lastAnswer.id, decision, current)}>Undo <kbd>u</kbd></button>` : '';
   const html = !lastAnswer ? ''
     : current?.error ? `<span class="action-error">${esc(current.error)}</span>`
-      : current?.uncertain ? `<span class="muted">${esc(current.uncertain)}</span>`
+      : current?.uncertain ? `<span class="muted">${current.undo ? '' : `${what}: `}${esc(current.uncertain)}</span>`
         : current?.pending ? `<span class="muted">${current.undo ? 'Undoing…' : 'Sending…'}</span>`
           : lastAnswer.drive !== view.drive || (named != null && named !== lastAnswer.id) ? ''
             : `<span>${current?.saved ? '✓ Saved · ' : ''}${what}</span>${undo}`;
