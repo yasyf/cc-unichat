@@ -16296,6 +16296,147 @@ async def test_drive_shell_phone_packs_decision_card_below_nav(tmp_path: Path) -
 
 
 @pytest.mark.anyio
+async def test_drive_shell_phone_nav_scrolls_row_without_resetting_document_scroll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_310.0)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor archive"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d1, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Choose cold storage window?"}})
+    dec_first = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Retain weekly archive copy?"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep rolling backup tier?",
+                "blocks": [
+                    {"kind": "text", "text": "Compare backup tiers before picking."},
+                    {"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]},
+                ],
+            }
+        },
+    )
+    dec_selected = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_selected,
+        {
+            "page": f"page-{dec_selected}",
+            "title": "Keep rolling backup tier?",
+            "blocks": [
+                {"kind": "text", "text": f"Tier note {i}: " + ("rolling archive verification " * 14)}
+                for i in range(1, 16)
+            ],
+        },
+    )
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Rotate staging snapshot key?"}})
+
+    channel, orig_served = web.Web(daemon), web.served
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/answer-first":
+            daemon.submit("decision.answered", dec_first, {"answer": "Yes", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const decSelected = {json.dumps(dec_selected)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => {{
+          let ok = false;
+          try {{ ok = Boolean(pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const measure = () => {{
+        const row = document.querySelector('.ds-nav-list');
+        const chip = row.querySelector('.ds-nav-item.selected');
+        const rowRect = row.getBoundingClientRect();
+        const chipRect = chip.getBoundingClientRect();
+        return {{
+          scrollY: Math.round(window.scrollY),
+          rowScrollLeft: Math.round(row.scrollLeft),
+          rowOverflow: row.scrollWidth > row.clientWidth,
+          chipInRow: chipRect.left >= rowRect.left - 1 && chipRect.right <= rowRect.right + 1,
+        }};
+      }};
+
+      await window.__ccuReady();
+      await waitFor(
+        () => document.querySelector('.ds-detail-fold > summary')
+          && document.querySelector('.ds-nav-list .ds-nav-item.selected'),
+        'init',
+      );
+      await raf2();
+      const initial = measure();
+
+      document.querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => document.documentElement.scrollHeight > window.innerHeight + 650, 'details');
+      window.scrollTo(0, 600);
+      await raf2();
+      const before = measure();
+
+      document.querySelector(`[data-inspect-opt="${{decSelected}}"][data-opt-label="Daily"]`).click();
+      await waitFor(
+        () => document.querySelector('.ds-opt-row.focused .ds-opt-label')?.textContent?.trim() === 'Daily',
+        'tap',
+      );
+      await raf2();
+      const afterTap = measure();
+
+      await fetch('/test/answer-first');
+      await waitFor(() => document.querySelector('.ds-state')?.textContent?.includes('3 waiting on you'), 'stream');
+      await raf2();
+      const afterStream = measure();
+
+      document.documentElement.dataset.probe = JSON.stringify({{ initial, before, afterTap, afterStream }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_selected}?drive={d1}",
+            tmp_path / "phone-nav-scroll",
+            size=(390, 844),
+            wait=wait_js,
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    initial, before, after_tap, after_stream = got["initial"], got["before"], got["afterTap"], got["afterStream"]
+    assert initial["rowOverflow"] is True and initial["rowScrollLeft"] > 0 and initial["chipInRow"] is True
+    assert before["scrollY"] >= 550
+    for snap in (after_tap, after_stream):
+        assert snap["scrollY"] == before["scrollY"]
+        assert snap["rowOverflow"] is True and snap["chipInRow"] is True
+    assert after_stream["rowScrollLeft"] < after_tap["rowScrollLeft"]
+
+
+@pytest.mark.anyio
 async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
