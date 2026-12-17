@@ -79,6 +79,7 @@ const mapStates = new Map();
 const lastRunProgress = new Map();
 const lastTaskProgress = new Map();
 const drafts = new Map();
+const choiceNotices = new Map();
 const composers = new Set();
 const expandedWords = new Set();
 const expandedUpdates = new Set();
@@ -1747,10 +1748,24 @@ function reconcile(parent, template) {
 function patch(selector, html) {
   const host = typeof selector === 'string' ? $(selector) : selector;
   if (host._html === html && (!html || host.childNodes.length > 0)) return;
+  const active = document.activeElement;
+  const oldChoices = active instanceof Element && host.contains(active) ? active.closest('.choices[data-key]') : null;
+  const oldSection = oldChoices?.closest('.decision-actions[data-key]');
+  const oldSectionKey = oldSection?.getAttribute('data-key');
+  const oldChoicesKey = oldChoices?.getAttribute('data-key');
   const template = document.createElement('template');
   template.innerHTML = html;
   reconcile(host, template.content);
   host._html = html;
+  if (oldChoices && !oldChoices.isConnected && oldSectionKey) {
+    const nextSection = oldSection?.isConnected ? oldSection : host.querySelector(`.decision-actions[data-key="${CSS.escape(oldSectionKey)}"]`);
+    const nextChoices = nextSection?.querySelector('.choices[data-key]');
+    if (nextChoices && nextChoices.getAttribute('data-key') !== oldChoicesKey) {
+      const cardHeading = nextSection.closest('.focus-card')?.querySelector('.card-title:not([hidden])');
+      const target = (cardHeading && cardHeading.checkVisibility?.() !== false ? cardHeading : null) || $('#page-heading h1');
+      target?.focus();
+    }
+  }
 }
 
 function collectionName(id) {
@@ -1941,7 +1956,13 @@ function choices(item) {
     : closed && decision.closed
       ? `<p class="answered">${esc(decision.closed)}</p>`
       : '';
-  const raw = JSON.stringify([item.id, item.title ?? '', decision?.title ?? '', decision?.doc ?? null]);
+  const question = String(decision?.doc?.title ?? '').trim() || String(decision?.title ?? '').trim() || String(item.title ?? '').trim();
+  const choiceDefs = options.map((label) => {
+    const detail = block?.options?.find((o) => o.label === label);
+    const recommended = label === block?.recommended;
+    return [label, detail?.detail ?? '', detail?.cost ?? '', recommended, recommended ? (block?.reason ?? '') : ''];
+  });
+  const raw = JSON.stringify([item.id, question, choiceDefs]);
   let h1 = 2166136261, h2 = 2166136261;
   for (let i = 0; i < raw.length; i++) {
     const c = raw.charCodeAt(i);
@@ -1949,12 +1970,18 @@ function choices(item) {
     h2 = Math.imul(h2 ^ (c + i), 2246822519);
   }
   const choicesKey = `choices-list-${item.id}-${raw.length}-${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`;
+  const activeChoices = document.activeElement instanceof Element ? document.activeElement.closest('.choices[data-key]') : null;
+  const activeSection = activeChoices?.closest('.decision-actions[data-key]');
+  if (closed || pending) choiceNotices.delete(item.id);
+  else if (activeSection?.getAttribute('data-key') === `choices-${item.id}` && activeChoices.getAttribute('data-key') !== choicesKey) choiceNotices.set(item.id, choicesKey);
+  else if (choiceNotices.has(item.id) && choiceNotices.get(item.id) !== choicesKey) choiceNotices.delete(item.id);
+  const choiceNotice = choiceNotices.get(item.id) === choicesKey ? 'Question or choices updated — review before answering.' : '';
   return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices" data-key="${esc(choicesKey)}">${options.map((label, i) => {
-    const detail = block?.options.find((o) => o.label === label);
+    const detail = block?.options?.find((o) => o.label === label);
     const recommended = label === block?.recommended;
     const chosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);
     return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
-  }).join('')}</div>${actionReceipt(item.id)}${outcome}</section>`;
+  }).join('')}</div><div class="${choiceNotice ? 'item-receipt muted' : 'sr-only'}" data-key="choice-notice-${esc(item.id)}" role="status" aria-live="polite">${esc(choiceNotice)}</div>${actionReceipt(item.id)}${outcome}</section>`;
 }
 
 function composer(id, general = false) {
@@ -1995,7 +2022,7 @@ function focusCard(item, embedded = false) {
   }
   const doc = decision?.doc && full ? { ...decision.doc, blocks: decision.doc.blocks.filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${item.id}|`))) } : decision?.doc;
   const cardHeading = full ? (decision?.doc?.title || item.title) : '';
-  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}Decision</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${queueSlots().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title"${full ? ' hidden' : ''}>${link(itemHref(item.id), esc(item.title))}</${heading}><div class="card-reason"${decision && !decision.open && (full || !decision.answer) && !receipts.get(item.id)?.undone ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div>${choices(item)}<div class="card-story" data-key="story-${esc(item.id)}">${docPage(doc, `story-${item.id}`, { choices: false })}</div><div class="card-bottom">${full ? '' : link(itemHref(item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id, cardHeading) : ''}</article>`;
+  return `<article class="focus-card ${item.rank === 0 ? 'incident-card' : ''} ${embedded ? 'embedded-card' : ''}" data-key="card-${esc(item.id)}" aria-labelledby="title-${token(item.id)}"><div class="card-body"><div class="card-top"${full ? ' hidden' : ''}><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}Decision</span>${!embedded ? `<span class="card-position">${focusIndex + 1} <span>/ ${queueSlots().length}</span></span>` : ''}</div><${heading} id="title-${token(item.id)}" class="card-title" tabindex="-1"${full ? ' hidden' : ''}>${link(itemHref(item.id), esc(item.title))}</${heading}><div class="card-reason"${decision && !decision.open && (full || !decision.answer) && !receipts.get(item.id)?.undone ? ' hidden' : ''}><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div>${choices(item)}<div class="card-story" data-key="story-${esc(item.id)}">${docPage(doc, `story-${item.id}`, { choices: false })}</div><div class="card-bottom">${full ? '' : link(itemHref(item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div></div>${!embedded ? thread(item.id, cardHeading) : ''}</article>`;
 }
 
 function activeQueueAsks() {

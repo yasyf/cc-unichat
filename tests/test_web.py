@@ -19644,18 +19644,17 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
 
     now = [1_700_000_710.0]
 
-    def doc_with(title: str, note: str) -> dict[str, Any]:
-        return {
-            "title": title,
-            "blocks": [
-                {"kind": "text", "text": note},
-                {
-                    "kind": "options",
-                    "recommended": "Yes",
-                    "options": [{"label": "Yes"}, {"label": "No"}],
-                },
-            ],
+    def doc_with(title: str, note: str, *, fold: bool | None = None) -> dict[str, Any]:
+        text_block: dict[str, Any] = {"kind": "text", "text": note}
+        opt_block: dict[str, Any] = {
+            "kind": "options",
+            "recommended": "Yes",
+            "options": [{"label": "Yes"}, {"label": "No"}],
         }
+        if fold is not None:
+            text_block["fold"] = fold
+            opt_block["fold"] = fold
+        return {"title": title, "blocks": [text_block, opt_block]}
 
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
 
@@ -19745,8 +19744,8 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
             dec_id: str,
             first_q: str,
             next_q: str,
-            extra_q: str,
             note: str,
+            evidence_note: str,
         ) -> dict[str, Any]:
             tag = f"w{width}"
             metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
@@ -19773,6 +19772,7 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
                 f"""(() => {{
                   const btn = document.querySelector({json.dumps(yes_sel)});
                   window.__oldYes = btn;
+                  window.__titleEl = document.querySelector('[data-key="card-{dec_id}"] .card-title');
                   return document.activeElement === btn;
                 }})()""",
                 session,
@@ -19794,10 +19794,17 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
                 f"""(async () => {{
                   await {raf2};
                   const btn = document.querySelector({json.dumps(yes_sel)});
+                  const card = document.querySelector('[data-key="card-{dec_id}"]');
+                  const heading = card?.querySelector('.card-title');
+                  const noticeSel = '[data-key="choice-notice-{dec_id}"][role="status"]';
+                  const notice = card?.querySelector(noticeSel)?.textContent?.trim() ?? '';
                   return {{
                     stillOnYes: document.activeElement === btn,
                     oldConnected: Boolean(window.__oldYes?.isConnected),
                     activeTag: document.activeElement?.tagName ?? null,
+                    focusedHeading: document.activeElement === heading && heading === window.__titleEl,
+                    activeIsAnswer: Boolean(document.activeElement?.closest?.('.choices')),
+                    notice,
                   }};
                 }})()""",
                 session,
@@ -19811,8 +19818,7 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
                 "answer": daemon.state[dec_id].answer,
             }
 
-            await devtools.evaluate("document.querySelector('#main').focus()", session)
-            await tab_to(yes_sel, f"{tag}-unchanged")
+            await tab_to(yes_sel, f"{tag}-evidence")
             focused_positive = await devtools.evaluate(
                 f"""(() => {{
                   const btn = document.querySelector({json.dumps(yes_sel)});
@@ -19823,20 +19829,22 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
             )
 
             now[0] += 1.0
-            daemon.submit("decide", drive_id, {"doc": doc_with(extra_q, note)})
-            extra_id = f"dec-{daemon.state.seq}"
+            daemon.submit(
+                "decide",
+                drive_id,
+                {"replaces": dec_id, "doc": doc_with(next_q, evidence_note, fold=True)},
+            )
             channel.flush()
             await _cdp_poll(
                 devtools,
                 session,
                 (
-                    f"Boolean(document.querySelector('[data-key=\"rail-{extra_id}\"]')) "
-                    f"&& document.querySelector('[data-key=\"card-{dec_id}\"] .card-position')"
-                    "?.textContent?.replace(/\\s+/g, '') === '1/2'"
+                    f"Boolean(document.querySelector('[data-key=\"story-{dec_id}\"] cc-page')"
+                    f"?.doc?.blocks?.some((b) => b.text === {json.dumps(evidence_note)} && b.fold === true))"
                 ),
-                f"{tag}-unchanged-redraw",
+                f"{tag}-evidence-redraw",
             )
-            after_unchanged = await devtools.evaluate(
+            after_evidence = await devtools.evaluate(
                 f"""(async () => {{
                   await {raf2};
                   const btn = document.querySelector({json.dumps(yes_sel)});
@@ -19858,7 +19866,7 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
                 ),
                 f"{tag}-saved",
             )
-            after_unchanged_enter = {
+            after_evidence_enter = {
                 "writes": len(writes) - base_writes,
                 "open": daemon.state[dec_id].open,
                 "answer": pages.answer_label(daemon.state[dec_id]) if daemon.state[dec_id].answer else None,
@@ -19868,8 +19876,8 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
                 "afterReplace": after_replace,
                 "afterChangedEnter": after_changed_enter,
                 "focusedPositive": focused_positive,
-                "afterUnchanged": after_unchanged,
-                "afterUnchangedEnter": after_unchanged_enter,
+                "afterEvidence": after_evidence,
+                "afterEvidenceEnter": after_evidence_enter,
             }
 
         w390 = await check_width(
@@ -19880,8 +19888,8 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
             dec390,
             "Water north meadow at dawn?",
             "Drain north meadow cistern now?",
-            "Check south meadow gate?",
             "Confirm the morning valve schedule.",
+            "Updated dawn moisture reading for the north valve.",
         )
         w1280 = await check_width(
             1280,
@@ -19891,8 +19899,8 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
             dec1280,
             "Prune east orchard row today?",
             "Clear east orchard brush today?",
-            "Check west orchard fence?",
             "Confirm the morning pruning plan.",
+            "Updated morning pruning note for the east row.",
         )
         return json.dumps({"w390": w390, "w1280": w1280}), b""
 
@@ -19917,11 +19925,18 @@ async def test_classic_queue_drops_choice_focus_on_question_change_and_keeps_unc
     for tag in ("w390", "w1280"):
         res = got[tag]
         assert res["focusedBefore"] is True, (tag, res)
-        assert res["afterReplace"] == {"stillOnYes": False, "oldConnected": False, "activeTag": "BODY"}, (tag, res)
+        assert res["afterReplace"] == {
+            "stillOnYes": False,
+            "oldConnected": False,
+            "activeTag": "H2",
+            "focusedHeading": True,
+            "activeIsAnswer": False,
+            "notice": "Question or choices updated — review before answering.",
+        }, (tag, res)
         assert res["afterChangedEnter"] == {"writes": 0, "open": True, "answer": None}, (tag, res)
         assert res["focusedPositive"] is True, (tag, res)
-        assert res["afterUnchanged"] == {"stillOnYes": True, "sameNode": True}, (tag, res)
-        assert res["afterUnchangedEnter"] == {"writes": 1, "open": False, "answer": "Yes"}, (tag, res)
+        assert res["afterEvidence"] == {"stillOnYes": True, "sameNode": True}, (tag, res)
+        assert res["afterEvidenceEnter"] == {"writes": 1, "open": False, "answer": "Yes"}, (tag, res)
     assert [(w["action"], w["value"]) for w in writes] == [
         (f"answer:{dec390}", "Yes"),
         (f"answer:{dec1280}", "Yes"),
