@@ -7,9 +7,13 @@ import os
 import shlex
 import shutil
 import tempfile
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext, suppress
+from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
 # cc_unichat resolves its state dir (and the daemon socket) and reads its config layers at import, so point both at
 # scratch first: this machine's ~/.config/unichat/ never reaches a test. Scratch and tmp_path live under /tmp: macOS's
@@ -105,3 +109,46 @@ def quiet_meta(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+@pytest.fixture
+def cli_daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any]:
+    from cc_unichat import cli, web
+
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", {})
+    monkeypatch.setattr(cli.changes, "REPOS", {})
+    monkeypatch.setattr(cli.cci, "drives", set)
+    monkeypatch.setattr(cli.intake, "SOCKET", tmp_path / "slack.sock")
+    monkeypatch.setattr(cli.intake, "subscriber", lambda *_: lambda *_: asyncio.sleep(0))
+    monkeypatch.setattr(web.Web, "listen", lambda *_, **__: asyncio.sleep(0, result=[]))
+
+    @asynccontextmanager
+    async def served() -> AsyncIterator[cli.Daemon]:
+        up: asyncio.Future[cli.Daemon] = asyncio.get_running_loop().create_future()
+
+        async def on_webhook(d: cli.Daemon, *_: Any) -> AbstractAsyncContextManager[None]:
+            return nullcontext(up.set_result(d))
+
+        monkeypatch.setattr(cli.webhook, "listen", on_webhook)
+        task = asyncio.create_task(cli.serve())
+        try:
+            yield await asyncio.wait_for(up, 5.0)
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            if up.done() and not up.cancelled() and (d := up.result()):
+                for t in (pending := list(d.running)):
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                d.timer and d.timer.cancel()
+                d.log.db.close()
+
+    async def ccu(*args: str) -> bytes:
+        res = await asyncio.to_thread(CliRunner().invoke, cli.main, list(args))
+        assert res.exit_code == 0, res.output
+        return res.stdout_bytes
+
+    return served, ccu

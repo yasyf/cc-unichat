@@ -3572,3 +3572,53 @@ async def test_context_write_confirms_pr_state_after_merge_error(
         assert data["pr"] == url
     else:
         assert err in data["error"]
+
+
+class DuplicatePut(AssertionError): ...
+
+
+@pytest.mark.anyio
+@pytest.mark.xfail(strict=True, raises=DuplicatePut, reason="defects-16: retry after cut reply duplicates put and PR")
+async def test_context_put_cut_reply_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_daemon: Any) -> None:
+    served, ccu = cli_daemon
+    origin, clone = init_docs_repo(tmp_path)
+    for args in ("add .", "commit -qm init", "push -qu origin HEAD", "remote set-head origin -a"):
+        git(clone, *args.split())
+    prs, fake_gh = merge_gh(origin, git(origin, "symbolic-ref", "HEAD"), 10)
+    (tmp_path / "config.toml").write_text(f'owner = "U1"\n[repos]\n"o/docs" = {json.dumps(str(clone))}\n')
+    ops = {"channel.create": lambda *_: asyncio.sleep(0), "context.read": context.read, "context.write": context.write}
+    monkeypatch.setattr(context, "HOME", tmp_path)
+    monkeypatch.setattr(context, "gh", fake_gh)
+    monkeypatch.setattr(cli, "EXECUTORS", ops)
+    cut: list[dict[str, Any]] = []
+
+    def cut_write(self: asyncio.StreamWriter, data: bytes) -> None:
+        cut.append(json.loads(data))
+        self.close()
+        raise ConnectionResetError("reply cut")
+
+    (rec := tmp_path / "note.md").write_text("---\nkind: chunk\nstatus: open\n---\n# Cut reply probe\n")
+    put_cmd = ("context", "put", str(rec), "--lane", "lane-store")
+    async with served() as daemon:
+        await ccu("lane", "lane-store", "--context", "o/docs:context/store-v2")
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+        assert json.loads(await ccu("show", "lane-store", "--json"))["indexed"]
+        a, b = json.loads(await ccu(*put_cmd)), json.loads(await ccu(*put_cmd))
+        assert a["id"] != b["id"] and a["pr"] != b["pr"] and list(prs) == [11, 12]
+        with monkeypatch.context() as mp:
+            mp.setattr(asyncio.StreamWriter, "write", cut_write)
+            dropped = await asyncio.to_thread(CliRunner().invoke, cli.main, list(put_cmd))
+        assert dropped.exit_code == 1 and "Error: daemon dropped the request" in dropped.output and len(cut) == 1
+
+    async with served():
+        puts = [json.loads(ln)["seq"] for ln in (await ccu("log", "--kind", "context.put")).splitlines()][2:]
+        assert puts == [(one := cut[0])["seq"]] and one["pr"] == "https://github.com/o/docs/pull/13"
+        assert list(prs) == [11, 12, 13] and json.loads(await ccu("show", one["id"], "--json"))["pr"] == 13
+        reply = json.loads(await ccu(*put_cmd))
+        seqs = [json.loads(ln)["seq"] for ln in (await ccu("log", "--kind", "context.put")).splitlines()][2:]
+        recs = [k for k, v in json.loads(await ccu("show", "lane-store", "--list")).items() if v.startswith("Record ")]
+        want, got = ([one["seq"]], {a["id"], b["id"], one["id"]}, [13], one), (seqs, set(recs), list(prs)[2:], reply)
+        if len(seqs) > 1 or len(recs) > 3 or len(prs) > 3:
+            raise DuplicatePut(f"defects-16: expected {want}, got {got}")
+        assert got == want
