@@ -227,6 +227,8 @@ def record(before: State, state: State, event: Event, effects: list[Effect]) -> 
         if not (paid and (late or event.kind == "run.ended")):
             partial = has_usage(dollars, tokens) and (event.kind == "run.alive" or not cur.open)
             kind, sid = "partial" if partial else was.usage, cur.session or d.get("session") or was.session
+            if (dollars, tokens, kind, sid) == (cur.dollars, cur.tokens, cur.usage, cur.session):
+                return state, effects
             return state.put(replace(cur, dollars=dollars, tokens=tokens, usage=kind, session=sid)), effects
         is_scoped, sid = bool(d.get("scoped")), session_of(was, d)
         peers = [r for r in before.of(Run) if sid is not None and r.id != was.id and session_of(r) == sid]
@@ -391,6 +393,7 @@ def unlaunched(state: State, event: Event) -> Result:
 
 HANDLERS["run.usage"] = lambda s, _: (s, [])
 AFTER.extend([record, gate])
+reduce.ALIVE.append(record)
 WAKE[Budget] = lambda s, e, p: (s.put(replace(p, wait=Wait(deadline=bounds(e.at, p.zone)[1]))), [])
 
 

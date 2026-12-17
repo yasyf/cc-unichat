@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left, insort
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -236,20 +237,107 @@ class Effect:
     data: Mapping[str, Any]
 
 
+PATCH_LIMIT = 64
+
+
+class _Overlay(Mapping[str, Subject]):
+    __slots__ = ("_base", "_patch", "_added")
+
+    def __init__(self, base: Mapping[str, Subject], patch: dict[str, Subject], added: int) -> None:
+        self._base, self._patch, self._added = base, patch, added
+
+    def __getitem__(self, key: str) -> Subject:
+        return self._patch[key] if key in self._patch else self._base[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._patch[key] if key in self._patch else self._base.get(key, default)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._patch or key in self._base
+
+    def __len__(self) -> int:
+        return len(self._base) + self._added
+
+    def __iter__(self) -> Iterator[str]:
+        yield from self._base
+        for k in self._patch:
+            if k not in self._base:
+                yield k
+
+    def __or__(self, other: Mapping[Any, Any]) -> dict[Any, Any]:
+        return {**self._base, **self._patch, **other}
+
+
+def diff_subjects(before: Mapping[str, Subject], after: Mapping[str, Subject]) -> tuple[list[Subject], bool]:
+    if before is after:
+        return [], False
+    if isinstance(after, _Overlay):
+        same = isinstance(before, _Overlay) and after._base is before._base
+        if after._base is before or (same and before._patch.keys() <= after._patch.keys()):
+            return [s for k, s in after._patch.items() if s is not before.get(k)], False
+    bget = before.get
+    moved = [s for k, s in after.items() if s is not bget(k)]
+    return moved, bool(len(before) - len(after) + sum(s.id not in before for s in moved))
+
+
+def _due(subject: Subject | None) -> float | None:
+    return subject.wait.deadline if subject is not None and subject.wait is not None else None
+
+
 @dataclass(frozen=True)
 class State:
     subjects: Mapping[str, Subject] = MappingProxyType({})
     seq: int = 0
     defects: Mapping[str, int] = MappingProxyType({})
+    deadlines: tuple[tuple[float, str], ...] | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.deadlines is None and not self.subjects:
+            object.__setattr__(self, "deadlines", ())
 
     def __getitem__(self, id: str) -> Any:
         return self.subjects[id]
 
     def put(self, *subjects: Subject) -> State:
-        return replace(self, subjects=MappingProxyType({**self.subjects, **{s.id: s for s in subjects}}))
+        if not subjects:
+            return self
+        updates = {s.id: s for s in subjects}
+        dls = self.deadlines
+        if dls is not None:
+            get = self.subjects.get
+            moves = [(k, old, new) for k, s in updates.items() if (old := _due(get(k))) != (new := _due(s))]
+            if moves:
+                lst = list(dls)
+                for k, old, new in moves:
+                    if old is not None:
+                        del lst[bisect_left(lst, (old, k))]
+                    if new is not None:
+                        insort(lst, (new, k))
+                dls = tuple(lst)
+        if isinstance(cur := self.subjects, _Overlay):
+            patch = {**cur._patch, **updates}
+            added = cur._added + sum(1 for k in updates if k not in cur._patch and k not in cur._base)
+            nxt: Mapping[str, Subject] = (
+                MappingProxyType({**cur._base, **patch})
+                if added > cur._added and len(patch) >= PATCH_LIMIT
+                else _Overlay(cur._base, patch, added)
+            )
+        elif not cur:
+            nxt = MappingProxyType(updates)
+        else:
+            nxt = _Overlay(cur, updates, sum(1 for k in updates if k not in cur))
+        return replace(self, subjects=nxt, deadlines=dls)
 
     def drop(self, *ids: str) -> State:
-        return replace(self, subjects=MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids}))
+        gone = {i for i in ids if i in self.subjects}
+        if not gone:
+            return self
+        dls = self.deadlines
+        if dls is not None:
+            rem = {(d, i) for i in gone if (d := _due(self.subjects[i])) is not None}
+            dls = tuple(x for x in dls if x not in rem) if rem else dls
+        kept = MappingProxyType({k: v for k, v in self.subjects.items() if k not in gone})
+        return replace(self, subjects=kept, deadlines=dls)
 
     def of[S: Subject](self, cls: type[S]) -> Iterator[S]:
         return (s for s in self.subjects.values() if isinstance(s, cls))

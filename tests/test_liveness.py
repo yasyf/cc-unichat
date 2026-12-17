@@ -1113,3 +1113,199 @@ def test_property_live_runs_never_stalls(seed: int) -> None:
         state, _ = reduce(state, Event(step, float(step), kind, subject, data))
         assert dangling(state) == [], (seed, step, kind)
         assert stalled(state) == [], (seed, step, kind)
+
+
+async def test_daemon_submit_unchanged_heartbeat_is_flat_and_switches_multi_run_progress(tmp_path: Path) -> None:
+    from collections.abc import Iterator, Mapping
+    from dataclasses import replace
+
+    from cc_unichat import clock, web as web_mod
+    from cc_unichat.model import Post, Subject, _Overlay
+
+    class Counted(Mapping[str, Subject]):
+        def __init__(self, inner: Mapping[str, Subject]) -> None:
+            self.inner = inner
+            self.iters = 0
+            self.reads = 0
+
+        def __getitem__(self, key: str) -> Subject:
+            self.reads += 1
+            return self.inner[key]
+
+        def get(self, key: str, default: Any = None) -> Any:
+            self.reads += 1
+            return self.inner.get(key, default)
+
+        def __contains__(self, key: object) -> bool:
+            self.reads += 1
+            return key in self.inner
+
+        def __iter__(self) -> Iterator[str]:
+            self.iters += 1
+            for k in self.inner:
+                self.reads += 1
+                yield k
+
+        def __len__(self) -> int:
+            return len(self.inner)
+
+    async def measure(history: int) -> tuple[int, int, int]:
+        db = tmp_path / f"hb-{history}.db"
+        log, state = Log(db), State()
+        link = "https://acme.slack.com/archives/C1/p1800000000000100"
+        cfg = {"ceilings": {0: 100.0, 1: 100.0, 2: 0.4}, "meta": 0.15, "zone": "America/New_York", "caps": 2}
+        for at, kind, subject, data in (
+            (1.0, "budget.configured", BUDGET, cfg),
+            (2.0, "owner.said", link, {"text": "keep running", "channel": "C1"}),
+            (3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+            (4.0, "run.ended", "run-3", {"outcome": "ok"}),
+            (5.0, "task", "ask-2", {"brief": "work 1"}),
+            (6.0, "run.started", "run-5", {"host": "local", "stream": "/s/5.jsonl", "pid": 11}),
+            (7.0, "run.alive", "run-5", {"progress": "working", "dollars": 0.5, "tokens": {"opus/input": 100}}),
+            (8.0, "task", "ask-2", {"brief": "held work"}),
+        ):
+            state, _ = log.append(state, at, kind, subject, data)
+        for i, p in enumerate(list(state.live(Post))):
+            ref = f"https://acme.slack.com/archives/C1/p18000000000001{i:02d}"
+            state, _ = log.append(state, 9.0, "post.published", p.id, {"ref": ref})
+        assert any(r.held is not None for r in state.live(Run))
+        lapsed_at = state["run-5"].wait.deadline
+        while due := [(d, sid) for d, sid in clock.deadlines(state) if d < lapsed_at]:
+            d, sid = due[0]
+            state, _ = log.append(state, d, "deadline.fired", sid, {"deadline": d})
+        state, _ = log.append(state, lapsed_at, "deadline.fired", "run-5", {"deadline": lapsed_at})
+        assert state["run-5"].lapses == 1
+        old = [
+            s
+            for i in range(history)
+            for s in (
+                Task(id=f"task-old-{i}", wait=None, ask="ask-2", lane="lane-a", brief="old", outcome="ok"),
+                Run(
+                    id=f"run-old-{i}",
+                    wait=None,
+                    role="builder",
+                    about=f"task-old-{i}",
+                    lane="lane-a",
+                    outcome="ok",
+                    finished=1.0,
+                ),
+            )
+        ]
+        state = state.put(*old)
+        log.db.execute("begin immediate")
+        with log.db:
+            log.persist(State(), state, {}, full=True)
+        log.db.close()
+
+        follows: list[int] = []
+
+        async def follow_stub(id: str, effect: Effect, s: State) -> Outcome | None:
+            follows.append(effect.data["offset"])
+            return None
+
+        now = lapsed_at + 10.0
+        daemon = Daemon(Log(db), {"run.follow": follow_stub}, now=lambda: now)
+        web = web_mod.Web(daemon)
+        ev = asyncio.Event()
+        shown = web_mod.fingerprints(view := web_mod.project(daemon.state, now, ""))
+        web.streams[ev], web.digests[ev], web.drives[ev] = {}, [shown, shown], view["drive"]
+        counted = Counted(daemon.state.subjects)
+        daemon.state = replace(daemon.state, subjects=counted)
+
+        hb = {"offset": 42, "progress": "working", "dollars": 0.5, "tokens": {"opus/input": 100}, "pid": 99}
+        daemon.submit("run.alive", "run-5", hb)
+        now += 10.0
+        daemon.submit("run.alive", "run-5", hb | {"offset": 84})
+        await asyncio.gather(*list(daemon.running))
+
+        cur = daemon.state.subjects
+        copied = len(cur._patch) if isinstance(cur, _Overlay) else len(cur)
+        got = daemon.state["run-5"]
+        assert web.timer is None and follows == [42, 84]
+        assert (got.wait.deadline, got.lapses, got.pid) == (now + RUN_LEASE, 0, 99)
+        assert (got.progress, got.dollars, got.tokens) == ("working", 0.5, {"opus/input": 100})
+        if daemon.timer:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+        reloaded_log = Log(db)
+        try:
+            reloaded = reloaded_log.replay()
+            assert (reloaded["run-5"].wait.deadline, reloaded["run-5"].lapses, reloaded["run-5"].pid) == (
+                now + RUN_LEASE,
+                0,
+                99,
+            )
+        finally:
+            reloaded_log.db.close()
+        return counted.iters, counted.reads, copied
+
+    small = await measure(1)
+    large = await measure(400)
+    assert small[0] == 0 and small[2] == 1 and large == small
+
+    # Two live runs on the same ask: an unchanged heartbeat that becomes newest switches Slack & dashboard progress.
+    statuses: list[str] = []
+
+    async def noop(id: str, effect: Effect, s: State) -> Outcome | None:
+        if effect.kind == "status":
+            statuses.append(effect.data["text"])
+        return None
+
+    now = 1.0
+    execs = dict.fromkeys(("judge", "run.start", "run.follow", "react", "status", "title"), noop)
+    daemon = Daemon(Log(tmp_path / "two.db"), execs, now=lambda: now)
+    web = web_mod.Web(daemon)
+    link = "https://acme.slack.com/archives/C1/p1800000000000200"
+    cfg = {"ceilings": {0: 100.0, 1: 100.0, 2: 100.0}, "meta": 0.15, "zone": "America/New_York", "caps": 4}
+    for at, kind, subject, data in (
+        (1.0, "budget.configured", BUDGET, cfg),
+        (2.0, "owner.said", link, {"text": "two runs", "channel": "C1"}),
+        (3.0, "judge.answered", "ask-2", {"question": "route", "lane": "lane-a", "channel": "C1"}),
+        (4.0, "run.ended", "run-3", {"outcome": "ok"}),
+        (5.0, "task", "ask-2", {"brief": "edit work"}),
+        (6.0, "run.started", "run-5", {"host": "local", "stream": "/s/5.jsonl", "pid": 11}),
+        (7.0, "task", "ask-2", {"brief": "test work"}),
+        (8.0, "run.started", "run-7", {"host": "local", "stream": "/s/7.jsonl", "pid": 12}),
+    ):
+        now = at
+        daemon.submit(kind, subject, data)
+    await asyncio.gather(*list(daemon.running))
+
+    ev = asyncio.Event()
+    shown = web_mod.fingerprints(view := web_mod.project(daemon.state, now, ""))
+    web.streams[ev], web.digests[ev], web.drives[ev] = {}, [shown, shown], view["drive"]
+
+    now = 10.0
+    daemon.submit("run.alive", "run-5", {"progress": "Editing"})
+    web.flush()
+    web.digests[ev][0] = web.digests[ev][1]
+    assert daemon.state["ask-2"].doing == "Editing"
+
+    now = 20.0
+    daemon.submit("run.alive", "run-7", {"progress": "Testing"})
+    web.flush()
+    web.digests[ev][0] = web.digests[ev][1]
+    await asyncio.gather(*list(daemon.running))
+    assert daemon.state["ask-2"].doing == "Testing"
+    assert web.streams[ev]["view"]["asks"]["ask-2"]["progress"] == "Testing"
+
+    statuses.clear()
+    web.streams[ev].clear()
+    now = 30.0
+    daemon.submit("run.alive", "run-5", {"progress": "Editing"})
+    await asyncio.gather(*list(daemon.running))
+    assert statuses == ["Editing"] and daemon.state["ask-2"].doing == "Editing"
+    assert web.timer is not None
+    web.flush()
+    web.digests[ev][0] = web.digests[ev][1]
+    assert web.streams[ev]["view"]["asks"]["ask-2"]["progress"] == "Editing"
+
+    statuses.clear()
+    now = 40.0
+    daemon.submit("run.alive", "run-5", {"progress": "Editing"})
+    await asyncio.gather(*list(daemon.running))
+    assert statuses == [] and web.timer is None
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()

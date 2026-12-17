@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -26,6 +26,7 @@ Result = tuple[State, list[Effect]]
 HANDLERS: dict[str, Callable[[State, Event], Result]] = {}
 BEFORE: list[Callable[[State, Event, str], State]] = []
 AFTER: list[Callable[[State, State, Event, list[Effect]], Result]] = []
+ALIVE: list[Callable[[State, State, Event, list[Effect]], Result]] = []
 WAKE: dict[type, Callable[[State, Event, Any], Result]] = {}
 RULES: dict[str, Callable[[Mapping[str, Subject], str, Mapping[str, Any]], str | None]] = {}
 
@@ -47,6 +48,59 @@ def applied(state: State, event: Event) -> Result:
     return HANDLERS[event.kind](state, event)
 
 
+def run_asks(state: State, run: Run) -> set[str]:
+    get = state.subjects.get
+    seeds = (
+        run.asks
+        if run.role == "owner"
+        else (t.ask,)
+        if isinstance(t := get(run.about), Task) and t.open
+        else (run.about,)
+    )
+    out: set[str] = set()
+    for aid in seeds:
+        while aid and aid not in out and isinstance(a := get(aid), Ask) and a.open:
+            out.add(aid)
+            aid = a.parent or ""
+    return out
+
+
+def progress_shifted(before: State, after: State, was: Run, now: Run) -> bool:
+    if not now.progress or not (asks := run_asks(after, now)):
+        return False
+    old_d, new_d = was.wait.deadline or was.started or 0.0, now.wait.deadline or now.started or 0.0
+    if old_d == new_d:
+        return False
+    if before.deadlines is None:
+        return True
+    old_k, new_k = (old_d, seq(was.id), was.progress), (new_d, seq(now.id), now.progress)
+    other: dict[str, tuple[float, int, str]] = {}
+    for _, rid in before.deadlines:
+        r = before.subjects.get(rid)
+        if rid != now.id and isinstance(r, Run) and r.open and r.held is None and r.progress:
+            k = (r.wait.deadline or r.started or 0.0, seq(r.id), r.progress)
+            for aid in asks & run_asks(before, r):
+                if aid not in other or k > other[aid]:
+                    other[aid] = k
+    return any(max(old_k, om)[2] != max(new_k, om)[2] for om in other.values())
+
+
+def quiet_alive(before: State, after: State, event: Event, effects: Sequence[Effect] = ()) -> bool:
+    if event.kind != "run.alive" or "frame" in event.data or event.data.get("ledger"):
+        return False
+    if before.defects is not after.defects or any(e.kind != "run.follow" for e in effects):
+        return False
+    if (b := after.subjects.get("budget")) and b.wait and b.wait.deadline is not None and event.at >= b.wait.deadline:
+        return False
+    was, now = before.subjects.get(event.subject), after.subjects.get(event.subject)
+    if not (isinstance(was, Run) and isinstance(now, Run) and was.open and now.open):
+        return was is now and before.subjects is after.subjects
+    plain = was.held is None and now.held is None and not (was.wait.until or was.wait.owner)
+    same = (now.warned, now.progress, now.dollars) == (was.warned, was.progress, was.dollars)
+    quiet = plain and same and now.wait.deadline is not None and not (now.wait.until or now.wait.owner)
+    return quiet and not progress_shifted(before, after, was, now)
+
+
 def reduce(state: State, event: Event) -> Result:
     current = state
     if (id := post_id(event)) and id not in current.subjects:
@@ -60,7 +114,15 @@ def reduce(state: State, event: Event) -> Result:
     except Exception as error:
         missed = event.kind == "decision.undone" and isinstance(error, PermissionError)
         new, effects = (state if missed else state.defect(f"{event.kind}:{type(error).__name__}")), []
-    for after in AFTER:
+    rest = AFTER
+    if quiet_alive(state, new, event, effects):
+        mid, n_eff = new, len(effects)
+        for after in ALIVE:
+            new, effects = after(state, new, event, effects)
+        if (new is mid and len(effects) == n_eff) or quiet_alive(state, new, event, effects):
+            return replace(new, seq=event.seq), effects
+        rest = [after for after in AFTER if after not in ALIVE]
+    for after in rest:
         new, effects = after(state, new, event, effects)
     new = sync_lanes(state, new)
     return replace(new, seq=event.seq), effects
