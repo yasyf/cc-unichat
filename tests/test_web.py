@@ -10874,6 +10874,151 @@ async def test_drive_shell_blocks_duplicate_pending_ask_and_undo(
 
 
 @pytest.mark.anyio
+async def test_drive_shell_reconciles_stale_terminal_receipt_across_tabs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]},
+                ],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_stream = web.served, channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    tab_url = f"/?shell=drive#/queue/{dec1}?drive={d1}"
+    probe_html = (
+        f'<!doctype html><html><body style="margin:0;display:flex">'
+        f'<iframe id="tab-a" style="width:640px;height:720px;border:0"></iframe>'
+        f'<iframe id="tab-b" style="width:640px;height:720px;border:0"></iframe>'
+        f"</body></html>"
+    ).encode()
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/streams":
+            return 200, picture.response(200, str(len(streams)).encode(), "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dec1 = {json.dumps(dec1)}, tabUrl = {json.dumps(tab_url)};
+      localStorage.clear();
+      const frameA = document.getElementById('tab-a');
+      const frameB = document.getElementById('tab-b');
+      frameA.src = tabUrl;
+      frameB.src = tabUrl;
+      const docA = () => frameA.contentDocument;
+      const docB = () => frameB.contentDocument;
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 10000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const snap = (d) => ({{
+        receipt: d().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+        hasPick: Boolean(d().querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)),
+        recorded: [...d().querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+        state: d().querySelector('.ds-state')?.textContent?.trim() ?? '',
+      }});
+
+      await waitFor(async () => (
+        Boolean(docA()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+        && Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+        && (await (await fetch('/test/streams')).text()) === '2'
+      ), 'init');
+
+      docA().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(() => (docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Saved') && Boolean(docB()?.querySelector(`[data-undo="${{dec1}}"]`)), 'a-saved-x');
+
+      docB().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)) && (docA()?.querySelector('.ds-state')?.textContent ?? '').includes('1 waiting on you'), 'b-undid-x');
+      await raf2();
+      const afterUndo = snap(docA);
+
+      let afterAPick = null;
+      if (afterUndo.hasPick) {{
+        docA().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+        await waitFor(() => (docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Saved') && Boolean(docB()?.querySelector(`[data-undo="${{dec1}}"]`)), 'a-repicked-x');
+        await raf2();
+        afterAPick = snap(docA);
+
+        docB().querySelector(`[data-undo="${{dec1}}"]`).click();
+        await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)) && (docA()?.querySelector('.ds-state')?.textContent ?? '').includes('1 waiting on you'), 'b-undid-x-2');
+      }}
+
+      docB().querySelector(`[data-inspect-opt="${{dec1}}"][data-opt-label="Allow overlap"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]`)), 'b-focus-y');
+      docB().querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]`).click();
+      await waitFor(() => (docB()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Saved') && (docA()?.querySelector('.ds-state')?.textContent ?? '').includes('Nothing waits on you'), 'b-saved-y');
+      await raf2();
+      const afterAnswerY = snap(docA);
+
+      document.documentElement.dataset.probe = JSON.stringify({{ afterUndo, afterAPick, afterAnswerY }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "receipt-tabs", size=(1280, 720), wait=wait_js)
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["afterUndo"]["hasPick"] is True
+    assert "Saved" not in got["afterUndo"]["receipt"] and "Keep single" not in got["afterUndo"]["receipt"]
+    assert got["afterUndo"]["recorded"] == []
+    assert got["afterAPick"] is not None and "✓ Saved" in got["afterAPick"]["receipt"]
+    assert "Recorded" in got["afterAnswerY"]["receipt"] and "Allow overlap" in got["afterAnswerY"]["receipt"]
+    assert "Saved" not in got["afterAnswerY"]["receipt"] and "Keep single" not in got["afterAnswerY"]["receipt"]
+    assert got["afterAnswerY"]["recorded"] == ["Allow overlap"]
+    assert daemon.state[dec1].answer == "Allow overlap"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("n", [1, 1000])
 async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction(n: int, tmp_path: Path) -> None:
     retry_brief, secret, tok = "Rebuild parser index", "ghp_1234567890abcdef", {"opus/input": 100}
