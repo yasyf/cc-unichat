@@ -15708,6 +15708,7 @@ def test_drive_shell_labels_remembered_inactive_waiting_counts_as_last_seen() ->
                     "waitingCountLabel",
                     "driveLabel",
                     "visibleDrives",
+                    "syncHeaderOffset",
                     "renderHeader",
                     "renderEmptyDriveMain",
                 )

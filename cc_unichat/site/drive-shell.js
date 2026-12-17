@@ -2136,8 +2136,13 @@ window.addEventListener('hashchange', () => {
   render();
 });
 
+window.addEventListener('pagehide', () => {
+  stream?.close();
+  stream = null;
+});
+
 window.addEventListener('pageshow', (event) => {
-  if (!event.persisted || !reloading) return;
+  if (!event.persisted || (!reloading && stream)) return;
   reloading = false;
   syncRoute();
   connectStream(streamDrive ?? undefined, routeAbout(), false);
