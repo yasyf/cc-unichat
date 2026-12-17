@@ -473,8 +473,9 @@ async def test_budget_released_remote_run_gets_ccu_url_at_startup(
     def fake_detach(
         argv: list[str], stream: Path, body: bytes, gate: Path, env: Any, trees: Any, record: Any = None
     ) -> int:
-        seen.append(argv)
-        launched.set()
+        if "CCU_RUN=run-5" in argv:
+            seen.append(argv)
+            launched.set()
         return 12345
 
     async def subscribed(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
