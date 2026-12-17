@@ -224,6 +224,8 @@ let switcherFilter = '';
 let reloadPending = false;
 let reloading = false;
 let undoTimer = null;
+let pendingFocus = null;
+let focusRaf = 0;
 let ccPageModulePromise = null;
 let kindsModulePromise = null;
 let visualsModulePromise = null;
@@ -614,9 +616,11 @@ function renderNav(ctx) {
 
   const openCount = (view.queue ?? []).length;
   nav.innerHTML = `${list.length ? `<div class="ds-nav-head"><span class="eyebrow">Waiting on you</span><span class="ds-nav-count">${openCount}</span></div><ol class="ds-nav-list">${rowsHtml}</ol>` : ''}${answeredHtml}`;
-  const selectedChip = $('.ds-nav-item.selected', nav);
-  if (selectedChip && window.innerWidth <= 720) {
-    selectedChip.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  const navList = $('.ds-nav-list', nav);
+  const selectedChip = navList && $('.ds-nav-item.selected', navList);
+  if (selectedChip && window.innerWidth <= 720 && navList.scrollWidth > navList.clientWidth) {
+    const left = selectedChip.offsetLeft - navList.offsetLeft;
+    navList.scrollLeft = Math.max(0, Math.min(left, left + selectedChip.offsetWidth - navList.clientWidth));
   }
 }
 
@@ -998,6 +1002,42 @@ function renderKeysDialog() {
   host.innerHTML = `<dl class="shortcut-list">${rows.map(([k, d]) => `<div><dt><kbd>${esc(k)}</kbd></dt><dd>${esc(d)}</dd></div>`).join('')}</dl>`;
 }
 
+function visibleFocusable(host, selectors) {
+  for (const sel of selectors) {
+    for (const el of host.querySelectorAll(sel)) {
+      if (!el.disabled && el.getClientRects().length > 0) return el;
+    }
+  }
+  return null;
+}
+
+function restoreActionFocus(main, ctx) {
+  if (!pendingFocus) return;
+  const decId = ctx?.item?.id;
+  if (!decId || decId !== pendingFocus.decId) {
+    if (decId) pendingFocus = null;
+    return;
+  }
+  const rec = receipts.get(decId);
+  if (rec && UNRESOLVED_PHASES.has(rec.phase)) return;
+  cancelAnimationFrame(focusRaf);
+  focusRaf = requestAnimationFrame(() => {
+    focusRaf = 0;
+    if (switching || !pendingFocus || pendingFocus.decId !== decId) return;
+    const cur = receipts.get(decId);
+    if (cur && UNRESOLVED_PHASES.has(cur.phase)) return;
+    const target = pendingFocus;
+    pendingFocus = null;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement && !main.contains(active)) return;
+    const id = CSS.escape(decId);
+    const selectors = (target.kind === 'undo' ? cur?.phase !== 'error' : cur?.phase === 'error')
+      ? [...(target.value ? [`[data-answer="${id}"][data-value="${CSS.escape(target.value)}"]`] : []), `[data-answer="${id}"]`]
+      : [`[data-undo="${id}"]`, 'a.ds-pick-btn', `[data-toggle-ask="${id}"]`];
+    visibleFocusable(main, selectors)?.focus();
+  });
+}
+
 function render() {
   if (isUnsupportedRoute(route)) {
     openClassicRoute(location.hash, true);
@@ -1034,6 +1074,8 @@ function render() {
       inp.focus();
       if (selStart != null) inp.setSelectionRange(selStart, selStart);
     }
+  } else {
+    restoreActionFocus(main, ctx);
   }
   const optList = $('.ds-opt-list', main);
   const focusedRow = optList && ($('.ds-opt-row.recorded', optList) || $('.ds-opt-row.focused', optList));
@@ -1386,6 +1428,7 @@ async function submitAnswer(decId, label, head) {
 
   pinClosedSlot(decId, visibleQueueItems(), view?.drive);
   const rec = { phase: 'saving', label, decision: true };
+  pendingFocus = { decId, kind: 'answer', value: label };
   receipts.set(decId, rec);
   render();
 
@@ -1447,6 +1490,9 @@ async function submitAnswer(decId, label, head) {
 
 async function submitUndo(decId) {
   if (!decId) return false;
+  const dec = decisionOf(decId);
+  const prior = receipts.get(decId);
+  pendingFocus = { decId, kind: 'undo', value: dec?.answer || (prior?.phase === 'saved' ? prior.label : null) };
   const rec = { phase: 'undoing', label: 'Undo', decision: true, undo: true };
   receipts.set(decId, rec);
   render();

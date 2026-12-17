@@ -157,6 +157,32 @@ const appletRouteDecisionId = () => (typeof appletPreview !== 'undefined'
 const appletPreviewFor = (id) => (typeof appletPreview !== 'undefined'
   ? appletPreview.appletPreviewFor(id, typeof route !== 'undefined' ? route : null, { decisionOf, pageOf, queue: view?.queue })
   : null);
+let previewFocus = null;
+const restorePreviewFocus = () => {
+  if (!previewFocus) return;
+  const decId = appletRouteDecisionId();
+  const dec = decId ? decisionOf(decId) : null;
+  if (!dec || !appletPreviewFor(decId)?.url || decId !== previewFocus.id) { previewFocus = null; return; }
+  const rec = receipts.get(decId);
+  if (rec && (rec.pending || rec.confirming || rec.uncertain)) return;
+  const target = previewFocus;
+  previewFocus = null;
+  const active = document.activeElement, screen = $('#screen');
+  if (!screen || (active && active !== document.body && active !== document.documentElement && !screen.contains(active))) return;
+  const id = CSS.escape(decId);
+  const wantOpen = target.kind === 'undo' ? !rec?.error : Boolean(rec?.error);
+  const selectors = wantOpen
+    ? [...(target.value ? [`[data-answer="${id}"][data-value="${CSS.escape(target.value)}"]`] : []), `[data-answer="${id}"]`]
+    : [`[data-undo="${id}"]`];
+  const el = selectors.flatMap((s) => [...screen.querySelectorAll(s)]).find((n) => !n.disabled && !n.hidden && n.getClientRects().length > 0);
+  if (!el) return;
+  el.focus({ preventScroll: true });
+  const r = el.getBoundingClientRect();
+  const topSafe = (window.innerWidth <= 720 ? ($('.sidebar')?.getBoundingClientRect().bottom ?? 0) : 0) + 8;
+  if (r.top < topSafe || r.bottom > window.innerHeight - 8 || r.left < 8 || r.right > window.innerWidth - 8) {
+    el.scrollIntoView({ block: 'center', inline: 'nearest' });
+  }
+};
 const reconcileReceipt = (id, d) => {
   const receipt = receipts.get(id);
   if (!receipt || receipt.pending || receipt.error || !d) return false;
@@ -3342,6 +3368,7 @@ function renderPage() {
   renderCcPages();
   renderMap();
   renderContext();
+  restorePreviewFocus();
 }
 
 function headingPageRows(rows) {
@@ -3555,6 +3582,9 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
   const queued = answer ? (view?.queue?.find((q) => q.id === id) ?? existingSlot?.item ?? null) : null;
   const slotIndex = existingSlot ? existingSlot.index : (queued ? queueSlots().findIndex((q) => q.id === id) : -1);
   const current = decisionOf(id);
+  if (decision && appletRouteDecisionId() === id && appletPreviewFor(id)?.url) {
+    previewFocus = { id, kind: isUndo ? 'undo' : 'answer', value: isUndo ? (current?.answer || lastAnswer?.label || null) : label };
+  }
   const staleOpen = isUndo && Boolean(prior?.saved && current?.open);
   const receipt = {
     label,
@@ -4050,6 +4080,7 @@ function renderLoading(drive) {
   $('.workspace')?.classList.toggle('priority-page', false);
   $('.workspace')?.classList.toggle('canvas-page', false);
   $('.workspace')?.classList.toggle('applet-preview-page', false);
+  previewFocus = null;
   patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1">${esc(title)}</h1><p>${esc(subtitle)}</p></div>`);
   patch('#page-tools', '');
   patch('#screen', `<div class="empty-state"><h2>Loading…</h2>${dest ? `<p>${esc(dest)}</p>` : ''}</div>`);
