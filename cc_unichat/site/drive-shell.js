@@ -229,9 +229,12 @@ let ccPageModulePromise = null;
 let kindsModulePromise = null;
 let visualsModulePromise = null;
 let decisionGen = 0;
+let itemFetchGen = 0;
 
 const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const fetchedItems = new Map();
+const itemFetchSeq = new Map();
+const stalePages = new Set();
 const decisionSeenGen = new Map();
 const receipts = new Map();
 const answeredSlots = new Map();
@@ -313,7 +316,7 @@ function changeOf(id) {
 function pageOf(id) {
   const p = view?.pages?.[id];
   const f = fetchedItems.get(id);
-  return p && f && f.kind === 'page' ? { ...f, ...p, ...(f.rows ? { rows: f.rows, blocks: f.blocks ?? p.blocks } : {}) } : (f && f.kind === 'page' ? f : p ?? null);
+  return p && f && f.kind === 'page' ? { ...f, ...p } : (f && f.kind === 'page' ? f : p ?? null);
 }
 
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
@@ -819,8 +822,13 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
   const pageId = `page-${item.id}`;
   const decPage = pageOf(pageId);
-  if (decPage && !decPage.rows && fetchedItems.get(pageId) !== false && fetchedItems.get(pageId) !== null) {
-    fetchItem(pageId);
+  if (decPage && !view?.pages?.[pageId]?.rows) {
+    if (stalePages.has(pageId)) {
+      stalePages.delete(pageId);
+      fetchItem(pageId, true);
+    } else if (!decPage.rows && fetchedItems.get(pageId) !== false && fetchedItems.get(pageId) !== null) {
+      fetchItem(pageId);
+    }
   }
   const relatedQuestions = Object.values(view?.asks ?? {}).filter((a) => a && a.about === item.id);
   const questionsHtml = relatedQuestions.length
@@ -1008,15 +1016,24 @@ async function syncLiveCcPage() {
   try {
     await (ccPageModulePromise ??= import('./node_modules/cc-ui/dist/cc-page.js'));
     const { hosted } = await (kindsModulePromise ??= import('./kinds.js'));
-    const blocks = (page.blocks ?? []).filter((b) => b.kind !== 'cards').map(hosted);
+    if ($('#ds-cc-page') !== el || el.dataset.pageId !== pageId) return;
+    const latest = pageOf(pageId);
+    if (!latest?.rows) return;
+    const blocks = (latest.blocks ?? []).filter((b) => b.kind !== 'cards').map(hosted);
     el.visualRenderer = async (fig, kind, source) => {
       const { draw } = await (visualsModulePromise ??= import('./visuals.js'));
       const frame = document.createElement('div');
       await draw(frame, kind, source);
       fig.replaceChildren(frame);
     };
-    el.doc = { title: cleanLabel(page.title, 'Decision'), ...(page.summary ? { summary: page.summary } : {}), blocks };
-    el.updateRows(page.rows);
+    const doc = { title: cleanLabel(latest.title, 'Decision'), ...(latest.summary ? { summary: latest.summary } : {}), blocks };
+    const docKey = JSON.stringify([pageId, doc]);
+    el.now = Date.now();
+    if (el._docKey !== docKey) {
+      el._docKey = docKey;
+      el.doc = doc;
+    }
+    el.updateRows(latest.rows);
   } catch {}
 }
 
@@ -1344,7 +1361,9 @@ async function fetchItem(id, force = false) {
   if (!id || (!force && fetchedItems.has(id))) return null;
   const seqAtStart = switchSeq;
   const genAtStart = decisionSeenGen.get(id) ?? 0;
-  fetchedItems.set(id, null);
+  const myFetch = ++itemFetchGen;
+  itemFetchSeq.set(id, myFetch);
+  if (!fetchedItems.get(id)) fetchedItems.set(id, null);
   try {
     let row = null;
     if (isFixture) {
@@ -1355,7 +1374,7 @@ async function fetchItem(id, force = false) {
       });
       if (res.ok) row = await res.json();
     }
-    if (switchSeq !== seqAtStart) return null;
+    if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
     if (row?.kind === 'decision' && (decisionSeenGen.get(id) ?? 0) > genAtStart) {
       if (fetchedItems.get(id) === null) fetchedItems.delete(id);
       return null;
@@ -1380,7 +1399,7 @@ async function fetchItem(id, force = false) {
     if (view) render();
     return row;
   } catch {
-    if (switchSeq === seqAtStart) fetchedItems.set(id, false);
+    if (switchSeq === seqAtStart && itemFetchSeq.get(id) === myFetch && !fetchedItems.get(id)) fetchedItems.set(id, false);
     return null;
   }
 }
@@ -1604,6 +1623,31 @@ function routeAbout() {
   return ['item', 'page', 'queue'].includes(route.page) ? (route.id || '') : '';
 }
 
+const BOUND_ROW_KEYS = ['tasks', 'runs', 'changes', 'decisions', 'asks', 'citations', 'cost', 'lanes'];
+
+const hasBoundRows = (page) => Boolean(
+  page?.rows && (page.blocks ?? []).some((b) => b.kind !== 'cards' && Object.hasOwn(page.rows, b.id))
+);
+
+function markStalePages(patch, isSnapshot) {
+  for (const [pid, val] of Object.entries(patch?.pages ?? {})) {
+    if (val === null || val?.rows) {
+      fetchedItems.delete(pid);
+      stalePages.delete(pid);
+    } else if (fetchedItems.get(pid) === false) {
+      fetchedItems.delete(pid);
+    } else if (fetchedItems.has(pid)) {
+      stalePages.add(pid);
+    }
+  }
+  if (!isSnapshot && !BOUND_ROW_KEYS.some((k) => k in (patch ?? {}))) return;
+  for (const [pid, item] of fetchedItems) {
+    if (!pid.startsWith('page-') || view?.pages?.[pid]?.rows) continue;
+    if (item === false && isSnapshot) fetchedItems.delete(pid);
+    else if (item === null || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) stalePages.add(pid);
+  }
+}
+
 function handleStreamMessage(sourceSeq, message, metric) {
   if (sourceSeq !== switchSeq) return;
   if (!('history' in message) && !view) return;
@@ -1664,6 +1708,7 @@ function handleStreamMessage(sourceSeq, message, metric) {
       }
     }
   }
+  markStalePages(message.view, isSnapshot);
   if (maybeReload()) return;
   render();
   for (const id of toRecheck) recheckDecision(id);
@@ -1687,6 +1732,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   switchSeq += 1;
   const mySeq = switchSeq;
   fetchedItems.clear();
+  stalePages.clear();
   streamDrive = drive;
 
   const cached = drive != null ? readCachedDrive(drive) : null;

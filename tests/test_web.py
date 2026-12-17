@@ -11287,6 +11287,166 @@ async def test_drive_shell_reconciles_stale_terminal_receipt_across_tabs(
 
 
 @pytest.mark.anyio
+async def test_drive_shell_refreshes_displayed_evidence_after_edit_and_bound_row_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Verify WAL replay", "needs": {"node": "work"}})
+    task_id = next(t.id for t in daemon.state.of(Task) if t.ask == d1)
+    run_id = next(r.id for r in daemon.state.of(Run) if r.about == task_id)
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]},
+                ],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    page_id = f"page-{dec1}"
+    daemon.submit(
+        "page",
+        dec1,
+        {
+            "page": page_id,
+            "title": "Allow overlap?",
+            "blocks": [
+                {"kind": "text", "text": "Initial evidence note"},
+                {"kind": "tasks", "scope": f"ask:{d1}"},
+            ],
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_served, orig_stream = web.served, channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    edit_seq_after_edit: list[int] = []
+    probe_html = (
+        f'<!doctype html><html><body style="margin:0">'
+        f'<iframe id="app" src="/?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}" '
+        f'style="width:960px;height:760px;border:0"></iframe></body></html>'
+    ).encode()
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/edit-page":
+            daemon.submit(
+                "page",
+                dec1,
+                {
+                    "page": page_id,
+                    "title": "Allow overlap?",
+                    "blocks": [
+                        {"kind": "text", "text": "Revised evidence after edit"},
+                        {"kind": "tasks", "scope": f"ask:{d1}"},
+                    ],
+                },
+            )
+            edit_seq_after_edit.append(daemon.state[page_id].edit)
+            channel.flush()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/bound-update":
+            daemon.submit("run.ended", run_id, {"outcome": "ok", "dollars": 0.12, "result": "WAL replay passed"})
+            daemon.submit("task", d1, {"brief": "Audit snapshot lock", "needs": {"node": "work"}})
+            channel.flush()
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = """(async () => {
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument;
+      const ccPage = () => doc()?.querySelector('#ds-cc-page');
+      const ccText = () => ccPage()?.shadowRoot?.textContent ?? '';
+      const waitFor = (pred, label, ms = 10000) => new Promise((r, rej) => {
+        const end = performance.now() + ms;
+        const tick = () => {
+          let ok = false;
+          try { ok = Boolean(pred()); } catch {}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${label}:${ccText().slice(0, 260)}`));
+          else requestAnimationFrame(tick);
+        };
+        tick();
+      });
+
+      await waitFor(() => Boolean(doc()?.querySelector('.ds-detail-fold > summary')), 'detail-fold');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => ccText().includes('Initial evidence note') && ccText().includes('Verify WAL replay'), 'initial');
+      const pageEl0 = ccPage();
+      const initial = { text: ccText(), open: Boolean(doc().querySelector('.ds-detail-fold')?.open) };
+
+      await fetch('/test/edit-page');
+      await waitFor(() => ccText().includes('Revised evidence after edit'), 'after-edit');
+      const afterEdit = {
+        text: ccText(),
+        sameEl: ccPage() === pageEl0,
+        open: Boolean(doc().querySelector('.ds-detail-fold')?.open),
+      };
+
+      await fetch('/test/bound-update');
+      await waitFor(() => ccText().includes('Audit snapshot lock'), 'after-bound');
+      const afterBound = {
+        text: ccText(),
+        sameEl: ccPage() === pageEl0,
+        open: Boolean(doc().querySelector('.ds-detail-fold')?.open),
+      };
+
+      document.documentElement.dataset.probe = JSON.stringify({ initial, afterEdit, afterBound });
+    })()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "fresh-ev", size=(960, 760), wait=wait_js)
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert "Initial evidence note" in got["initial"]["text"]
+    assert "Verify WAL replay" in got["initial"]["text"]
+    assert "Revised evidence after edit" not in got["initial"]["text"]
+    assert "Audit snapshot lock" not in got["initial"]["text"]
+    assert "Revised evidence after edit" in got["afterEdit"]["text"]
+    assert "Initial evidence note" not in got["afterEdit"]["text"]
+    assert got["afterEdit"]["sameEl"] is True and got["afterEdit"]["open"] is True
+    assert "Revised evidence after edit" in got["afterBound"]["text"]
+    assert "Audit snapshot lock" in got["afterBound"]["text"]
+    assert got["afterBound"]["sameEl"] is True and got["afterBound"]["open"] is True
+    assert edit_seq_after_edit and daemon.state[page_id].edit == edit_seq_after_edit[0]
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("n", [1, 1000])
 async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction(n: int, tmp_path: Path) -> None:
     retry_brief, secret, tok = "Rebuild parser index", "ghp_1234567890abcdef", {"opus/input": 100}
