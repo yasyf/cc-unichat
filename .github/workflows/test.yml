@@ -75,6 +75,17 @@ jobs:
         with:
           bun-version: '1.3.14'
 
+      - name: Diagnostic (temporary) sample processes during the checkout test
+        run: |
+          uv run pytest --basetemp=/tmp/ccu-diag -p no:cacheprovider "tests/test_run.py::test_checkout_keeps_configured_clones_and_falls_back_to_isolated_public_https" &
+          pid=$!
+          while kill -0 $pid 2>/dev/null; do
+            echo "--- $(date -u +%T)"
+            ps -A -o pid,ppid,etime,command | grep -E 'git|xcrun|xcode|fake|claude|ccu|python|/bin/sh|bash -' | grep -vE 'grep|ps -A|Runner\.|hosted-compute' | cut -c1-220
+            sleep 1
+          done
+          wait $pid
+
       - name: Test (pytest)
         timeout-minutes: 10
         run: uv run pytest --basetemp=/tmp/ccu -vv --durations=25
