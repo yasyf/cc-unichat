@@ -18284,3 +18284,488 @@ async def test_drive_shell_withdrawn_view_and_practice_undo_after_external_answe
         assert got["practice_after_u"]["practicePressed"] == "true"
         assert got["practice_after_u"]["recordedTag"] == "Real recorded answer"
         assert got["dec3_open"] is False and got["dec3_answer"] == "No"
+
+
+@pytest.mark.anyio
+async def test_drive_shell_multiline_lead_sources_once_at_phone_and_desktop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/botany", {"text": "Conservatory watering schedule"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-botany", "channel": None})
+    daemon.submit("task", d1, {"brief": "Calibrate conservatory zones", "needs": {"node": "work"}})
+    daemon.submit(
+        "page",
+        d1,
+        {"title": "Conservatory telemetry log", "blocks": [{"kind": "text", "text": "Zone sensors nominal."}]},
+    )
+    ref_page = f"page-{daemon.state.seq}"
+
+    opts = {"kind": "options", "options": [{"label": "Early mist"}, {"label": "Late mist"}]}
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Choose morning misting interval",
+                "blocks": [
+                    {
+                        "kind": "text",
+                        "text": "Choose morning misting interval.\n{ruling-m1|greenhouse humidity standard}",
+                    },
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_cite_only = f"dec-{daemon.state.seq}"
+
+    line2_two_cites = "Compare {ruling-m2|frost guard threshold} alongside {ruling-m3|night vent cap}."
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Adjust winter vent schedule",
+                "blocks": [
+                    {
+                        "kind": "text",
+                        "text": (
+                            "Adjust winter vent schedule per {ruling-m1|greenhouse humidity standard}.\n"
+                            f"{line2_two_cites}\n"
+                            f"Review {{{ref_page}|conservatory telemetry log}} and "
+                            "{ruling-m4|frost guard threshold}."
+                        ),
+                    },
+                    {"kind": "text", "text": line2_two_cites},
+                    {"kind": "text", "text": "{ruling-m5|night vent cap}"},
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_three_lines = f"dec-{daemon.state.seq}"
+
+    shared_a = "Shared aeration target: {ruling-m2|frost guard threshold}."
+    distinct_target_a = "Shared aeration target: {ruling-m4|frost guard threshold}."
+    full_overlap_lead = (
+        f"Pick compost turning cadence.\n{shared_a}\nDistinct tail note on soil moisture."
+    )
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Pick compost turning cadence",
+                "blocks": [
+                    {"kind": "text", "text": full_overlap_lead},
+                    {"kind": "text", "text": full_overlap_lead},
+                    {"kind": "text", "text": shared_a},
+                    {"kind": "text", "text": distinct_target_a},
+                    {"kind": "text", "text": "Distinct card note on bay temperature."},
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_overlaps = f"dec-{daemon.state.seq}"
+    overlap_page = f"page-{dec_overlaps}"
+    daemon.submit(
+        "page",
+        dec_overlaps,
+        {
+            "page": overlap_page,
+            "title": "Pick compost turning cadence",
+            "summary": "Authored compost summary.",
+            "blocks": [
+                {"kind": "text", "text": shared_a},
+                {"kind": "text", "text": "Authored bay drainage report."},
+            ],
+        },
+    )
+
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Confirm cedar bench delivery",
+                "blocks": [
+                    {"kind": "text", "text": "Confirm cedar bench delivery window."},
+                    opts,
+                ],
+            }
+        },
+    )
+    dec_single = f"dec-{daemon.state.seq}"
+
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-m1",
+                wait=None,
+                words="Keep misting relative humidity near 68 percent.",
+                scope="humidity",
+                at=1_700_000_201.0,
+                source="note-m1",
+            ),
+            Ruling(
+                id="ruling-m2",
+                wait=None,
+                words="Primary frost guard activates at 4 C.",
+                scope="frost-primary",
+                at=1_700_000_202.0,
+                source="note-m2",
+            ),
+            Ruling(
+                id="ruling-m3",
+                wait=None,
+                words="Limit night roof vents to 15 degrees.",
+                scope="vents-night",
+                at=1_700_000_203.0,
+                source="note-m3",
+            ),
+            Ruling(
+                id="ruling-m4",
+                wait=None,
+                words="Secondary frost guard backs up the south glazing at 2 C.",
+                scope="frost-secondary",
+                at=1_700_000_204.0,
+                source="note-m4",
+            ),
+            Ruling(
+                id="ruling-m5",
+                wait=None,
+                words="Manual roof latch cap overrides automated night vents.",
+                scope="vents-override",
+                at=1_700_000_205.0,
+                source="note-m5",
+            ),
+        )
+    )
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    page_requested = asyncio.Event()
+    release_page = asyncio.Event()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    class ReplayReader:
+        def __init__(self, prefix: bytes, inner: asyncio.StreamReader) -> None:
+            self.buf, self.inner = prefix, inner
+
+        async def readuntil(self, sep: bytes = b"\n") -> bytes:
+            if self.buf:
+                out, self.buf = self.buf, b""
+                return out
+            return await self.inner.readuntil(sep)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        first = head.split(b"\r\n", 1)[0].decode("latin-1")
+        if first.startswith(f"GET /api/item/{overlap_page} ") and not release_page.is_set():
+            page_requested.set()
+            await release_page.wait()
+        await channel.handle(ReplayReader(head, reader), writer, True)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_multiline(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        results: dict[str, Any] = {}
+        for width, height, mobile in ((390, 844, True), (1280, 720, False)):
+            page_requested.clear()
+            release_page.clear()
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+
+            async def click_sel(sel: str, label: str) -> None:
+                x, y = await _cdp_hit(devtools, session, f"document.querySelector({json.dumps(sel)})", label)
+                await _cdp_click(devtools, session, x, y)
+
+            async def click_inline(sel: str, label: str) -> None:
+                expr = f"""(async () => {{
+                  const el = document.querySelector({json.dumps(sel)});
+                  if (!el) return null;
+                  const r0 = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                  if (!r0 || r0.width <= 0 || r0.height <= 0) return null;
+                  if (r0.top < 72 || r0.bottom > window.innerHeight - 72) {{
+                    el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                    await {raf2};
+                  }}
+                  const r = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                  if (!r || r.width <= 0 || r.height <= 0) return null;
+                  const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                  const hit = document.elementFromPoint(x, y);
+                  if (!hit || !el.contains(hit)) return null;
+                  return [x, y];
+                }})()"""
+                x, y = await _cdp_poll(devtools, session, expr, f"inline-hit:{label}")
+                await _cdp_click(devtools, session, float(x), float(y))
+
+            async def press_escape() -> None:
+                for kind in ("keyDown", "keyUp"):
+                    key = {"type": kind, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}
+                    await devtools.call("Input.dispatchKeyEvent", key, session)
+
+            async def go(dec_id: str) -> None:
+                target_url = f"{base}?shell=drive&clearCache=1&case={dec_id}#/queue/{dec_id}?drive={d1}"
+                nav = await devtools.call("Page.navigate", {"url": target_url}, session)
+                if loader := nav.get("loaderId"):
+                    await devtools.loaded(loader)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    f'Boolean(document.querySelector(\'[data-key="card-{dec_id}"]\'))',
+                    f"card-{width}-{dec_id}",
+                )
+                await devtools.evaluate(raf2, session)
+
+            await go(dec_cite_only)
+            await click_sel(".ds-detail-fold > summary", f"open-cite-only-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"fold-open-cite-only-{width}",
+            )
+            await click_inline('.ds-detail-body button.cite-link[data-cite-id="ruling-m1"]', f"cite-m1-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                '(document.querySelector("#cite-popover:not([hidden])")?.textContent ?? "").includes("68 percent")',
+                f"popover-m1-{width}",
+            )
+            cite_only = await devtools.evaluate(
+                """(() => ({
+                  diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                  mainText: document.querySelector('#main')?.textContent ?? '',
+                  m1Count: document.querySelectorAll('.ds-detail-body button[data-cite-id="ruling-m1"]').length,
+                  popoverText: document.querySelector('#cite-popover')?.textContent ?? '',
+                  overflow: document.documentElement.scrollWidth - window.innerWidth,
+                }))()""",
+                session,
+            )
+
+            await go(dec_three_lines)
+            await click_sel(".ds-detail-fold > summary", f"open-three-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"fold-open-three-{width}",
+            )
+            await click_inline('.ds-diff button[data-lead-cite="ruling-m1"]', f"lead-cite-m1-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(\'.ds-lead-cite[data-lead-cite-id="ruling-m1"]\'))',
+                f"lead-cite-open-{width}",
+            )
+            await click_inline('.ds-detail-body button[data-cite-id="ruling-m2"]', f"cite-m2-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                '(document.querySelector("#cite-popover:not([hidden])")?.textContent ?? "").includes("at 4 C")',
+                f"popover-m2-{width}",
+            )
+            await press_escape()
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector("#cite-popover[hidden]"))',
+                f"popover-m2-closed-{width}",
+            )
+            await click_inline('.ds-detail-body button[data-cite-id="ruling-m4"]', f"cite-m4-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                '(document.querySelector("#cite-popover:not([hidden])")?.textContent ?? "").includes("at 2 C")',
+                f"popover-m4-{width}",
+            )
+            three_lines = await devtools.evaluate(
+                """(() => {
+                  const link = document.querySelector('.ds-detail-body a.ds-evidence-link');
+                  const leadCites = [...document.querySelectorAll('.ds-diff [data-lead-cite]')];
+                  const bodyCites = [...document.querySelectorAll('.ds-detail-body [data-cite-id]')];
+                  return {
+                    diffLeadCites: leadCites.map((e) => e.dataset.leadCite),
+                    bodyCites: bodyCites.map((e) => e.dataset.citeId),
+                    bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                    leadCiteOpen: Boolean(document.querySelector('.ds-lead-cite[data-lead-cite-id="ruling-m1"]')),
+                    linkText: link?.textContent ?? '',
+                    linkHref: link?.getAttribute('href') ?? '',
+                    linkKey: link?.dataset?.key ?? '',
+                    m4Popover: document.querySelector('#cite-popover')?.textContent ?? '',
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                  };
+                })()""",
+                session,
+            )
+
+            await go(dec_overlaps)
+            await asyncio.wait_for(page_requested.wait(), timeout=8.0)
+            await click_sel(".ds-detail-fold > summary", f"open-overlaps-{width}")
+            await _cdp_poll(
+                devtools,
+                session,
+                'Boolean(document.querySelector(".ds-detail-fold")?.open)',
+                f"fold-open-overlaps-{width}",
+            )
+            before_rows = await devtools.evaluate(
+                """(() => {
+                  const cites = [...document.querySelectorAll('.ds-detail-body [data-cite-id]')];
+                  return {
+                    open: Boolean(document.querySelector('.ds-detail-fold')?.open),
+                    hasCcPage: Boolean(document.querySelector('#ds-cc-page')),
+                    mainText: document.querySelector('#main')?.textContent ?? '',
+                    bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                    bodyCites: cites.map((e) => e.dataset.citeId),
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                  };
+                })()""",
+                session,
+            )
+            release_page.set()
+            await _cdp_poll(
+                devtools,
+                session,
+                '(document.querySelector("#ds-cc-page")?.shadowRoot?.textContent ?? "")'
+                '.includes("Authored bay drainage report.")',
+                f"rows-arrived-{width}",
+            )
+            await devtools.evaluate(raf2, session)
+            after_rows = await devtools.evaluate(
+                """(() => {
+                  const root = document.querySelector('#ds-cc-page')?.shadowRoot;
+                  const cites = [...document.querySelectorAll('.ds-detail-body [data-cite-id]')];
+                  const shadowCites = [...(root?.querySelectorAll('[data-cite-id]') ?? [])];
+                  return {
+                    open: Boolean(document.querySelector('.ds-detail-fold')?.open),
+                    mainText: document.querySelector('#main')?.textContent ?? '',
+                    bodyText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+                    bodyCites: cites.map((e) => e.dataset.citeId),
+                    shadowText: root?.textContent ?? '',
+                    shadowCites: shadowCites.map((e) => e.dataset.citeId),
+                    overflow: document.documentElement.scrollWidth - window.innerWidth,
+                  };
+                })()""",
+                session,
+            )
+
+            await go(dec_single)
+            single = await devtools.evaluate(
+                """(() => ({
+                  hasFold: Boolean(document.querySelector('.ds-detail-fold')),
+                  diffText: document.querySelector('.ds-diff')?.textContent ?? '',
+                  overflow: document.documentElement.scrollWidth - window.innerWidth,
+                }))()""",
+                session,
+            )
+
+            results[str(width)] = {
+                "citeOnly": cite_only,
+                "threeLines": three_lines,
+                "beforeRows": before_rows,
+                "afterRows": after_rows,
+                "single": single,
+            }
+            await devtools.call("Target.closeTarget", {"targetId": tab})
+
+        return json.dumps(results), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_multiline)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_cite_only}?drive={d1}",
+            tmp_path / "multiline-lead",
+            size=(1280, 720),
+        )
+    finally:
+        release_page.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for width in ("390", "1280"):
+        w = got[width]
+
+        co = w["citeOnly"]
+        assert co["diffText"] == "Choose morning misting interval."
+        assert co["mainText"].count("Choose morning misting interval.") == 1
+        assert co["m1Count"] == 1
+        assert "68 percent" in co["popoverText"]
+        assert co["overflow"] <= 1
+
+        tl = w["threeLines"]
+        assert tl["diffLeadCites"] == ["ruling-m1"]
+        assert tl["leadCiteOpen"] is True
+        assert tl["bodyCites"] == ["ruling-m2", "ruling-m3", "ruling-m4", "ruling-m5"]
+        assert tl["bodyText"].count("Compare frost guard threshold alongside night vent cap.") == 1
+        assert tl["linkText"] == "conservatory telemetry log"
+        assert ref_page in tl["linkHref"]
+        assert "evidence-link" in tl["linkKey"]
+        assert "at 2 C" in tl["m4Popover"]
+        assert tl["overflow"] <= 1
+
+        br = w["beforeRows"]
+        assert br["open"] is True and br["hasCcPage"] is False
+        assert br["mainText"].count("Pick compost turning cadence.") == 1
+        assert br["bodyCites"] == ["ruling-m2", "ruling-m4"]
+        assert br["bodyText"].count("Distinct tail note on soil moisture.") == 1
+        assert br["bodyText"].count("Distinct card note on bay temperature.") == 1
+        assert br["bodyText"].count("Authored compost summary.") == 1
+        assert br["overflow"] <= 1
+
+        ar = w["afterRows"]
+        assert ar["open"] is True
+        assert ar["mainText"].count("Pick compost turning cadence.") == 1
+        assert ar["bodyCites"] == ["ruling-m4"]
+        assert ar["bodyText"].count("Distinct tail note on soil moisture.") == 1
+        assert ar["bodyText"].count("Distinct card note on bay temperature.") == 1
+        assert "Authored compost summary." not in ar["bodyText"]
+        assert ar["shadowText"].count("Authored compost summary.") == 1
+        assert ar["shadowText"].count("Authored bay drainage report.") == 1
+        assert ar["shadowText"].count("Shared aeration target: frost guard threshold.") == 1
+        assert ar["shadowCites"] == ["ruling-m2"]
+        assert ar["overflow"] <= 1
+
+        sg = w["single"]
+        assert sg["hasFold"] is False
+        assert sg["diffText"] == "Confirm cedar bench delivery window."
+        assert sg["overflow"] <= 1

@@ -371,7 +371,9 @@ function extractOptionMeta(decision, options) {
   const recommended = optBlock?.recommended ?? null;
   const reason = optBlock?.reason ?? '';
   const leadBlock = blocks.find((b) => b.kind === 'text' && String(b.text ?? '').trim()) ?? null;
-  const leadText = leadBlock?.text ?? '';
+  const leadFull = String(leadBlock?.text ?? '').replace(/\r\n/g, '\n').trim();
+  const leadLines = leadFull.split('\n').map((line) => line.trim()).filter((line) => plainLabel(line));
+  const leadText = leadLines[0] ?? '';
   const byLabel = new Map();
   for (const o of optBlock?.options ?? []) {
     if (o && typeof o === 'object' && o.label) byLabel.set(o.label, o);
@@ -388,7 +390,22 @@ function extractOptionMeta(decision, options) {
       }
     }
   }
-  const extraBlocks = blocks.filter((b) => b !== optBlock && !(b.kind === 'text' && leadBlock && b.text === leadText));
+  const seenTexts = new Set(leadText ? [leadText] : []);
+  const extraBlocks = [];
+  for (const line of leadLines.slice(1)) {
+    if (seenTexts.has(line)) continue;
+    seenTexts.add(line);
+    extraBlocks.push({ kind: 'text', text: line });
+  }
+  for (const b of blocks) {
+    if (b === optBlock || b === leadBlock) continue;
+    if (b.kind === 'text') {
+      const trimmed = String(b.text ?? '').replace(/\r\n/g, '\n').trim();
+      if (!trimmed || trimmed === leadFull || seenTexts.has(trimmed)) continue;
+      seenTexts.add(trimmed);
+    }
+    extraBlocks.push(b);
+  }
   return { recommended, reason, leadText, byLabel, tableFacts, extraBlocks };
 }
 
@@ -1106,11 +1123,21 @@ function renderFallbackBlocks(blocks) {
 const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');
 
 function renderEvidenceBody(meta, decPage, pageId) {
-  const summary = String(decPage?.summary ?? '').trim();
+  const summary = String(decPage?.summary ?? '').replace(/\r\n/g, '\n').trim();
   const detailBlocks = pageDetailBlocks(decPage);
-  const pageTexts = new Set(detailBlocks.filter((b) => b.kind === 'text').map((b) => String(b.text ?? '').trim()).filter(Boolean));
+  const pageTexts = new Set();
+  for (const b of detailBlocks) {
+    if (b.kind !== 'text') continue;
+    const trimmed = String(b.text ?? '').replace(/\r\n/g, '\n').trim();
+    if (!trimmed) continue;
+    pageTexts.add(trimmed);
+    for (const line of trimmed.split('\n')) {
+      const t = line.trim();
+      if (t) pageTexts.add(t);
+    }
+  }
   if (summary) pageTexts.add(summary);
-  const extraHtml = renderFallbackBlocks(meta.extraBlocks.filter((b) => !(b.kind === 'text' && pageTexts.has(String(b.text ?? '').trim()))));
+  const extraHtml = renderFallbackBlocks(meta.extraBlocks.filter((b) => !(b.kind === 'text' && pageTexts.has(String(b.text ?? '').replace(/\r\n/g, '\n').trim()))));
   const pageHtml = decPage?.rows
     ? (summary || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
     : `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${renderFallbackBlocks(detailBlocks)}`;
