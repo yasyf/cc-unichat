@@ -14799,21 +14799,8 @@ async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_expose
     daemon.submit("change.graded", pr_id, {"head": h_merge, "read": h_merge, "kind": None, "verdict": "green"})
     app_id = daemon.state[pr_id].approval
     assert app_id is not None and daemon.state[app_id].open
-    daemon.submit(
-        "page",
-        app_id,
-        {
-            "page": f"page-{app_id}",
-            "title": "Rotate birch keys",
-            "blocks": [
-                {
-                    "kind": "table",
-                    "columns": ["Stage", "Note"],
-                    "rows": [[f"Step {i}", f"Synthetic approval check row {i}"] for i in range(1, 25)],
-                }
-            ],
-        },
-    )
+    for i in range(1, 20):
+        daemon.submit("owner.said", f"web/q-{i}", {"text": f"Synthetic approval check note {i}", "about": app_id})
 
     daemon.submit(
         "decide",
@@ -14823,17 +14810,28 @@ async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_expose
                 "title": "Keep nightly snapshot?",
                 "blocks": [
                     {"kind": "options", "options": [{"label": "Keep nightly"}, {"label": "Drop nightly"}]},
-                    {"kind": "text", "text": "{ruling-7|Retention policy} governs nightly snapshots."},
-                    {
-                        "kind": "table",
-                        "columns": ["Slot", "Status"],
-                        "rows": [[f"Window {i}", f"Synthetic retention row {i}"] for i in range(1, 25)],
-                    },
+                    {"kind": "text", "text": "Choose whether to keep nightly snapshots."},
                 ],
             }
         },
     )
     dec_id = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_id,
+        {
+            "page": f"page-{dec_id}",
+            "title": "Keep nightly snapshot?",
+            "blocks": [
+                {"kind": "text", "text": "{ruling-7|Retention policy} governs nightly snapshots."},
+                {
+                    "kind": "table",
+                    "columns": ["Slot", "Status"],
+                    "rows": [[f"Window {i}", f"Synthetic retention row {i}"] for i in range(1, 25)],
+                },
+            ],
+        },
+    )
     daemon.finish(
         daemon.state.put(
             Ruling(
@@ -14842,7 +14840,9 @@ async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_expose
                 words=(
                     "Keep at least fourteen nightly snapshots before pruning cold archives, verify checksums after "
                     "every compaction pass, retain one weekly checkpoint across month boundaries, keep audit metadata "
-                    "for two billing cycles, and confirm restore drills pass before lowering retention."
+                    "for two billing cycles, confirm restore drills pass before lowering retention, record replica "
+                    "lag before deleting any warm segment, keep rollback manifests aligned with storage tiers, and "
+                    "require a clean dry run before shortening any backup window."
                 ),
                 scope="birch-retention",
                 at=1_700_000_100.0,
@@ -14895,12 +14895,13 @@ async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_expose
             "dec-ready",
         )
         await click_sel(".ds-detail-fold > summary", "open-dec-details")
-        await _cdp_poll(devtools, session, "Boolean(document.querySelector('.cite-link[data-cite-id=\"ruling-7\"]'))", "cite-ready")
+        cite_expr = "document.querySelector('#ds-cc-page')?.shadowRoot?.querySelector('.cc-cite-link[data-cite-id=\"ruling-7\"]')"
+        await _cdp_poll(devtools, session, f"Boolean({cite_expr})", "cite-ready")
 
         # 1. Focused Pick fully covered by the real citation popover (role=dialog)
         cite_x, cite_y = await devtools.evaluate(
             f"""(async () => {{
-              const cite = document.querySelector('.cite-link[data-cite-id="ruling-7"]');
+              const cite = {cite_expr};
               const top = cite.getBoundingClientRect().top + window.scrollY;
               window.scrollTo(0, Math.max(0, top - (window.innerHeight - 44)));
               await {raf2};
@@ -14928,6 +14929,7 @@ async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_expose
             }})()""",
             session,
         )
+        assert cite_cover == {"role": "dialog", "fullyCovered": True, "hitInPopover": True, "activeIsPick": True}
         await press("Enter", "Enter", "\r", 13)
         await press(" ", "Space", " ", 32)
         await asyncio.sleep(0.12)
@@ -14993,19 +14995,12 @@ async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_expose
         after_exposed_undo = {"posts": len(act_posts)}
 
         # 3. Focused Merge under sticky header ignores Enter/Space; visible Merge submits on Enter
-        await click_sel(f'.ds-nav-list a[href*="{app_id}"]', "nav-merge")
+        await click_sel(f'.ds-nav-list a[href*="{quote(app_id, safe="")}"]', "nav-merge")
         await _cdp_poll(
             devtools,
             session,
-            f"Boolean(document.querySelector({json.dumps(merge_sel)})) && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            f"Boolean(document.querySelector({json.dumps(merge_sel)})) && document.documentElement.scrollHeight > window.innerHeight + 350",
             "merge-ready",
-        )
-        await click_sel(".ds-detail-fold > summary", "open-merge-details")
-        await _cdp_poll(
-            devtools,
-            session,
-            "document.documentElement.scrollHeight > window.innerHeight + 350",
-            "merge-scrollable",
         )
         merge_cover = await devtools.evaluate(
             f"""(async () => {{
