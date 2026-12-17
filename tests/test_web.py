@@ -25995,3 +25995,351 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
     assert 'data-citation-id="ruling-906"' in got["staleDriveReopened"]["html"]
     assert "Fresh wording from newer drive lookup." in got["staleDriveReopened"]["html"]
     assert "Stale wording from older drive probe." not in got["staleDriveReopened"]["html"]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_retry_button_hands_focus_to_main_without_scroll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = [1_700_000_910.0]
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "web/d1", {"text": "Birch archive"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-birch", "channel": None})
+    daemon.submit("task", d1, {"brief": "Archive rotation check", "needs": {"node": "work"}})
+    now[0] += 1.0
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Rotate archive key?"}})
+
+    daemon.submit("owner.said", "web/d2", {"text": "Cedar index"})
+    d2 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d2, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d2, {"brief": "Cold index compaction", "needs": {"node": "work"}})
+    now[0] += 1.0
+    daemon.submit("decide", d2, {"doc": QUESTION | {"title": "Compact cold spans?"}})
+    dec_target = f"dec-{daemon.state.seq}"
+    now[0] += 1.0
+    daemon.submit("decide", d2, {"doc": QUESTION | {"title": "Verify snapshot checksum?"}})
+    dec_away = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    hold_item, release_item, item_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release_item.set()
+    fail_item = True
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    class ReplayReader:
+        def __init__(self, prefix: bytes, inner: asyncio.StreamReader) -> None:
+            self.buf, self.inner = prefix, inner
+
+        async def readuntil(self, sep: bytes = b"\r\n\r\n") -> bytes:
+            if self.buf:
+                out, self.buf = self.buf, b""
+                return out
+            return await self.inner.readuntil(sep)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        first = head.split(b"\r\n", 1)[0].decode("latin-1")
+        item_path = first.split(" ", 2)[1] if first.startswith("GET /api/item/") else ""
+        if item_path.removeprefix("/api/item/") in {dec_target, dec_away}:
+            if hold_item.is_set() and not release_item.is_set():
+                item_started.set()
+                await release_item.wait()
+            if fail_item:
+                writer.close()
+                return
+        await channel.handle(ReplayReader(head, reader), writer, True)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_focus(devtools: picture.DevTools, _url: str, *_: object) -> tuple[str, bytes]:
+        nonlocal fail_item
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+
+        async def send_enter() -> None:
+            for kind in ("keyDown", "keyUp"):
+                ev = {"type": kind, "key": "Enter", "code": "Enter", "text": "\r", "windowsVirtualKeyCode": 13}
+                await devtools.call("Input.dispatchKeyEvent", ev, session)
+
+        async def send_tab() -> None:
+            for kind in ("rawKeyDown", "keyUp"):
+                ev = {
+                    "type": kind,
+                    "key": "Tab",
+                    "code": "Tab",
+                    "windowsVirtualKeyCode": 9,
+                    "nativeVirtualKeyCode": 9,
+                }
+                await devtools.call("Input.dispatchKeyEvent", ev, session)
+
+        async def check_viewport(width: int, height: int, mobile: bool, tag: str) -> dict[str, Any]:
+            nonlocal fail_item
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            fail_item = True
+            hold_item.clear()
+            release_item.set()
+            item_started.clear()
+            for dest in ("about:blank", f"{base}?shell=drive&clearCache=1&vp={tag}#/item/{dec_target}?drive={d1}"):
+                await devtools.loaded((await devtools.call("Page.navigate", {"url": dest}, session))["loaderId"])
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+            retry_sel = f'[data-retry-item="{dec_target}"]'
+            await _cdp_poll(
+                devtools, session, f"Boolean(document.querySelector({json.dumps(retry_sel)}))", f"fail:{tag}"
+            )
+            prep = await devtools.evaluate(
+                f"""(async () => {{
+                  document.body.style.paddingBottom = '1200px';
+                  await {raf2};
+                  const btn = document.querySelector({json.dumps(retry_sel)});
+                  const hdr = document.querySelector('#ds-header').getBoundingClientRect();
+                  const top = btn.getBoundingClientRect().top + window.scrollY;
+                  const y = Math.max(0, Math.round(top - hdr.bottom - 20));
+                  window.scrollTo(0, y);
+                  await {raf2};
+                  btn.focus({{ preventScroll: true }});
+                  window.__retry1 = btn;
+                  return {{
+                    focused: document.activeElement === btn,
+                    y0: Math.round(window.scrollY),
+                    mainUnderHeader: document.querySelector('#main').getBoundingClientRect().top < hdr.bottom,
+                  }};
+                }})()""",
+                session,
+            )
+
+            fail_item = True
+            item_started.clear()
+            release_item.clear()
+            hold_item.set()
+            await send_enter()
+            await asyncio.wait_for(item_started.wait(), 5.0)
+            loading_fail = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  return {{
+                    oldConnected: window.__retry1.isConnected,
+                    activeId: document.activeElement?.id ?? null,
+                    activeTag: document.activeElement?.tagName ?? null,
+                    scrollY: Math.round(window.scrollY),
+                  }};
+                }})()""",
+                session,
+            )
+            release_item.set()
+            await _cdp_poll(
+                devtools, session, f"Boolean(document.querySelector({json.dumps(retry_sel)}))", f"retry-fail:{tag}"
+            )
+            after_fail = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  return {{
+                    activeId: document.activeElement?.id ?? null,
+                    activeTag: document.activeElement?.tagName ?? null,
+                    scrollY: Math.round(window.scrollY),
+                  }};
+                }})()""",
+                session,
+            )
+            await send_tab()
+            tab_fail = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const a = document.activeElement;
+                  window.__retry2 = a;
+                  return {{
+                    onRetry: Boolean(a?.matches?.({json.dumps(retry_sel)})),
+                    onSkip: Boolean(a?.matches?.('.skip-link')),
+                    y1: Math.round(window.scrollY),
+                  }};
+                }})()""",
+                session,
+            )
+
+            fail_item = False
+            item_started.clear()
+            release_item.clear()
+            hold_item.set()
+            await send_enter()
+            await asyncio.wait_for(item_started.wait(), 5.0)
+            loading_recover = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  return {{
+                    oldConnected: window.__retry2.isConnected,
+                    activeId: document.activeElement?.id ?? null,
+                    activeTag: document.activeElement?.tagName ?? null,
+                    scrollY: Math.round(window.scrollY),
+                  }};
+                }})()""",
+                session,
+            )
+            release_item.set()
+            card_sel = f'[data-key="card-{dec_target}"]'
+            await _cdp_poll(
+                devtools, session, f"Boolean(document.querySelector({json.dumps(card_sel)}))", f"recover:{tag}"
+            )
+            after_recover = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  return {{
+                    activeId: document.activeElement?.id ?? null,
+                    activeTag: document.activeElement?.tagName ?? null,
+                    scrollY: Math.round(window.scrollY),
+                  }};
+                }})()""",
+                session,
+            )
+            await send_tab()
+            tab_recover = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const a = document.activeElement;
+                  const main = document.querySelector('#main');
+                  return {{
+                    inMain: Boolean(main && a && a !== main && main.contains(a)),
+                    onSkip: Boolean(a?.matches?.('.skip-link')),
+                  }};
+                }})()""",
+                session,
+            )
+
+            fail_item = True
+            hold_item.clear()
+            release_item.set()
+            item_started.clear()
+            away_url = f"{base}?shell=drive&clearCache=1&vp={tag}-away#/item/{dec_away}?drive={d1}"
+            for dest in ("about:blank", away_url):
+                await devtools.loaded((await devtools.call("Page.navigate", {"url": dest}, session))["loaderId"])
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+            away_sel = f'[data-retry-item="{dec_away}"]'
+            await _cdp_poll(
+                devtools, session, f"Boolean(document.querySelector({json.dumps(away_sel)}))", f"away-fail:{tag}"
+            )
+            await devtools.evaluate(
+                f"document.querySelector({json.dumps(away_sel)}).focus({{ preventScroll: true }})", session
+            )
+            fail_item = False
+            item_started.clear()
+            release_item.clear()
+            hold_item.set()
+            await send_enter()
+            await asyncio.wait_for(item_started.wait(), 5.0)
+            moved_away = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const wasMain = document.activeElement?.id === 'main';
+                  const trigger = document.querySelector('.ds-trigger');
+                  trigger.focus({{ preventScroll: true }});
+                  return {{ wasMain, onTrigger: document.activeElement === trigger }};
+                }})()""",
+                session,
+            )
+            release_item.set()
+            away_card = f'[data-key="card-{dec_away}"]'
+            await _cdp_poll(
+                devtools, session, f"Boolean(document.querySelector({json.dumps(away_card)}))", f"away-ok:{tag}"
+            )
+            no_steal = await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  return {{
+                    stillOnTrigger: document.activeElement === document.querySelector('.ds-trigger'),
+                    activeId: document.activeElement?.id ?? null,
+                  }};
+                }})()""",
+                session,
+            )
+            return {
+                "prep": prep,
+                "loadingFail": loading_fail,
+                "afterFail": after_fail,
+                "tabFail": tab_fail,
+                "loadingRecover": loading_recover,
+                "afterRecover": after_recover,
+                "tabRecover": tab_recover,
+                "movedAway": moved_away,
+                "noSteal": no_steal,
+            }
+
+        desktop = await check_viewport(1280, 720, False, "w1280")
+        phone = await check_viewport(390, 844, True, "w390")
+        return json.dumps({"desktop": desktop, "phone": phone}), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_focus)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue?drive={d1}",
+            tmp_path / "retry-focus",
+            size=(1280, 720),
+        )
+    finally:
+        release_item.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for name in ("desktop", "phone"):
+        res = got[name]
+        assert res["prep"]["focused"] is True and res["prep"]["y0"] > 0 and res["prep"]["mainUnderHeader"] is True, (
+            name,
+            res["prep"],
+        )
+        y0 = res["prep"]["y0"]
+        assert res["loadingFail"] == {
+            "oldConnected": False,
+            "activeId": "main",
+            "activeTag": "MAIN",
+            "scrollY": y0,
+        }, (name, res["loadingFail"])
+        assert res["afterFail"] == {"activeId": "main", "activeTag": "MAIN", "scrollY": y0}, (name, res["afterFail"])
+        assert res["tabFail"]["onRetry"] is True and res["tabFail"]["onSkip"] is False, (name, res["tabFail"])
+        y1 = res["tabFail"]["y1"]
+        assert res["loadingRecover"] == {
+            "oldConnected": False,
+            "activeId": "main",
+            "activeTag": "MAIN",
+            "scrollY": y1,
+        }, (name, res["loadingRecover"])
+        assert res["afterRecover"] == {"activeId": "main", "activeTag": "MAIN", "scrollY": y1}, (
+            name,
+            res["afterRecover"],
+        )
+        assert res["tabRecover"] == {"inMain": True, "onSkip": False}, (name, res["tabRecover"])
+        assert res["movedAway"] == {"wasMain": True, "onTrigger": True}, (name, res["movedAway"])
+        assert res["noSteal"]["stillOnTrigger"] is True and res["noSteal"]["activeId"] != "main", (name, res["noSteal"])

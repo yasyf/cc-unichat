@@ -3247,8 +3247,10 @@ document.addEventListener('click', (event) => {
   const retryItem = event.target.closest('[data-retry-item]');
   if (retryItem) {
     const id = retryItem.dataset.retryItem;
+    const focusedRetry = document.activeElement === retryItem || Boolean(retryItem.contains?.(document.activeElement));
     if (fetchedItems.get(id) === 'error') fetchedItems.delete(id);
     render();
+    if (focusedRetry && !retryItem.isConnected) $('#main')?.focus({ preventScroll: true });
     return;
   }
 
