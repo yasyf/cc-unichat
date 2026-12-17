@@ -371,6 +371,9 @@ class BufWriter:
     def close(self) -> None:
         pass
 
+    async def wait_closed(self) -> None:
+        pass
+
 
 async def test_web_box_runs_as_a_follow_job_that_a_dropped_reply_picks_up_from_its_next_line(
     fakes: Path, monkeypatch: pytest.MonkeyPatch
@@ -646,6 +649,9 @@ async def test_remote_builder_delegates_mac_work_to_operator_task_under_same_ask
             return ("100.64.0.1", 12345)
 
         def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
             pass
 
     async def fake_whois(*args: str) -> str:

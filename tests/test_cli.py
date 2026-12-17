@@ -5,7 +5,12 @@ import contextlib
 import json
 import os
 import re
+import select
+import signal
+import socket
 import subprocess
+import sys
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -17,6 +22,7 @@ import pytest
 from click.testing import CliRunner
 
 from cc_unichat import changes, cli, config, drive, effects, intake, pages, run, spend, web
+from cc_unichat import daemon as daemon_mod
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
 from cc_unichat.daemon import NAMELESS, STARTING, Daemon
@@ -24,6 +30,7 @@ from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
 from cc_unichat.model import OWNER, Ask, Decision, Effect, Lane, Run, State, Task, Wait, until
 from tests.test_reduce import Story
+from tests.test_run import ticking
 from tests.test_spend import lane
 
 
@@ -1661,3 +1668,470 @@ def test_cli_check_validates_page_say_and_decide_offline_without_side_effects(
 
     # Nothing written to HOME (no log.db, no ccu.sock, no state)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.anyio
+async def test_normal_shutdown_flushes_large_reply_and_incomplete_reply_is_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    servers: list[asyncio.Server] = []
+    daemons: list[Daemon] = []
+    ready, writing, closing, handle_done = asyncio.Event(), asyncio.Event(), asyncio.Event(), asyncio.Event()
+    real_start, real_daemon = asyncio.start_server, cli.Daemon
+
+    async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
+        server = await real_start(callback, host, 0, **kw)
+        servers.append(server)
+        return server
+
+    async def subscribed(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return "transport.up", intake.TRANSPORT, {"attempt": effect.data["attempt"]}
+
+    async def noop_ui(daemon: Daemon) -> None:
+        ready.set()
+
+    def make_daemon(*args: Any, **kw: Any) -> Daemon:
+        daemon = real_daemon(*args, **kw)
+        real_handle, real_listen = daemon.handle, daemon.listen
+
+        async def watched_handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            real_drain, large = writer.drain, False
+
+            async def watched_drain() -> None:
+                nonlocal large
+                if writer.transport.get_write_buffer_size() > 0:
+                    large = True
+                    writing.set()
+                await real_drain()
+
+            writer.drain = watched_drain  # type: ignore[method-assign]
+            try:
+                await real_handle(reader, writer)
+            finally:
+                if large:
+                    handle_done.set()
+
+        async def watched_listen(sock: Path) -> asyncio.Server:
+            server = await real_listen(sock)
+            real_close = server.close
+
+            def watched_close() -> None:
+                closing.set()
+                real_close()
+
+            server.close = watched_close  # type: ignore[method-assign]
+            return server
+
+        daemon.handle = watched_handle  # type: ignore[method-assign]
+        daemon.listen = watched_listen  # type: ignore[method-assign]
+        daemons.append(daemon)
+        return daemon
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", {})
+    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "install_ui", noop_ui)
+    monkeypatch.setattr(changes, "REPOS", {})
+    monkeypatch.setattr(intake, "subscriber", lambda *_: subscribed)
+    monkeypatch.setattr(web, "tailscale", lambda: asyncio.sleep(0, result=None))
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+
+    payload = "x" * 2_000_000
+    serve_task = asyncio.create_task(cli.serve())
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    follower = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    idle = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        await asyncio.wait_for(ready.wait(), 5.0)
+        ruling = daemons[0].submit("ruling", "flush", {"words": payload, "source": "test"})
+        daemons[0].state = daemons[0].state.put(
+            Run(id="run-op", wait=Wait(deadline=1e12), role="operator", about="t-op", lane="lane-meta", host="local"),
+            Task(id="task-job", wait=Wait(deadline=1e12), ask="ask-1", lane="lane-meta", brief="box job", role="job"),
+        )
+        body = json.dumps({"run": "run-op", "task": "task-job"}).encode()
+        follower.connect(str(tmp_path / "ccu.sock"))
+        follower.sendall(f"POST /box HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+        with follower.makefile() as fstream:
+            while "following task-job" not in await asyncio.wait_for(asyncio.to_thread(fstream.readline), 5.0):
+                pass
+            assert daemons[0].followers
+            idle.connect(str(tmp_path / "ccu.sock"))
+            while not daemons[0].reading:
+                await asyncio.sleep(0)
+            client.connect(str(tmp_path / "ccu.sock"))
+            client.sendall(json.dumps({"kind": "show", "subject": f"ruling-{ruling.seq}", "data": {}}).encode() + b"\n")
+            await asyncio.wait_for(writing.wait(), 5.0)
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.wait_for(closing.wait(), 5.0)
+            assert not serve_task.done() and not handle_done.is_set()
+            with pytest.raises(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.connect(str(tmp_path / "ccu.sock"))
+            assert await asyncio.wait_for(asyncio.to_thread(fstream.read), 2.0) == ""
+            assert await asyncio.wait_for(asyncio.to_thread(idle.recv, 16), 2.0) == b""
+            assert daemons[0].state["task-job"].open
+            with client.makefile() as stream:
+                raw = await asyncio.to_thread(stream.readline)
+            await asyncio.wait_for(serve_task, 2.0)
+            assert handle_done.is_set() and raw.endswith("\n") and json.loads(raw)["words"] == payload
+    finally:
+        for sock in (client, follower, idle):
+            sock.close()
+        if not serve_task.done():
+            serve_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await serve_task
+        for daemon in daemons:
+            pending = list(daemon.running)
+            for running_task in pending:
+                running_task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if daemon.timer:
+                daemon.timer.cancel()
+            daemon.log.db.close()
+        for server in servers:
+            server.close()
+
+    monkeypatch.setattr(daemon_mod, "SHUTDOWN_WAIT", 0.1)
+    stalled_daemon = Daemon(Log(tmp_path / "stall.db"), {})
+    stalled_writing = asyncio.Event()
+    real_stalled_handle = stalled_daemon.handle
+
+    async def watched_stalled(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        real_drain = writer.drain
+
+        async def stalled_drain() -> None:
+            if writer.transport.get_write_buffer_size() > 0:
+                stalled_writing.set()
+            await real_drain()
+
+        writer.drain = stalled_drain  # type: ignore[method-assign]
+        await real_stalled_handle(reader, writer)
+
+    stalled_daemon.handle = watched_stalled  # type: ignore[method-assign]
+    stalled = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        stalled_ruling = stalled_daemon.submit("ruling", "stall", {"words": payload, "source": "test"})
+        stalled_server = await stalled_daemon.listen(tmp_path / "stall.sock")
+        stalled.connect(str(tmp_path / "stall.sock"))
+        req = json.dumps({"kind": "show", "subject": f"ruling-{stalled_ruling.seq}", "data": {}}).encode() + b"\n"
+        stalled.sendall(req)
+        await asyncio.wait_for(stalled_writing.wait(), 5.0)
+        await asyncio.wait_for(stalled_daemon.shutdown(stalled_server), 1.0)
+        await asyncio.wait_for(stalled_server.wait_closed(), 1.0)
+    finally:
+        stalled.close()
+        if stalled_daemon.timer:
+            stalled_daemon.timer.cancel()
+        stalled_daemon.log.db.close()
+
+    async def truncated(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readline()
+        writer.write(b'{"seq": 330772, "items": [{"id": "a')
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async with await asyncio.start_unix_server(truncated, tmp_path / "ccu.sock"):
+        result = await asyncio.to_thread(CliRunner().invoke, cli.main, ["show"])
+    assert result.exit_code == 1
+    assert "incomplete daemon reply" in result.output and "mutation may have applied" in result.output
+    assert "never replay" in result.output
+
+
+@pytest.mark.anyio
+async def test_synthetic_restart_preserves_multiple_active_http_box_followers_while_draining(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not hasattr(select, "kqueue"):
+        monkeypatch.setattr(run, "watched", ticking)
+    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        http_port = probe_sock.getsockname()[1]
+
+    daemons: list[Daemon] = []
+    ready_events: list[asyncio.Event] = []
+    writing, closing = asyncio.Event(), asyncio.Event()
+    local_ports: list[int] = []
+    real_start, real_daemon = asyncio.start_server, cli.Daemon
+
+    async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
+        if port == web.PORT:
+            server = await real_start(callback, host, 0, **kw)
+            local_ports.append(server.sockets[0].getsockname()[1])
+            return server
+        if local_ports and port == local_ports[-1]:
+            return await real_start(callback, "127.0.0.1", http_port, **kw)
+        return await real_start(callback, host, 0, **kw)
+
+    async def subscribed(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return "transport.up", intake.TRANSPORT, {"attempt": effect.data["attempt"]}
+
+    async def hold_effect(id: str, effect: Effect, state: State) -> Outcome | None:
+        await asyncio.Event().wait()
+        return None
+
+    async def noop_ui(daemon: Daemon) -> None:
+        ready_events[-1].set()
+
+    def make_daemon(*args: Any, **kw: Any) -> Daemon:
+        daemon = real_daemon(*args, **kw)
+        real_handle, real_listen = daemon.handle, daemon.listen
+
+        async def watched_handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            real_drain = writer.drain
+
+            async def watched_drain() -> None:
+                if writer.transport.get_write_buffer_size() > 0:
+                    writing.set()
+                await real_drain()
+
+            writer.drain = watched_drain  # type: ignore[method-assign]
+            await real_handle(reader, writer)
+
+        async def watched_listen(sock: Path) -> asyncio.Server:
+            server = await real_listen(sock)
+            real_close = server.close
+
+            def watched_close() -> None:
+                closing.set()
+                real_close()
+
+            server.close = watched_close  # type: ignore[method-assign]
+            return server
+
+        daemon.handle = watched_handle  # type: ignore[method-assign]
+        daemon.listen = watched_listen  # type: ignore[method-assign]
+        daemons.append(daemon)
+        return daemon
+
+    async def fake_tailscale() -> dict[str, Any]:
+        return {"name": "mac.tail.ts.net", "addresses": ["127.0.0.1"], "login": "u@x", "https": False}
+
+    async def fake_whois(*args: str) -> str:
+        return json.dumps({"Node": {"Name": "w-rem.tail.ts.net"}})
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    execs = {"run.start": hold_effect, "run.follow": hold_effect, "run.check": hold_effect, "run.release": hold_effect}
+    monkeypatch.setattr(cli, "EXECUTORS", execs)
+    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "install_ui", noop_ui)
+    monkeypatch.setattr(changes, "REPOS", {})
+    monkeypatch.setattr(intake, "subscriber", lambda *_: subscribed)
+    monkeypatch.setattr(web, "tailscale", fake_tailscale)
+    monkeypatch.setattr(web, "run", fake_whois)
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+
+    ready_events.append(asyncio.Event())
+    serve1 = asyncio.create_task(cli.serve())
+    serve2: asyncio.Task[None] | None = None
+    procs: list[tuple[int, str, str, Path, subprocess.Popen[str]]] = []
+    unix_client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    http_idle = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sse_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        await asyncio.wait_for(ready_events[0].wait(), 5.0)
+        d1 = daemons[0]
+        payload = "z" * 2_000_000
+        ruling = d1.submit("ruling", "http-drain", {"words": payload, "source": "test"})
+        d1.submit("lane.configured", "lane-a", {"model": "opus"})
+        ask_id = f"ask-{d1.submit('lane.asked', 'lane-a', {'text': 'followers'}).seq}"
+        rem_seq = d1.submit("task", ask_id, {"brief": "remote caller", "role": "builder"}).seq
+        d1.submit("run.started", f"run-{rem_seq}", {"host": "bx_rem", "workspace": "w-rem", "stream": "", "pid": 1})
+
+        env = {**os.environ, "CCU_URL": f"http://127.0.0.1:{http_port}", "PYTHONUNBUFFERED": "1"}
+        for code in (0, 2, 3):
+            spool = tmp_path / f"job-{code}.jsonl"
+            spool.write_text(json.dumps({"type": "job.out", "text": f"pre-{code}"}) + "\n")
+            needs = {"command": f"exit {code}", "host": "box"}
+            j_seq = d1.submit("task", ask_id, {"brief": f"job {code}", "role": "job", "needs": needs}).seq
+            task_id, run_id = f"task-{j_seq}", f"run-{j_seq}"
+            d1.submit("run.started", run_id, {"host": f"bx_{code}", "stream": str(spool), "pid": 10 + code})
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "cc_unichat", "box", "--follow", task_id],
+                cwd=tmp_path,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            procs.append((code, task_id, run_id, spool, proc))
+
+        for code, _, _, _, proc in procs:
+            assert proc.stdout is not None
+            first_line = await asyncio.wait_for(asyncio.to_thread(proc.stdout.readline), 5.0)
+            assert first_line == f"pre-{code}\n"
+        assert len(d1.followers) == 3
+
+        http_idle.connect(("127.0.0.1", http_port))
+        sse_sock.connect(("127.0.0.1", local_ports[-1]))
+        sse_sock.sendall(b"GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        assert await asyncio.wait_for(asyncio.to_thread(sse_sock.recv, 64), 5.0)
+        unix_client.connect(str(tmp_path / "ccu.sock"))
+        req = json.dumps({"kind": "show", "subject": f"ruling-{ruling.seq}", "data": {}}).encode() + b"\n"
+        unix_client.sendall(req)
+        await asyncio.wait_for(writing.wait(), 5.0)
+
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.wait_for(closing.wait(), 5.0)
+        assert not serve1.done()
+        with pytest.raises(OSError), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.connect(("127.0.0.1", http_port))
+        assert await asyncio.wait_for(asyncio.to_thread(http_idle.recv, 16), 2.0) == b""
+        # Keep daemon 1 draining briefly while all 3 followers hit the closed port and back off.
+        await asyncio.sleep(0.15)
+        assert all(proc.poll() is None for *_, proc in procs)
+
+        with unix_client.makefile() as stream:
+            raw = await asyncio.to_thread(stream.readline)
+        await asyncio.wait_for(serve1, 2.0)
+        assert raw.endswith("\n") and json.loads(raw)["words"] == payload
+
+        ready_events.append(asyncio.Event())
+        serve2 = asyncio.create_task(cli.serve())
+        await asyncio.wait_for(ready_events[1].wait(), 5.0)
+        d2 = daemons[1]
+        deadline = time.monotonic() + 10.0
+        while len(d2.followers) < 3 and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert len(d2.followers) == 3
+
+        for code, _, run_id, spool, _ in procs:
+            with spool.open("a") as out:
+                out.write(json.dumps({"type": "job.out", "text": f"post-{code}"}) + "\n")
+                out.write(json.dumps({"type": "result", "exit": code}) + "\n")
+            d2.submit("run.ended", run_id, {"outcome": "ok" if code == 0 else "failed"})
+
+        for code, _, _, _, proc in procs:
+            rest, err = await asyncio.wait_for(asyncio.to_thread(proc.communicate), 5.0)
+            assert proc.returncode == code, err
+            assert rest == f"post-{code}\n"
+    finally:
+        for sock in (unix_client, http_idle, sse_sock):
+            sock.close()
+        for *_, proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+        for task in (serve1, serve2):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        for daemon in daemons:
+            for running_task in list(daemon.running):
+                running_task.cancel()
+            await asyncio.gather(*list(daemon.running), return_exceptions=True)
+            if daemon.timer:
+                daemon.timer.cancel()
+            daemon.log.db.close()
+
+
+@pytest.mark.anyio
+async def test_sigterm_bounds_process_exit_when_visual_request_cancels_hanging_chrome(tmp_path: Path) -> None:
+    home = tmp_path / "state" / "cc-unichat"
+    (home / "ui" / "node_modules" / "cc-ui").mkdir(parents=True)
+    (home / "ui" / "node_modules" / "cc-ui" / "package.json").write_text("{}")
+    (home / "config.toml").write_text('owner = "U1"\n')
+    pid_file = tmp_path / "chrome.pid"
+    fake_chrome = tmp_path / "fake-chrome"
+    fake_chrome.write_text(
+        f"#!{sys.executable}\n"
+        "import os, time\n"
+        f"with open({str(pid_file) + '.tmp'!r}, 'w') as out: out.write(str(os.getpid()))\n"
+        f"os.replace({str(pid_file) + '.tmp'!r}, {str(pid_file)!r})\n"
+        "os.read(3, 65536)\n"
+        "time.sleep(60)\n"
+    )
+    fake_chrome.chmod(0o755)
+    launcher = tmp_path / "run_daemon.py"
+    launcher.write_text(
+        textwrap.dedent(
+            """\
+            import asyncio
+            from cc_unichat import changes, cli, daemon, intake, web
+
+            real_start = asyncio.start_server
+            async def start_ephemeral(cb, host, port, **kw):
+                return await real_start(cb, host, 0, **kw)
+            async def subscribed(id, effect, state):
+                return "transport.up", intake.TRANSPORT, {"attempt": effect.data["attempt"]}
+            async def noop_ui(d):
+                return None
+
+            daemon.SHUTDOWN_WAIT = 0.4
+            cli.EXECUTORS = {}
+            cli.install_ui = noop_ui
+            changes.REPOS = {}
+            intake.subscriber = lambda *_: subscribed
+            web.tailscale = lambda: asyncio.sleep(0, result=None)
+            asyncio.start_server = start_ephemeral
+            asyncio.run(cli.serve())
+            """
+        )
+    )
+    env = {**os.environ, "XDG_STATE_HOME": str(tmp_path / "state"), "CHROME": str(fake_chrome)}
+    proc = subprocess.Popen([sys.executable, str(launcher)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    sock = home / "ccu.sock"
+    vis_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    chrome_pid: int | None = None
+    try:
+        for _ in range(200):
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=2)
+                raise AssertionError(f"daemon exited early ({proc.returncode}): {out!r} {err!r}")
+            try:
+                r, w = await asyncio.open_unix_connection(str(sock))
+                w.write(json.dumps({"kind": "show", "subject": "", "data": {}}).encode() + b"\n")
+                await w.drain()
+                reply = json.loads(await r.readline())
+                w.close()
+                await w.wait_closed()
+                if "refused" not in reply:
+                    break
+            except OSError:
+                pass
+            await asyncio.sleep(0.02)
+        else:
+            raise AssertionError("daemon never became ready")
+
+        for kind, subject, data in (
+            ("lane.configured", "lane-a", {"model": "opus"}),
+            ("lane.asked", "lane-a", {"text": "vis"}),
+        ):
+            r, w = await asyncio.open_unix_connection(str(sock))
+            w.write(json.dumps({"kind": kind, "subject": subject, "data": data}).encode() + b"\n")
+            await w.drain()
+            reply = json.loads(await r.readline())
+            w.close()
+            await w.wait_closed()
+        ask_id = reply["id"]
+
+        doc = {"title": "chart", "blocks": [{"kind": "visual", "visual": "chart", "source": "{}", "caption": "chart"}]}
+        vis_req = json.dumps({"kind": "say", "subject": ask_id, "data": {"doc": doc}}).encode() + b"\n"
+        vis_sock.connect(str(sock))
+        vis_sock.sendall(vis_req)
+
+        for _ in range(200):
+            if pid_file.is_file() and pid_file.read_text().strip().isdigit():
+                chrome_pid = int(pid_file.read_text().strip())
+                break
+            await asyncio.sleep(0.02)
+        assert chrome_pid is not None
+
+        t0 = time.monotonic()
+        proc.terminate()
+        rc = await asyncio.to_thread(proc.wait, 3.0)
+        elapsed = time.monotonic() - t0
+        assert rc == 0 and elapsed < 3.0
+        with pytest.raises(ProcessLookupError):
+            os.kill(chrome_pid, 0)
+    finally:
+        vis_sock.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+        if chrome_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(chrome_pid, signal.SIGKILL)
