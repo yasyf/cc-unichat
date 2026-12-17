@@ -3314,10 +3314,14 @@ def test_crashed_and_thin_review_returns_to_worker_rechecks_and_reviews_afresh(
     sl = s_lost.state.seq
     aw, ar, bw, br = f"task-{sl}.a", f"task-{sl}.a.review", f"task-{sl}.b", f"task-{sl}.b.review"
     s_lost("run.ended", live_run(s_lost.state, aw), outcome="ok", result="a0")
-    eff_l1 = s_lost("run.ended", live_run(s_lost.state, ar), outcome="lost", result="lost: no heartbeat")
+    ar1 = live_run(s_lost.state, ar)
+    s_lost("run.started", ar1, stream="/s/ar1.jsonl", host="local")
+    eff_l1 = s_lost("run.ended", ar1, outcome="lost", result="lost: no heartbeat")
     assert [e.data["about"] for e in eff_l1 if e.kind == "run.start"] == [ar]
     assert not s_lost.state[aw].open and s_lost.state[aw].needs["reworks"] == 0
-    eff_l2 = s_lost("run.ended", live_run(s_lost.state, ar), outcome="lost", result="lost: no heartbeat")
+    ar2 = live_run(s_lost.state, ar)
+    s_lost("run.started", ar2, stream="/s/ar2.jsonl", host="local")
+    eff_l2 = s_lost("run.ended", ar2, outcome="lost", result="lost: no heartbeat")
     assert [e.data["about"] for e in eff_l2 if e.kind == "run.start" and e.data["lane"] == "lane-a"] == [aw]
     assert s_lost.state[aw].open and s_lost.state[aw].needs["reworks"] == 1
     assert s_lost.state[aw].needs["failures"][0]["detail"] == "review lost: no heartbeat"
@@ -7811,6 +7815,59 @@ def test_unstarted_review_neither_passes_nor_reworks_and_revise_recovers() -> No
     assert "pending" in story.state[w2].needs
     story("run.ended", w2_r2, outcome="unstarted", result="second miss")
     assert story.state[w2r].open and "New" in story.state[w2r].brief and "pending" not in story.state[w2].needs
+    assert dangling(story.state) == [] and stalled(story.state) == []
+
+
+def test_no_start_review_lease_expiries_do_not_rework_completed_work() -> None:
+    story = setup_lane_story()
+    story(
+        "drive.started",
+        "lane-a",
+        drive={
+            "deliverable": "No-start review lease expiry semantics",
+            "items": [
+                {
+                    "id": "w1",
+                    "worker": "builder",
+                    "brief": "Main work",
+                    "criteria": [{"text": "R1"}],
+                    "teardown": "td",
+                    "max_rework": 2,
+                },
+                {"id": "succ", "worker": "builder", "brief": "After w1", "after": ["w1"]},
+                {"id": "td", "worker": "operator", "brief": "Cleanup w1", "after": ["w1"]},
+            ],
+        },
+    )
+    s = story.state.seq
+    ask_id = f"ask-{s}"
+    w1, rev, succ, td = f"task-{s}.w1", f"task-{s}.w1.review", f"task-{s}.succ", f"task-{s}.td"
+
+    story("run.ended", live_run(story.state, w1), outcome="ok", result="deliverable")
+    r1 = live_run(story.state, rev)
+    assert story.state[r1].stream is None
+    story.at = story.state[r1].wait.deadline
+    story("deadline.fired", r1, deadline=story.at)
+    r2 = live_run(story.state, rev)
+    assert r2 != r1 and story.state[r1].outcome == "lost" and story.state[r2].stream is None
+    assert story.state[rev].open and not story.state[w1].open and story.state[w1].needs["reworks"] == 0
+
+    story.at = story.state[r2].wait.deadline
+    eff = story("deadline.fired", r2, deadline=story.at)
+    assert story.state[r2].outcome == "lost" and story.state[r2].result == "lost: run never started"
+    assert not any(e.data["about"] == w1 for e in eff if e.kind == "run.start")
+    assert not story.state[w1].open and story.state[w1].outcome == "ok"
+    assert story.state[w1].needs["reworks"] == 0 and "failures" not in story.state[w1].needs
+    assert not story.state[rev].open and story.state[rev].outcome == "lost"
+    assert story.state[rev].why == "lost: run never started"
+    assert story.state[succ].open and hosts.blocked_by(story.state, story.state[succ]) == {rev: "lost"}
+    assert any(r.about == td for r in story.state.live(Run)) and story.state["lane-a"].run is not None
+
+    story("run.ended", live_run(story.state, td), outcome="ok", result="cleaned")
+    story("drive.revised", ask_id, revise={"items": [{"id": "w1", "criteria": [{"text": "R1 revised"}]}]})
+    assert not story.state[w1].open and story.state[w1].needs["reworks"] == 0 and story.state[rev].open
+    story("run.ended", live_run(story.state, rev), outcome="ok", result=_verdict(True))
+    assert any(r.about == succ for r in story.state.live(Run))
     assert dangling(story.state) == [] and stalled(story.state) == []
 
 
