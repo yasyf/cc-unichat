@@ -13,7 +13,6 @@
   <script type="importmap">
     {
       "imports": {
-        "../../../cc_unichat/site/node_modules/cc-ui/dist/arch-map.js": "./cc-ui-stub.js",
         "../../../cc_unichat/site/node_modules/cc-ui/dist/cc-page.js": "./cc-ui-stub.js"
       }
     }
@@ -21,18 +20,19 @@
   <script src="./fixture-runtime.js"></script>
   <script>
     (function () {
-      var isDriveShell = (new URLSearchParams(location.search).get('shell') || new URLSearchParams(location.hash.split('?')[1] || '').get('shell')) === 'drive';
+      var params = new URLSearchParams(location.search);
+      var hashParams = new URLSearchParams(location.hash.split('?')[1] || '');
+      if (params.get('shell') !== 'drive' && hashParams.get('shell') !== 'drive') {
+        params.set('shell', 'drive');
+        location.replace(location.pathname + '?' + params.toString() + (location.hash || '#/queue/dec-42?drive=ask-1&applet=./cache-policy-applet.html'));
+        return;
+      }
       if (!location.hash) {
-        location.replace(isDriveShell
-          ? '#/queue/dec-42?drive=ask-1&applet=./cache-policy-applet.html'
-          : '#/item/dec-42?drive=ask-1&applet=./cache-policy-applet.html');
+        location.replace(location.pathname + location.search + '#/queue/dec-42?drive=ask-1&applet=./cache-policy-applet.html');
+        return;
       }
-      if (isDriveShell) {
-        document.documentElement.dataset.shell = 'drive';
-        document.write('<link rel="stylesheet" href="../../../cc_unichat/site/drive-shell.css"><script type="module" src="../../../cc_unichat/site/drive-shell.js"><\/script>');
-      } else {
-        document.write('<script type="module" src="../../../cc_unichat/site/app.js"><\/script>');
-      }
+      document.documentElement.dataset.shell = 'drive';
+      document.write('<link rel="stylesheet" href="../../../cc_unichat/site/drive-shell.css"><script type="module" src="../../../cc_unichat/site/drive-shell.js"><\/script>');
     })();
   </script>
 </head>
