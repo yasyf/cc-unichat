@@ -93,7 +93,6 @@ const configuredInitialDelay = searchParams.has('initialDelay') ? Math.max(0, Nu
 const slackRaceTarget = searchParams.get('slackRace') || '';
 const slackFirstTarget = searchParams.get('slackFirst') || '';
 const staleFetchTarget = searchParams.get('staleFetch') || '';
-const shouldStaleFetch = (id) => staleFetchTarget === 'all' || staleFetchTarget === '1' || staleFetchTarget === id;
 const CACHE_PREFIX = `ccu:drive-shell:v1:${isFixture ? `fixture:${fixtureName}` : 'live'}:`;
 const DRIVE_KEY = isFixture ? `ccu:drive-shell:last:${fixtureName}` : 'ccu:drive';
 
@@ -483,9 +482,8 @@ function activeAppletPreview(id) {
 const isUnsupportedRoute = (r) => r.page === 'item' && /^(?:task|run|ask)-/i.test(r.id);
 
 function classicViewUrl(hashHref) {
-  const drive = view?.drive ?? streamDrive ?? route.params.get('drive');
-  const hash = drive != null && !readRoute(hashHref).params.has('drive') ? withDrive(hashHref, drive) : hashHref;
-  return `${location.pathname}${hash}`;
+  const drive = view?.drive ?? streamDrive;
+  return `${location.pathname}${drive != null ? withDrive(hashHref, drive) : hashHref}`;
 }
 
 function openClassicRoute(hashHref, replace = false) {
@@ -494,10 +492,9 @@ function openClassicRoute(hashHref, replace = false) {
   else location.assign(target);
 }
 
-function openEvidenceRoute(target) {
-  const href = view?.links?.[target] ?? target;
-  if (typeof href !== 'string' || !href.startsWith('#/')) return;
-  if (isUnsupportedRoute(readRoute(href))) openClassicRoute(href, false);
+function openEvidenceRoute(href) {
+  if (!href?.startsWith('#/')) return;
+  if (isUnsupportedRoute(readRoute(href))) openClassicRoute(href);
   else location.hash = href;
 }
 
@@ -1237,7 +1234,7 @@ async function fixtureAct(body) {
     const { snap, dec } = found;
     const shouldRace = slackRaceTarget === 'all' || slackRaceTarget === '1' || slackRaceTarget === id;
     if (dec.open) {
-      if (shouldStaleFetch(id)) {
+      if (staleFetchTarget === 'all' || staleFetchTarget === '1' || staleFetchTarget === id) {
         pendingStaleFetches.set(id, { row: { kind: 'decision', ...structuredClone(dec) }, delayMs: 550 });
       }
       let winner = body.value;
