@@ -25777,3 +25777,316 @@ def test_drive_shell_fetch_item_network_failure_shows_error_and_recovers_on_retu
     assert 'data-citation-id="ruling-906"' in got["staleDriveReopened"]["html"]
     assert "Fresh wording from newer drive lookup." in got["staleDriveReopened"]["html"]
     assert "Stale wording from older drive probe." not in got["staleDriveReopened"]["html"]
+
+
+def test_drive_shell_item_timeout_validation_and_online_citation_refresh() -> None:
+    site = (web.SITE / "drive-shell.js").read_text()
+
+    def fn(name: str, *, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    hashchange_fn = site.split("window.addEventListener('hashchange', ", 1)[1].split("\n});\n", 1)[0] + "\n}"
+    click_marker = "document.addEventListener('click', (event) => {\n  const navLink ="
+    click_fn = "(event) => {\n  const navLink =" + site.split(click_marker, 1)[1].split("\n});\n", 1)[0] + "\n}"
+    script = "\n".join(
+        [
+            "const realSetTimeout = globalThis.setTimeout, realClearTimeout = globalThis.clearTimeout;",
+            "const timers = new Map(); let nextTimerId = 1;",
+            "const setTimeout = (cb, ms = 0) => {",
+            "  if (ms >= 1000) { const tid = nextTimerId++; timers.set(tid, { cb, ms }); return tid; }",
+            "  return realSetTimeout(cb, ms);",
+            "};",
+            "const clearTimeout = (tid) => { if (timers.has(tid)) timers.delete(tid); else realClearTimeout(tid); };",
+            "const fireTimers = () => {",
+            "  const fired = [];",
+            "  for (const [tid, entry] of [...timers]) { timers.delete(tid); fired.push(entry.ms); entry.cb(); }",
+            "  return fired;",
+            "};",
+            "const esc = (v) => String(v ?? '').replace(/[&<>\"']/g,",
+            "  (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));",
+            "const controlKey = (...parts) => parts.join(':');",
+            "const DRIVE_NAV_PAGES = new Set(['history', 'cost']);",
+            "const isUnsupportedRoute = (r) => ['lane', 'priority', 'project'].includes(r.page)",
+            "  || DRIVE_NAV_PAGES.has(r.page)",
+            "  || (r.page === 'item' && /^(?:task|run|ask)-|^page-(?!dec-)/i.test(r.id))",
+            "  || (r.page === 'page' && !r.id?.startsWith('page-dec-'));",
+            "const fetchedItems = new Map(), itemFetchSeq = new Map(), decisionSeenGen = new Map();",
+            "const stalePages = new Set(), resolvedCitations = new Map(), resolvedLaneAliases = new Map();",
+            "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
+            "const decisionUi = new Map(), askDrafts = new Map();",
+            "const citeState = { id: null }, previewStore = null;",
+            "let switchSeq = 0, switching = null, streamDrive = 'ask-alder', focusId = null;",
+            "let itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0, evidenceNavSeq = 0;",
+            "let pendingPreviewRestore = null, deferredClassic = null, pendingReturn = null, refreshing = false;",
+            "const knownDrives = [",
+            "  { id: 'ask-alder', title: 'Alder archive' },",
+            "  { id: 'ask-rowan', title: 'Rowan ledger' },",
+            "];",
+            "const alderSnap = { drive: 'ask-alder', drive_title: 'Alder archive', drives: knownDrives,",
+            "  queue: [], decisions: {}, changes: {}, pages: {}, asks: {}, citations: {},",
+            "  links: {}, lanes: [], priorities: [] };",
+            "let view = alderSnap;",
+            "const cachedDrives = {",
+            "  'ask-rowan': { view: { ...alderSnap, drive: 'ask-rowan', drive_title: 'Rowan ledger',",
+            "    citations: {",
+            "      'ruling-710': { id: 'ruling-710', kind: 'ruling', scope: 'archive',",
+            "        words: 'Stale offline wording.' },",
+            "      'ruling-711': { id: 'ruling-711', kind: 'ruling', scope: 'ledger',",
+            "        words: 'Old saved snapshot wording.' },",
+            "    } } },",
+            "};",
+            "const rowanLive = { ...alderSnap, drive: 'ask-rowan', drive_title: 'Rowan ledger',",
+            "  citations: {",
+            "    'ruling-710': { id: 'ruling-710', kind: 'ruling', scope: 'archive',",
+            "      words: 'Current live wording.' },",
+            "    'ruling-711': { id: 'ruling-711', kind: 'ruling', scope: 'ledger',",
+            "      words: 'Fresh server wording after reconnect.' },",
+            "  } };",
+            "const mainEl = { html: '' };",
+            "const appletPreview = { patchDom: (el, html) => { el.html = html; }, handleAppletClick: () => false };",
+            "const document = { activeElement: null };",
+            "const CSS = { escape: (s) => String(s) };",
+            "const $ = (s) => (s === '#main' ? mainEl",
+            "  : s === 'meta[name=ccu-token]' ? { content: 'tok' } : null);",
+            "globalThis.location = {",
+            "  hash: '#/item/dec-701?drive=ask-alder', pathname: '/', search: '?shell=drive',",
+            "};",
+            "const citationOf = (id) => (id",
+            "  ? (view?.citations?.[id] ?? resolvedCitations.get(id)?.cite ?? null) : null);",
+            "const laneAliasBase = (id) => (id",
+            "  ? (laneAliasBaseFromView(view, id) ?? resolvedLaneAliases.get(id) ?? null) : null);",
+            "const readCachedDrive = (driveId) => cachedDrives[driveId] ?? null;",
+            "const canUndo = () => false, openClassicRoute = () => false, isPending = () => false;",
+            "const receiptFor = () => null, receiptHtml = () => '', activeAppletPreview = () => null;",
+            "const renderEvidenceBody = () => '', renderComparisonPane = () => '', leadCiteIds = () => new Set();",
+            "const renderInline = (t) => esc(t), decisionHref = (id) => `#/queue/${encodeURIComponent(id)}`;",
+            "const plainLabel = (t) => String(t ?? ''), cleanLabel = (t, f) => t || f, formatPrTitle = (t) => t;",
+            "const relative = () => '1m';",
+            "const extractOptionMeta = () => ({ recommended: null, reason: '', leadText: '',",
+            "  byLabel: new Map(), tableFacts: new Map(), extraBlocks: [] });",
+            "const renderHeader = () => {}, renderNav = () => {}, renderLoadingMain = () => '<loading/>';",
+            "const renderEmptyDriveMain = () => '<empty/>', markPaint = () => {}, scheduleUndoExpiry = () => {};",
+            "const syncLiveCcPage = () => {}, syncKbdFeedbackContext = () => {}, syncBoundUndo = () => {};",
+            "const clearKbdFeedback = () => {}, applyPendingPreviewRestore = () => {};",
+            "const retireMismatchedPreviewRestore = () => {}, clearPendingPreviewRestore = () => {};",
+            "const closeSwitcher = () => {}, hideCitation = () => {}, connectStream = () => {};",
+            "const syncDriveHash = () => {}, routeAbout = () => '';",
+            "const answerSeqOf = (v) => (Number.isInteger(v) ? v : null);",
+            "const armPendingReturn = () => {}, clearPendingReturn = () => {}, restoreReturnTarget = () => {};",
+            "const reconcileDecisionReceipt = () => false, maybeReload = () => false;",
+            "const restorePreviewScroll = () => {};",
+            *(
+                fn(n)
+                for n in (
+                    "withDrive",
+                    "readRoute",
+                    "decisionOf",
+                    "changeOf",
+                    "pageOf",
+                    "uiFor",
+                    "queueTargetId",
+                    "openQueueItems",
+                    "visibleQueueItems",
+                    "openApprovalOf",
+                    "isClassicChangeRoute",
+                    "activeDecisionContext",
+                    "laneAliasBaseFromView",
+                    "laneAliasHref",
+                    "probeStreamSnapshot",
+                    "syncRoute",
+                    "citationHTML",
+                    "renderCitationCard",
+                    "renderMissingItemMain",
+                    "renderFailedItemMain",
+                    "renderDecisionCard",
+                    "render",
+                )
+            ),
+            *(fn(n, async_=True) for n in ("resolveUnknownItem", "fetchItem")),
+            f"const onHashChange = {hashchange_fn};",
+            f"const onClick = {click_fn};",
+            "let route = readRoute(), routeHash = location.hash;",
+            "const fetchCounts = {}, signals = {}, fetchPlans = {}, probePlans = {};",
+            "const nextPlan = (map, key) => (map[key]?.length ? map[key].shift() : null);",
+            "globalThis.fetch = (url, opts = {}) => {",
+            "  const id = decodeURIComponent(String(url).slice('/api/item/'.length));",
+            "  fetchCounts[id] = (fetchCounts[id] ?? 0) + 1;",
+            "  signals[id] = opts.signal ?? null;",
+            "  const plan = nextPlan(fetchPlans, id);",
+            "  if (plan) return plan(opts);",
+            "  return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });",
+            "};",
+            "globalThis.EventSource = class {",
+            "  constructor(url) {",
+            "    this.url = url; this.listeners = {};",
+            "    const plan = nextPlan(probePlans, url);",
+            "    queueMicrotask(() => {",
+            "      const out = plan ? plan() : { type: 'message', view: rowanLive };",
+            "      if (out.type === 'error') (this.listeners.error ?? []).forEach((cb) => cb());",
+            "      else {",
+            "        const data = JSON.stringify({ view: out.view });",
+            "        (this.listeners.message ?? []).forEach((cb) => cb({ data }));",
+            "      }",
+            "    });",
+            "  }",
+            "  addEventListener(type, cb) { (this.listeners[type] ??= []).push(cb); }",
+            "  close() {}",
+            "};",
+            "const tick = async () => {",
+            "  for (let i = 0; i < 6; i += 1) await new Promise((r) => realSetTimeout(r, 0));",
+            "};",
+            "const nav = (hash) => { location.hash = hash; onHashChange(); };",
+            "const clickRetry = (id) => onClick({",
+            "  composedPath: () => [],",
+            "  target: { closest: (sel) => (sel === '[data-retry-item]' ? { dataset: { retryItem: id } } : null) },",
+            "});",
+            "const snap = (id) => ({",
+            "  html: mainEl.html, count: fetchCounts[id] ?? 0, cached: fetchedItems.get(id),",
+            "  aborted: Boolean(signals[id]?.aborted),",
+            "});",
+            "const validDec = (id, title) => ({",
+            "  ok: true, status: 200,",
+            "  json: async () => ({ kind: 'decision', id, open: true, title, options: ['Keep warm', 'Move cold'] }),",
+            "});",
+            "(async () => {",
+            "  fetchPlans['dec-701'] = [",
+            "    () => new Promise(() => {}),",
+            "    () => Promise.resolve(validDec('dec-701', 'Header stall recovered')),",
+            "  ];",
+            "  render();",
+            "  await tick();",
+            "  const headerLoading = snap('dec-701');",
+            "  const headerTimers = fireTimers();",
+            "  await tick();",
+            "  const headerTimedOut = snap('dec-701');",
+            "  clickRetry('dec-701');",
+            "  await tick();",
+            "  const headerRecovered = snap('dec-701');",
+            "  fetchPlans['dec-702'] = [",
+            "    () => Promise.resolve({ ok: true, status: 200, json: () => new Promise(() => {}) }),",
+            "    () => Promise.resolve(validDec('dec-702', 'Body stall recovered')),",
+            "  ];",
+            "  nav('#/item/dec-702?drive=ask-alder');",
+            "  await tick();",
+            "  const bodyTimers = fireTimers();",
+            "  await tick();",
+            "  const bodyTimedOut = snap('dec-702');",
+            "  nav('#/queue?drive=ask-alder');",
+            "  nav('#/item/dec-702?drive=ask-alder');",
+            "  await tick();",
+            "  const bodyRecovered = snap('dec-702');",
+            "  fetchPlans['dec-703'] = [",
+            "    () => Promise.resolve({ ok: true, status: 200,",
+            "      json: async () => ({ kind: 'decision', open: true,",
+            "        title: 'Missing id', options: ['Keep warm'] }) }),",
+            "    () => Promise.resolve(validDec('dec-703', 'Missing id recovered')),",
+            "  ];",
+            "  nav('#/item/dec-703?drive=ask-alder');",
+            "  await tick();",
+            "  const missingIdFailed = snap('dec-703');",
+            "  clickRetry('dec-703');",
+            "  await tick();",
+            "  const missingIdRecovered = snap('dec-703');",
+            "  fetchPlans['dec-704'] = [",
+            "    () => Promise.resolve({ ok: true, status: 200, json: async () => ({}) }),",
+            "    () => Promise.resolve(validDec('dec-704', 'Empty object recovered')),",
+            "  ];",
+            "  nav('#/item/dec-704?drive=ask-alder');",
+            "  await tick();",
+            "  const emptyObjFailed = snap('dec-704');",
+            "  clickRetry('dec-704');",
+            "  await tick();",
+            "  const emptyObjRecovered = snap('dec-704');",
+            "  fetchPlans['dec-705'] = [",
+            "    () => Promise.resolve({ ok: true, status: 200,",
+            "      json: async () => ({ kind: 'task', id: 'dec-705', open: true }) }),",
+            "    () => Promise.resolve(validDec('dec-705', 'Wrong kind recovered')),",
+            "  ];",
+            "  nav('#/item/dec-705?drive=ask-alder');",
+            "  await tick();",
+            "  const wrongKindFailed = snap('dec-705');",
+            "  clickRetry('dec-705');",
+            "  await tick();",
+            "  const wrongKindRecovered = snap('dec-705');",
+            "  fetchPlans['dec-706'] = [",
+            "    () => Promise.resolve({ ok: true, status: 200,",
+            "      json: async () => ({ kind: 'decision', id: 'dec-999', open: true, options: ['Keep warm'] }) }),",
+            "    () => Promise.resolve(validDec('dec-706', 'Wrong id recovered')),",
+            "  ];",
+            "  nav('#/item/dec-706?drive=ask-alder');",
+            "  await tick();",
+            "  const wrongIdFailed = snap('dec-706');",
+            "  clickRetry('dec-706');",
+            "  await tick();",
+            "  const wrongIdRecovered = snap('dec-706');",
+            "  probePlans['/stream?about=ruling-710'] = [() => ({ type: 'error' })];",
+            "  probePlans['/stream?drive=ask-rowan'] = [() => ({ type: 'error' })];",
+            "  nav('#/item/ruling-710?drive=ask-alder');",
+            "  await tick();",
+            "  const offlineFallback = snap('ruling-710');",
+            "  nav('#/queue?drive=ask-alder');",
+            "  nav('#/item/ruling-710?drive=ask-alder');",
+            "  await tick();",
+            "  const onlineReopen = snap('ruling-710');",
+            "  fetchPlans['ruling-711'] = [() => Promise.reject(new TypeError('Failed to fetch'))];",
+            "  nav('#/item/ruling-711?drive=ask-alder');",
+            "  await tick();",
+            "  const offlineErr = snap('ruling-711');",
+            "  clickRetry('ruling-711');",
+            "  await tick();",
+            "  const onlineRetry = snap('ruling-711');",
+            "  fetchedItems.clear(); resolvedCitations.clear();",
+            "  render();",
+            "  await tick();",
+            "  const onlineReload = snap('ruling-711');",
+            "  console.log(JSON.stringify({ headerLoading, headerTimers, headerTimedOut, headerRecovered,",
+            "    bodyTimers, bodyTimedOut, bodyRecovered, missingIdFailed, missingIdRecovered,",
+            "    emptyObjFailed, emptyObjRecovered, wrongKindFailed, wrongKindRecovered,",
+            "    wrongIdFailed, wrongIdRecovered, offlineFallback, onlineReopen,",
+            "    offlineErr, onlineRetry, onlineReload, pendingTimers: timers.size }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert "Opening decision…" in got["headerLoading"]["html"]
+    assert got["headerTimers"] == [4000] and got["headerTimedOut"]["aborted"] is True
+    assert 'data-failed-item="dec-701"' in got["headerTimedOut"]["html"]
+    assert 'data-retry-item="dec-701"' in got["headerTimedOut"]["html"]
+    assert "Opening decision…" not in got["headerTimedOut"]["html"]
+    assert got["headerTimedOut"]["cached"] == "error"
+    assert 'data-answer="dec-701"' in got["headerRecovered"]["html"]
+    assert "Pick “Keep warm”" in got["headerRecovered"]["html"] and got["headerRecovered"]["count"] == 2
+
+    assert got["bodyTimers"] == [4000] and got["bodyTimedOut"]["aborted"] is True
+    assert 'data-failed-item="dec-702"' in got["bodyTimedOut"]["html"]
+    assert 'data-answer="dec-702"' in got["bodyRecovered"]["html"] and got["bodyRecovered"]["count"] == 2
+
+    assert 'data-failed-item="dec-703"' in got["missingIdFailed"]["html"]
+    assert 'data-retry-item="dec-703"' in got["missingIdFailed"]["html"]
+    assert "data-answer" not in got["missingIdFailed"]["html"] and "Pick " not in got["missingIdFailed"]["html"]
+    assert got["missingIdFailed"]["cached"] == "error"
+    assert 'data-answer="dec-703"' in got["missingIdRecovered"]["html"]
+    assert "Pick “Keep warm”" in got["missingIdRecovered"]["html"] and got["missingIdRecovered"]["count"] == 2
+
+    for key, dec_id in (("emptyObj", "dec-704"), ("wrongKind", "dec-705"), ("wrongId", "dec-706")):
+        assert f'data-failed-item="{dec_id}"' in got[f"{key}Failed"]["html"]
+        assert "data-answer" not in got[f"{key}Failed"]["html"] and "Pick " not in got[f"{key}Failed"]["html"]
+        assert got[f"{key}Failed"]["cached"] == "error"
+        assert f'data-answer="{dec_id}"' in got[f"{key}Recovered"]["html"]
+        assert got[f"{key}Recovered"]["count"] == 2
+
+    assert 'data-citation-id="ruling-710"' in got["offlineFallback"]["html"]
+    assert "Stale offline wording." in got["offlineFallback"]["html"]
+    assert 'data-citation-id="ruling-710"' in got["onlineReopen"]["html"]
+    assert "Current live wording." in got["onlineReopen"]["html"]
+    assert "Stale offline wording." not in got["onlineReopen"]["html"]
+
+    assert 'data-failed-item="ruling-711"' in got["offlineErr"]["html"]
+    assert 'data-citation-id="ruling-711"' in got["onlineRetry"]["html"]
+    assert "Fresh server wording after reconnect." in got["onlineRetry"]["html"]
+    assert "Old saved snapshot wording." not in got["onlineRetry"]["html"]
+    assert 'data-citation-id="ruling-711"' in got["onlineReload"]["html"]
+    assert "Fresh server wording after reconnect." in got["onlineReload"]["html"]
+    assert "Old saved snapshot wording." not in got["onlineReload"]["html"]
+    assert got["pendingTimers"] == 0

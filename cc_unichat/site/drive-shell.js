@@ -744,25 +744,19 @@ function probeStreamSnapshot(params) {
 
 async function resolveUnknownItem(id) {
   if (!id) return null;
-  const existingCite = citationOf(id);
-  if (existingCite) return { kind: 'citation', cite: existingCite, drive: resolvedCitations.get(id)?.drive ?? view?.drive ?? null };
+  const resolvedCite = resolvedCitations.get(id);
+  const existingCite = view?.citations?.[id] ?? (resolvedCite?.cached ? null : resolvedCite?.cite ?? null);
+  if (existingCite) return { kind: 'citation', cite: existingCite, drive: resolvedCite?.drive ?? view?.drive ?? null };
   const existingAlias = laneAliasBase(id);
   if (existingAlias) return { kind: 'lane', base: existingAlias };
 
-  for (const d of view?.drives ?? knownDrives) {
-    const cached = readCachedDrive(d.id)?.view;
-    if (!cached) continue;
-    const alias = laneAliasBaseFromView(cached, id);
-    if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
-    const cite = cached.citations?.[id];
-    if (cite) { resolvedCitations.set(id, { cite, drive: d.id }); return { kind: 'citation', cite, drive: d.id }; }
-  }
-
   const seqAtStart = switchSeq;
   let probeFailed = false;
+  const liveDrives = new Set(!refreshing && view?.drive != null ? [view.drive] : []);
   const aboutView = await probeStreamSnapshot({ about: id });
   if (switchSeq !== seqAtStart) return null;
   if (aboutView) {
+    if (aboutView.drive != null) liveDrives.add(aboutView.drive);
     const alias = laneAliasBaseFromView(aboutView, id);
     if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
     if (aboutView.citations?.[id]) {
@@ -780,6 +774,7 @@ async function resolveUnknownItem(id) {
     const snap = await probeStreamSnapshot({ drive: d.id });
     if (switchSeq !== seqAtStart) return null;
     if (!snap) { probeFailed = true; continue; }
+    liveDrives.add(d.id);
     const alias = laneAliasBaseFromView(snap, id);
     if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
     if (snap.citations?.[id]) {
@@ -787,7 +782,20 @@ async function resolveUnknownItem(id) {
       return { kind: 'citation', cite: snap.citations[id], drive: d.id };
     }
   }
-  return probeFailed ? { kind: 'error' } : null;
+
+  if (probeFailed) {
+    for (const d of view?.drives ?? aboutView?.drives ?? knownDrives) {
+      if (liveDrives.has(d.id)) continue;
+      const cached = readCachedDrive(d.id)?.view;
+      if (!cached) continue;
+      const alias = laneAliasBaseFromView(cached, id);
+      if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
+      const cite = cached.citations?.[id];
+      if (cite) { resolvedCitations.set(id, { cite, drive: d.id, cached: true }); return { kind: 'citation', cite, drive: d.id }; }
+    }
+    return { kind: 'error' };
+  }
+  return null;
 }
 
 function classicViewUrl(hashHref) {
@@ -2199,6 +2207,27 @@ function reconcileDecisionReceipt(decId, dec) {
 
 async function fetchItem(id, force = false) {
   if (!id || (!force && fetchedItems.has(id))) return null;
+  const isValidItem = (data) => {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+    if (typeof data.id !== 'string' || !data.id || data.id !== id) return false;
+    if (data.kind === 'decision') {
+      return /^(?:dec-|[\w.-]+\/[\w.-]+#\d+(?:\.\d+)?@)/i.test(id)
+        && typeof data.open === 'boolean'
+        && Array.isArray(data.options)
+        && data.options.every((o) => typeof o === 'string' && o.length > 0);
+    }
+    if (data.kind === 'page') {
+      return id.startsWith('page-')
+        && Array.isArray(data.blocks)
+        && Boolean(data.rows && typeof data.rows === 'object' && !Array.isArray(data.rows));
+    }
+    if (data.kind === 'change') {
+      return (/^[\w.-]+\/[\w.-]+#\d+(?:\.\d+)?$/i.test(id) || /^(?:change|chg)-/i.test(id))
+        && typeof data.status === 'string'
+        && data.status.length > 0;
+    }
+    return false;
+  };
   const seqAtStart = switchSeq;
   const genAtStart = decisionSeenGen.get(id) ?? 0;
   const msgGenAtStart = streamMsgGen;
@@ -2208,13 +2237,33 @@ async function fetchItem(id, force = false) {
   itemFetchSeq.set(id, myFetch);
   const existing = fetchedItems.get(id);
   if (!existing || typeof existing !== 'object') fetchedItems.set(id, null);
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = 0;
   try {
     let row = null;
-    const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
-      headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
+    const read = (async () => {
+      const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
+        headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      const httpError = !res.ok && res.status && res.status !== 404;
+      const body = res.ok ? await res.json() : null;
+      return { ok: res.ok, httpError, body };
+    })();
+    read.catch(() => {});
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller?.abort();
+        reject(new Error('Item fetch timeout'));
+      }, 4000);
     });
-    const httpError = !res.ok && res.status && res.status !== 404;
-    if (res.ok) row = await res.json();
+    const { ok, httpError, body } = await Promise.race([read, timeout]);
+    clearTimeout(timer);
+    timer = 0;
+    if (ok) {
+      if (!isValidItem(body)) throw new Error('Invalid item response');
+      row = body;
+    }
     if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
     const rowSeq = row?.kind === 'decision' ? answerSeqOf(row.answer_seq) : null;
     const viewSeq = answerSeqOf(view?.decisions?.[id]?.answer_seq);
@@ -2269,6 +2318,7 @@ async function fetchItem(id, force = false) {
     }
     return null;
   } finally {
+    clearTimeout(timer);
     if (itemFetchSeq.get(id) === myFetch) itemFetchSeq.delete(id);
   }
 }
@@ -2779,6 +2829,9 @@ window.addEventListener('hashchange', () => {
   for (const [id, item] of fetchedItems) {
     if (item === 'error') fetchedItems.delete(id);
   }
+  for (const [id, entry] of resolvedCitations) {
+    if (entry?.cached) resolvedCitations.delete(id);
+  }
   if (
     route.page === 'queue'
     && !queueTargetId()
@@ -3232,6 +3285,7 @@ document.addEventListener('click', (event) => {
   if (retryItem) {
     const id = retryItem.dataset.retryItem;
     if (fetchedItems.get(id) === 'error') fetchedItems.delete(id);
+    if (resolvedCitations.get(id)?.cached) resolvedCitations.delete(id);
     render();
     return;
   }
