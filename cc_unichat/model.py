@@ -238,7 +238,9 @@ class Effect:
 
 
 def box_waiter(s: Subject) -> bool:
-    return s.open and HOLD_BOX in s.wait.until and (isinstance(s, Task) or (isinstance(s, Run) and s.held is not None))
+    return (isinstance(s, Task) or (isinstance(s, Run) and s.held is not None)) and (
+        s.wait is not None and HOLD_BOX in s.wait.until
+    )
 
 
 @dataclass(frozen=True)

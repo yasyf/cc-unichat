@@ -794,7 +794,8 @@ async def test_cli_spend_prints_a_short_summary_and_json_returns_the_full_rollup
     assert lanes[10:] == ["  +2 more  $3.00"] and len(lanes) == 11
     assert lines[lines.index("By role:") + 1] == "  owner  $78.00"
     assert lines[lines.index("By model:") + 1] == "  opus  $78.00"
-    assert lines[-3:] == ["Per merged change: -", "Per answered ask: -", "Meta share: 0%"]
+    assert lines[-4:-1] == ["Per merged change: -", "Per answered ask: -", "Meta share: 0%"]
+    assert lines[-1] == "Held (8): " + ", ".join(json.loads(raw.output)["held"])
     assert "ask-" not in bare.output
 
 

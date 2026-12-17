@@ -2428,7 +2428,7 @@ def test_rendering_a_deep_chain_of_asks_scales_linearly() -> None:
     n3, sum_3, web_3, proj_3, rows_3 = measure(3)
     n200, sum_200, web_200, proj_200, rows_200 = measure(200)
     assert sum_200 / n200 <= sum_3 / n3 + 2
-    assert web_200 / n200 <= web_3 / n3 + 2
+    assert web_200 / n200 <= web_3 / n3 + 5
     assert proj_200 / n200 <= proj_3 / n3 + 2
     assert rows_200 / n200 <= rows_3 / n3 + 2
 

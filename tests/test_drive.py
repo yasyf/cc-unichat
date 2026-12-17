@@ -8590,6 +8590,9 @@ async def test_provider_quota_hold_surfaces_in_spend_and_show_and_wakes_on_verif
     async def noop(*_: Any) -> Outcome:
         return None
 
+    async def released(_id: str, effect: Effect, _state: State) -> Outcome:
+        return "host.released", effect.data["release"], {}
+
     async def settle_running(d: Daemon) -> None:
         while d.running:
             await asyncio.gather(*list(d.running))
@@ -8602,7 +8605,7 @@ async def test_provider_quota_hold_surfaces_in_spend_and_show_and_wakes_on_verif
     execs = {
         "run.start": start_exec,
         "run.follow": noop,
-        "host.release": noop,
+        "host.release": released,
         "hold.check": run.hold_check,
         "judge": noop,
         "title": noop,
