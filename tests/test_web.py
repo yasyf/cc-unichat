@@ -10809,5 +10809,79 @@ async def test_drive_shell_moves_answered_row_out_of_waiting_and_keeps_receipt_a
         if width <= 720:
             assert all(box["height"] >= 44 for box in got["boxes"].values())
 
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=time.time)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]}],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit("decision.answered", dec1, {"answer": "Keep single", "source": "web"})
+
+    channel = web.Web(daemon)
+    live_server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    live_base = f"http://127.0.0.1:{live_server.sockets[0].getsockname()[1]}/"
+    undo_wait = f"""(async () => {{
+      const dec1 = {json.dumps(dec1)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label) => new Promise((r, rej) => {{
+        const end = performance.now() + 8000;
+        const tick = () => pred() ? r() : performance.now() > end ? rej(new Error(label)) : requestAnimationFrame(tick);
+        tick();
+      }});
+      const snap = () => ({{
+        headerState: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+        waitingCount: document.querySelector('.ds-nav-count')?.textContent?.trim() ?? null,
+        waitingKeys: [...document.querySelectorAll('.ds-nav-list li')].map((li) => li.dataset.key),
+        answeredCount:
+          document.querySelector('.ds-answered-fold > summary span:last-child')?.textContent?.trim() ?? null,
+        cardMeta: document.querySelector('.ds-card .ds-meta')?.textContent?.trim() ?? '',
+        receipt: document.querySelector('.ds-receipt')?.textContent?.trim() ?? '',
+        hasPick: Boolean(document.querySelector(`[data-answer="${{dec1}}"]`)),
+      }});
+      await waitFor(() => Boolean(document.querySelector(`[data-undo="${{dec1}}"]`)), 'ready');
+      document.querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(document.querySelector(`[data-answer="${{dec1}}"]`))
+        && (document.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Undone'), 'pick');
+      await raf2();
+      const onPick = snap();
+      await waitFor(
+        () => (document.querySelector('.ds-card .ds-meta')?.textContent ?? '').toLowerCase().includes('waiting'),
+        'refresh',
+      );
+      await raf2();
+      document.documentElement.dataset.probe = JSON.stringify({{ onPick, afterRefresh: snap() }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{live_base}?shell=drive&clearCache=1#/item/{dec1}?drive={d1}",
+            tmp_path / "grouping-live-undo",
+            size=(1280, 800),
+            wait=undo_wait,
+        )
+        live = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    finally:
+        live_server.close()
+
+    for key in ("onPick", "afterRefresh"):
+        assert "1 waiting on you" in live[key]["headerState"]
+        assert "Nothing waits on you" not in live[key]["headerState"]
+        assert live[key]["waitingCount"] == "1"
+        assert live[key]["waitingKeys"] == [f"nav-{dec1}"]
+        assert live[key]["answeredCount"] is None
+        assert "Decision 1 of 1" in live[key]["cardMeta"]
+        assert "✓ Undone" in live[key]["receipt"] and live[key]["hasPick"] is True
+    assert "waiting" not in live["onPick"]["cardMeta"].lower()
+    assert "waiting" in live["afterRefresh"]["cardMeta"].lower()
+
 
 

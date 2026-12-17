@@ -374,6 +374,8 @@ function waitingQueueItems() {
   });
 }
 
+const decisionQueueItem = (dec) => ({ id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change ?? null, ...(dec.applet ? { applet: dec.applet } : {}) });
+
 function activeDecisionContext() {
   if (!view) return null;
   const list = waitingQueueItems();
@@ -386,7 +388,7 @@ function activeDecisionContext() {
     const dec = decisionOf(route.id);
     if (dec) {
       focusId = dec.id;
-      return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false };
+      return { item: decisionQueueItem(dec), index: -1, total: list.length, fromQueue: false };
     }
     const ch = changeOf(route.id);
     if (ch) {
@@ -407,7 +409,7 @@ function activeDecisionContext() {
     const dec = decisionOf(did);
     if (dec) {
       focusId = dec.id;
-      return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false, expandPage: true };
+      return { item: decisionQueueItem(dec), index: -1, total: list.length, fromQueue: false, expandPage: true };
     }
     return { loadingItem: did };
   }
@@ -421,7 +423,7 @@ function activeDecisionContext() {
     const dec = decisionOf(requested);
     if (dec) {
       focusId = dec.id;
-      return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false };
+      return { item: decisionQueueItem(dec), index: -1, total: list.length, fromQueue: false };
     }
   }
   const picked = list.find((q) => q.id === focusId) ?? null;
@@ -431,7 +433,7 @@ function activeDecisionContext() {
   }
   const focusedDec = focusId ? view.decisions?.[focusId] : null;
   if (focusedDec) {
-    return { item: { id: focusedDec.id, kind: focusedDec.change ? 'change' : 'decision', title: focusedDec.title, options: focusedDec.options, change: focusedDec.change }, index: -1, total: list.length, fromQueue: false };
+    return { item: decisionQueueItem(focusedDec), index: -1, total: list.length, fromQueue: false };
   }
   const first = list[0] ?? null;
   if (!first) {
@@ -1361,8 +1363,13 @@ async function fetchItem(id, force = false) {
       fetchedItems.set(id, row);
       if (row.kind === 'decision') {
         if (view?.decisions && id in view.decisions) {
-          if (!row.open && view.queue) view.queue = view.queue.filter((q) => q.id !== id);
-          view.decisions[id] = { ...view.decisions[id], ...row };
+          const merged = { ...view.decisions[id], ...row };
+          view.decisions[id] = merged;
+          if (!row.open) {
+            if (view.queue) view.queue = view.queue.filter((q) => q.id !== id);
+          } else if (!(view.queue ?? []).some((q) => q.id === id)) {
+            view.queue = [decisionQueueItem(merged), ...(view.queue ?? [])];
+          }
         }
         reconcileDecisionReceipt(id, row);
         if (view) writeCachedDrive(view.drive, view);
