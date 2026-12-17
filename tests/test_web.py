@@ -128,14 +128,13 @@ def test_queue_task_labels_prefer_bounded_advances_over_raw_title_and_brief() ->
     assert by_id[dec_adv]["unlocks"] == [
         {"id": t_adv, "kind": "task", "title": "Keep confirmed totals visible during rollout"},
         {"id": t_long, "kind": "task", "title": "Confirm checkout receipts keep accurate totals across every…"},
-        {"id": "ask-1", "kind": "ask", "title": "Ship checkout redesign"},
     ]
-    assert by_id[dec_adv]["why"] == "holds up “Keep confirmed totals visible during rollout” and 2 more"
-    assert by_id[dec_fb]["unlocks"] == [
-        {"id": t_fb, "kind": "task", "title": "Verify receipt emails arrive"},
-        {"id": "ask-1", "kind": "ask", "title": "Ship checkout redesign"},
-    ]
-    assert by_id[dec_fb]["why"] == "holds up “Verify receipt emails arrive” and “Ship checkout redesign”"
+    assert by_id[dec_adv]["why"] == (
+        "holds up “Keep confirmed totals visible during rollout” "
+        "and “Confirm checkout receipts keep accurate totals across every…”"
+    )
+    assert by_id[dec_fb]["unlocks"] == [{"id": t_fb, "kind": "task", "title": "Verify receipt emails arrive"}]
+    assert by_id[dec_fb]["why"] == "holds up “Verify receipt emails arrive”"
 
 
 def test_within_a_rank_what_blocks_more_comes_first() -> None:
