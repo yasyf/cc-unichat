@@ -994,7 +994,7 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
         d.submit("lane.asked", lane_id, {"text": "ECHO_META first"})
         r1 = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None))
         assert r1.outcome == "ok"
-        assert "model=claude-haiku-5-5" in (r1.result or "")
+        assert "model=us.anthropic.claude-haiku-5-5" in (r1.result or "")
         pid1, sid1 = r1.pid, r1.session
 
         d.submit("lane.configured", lane_id, {"model": "pi:claude-sonnet-5-5", "driver": pi.DRIVER})
