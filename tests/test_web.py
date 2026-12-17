@@ -20426,3 +20426,332 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
     assert miss["scrollRestoration"] == "auto"
     assert miss["scrollCalls"] == []
     assert miss["scrollY"] <= 12
+
+
+@pytest.mark.anyio
+async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_320.0)
+    daemon.submit("owner.said", "web/maple", {"text": "Maple warehouse"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-maple", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Monthly snapshot pass", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Archive monthly ledger?",
+                "blocks": [
+                    {"kind": "text", "text": "Monthly archive cadence controls cold replica retention."},
+                    {"kind": "options", "options": [{"label": "Archive"}, {"label": "Keep"}]},
+                ],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Archive monthly ledger?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": "Supporting context: {lane-willow|Willow lane} · {ruling-41|Ledger rule}",
+                }
+            ],
+        },
+    )
+    daemon.submit("owner.said", "web/willow", {"text": "Willow catalog"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-willow", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Catalog replay check", "needs": {"node": "work"}})
+    daemon.submit("decide", d_b, {"doc": QUESTION | {"title": "Rotate catalog key?"}})
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-41",
+                wait=None,
+                words="Keep monthly ledger snapshots bounded before rotation.",
+                scope="maple-cap",
+                at=1_700_000_120.0,
+                source="note-41",
+            )
+        )
+    )
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    held_lane: str | None = None
+    probe_started, release_probe, probe_closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        if held_lane and f"about={held_lane}" in query:
+            probe_started.set()
+            await release_probe.wait()
+            try:
+                await orig_stream(reader, writer, after, query)
+            finally:
+                probe_closed.set()
+            return
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    lane_route = "#/item/lane-willow"
+    cite_route = "#/item/ruling-41"
+    tab_key = {"key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "nativeVirtualKeyCode": 9}
+    enter_key = {
+        "key": "Enter",
+        "code": "Enter",
+        "text": "\r",
+        "windowsVirtualKeyCode": 13,
+        "nativeVirtualKeyCode": 13,
+    }
+
+    async def drive_supporting_order(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        nonlocal held_lane
+        tab, session = "", ""
+
+        async def press(key: dict[str, object]) -> None:
+            for kind in ("keyDown", "keyUp"):
+                await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
+
+        async def click_shadow_link(route: str, label: str) -> None:
+            expr = f"""(async () => {{
+              const deepAt = (x, y) => {{
+                let hit = document.elementFromPoint(x, y);
+                while (hit?.shadowRoot) {{
+                  const inner = hit.shadowRoot.elementFromPoint(x, y);
+                  if (!inner || inner === hit) break;
+                  hit = inner;
+                }}
+                return hit;
+              }};
+              const el = document.querySelector('#ds-cc-page')?.shadowRoot
+                ?.querySelector({json.dumps(f'button.cc-link[data-cc-open="{route}"]')});
+              if (!el) return null;
+              const hitAt = () => {{
+                const r = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                if (!r || r.width <= 0 || r.height <= 0) return null;
+                const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                const hit = deepAt(x, y);
+                return hit && el.contains(hit) ? [x, y] : null;
+              }};
+              let pt = hitAt();
+              if (!pt) {{
+                el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                await {raf2};
+                pt = hitAt();
+              }}
+              return pt;
+            }})()"""
+            x, y = await _cdp_poll(devtools, session, expr, f"shadow-hit:{label}")
+            await _cdp_click(devtools, session, float(x), float(y))
+
+        async def run_case(
+            width: int, height: int, mobile: bool, with_draft: bool, mode: str, tag: str
+        ) -> dict[str, Any]:
+            nonlocal tab, session, held_lane
+            if tab:
+                await devtools.call("Target.closeTarget", {"targetId": tab})
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            target = url.replace("clearCache=1", f"clearCache=1&case={tag}")
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": target}, session))["loaderId"])
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => Boolean(
+                  location.search.includes('shell=drive')
+                  && !document.querySelector('.ds-shell')?.inert
+                  && !document.querySelector('.ds-state-wait.cached, .ds-state-refresh')
+                  && document.querySelector('.ds-detail-fold > summary')
+                  && document.querySelector({json.dumps(f'[data-toggle-ask="{dec_a}"]')})
+                ))()""",
+                f"shell:{tag}",
+            )
+            await devtools.evaluate(
+                f"""(() => {{
+                  window.__citeTrusted = [];
+                  window.addEventListener('click', (e) => {{
+                    if (!e.isTrusted) return;
+                    const hit = e.composedPath?.().find((n) => n instanceof Element && n.matches?.('[data-cc-open]'));
+                    if (hit) {{
+                      window.__citeTrusted.push({{ open: hit.dataset.ccOpen, mode: e.detail > 0 ? 'pointer' : 'key' }});
+                    }}
+                  }}, true);
+                  const fold = document.querySelector('.ds-detail-fold');
+                  if (fold && !fold.open) fold.querySelector('summary')?.click();
+                  if ({json.dumps(with_draft)}) {{
+                    document.querySelector({json.dumps(f'[data-toggle-ask="{dec_a}"]')})?.click();
+                  }}
+                }})()""",
+                session,
+            )
+            cite_sel = f'button.cc-link.cc-cite-link[data-cc-open="{cite_route}"][data-cite-id="ruling-41"]'
+            await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const root = document.querySelector('#ds-cc-page')?.shadowRoot;
+                  const draftReady = !{json.dumps(with_draft)} || Boolean(document.querySelector('#ds-ask-input'));
+                  return Boolean(
+                    location.search.includes('shell=drive')
+                    && !document.hidden
+                    && !document.querySelector('.ds-shell')?.inert
+                    && !document.querySelector('.ds-state-wait.cached, .ds-state-refresh')
+                    && document.querySelector('.ds-detail-fold')?.open
+                    && draftReady
+                    && root?.querySelector('button.cc-link[data-cc-open="{lane_route}"]')
+                    && root?.querySelector({json.dumps(cite_sel)})
+                  );
+                }})()""",
+                f"ready:{tag}",
+            )
+            if with_draft:
+                await devtools.evaluate(
+                    """(() => {
+                      const box = document.querySelector('#ds-ask-input');
+                      box.value = 'Check monthly ledger retention';
+                      box.dispatchEvent(new Event('input', { bubbles: true }));
+                    })()""",
+                    session,
+                )
+
+            held_lane = "lane-willow"
+            probe_started.clear()
+            probe_closed.clear()
+            release_probe.clear()
+
+            if mode == "pointer":
+                await click_shadow_link(lane_route, f"lane:{tag}")
+            else:
+                await devtools.evaluate(
+                    f"""(async () => {{
+                      const el = document.querySelector('#ds-cc-page').shadowRoot
+                        .querySelector('button.cc-link[data-cc-open="{lane_route}"]');
+                      el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                      el.focus({{ preventScroll: true }});
+                      await {raf2};
+                    }})()""",
+                    session,
+                )
+                await press(enter_key)
+            await asyncio.wait_for(probe_started.wait(), timeout=5.0)
+
+            if mode == "pointer":
+                await click_shadow_link(cite_route, f"cite:{tag}")
+            else:
+                await press(tab_key)
+                active_expr = (
+                    "document.querySelector('#ds-cc-page')?.shadowRoot?.activeElement?.dataset?.ccOpen"
+                    f" === {json.dumps(cite_route)}"
+                )
+                await _cdp_poll(devtools, session, active_expr, f"tab-cite:{tag}")
+                await press(enter_key)
+
+            await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => (
+                  window.__citeTrusted.some(
+                    (e) => e.open === {json.dumps(cite_route)} && e.mode === {json.dumps(mode)}
+                  )
+                  && (document.querySelector('#cite-popover:not([hidden])')?.textContent ?? '')
+                    .includes('Keep monthly ledger snapshots bounded')
+                ))()""",
+                f"cite-open:{tag}",
+            )
+            await devtools.evaluate(raf2, session)
+
+            release_probe.set()
+            await asyncio.wait_for(probe_closed.wait(), timeout=5.0)
+            held_lane = None
+            return await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  await new Promise((r) => setTimeout(r, 150));
+                  return {{
+                    search: location.search,
+                    hashPath: location.hash.split('?')[0],
+                    shell: document.documentElement.dataset.shell ?? null,
+                    popoverOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+                    popoverText: document.querySelector('#cite-popover')?.textContent?.trim() ?? '',
+                    hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
+                    draft: document.querySelector('#ds-ask-input')?.value ?? null,
+                    trusted: window.__citeTrusted,
+                  }};
+                }})()""",
+                session,
+            )
+
+        cases = (
+            ("desktop_no_draft_pointer", 1280, 720, False, False, "pointer"),
+            ("desktop_draft_key", 1280, 720, False, True, "key"),
+            ("phone_no_draft_key", 390, 844, True, False, "key"),
+            ("phone_draft_pointer", 390, 844, True, True, "pointer"),
+        )
+        out = {name: await run_case(w, h, mob, draft, mode, name) for name, w, h, mob, draft, mode in cases}
+        return json.dumps(out), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_supporting_order)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_a}?drive={d_a}",
+            tmp_path / "supporting-cite-order",
+            size=(1280, 720),
+        )
+    finally:
+        held_lane = None
+        release_probe.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    for name, with_draft, mode in (
+        ("desktop_no_draft_pointer", False, "pointer"),
+        ("desktop_draft_key", True, "key"),
+        ("phone_no_draft_key", False, "key"),
+        ("phone_draft_pointer", True, "pointer"),
+    ):
+        res = got[name]
+        assert "shell=drive" in res["search"] and res["shell"] == "drive", (name, res)
+        assert res["hashPath"] == f"#/queue/{dec_a}", (name, res)
+        assert res["popoverOpen"] is True, (name, res)
+        assert "Keep monthly ledger snapshots bounded before rotation." in res["popoverText"], (name, res)
+        assert res["hasNotice"] is False, (name, res)
+        assert res["draft"] == ("Check monthly ledger retention" if with_draft else None), (name, res)
+        assert res["trusted"] == [
+            {"open": lane_route, "mode": mode},
+            {"open": cite_route, "mode": mode},
+        ], (name, res)
