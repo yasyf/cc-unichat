@@ -7347,7 +7347,11 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
         await devtools.evaluate(ready, session)
         steps = {"view": await look()}
         if case == "alias-card":
+            await devtools.evaluate("window.mark = frames", session)
             await click(f'.answered [data-undo="{a}"]')
+            await devtools.evaluate(
+                "(async () => { await settled(); while (frames <= mark) await raf2(); })()", session
+            )
             steps["card"] = await look()
         if case not in ("own", "conflict"):
             for kind in ("keyDown", "keyUp"):
