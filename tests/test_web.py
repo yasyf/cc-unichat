@@ -12680,6 +12680,20 @@ async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_h
         },
     )
     dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit("owner.said", "web/d2", {"text": "Orchard index"})
+    d2 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d2, {"question": "route", "lane": "lane-two", "channel": None})
+    daemon.submit("task", d2, {"brief": "Refresh shard map", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d2,
+        {
+            "doc": {
+                "title": "Keep cold replicas?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Drop"}]}],
+            }
+        },
+    )
 
     channel = web.Web(daemon)
     orig_served, orig_stream = web.served, channel.stream
@@ -12760,9 +12774,10 @@ async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_h
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
 
     wait_js = f"""(async () => {{
-      const d1 = {json.dumps(d1)}, dec1 = {json.dumps(dec1)};
+      const d1 = {json.dumps(d1)}, d2 = {json.dumps(d2)}, dec1 = {json.dumps(dec1)};
       const frame = document.getElementById('app');
       const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const hashDrive = () => new URLSearchParams(win().location.hash.split('?')[1] || '').get('drive');
       const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
         const end = performance.now() + ms;
@@ -12822,23 +12837,35 @@ async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_h
       await raf2();
       const afterKeyU = snap();
 
-      // Nav routes: #/now, #/agents, #/history hand off to classic instead of showing first decision Picks
+      // Nav routes: #/now, #/agents, #/history carry selected drive when the link lacks one
       const navRoutes = {{}};
-      for (const name of ['now', 'agents', 'history']) {{
-        frame.src = `/?shell=drive#/${{name}}?drive=${{d1}}`;
+      win().localStorage.setItem('ccu:drive', d2);
+      const handoffNav = async (hash, expectedPath, label) => {{
+        if (!win().location.search.includes('shell=drive')) {{
+          frame.src = `/?shell=drive#/queue/${{dec1}}?drive=${{d1}}`;
+          await waitFor(() => win().location.search.includes('shell=drive') && Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"]`)), `init-${{label}}`);
+        }}
+        win().location.hash = hash;
         await waitFor(() => (
           win().location.search === ''
-          && doc()?.querySelector('#navigation a.nav-link.active')?.getAttribute('href')?.split('?')[0] === `#/${{name}}`
-        ), `nav-${{name}}`);
+          && doc()?.querySelector('#navigation a.nav-link.active')?.getAttribute('href')?.split('?')[0] === expectedPath
+          && Boolean(doc()?.querySelector('.drive-link.selected'))
+        ), `nav-${{label}}`);
         await raf2();
-        navRoutes[name] = {{
+        return {{
           search: win().location.search,
           shell: doc()?.documentElement?.dataset?.shell ?? null,
           hashPath: win().location.hash.split('?')[0],
+          hashDrive: hashDrive(),
+          selectedDrive: doc()?.querySelector('.drive-link.selected')?.dataset?.drive ?? null,
           activeHref: doc()?.querySelector('#navigation a.nav-link.active')?.getAttribute('href')?.split('?')[0] ?? '',
           hasPick: Boolean(doc()?.querySelector('.ds-pick-btn, [data-answer]')),
         }};
+      }};
+      for (const name of ['now', 'agents', 'history']) {{
+        navRoutes[name] = await handoffNav(`#/${{name}}`, `#/${{name}}`, name);
       }}
+      navRoutes.explicit = await handoffNav(`#/now?drive=${{d2}}`, '#/now', 'explicit');
 
       document.documentElement.dataset.probe = JSON.stringify({{
         afterFastGetUndo, afterHeldGetUndo, conflictSnap, afterKeyU, navRoutes,
@@ -12877,9 +12904,20 @@ async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_h
             "search": "",
             "shell": None,
             "hashPath": f"#/{name}",
+            "hashDrive": d1,
+            "selectedDrive": d1,
             "activeHref": f"#/{name}",
             "hasPick": False,
         }
+    assert got["navRoutes"]["explicit"] == {
+        "search": "",
+        "shell": None,
+        "hashPath": "#/now",
+        "hashDrive": d2,
+        "selectedDrive": d2,
+        "activeHref": "#/now",
+        "hasPick": False,
+    }
 
 
 @pytest.mark.anyio

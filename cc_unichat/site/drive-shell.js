@@ -517,8 +517,10 @@ function activeAppletPreview(id) {
   });
 }
 
+const DRIVE_NAV_PAGES = new Set(['now', 'agents', 'history']);
+
 const isUnsupportedRoute = (r) => (
-  ['lane', 'priority', 'project', 'now', 'agents', 'history'].includes(r.page)
+  ['lane', 'priority', 'project'].includes(r.page) || DRIVE_NAV_PAGES.has(r.page)
   || (r.page === 'item' && /^(?:task|run|ask)-|^page-(?!dec-)/i.test(r.id))
   || (r.page === 'page' && !r.id?.startsWith('page-dec-'))
 );
@@ -692,7 +694,14 @@ async function resolveUnknownItem(id) {
   return null;
 }
 
-const classicViewUrl = (hashHref) => `${location.pathname}${hashHref}`;
+function classicViewUrl(hashHref) {
+  const parsed = readRoute(hashHref);
+  const drive = switching ? switching.drive : (view?.drive ?? streamDrive);
+  const href = DRIVE_NAV_PAGES.has(parsed.page) && !parsed.params.has('drive') && drive != null
+    ? withDrive(hashHref, drive)
+    : hashHref;
+  return `${location.pathname}${href}`;
+}
 
 function syncRoute(hash = location.hash) {
   route = readRoute(hash);
