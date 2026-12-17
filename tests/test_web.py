@@ -8971,3 +8971,672 @@ def test_directly_linked_finished_drive_shows_manual_title() -> None:
         assert expected in summary and did not in summary and did.capitalize() not in summary
         assert f'data-drive="{d_live}"' in menu and 'data-drive=""' in menu and did not in menu
         assert f">{expected}</h1>" in got[key]["head"] and got[key]["title"] == expected
+
+
+@pytest.mark.anyio
+async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_reconciles_slack_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for path in ("/applet-preview.js", "/drive-shell.js", "/drive-shell.css", "/drive-shell-fixture.json"):
+        assert web.served(path, "t")[0] == 200
+    fixture = json.loads((web.SITE / "drive-shell-fixture.json").read_text())
+    assert len(fixture["snapshots"]) >= 2
+    assert any(
+        len(d["options"]) == 11 for snap in fixture["snapshots"].values() for d in snap["view"]["decisions"].values()
+    )
+
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+
+    def make_drive(src: str, title: str, lane: str) -> str:
+        daemon.submit("owner.said", src, {"text": title})
+        aid = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", aid, {"question": "route", "lane": lane, "channel": None})
+        daemon.submit("task", aid, {"brief": f"Hidden task {lane}", "needs": {"node": "work"}})
+        return aid
+
+    d1 = make_drive("web/d1", "Harbor sync", "lane-one")
+    opts11 = [f"Choice {i}" for i in range(1, 12)]
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Pick archive move?",
+                "blocks": [
+                    {"kind": "text", "text": "Deciding difference between move modes."},
+                    {"kind": "options", "recommended": "Choice 1", "options": [{"label": o} for o in opts11]},
+                ],
+            }
+        },
+    )
+    dec11 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {
+                        "kind": "options",
+                        "recommended": "Keep single",
+                        "options": [{"label": "Keep single"}, {"label": "Allow overlap"}],
+                    },
+                ],
+            }
+        },
+    )
+    dec_race = f"dec-{daemon.state.seq}"
+    d2 = make_drive("web/d2", "Meridian billing", "lane-two")
+    daemon.submit("decide", d2, {"doc": QUESTION | {"title": "Retry invoices?"}})
+    dec2 = f"dec-{daemon.state.seq}"
+
+    channel, release_d2 = web.Web(daemon), asyncio.Event()
+    orig_stream, orig_served = channel.stream, web.served
+
+    async def delayed_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        if f"drive={d2}" in query and not release_d2.is_set():
+            await release_d2.wait()
+        await orig_stream(reader, writer, after, query)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/release-d2":
+            release_d2.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/slack-win":
+            daemon.submit("decision.answered", dec_race, {"answer": "Keep single", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(channel, "stream", delayed_stream)
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_default = """(async () => {
+      await window.__ccuReady();
+      document.documentElement.dataset.probe = JSON.stringify({
+        shell: document.documentElement.dataset.shell ?? null,
+        hasLegacyNav: Boolean(document.querySelector('#navigation a')),
+        hasDriveShell: Boolean(document.querySelector('.ds-shell')),
+      });
+    })()"""
+
+    wait_shell = f"""(async () => {{
+      const d1 = {json.dumps(d1)}, d2 = {json.dumps(d2)}, dec11 = {json.dumps(dec11)}, decRace = {json.dumps(dec_race)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred) => new Promise((r, rej) => {{
+        const end = performance.now() + 4000;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      await window.__ccuReady();
+      await raf2();
+      const bodyText = document.body.innerText;
+      const swRect = document.querySelector('.ds-switcher .drive-trigger').getBoundingClientRect();
+      const initial = {{
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+        switcherVisible: swRect.width > 0 && swRect.height >= 44,
+        navCount: document.querySelectorAll('.ds-nav-list a').length,
+        leaks: ['Hidden task', 'holds up', d1, dec11, decRace].filter((s) => bodyText.includes(s)),
+        kbds: [...document.querySelectorAll('.ds-card kbd')].map((k) => k.textContent.trim()),
+      }};
+      // 11-option digit guard: type 1,0 and 1,1 -> no answer or saved state
+      for (const k of ['1', '0', '1', '1']) {{
+        document.body.dispatchEvent(new KeyboardEvent('keydown', {{ key: k, bubbles: true, cancelable: true }}));
+      }}
+      await new Promise((r) => setTimeout(r, 40));
+      const afterDigits = document.querySelector(`[data-key="receipt-${{dec11}}"]`)?.textContent?.trim() ?? '';
+      // Deliberately pick 10th option ("Choice 10")
+      document.querySelector(`[data-toggle-all="${{dec11}}"]`).click();
+      await raf2();
+      document.querySelector(`[data-inspect-opt="${{dec11}}"][data-opt-label="Choice 10"]`).click();
+      await raf2();
+      document.querySelector(`[data-answer="${{dec11}}"][data-value="Choice 10"]`).click();
+      const recText = (id) => document.querySelector(`[data-key="receipt-${{id}}"]`)?.textContent?.trim() ?? '';
+      await waitFor(() => recText(dec11).includes('Saved'));
+      const afterPick10 = recText(dec11);
+
+      // Slack-race: Slack answers Keep single before web taps Allow overlap
+      document.querySelector(`.ds-nav-list a[href*="${{decRace}}"]`).click();
+      await waitFor(() => Boolean(document.querySelector(`[data-inspect-opt="${{decRace}}"]`)));
+      document.querySelector(`[data-inspect-opt="${{decRace}}"][data-opt-label="Allow overlap"]`).click();
+      await raf2();
+      await fetch('/test/slack-win');
+      document.querySelector(`[data-answer="${{decRace}}"][data-value="Allow overlap"]`).click();
+      await waitFor(() => recText(decRace).includes('Already answered'));
+      const afterRace = {{
+        receipt: recText(decRace),
+        recorded: [...document.querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+      }};
+
+      // Delayed drive switch to d2 -> immediate named loading, zero stale rows/buttons
+      document.querySelector('.ds-switcher .drive-trigger').click();
+      await raf2();
+      document.querySelector(`.drive-link[data-drive="${{d2}}"]`).click();
+      await raf2();
+      const duringSwitch = {{
+        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+        mainText: document.querySelector('#main')?.innerText?.trim(),
+        hasOldDecision: document.body.innerText.includes('Allow overlap'),
+        answerBtns: document.querySelectorAll('[data-answer]').length,
+      }};
+      await fetch('/test/release-d2');
+      await waitFor(() => document.body.innerText.includes('Retry invoices?'));
+      const afterD2 = {{
+        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+        question: document.querySelector('.ds-question')?.textContent?.trim(),
+      }};
+      // Cached switch back to d1
+      document.querySelector('.ds-switcher .drive-trigger').click();
+      await raf2();
+      document.querySelector(`.drive-link[data-drive="${{d1}}"]`).click();
+      await raf2();
+      const backCached = {{
+        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+        lastMetric: window.__ccuShellMetrics.at(-1),
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{
+        initial, afterDigits, afterPick10, afterRace, duringSwitch, afterD2, backCached,
+      }});
+    }})()"""
+
+    try:
+        dom_def, _ = await picture.capture(
+            f"{base}#/queue?drive={d1}", tmp_path / "def", size=(390, 844), wait=wait_default
+        )
+        dom_sh, _ = await picture.capture(
+            f"{base}?shell=drive#/queue?drive={d1}", tmp_path / "sh", size=(390, 844), wait=wait_shell
+        )
+    finally:
+        release_d2.set()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    def_got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom_def)[1]))
+    assert def_got == {"shell": None, "hasLegacyNav": True, "hasDriveShell": False}
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom_sh)[1]))
+    assert got["initial"] == {
+        "overflow": False,
+        "switcherVisible": True,
+        "navCount": 2,
+        "leaks": [],
+        "kbds": [],
+    }
+    assert got["afterDigits"] == ""
+    assert "✓ Saved · Choice 10" in got["afterPick10"]
+    assert daemon.state[dec11].answer == "Choice 10"
+    assert "Already answered: “Keep single”" in got["afterRace"]["receipt"]
+    assert "✓ Saved" not in got["afterRace"]["receipt"]
+    assert got["afterRace"]["recorded"] == ["Keep single"]
+    assert daemon.state[dec_race].answer == "Keep single"
+    assert got["duringSwitch"]["trigger"] == "Meridian billing"
+    assert "Opening Meridian billing…" in got["duringSwitch"]["mainText"]
+    assert got["duringSwitch"]["hasOldDecision"] is False and got["duringSwitch"]["answerBtns"] == 0
+    assert got["afterD2"] == {"trigger": "Meridian billing", "question": "Retry invoices?"}
+    assert got["backCached"]["trigger"] == "Harbor sync" and got["backCached"]["lastMetric"]["cached"] is True
+    assert daemon.state[dec2].open is True
+
+
+def test_applet_preview_sandbox_practice_isolation_and_eleven_option_guard() -> None:
+    site = (web.SITE / "app.js").read_text()
+    preview_uri = (web.SITE / "applet-preview.js").resolve().as_uri()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    opts3 = ["Sliding TTL with LRU", "Fixed TTL window", "Adaptive frequency cap"]
+    opts11 = [
+        "3 days hot",
+        "7 days hot",
+        "14 days hot",
+        "21 days hot",
+        "30 days hot",
+        "45 days warm",
+        "60 days warm",
+        "90 days warm",
+        "120 days cold",
+        "180 days cold archive",
+        "365 days cold archive",
+    ]
+    dec42 = {
+        "id": "dec-42",
+        "open": True,
+        "title": "Choose session cache eviction policy",
+        "options": opts3,
+        "doc": {
+            "title": "Choose session cache eviction policy",
+            "blocks": [{"kind": "options", "recommended": opts3[0], "options": [{"label": o} for o in opts3]}],
+        },
+    }
+    dec43 = {
+        "id": "dec-43",
+        "open": True,
+        "title": "Pick default log retention schedule",
+        "options": opts11,
+        "doc": {
+            "title": "Pick default log retention schedule",
+            "blocks": [{"kind": "options", "recommended": "90 days warm", "options": [{"label": o} for o in opts11]}],
+        },
+    }
+    key_fn = site.rsplit("document.addEventListener('keydown', ", 1)[1].split("\n});\n", 1)[0] + "\n}"
+    hash42 = "#/item/dec-42?drive=ask-1&applet=./cache-policy-applet.html"
+    script = "\n".join(
+        [
+            f"import * as appletPreview from {json.dumps(preview_uri)};",
+            f"const dec42 = {json.dumps(dec42)}, dec43 = {json.dumps(dec43)};",
+            "let view = {",
+            "  drive: 'ask-1', changes: {}, pages: {}, asks: {},",
+            "  queue: [",
+            "    { id: 'dec-42', kind: 'decision', options: dec42.options, title: dec42.title },",
+            "    { id: 'dec-43', kind: 'decision', options: dec43.options, title: dec43.title },",
+            "  ],",
+            "  decisions: { 'dec-42': dec42, 'dec-43': dec43 },",
+            "};",
+            "let route = {",
+            "  page: 'item', id: 'dec-42',",
+            "  params: new URLSearchParams('drive=ask-1&applet=./cache-policy-applet.html'),",
+            "};",
+            "let lastAnswer = null, goKey = 0, focusIndex = 0;",
+            f"globalThis.location = {{ href: 'http://127.0.0.1:8765/index.html{hash42}',",
+            f"  origin: 'http://127.0.0.1:8765', hash: {json.dumps(hash42)} }};",
+            "const receipts = new Map(), docs = new Map(), acts = [];",
+            "const Element = Object, $ = () => null;",
+            "const inline = (t) => esc(t), docPage = () => '', thread = () => '', answeredText = () => '';",
+            "const focusCard = () => '<card/>', isQueuePage = () => route.page === 'queue';",
+            "const focused = () => view.queue.find((q) => q.id === route.id) ?? view.queue[0];",
+            "const pageDecisionId = () => null, openComposer = () => {}, step = () => {};",
+            "const undone = () => {}, renderPage = () => {};",
+            "const act = (action, value, opts) => {",
+            "  acts.push({ action, value, confirm: Boolean(opts?.confirm) }); return Promise.resolve(true);",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "token",
+                    "focusHref",
+                    "queueHref",
+                    "actionReceipt",
+                    "decisionPreviewHTML",
+                    "currentActionItem",
+                )
+            ),
+            "const urls = {",
+            "  https: appletPreview.parseAppletUrl('https://private.example/applets/cache/'),",
+            "  sameOrigin: appletPreview.parseAppletUrl('./cache-policy-applet.html'),",
+            "  js: appletPreview.parseAppletUrl('javascript:alert(1)'),",
+            "  data: appletPreview.parseAppletUrl('data:text/html,<script>1</script>'),",
+            "  httpRemote: appletPreview.parseAppletUrl('http://example.com/applet.html'),",
+            "  creds: appletPreview.parseAppletUrl('https://user:pass@private.example/a'),",
+            "};",
+            "const liveHtml = decisionPreviewHTML(view.queue[0], urls.sameOrigin);",
+            "const refusedHtml = decisionPreviewHTML(view.queue[0], urls.js);",
+            "appletPreview.setPracticeMode(previewStore, 'dec-42', true);",
+            f"({key_fn})({{ key: '2', target: {{ closest: () => null }}, preventDefault() {{}} }});",
+            "const practiceHtml = decisionPreviewHTML(view.queue[0], urls.sameOrigin);",
+            "const practicePick = previewStore.practicePicks.get('dec-42');",
+            "const actsAfterPracticeKey = [...acts];",
+            "route = {",
+            "  page: 'queue', id: 'dec-42',",
+            "  params: new URLSearchParams('drive=ask-1&applet=./cache-policy-applet.html&practice=1'),",
+            "};",
+            "const switchedHref = focusHref('dec-43');",
+            "const filteredHref = queueHref({ show: 'decisions' });",
+            "route = {",
+            "  page: 'item', id: 'dec-43',",
+            "  params: new URLSearchParams('drive=ask-1&applet=./retention-applet.html'),",
+            "};",
+            "const elevenHtml = decisionPreviewHTML(view.queue[1], appletPreview.parseAppletUrl('./retention-applet.html'));",
+            "for (const k of ['1', '0', '1', '1']) {",
+            f"  ({key_fn})({{ key: k, target: {{ closest: () => null }}, preventDefault() {{}} }});",
+            "}",
+            "const actsAfterElevenDigits = [...acts];",
+            "console.log(JSON.stringify({",
+            "  urls, liveHtml, refusedHtml, practiceHtml, practicePick, actsAfterPracticeKey,",
+            "  switchedHref, filteredHref, elevenHtml, actsAfterElevenDigits,",
+            "}));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert got["urls"]["https"]["sandbox"] == "allow-scripts allow-same-origin allow-forms"
+    assert got["urls"]["https"]["sameOrigin"] is False
+    assert got["urls"]["sameOrigin"]["sandbox"] == "allow-scripts"
+    assert got["urls"]["sameOrigin"]["sameOrigin"] is True
+    for bad in ("js", "data", "httpRemote", "creds"):
+        assert "error" in got["urls"][bad] and "url" not in got["urls"][bad]
+    assert 'sandbox="allow-scripts"' in got["liveHtml"] and 'referrerpolicy="no-referrer"' in got["liveHtml"]
+    assert 'data-confirm="1"' in got["liveHtml"]
+    assert "applet-refused" in got["refusedHtml"] and "<iframe" not in got["refusedHtml"]
+    assert got["practicePick"] == {"label": "Fixed TTL window", "source": "host"}
+    assert got["actsAfterPracticeKey"] == []
+    assert "Practice pick · Fixed TTL window" in got["practiceHtml"] and "never sent to ccu" in got["practiceHtml"]
+    assert "data-answer=" not in got["practiceHtml"] and "data-practice-pick=" in got["practiceHtml"]
+    assert "applet=" not in got["switchedHref"] and "practice=" not in got["switchedHref"]
+    assert "applet=" not in got["filteredHref"] and "practice=" not in got["filteredHref"]
+    assert got["actsAfterElevenDigits"] == []
+    assert "<kbd>" not in got["elevenHtml"]
+    assert "Choose from all 11 options" in got["elevenHtml"]
+    assert 'data-value="180 days cold archive"' in got["elevenHtml"]
+    assert 'data-value="365 days cold archive"' in got["elevenHtml"]
+
+
+@pytest.mark.anyio
+async def test_applet_preview_slack_race_shows_pending_confirmation_never_saved_for_losing_choice(
+    tmp_path: Path,
+) -> None:
+    now = 1_700_000_100.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/1", {"text": "Backup timing rollout"})
+    drive = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", drive, {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("task", drive, {"brief": "Work item", "needs": {"node": "work"}})
+    backup_doc = {
+        "title": "Select nightly backup window",
+        "blocks": [
+            {
+                "kind": "options",
+                "recommended": "02:00 UTC maintenance window",
+                "options": [
+                    {"label": "02:00 UTC maintenance window"},
+                    {"label": "04:00 UTC rolling snapshot"},
+                    {"label": "Continuous incremental"},
+                ],
+            }
+        ],
+    }
+    daemon.submit("decide", drive, {"doc": backup_doc})
+    dec_id = f"dec-{daemon.state.seq}"
+    view0 = web.project(daemon.state, now, drive)
+    # Slack answers BEFORE the web tap arrives, while the browser still holds view0.
+    daemon.submit("decision.answered", dec_id, {"answer": "04:00 UTC rolling snapshot", "source": "slack"})
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    site = (web.SITE / "app.js").read_text()
+    preview_uri = (web.SITE / "applet-preview.js").resolve().as_uri()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    hash_race = f"#/item/{dec_id}?drive={drive}&applet=./backup-window-applet.html"
+    script = "\n".join(
+        [
+            f"import * as appletPreview from {json.dumps(preview_uri)};",
+            f"const port = {port}, ccuToken = {json.dumps(channel.token)}, decId = {json.dumps(dec_id)};",
+            f"const view0 = {json.dumps(view0, default=sorted)};",
+            "let view = view0, moments = [], lastAnswer = null, focusId = decId, focusIndex = 0;",
+            "let route = {",
+            "  page: 'item', id: decId,",
+            f"  params: new URLSearchParams('drive={drive}&applet=./backup-window-applet.html'),",
+            "};",
+            f"globalThis.location = {{ href: 'http://127.0.0.1:{port}/index.html{hash_race}',",
+            f"  origin: 'http://127.0.0.1:{port}', hash: {json.dumps(hash_race)} }};",
+            "const receipts = new Map(), drafts = new Map(), docs = new Map(), patched = {};",
+            "const CSS = { escape: (s) => String(s) };",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
+            "const inline = (t) => esc(t), docPage = () => '', thread = () => '';",
+            "const focusCard = () => '', subject = () => null, refresh = () => {};",
+            "const queueSlots = () => view.queue;",
+            "let releaseItem;",
+            "const itemGate = new Promise((r) => { releaseItem = r; });",
+            "let itemFetchStarted;",
+            "const itemStarted = new Promise((r) => { itemFetchStarted = r; });",
+            "const rawFetch = globalThis.fetch;",
+            "let actStatus = 0;",
+            "globalThis.fetch = async (u, o = {}) => {",
+            "  const p = String(u);",
+            "  const hdrs = { ...(o.headers ?? {}), ...(p === '/act' ? { Origin: `http://127.0.0.1:${port}` } : {}) };",
+            "  if (p.startsWith('/api/item/')) { itemFetchStarted(); await itemGate; }",
+            "  const res = await rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
+            "  if (p === '/act') actStatus = res.status;",
+            "  return res;",
+            "};",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "token",
+                    "formatWhen",
+                    "answeredText",
+                    "actionReceipt",
+                    "decisionPreviewHTML",
+                    "renderReceipt",
+                )
+            ),
+            "const render = () => { renderReceipt(); };",
+            fn("fetchItem", async_=True),
+            fn("act", async_=True),
+            "(async () => {",
+            "  const preview = appletPreviewFor(decId);",
+            "  const ok = await act(`answer:${decId}`, '02:00 UTC maintenance window', {",
+            "    receiptId: decId, label: '02:00 UTC maintenance window', answer: true, confirm: true,",
+            "  });",
+            "  await itemStarted;",
+            "  const pending = {",
+            "    ok, actStatus,",
+            "    receipt: actionReceipt(decId),",
+            "    footer: patched['#receipt'] ?? '',",
+            "    html: decisionPreviewHTML(view.queue[0], preview),",
+            "  };",
+            "  releaseItem();",
+            "  while (receipts.has(decId)) await new Promise((r) => setTimeout(r, 10));",
+            "  const settled = {",
+            "    receipt: actionReceipt(decId),",
+            "    footer: patched['#receipt'] ?? '',",
+            "    html: decisionPreviewHTML(view.queue[0], preview),",
+            "    recorded: decisionOf(decId)?.answer ?? null,",
+            "  };",
+            "  console.log(JSON.stringify({ pending, settled }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        assert proc.returncode == 0, stderr.decode()
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(stdout.decode())
+    pending, settled = got["pending"], got["settled"]
+    assert pending["ok"] is True and pending["actStatus"] == 200
+    assert "Pending confirmation" in pending["receipt"] and "Saved" not in pending["receipt"]
+    assert "Pending confirmation" in pending["footer"] and "Saved" not in pending["footer"]
+    assert "Saved" not in pending["html"] and " chosen" not in pending["html"]
+    assert settled["recorded"] == "04:00 UTC rolling snapshot"
+    assert "Saved" not in settled["receipt"] and "Saved" not in settled["footer"]
+    assert "04:00 UTC rolling snapshot" in settled["html"] and "superseded-note" in settled["html"]
+    assert daemon.state[dec_id].answer == "04:00 UTC rolling snapshot"
+
+
+@pytest.mark.anyio
+async def test_joined_drive_shell_applet_preview_and_active_only_reconnect_cost(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    repo = Path(__file__).resolve().parent.parent
+    types = picture.TYPES | {".json": "application/json"}
+
+    async def static_file(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            line = await reader.readline()
+            parts = line.decode("ascii", "replace").split()
+            while (hdr := await reader.readline()) not in (b"\r\n", b"\n", b""):
+                pass
+            raw_path = (parts[1] if len(parts) > 1 else "/").split("?", 1)[0].lstrip("/")
+            file = (repo / raw_path).resolve()
+            if file.is_relative_to(repo) and file.is_file():
+                writer.write(picture.response(200, file.read_bytes(), types.get(file.suffix, "application/octet-stream")))
+            else:
+                writer.write(picture.response(404, b""))
+            await writer.drain()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(static_file, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    url = (
+        f"{base}/tests/fixtures/applet-preview/index.html"
+        "?shell=drive&clearCache=1&delay=80&switchDelay=160"
+        "#/queue/dec-42?drive=ask-1&applet=./cache-policy-applet.html"
+    )
+    wait = """(async () => {
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred) => new Promise((r, rej) => {
+        const end = performance.now() + 4000;
+        const tick = () => (pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick));
+        tick();
+      });
+      await window.__ccuReady();
+      await waitFor(() => Boolean(document.querySelector('iframe.applet-frame')));
+      await raf2();
+      const frame0 = document.querySelector('iframe.applet-frame');
+      const initial = {
+        shell: document.documentElement.dataset.shell,
+        overflow: document.documentElement.scrollWidth > window.innerWidth,
+        src: frame0.getAttribute('src'),
+        sandbox: frame0.getAttribute('sandbox'),
+        header: document.querySelector('.ds-state')?.textContent?.trim(),
+        navCount: document.querySelectorAll('.ds-nav-list a').length,
+      };
+      // Practice mode toggle + pick must NOT submit and must preserve iframe node
+      document.querySelector('[data-preview-mode="practice"]').click();
+      await raf2();
+      document.querySelector('[data-practice-pick="dec-42"][data-value="Fixed TTL window"]').click();
+      await raf2();
+      const afterPractice = {
+        writes: window.__fixtureWrites.length,
+        banner: document.querySelector('.practice-banner')?.textContent?.trim() ?? '',
+        sameFrame: document.querySelector('iframe.applet-frame') === frame0,
+      };
+      // Real dashboard answer on dec-42 works
+      document.querySelector('[data-preview-mode="real"]').click();
+      await raf2();
+      document.querySelector('[data-answer="dec-42"][data-value="Sliding TTL with LRU"]').click();
+      await waitFor(() => (document.querySelector('[data-key="receipt-dec-42"]')?.textContent ?? '').includes('Saved'));
+      const afterAnswer = {
+        writes: window.__fixtureWrites.length,
+        receipt: document.querySelector('[data-key="receipt-dec-42"]')?.textContent?.trim() ?? '',
+      };
+      // Waiting row dec-43 (11 options) opens retention-applet.html, guards 10/11 digits, commits late option
+      document.querySelector('.ds-nav-list a[href*="dec-43"]').click();
+      await waitFor(() => (document.querySelector('iframe.applet-frame')?.getAttribute('src') ?? '').includes('retention-applet.html'));
+      await raf2();
+      const writesBeforeDigits = window.__fixtureWrites.length;
+      for (const k of ['1', '0', '1', '1']) {
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      const dec43Kbds = document.querySelectorAll('.applet-answer-card kbd').length;
+      const writesAfterDigits = window.__fixtureWrites.length;
+      document.querySelector('.preview-drawer-toggle').click();
+      await raf2();
+      document.querySelector('[data-answer="dec-43"][data-value="180 days cold archive"]').click();
+      await waitFor(() => (document.querySelector('[data-key="receipt-dec-43"]')?.textContent ?? '').includes('Saved'));
+      const afterDec43 = {
+        kbds: dec43Kbds,
+        digitWrites: writesAfterDigits - writesBeforeDigits,
+        receipt: document.querySelector('[data-key="receipt-dec-43"]')?.textContent?.trim() ?? '',
+      };
+      // Waiting row dec-44 opens backup-window-applet.html and reconciles Slack race without showing Saved
+      document.querySelector('.ds-nav-list a[href*="dec-44"]').click();
+      await waitFor(() => (document.querySelector('iframe.applet-frame')?.getAttribute('src') ?? '').includes('backup-window-applet.html'));
+      await raf2();
+      document.querySelector('[data-answer="dec-44"][data-value="02:00 UTC maintenance window"]').click();
+      await waitFor(() => (document.querySelector('[data-key="receipt-dec-44"]')?.textContent ?? '').includes('Confirming'));
+      const racePending = document.querySelector('[data-key="receipt-dec-44"]')?.textContent?.trim() ?? '';
+      await waitFor(() => (document.querySelector('[data-key="receipt-dec-44"]')?.textContent ?? '').includes('Already answered'));
+      const raceSettled = {
+        receipt: document.querySelector('[data-key="receipt-dec-44"]')?.textContent?.trim() ?? '',
+        superseded: document.querySelector('.superseded-note')?.textContent?.trim() ?? '',
+      };
+      // Criterion c1: finish last running item, then reconnect with active-only runs ([]) and full drive cost
+      const finished = await window.__fixtureControl.finishLastRun('ask-1', 19.5);
+      await raf2();
+      const headerAfterFinish = document.querySelector('.ds-state')?.textContent?.trim() ?? '';
+      const reconnected = await window.__fixtureControl.reconnectActiveOnly('ask-1');
+      await raf2();
+      const headerAfterReconnect = document.querySelector('.ds-state')?.textContent?.trim() ?? '';
+      // Switching drives removes prior applet immediately
+      document.querySelector('.ds-switcher .drive-trigger').click();
+      await raf2();
+      document.querySelector('.drive-link[data-drive="ask-2"]').click();
+      await raf2();
+      const duringSwitch = {
+        frames: document.querySelectorAll('iframe.applet-frame').length,
+        mainText: document.querySelector('#main')?.innerText?.trim() ?? '',
+      };
+      await waitFor(() => document.body.innerText.includes('Meridian billing retry'));
+      await raf2();
+      const afterSwitch = {
+        frames: document.querySelectorAll('iframe.applet-frame').length,
+        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim() ?? '',
+        hash: location.hash,
+      };
+      document.documentElement.dataset.probe = JSON.stringify({
+        initial, afterPractice, afterAnswer, afterDec43, racePending, raceSettled,
+        finished, headerAfterFinish, reconnected, headerAfterReconnect, duringSwitch, afterSwitch,
+      });
+    })()"""
+
+    try:
+        dom, _ = await picture.capture(url, tmp_path / "joined", size=(390, 844), wait=wait)
+    finally:
+        server.close()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["initial"]["shell"] == "drive" and got["initial"]["overflow"] is False
+    assert got["initial"]["src"].endswith("/cache-policy-applet.html")
+    assert got["initial"]["sandbox"] == "allow-scripts"
+    assert "1 running" in got["initial"]["header"] and "$42.75 today" in got["initial"]["header"]
+    assert got["afterPractice"]["writes"] == 0 and got["afterPractice"]["sameFrame"] is True
+    assert "Fixed TTL window" in got["afterPractice"]["banner"]
+    assert got["afterAnswer"]["writes"] == 1 and "✓ Saved · Sliding TTL with LRU" in got["afterAnswer"]["receipt"]
+    assert got["afterDec43"]["kbds"] == 0 and got["afterDec43"]["digitWrites"] == 0
+    assert "✓ Saved · 180 days cold archive" in got["afterDec43"]["receipt"]
+    assert "Confirming" in got["racePending"] and "Saved" not in got["racePending"]
+    assert "Already answered: “04:00 UTC rolling snapshot”" in got["raceSettled"]["receipt"]
+    assert "Saved" not in got["raceSettled"]["receipt"]
+    assert "04:00 UTC rolling snapshot" in got["raceSettled"]["superseded"]
+    assert got["finished"]["running"] == 0 and got["finished"]["dollars"] == 48.0
+    assert "0 running" in got["headerAfterFinish"] and "$48.00 today" in got["headerAfterFinish"]
+    assert got["reconnected"] == {"running": 0, "dollars": 48.0, "loadedRuns": 0}
+    assert "0 running" in got["headerAfterReconnect"] and "$48.00 today" in got["headerAfterReconnect"]
+    assert got["duringSwitch"]["frames"] == 0 and "Opening Meridian billing…" in got["duringSwitch"]["mainText"]
+    assert got["afterSwitch"]["frames"] == 0 and got["afterSwitch"]["trigger"] == "Meridian billing"
+    assert "applet=" not in got["afterSwitch"]["hash"]
+
+

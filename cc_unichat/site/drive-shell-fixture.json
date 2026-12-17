@@ -1,0 +1,953 @@
+{
+  "version": 1,
+  "defaultDrive": "ask-501",
+  "snapshots": {
+    "ask-501": {
+      "seq": 5100,
+      "view": {
+        "drive": "ask-501",
+        "drive_title": "Harbor sync",
+        "drives": [
+          { "id": "ask-501", "title": "Harbor sync" },
+          { "id": "ask-502", "title": "Meridian billing" },
+          { "id": "ask-503", "title": "Canopy alerts" },
+          { "id": "", "title": "Outside drives" }
+        ],
+        "zone": "America/Los_Angeles",
+        "nav": [
+          { "id": "queue", "label": "Queue", "href": "#/queue" },
+          { "id": "now", "label": "Now", "href": "#/now" },
+          { "id": "agents", "label": "Agents", "href": "#/agents" },
+          { "id": "history", "label": "History", "href": "#/history" }
+        ],
+        "keys": {
+          "j": "Next decision",
+          "k": "Previous decision",
+          "s": "Switch drive",
+          "u": "Undo answer"
+        },
+        "band": { "decisions": 3, "changes": 0, "incidents": [] },
+        "queue": [
+          {
+            "id": "dec-5011",
+            "kind": "decision",
+            "lane": "lane-harbor",
+            "rank": 1,
+            "title": "Where should Harbor sync store offline write batches?",
+            "ask": "ask-501",
+            "runs": [],
+            "answering": false,
+            "since": 1797447600,
+            "project": "harbor",
+            "change": null,
+            "priorities": [],
+            "blocks": 4,
+            "unlocks": [
+              { "id": "task-5019", "kind": "task", "title": "Internal compaction benchmark" }
+            ],
+            "options": [
+              "Local journal file",
+              "Indexed staging table",
+              "Memory ring buffer",
+              "Direct remote upload"
+            ],
+            "why": "holds up \"Internal compaction benchmark\" and 3 more"
+          },
+          {
+            "id": "dec-5012",
+            "kind": "decision",
+            "lane": "lane-harbor",
+            "rank": 1,
+            "title": "How should Harbor sync migrate archived region buckets?",
+            "ask": "ask-501",
+            "runs": [],
+            "answering": false,
+            "since": 1797451200,
+            "project": "harbor",
+            "change": null,
+            "priorities": [],
+            "blocks": 6,
+            "unlocks": [
+              { "id": "task-5020", "kind": "task", "title": "Archive cutover script" }
+            ],
+            "options": [
+              "Copy ahead, then flip pointer",
+              "Split reads by write watermark",
+              "Dual-write both buckets",
+              "Backfill on first read miss",
+              "Snapshot during quiet window",
+              "Shard by tenant prefix",
+              "Stream changelog through relay",
+              "Keep legacy bucket read-only",
+              "Export and re-import nightly",
+              "Replace bucket per region",
+              "Pause writes during copy"
+            ],
+            "why": "holds up \"Archive cutover script\" and 5 more"
+          },
+          {
+            "id": "dec-5013",
+            "kind": "decision",
+            "lane": "lane-harbor",
+            "rank": 2,
+            "title": "Allow overlapping failover lease checks during region drain?",
+            "ask": "ask-501",
+            "runs": [],
+            "answering": false,
+            "since": 1797458400,
+            "project": "harbor",
+            "change": null,
+            "priorities": [],
+            "blocks": 0,
+            "unlocks": [],
+            "options": [
+              "Keep single lease check",
+              "Allow overlapping checks"
+            ],
+            "why": "holds nothing else up"
+          }
+        ],
+        "decisions": {
+          "dec-5011": {
+            "id": "dec-5011",
+            "title": "Where should Harbor sync store offline write batches?",
+            "open": true,
+            "answer": null,
+            "answered_at": null,
+            "closed_at": null,
+            "picked": [],
+            "ask": "ask-501",
+            "lane": "lane-harbor",
+            "change": null,
+            "undo_until": null,
+            "status": "waiting on you",
+            "options": [
+              "Local journal file",
+              "Indexed staging table",
+              "Memory ring buffer",
+              "Direct remote upload"
+            ],
+            "doc": {
+              "title": "Where should Harbor sync store offline write batches?",
+              "blocks": [
+                {
+                  "kind": "text",
+                  "text": "Mobile clients stay offline for up to 20 minutes. The deciding difference is crash safety without duplicating rows on reconnect."
+                },
+                {
+                  "kind": "table",
+                  "columns": ["Option", "Crash recovery", "Offline window", "Replay duplicates", "Setup cost"],
+                  "rows": [
+                    ["Local journal file", "Atomic append", "Up to 24 h", "None (idempotent seq)", "~90 lines + compaction"],
+                    ["Indexed staging table", "Transactional", "Up to 24 h", "None", "Schema migration on every client"],
+                    ["Memory ring buffer", "Lost on app kill", "Session only", "Low", "~30 lines"],
+                    ["Direct remote upload", "Fails offline", "None", "Retry spikes", "None"]
+                  ]
+                },
+                {
+                  "kind": "options",
+                  "recommended": "Local journal file",
+                  "reason": "Survives process kills with atomic append and needs zero schema migrations.",
+                  "options": [
+                    {
+                      "label": "Local journal file",
+                      "detail": "Append each batch to a local WAL file and replay in sequence order on reconnect.",
+                      "cost": "Needs background compaction after acknowledged batches."
+                    },
+                    {
+                      "label": "Indexed staging table",
+                      "detail": "Write pending batches into a dedicated local SQLite table with a sync status index.",
+                      "cost": "Requires a client schema migration before rollout."
+                    },
+                    {
+                      "label": "Memory ring buffer",
+                      "detail": "Hold pending batches in process memory until the network returns.",
+                      "cost": "Drops buffered edits whenever the OS reclaims the app."
+                    },
+                    {
+                      "label": "Direct remote upload",
+                      "detail": "Send every edit directly to the regional API with client retries.",
+                      "cost": "Blocks edits during offline periods and triggers retry storms."
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "dec-5012": {
+            "id": "dec-5012",
+            "title": "How should Harbor sync migrate archived region buckets?",
+            "open": true,
+            "answer": null,
+            "answered_at": null,
+            "closed_at": null,
+            "picked": [],
+            "ask": "ask-501",
+            "lane": "lane-harbor",
+            "change": null,
+            "undo_until": null,
+            "status": "waiting on you",
+            "options": [
+              "Copy ahead, then flip pointer",
+              "Split reads by write watermark",
+              "Dual-write both buckets",
+              "Backfill on first read miss",
+              "Snapshot during quiet window",
+              "Shard by tenant prefix",
+              "Stream changelog through relay",
+              "Keep legacy bucket read-only",
+              "Export and re-import nightly",
+              "Replace bucket per region",
+              "Pause writes during copy"
+            ],
+            "doc": {
+              "title": "How should Harbor sync migrate archived region buckets?",
+              "blocks": [
+                {
+                  "kind": "text",
+                  "text": "Archived region data totals 42 TB across 180 tenants. The deciding trade-off is whether a brief background sync pause is acceptable during the final pointer flip."
+                },
+                {
+                  "kind": "table",
+                  "columns": ["Option", "Write pause", "Read overhead", "Storage overhead", "Cutover risk"],
+                  "rows": [
+                    ["Copy ahead, then flip pointer", "None (flush ~4 s)", "None", "2x during copy", "Low"],
+                    ["Split reads by write watermark", "None", "Watermark lookup", "1x", "Medium"],
+                    ["Dual-write both buckets", "None", "None", "2x until cleanup", "Medium"],
+                    ["Backfill on first read miss", "None", "High on cold read", "1x", "Medium"],
+                    ["Snapshot during quiet window", "15–30 min", "None", "1.2x", "Low"],
+                    ["Shard by tenant prefix", "None", "Prefix routing", "1.5x", "High"],
+                    ["Stream changelog through relay", "None", "Relay lag", "1.3x", "Medium"],
+                    ["Keep legacy bucket read-only", "None", "Two-bucket fallback", "Permanent legacy", "Low"],
+                    ["Export and re-import nightly", "None", "Stale up to 24 h", "2x", "Medium"],
+                    ["Replace bucket per region", "1–2 min per region", "None", "1.1x", "Low"],
+                    ["Pause writes during copy", "40–60 min", "None", "1x", "Low"]
+                  ]
+                },
+                {
+                  "kind": "options",
+                  "recommended": "Copy ahead, then flip pointer",
+                  "reason": "Keeps writes live while avoiding per-read routing logic or permanent dual-bucket fallback.",
+                  "options": [
+                    {
+                      "label": "Copy ahead, then flip pointer",
+                      "detail": "Bulk-copy immutable segments in the background, flush trailing delta, and update the region pointer.",
+                      "cost": "Temporarily doubles archive storage while the copy runs."
+                    },
+                    {
+                      "label": "Split reads by write watermark",
+                      "detail": "Route reads older than the cutover watermark to the old bucket and newer reads to the new bucket.",
+                      "cost": "Adds watermark branching to every archive scan and verifier."
+                    },
+                    {
+                      "label": "Dual-write both buckets",
+                      "detail": "Write new archive segments to both buckets while backfilling older segments asynchronously.",
+                      "cost": "Doubles write bandwidth and requires reconciliation when one write fails."
+                    },
+                    {
+                      "label": "Backfill on first read miss",
+                      "detail": "Copy each archived segment on demand the first time a tenant queries it.",
+                      "cost": "Adds 400–900 ms tail latency to cold tenant reads."
+                    },
+                    {
+                      "label": "Snapshot during quiet window",
+                      "detail": "Freeze archive ingestion at 02:00 UTC and move a clean snapshot to the target bucket.",
+                      "cost": "Requires a scheduled 15–30 minute maintenance window."
+                    },
+                    {
+                      "label": "Shard by tenant prefix",
+                      "detail": "Split the archive into per-prefix buckets and migrate prefixes independently.",
+                      "cost": "Introduces prefix routing maps across backup and billing jobs."
+                    },
+                    {
+                      "label": "Stream changelog through relay",
+                      "detail": "Replay archive mutations through a dedicated relay service into the new bucket.",
+                      "cost": "Adds an extra relay deployment to monitor during cutover."
+                    },
+                    {
+                      "label": "Keep legacy bucket read-only",
+                      "detail": "Send all new archives to the new bucket and leave historical segments in place forever.",
+                      "cost": "Keeps legacy credentials, IAM rules, and lifecycle policies permanently."
+                    },
+                    {
+                      "label": "Export and re-import nightly",
+                      "detail": "Run a nightly batch job exporting changed partitions and importing them into the new bucket.",
+                      "cost": "Leaves target bucket up to 24 hours behind until final cutover."
+                    },
+                    {
+                      "label": "Replace bucket per region",
+                      "detail": "Migrate one regional bucket at a time with a brief per-region drain and immediate verification.",
+                      "cost": "Requires 1–2 minute drain per region and region-by-region rollout tracking."
+                    },
+                    {
+                      "label": "Pause writes during copy",
+                      "detail": "Halt archive writes across all regions until every segment finishes copying.",
+                      "cost": "Blocks archive ingestion for 40–60 minutes across every tenant."
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "dec-5013": {
+            "id": "dec-5013",
+            "title": "Allow overlapping failover lease checks during region drain?",
+            "open": true,
+            "answer": null,
+            "answered_at": null,
+            "closed_at": null,
+            "picked": [],
+            "ask": "ask-501",
+            "lane": "lane-harbor",
+            "change": null,
+            "undo_until": null,
+            "status": "waiting on you",
+            "options": [
+              "Keep single lease check",
+              "Allow overlapping checks"
+            ],
+            "doc": {
+              "title": "Allow overlapping failover lease checks during region drain?",
+              "blocks": [
+                {
+                  "kind": "text",
+                  "text": "During planned drain, a single serialized lease check adds 120 ms p95 handover latency while preventing dual-primary probes."
+                },
+                {
+                  "kind": "table",
+                  "columns": ["Option", "Handover p95", "Split-probe risk", "Code complexity"],
+                  "rows": [
+                    ["Keep single lease check", "120 ms", "None", "Unchanged"],
+                    ["Allow overlapping checks", "45 ms", "Low with fencing token", "+65 lines"]
+                  ]
+                },
+                {
+                  "kind": "options",
+                  "recommended": "Keep single lease check",
+                  "reason": "Stays well inside the 250 ms drain budget without adding fencing-token state.",
+                  "options": [
+                    {
+                      "label": "Keep single lease check",
+                      "detail": "Wait for the active regional lease probe to settle before starting the successor check.",
+                      "cost": "Adds ~75 ms to planned region drain handover."
+                    },
+                    {
+                      "label": "Allow overlapping checks",
+                      "detail": "Probe the standby region in parallel using epoch fencing tokens.",
+                      "cost": "Adds epoch fencing checks to every lease renewal path."
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "dec-5008": {
+            "id": "dec-5008",
+            "title": "Compress sync payloads with zstd or gzip?",
+            "open": false,
+            "answer": "Use zstd level 3",
+            "answered_at": 1797440400,
+            "closed_at": 1797440400,
+            "picked": ["Use zstd level 3"],
+            "ask": "ask-501",
+            "lane": "lane-harbor",
+            "change": null,
+            "undo_until": null,
+            "status": "done",
+            "options": ["Use zstd level 3", "Keep gzip level 6"],
+            "doc": {
+              "title": "Compress sync payloads with zstd or gzip?",
+              "blocks": [
+                { "kind": "text", "text": "zstd level 3 cut mobile sync bandwidth by 31% at half the CPU time." },
+                {
+                  "kind": "options",
+                  "recommended": "Use zstd level 3",
+                  "reason": "Smaller payloads and faster mobile decode.",
+                  "options": [
+                    { "label": "Use zstd level 3", "detail": "Encode sync batches with zstd level 3.", "cost": "Adds zstd dependency to mobile SDK." },
+                    { "label": "Keep gzip level 6", "detail": "Continue with stdlib gzip.", "cost": "31% larger payloads on slow networks." }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "asks": {
+          "ask-501": {
+            "id": "ask-501",
+            "lane": "lane-harbor",
+            "about": null,
+            "words": "Keep mobile and regional sync reliable across offline gaps and archive bucket moves.",
+            "deliverable": "Offline-resilient sync with safe archive bucket migration.",
+            "open": true,
+            "progress": "Verifying WAL replay checksums",
+            "pages": [],
+            "has_work": true,
+            "his": true,
+            "title": "Harbor sync",
+            "status": "waiting on you",
+            "reason": null,
+            "blocks": 4,
+            "project": "harbor",
+            "rank": 1,
+            "priorities": [],
+            "posts": [],
+            "on": ["dec-5011", "dec-5012", "dec-5013"],
+            "tasks": ["task-5019"],
+            "changes": [],
+            "decisions": ["dec-5011", "dec-5012", "dec-5013", "dec-5008"]
+          }
+        },
+        "tasks": {
+          "task-5019": {
+            "id": "task-5019",
+            "ask": "ask-501",
+            "lane": "lane-harbor",
+            "rank": 1,
+            "open": true,
+            "outcome": null,
+            "role": "implement",
+            "title": "Internal compaction benchmark",
+            "brief": "Internal task name that must never leak onto the drive shell screen.",
+            "runs": ["run-5019"],
+            "status": "working",
+            "reason": null,
+            "progress": "Running checks",
+            "attempts": []
+          }
+        },
+        "runs": [
+          {
+            "id": "run-5019",
+            "role": "implement",
+            "about": "task-5019",
+            "host": "local",
+            "attach": null,
+            "outcome": null,
+            "dollars": 24.5,
+            "started": 1797458000,
+            "finished": null,
+            "produced": [],
+            "model": "sonnet",
+            "lane": "lane-harbor",
+            "label": "Implementer",
+            "progress": "Running checks",
+            "has_steps": false,
+            "summary": "Offline replay verification",
+            "tokens": {},
+            "live": true,
+            "held": null,
+            "status": "working",
+            "reason": null,
+            "ask": "ask-501",
+            "for_title": "Harbor sync"
+          },
+          {
+            "id": "run-5020",
+            "role": "research",
+            "about": "ask-501",
+            "host": "local",
+            "attach": null,
+            "outcome": null,
+            "dollars": 18.0,
+            "started": 1797458500,
+            "finished": null,
+            "produced": [],
+            "model": "sonnet",
+            "lane": "lane-harbor",
+            "label": "Researcher",
+            "progress": "Measuring archive copy throughput",
+            "has_steps": false,
+            "summary": "Archive throughput study",
+            "tokens": {},
+            "live": true,
+            "held": null,
+            "status": "working",
+            "reason": null,
+            "ask": "ask-501",
+            "for_title": "Harbor sync"
+          }
+        ],
+        "changes": {},
+        "projects": [{ "name": "harbor", "key": "harbor", "lanes": [{ "id": "lane-harbor", "asks": ["ask-501"] }] }],
+        "priorities": [],
+        "lanes": [
+          {
+            "id": "lane-harbor",
+            "name": "harbor",
+            "title": "Harbor sync",
+            "rank": 1,
+            "run": null,
+            "at": 1797458500,
+            "kind": "project",
+            "asks": ["ask-501"],
+            "headline": "Harbor sync",
+            "summary": "Offline sync and archive migration",
+            "page": "page-lane-harbor",
+            "tasks": { "done": 9, "failed": 0, "working": 2, "stopped": 0, "total": 11 },
+            "dollars": 42.5
+          }
+        ],
+        "repos": ["acme/harbor"],
+        "cost": {
+          "day": "2026-12-16",
+          "dollars": 42.5,
+          "by": { "lane": { "lane-harbor": 42.5 }, "ask": { "ask-501": 42.5 }, "role": {}, "model": {}, "class": {} }
+        },
+        "listed": [
+          { "id": "page-dec-5011", "title": "Where should Harbor sync store offline write batches?", "open": true },
+          { "id": "page-dec-5012", "title": "How should Harbor sync migrate archived region buckets?", "open": true }
+        ],
+        "pages": {
+          "page-dec-5011": { "id": "page-dec-5011", "title": "Where should Harbor sync store offline write batches?", "has_blocks": true },
+          "page-dec-5012": { "id": "page-dec-5012", "title": "How should Harbor sync migrate archived region buckets?", "has_blocks": true }
+        },
+        "citations": {},
+        "links": {}
+      },
+      "history": [
+        { "seq": 5008, "at": 1797440400, "kind": "decision.answered", "subject": "dec-5008", "ask": "ask-501", "label": "You decided", "text": "Compress sync payloads with zstd or gzip?: Use zstd level 3" }
+      ],
+      "more": null,
+      "since": 0,
+      "range": { "from": 1797440400, "to": 1797440400, "complete": true }
+    },
+    "ask-502": {
+      "seq": 5200,
+      "view": {
+        "drive": "ask-502",
+        "drive_title": "Meridian billing",
+        "drives": [
+          { "id": "ask-501", "title": "Harbor sync" },
+          { "id": "ask-502", "title": "Meridian billing" },
+          { "id": "ask-503", "title": "Canopy alerts" },
+          { "id": "", "title": "Outside drives" }
+        ],
+        "zone": "America/Los_Angeles",
+        "nav": [
+          { "id": "queue", "label": "Queue", "href": "#/queue" },
+          { "id": "now", "label": "Now", "href": "#/now" },
+          { "id": "agents", "label": "Agents", "href": "#/agents" },
+          { "id": "history", "label": "History", "href": "#/history" }
+        ],
+        "keys": {
+          "j": "Next decision",
+          "k": "Previous decision",
+          "s": "Switch drive",
+          "u": "Undo answer"
+        },
+        "band": { "decisions": 2, "changes": 0, "incidents": [] },
+        "queue": [
+          {
+            "id": "dec-5021",
+            "kind": "decision",
+            "lane": "lane-meridian",
+            "rank": 1,
+            "title": "When should Meridian billing retry expired card charges?",
+            "ask": "ask-502",
+            "runs": [],
+            "answering": false,
+            "since": 1797450000,
+            "project": "meridian",
+            "change": null,
+            "priorities": [],
+            "blocks": 2,
+            "unlocks": [
+              { "id": "task-5029", "kind": "task", "title": "Dunning worker schedule" }
+            ],
+            "options": [
+              "Exponential backoff over 7 days",
+              "Fixed daily retry for 5 days",
+              "Single retry after 48 hours"
+            ],
+            "why": "holds up \"Dunning worker schedule\" and 1 more"
+          },
+          {
+            "id": "dec-5022",
+            "kind": "decision",
+            "lane": "lane-meridian",
+            "rank": 2,
+            "title": "Should invoice PDFs render on close or on first download?",
+            "ask": "ask-502",
+            "runs": [],
+            "answering": false,
+            "since": 1797454000,
+            "project": "meridian",
+            "change": null,
+            "priorities": [],
+            "blocks": 0,
+            "unlocks": [],
+            "options": [
+              "Render on invoice close",
+              "Render on first download"
+            ],
+            "why": "holds nothing else up"
+          }
+        ],
+        "decisions": {
+          "dec-5021": {
+            "id": "dec-5021",
+            "title": "When should Meridian billing retry expired card charges?",
+            "open": true,
+            "answer": null,
+            "answered_at": null,
+            "closed_at": null,
+            "picked": [],
+            "ask": "ask-502",
+            "lane": "lane-meridian",
+            "change": null,
+            "undo_until": null,
+            "status": "waiting on you",
+            "options": [
+              "Exponential backoff over 7 days",
+              "Fixed daily retry for 5 days",
+              "Single retry after 48 hours"
+            ],
+            "doc": {
+              "title": "When should Meridian billing retry expired card charges?",
+              "blocks": [
+                {
+                  "kind": "text",
+                  "text": "Card networks flag more than 4 retries in 5 days as elevated decline spam. Backoff recovers 68% of soft declines."
+                },
+                {
+                  "kind": "table",
+                  "columns": ["Option", "Recovered declines", "Decline fee risk", "Customer notices"],
+                  "rows": [
+                    ["Exponential backoff over 7 days", "68%", "Low (3 attempts)", "2 reminders"],
+                    ["Fixed daily retry for 5 days", "62%", "Elevated (5 attempts)", "Daily notice"],
+                    ["Single retry after 48 hours", "41%", "Minimal (1 attempt)", "1 reminder"]
+                  ]
+                },
+                {
+                  "kind": "options",
+                  "recommended": "Exponential backoff over 7 days",
+                  "reason": "Recovers the most renewals while staying under card network retry caps.",
+                  "options": [
+                    {
+                      "label": "Exponential backoff over 7 days",
+                      "detail": "Retry at 12 h, 36 h, and 120 h after an expired-card decline.",
+                      "cost": "Extends grace period to 7 days before pausing access."
+                    },
+                    {
+                      "label": "Fixed daily retry for 5 days",
+                      "detail": "Attempt billing once every 24 hours for five days.",
+                      "cost": "Risks card-network excessive-retry fees on hard declines."
+                    },
+                    {
+                      "label": "Single retry after 48 hours",
+                      "detail": "Send an update link immediately and retry once two days later.",
+                      "cost": "Misses ~27% of customers who update cards later in the week."
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "dec-5022": {
+            "id": "dec-5022",
+            "title": "Should invoice PDFs render on close or on first download?",
+            "open": true,
+            "answer": null,
+            "answered_at": null,
+            "closed_at": null,
+            "picked": [],
+            "ask": "ask-502",
+            "lane": "lane-meridian",
+            "change": null,
+            "undo_until": null,
+            "status": "waiting on you",
+            "options": [
+              "Render on invoice close",
+              "Render on first download"
+            ],
+            "doc": {
+              "title": "Should invoice PDFs render on close or on first download?",
+              "blocks": [
+                {
+                  "kind": "text",
+                  "text": "Only 19% of monthly invoices are ever downloaded, but finance audits expect immutable PDF hashes."
+                },
+                {
+                  "kind": "table",
+                  "columns": ["Option", "Download latency", "Compute cost", "Audit immutability"],
+                  "rows": [
+                    ["Render on invoice close", "< 40 ms (cached)", "$14 / month", "Hash sealed at close"],
+                    ["Render on first download", "650 ms cold", "$3 / month", "Rendered from snapshot"]
+                  ]
+                },
+                {
+                  "kind": "options",
+                  "recommended": "Render on invoice close",
+                  "reason": "Seals the exact PDF bytes at invoice close for $11/month difference.",
+                  "options": [
+                    {
+                      "label": "Render on invoice close",
+                      "detail": "Generate and store the signed PDF as soon as the billing cycle closes.",
+                      "cost": "$14/month in render compute and archive storage."
+                    },
+                    {
+                      "label": "Render on first download",
+                      "detail": "Generate the PDF lazily from the immutable invoice JSON on first click.",
+                      "cost": "Adds ~650 ms delay on first download and template-version risk."
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "asks": {
+          "ask-502": {
+            "id": "ask-502",
+            "lane": "lane-meridian",
+            "about": null,
+            "words": "Modernize dunning retries and immutable invoice PDFs without breaking existing tax exports.",
+            "deliverable": "Automated dunning backoff and sealed invoice PDF pipeline.",
+            "open": true,
+            "progress": "Validating tax export fixtures",
+            "pages": [],
+            "has_work": true,
+            "his": true,
+            "title": "Meridian billing",
+            "status": "waiting on you",
+            "reason": null,
+            "blocks": 2,
+            "project": "meridian",
+            "rank": 1,
+            "priorities": [],
+            "posts": [],
+            "on": ["dec-5021", "dec-5022"],
+            "tasks": ["task-5029"],
+            "changes": [],
+            "decisions": ["dec-5021", "dec-5022"]
+          }
+        },
+        "tasks": {
+          "task-5029": {
+            "id": "task-5029",
+            "ask": "ask-502",
+            "lane": "lane-meridian",
+            "rank": 1,
+            "open": true,
+            "outcome": null,
+            "role": "implement",
+            "title": "Dunning worker schedule",
+            "brief": "Internal billing task name.",
+            "runs": ["run-5029"],
+            "status": "working",
+            "reason": null,
+            "progress": "Running checks",
+            "attempts": []
+          }
+        },
+        "runs": [
+          {
+            "id": "run-5029",
+            "role": "implement",
+            "about": "task-5029",
+            "host": "local",
+            "attach": null,
+            "outcome": null,
+            "dollars": 18.4,
+            "started": 1797457000,
+            "finished": null,
+            "produced": [],
+            "model": "sonnet",
+            "lane": "lane-meridian",
+            "label": "Implementer",
+            "progress": "Validating tax export fixtures",
+            "has_steps": false,
+            "summary": "Tax export validation",
+            "tokens": {},
+            "live": true,
+            "held": null,
+            "status": "working",
+            "reason": null,
+            "ask": "ask-502",
+            "for_title": "Meridian billing"
+          }
+        ],
+        "changes": {},
+        "projects": [{ "name": "meridian", "key": "meridian", "lanes": [{ "id": "lane-meridian", "asks": ["ask-502"] }] }],
+        "priorities": [],
+        "lanes": [
+          {
+            "id": "lane-meridian",
+            "name": "meridian",
+            "title": "Meridian billing",
+            "rank": 1,
+            "run": null,
+            "at": 1797457000,
+            "kind": "project",
+            "asks": ["ask-502"],
+            "headline": "Meridian billing",
+            "summary": "Dunning and invoice PDFs",
+            "page": null,
+            "tasks": { "done": 4, "failed": 0, "working": 1, "stopped": 0, "total": 5 },
+            "dollars": 18.4
+          }
+        ],
+        "repos": ["acme/meridian"],
+        "cost": {
+          "day": "2026-12-16",
+          "dollars": 18.4,
+          "by": { "lane": { "lane-meridian": 18.4 }, "ask": { "ask-502": 18.4 }, "role": {}, "model": {}, "class": {} }
+        },
+        "listed": [],
+        "pages": {},
+        "citations": {},
+        "links": {}
+      },
+      "history": [],
+      "more": null,
+      "since": 0,
+      "range": { "from": null, "to": null, "complete": true }
+    },
+    "ask-503": {
+      "seq": 5300,
+      "view": {
+        "drive": "ask-503",
+        "drive_title": "Canopy alerts",
+        "drives": [
+          { "id": "ask-501", "title": "Harbor sync" },
+          { "id": "ask-502", "title": "Meridian billing" },
+          { "id": "ask-503", "title": "Canopy alerts" },
+          { "id": "", "title": "Outside drives" }
+        ],
+        "zone": "America/Los_Angeles",
+        "nav": [
+          { "id": "queue", "label": "Queue", "href": "#/queue" },
+          { "id": "now", "label": "Now", "href": "#/now" },
+          { "id": "agents", "label": "Agents", "href": "#/agents" },
+          { "id": "history", "label": "History", "href": "#/history" }
+        ],
+        "keys": {
+          "j": "Next decision",
+          "k": "Previous decision",
+          "s": "Switch drive",
+          "u": "Undo answer"
+        },
+        "band": { "decisions": 0, "changes": 0, "incidents": [] },
+        "queue": [],
+        "decisions": {},
+        "asks": {
+          "ask-503": {
+            "id": "ask-503",
+            "lane": "lane-canopy",
+            "about": null,
+            "words": "Quiet overnight webhook noise and batch low-severity alerts into a morning digest.",
+            "deliverable": "Morning digest batching with urgent override routing.",
+            "open": true,
+            "progress": "Testing morning digest schedule",
+            "pages": [],
+            "has_work": true,
+            "his": true,
+            "title": "Canopy alerts",
+            "status": "working",
+            "reason": null,
+            "blocks": 0,
+            "project": "canopy",
+            "rank": 2,
+            "priorities": [],
+            "posts": [],
+            "on": [],
+            "tasks": [],
+            "changes": [],
+            "decisions": []
+          }
+        },
+        "tasks": {},
+        "runs": [
+          {
+            "id": "run-5031",
+            "role": "implement",
+            "about": "ask-503",
+            "host": "local",
+            "attach": null,
+            "outcome": null,
+            "dollars": 6.2,
+            "started": 1797458800,
+            "finished": null,
+            "produced": [],
+            "model": "sonnet",
+            "lane": "lane-canopy",
+            "label": "Implementer",
+            "progress": "Testing morning digest schedule",
+            "has_steps": false,
+            "summary": "Digest schedule test",
+            "tokens": {},
+            "live": true,
+            "held": null,
+            "status": "working",
+            "reason": null,
+            "ask": "ask-503",
+            "for_title": "Canopy alerts"
+          }
+        ],
+        "changes": {},
+        "projects": [{ "name": "canopy", "key": "canopy", "lanes": [{ "id": "lane-canopy", "asks": ["ask-503"] }] }],
+        "priorities": [],
+        "lanes": [
+          {
+            "id": "lane-canopy",
+            "name": "canopy",
+            "title": "Canopy alerts",
+            "rank": 2,
+            "run": null,
+            "at": 1797458800,
+            "kind": "project",
+            "asks": ["ask-503"],
+            "headline": "Canopy alerts",
+            "summary": "Quiet hours and morning digest",
+            "page": null,
+            "tasks": { "done": 3, "failed": 0, "working": 1, "stopped": 0, "total": 4 },
+            "dollars": 6.2
+          }
+        ],
+        "repos": ["acme/canopy"],
+        "cost": {
+          "day": "2026-12-16",
+          "dollars": 6.2,
+          "by": { "lane": { "lane-canopy": 6.2 }, "ask": { "ask-503": 6.2 }, "role": {}, "model": {}, "class": {} }
+        },
+        "listed": [],
+        "pages": {},
+        "citations": {},
+        "links": {}
+      },
+      "history": [],
+      "more": null,
+      "since": 0,
+      "range": { "from": null, "to": null, "complete": true }
+    }
+  },
+  "items": {
+    "page-dec-5011": {
+      "kind": "page",
+      "id": "page-dec-5011",
+      "title": "Where should Harbor sync store offline write batches?",
+      "summary": "Crash-recovery tests across 500 forced app kills showed zero lost or duplicated writes with the local journal file.",
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "Replay tests ran 500 simulated app terminations mid-batch. The local journal file recovered every committed record in sequence order with 1.4 ms median write overhead."
+        }
+      ],
+      "rows": {}
+    },
+    "page-dec-5012": {
+      "kind": "page",
+      "id": "page-dec-5012",
+      "title": "How should Harbor sync migrate archived region buckets?",
+      "summary": "Background copy finished 42 TB in 6.5 hours during dry-run staging with a 3.8 second final delta flush.",
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "Dry-run migration verified checksums across 180 synthetic tenant archives. Copy-ahead kept read latency unchanged while keeping rollback trivial until the old bucket expires."
+        }
+      ],
+      "rows": {}
+    }
+  }
+}
