@@ -4,6 +4,10 @@
       "default": true,
       "type": "str | None"
     },
+    "answer_seq": {
+      "default": true,
+      "type": "int | None"
+    },
     "answered_at": {
       "default": true,
       "type": "float | None"
@@ -506,6 +510,10 @@
       "default": true,
       "type": "str | None"
     },
+    "answer_seq": {
+      "default": true,
+      "type": "int | None"
+    },
     "answered_at": {
       "default": true,
       "type": "float | None"
@@ -846,6 +854,10 @@
       "default": true,
       "type": "str | None"
     },
+    "answer_seq": {
+      "default": true,
+      "type": "int | None"
+    },
     "answered_at": {
       "default": true,
       "type": "float | None"
@@ -1051,6 +1063,10 @@
     "answer": {
       "default": true,
       "type": "str | None"
+    },
+    "answer_seq": {
+      "default": true,
+      "type": "int | None"
     },
     "answered_at": {
       "default": true,
