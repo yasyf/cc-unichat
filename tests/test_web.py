@@ -16777,3 +16777,257 @@ async def test_drive_shell_drops_focus_when_answer_or_next_target_changes(
 
     assert got["nextUnchanged"] == {"sameNode": True}
     assert dec3 in got["hashAfterUnchangedNext"]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_supporting_citations_clear_answer_buttons_at_phone_and_desktop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_310.0)
+    daemon.submit("owner.said", "web/harbor", {"text": "Harbor archive"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d1, {"brief": "Verify weekly archive checksums", "needs": {"node": "work"}})
+    task_id = next(t.id for t in daemon.state.of(Task) if t.ask == d1)
+    run_id = next(r.id for r in daemon.state.of(Run) if r.about == task_id)
+
+    long_words = " ".join(
+        f"Harbor archive note {i}: verify weekly checksums before pruning cold snapshots." for i in range(1, 17)
+    )
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-long",
+                wait=None,
+                words=long_words,
+                scope="archive-policy",
+                at=1_700_000_100.0,
+                source="policy-1",
+            )
+        )
+    )
+
+    cases: list[tuple[str, int, int, bool, list[tuple[str, str, str, str]]]] = []
+    approvals: list[str] = []
+    for idx, (vp_name, width, height, touch, head) in enumerate(
+        (("phone390", 390, 844, True, H1), ("desktop1280", 1280, 800, False, H2)), start=1
+    ):
+        daemon.submit(
+            "decide",
+            d1,
+            {
+                "doc": {
+                    "title": f"Keep weekly archive {idx}?",
+                    "blocks": [
+                        {"kind": "text", "text": "Review archive retention before choosing."},
+                        {"kind": "options", "options": [{"label": "Keep"}, {"label": "Prune"}]},
+                    ],
+                }
+            },
+        )
+        dec_page = f"dec-{daemon.state.seq}"
+        daemon.submit(
+            "page",
+            dec_page,
+            {
+                "page": f"page-{dec_page}",
+                "title": f"Keep weekly archive {idx}?",
+                "blocks": [{"kind": "text", "text": "Policy reference: {ruling-long|Weekly retention policy}."}],
+            },
+        )
+
+        pr_id = f"acme/harbor#{10 + idx}"
+        daemon.submit("change.reported", pr_id, {"run": run_id, "head": head})
+        daemon.submit(
+            "change.read",
+            pr_id,
+            {"asked": head, "head": head, **READ, "title": f"feat: Rotate harbor keys {idx}", "branch": f"keys-{idx}"},
+        )
+        daemon.submit("change.graded", pr_id, {"head": head, "read": head, "kind": None, "verdict": "green"})
+        app_id = daemon.state[pr_id].approval
+        assert app_id is not None
+        approvals.append(app_id)
+        cases.append(
+            (
+                vp_name,
+                width,
+                height,
+                touch,
+                [
+                    ("cc-page", dec_page, ".cc-cite-link[data-cite-id='ruling-long']", "Keep"),
+                    ("evidence-fold", app_id, ".cite-link[data-cite-id='ruling-long']", "Merge"),
+                ],
+            )
+        )
+
+    for app_id in approvals:
+        app = daemon.state[app_id]
+        app_blocks = [
+            {"kind": "text", "text": "Review key rotation before merging."},
+            {"kind": "text", "text": "Policy reference: {ruling-long|Weekly retention policy}."},
+            *app.doc["blocks"],
+        ]
+        daemon.finish(daemon.state.put(replace(app, doc=app.doc | {"blocks": app_blocks})))
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    find_fn = (
+        "const find = (sel) => document.querySelector(sel)"
+        " ?? document.querySelector('#ds-cc-page')?.shadowRoot?.querySelector(sel);"
+    )
+    measure_js = """(() => {
+      const header = document.querySelector('#ds-header').getBoundingClientRect();
+      const pop = document.querySelector('#cite-popover');
+      const pick = document.querySelector('.ds-pick-btn[data-answer]');
+      const popRect = pop.getBoundingClientRect();
+      const pickRect = pick.getBoundingClientRect();
+      const overlap = popRect.left < pickRect.right && popRect.right > pickRect.left
+        && popRect.top < pickRect.bottom && popRect.bottom > pickRect.top;
+      const hits = [0.2, 0.5, 0.8].map((f) => {
+        const x = pickRect.left + pickRect.width * f;
+        const y = pickRect.top + pickRect.height / 2;
+        return document.elementFromPoint(x, y)?.closest('[data-answer]') === pick;
+      });
+      return {
+        position: getComputedStyle(pop).position,
+        hidden: pop.hidden,
+        hasEnd: (pop.textContent ?? '').includes('Harbor archive note 16:'),
+        popWidth: Math.round(popRect.width),
+        popHeight: Math.round(popRect.height),
+        popTop: Math.round(popRect.top),
+        popRight: Math.round(popRect.right),
+        pickTop: Math.round(pickRect.top),
+        pickBottom: Math.round(pickRect.bottom),
+        headerBottom: Math.round(header.bottom),
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        scrollWidth: document.documentElement.scrollWidth,
+        overlap,
+        hits,
+        pickPoint: [pickRect.left + pickRect.width / 2, pickRect.top + pickRect.height / 2],
+      };
+    })()"""
+    results: dict[str, dict[str, Any]] = {}
+
+    async def drive(devtools: picture.DevTools, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+
+        async def wait_js(expr: str, label: str, timeout: float = 8.0) -> None:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                if await devtools.evaluate(expr, session):
+                    return
+                await asyncio.sleep(0.02)
+            raise AssertionError(f"timeout:{label}")
+
+        async def dispatch_point(x: float, y: float, touch: bool) -> None:
+            if touch:
+                for kind, points in (("touchStart", [{"x": x, "y": y}]), ("touchEnd", [])):
+                    await devtools.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}, session)
+            else:
+                for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                    at = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+                    await devtools.call("Input.dispatchMouseEvent", at, session)
+
+        async def tap(sel: str, touch: bool) -> None:
+            x, y = await devtools.evaluate(
+                f"""(async () => {{
+                  {find_fn}
+                  const el = find({json.dumps(sel)});
+                  const hb = document.querySelector('#ds-header')?.getBoundingClientRect().bottom ?? 0;
+                  const r = el.getBoundingClientRect();
+                  if (r.top < hb || r.bottom > window.innerHeight) el.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  const next = el.getBoundingClientRect();
+                  return [next.left + next.width / 2, next.top + next.height / 2];
+                }})()""",
+                session,
+            )
+            await dispatch_point(x, y, touch)
+
+        for vp_name, width, height, touch, targets in cases:
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": touch}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": touch}, session)
+            for source_kind, target_id, cite_sel, expected_label in targets:
+                label = f"{vp_name}:{source_kind}"
+                target_url = f"{base}?shell=drive&clearCache=1#/queue/{quote(target_id, safe='')}?drive={d1}"
+                await devtools.loaded((await devtools.call("Page.navigate", {"url": target_url}, session))["loaderId"])
+                await devtools.evaluate("window.__ccuReady()", session)
+                await wait_js(
+                    "Boolean(document.querySelector('.ds-detail-fold > summary')"
+                    " && document.querySelector('.ds-pick-btn[data-answer]'))",
+                    f"{label}-init",
+                )
+                await tap(".ds-detail-fold > summary", touch)
+                await wait_js(
+                    f"(() => {{ {find_fn} return Boolean(find({json.dumps(cite_sel)})); }})()",
+                    f"{label}-link",
+                )
+                await tap(cite_sel, touch)
+                await wait_js(
+                    "Boolean(document.querySelector('#cite-popover:not([hidden])')"
+                    "?.textContent?.includes('Harbor archive note 16:'))",
+                    f"{label}-open",
+                )
+                await devtools.evaluate(raf2, session)
+                snap = await devtools.evaluate(measure_js, session)
+                px, py = snap["pickPoint"]
+                await dispatch_point(px, py, touch)
+                end = time.monotonic() + 8.0
+                while daemon.state[target_id].open and time.monotonic() < end:
+                    await asyncio.sleep(0.02)
+                await devtools.evaluate(raf2, session)
+                still_open = await devtools.evaluate(
+                    "document.querySelector('#cite-popover')?.hidden === false", session
+                )
+                await tap("[data-close-cite]", touch)
+                await wait_js("document.querySelector('#cite-popover')?.hidden === true", f"{label}-close")
+                results[label] = snap | {
+                    "stillOpenAfterPick": still_open,
+                    "answer": daemon.state[target_id].answer,
+                    "open": daemon.state[target_id].open,
+                    "expected": expected_label,
+                }
+                await devtools.loaded(
+                    (await devtools.call("Page.navigate", {"url": "about:blank"}, session))["loaderId"]
+                )
+        return json.dumps(results), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(base, tmp_path / "cite-clear", size=(1280, 800))
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert len(results) == 4
+    for label, got in results.items():
+        assert got["hidden"] is False, label
+        assert got["hasEnd"] is True, label
+        assert got["position"] != "fixed", label
+        assert got["popWidth"] > 0 and got["popHeight"] > 0, label
+        assert got["popRight"] <= got["innerWidth"] + 1, label
+        assert got["scrollWidth"] <= got["innerWidth"], label
+        assert got["pickTop"] >= got["headerBottom"] and got["pickBottom"] <= got["innerHeight"], label
+        assert got["overlap"] is False, label
+        assert got["popTop"] >= got["pickBottom"], label
+        assert got["hits"] == [True, True, True], label
+        assert got["stillOpenAfterPick"] is True, label
+        assert got["open"] is False and got["answer"] == got["expected"], label
