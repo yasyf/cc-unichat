@@ -1,214 +1,338 @@
 const STORAGE_PREFIX = 'ccu:rebuild:pending-answer:';
+const FINAL_PHASES = new Set(['recorded', 'refused', 'closed']);
 
 export function pendingStorageKey(driveId, decisionId) {
   if (!driveId || !decisionId) throw new Error('driveId and decisionId are required');
   return `${STORAGE_PREFIX}${encodeURIComponent(String(driveId))}:${encodeURIComponent(String(decisionId))}`;
 }
 
-function defaultStorage() {
-  return globalThis.localStorage ?? null;
+const clone = (v) => (v && typeof v === 'object' ? structuredClone(v) : v);
+const isEpoch = (v) => (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && v.length > 0);
+const isCursor = (v) => !!v && typeof v === 'object' && isEpoch(v.epoch) && typeof v.position === 'number' && Number.isFinite(v.position);
+
+function normalizeCursor(v) {
+  if (v == null) return null;
+  if (!isCursor(v)) throw new Error('cursor must be { epoch, position }');
+  return { epoch: v.epoch, position: v.position };
 }
 
-function defaultMakeKey() {
-  return globalThis.crypto.randomUUID();
+function hasFence(fence) {
+  if (!fence || typeof fence !== 'object' || typeof fence.kind !== 'string' || !fence.kind) return false;
+  if (fence.at == null || fence.at === '') return false;
+  return typeof fence.at !== 'number' || Number.isFinite(fence.at);
 }
 
-function readPending(storage, storageKey) {
+function matchesBinding(actual, expected) {
+  return !!actual && typeof actual === 'object'
+    && actual.key === expected.key
+    && actual.drive_id === expected.drive_id
+    && actual.decision_id === expected.decision_id;
+}
+
+function isDecisionOpen(cur) {
+  if (!cur || typeof cur !== 'object') return false;
+  return typeof cur.inline?.open === 'boolean' ? cur.inline.open : cur.open === true;
+}
+
+function isDecisionClosed(cur) {
+  return !!cur && typeof cur === 'object' && (cur.inline?.open === false || cur.open === false);
+}
+
+function extractWinner(cur) {
+  const inline = cur?.inline && typeof cur.inline === 'object' ? cur.inline : null;
+  return inline?.winner ?? inline?.answer ?? inline?.option ?? cur?.winner ?? cur?.answer ?? null;
+}
+
+function readPending(storage, storageKey, driveId, decisionId) {
   const raw = storage?.getItem(storageKey);
   if (!raw) return null;
   const parsed = JSON.parse(raw);
-  if (!parsed || typeof parsed.key !== 'string' || !parsed.key) {
+  const { binding, answer, send_started } = parsed ?? {};
+  if (
+    !binding || typeof binding.key !== 'string' || !binding.key
+    || binding.drive_id !== driveId || binding.decision_id !== decisionId
+    || !answer || answer.action !== 'pick' || typeof answer.option !== 'string' || !answer.option
+    || typeof send_started !== 'boolean'
+  ) {
     throw new Error(`Invalid pending answer record for ${storageKey}`);
   }
   return {
-    key: parsed.key,
-    label: typeof parsed.label === 'string' ? parsed.label : '',
+    binding: { key: binding.key, drive_id: binding.drive_id, decision_id: binding.decision_id },
+    answer: { action: 'pick', option: answer.option },
+    decision_version_seen: parsed.decision_version_seen ?? null,
+    created_under: normalizeCursor(parsed.created_under),
+    send_started,
   };
-}
-
-function writePending(storage, storageKey, record) {
-  if (!storage) throw new Error('storage is required to persist pending answer key');
-  storage.setItem(storageKey, JSON.stringify(record));
-}
-
-function clearPending(storage, storageKey) {
-  storage?.removeItem(storageKey);
 }
 
 export function createAnswerRecovery({
   driveId,
   decisionId,
-  decision = { open: true, answer: null },
-  storage = defaultStorage(),
+  current: initialCurrent = { version: null, open: true, ref: null, inline: { open: true } },
+  asOf = null,
+  storage = globalThis.localStorage ?? null,
   readStatus,
   send,
-  makeKey = defaultMakeKey,
+  makeKey = () => globalThis.crypto.randomUUID(),
   onChange = null,
 }) {
   if (typeof readStatus !== 'function') throw new Error('readStatus is required');
   if (typeof send !== 'function') throw new Error('send is required');
 
   const storageKey = pendingStorageKey(driveId, decisionId);
-  const restored = readPending(storage, storageKey);
+  const epochOrder = new Map();
+  const rememberEpoch = (epoch) => {
+    if (typeof epoch === 'string' && !epochOrder.has(epoch)) epochOrder.set(epoch, epochOrder.size);
+  };
+  function compareCursor(a, b) {
+    if (a.epoch !== b.epoch) {
+      if (typeof a.epoch === 'number' && typeof b.epoch === 'number') return a.epoch < b.epoch ? -1 : 1;
+      const oa = epochOrder.get(a.epoch);
+      const ob = epochOrder.get(b.epoch);
+      if (oa !== undefined && ob !== undefined) return oa < ob ? -1 : 1;
+      return oa !== undefined ? -1 : 1;
+    }
+    return a.position === b.position ? 0 : (a.position < b.position ? -1 : 1);
+  }
+  const maxCursor = (a, b) => (!a ? (b ? { ...b } : null) : !b ? { ...a } : compareCursor(a, b) >= 0 ? { ...a } : { ...b });
 
-  let currentDecision = decision ? { ...decision } : null;
-  let pendingKey = restored?.key ?? null;
-  let pendingLabel = restored?.label ?? null;
-  let recordedAnswer = !pendingKey && currentDecision?.open === false ? (currentDecision.answer ?? null) : null;
-  let phase = pendingKey
-    ? 'unknown'
-    : currentDecision?.open === false
-      ? (recordedAnswer ? 'recorded' : 'closed')
-      : 'idle';
-  let inFlightCheck = null;
+  let pending = readPending(storage, storageKey, driveId, decisionId);
+  let current = initialCurrent ? clone(initialCurrent) : null;
+  const initAsOf = normalizeCursor(asOf);
+  if (pending?.created_under) rememberEpoch(pending.created_under.epoch);
+  if (initAsOf) rememberEpoch(initAsOf.epoch);
+  let latestAsOf = maxCursor(initAsOf, pending?.created_under ?? null);
+  let receipt = null;
+  let refusal = null;
+  let winner = !pending && isDecisionClosed(current) ? clone(extractWinner(current)) : null;
+  let fence = null;
+  let phase = pending ? 'unknown' : isDecisionClosed(current) ? 'closed' : 'idle';
+  let requestSeq = 0;
+  let latestAppliedSeq = 0;
 
   function state() {
-    const decisionOpen = currentDecision?.open === true;
-    const canPick = phase === 'idle' && pendingKey === null && decisionOpen;
-    const canRecheck = pendingKey !== null && (phase === 'pending' || phase === 'unknown');
+    const decisionOpen = isDecisionOpen(current);
     return {
-      driveId,
-      decisionId,
+      drive_id: driveId,
+      decision_id: decisionId,
       phase,
-      pendingKey,
-      pendingLabel,
-      recordedAnswer,
+      pending: clone(pending),
+      current: clone(current),
+      as_of: latestAsOf ? { ...latestAsOf } : null,
+      receipt: clone(receipt),
+      refusal: clone(refusal),
+      winner: clone(winner),
+      fence: clone(fence),
       decisionOpen,
-      canPick,
-      canRecheck,
+      canPick: phase === 'idle' && pending === null && decisionOpen,
+      canRecheck: pending !== null,
     };
   }
 
-  function notify() {
-    onChange?.(state());
+  const notify = () => onChange?.(state());
+
+  function clearPendingRecord() {
+    pending = null;
+    storage?.removeItem(storageKey);
   }
 
-  function applyOutcome(result, decisionOverride = null) {
-    if (result?.decision) currentDecision = { ...result.decision };
-    else if (decisionOverride) currentDecision = { ...decisionOverride };
-
-    const status = result?.status;
-    if (status === 'recorded' && result?.authoritative !== false) {
-      recordedAnswer = result.answer ?? currentDecision?.answer ?? pendingLabel ?? null;
-      currentDecision = { ...(currentDecision ?? {}), open: false, answer: recordedAnswer };
-      pendingKey = null;
-      pendingLabel = null;
-      clearPending(storage, storageKey);
-      phase = 'recorded';
-      return;
-    }
-
-    if (status === 'pending') {
-      phase = 'pending';
-      return;
-    }
-
-    if (status === 'absent' && result?.authoritative === true) {
-      if (currentDecision?.open === true) {
-        pendingKey = null;
-        pendingLabel = null;
-        recordedAnswer = null;
-        clearPending(storage, storageKey);
-        phase = 'idle';
-        return;
-      }
-      if (currentDecision?.open === false) {
-        recordedAnswer = currentDecision.answer ?? null;
-        pendingKey = null;
-        pendingLabel = null;
-        clearPending(storage, storageKey);
-        phase = recordedAnswer ? 'recorded' : 'closed';
+  function mergeCurrent(next) {
+    if (!next || typeof next !== 'object') return;
+    if (current && typeof current.version === 'number' && typeof next.version === 'number') {
+      if (next.version < current.version) return;
+      if (next.version === current.version) {
+        const merged = clone(next);
+        if (merged.inline == null && current.inline != null) merged.inline = clone(current.inline);
+        current = merged;
         return;
       }
     }
-
-    phase = 'unknown';
+    current = clone(next);
   }
 
-  function updateDecision(nextDecision) {
-    currentDecision = nextDecision ? { ...nextDecision } : null;
-    if (pendingKey !== null) {
+  function settlePendingPhase(reqBinding, reqSeq, nextPhase) {
+    if (
+      pending?.binding.key === reqBinding.key && !FINAL_PHASES.has(phase)
+      && reqSeq === requestSeq && (phase === 'sending' || phase === 'checking')
+    ) {
+      phase = nextPhase;
       notify();
-      return state();
     }
-    if (currentDecision?.open === false) {
-      recordedAnswer = currentDecision.answer ?? null;
-      phase = recordedAnswer ? 'recorded' : 'closed';
-    } else if (currentDecision?.open === true) {
-      recordedAnswer = null;
-      phase = 'idle';
+  }
+
+  function finishRequest(reply, reqBinding, reqSeq, fallbackPhase) {
+    if (!matchesBinding(reply?.binding, reqBinding)) {
+      settlePendingPhase(reqBinding, reqSeq, fallbackPhase);
+      return { ok: false, ignored: true, reason: 'binding_mismatch', state: state() };
+    }
+    if (FINAL_PHASES.has(phase) || pending?.binding.key !== reqBinding.key) {
+      return { ok: false, ignored: true, reason: 'superseded', state: state() };
+    }
+
+    let replyAsOf = null;
+    if (reply.as_of != null) {
+      if (!isCursor(reply.as_of)) {
+        settlePendingPhase(reqBinding, reqSeq, fallbackPhase);
+        return { ok: false, ignored: true, reason: 'invalid_as_of', state: state() };
+      }
+      replyAsOf = { epoch: reply.as_of.epoch, position: reply.as_of.position };
+      if (
+        (latestAsOf && compareCursor(replyAsOf, latestAsOf) < 0)
+        || (pending.created_under && compareCursor(replyAsOf, pending.created_under) < 0)
+      ) {
+        settlePendingPhase(reqBinding, reqSeq, fallbackPhase);
+        return { ok: false, ignored: true, stale: true, reason: 'stale_as_of', state: state() };
+      }
+    }
+
+    if (replyAsOf) {
+      rememberEpoch(replyAsOf.epoch);
+      latestAsOf = replyAsOf;
+    }
+    if (reply.current) mergeCurrent(reply.current);
+
+    const status = reply.key_status;
+    if (status === 'recorded') {
+      receipt = clone(reply.receipt ?? null);
+      refusal = null;
+      winner = null;
+      fence = null;
+      clearPendingRecord();
+      phase = 'recorded';
+    } else if (status === 'refused') {
+      receipt = null;
+      refusal = clone(reply.refusal ?? null);
+      winner = clone(reply.refusal?.winner ?? null);
+      fence = null;
+      clearPendingRecord();
+      phase = 'refused';
+    } else if (status === 'absent') {
+      const closedByReply = reply.current?.inline?.open === false || reply.current?.open === false;
+      const fenced = hasFence(reply.fence);
+      if (closedByReply || (fenced && isDecisionClosed(current))) {
+        receipt = null;
+        refusal = null;
+        winner = clone(extractWinner(current));
+        fence = fenced ? { kind: reply.fence.kind, at: clone(reply.fence.at) } : null;
+        clearPendingRecord();
+        phase = 'closed';
+      } else if (fenced && reply.current?.open !== false && reply.current?.inline?.open === true && !isDecisionClosed(current)) {
+        receipt = null;
+        refusal = null;
+        winner = null;
+        fence = { kind: reply.fence.kind, at: clone(reply.fence.at) };
+        clearPendingRecord();
+        phase = 'idle';
+      } else {
+        phase = 'unknown';
+      }
+    } else if (status === 'pending') {
+      phase = 'pending';
+    } else {
+      phase = 'unknown';
+    }
+
+    latestAppliedSeq = Math.max(latestAppliedSeq, reqSeq);
+    notify();
+    return { ok: FINAL_PHASES.has(phase) || phase === 'idle', state: state() };
+  }
+
+  function failRequest(reqBinding, reqSeq) {
+    if (pending?.binding.key === reqBinding.key && !FINAL_PHASES.has(phase) && reqSeq === requestSeq && reqSeq > latestAppliedSeq) {
+      phase = 'unknown';
+      notify();
+    }
+    return { ok: false, state: state() };
+  }
+
+  function updateCurrent(nextCurrent, nextAsOf = null) {
+    const parsedAsOf = normalizeCursor(nextAsOf);
+    if (parsedAsOf && latestAsOf && compareCursor(parsedAsOf, latestAsOf) < 0) return state();
+    if (parsedAsOf) {
+      rememberEpoch(parsedAsOf.epoch);
+      latestAsOf = parsedAsOf;
+    }
+    mergeCurrent(nextCurrent);
+    if (pending === null && !FINAL_PHASES.has(phase)) {
+      if (isDecisionClosed(current)) {
+        winner = clone(extractWinner(current));
+        receipt = null;
+        phase = 'closed';
+      } else if (isDecisionOpen(current)) {
+        winner = null;
+        phase = 'idle';
+      }
     }
     notify();
     return state();
   }
 
-  async function pick(label) {
+  async function pick(option, options = {}) {
     if (!state().canPick) return { ok: false, blocked: true, state: state() };
-    if (typeof label !== 'string' || !label) throw new Error('label is required');
-
+    if (typeof option !== 'string' || !option) throw new Error('option is required');
     const key = String(makeKey());
     if (!key) throw new Error('makeKey must return a non-empty string');
+    if (!storage) throw new Error('storage is required to persist pending answer key');
 
-    writePending(storage, storageKey, { key, label, driveId, decisionId });
-    pendingKey = key;
-    pendingLabel = label;
-    recordedAnswer = null;
+    const createdUnder = normalizeCursor(options?.created_under !== undefined ? options.created_under : latestAsOf);
+    if (createdUnder) {
+      rememberEpoch(createdUnder.epoch);
+      latestAsOf = maxCursor(latestAsOf, createdUnder);
+    }
+
+    const record = {
+      binding: { key, drive_id: driveId, decision_id: decisionId },
+      answer: { action: 'pick', option },
+      decision_version_seen: options?.decision_version_seen !== undefined ? options.decision_version_seen : (current?.version ?? null),
+      created_under: createdUnder,
+      send_started: true,
+    };
+
+    storage.setItem(storageKey, JSON.stringify(record));
+    pending = record;
+    receipt = null;
+    refusal = null;
+    winner = null;
+    fence = null;
     phase = 'sending';
+    const mySeq = ++requestSeq;
     notify();
 
     try {
-      const result = await send({ driveId, decisionId, label, key });
-      applyOutcome(result);
-      notify();
-      return { ok: phase === 'recorded', state: state() };
+      return finishRequest(await send(clone(record)), record.binding, mySeq, 'unknown');
     } catch {
-      phase = 'unknown';
-      notify();
-      return { ok: false, state: state() };
+      return failRequest(record.binding, mySeq);
     }
   }
 
-  async function checkStatus(decisionOverride = null) {
-    if (pendingKey === null) return { ok: true, state: state() };
-    if (phase === 'sending') return { ok: false, busy: true, state: state() };
-    if (inFlightCheck) return inFlightCheck;
-
-    const key = pendingKey;
+  async function checkStatus(options = {}) {
+    if (pending === null) return { ok: true, state: state() };
+    const reqPending = pending;
+    const reqBinding = { ...reqPending.binding };
+    const priorPhase = phase === 'sending' || phase === 'checking' ? 'unknown' : phase;
+    const mySeq = ++requestSeq;
     phase = 'checking';
     notify();
 
-    inFlightCheck = (async () => {
-      try {
-        const result = await readStatus({ driveId, decisionId, key });
-        applyOutcome(result, decisionOverride);
-      } catch {
-        phase = 'unknown';
-      } finally {
-        inFlightCheck = null;
-      }
-      notify();
-      return { ok: phase === 'recorded' || phase === 'idle' || phase === 'closed', state: state() };
-    })();
+    const query = {
+      binding: { ...reqBinding },
+      created_under: reqPending.created_under ? { ...reqPending.created_under } : null,
+    };
+    if (options?.fence_if_absent === true) query.fence_if_absent = true;
 
-    return inFlightCheck;
-  }
-
-  async function restore(decisionOverride = null) {
-    if (pendingKey === null) return { ok: true, state: state() };
-    return checkStatus(decisionOverride);
-  }
-
-  async function recheck(decisionOverride = null) {
-    if (!state().canRecheck) return { ok: false, blocked: true, state: state() };
-    return checkStatus(decisionOverride);
+    try {
+      return finishRequest(await readStatus(query), reqBinding, mySeq, priorPhase);
+    } catch {
+      return failRequest(reqBinding, mySeq);
+    }
   }
 
   return {
     storageKey,
     state,
-    updateDecision,
+    updateCurrent,
     pick,
-    restore,
-    recheck,
+    restore: (options = {}) => (pending === null ? Promise.resolve({ ok: true, state: state() }) : checkStatus(options)),
+    recheck: (options = {}) => (!state().canRecheck ? Promise.resolve({ ok: false, blocked: true, state: state() }) : checkStatus(options)),
   };
 }
