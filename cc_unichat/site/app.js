@@ -96,7 +96,7 @@ let undoTimer = null;
 const decisionOf = (id) => view?.decisions?.[id] ?? fetchedOf(id, 'decision');
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
 function namedDecision() {
-  if (route.page === 'page') return pageDecisionId(pageOf(route.id)) ?? (pageOf(route.id)?.rows ? null : route.id.slice(5));
+  if (route.page === 'page' || route.page === 'item' && route.id.startsWith('page-')) return pageDecisionId(pageOf(route.id)) ?? (pageOf(route.id)?.rows ? null : route.id.slice(5));
   if (route.page !== 'item') return currentActionItem()?.id ?? null;
   const s = subject(route.id);
   return !s ? route.id : s.kind === 'Pull request' ? s.data.approval_id ?? null : s.kind === 'Decision' ? s.data.id ?? route.id : null;
