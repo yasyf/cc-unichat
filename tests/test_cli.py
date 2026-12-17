@@ -1662,3 +1662,119 @@ def test_cli_check_validates_page_say_and_decide_offline_without_side_effects(
 
     # Nothing written to HOME (no log.db, no ccu.sock, no state)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.anyio
+async def test_cli_startup_shallow_budget_merge_keeps_partial_ceilings_fallback_and_main_saved_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "log.db"
+    seed = Log(db)
+    old_cfg = {"ceilings": {"2": 3500.0}, "meta": 0.15, "zone": "UTC", "caps": 10}
+    seed.append(State(), 100.0, "budget.configured", spend.BUDGET, old_cfg)
+    raw_row = json.loads(seed.db.execute("select data from subjects where id = ?", (spend.BUDGET,)).fetchone()[0])
+    raw_row.pop("drive", None)
+    raw_row.pop("meta_base", None)
+    saved_schema = json.loads(seed.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved_schema["Budget"].pop("drive", None)
+    saved_schema["Budget"].pop("meta_base", None)
+    with seed.db:
+        seed.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_row), spend.BUDGET))
+        seed.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved_schema),))
+    seed.db.close()
+
+    (tmp_path / "config.toml").write_text('owner = "U1"\n\n[budget]\nceilings = { "2" = 3500 }\n')
+
+    servers: list[asyncio.Server] = []
+    daemons: list[Daemon] = []
+    transport_up = asyncio.Event()
+    real_start, real_daemon = asyncio.start_server, cli.Daemon
+
+    async def start_server(callback: Any, host: Any, port: Any, **kw: Any) -> asyncio.Server:
+        server = await real_start(callback, host, 0, **kw)
+        servers.append(server)
+        return server
+
+    async def no_tailscale() -> None:
+        return None
+
+    async def no_ui(daemon: Daemon) -> None:
+        return None
+
+    async def noop(id: str, effect: Effect, state: State) -> Outcome | None:
+        return None
+
+    async def subscribed(id: str, effect: Effect, state: State) -> tuple[str, str, dict[str, Any]]:
+        return "transport.up", intake.TRANSPORT, {"attempt": effect.data["attempt"]}
+
+    def make_daemon(*args: Any, **kw: Any) -> Daemon:
+        daemon = real_daemon(*args, now=lambda: 100.0, **kw)
+        daemon.watchers.append(lambda _b, _a, ev: transport_up.set() if ev.kind == "transport.up" else None)
+        daemons.append(daemon)
+        return daemon
+
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.setattr(cli, "EXECUTORS", dict.fromkeys(cli.EXECUTORS, noop))
+    monkeypatch.setattr(cli, "Daemon", make_daemon)
+    monkeypatch.setattr(cli, "install_ui", no_ui)
+    monkeypatch.setattr(changes, "REPOS", {})
+    monkeypatch.setattr(intake, "SOCKET", tmp_path / "missing.sock")
+    monkeypatch.setattr(intake, "subscriber", lambda *_: subscribed)
+    monkeypatch.setattr(web, "tailscale", no_tailscale)
+    monkeypatch.setattr(asyncio, "start_server", start_server)
+
+    task = asyncio.create_task(cli.serve())
+    try:
+        await asyncio.wait_for(transport_up.wait(), 5.0)
+        daemon = daemons[0]
+        plan = daemon.state[spend.BUDGET]
+        assert plan.ceilings == {"2": 3500.0} and plan.drive is None and plan.meta_base is None
+
+        # Incident (rank 0) falls back to 3500 (not profile 5000): $3500 holds and asks to Raise $3,500.
+        daemon.submit("owner.said", "C0/1.0", {"text": "incident work", "channel": "C0"})
+        ask_inc = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", ask_inc, {"question": "route", "lane": "lane-inc", "channel": "C0", "rank": 0})
+        daemon.submit("run.ended", daemon.state["lane-inc"].run, {"outcome": "ok", "dollars": 3500.0})
+        daemon.submit("task", ask_inc, {"brief": "incident task"})
+        r_inc = next(r for r in daemon.state.live(Run) if r.about == f"task-{daemon.state.seq}")
+        assert r_inc.held is not None and r_inc.wait == until(spend.BUDGET)
+        raise_inc = next(r for r in daemon.state.live(spend.Raise) if r.key == "0")
+        assert raise_inc.amount == 3500.0 and raise_inc.label == "Raise $3,500 today"
+
+        # Priority (rank 1) falls back to 3500 (not profile 3000): $3000 admits, $3500 holds and asks to Raise $3,500.
+        daemon.submit("owner.said", "C1/1.0", {"text": "priority work", "channel": "C1"})
+        ask_pri = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", ask_pri, {"question": "route", "lane": "lane-pri", "channel": "C1", "rank": 1})
+        daemon.submit("run.ended", daemon.state["lane-pri"].run, {"outcome": "ok", "dollars": 3000.0})
+        daemon.submit("task", ask_pri, {"brief": "priority task 1"})
+        r_pri1 = next(r for r in daemon.state.live(Run) if r.about == f"task-{daemon.state.seq}")
+        assert r_pri1.held is None and not any(r.key == "1" for r in daemon.state.live(spend.Raise))
+        daemon.submit("run.ended", r_pri1.id, {"outcome": "ok", "dollars": 500.0})
+        daemon.submit("task", ask_pri, {"brief": "priority task 2"})
+        r_pri2 = next(r for r in daemon.state.live(Run) if r.about == f"task-{daemon.state.seq}")
+        assert r_pri2.held is not None and r_pri2.wait == until(spend.BUDGET)
+        raise_pri = next(r for r in daemon.state.live(spend.Raise) if r.key == "1")
+        assert raise_pri.amount == 3500.0 and raise_pri.label == "Raise $3,500 today"
+
+        while pending := [t for t in daemon.running if not t.done()]:
+            await asyncio.gather(*pending)
+        assert not daemon.state.defects
+        reopened = Log(db)
+        try:
+            assert reopened.replay() == daemon.state
+        finally:
+            reopened.db.close()
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        for daemon in daemons:
+            pending = list(daemon.running)
+            for running_task in pending:
+                running_task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if daemon.timer:
+                daemon.timer.cancel()
+            daemon.log.db.close()
+        for server in servers:
+            server.close()
