@@ -14028,8 +14028,22 @@ async def test_drive_shell_undo_binds_answer_seq_and_reconciles_409_winner_or_op
       await raf2();
       const afterWinner = snap(docA);
 
-      await fetch('/test/hold-undo');
       docA().body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      await waitFor(() => Boolean(docA()?.querySelector('#ds-kbd-feedback:not([hidden])')), 'a-winner-u-refused');
+      await raf2();
+      const winnerFb = docA().querySelector('#ds-kbd-feedback');
+      const afterUnfocusedWinnerU = {{
+        ...snap(docA),
+        undos: await undos(),
+        feedbackVisible: Boolean(winnerFb && !winnerFb.hidden),
+        feedbackText: winnerFb && !winnerFb.hidden ? winnerFb.textContent.trim() : '',
+      }};
+
+      const winnerUndo = docA().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`);
+      winnerUndo.focus();
+      await raf2();
+      await fetch('/test/hold-undo');
+      winnerUndo.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
       await waitFor(async () => (await (await fetch('/test/undo-started')).text()) === '1', 'a-hotkey-undo-held');
 
       docB().querySelector(`[data-undo="${{dec1}}"]`).click();
@@ -14065,7 +14079,7 @@ async def test_drive_shell_undo_binds_answer_seq_and_reconciles_409_winner_or_op
       const afterOpen = snap(docA);
 
       document.documentElement.dataset.probe = JSON.stringify({{
-        undosDuringRefresh, afterWinner, afterSameLabel, afterOpen,
+        undosDuringRefresh, afterWinner, afterUnfocusedWinnerU, afterSameLabel, afterOpen,
       }});
     }})()"""
 
@@ -14095,6 +14109,12 @@ async def test_drive_shell_undo_binds_answer_seq_and_reconciles_409_winner_or_op
     assert got["afterWinner"]["cachedSeq"] == seq2 and got["afterWinner"]["cachedHasMeta"] is True
     assert "Allow overlap" in got["afterWinner"]["receipt"] and "Undo was not applied" in got["afterWinner"]["receipt"]
     assert "Undone" not in got["afterWinner"]["receipt"] and "your tap" not in got["afterWinner"]["receipt"]
+    assert got["afterUnfocusedWinnerU"]["undos"] == [seq1, seq1]
+    assert got["afterUnfocusedWinnerU"]["hasPick"] is False
+    assert got["afterUnfocusedWinnerU"]["recorded"] == ["Allow overlap"]
+    assert got["afterUnfocusedWinnerU"]["undoSeq"] == str(seq2)
+    assert got["afterUnfocusedWinnerU"]["feedbackVisible"] is True
+    assert "Answer changed" in got["afterUnfocusedWinnerU"]["feedbackText"]
     assert got["afterSameLabel"]["hasPick"] is False
     assert got["afterSameLabel"]["recorded"] == ["Allow overlap"]
     assert got["afterSameLabel"]["undoLabel"] == "Undo “Allow overlap”"
@@ -14627,7 +14647,7 @@ async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_h
       const cached = JSON.parse(win().localStorage.getItem(`ccu:drive-shell:v1:live:${{d1}}`) || 'null');
       const afterHeldGetUndo = {{ ...snap(), cachedOpen: cached?.view?.decisions?.[dec1]?.open ?? null }};
 
-      // W1: losing tap shows Undo explicitly tied to winning B, never hidden while u still targets B
+      // W1: losing tap shows Undo tied to winning B; u stays unbound until winning Undo is focused
       await fetch('/test/slack-win-b');
       doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
       await waitFor(() => (
@@ -14639,6 +14659,19 @@ async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_h
       const conflictSnap = snap();
 
       doc().body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      await waitFor(() => Boolean(doc()?.querySelector('#ds-kbd-feedback:not([hidden])')), 'w1-key-u-refused');
+      await raf2();
+      const w1Fb = doc().querySelector('#ds-kbd-feedback');
+      const afterUnfocusedKeyU = {{
+        ...snap(),
+        feedbackVisible: Boolean(w1Fb && !w1Fb.hidden),
+        feedbackText: w1Fb && !w1Fb.hidden ? w1Fb.textContent.trim() : '',
+      }};
+
+      const winUndo = doc().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`);
+      winUndo.focus();
+      await raf2();
+      winUndo.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
       await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'w1-key-u-undone');
       await fetch('/test/flush');
       await raf2();
@@ -14675,7 +14708,7 @@ async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_h
       navRoutes.explicit = await handoffNav(`#/now?drive=${{d2}}`, '#/now', 'explicit');
 
       document.documentElement.dataset.probe = JSON.stringify({{
-        afterFastGetUndo, afterHeldGetUndo, conflictSnap, afterKeyU, navRoutes,
+        afterFastGetUndo, afterHeldGetUndo, conflictSnap, afterUnfocusedKeyU, afterKeyU, navRoutes,
       }});
     }})()"""
 
@@ -14705,6 +14738,11 @@ async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_h
     assert "Already answered: “Allow overlap”" in conflict["receipt"] and "Keep single" in conflict["receipt"]
     assert "Saved" not in conflict["receipt"]
     assert conflict["undoLabel"] == "Undo “Allow overlap”"
+    assert got["afterUnfocusedKeyU"]["hasPick"] is False
+    assert got["afterUnfocusedKeyU"]["recorded"] == ["Allow overlap"]
+    assert got["afterUnfocusedKeyU"]["undoLabel"] == "Undo “Allow overlap”"
+    assert got["afterUnfocusedKeyU"]["feedbackVisible"] is True
+    assert "Answer changed" in got["afterUnfocusedKeyU"]["feedbackText"]
     assert got["afterKeyU"]["hasPick"] is True and "Undone" in got["afterKeyU"]["receipt"]
     assert daemon.state[dec1].open is True and daemon.state[dec1].answer is None
 
