@@ -671,9 +671,8 @@ class Web:
                 woke.set()
         if not self.streams:
             return
-        was_sub = before.subjects.get(event.subject)
-        if reduce.quiet_alive(before, after, event) and getattr(was_sub, "tokens", None) == getattr(
-            moved, "tokens", None
+        if reduce.quiet_alive(before, after, event) and (
+            not isinstance(moved, Run) or moved.tokens == before[event.subject].tokens
         ):
             return
         m = moment(event, after, lane_names(after))
