@@ -18868,6 +18868,15 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 f"{vp_name}-u-undone",
             )
             u_after_close_acts = list(acts[acts_start:])
+            await press("j", "KeyJ", 74, "j")
+            j_after_close = await _cdp_poll(
+                devtools,
+                session,
+                f"location.hash.startsWith('#/queue/dec-') && !location.hash.includes({json.dumps(dec_fold)})",
+                f"{vp_name}-j-after-close",
+            )
+
+            await open_page(fold_url)
             await tap_finder(
                 f"document.querySelector('[data-toggle-ask=\"{dec_fold}\"]')",
                 f"{vp_name}-ask-open",
@@ -18951,18 +18960,6 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 session,
             )
             acts_after_lead_ask_close = list(acts[ask_acts_start:])
-            await devtools.evaluate(
-                "document.querySelector('#ds-ask-input')?.blur(); document.body.focus(); true",
-                session,
-            )
-            await devtools.evaluate(raf2, session)
-            await press("j", "KeyJ", 74, "j")
-            j_after_close = await _cdp_poll(
-                devtools,
-                session,
-                f"location.hash.startsWith('#/queue/dec-') && !location.hash.includes({json.dumps(dec_fold)})",
-                f"{vp_name}-j-after-close",
-            )
 
             # 2. Authored cc-page: deep 50-paragraph activation, dedup/extras, duplicate shadow keys,
             #    shadow modal Escape priority, reordered shadow references, and clear on removal.
