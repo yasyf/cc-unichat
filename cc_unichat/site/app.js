@@ -193,12 +193,19 @@ const choiceAt = (pos) => (pos && typeof document !== 'undefined' && typeof docu
   ? document.elementFromPoint(pos.x, pos.y)?.closest?.('[data-answer]') ?? null
   : null);
 const choicePointer = { pos: null, stale: null, press: null };
+const staleChoiceAt = (el, x, y) => Boolean(
+  choicePointer.stale
+  && x === choicePointer.stale.x
+  && y === choicePointer.stale.y
+  && choiceKey(el) === choicePointer.stale.key
+);
 const guardChoiceRedraw = (draw) => {
   const before = choiceKey(choiceAt(choicePointer.pos));
   draw();
   if (choicePointer.pos) {
     const after = choiceKey(choiceAt(choicePointer.pos));
     if (after && after !== before) choicePointer.stale = { ...choicePointer.pos, key: after };
+    else if (choicePointer.stale && after !== choicePointer.stale.key) choicePointer.stale = null;
   }
   if (choicePointer.press) {
     const under = choiceAt(choicePointer.press);
@@ -211,14 +218,11 @@ const choiceClickBlocked = (event, answer) => {
   if (!event.pointerType && !(event.detail > 0)) return false;
   const press = choicePointer.press;
   choicePointer.press = null;
-  const stale = choicePointer.stale;
-  const blocked = Boolean(
+  return Boolean(
     press?.blocked
     || (press && (press.btn !== answer || press.key !== choiceKey(answer)))
-    || (stale && event.pointerType !== 'touch' && event.clientX === stale.x && event.clientY === stale.y)
+    || (event.pointerType !== 'touch' && staleChoiceAt(answer, event.clientX, event.clientY))
   );
-  if (blocked) choicePointer.stale = null;
-  return blocked;
 };
 const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
 const hostedCardData = new WeakMap();
@@ -3782,7 +3786,7 @@ document.addEventListener('pointerdown', (event) => {
     choicePointer.pos = { x, y };
     if (choicePointer.stale && (x !== choicePointer.stale.x || y !== choicePointer.stale.y)) choicePointer.stale = null;
   }
-  const blocked = Boolean(hover && choicePointer.stale && x === choicePointer.stale.x && y === choicePointer.stale.y);
+  const blocked = Boolean(hover && staleChoiceAt(btn, x, y));
   choicePointer.press = { key: choiceKey(btn), btn, x, y, blocked };
 }, true);
 

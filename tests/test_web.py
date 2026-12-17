@@ -18862,6 +18862,9 @@ async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_point
     now[0] += 1.0
     daemon.submit("decide", d1, {"doc": doc_with("Select third grove?", ["Alder", "Birch", "Cedar"])})
     dec3 = f"dec-{daemon.state.seq}"
+    now[0] += 1.0
+    daemon.submit("decide", d1, {"doc": doc_with("Select fourth grove?", ["Alder", "Birch", "Cedar"])})
+    dec4 = f"dec-{daemon.state.seq}"
 
     channel = web.Web(daemon)
     orig_act = channel.act
@@ -18938,6 +18941,12 @@ async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_point
                 f"saved-{dec}",
             )
 
+        async def click_at(x: float, y: float) -> None:
+            await mouse("mousePressed", x, y)
+            await mouse("mouseReleased", x, y)
+            await asyncio.sleep(0.1)
+            await devtools.evaluate(raf2, session)
+
         await nav(f"#/queue/{dec1}", dec1, 1280, 720, False)
         x0, y0 = await center(f'[data-answer="{dec1}"][data-value="Alder"]')
         await mouse("mouseMoved", x0, y0)
@@ -18952,11 +18961,10 @@ async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_point
             }})()""",
             session,
         )
-        await mouse("mousePressed", x0, y0)
-        await mouse("mouseReleased", x0, y0)
-        await asyncio.sleep(0.1)
-        await devtools.evaluate(raf2, session)
+        await click_at(x0, y0)
         reorder_before_1280 = [len(writes), daemon.state[dec1].open]
+        await click_at(x0, y0)
+        reorder_repeat_1280 = [len(writes), daemon.state[dec1].open]
 
         x1, y1 = await center(f'[data-answer="{dec1}"][data-value="Alder"]')
         await _cdp_click(devtools, session, x1, y1)
@@ -18968,11 +18976,10 @@ async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_point
         await mouse("mouseMoved", x0, y0)
         await devtools.evaluate(raf2, session)
         await replace(dec2, "Select second grove?", ["Maple", "Birch", "Cedar"])
-        await mouse("mousePressed", x0, y0)
-        await mouse("mouseReleased", x0, y0)
-        await asyncio.sleep(0.1)
-        await devtools.evaluate(raf2, session)
+        await click_at(x0, y0)
         relabel_before_1280 = [len(writes), daemon.state[dec2].open]
+        await click_at(x0, y0)
+        relabel_repeat_1280 = [len(writes), daemon.state[dec2].open]
 
         await mouse("mouseMoved", x0 + 8, y0)
         await mouse("mousePressed", x0 + 8, y0)
@@ -19020,17 +19027,38 @@ async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_point
         await wait_saved(dec3)
         stable_390 = [len(writes), daemon.state[dec3].open, pages.answer_label(daemon.state[dec3])]
 
+        await nav(f"#/item/{dec4}", dec4, 390, 844, False)
+        x0, y0 = await center(f'[data-answer="{dec4}"][data-value="Alder"]')
+        await mouse("mouseMoved", x0, y0)
+        await devtools.evaluate(raf2, session)
+        await replace(dec4, "Select fourth grove?", ["Birch", "Alder", "Cedar"])
+        await click_at(x0, y0)
+        reorder_before_390 = [len(writes), daemon.state[dec4].open]
+        await click_at(x0, y0)
+        reorder_repeat_390 = [len(writes), daemon.state[dec4].open]
+
+        await mouse("mouseMoved", x0 + 8, y0)
+        await mouse("mousePressed", x0 + 8, y0)
+        await mouse("mouseReleased", x0 + 8, y0)
+        await wait_saved(dec4)
+        deliberate_390 = [len(writes), daemon.state[dec4].open, pages.answer_label(daemon.state[dec4])]
+
         return json.dumps(
             {
                 "reorder_before_1280": reorder_before_1280,
+                "reorder_repeat_1280": reorder_repeat_1280,
                 "deliberate_1280": deliberate_1280,
                 "relabel_before_1280": relabel_before_1280,
+                "relabel_repeat_1280": relabel_repeat_1280,
                 "reorder_during_1280": reorder_during_1280,
                 "relabel_during_1280": relabel_during_1280,
                 "stable_1280": stable_1280,
                 "reorder_during_390": reorder_during_390,
                 "relabel_during_390": relabel_during_390,
                 "stable_390": stable_390,
+                "reorder_before_390": reorder_before_390,
+                "reorder_repeat_390": reorder_repeat_390,
+                "deliberate_390": deliberate_390,
             }
         ), b""
 
@@ -19051,17 +19079,23 @@ async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_point
 
     got = json.loads(probe)
     assert got["reorder_before_1280"] == [0, True]
+    assert got["reorder_repeat_1280"] == [0, True]
     assert got["deliberate_1280"] == [1, False, "Alder"]
     assert got["relabel_before_1280"] == [1, True]
+    assert got["relabel_repeat_1280"] == [1, True]
     assert got["reorder_during_1280"] == [1, True]
     assert got["relabel_during_1280"] == [1, True]
     assert got["stable_1280"] == [2, False, "Cedar"]
     assert got["reorder_during_390"] == [2, True]
     assert got["relabel_during_390"] == [2, True]
     assert got["stable_390"] == [3, False, "Cedar"]
+    assert got["reorder_before_390"] == [3, True]
+    assert got["reorder_repeat_390"] == [3, True]
+    assert got["deliberate_390"] == [4, False, "Birch"]
     assert [(w["action"], w["value"]) for w in writes] == [
         (f"answer:{dec1}", "Alder"),
         (f"answer:{dec2}", "Cedar"),
         (f"answer:{dec3}", "Cedar"),
+        (f"answer:{dec4}", "Birch"),
     ]
 
