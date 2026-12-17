@@ -632,7 +632,8 @@ def test_defect_12_pi_lane_model_only_overrides_owner() -> None:
     owner_prof = hosts.PROFILES["role"]["owner"]
     assert pi.is_pi("owner", owner_prof, "pi:haiku") is True
     assert pi.is_resident("owner", owner_prof, "pi:haiku") is True
-    assert pi.resolve_model("owner", owner_prof, "pi:haiku") == ("anthropic", "claude-haiku-5-5")
+    assert pi.resolve_model("owner", owner_prof, "pi:haiku") == ("amazon-bedrock", "us.anthropic.claude-haiku-5-5")
+    assert pi.resolve_model("owner", owner_prof, "pi:claude-sonnet-5-5") == ("amazon-bedrock", "us.anthropic.claude-sonnet-5-5")
 
     for role in ("find", "operator", "research", "review", "side"):
         prof = hosts.PROFILES["role"][role]
@@ -874,7 +875,7 @@ async def test_defect_05_06_idempotent_start_watermark_and_busy_reattach(
         assert pi.span_started(stream, r1.id) is True
 
         d.submit("cci.record", "cci:ccu", {"seq": 1, "to": [lane_id], "text": "arrived later"})
-        await wait_until(lambda: len(d.state[r1.id].inbox) >= 1)
+        await wait_until(lambda: d.state[r1.id].read >= 1)
 
         eff_id = stream.stem
         eff = Effect("run.start", {"run": r1.id, "role": "owner", "about": lane_id, "lane": lane_id, "events": [2]})
@@ -993,7 +994,7 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
         d.submit("lane.asked", lane_id, {"text": "ECHO_META first"})
         r1 = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None))
         assert r1.outcome == "ok"
-        assert "model=claude-haiku-5-5" in (r1.result or "")
+        assert "model=us.anthropic.claude-haiku-5-5" in (r1.result or "")
         pid1, sid1 = r1.pid, r1.session
 
         d.submit("lane.configured", lane_id, {"model": "pi:claude-sonnet-5-5", "driver": pi.DRIVER})
@@ -1005,7 +1006,7 @@ async def test_defect_11_idle_resident_replaces_on_config_change(
         assert r2.pid != pid1
         assert not pi.pid_alive(pid1)
         assert r2.session == sid1
-        assert "model=claude-sonnet-5-5" in (r2.result or "")
+        assert "model=us.anthropic.claude-sonnet-5-5" in (r2.result or "")
         assert "resumed=True" in (r2.result or "")
 
         pid2 = r2.pid

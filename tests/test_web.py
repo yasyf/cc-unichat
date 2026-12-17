@@ -7357,6 +7357,132 @@ async def test_digit_pressed_on_a_decision_map_leaves_it_unanswered(
     assert got["acts"] == [f"key:{dec}"]
 
 
+@pytest.mark.anyio
+async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_until_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    pixel = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Roll back?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    dec = f"dec-{daemon.state.seq}"
+    daemon.submit("page", dec, {"title": "Roll back?", "blocks": [{"kind": "image", "src": pixel, "alt": "Errors"}]})
+    daemon.submit("task", "ask-1", {"brief": "fix it"})
+    daemon.submit("change.reported", PR, {"run": f"run-{daemon.state.seq}", "head": H1})
+    body = "## Show me\n![Errors](https://127.0.0.1:9/errors.png)"
+    daemon.submit("change.read", PR, {"asked": H1, "head": H1, **(READ | {"body": body})})
+    daemon.submit("change.graded", PR, {"head": H1, "read": H1, "kind": None, "verdict": "green"})
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    setup = """(async () => {
+      window.raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      window.inPage = (sel) =>
+        [...document.querySelectorAll("cc-page")].map((p) => p.shadowRoot?.querySelector(sel)).find(Boolean);
+      window.until = async (sel) => { let el; while (!(el = inPage(sel))) await raf2(); return el; };
+      await window.__ccuReady();
+      window.acts = [];
+      window.statuses = [];
+      const origFetch = window.fetch;
+      window.fetch = async (...args) => {
+        if (String(args[0]) !== "/act") return origFetch(...args);
+        acts.push(JSON.parse(args[1].body).action);
+        const res = await origFetch(...args);
+        statuses.push(res.status);
+        return res;
+      };
+    })()"""
+    close = 'until("dialog.cc-lightbox[open] .cc-lightbox-close")'
+    lightbox = f'(await until(".cc-image-trigger")).click(), {close}'
+    keys = 'document.querySelector("[data-command=keys]")'
+    pr_item = f"#/item/{quote(PR, safe='')}"
+    change = f'(location.hash = "{pr_item}", await until(".cc-pr-images .cc-image-trigger")).click(), {close}'
+    press = {
+        k: {"key": k, "code": c, "text": k, "windowsVirtualKeyCode": v}
+        for k, c, v in (("1", "Digit1", 49), ("u", "KeyU", 85), ("a", "KeyA", 65))
+    }
+    escape = {"key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}
+    steps = [
+        (lightbox, press["1"]),
+        (close, escape),
+        (keys, press["1"]),
+        (lightbox, press["u"]),
+        (close, escape),
+        (keys, press["u"]),
+        (change, press["a"]),
+        (close, escape),
+        (keys, press["a"]),
+    ]
+    focus = """(async () => {
+      const el = await (FIND);
+      el.focus();
+      let at = document.activeElement;
+      while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
+      return at === el;
+    })()"""
+    after = """(async () => {
+      await raf2();
+      while (statuses.length < acts.length) await raf2();
+      return [acts.length, Boolean(inPage("dialog.cc-lightbox[open]"))];
+    })()"""
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+        await devtools.evaluate(setup, session)
+        seen = []
+        for find, key in steps:
+            focused = await devtools.evaluate(focus.replace("FIND", find), session)
+            for kind in ("keyDown", "keyUp"):
+                await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
+            seen.append(
+                [
+                    key["key"],
+                    focused,
+                    *await devtools.evaluate(after, session),
+                    daemon.state[dec].open,
+                    daemon.state[PR].approved,
+                ]
+            )
+        return json.dumps({"seen": seen, "acts": await devtools.evaluate("acts", session)}), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        probe, _ = await picture.capture(f"{base}#/item/{dec}", tmp_path / "lightbox-digit", size=(1280, 720))
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(probe)
+    assert got["seen"] == [
+        ["1", True, 0, True, True, None],
+        ["Escape", True, 0, False, True, None],
+        ["1", True, 1, False, False, None],
+        ["u", True, 1, True, False, None],
+        ["Escape", True, 1, False, False, None],
+        ["u", True, 2, False, True, None],
+        ["a", True, 3, True, True, None],
+        ["Escape", True, 3, False, True, None],
+        ["a", True, 4, False, True, H1],
+    ]
+    assert got["acts"] == [f"key:{dec}", f"key:{dec}", f"review:{PR}", f"key:{APPROVAL}"]
+
+
 def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
     site = (web.SITE / "app.js").read_text()
     helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]

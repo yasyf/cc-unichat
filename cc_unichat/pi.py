@@ -60,11 +60,7 @@ def resolve_model(role: str, profile: Mapping[str, Any], lane_model: str | None 
         return p, m
     if spec.startswith(("gpt-", "o1", "o3", "o4")):
         return "openai", spec
-    return ("anthropic" if spec.startswith("claude-") else None), spec
-
-
-def provider_env(provider: str | None) -> set[str]:
-    return {"OPENAI_API_KEY"} if provider == "openai" else set()
+    return ("amazon-bedrock", f"us.anthropic.{spec}") if spec.startswith("claude-") else (None, spec)
 
 
 def resolve_binary() -> str:
@@ -528,7 +524,7 @@ class Translator:
             return {}
         match kind:
             case "ccu.start":
-                self.model = str(event["model"]) if event.get("model") else self.model
+                self.model = str(event["model"]).rpartition("anthropic.")[2] if event.get("model") else self.model
                 self.session = str(event["session"]) if event.get("session") else self.session
                 return event
             case "session":
@@ -543,7 +539,7 @@ class Translator:
                 msg = event.get("message") or {}
                 role = msg.get("role")
                 if role == "assistant":
-                    self.model = (model := str(msg.get("model") or self.model)) or self.model
+                    self.model = (model := str(msg.get("model") or self.model).rpartition("anthropic.")[2]) or self.model
                     blocks, texts = [], []
                     for b in msg.get("content") or ():
                         if not isinstance(b, Mapping):
