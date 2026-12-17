@@ -7986,12 +7986,29 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
             for kind in ("keyDown", "keyUp"):
                 await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
             shell_seen.append([key["key"], focused, *await devtools.evaluate(after, session), daemon.state[dec].open])
+            if len(shell_seen) == 1:
+                channel.flush()
+                await devtools.evaluate(
+                    '(async () => { while (!Object.entries(localStorage).some(([k, v]) =>'
+                    ' k.startsWith("ccu:drive-shell:v1:live:") && JSON.parse(v).view.queue.length === 0))'
+                    ' await raf2(); })()',
+                    session,
+                )
+        shell_after_undo = await devtools.evaluate(
+            '(async () => { while (!document.querySelector("[data-answer]:not([disabled])")) await raf2();'
+            ' return [document.querySelector(".ds-state")?.textContent?.trim() ?? "",'
+            ' document.querySelector(".ds-nav-count")?.textContent?.trim() ?? ""]; })()',
+            session,
+        )
+        shell_undo_pending = channel.timer is not None
         return json.dumps(
             {
                 "seen": seen,
                 "acts": classic_acts,
                 "shell_seen": shell_seen,
                 "shell_acts": await devtools.evaluate("acts", session),
+                "shell_after_undo": shell_after_undo,
+                "shell_undo_pending": shell_undo_pending,
             }
         ), b""
 
@@ -8026,6 +8043,8 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
         ["u", True, 2, False, True],
     ]
     assert got["shell_acts"] == [f"answer:{dec}", f"undo:{dec}"]
+    assert got["shell_undo_pending"] is True
+    assert "1 waiting on you" in got["shell_after_undo"][0] and got["shell_after_undo"][1] == "1"
 
 
 def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
