@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 from collections.abc import Iterator
@@ -7737,3 +7738,102 @@ async def test_failed_claim_and_pre_host_stop_create_no_checkout(
         assert calls == [] and not (home / "checkouts").exists() and worktrees(clone) == 1
     finally:
         events.db.close()
+
+
+async def test_owner_prompt_builds_once_off_loop_without_blocking_reads_or_scanning_idle_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "SENT", {})
+    monkeypatch.setattr(run, "verify_push_guard", lambda *a, **kw: asyncio.sleep(0))
+    seen: list[tuple[list[str], bytes]] = []
+    monkeypatch.setattr(run, "detach", lambda argv, stream, body, *a, **kw: (seen.append((argv, body)), 7)[1])
+
+    now = time.time()
+    events, state = Log(tmp_path / "log.db"), State()
+    for kind, subject, data in (
+        ("budget.configured", BUDGET, DEFAULT | {"caps": 1}),
+        ("lane.configured", "lane-a", {"channel": "C1"}),
+        ("lane.asked", "lane-a", {"text": "keep reads responsive"}),
+    ):
+        state, _ = events.append(state, now, kind, subject, data)
+    ask_id, owner_run = next(a.id for a in state.live(Ask) if a.lane == "lane-a"), state["lane-a"].run
+    state, _ = events.append(state, now, "task", ask_id, {"brief": "running work", "role": "research"})
+    running_task = next(t.id for t in state.live(Task))
+    running_run = next(r.id for r in state.live(Run) if r.about == running_task)
+    started = {"host": "local", "stream": "/s/r.jsonl", "pid": 9}
+    state, _ = events.append(state, now, "run.started", running_run, started)
+    state, _ = events.append(state, now, "task", ask_id, {"brief": "queued work", "role": "research"})
+    state, _ = events.append(
+        state, now, "task", ask_id, {"brief": "blocked work", "role": "research", "after": [running_task]}
+    )
+    events.db.execute("delete from outbox where not (kind = 'run.start' and json_extract(data, '$.role') = 'owner')")
+    events.db.close()
+
+    loop, main_tid = asyncio.get_running_loop(), threading.get_ident()
+    entered, release, gate = asyncio.Event(), threading.Event(), [True]
+    proj_calls: list[tuple[int, str]] = []
+    blocked_calls = [0]
+    real_projection, real_blocked_by = run.projection, run.hosts.blocked_by
+
+    def spy_projection(s: State, about: str) -> dict[str, Any]:
+        proj_calls.append((threading.get_ident(), about))
+        if gate[0]:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5.0)
+        return real_projection(s, about)
+
+    def spy_blocked_by(s: State, t: Task) -> dict[str, str]:
+        blocked_calls[0] += 1
+        return real_blocked_by(s, t)
+
+    monkeypatch.setattr(run, "projection", spy_projection)
+    monkeypatch.setattr(run.hosts, "blocked_by", spy_blocked_by)
+
+    async def noop(id: str, effect: Effect, s: State) -> Outcome:
+        return None
+
+    server = Daemon(Log(tmp_path / "log.db"), {**EXECUTORS, "run.start": run.start, "run.follow": noop, "title": noop})
+    sock = tmp_path / "ccu.sock"
+    try:
+        async with await server.listen(sock):
+            await asyncio.wait_for(entered.wait(), 5.0)
+            reader, writer = await asyncio.open_unix_connection(str(sock))
+            writer.write(json.dumps({"kind": "show", "subject": ask_id, "data": {}}).encode() + b"\n")
+            await writer.drain()
+            shown = json.loads(await asyncio.wait_for(reader.readline(), 2.0))
+            writer.close()
+            await writer.wait_closed()
+            assert shown["id"] == ask_id and shown["words"] == "keep reads responsive"
+
+            release.set()
+            while pending := [t for t in server.running if not t.done()]:
+                await asyncio.gather(*pending)
+
+            assert len(proj_calls) == 1 and proj_calls[0][0] != main_tid and proj_calls[0][1] == "lane-a"
+            cold_body = json.loads(seen[0][1])
+            assert cold_body["projection"]["subject"]["id"] == "lane-a"
+            assert [r["task"] for r in cold_body["running"]] == [running_task]
+            assert [e["kind"] for e in cold_body["events"]] == ["lane.asked"]
+
+            gate[0] = False
+            server.submit("run.ended", owner_run, {"outcome": "ok", "session": "s-warm"})
+            proj_calls.clear()
+            blocked_calls[0] = 0
+            wake = {"run": owner_run, "about": "lane-a", "role": "owner", "events": []}
+            warm_direct = json.loads(run.prompt(server.state, wake, resumed=True))
+            assert proj_calls == [] and blocked_calls[0] == 0
+            assert [r["task"] for r in warm_direct["running"]] == [running_task]
+
+            server.submit("cci.record", "cci:ccu", {"kind": "report", "text": "ping", "seq": 1, "to": ["lane-a"]})
+            proj_calls.clear()
+            while pending := [t for t in server.running if not t.done()]:
+                await asyncio.gather(*pending)
+            assert len(proj_calls) == 1 and proj_calls[0][0] != main_tid
+            warm_body = json.loads(seen[-1][1])
+            assert "projection" not in warm_body and [r["task"] for r in warm_body["running"]] == [running_task]
+    finally:
+        release.set()
+        if server.timer:
+            server.timer.cancel()
+        server.log.db.close()
