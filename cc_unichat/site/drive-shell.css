@@ -785,6 +785,12 @@ html[data-shell="drive"] .app-shell {
   color: #424e46;
 }
 
+.ds-evidence-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .ds-table-wrap {
   overflow-x: auto;
   border: 1px solid var(--line);
