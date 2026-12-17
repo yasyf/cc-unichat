@@ -506,6 +506,7 @@ function openClassicRoute(hashHref, replace = false) {
   deferredClassic = null;
   reloading = true;
   stream?.close();
+  stream = null;
   const target = classicViewUrl(hashHref);
   if (replace) location.replace(target);
   else location.assign(target);
@@ -1822,6 +1823,13 @@ window.addEventListener('hashchange', () => {
     syncDriveHash(streamDrive);
   }
   render();
+});
+
+window.addEventListener('pageshow', (event) => {
+  if (!event.persisted || !reloading) return;
+  reloading = false;
+  route = readRoute();
+  connectStream(streamDrive ?? undefined, routeAbout(), false);
 });
 
 window.addEventListener('message', (event) => {
