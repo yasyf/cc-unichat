@@ -18822,3 +18822,246 @@ async def test_drive_shell_withdrawn_view_and_practice_undo_after_external_answe
         assert got["practice_after_u"]["practicePressed"] == "true"
         assert got["practice_after_u"]["recordedTag"] == "Real recorded answer"
         assert got["dec3_open"] is False and got["dec3_answer"] == "No"
+
+
+@pytest.mark.anyio
+async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_pointer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = [1_700_000_400.0]
+
+    def doc_with(title: str, options: list[str]) -> dict[str, Any]:
+        return {
+            "title": title,
+            "blocks": [
+                {"kind": "text", "text": "Choose which grove schedule applies to the next cycle."},
+                {
+                    "kind": "options",
+                    "recommended": options[0],
+                    "options": [{"label": opt} for opt in options],
+                },
+            ],
+        }
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "web/o1", {"text": "Orchard grove"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-orchard", "channel": None})
+    daemon.submit("task", d1, {"brief": "Grove schedule", "needs": {"node": "work"}})
+    now[0] += 1.0
+    daemon.submit("decide", d1, {"doc": doc_with("Select first grove?", ["Alder", "Birch", "Cedar"])})
+    dec1 = f"dec-{daemon.state.seq}"
+    now[0] += 1.0
+    daemon.submit("decide", d1, {"doc": doc_with("Select second grove?", ["Alder", "Birch", "Cedar"])})
+    dec2 = f"dec-{daemon.state.seq}"
+    now[0] += 1.0
+    daemon.submit("decide", d1, {"doc": doc_with("Select third grove?", ["Alder", "Birch", "Cedar"])})
+    dec3 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_act = channel.act
+    writes: list[dict[str, Any]] = []
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        writes.append(dict(body))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+
+        async def nav(path: str, dec: str, width: int, height: int, touch: bool) -> None:
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": touch}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": touch}, session)
+            for at in ("about:blank", f"{base}{path}"):
+                await devtools.loaded((await devtools.call("Page.navigate", {"url": at}, session))["loaderId"])
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f'Boolean(document.querySelector(\'[data-answer="{dec}"][data-value="Alder"]\'))',
+                f"ready-{dec}",
+            )
+
+        async def center(sel: str) -> tuple[float, float]:
+            pt = await devtools.evaluate(
+                f"""(async () => {{
+                  const el = document.querySelector({json.dumps(sel)});
+                  el.scrollIntoView({{ block: "center" }});
+                  await {raf2};
+                  const r = el.getBoundingClientRect();
+                  return [r.x + r.width / 2, r.y + r.height / 2];
+                }})()""",
+                session,
+            )
+            return float(pt[0]), float(pt[1])
+
+        async def mouse(kind: str, x: float, y: float) -> None:
+            at: dict[str, Any] = {"type": kind, "x": x, "y": y}
+            if kind != "mouseMoved":
+                at |= {"button": "left", "clickCount": 1}
+            await devtools.call("Input.dispatchMouseEvent", at, session)
+
+        async def replace(dec: str, title: str, options: list[str]) -> None:
+            now[0] += 1.0
+            daemon.submit("decide", d1, {"replaces": dec, "doc": doc_with(title, options)})
+            channel.flush()
+            await _cdp_poll(
+                devtools,
+                session,
+                f'document.querySelector(\'[data-answer="{dec}"]\')?.dataset.value === {json.dumps(options[0])}',
+                f"replace-{dec}-{options[0]}",
+            )
+            await devtools.evaluate(raf2, session)
+
+        async def wait_saved(dec: str) -> None:
+            await _cdp_poll(
+                devtools,
+                session,
+                f'Boolean(document.querySelector(\'[data-key="card-{dec}"] .answered\') '
+                f'|| (document.querySelector(\'[data-key="receipt-{dec}"]\')?.textContent ?? "").includes("Saved"))',
+                f"saved-{dec}",
+            )
+
+        await nav(f"#/queue/{dec1}", dec1, 1280, 720, False)
+        x0, y0 = await center(f'[data-answer="{dec1}"][data-value="Alder"]')
+        await mouse("mouseMoved", x0, y0)
+        await devtools.evaluate(raf2, session)
+        await replace(dec1, "Select first grove?", ["Birch", "Alder", "Cedar"])
+        await devtools.evaluate(
+            f"""(() => {{
+              const el = document.querySelector('[data-answer="{dec1}"][data-value="Birch"]');
+              el.dispatchEvent(new PointerEvent("pointerover", {{
+                bubbles: true, pointerType: "mouse", clientX: {x0}, clientY: {y0},
+              }}));
+            }})()""",
+            session,
+        )
+        await mouse("mousePressed", x0, y0)
+        await mouse("mouseReleased", x0, y0)
+        await asyncio.sleep(0.1)
+        await devtools.evaluate(raf2, session)
+        reorder_before_1280 = [len(writes), daemon.state[dec1].open]
+
+        x1, y1 = await center(f'[data-answer="{dec1}"][data-value="Alder"]')
+        await _cdp_click(devtools, session, x1, y1)
+        await wait_saved(dec1)
+        deliberate_1280 = [len(writes), daemon.state[dec1].open, pages.answer_label(daemon.state[dec1])]
+
+        await nav(f"#/item/{dec2}", dec2, 1280, 720, False)
+        x0, y0 = await center(f'[data-answer="{dec2}"][data-value="Alder"]')
+        await mouse("mouseMoved", x0, y0)
+        await devtools.evaluate(raf2, session)
+        await replace(dec2, "Select second grove?", ["Maple", "Birch", "Cedar"])
+        await mouse("mousePressed", x0, y0)
+        await mouse("mouseReleased", x0, y0)
+        await asyncio.sleep(0.1)
+        await devtools.evaluate(raf2, session)
+        relabel_before_1280 = [len(writes), daemon.state[dec2].open]
+
+        await mouse("mouseMoved", x0 + 8, y0)
+        await mouse("mousePressed", x0 + 8, y0)
+        await replace(dec2, "Select second grove?", ["Birch", "Maple", "Cedar"])
+        await mouse("mouseReleased", x0 + 8, y0)
+        await asyncio.sleep(0.1)
+        await devtools.evaluate(raf2, session)
+        reorder_during_1280 = [len(writes), daemon.state[dec2].open]
+
+        await mouse("mouseMoved", x0 + 16, y0)
+        await mouse("mousePressed", x0 + 16, y0)
+        await replace(dec2, "Select second grove?", ["Spruce", "Maple", "Cedar"])
+        await mouse("mouseReleased", x0 + 16, y0)
+        await asyncio.sleep(0.1)
+        await devtools.evaluate(raf2, session)
+        relabel_during_1280 = [len(writes), daemon.state[dec2].open]
+
+        xc, yc = await center(f'[data-answer="{dec2}"][data-value="Cedar"]')
+        await _cdp_click(devtools, session, xc, yc)
+        await wait_saved(dec2)
+        stable_1280 = [len(writes), daemon.state[dec2].open, pages.answer_label(daemon.state[dec2])]
+
+        async def touch_ev(kind: str, points: list[dict[str, float]]) -> None:
+            await devtools.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}, session)
+
+        await nav(f"#/item/{dec3}", dec3, 390, 844, True)
+        tx0, ty0 = await center(f'[data-answer="{dec3}"][data-value="Alder"]')
+        await touch_ev("touchStart", [{"x": tx0, "y": ty0}])
+        await replace(dec3, "Select third grove?", ["Birch", "Alder", "Cedar"])
+        await touch_ev("touchEnd", [])
+        await asyncio.sleep(0.1)
+        await devtools.evaluate(raf2, session)
+        reorder_during_390 = [len(writes), daemon.state[dec3].open]
+
+        tx0, ty0 = await center(f'[data-answer="{dec3}"][data-value="Birch"]')
+        await touch_ev("touchStart", [{"x": tx0, "y": ty0}])
+        await replace(dec3, "Select third grove?", ["Maple", "Alder", "Cedar"])
+        await touch_ev("touchEnd", [])
+        await asyncio.sleep(0.1)
+        await devtools.evaluate(raf2, session)
+        relabel_during_390 = [len(writes), daemon.state[dec3].open]
+
+        txc, tyc = await center(f'[data-answer="{dec3}"][data-value="Cedar"]')
+        await _cdp_touch(devtools, session, txc, tyc)
+        await wait_saved(dec3)
+        stable_390 = [len(writes), daemon.state[dec3].open, pages.answer_label(daemon.state[dec3])]
+
+        return json.dumps(
+            {
+                "reorder_before_1280": reorder_before_1280,
+                "deliberate_1280": deliberate_1280,
+                "relabel_before_1280": relabel_before_1280,
+                "reorder_during_1280": reorder_during_1280,
+                "relabel_during_1280": relabel_during_1280,
+                "stable_1280": stable_1280,
+                "reorder_during_390": reorder_during_390,
+                "relabel_during_390": relabel_during_390,
+                "stable_390": stable_390,
+            }
+        ), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        probe, _ = await picture.capture(
+            f"{base}#/queue/{dec1}", tmp_path / "classic-choice-pointer", size=(1280, 720)
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    assert got["reorder_before_1280"] == [0, True]
+    assert got["deliberate_1280"] == [1, False, "Alder"]
+    assert got["relabel_before_1280"] == [1, True]
+    assert got["reorder_during_1280"] == [1, True]
+    assert got["relabel_during_1280"] == [1, True]
+    assert got["stable_1280"] == [2, False, "Cedar"]
+    assert got["reorder_during_390"] == [2, True]
+    assert got["relabel_during_390"] == [2, True]
+    assert got["stable_390"] == [3, False, "Cedar"]
+    assert [(w["action"], w["value"]) for w in writes] == [
+        (f"answer:{dec1}", "Alder"),
+        (f"answer:{dec2}", "Cedar"),
+        (f"answer:{dec3}", "Cedar"),
+    ]
+

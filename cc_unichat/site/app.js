@@ -188,6 +188,38 @@ function maybeReload() {
   location.reload();
   return true;
 }
+const choiceKey = (el) => (el ? `${el.dataset.answer}\0${el.dataset.value}` : null);
+const choiceAt = (pos) => (pos && typeof document !== 'undefined' && typeof document.elementFromPoint === 'function'
+  ? document.elementFromPoint(pos.x, pos.y)?.closest?.('[data-answer]') ?? null
+  : null);
+const choicePointer = { pos: null, stale: null, press: null };
+const guardChoiceRedraw = (draw) => {
+  const before = choiceKey(choiceAt(choicePointer.pos));
+  draw();
+  if (choicePointer.pos) {
+    const after = choiceKey(choiceAt(choicePointer.pos));
+    if (after && after !== before) choicePointer.stale = { ...choicePointer.pos, key: after };
+  }
+  if (choicePointer.press) {
+    const under = choiceAt(choicePointer.press);
+    if (!choicePointer.press.btn?.isConnected || under !== choicePointer.press.btn || choiceKey(under) !== choicePointer.press.key) {
+      choicePointer.press.blocked = true;
+    }
+  }
+};
+const choiceClickBlocked = (event, answer) => {
+  if (!event.pointerType && !(event.detail > 0)) return false;
+  const press = choicePointer.press;
+  choicePointer.press = null;
+  const stale = choicePointer.stale;
+  const blocked = Boolean(
+    press?.blocked
+    || (press && (press.btn !== answer || press.key !== choiceKey(answer)))
+    || (stale && event.pointerType !== 'touch' && event.clientX === stale.x && event.clientY === stale.y)
+  );
+  if (blocked) choicePointer.stale = null;
+  return blocked;
+};
 const citeState = { trigger: null, id: null, pinned: false, timer: 0 };
 const hostedCardData = new WeakMap();
 const ccVisualCache = new WeakMap();
@@ -1945,7 +1977,7 @@ function choices(item) {
     const detail = block?.options.find((o) => o.label === label);
     const recommended = label === block?.recommended;
     const chosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);
-    return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
+    return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}" data-key="choice-${esc(item.id)}-${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
   }).join('')}</div>${actionReceipt(item.id)}${outcome}</section>`;
 }
 
@@ -3489,8 +3521,10 @@ function render() {
     route = readRoute();
     syncDriveHash(view.drive);
   }
-  renderChrome();
-  renderPage();
+  guardChoiceRedraw(() => {
+    renderChrome();
+    renderPage();
+  });
   scheduleUndoExpiry();
 }
 
@@ -3728,6 +3762,30 @@ document.addEventListener('keydown', (event) => {
   }
 });
 
+document.addEventListener('pointerover', (event) => {
+  if (event.pointerType !== 'touch' && !choicePointer.pos) choicePointer.pos = { x: event.clientX, y: event.clientY };
+}, true);
+
+document.addEventListener('pointermove', (event) => {
+  if (event.pointerType === 'touch') return;
+  const x = event.clientX, y = event.clientY;
+  const moved = !choicePointer.pos || x !== choicePointer.pos.x || y !== choicePointer.pos.y;
+  choicePointer.pos = { x, y };
+  if (moved && event.buttons === 0 && choicePointer.stale && (x !== choicePointer.stale.x || y !== choicePointer.stale.y)) choicePointer.stale = null;
+}, true);
+
+document.addEventListener('pointerdown', (event) => {
+  const x = event.clientX, y = event.clientY;
+  const btn = event.target?.closest?.('[data-answer]') ?? null;
+  const hover = event.pointerType !== 'touch';
+  if (hover) {
+    choicePointer.pos = { x, y };
+    if (choicePointer.stale && (x !== choicePointer.stale.x || y !== choicePointer.stale.y)) choicePointer.stale = null;
+  }
+  const blocked = Boolean(hover && choicePointer.stale && x === choicePointer.stale.x && y === choicePointer.stale.y);
+  choicePointer.press = { key: choiceKey(btn), btn, x, y, blocked };
+}, true);
+
 document.addEventListener('click', (event) => {
   const driveLink = event.target.closest('.drive-link');
   if (!event.target.closest('.drive-switcher') || driveLink) {
@@ -3739,7 +3797,11 @@ document.addEventListener('click', (event) => {
   if (citeState.id && !event.target.closest('#cite-popover')) hideCitation(true);
   if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main').focus(); return; }
   const answer = event.target.closest('[data-answer]');
-  if (answer) { act(`answer:${answer.dataset.answer}`, answer.dataset.value, { receiptId: answer.dataset.answer, label: answer.dataset.value, answer: true, head: answer.dataset.head }); return; }
+  if (answer) {
+    if (choiceClickBlocked(event, answer)) { event.preventDefault(); return; }
+    act(`answer:${answer.dataset.answer}`, answer.dataset.value, { receiptId: answer.dataset.answer, label: answer.dataset.value, answer: true, head: answer.dataset.head });
+    return;
+  }
   const undo = event.target.closest('[data-undo]');
   if (undo) {
     const id = undo.dataset.undo;
