@@ -10173,9 +10173,9 @@ def test_assets_version_changes_for_each_preview_asset_edit(tmp_path: Path) -> N
     site = tmp_path / "site"
     shutil.copytree(web.SITE, site)
     probe = (
-        "import sys; from pathlib import Path; "
-        "import cc_unichat.picture as p; p.SITE = Path(sys.argv[1]); "
-        "import cc_unichat.web as w; print(w.ASSETS)"
+        "import importlib, sys; from pathlib import Path; "
+        "import cc_unichat.picture as p, cc_unichat.web as w; "
+        "p.SITE = Path(sys.argv[1]); print(importlib.reload(w).ASSETS)"
     )
 
     def version() -> str:
