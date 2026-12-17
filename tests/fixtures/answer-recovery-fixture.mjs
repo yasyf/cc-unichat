@@ -471,10 +471,63 @@ async function runReferencedFencedAbsentAndUnresolvedBoot() {
   };
 }
 
+async function runEpochHandoffResetVersion() {
+  const storage = createMemoryStorage();
+  const storageKey = pendingStorageKey('drive-harbor', 'dec-handoff');
+  let seq = 0;
+  let sendMode = 'drop';
+  const persisted = [];
+  const writes = [];
+  const queries = [];
+  const ctrl = createAnswerRecovery({
+    driveId: 'drive-harbor',
+    decisionId: 'dec-handoff',
+    current: makeInlineCurrent(3, true),
+    asOf: { epoch: 7, position: 4000 },
+    storage,
+    makeKey: () => `key-handoff-${++seq}`,
+    send: async (write) => {
+      writes.push(structuredClone(write));
+      persisted.push(JSON.parse(storage.getItem(storageKey)));
+      if (sendMode === 'drop') throw new Error('drop before commit');
+      return {
+        type: 'key_status',
+        binding: write.binding,
+        as_of: { epoch: 8, position: 4004 },
+        status: 'recorded',
+        receipt: { answer: write.answer },
+        current: makeInlineCurrent(2, false, { answer: write.answer }),
+      };
+    },
+    readStatus: async (query) => {
+      queries.push(structuredClone(query));
+      return {
+        type: 'key_status',
+        binding: query.binding,
+        as_of: { epoch: 8, position: 4003 },
+        status: 'absent',
+        ...(query.fence_if_absent === true ? { fence: { kind: 'epoch-handoff', at: 4003 } } : {}),
+        current: makeInlineCurrent(1, true),
+      };
+    },
+  });
+
+  await ctrl.pick('Keep current window');
+  await ctrl.restore();
+  const afterUnfenced = ctrl.state();
+  await ctrl.recheck({ fence_if_absent: true });
+  const afterFenced = ctrl.state();
+  sendMode = 'ok';
+  await ctrl.pick('Move to weekend');
+
+  return { queries, afterUnfenced, afterFenced, afterFreshPick: ctrl.state(), persisted, writes };
+}
+
 console.log(JSON.stringify({
   dropBeforeSave: await runDropBeforeSaveAcrossReload(),
   savedBeforeReply: await runSavedBeforeReplyAndNewerCurrent(),
   closedAndRefused: await runClosedElsewhereAndRefused(),
   hungAndGuards: await runHungSendReadStaleAndBinding(),
   refAndBoot: await runReferencedFencedAbsentAndUnresolvedBoot(),
+  epochHandoff: await runEpochHandoffResetVersion(),
 }));

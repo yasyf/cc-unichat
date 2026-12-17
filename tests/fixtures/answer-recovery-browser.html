@@ -35,6 +35,8 @@
     const version = Number(params.get('version') ?? (scenario === 'save-before-reply' ? 2 : 3));
     const epoch = Number(params.get('epoch') ?? (scenario === 'save-before-reply' ? 1 : 2));
     const position = Number(params.get('pos') ?? (scenario === 'save-before-reply' ? 20 : 10));
+    const fenceParam = params.get('fenceOnRecheck');
+    const fenceOnRecheck = fenceParam !== '0' && fenceParam !== 'false';
 
     const root = document.getElementById('decision');
     const replayBox = document.getElementById('replay');
@@ -96,6 +98,7 @@
       resolveCurrent,
       readStatus: transport.readStatus,
       send: transport.send,
+      fenceOnRecheck,
       onRender: renderTelemetry,
     });
 

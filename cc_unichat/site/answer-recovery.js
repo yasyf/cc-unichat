@@ -171,13 +171,15 @@ export function createAnswerRecovery({
     storage?.removeItem(storageKey);
   }
 
-  function mergeCurrent(next) {
+  function mergeCurrent(next, resetEpoch = false) {
     if (!next || typeof next !== 'object') return;
-    const curVer = currentVersion(current);
-    const nextVer = currentVersion(next);
-    if (curVer !== null && nextVer !== null) {
-      if (nextVer < curVer) return;
-      if (nextVer === curVer && next.inline == null && current.inline != null) return;
+    if (!resetEpoch) {
+      const curVer = currentVersion(current);
+      const nextVer = currentVersion(next);
+      if (curVer !== null && nextVer !== null) {
+        if (nextVer < curVer) return;
+        if (nextVer === curVer && next.inline == null && current.inline != null) return;
+      }
     }
     current = clone(next);
   }
@@ -221,11 +223,12 @@ export function createAnswerRecovery({
       }
     }
 
+    const epochChanged = replyAsOf !== null && latestAsOf !== null && replyAsOf.epoch !== latestAsOf.epoch;
     if (replyAsOf) {
       rememberEpoch(replyAsOf.epoch);
       latestAsOf = replyAsOf;
     }
-    if (reply.current) mergeCurrent(reply.current);
+    if (reply.current) mergeCurrent(reply.current, epochChanged);
 
     const status = reply.status;
     if (status === 'recorded') {
@@ -335,11 +338,12 @@ export function createAnswerRecovery({
   function updateCurrent(nextCurrent, nextAsOf = null) {
     const parsedAsOf = normalizeCursor(nextAsOf);
     if (parsedAsOf && latestAsOf && compareCursor(parsedAsOf, latestAsOf) < 0) return state();
+    const epochChanged = parsedAsOf !== null && latestAsOf !== null && parsedAsOf.epoch !== latestAsOf.epoch;
     if (parsedAsOf) {
       rememberEpoch(parsedAsOf.epoch);
       latestAsOf = parsedAsOf;
     }
-    mergeCurrent(nextCurrent);
+    mergeCurrent(nextCurrent, epochChanged);
     if (pending === null && !FINAL_PHASES.has(phase)) {
       if (isDecisionClosed(current)) {
         winner = extractWinner(current);

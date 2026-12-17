@@ -261,6 +261,25 @@ def test_rebuild_answer_recovery_key_status_fencing_and_hung_reconnect() -> None
     assert rb["sentWrites"][1]["decision_version_seen"] == 4
     assert [c["refCurrent"]["ref"] for c in rb["resolvedCalls"]] == ["ref-v4-stale", "ref-v4"]
 
+    ho = got["epochHandoff"]
+    assert ho["queries"][0]["created_under"] == {"epoch": 7, "position": 4000}
+    assert "fence_if_absent" not in ho["queries"][0]
+    assert ho["afterUnfenced"]["phase"] == "unknown"
+    assert ho["afterUnfenced"]["canPick"] is False
+    assert ho["queries"][1]["created_under"] == {"epoch": 7, "position": 4000}
+    assert ho["queries"][1]["fence_if_absent"] is True
+    assert ho["afterFenced"]["phase"] == "idle"
+    assert ho["afterFenced"]["canPick"] is True
+    assert ho["afterFenced"]["as_of"] == {"epoch": 8, "position": 4003}
+    assert ho["afterFenced"]["current"] == {"inline": {"version": 1, "open": True}}
+    assert ho["persisted"][1]["binding"]["key"] == "key-handoff-2"
+    assert ho["persisted"][1]["created_under"] == {"epoch": 8, "position": 4003}
+    assert ho["persisted"][1]["decision_version_seen"] == 1
+    assert ho["writes"][1]["binding"]["key"] == "key-handoff-2"
+    assert ho["writes"][1]["created_under"] == {"epoch": 8, "position": 4003}
+    assert ho["writes"][1]["decision_version_seen"] == 1
+    assert ho["afterFreshPick"]["phase"] == "recorded"
+
 
 @pytest.mark.anyio
 async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_across_reload(
@@ -395,6 +414,58 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
             "commits": [],
             "statuses": [],
         },
+        "dec-01-02b": {
+            "current": {"inline": {"version": 3, "open": True}},
+            "as_of": {"epoch": 7, "position": 1000},
+            "write_plan": ["drop_before_commit", ("record", {"epoch": 7, "position": 1007}, 4)],
+            "status_handler": lambda q: (
+                {
+                    "type": "key_status",
+                    "binding": q["binding"],
+                    "as_of": {"epoch": 7, "position": 1006},
+                    "status": "absent",
+                    "fence": {"kind": "log-cutoff", "at": 1006},
+                    "current": {"inline": {"version": 3, "open": True}},
+                }
+                if q.get("fence_if_absent") is True
+                else {
+                    "type": "key_status",
+                    "binding": q["binding"],
+                    "as_of": {"epoch": 7, "position": 1002},
+                    "status": "absent",
+                    "current": {"inline": {"version": 3, "open": True}},
+                }
+            ),
+            "writes": [],
+            "commits": [],
+            "statuses": [],
+        },
+        "dec-04-handoff": {
+            "current": {"inline": {"version": 3, "open": True}},
+            "as_of": {"epoch": 7, "position": 4000},
+            "write_plan": ["drop_before_commit", ("record", {"epoch": 8, "position": 4004}, 2)],
+            "status_handler": lambda q: (
+                {
+                    "type": "key_status",
+                    "binding": q["binding"],
+                    "as_of": {"epoch": 8, "position": 4003},
+                    "status": "absent",
+                    "fence": {"kind": "epoch-handoff", "at": 4003},
+                    "current": {"inline": {"version": 1, "open": True}},
+                }
+                if q.get("fence_if_absent") is True
+                else {
+                    "type": "key_status",
+                    "binding": q["binding"],
+                    "as_of": {"epoch": 8, "position": 4003},
+                    "status": "absent",
+                    "current": {"inline": {"version": 1, "open": True}},
+                }
+            ),
+            "writes": [],
+            "commits": [],
+            "statuses": [],
+        },
     }
 
     probe_html = (
@@ -460,13 +531,15 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
                     st["current"] = {"inline": {"version": 3, "open": False, "answer": payload["answer"]}}
                     st["as_of"] = {"epoch": 1, "position": 21}
                     return
+                rec_as_of = action[1] if isinstance(action, tuple) else {"epoch": 2, "position": 15}
+                rec_version = action[2] if isinstance(action, tuple) else 5
                 reply = {
                     "type": "key_status",
                     "binding": payload["binding"],
-                    "as_of": {"epoch": 2, "position": 15},
+                    "as_of": rec_as_of,
                     "status": "recorded",
                     "receipt": {"answer": payload["answer"]},
-                    "current": {"inline": {"version": 5, "open": False, "answer": payload["answer"]}},
+                    "current": {"inline": {"version": rec_version, "open": False, "answer": payload["answer"]}},
                 }
                 st["current"] = reply["current"]
                 st["as_of"] = reply["as_of"]
@@ -475,11 +548,15 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
                 payload = json.loads(body)
                 st = plans[payload["binding"]["decision_id"]]
                 st["statuses"].append(payload)
-                step: StatusStep = st["status_plan"].pop(0)
-                if step == "drop":
-                    return
-                assert callable(step)
-                reply = step(payload)
+                handler = st.get("status_handler")
+                if handler is not None:
+                    reply = handler(payload)
+                else:
+                    step: StatusStep = st["status_plan"].pop(0)
+                    if step == "drop":
+                        return
+                    assert callable(step)
+                    reply = step(payload)
                 st["as_of"] = reply["as_of"]
                 if reply.get("current", {}).get("inline") is not None:
                     st["current"] = reply["current"]
@@ -525,11 +602,14 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
           chosen: b.dataset.chosen === "true",
         }));
         const rawPending = win.localStorage.getItem(win.__fixture.storageKey);
+        const st = win.__fixture.state();
         return {
           phase: root.dataset.phase,
           canPick: root.dataset.canPick === "true",
           canRecheck: root.dataset.canRecheck === "true",
           pendingKey: root.dataset.pendingKey || null,
+          asOf: st.as_of,
+          current: st.current,
           statusText: doc.querySelector('[data-role="status"]').textContent.trim(),
           picks,
           recheckHidden: recheck.hidden,
@@ -540,6 +620,22 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
       const clickPick = async (option) => {
         frame.contentDocument.querySelector(`button[data-pick-option="${option}"]`).click();
         await frame.contentWindow.__fixture.waitAction();
+      };
+      const capturePick = async (option) => {
+        const win = frame.contentWindow;
+        const key = win.__fixture.storageKey;
+        const persisted = [];
+        const orig = win.Storage.prototype.setItem;
+        win.Storage.prototype.setItem = function (k, v) {
+          if (this === win.localStorage && k === key) persisted.push(JSON.parse(v));
+          return orig.call(this, k, v);
+        };
+        try {
+          await clickPick(option);
+        } finally {
+          win.Storage.prototype.setItem = orig;
+        }
+        return persisted;
       };
       const clickRecheck = async () => {
         frame.contentDocument.querySelector('button[data-action="recheck"]').click();
@@ -648,6 +744,42 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
       const unresolvedInitial = frame.contentWindow.__fixture.initialSnapshot;
       const unresolvedAfterBoot = snap();
 
+      const runNoAutoFence = async (decision) => {
+        await loadUrl(`/tests/fixtures/answer-recovery-browser.html?transport=http&drive=drive-harbor&decision=${decision}`);
+        await clickPick("Keep current window");
+        const afterDrop = snap();
+        await reloadFrame();
+        await frame.contentWindow.__fixture.waitRestore();
+        const afterReloadUnfenced = snap();
+        const blockedWithoutFence = await frame.contentWindow.__fixture.ctrl.pick("Move to weekend");
+        const metricsAfterReload = await metrics(decision);
+        await clickRecheck();
+        const afterExplicitRecheck = snap();
+        const metricsAfterRecheck = await metrics(decision);
+        await reloadFrame();
+        const afterPostFenceReload = snap();
+        const metricsAfterPostFenceReload = await metrics(decision);
+        const persistedFreshPick = await capturePick("Move to weekend");
+        const afterFreshPick = snap();
+        const metricsAfterFreshPick = await metrics(decision);
+        return {
+          afterDrop,
+          afterReloadUnfenced,
+          blockedWithoutFence,
+          metricsAfterReload,
+          afterExplicitRecheck,
+          metricsAfterRecheck,
+          afterPostFenceReload,
+          metricsAfterPostFenceReload,
+          persistedFreshPick,
+          afterFreshPick,
+          metricsAfterFreshPick,
+        };
+      };
+
+      const script0102b = await runNoAutoFence("dec-01-02b");
+      const script04 = await runNoAutoFence("dec-04-handoff");
+
       document.documentElement.dataset.probe = JSON.stringify({
         drop: {
           initial: dropInitial,
@@ -704,6 +836,8 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
           initial: unresolvedInitial,
           afterBoot: unresolvedAfterBoot,
         },
+        script0102b,
+        script04,
       });
     })()"""
     try:
@@ -870,3 +1004,56 @@ async def test_browser_decision_fixture_drop_before_commit_vs_save_before_reply_
     assert unresolved["afterBoot"]["phase"] == "unknown"
     assert unresolved["afterBoot"]["canPick"] is False
     assert all(b["disabled"] for b in unresolved["afterBoot"]["picks"])
+
+    for label, decision_id, old_cursor, new_cursor, new_ver in [
+        ("script0102b", "dec-01-02b", {"epoch": 7, "position": 1000}, {"epoch": 7, "position": 1006}, 3),
+        ("script04", "dec-04-handoff", {"epoch": 7, "position": 4000}, {"epoch": 8, "position": 4003}, 1),
+    ]:
+        sc = got[label]
+        srv = plans[decision_id]
+        old_key = sc["afterDrop"]["pendingKey"]
+        assert old_key
+        assert sc["afterReloadUnfenced"]["phase"] == "unknown"
+        assert sc["afterReloadUnfenced"]["canPick"] is False
+        assert all(b["disabled"] for b in sc["afterReloadUnfenced"]["picks"])
+        assert sc["blockedWithoutFence"]["blocked"] is True
+        assert sc["metricsAfterReload"] == {"commits": 0, "writes": 1, "statuses": 1}
+
+        assert sc["afterExplicitRecheck"]["phase"] == "idle"
+        assert sc["afterExplicitRecheck"]["canPick"] is True
+        assert sc["afterExplicitRecheck"]["storedPending"] is None
+        assert sc["afterExplicitRecheck"]["asOf"] == new_cursor
+        assert sc["afterExplicitRecheck"]["current"] == {"inline": {"version": new_ver, "open": True}}
+        assert sc["metricsAfterRecheck"] == {"commits": 0, "writes": 1, "statuses": 2}
+
+        assert sc["afterPostFenceReload"]["phase"] == "idle"
+        assert sc["afterPostFenceReload"]["canPick"] is True
+        assert sc["afterPostFenceReload"]["asOf"] == new_cursor
+        assert sc["afterPostFenceReload"]["current"] == {"inline": {"version": new_ver, "open": True}}
+        assert sc["metricsAfterPostFenceReload"] == {"commits": 0, "writes": 1, "statuses": 2}
+
+        assert len(sc["persistedFreshPick"]) == 1
+        persisted = sc["persistedFreshPick"][0]
+        new_key = persisted["binding"]["key"]
+        assert new_key and new_key != old_key
+        assert persisted["created_under"] == new_cursor
+        assert persisted["decision_version_seen"] == new_ver
+        assert persisted["send_started"] is True
+
+        assert sc["afterFreshPick"]["phase"] == "recorded"
+        assert sc["metricsAfterFreshPick"] == {"commits": 1, "writes": 2, "statuses": 2}
+
+        assert len(srv["statuses"]) == 2
+        assert srv["statuses"][0]["binding"]["key"] == old_key
+        assert srv["statuses"][0]["created_under"] == old_cursor
+        assert "fence_if_absent" not in srv["statuses"][0]
+        assert srv["statuses"][1]["binding"]["key"] == old_key
+        assert srv["statuses"][1]["created_under"] == old_cursor
+        assert srv["statuses"][1]["fence_if_absent"] is True
+
+        assert len(srv["writes"]) == 2
+        assert srv["writes"][0]["binding"]["key"] == old_key
+        assert srv["writes"][0]["created_under"] == old_cursor
+        assert srv["writes"][1]["binding"]["key"] == new_key
+        assert srv["writes"][1]["created_under"] == new_cursor
+        assert srv["writes"][1]["decision_version_seen"] == new_ver

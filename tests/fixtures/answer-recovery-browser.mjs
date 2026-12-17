@@ -185,7 +185,7 @@ export function createInjectedFixtureTransport({
           current: { inline: { version: st.version, open: true } },
         };
       }
-      if (st.recheckStep === 3) {
+      if (query.fence_if_absent !== true) {
         save(st);
         return {
           type: 'key_status',
@@ -237,6 +237,7 @@ export function mountDecisionFixture({
   send,
   makeKey,
   autoRestore = true,
+  fenceOnRecheck = true,
   onRender = null,
   win = globalThis.window,
 }) {
@@ -279,7 +280,7 @@ export function mountDecisionFixture({
   }
 
   recheckBtn.addEventListener('click', () => {
-    if (ctrl) lastAction = Promise.resolve(ctrl.recheck());
+    if (ctrl) lastAction = Promise.resolve(ctrl.recheck(fenceOnRecheck ? { fence_if_absent: true } : {}));
   });
 
   root.append(heading, statusEl, optionsWrap, actionsWrap);
