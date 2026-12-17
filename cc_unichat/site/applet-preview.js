@@ -344,10 +344,17 @@ function clipRectToAncestors(el, r) {
   return { rect: { left, top, right, bottom }, clippedBy: null, offscreen: false };
 }
 
-function visibleOccluderRect(occ) {
+function visibleOccluderRect(occ, { painted = false } = {}) {
   if (!occ || occ.hidden || !occ.isConnected) return null;
   const cs = getComputedStyle(occ);
-  if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') return null;
+  if (
+    cs.display === 'none'
+    || cs.visibility === 'hidden'
+    || parseFloat(cs.opacity) <= 0
+    || (!painted && cs.pointerEvents === 'none')
+  ) {
+    return null;
+  }
   const r = occ.getBoundingClientRect();
   return r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, right: r.right, bottom: r.bottom } : null;
 }
@@ -371,6 +378,10 @@ function knownOccluders(el, ignore) {
   for (const dlg of document.querySelectorAll('dialog[open]')) {
     if (!nodeContains(dlg, el) && dlg !== ignore) candidates.push({ el: dlg, kind: 'dialog', rank: 1000 });
   }
+  const feedback = document.querySelector('#ds-kbd-feedback');
+  if (feedback && !feedback.hidden && feedback !== ignore) {
+    candidates.push({ el: feedback, kind: 'overlay', rank: 95, painted: true });
+  }
   const pop = document.querySelector('#cite-popover');
   if (pop && !pop.hidden && pop !== ignore) candidates.push({ el: pop, kind: 'popover', rank: 90 });
   const menu = document.querySelector('.ds-switcher[open] .drive-menu');
@@ -384,7 +395,7 @@ function knownOccluders(el, ignore) {
   const out = [];
   for (const item of candidates) {
     if (item.rank <= rank || nodeContains(item.el, el) || nodeContains(el, item.el)) continue;
-    const rect = visibleOccluderRect(item.el);
+    const rect = visibleOccluderRect(item.el, { painted: item.painted });
     if (rect) out.push({ ...item, rect });
   }
   return out;
@@ -427,7 +438,7 @@ export function exposedControlRegions(el, { ignore = null } = {}) {
     if (!regions.length) break;
   }
   const usable = regions
-    .filter((r) => r.right - r.left >= 1 && r.bottom - r.top >= 1)
+    .filter((r) => rectArea(r) > 0)
     .sort((a, b) => rectArea(b) - rectArea(a));
   return {
     regions: usable,
@@ -454,7 +465,7 @@ export function controlVisibility(el, { ignore = null } = {}) {
         hitBlocker ??= hit;
         const hr = hit.getBoundingClientRect();
         if (hr.width > 0 && hr.height > 0 && rectsIntersect(reg, hr)) {
-          const rest = subtractRect([reg], hr).filter((r) => r.right - r.left >= 1 && r.bottom - r.top >= 1);
+          const rest = subtractRect([reg], hr).filter((r) => rectArea(r) > 0);
           rest.sort((a, b) => rectArea(b) - rectArea(a));
           queue.push(...rest);
         }
@@ -509,7 +520,12 @@ export function revealControl(el, { ignore = null, allowScroll = true } = {}) {
   const pickBar = document.querySelector('.ds-pick-bar');
   const pickSticky = pickBar && !nodeContains(pickBar, el)
     && /^(sticky|fixed)$/.test(getComputedStyle(pickBar).position);
-  const bottomSafe = pickSticky ? Math.floor(pickBar.getBoundingClientRect().top) - 12 : window.innerHeight - 12;
+  let bottomSafe = pickSticky ? Math.floor(pickBar.getBoundingClientRect().top) - 12 : window.innerHeight - 12;
+  const feedback = document.querySelector('#ds-kbd-feedback');
+  const feedbackRect = feedback && !nodeContains(feedback, el)
+    ? visibleOccluderRect(feedback, { painted: true })
+    : null;
+  if (feedbackRect) bottomSafe = Math.min(bottomSafe, Math.floor(feedbackRect.top) - 12);
   const er = el.getBoundingClientRect();
   let dy = 0;
   if (er.top < topSafe || er.bottom > bottomSafe) {

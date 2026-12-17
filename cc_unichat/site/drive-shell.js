@@ -1449,15 +1449,19 @@ function syncBoundUndo(ctx, main) {
   const domKey = undoBtn?.dataset?.key ?? null;
   const dec = decisionOf(decId);
   const rec = receiptFor(decId, dec);
-  const recUndoKey = rec && (rec.phase === 'saved' || rec.phase === 'conflict')
+  const recUndoKey = rec?.phase === 'saved'
     && domKey && (rec.answerSeq == null || domKey === undoControlKey(decId, rec.answerSeq))
     ? domKey
     : null;
   if (boundUndo.decId !== decId) {
-    boundUndo = { decId, key: domKey, rec: recUndoKey ? rec : null };
+    boundUndo = {
+      decId,
+      key: rec?.phase === 'conflict' ? null : domKey,
+      rec: recUndoKey || rec?.phase === 'undone' || rec?.phase === 'conflict' ? rec : null,
+    };
   } else if (recUndoKey && rec !== boundUndo.rec) {
     boundUndo = { decId, key: recUndoKey, rec };
-  } else if (rec?.phase === 'undone' && rec !== boundUndo.rec) {
+  } else if ((rec?.phase === 'undone' || rec?.phase === 'conflict') && rec !== boundUndo.rec) {
     boundUndo = { decId, key: null, rec };
   }
 }
@@ -2740,8 +2744,13 @@ document.addEventListener('keyup', (event) => {
   if (event.key !== ' ' && event.key !== 'Enter') return;
   const origin = event.composedPath?.()[0] ?? event.target;
   const ctrl = activatableControl(origin, event.key);
-  if (event.key === ' ' && ctrl && (ctrl === suppressKeyControl || !controlVis(ctrl).exposed)) {
-    event.preventDefault();
+  if (event.key === ' ' && ctrl) {
+    if (ctrl === suppressKeyControl) {
+      event.preventDefault();
+    } else if (!controlVis(ctrl).exposed) {
+      event.preventDefault();
+      revealAndReport(ctrl, 'control');
+    }
   }
   suppressKeyControl = null;
 });

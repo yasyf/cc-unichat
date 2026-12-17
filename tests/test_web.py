@@ -16569,6 +16569,134 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
             devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "strip-pop-closed"
         )
 
+        # 7c. Painted pointer-events:none refusal feedback covers focused Undo; 1st Enter reveals, 2nd activates
+        daemon.submit("decision.undone", dec_id, {"source": "slack"})
+        daemon.submit("decision.answered", dec_id, {"answer": "Keep cold", "source": "slack"})
+        channel.flush()
+        seq_feedback = daemon.state[dec_id].answer_seq
+        await _cdp_poll(
+            devtools,
+            session,
+            f"document.querySelector({json.dumps(undo_sel)})?.dataset.answerSeq === {json.dumps(str(seq_feedback))}",
+            "feedback-cov-seq",
+        )
+        await press("u", "KeyU", "u", 85)
+        await _cdp_poll(
+            devtools, session, "Boolean(document.querySelector('#ds-kbd-feedback:not([hidden])'))", "feedback-painted"
+        )
+        feedback_cover_geom = await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector({json.dumps(undo_sel)});
+              const fb = document.querySelector('#ds-kbd-feedback').getBoundingClientRect();
+              const cur = btn.getBoundingClientRect();
+              window.scrollBy(0, (cur.top + cur.height / 2) - (fb.top + fb.bottom) / 2);
+              await {raf2};
+              btn.focus({{ preventScroll: true }});
+              await {raf2};
+              const ur = btn.getBoundingClientRect();
+              const fr = document.querySelector('#ds-kbd-feedback').getBoundingClientRect();
+              const hit = document.elementFromPoint(ur.left + ur.width / 2, ur.top + ur.height / 2);
+              return {{
+                coveredByFeedback: (
+                  fr.left <= ur.left && ur.right <= fr.right && fr.top <= ur.top && ur.bottom <= fr.bottom
+                ),
+                hitPassesThrough: Boolean(hit && btn.contains(hit)),
+                activeIsUndo: document.activeElement === btn,
+              }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await asyncio.sleep(0.12)
+        after_feedback_first_enter = {
+            "posts": len(act_posts),
+            **(await check_revealed(undo_sel)),
+            "aboveFeedback": await devtools.evaluate(
+                f"""(() => {{
+                  const ur = document.querySelector({json.dumps(undo_sel)}).getBoundingClientRect();
+                  const fr = document.querySelector('#ds-kbd-feedback').getBoundingClientRect();
+                  return ur.bottom <= fr.top;
+                }})()""",
+                session,
+            ),
+            "feedback": await feedback_state(),
+        }
+        await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(
+            devtools, session, f"Boolean(document.querySelector({json.dumps(pick_sel)}))", "feedback-revealed-undo"
+        )
+        posts_after_feedback_reveal_enter = len(act_posts)
+
+        # 7d. Positive 0.75px strips under header and unknown overlay activate on trusted Enter
+        subpx_header_geom = await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector({json.dumps(pick_sel)});
+              const hr = document.querySelector('#ds-header').getBoundingClientRect();
+              const cur = btn.getBoundingClientRect();
+              window.scrollBy(0, Math.round(cur.bottom - hr.bottom));
+              await {raf2};
+              const hr2 = document.querySelector('#ds-header').getBoundingClientRect();
+              const cur2 = btn.getBoundingClientRect();
+              btn.style.transform = `translateY(${{(hr2.bottom + 0.75) - cur2.bottom}}px)`;
+              btn.focus({{ preventScroll: true }});
+              await {raf2};
+              const r = btn.getBoundingClientRect();
+              const h = document.querySelector('#ds-header').getBoundingClientRect();
+              const stripHit = document.elementFromPoint(r.left + r.width / 2, (h.bottom + r.bottom) / 2);
+              return {{
+                stripPx: Number((r.bottom - h.bottom).toFixed(2)),
+                stripHitsControl: Boolean(stripHit && btn.contains(stripHit)),
+                activeIsControl: document.activeElement === btn,
+              }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(
+            devtools, session, f"Boolean(document.querySelector({json.dumps(undo_sel)}))", "subpx-header-saved"
+        )
+        await devtools.evaluate(
+            f"document.querySelectorAll('[data-answer=\"{dec_id}\"]').forEach((el) => {{ el.style.transform = ''; }})",
+            session,
+        )
+        posts_after_subpx_header = len(act_posts)
+
+        subpx_overlay_geom = await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector({json.dumps(undo_sel)});
+              btn.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+              await {raf2};
+              btn.focus({{ preventScroll: true }});
+              await {raf2};
+              const r = btn.getBoundingClientRect();
+              const ov = document.createElement('div');
+              ov.id = 'test-subpx-overlay';
+              ov.style.cssText = (
+                `position:fixed;left:${{r.left - 2}}px;top:${{r.top - 2}}px;`
+                + `width:${{r.width + 4}}px;height:${{r.height + 2 - 0.75}}px;z-index:40;background:#ffffff;`
+              );
+              document.body.appendChild(ov);
+              await {raf2};
+              const or = ov.getBoundingClientRect();
+              const cx = r.left + r.width / 2;
+              const centerHit = document.elementFromPoint(cx, r.top + r.height / 2);
+              const stripHit = document.elementFromPoint(cx, (or.bottom + r.bottom) / 2);
+              return {{
+                stripPx: Number((r.bottom - or.bottom).toFixed(2)),
+                centerHitsOverlay: centerHit === ov,
+                stripHitsControl: Boolean(stripHit && btn.contains(stripHit)),
+                activeIsControl: document.activeElement === btn,
+              }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(
+            devtools, session, f"Boolean(document.querySelector({json.dumps(pick_sel)}))", "subpx-overlay-undone"
+        )
+        await devtools.evaluate("document.querySelector('#test-subpx-overlay')?.remove()", session)
+        posts_after_subpx_overlay = len(act_posts)
+
         # 8. Practice Clear: partial-header acts on u; header-covered u reveals + feedback without clearing, 2nd clears
         practice_url = (
             f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={d1}&applet=/practice-stub.html&practice=1"
@@ -16676,6 +16804,13 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
                 "afterZeroGap": after_zero_gap,
                 "narrowStripGeom": narrow_strip_geom,
                 "postsAfterNarrowStrip": posts_after_narrow_strip,
+                "feedbackCoverGeom": feedback_cover_geom,
+                "afterFeedbackFirstEnter": after_feedback_first_enter,
+                "postsAfterFeedbackRevealEnter": posts_after_feedback_reveal_enter,
+                "subpxHeaderGeom": subpx_header_geom,
+                "postsAfterSubpxHeader": posts_after_subpx_header,
+                "subpxOverlayGeom": subpx_overlay_geom,
+                "postsAfterSubpxOverlay": posts_after_subpx_overlay,
                 "partialClear": partial_clear,
                 "coveredClear": covered_clear,
                 "afterCoveredClearFirstU": after_covered_clear_first_u,
@@ -16739,6 +16874,26 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
     assert got["narrowStripGeom"]["stripMidHitsChoice"] is True
     assert got["narrowStripGeom"]["activeIsChoice"] is True
     assert got["postsAfterNarrowStrip"] == 6
+    assert got["feedbackCoverGeom"] == {
+        "coveredByFeedback": True,
+        "hitPassesThrough": True,
+        "activeIsUndo": True,
+    }
+    assert got["afterFeedbackFirstEnter"]["posts"] == 6
+    assert got["afterFeedbackFirstEnter"]["exposed"] is True
+    assert got["afterFeedbackFirstEnter"]["aboveFeedback"] is True
+    assert got["afterFeedbackFirstEnter"]["activeIsEl"] is True
+    assert got["afterFeedbackFirstEnter"]["feedback"]["visible"] is True
+    assert got["postsAfterFeedbackRevealEnter"] == 7
+    assert 0.5 < got["subpxHeaderGeom"]["stripPx"] < 1.0, got["subpxHeaderGeom"]
+    assert got["subpxHeaderGeom"]["stripHitsControl"] is True
+    assert got["subpxHeaderGeom"]["activeIsControl"] is True
+    assert got["postsAfterSubpxHeader"] == 8
+    assert 0.5 < got["subpxOverlayGeom"]["stripPx"] < 1.0, got["subpxOverlayGeom"]
+    assert got["subpxOverlayGeom"]["centerHitsOverlay"] is True
+    assert got["subpxOverlayGeom"]["stripHitsControl"] is True
+    assert got["subpxOverlayGeom"]["activeIsControl"] is True
+    assert got["postsAfterSubpxOverlay"] == 9
     assert got["coveredClear"] == {"underHeader": True, "hitInHeader": True}
     assert got["afterCoveredClearFirstU"]["stillPresent"] is True
     assert got["afterCoveredClearFirstU"]["revealed"] is True
@@ -16750,8 +16905,11 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
         (f"undo:{dec_id}", "", None),
         (f"answer:{app_id}", "Merge", h_merge),
         (f"answer:{dec_id}", "Keep cold", None),
+        (f"undo:{dec_id}", "", None),
+        (f"answer:{dec_id}", "Keep cold", None),
+        (f"undo:{dec_id}", "", None),
     ]
-    assert daemon.state[dec_id].open is False and daemon.state[dec_id].answer == "Keep cold"
+    assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
     assert daemon.state[app_id].open is False and daemon.state[app_id].answer == "Merge"
     assert daemon.state[pr_id].approved == h_merge
 
@@ -18379,6 +18537,113 @@ async def test_drive_shell_binds_keyboard_undo_and_space_at_phone_width(
         )
         posts_after_focused_replacement_u = len(writes)
 
+        # 4b. Space on exposed button covered before keyup refuses with feedback instead of silent cancel
+        await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector('[data-answer="{dec1}"]:not([disabled])');
+              btn.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+              await {raf2};
+              btn.focus({{ preventScroll: true }});
+              await {raf2};
+            }})()""",
+            session,
+        )
+        await devtools.call(
+            "Input.dispatchKeyEvent",
+            {"type": "keyDown", "key": " ", "code": "Space", "text": " ", "windowsVirtualKeyCode": 32},
+            session,
+        )
+        space_covered_before_keyup = await devtools.evaluate(
+            f"""(async () => {{
+              window.scrollTo(0, document.documentElement.scrollHeight);
+              await {raf2};
+              const btn = document.querySelector('[data-answer="{dec1}"]:not([disabled])');
+              const r = btn.getBoundingClientRect();
+              const h = document.querySelector('#ds-header').getBoundingClientRect();
+              return {{ covered: r.bottom <= h.bottom, activeIsPick: document.activeElement === btn }};
+            }})()""",
+            session,
+        )
+        await devtools.call(
+            "Input.dispatchKeyEvent",
+            {"type": "keyUp", "key": " ", "code": "Space", "text": " ", "windowsVirtualKeyCode": 32},
+            session,
+        )
+        await asyncio.sleep(0.12)
+        after_space_covered_keyup = {
+            "posts": len(writes),
+            "open": daemon.state[dec1].open,
+            "exposed": await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  const btn = document.querySelector('[data-answer="{dec1}"]:not([disabled])');
+                  const r = btn.getBoundingClientRect();
+                  const h = document.querySelector('#ds-header').getBoundingClientRect();
+                  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                  return r.top >= h.bottom && r.bottom <= window.innerHeight && Boolean(hit && btn.contains(hit));
+                }})()""",
+                session,
+            ),
+            "feedback": await feedback_state(),
+        }
+
+        # 4c. u conflict on S1 discovering S2 leaves u unbound until S2 Undo is focused
+        await press(" ", "Space", " ", 32)
+        await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(undo_sel)}))", "pick-seq6")
+        seq6 = daemon.state[dec1].answer_seq
+        daemon.submit("decision.undone", dec1, {"source": "slack"})
+        daemon.submit("decision.answered", dec1, {"answer": "Nightly snap", "source": "slack"})
+        if channel.timer:
+            channel.timer.cancel()
+            channel.timer = None
+        seq7 = daemon.state[dec1].answer_seq
+        await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector({json.dumps(undo_sel)});
+              btn.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+              document.activeElement?.blur?.();
+              await {raf2};
+            }})()""",
+            session,
+        )
+        await press("u", "KeyU", "u", 85)
+        await _cdp_poll(
+            devtools,
+            session,
+            (
+                "Boolean(document.querySelector('.ds-receipt.conflict'))"
+                f" && document.querySelector({json.dumps(undo_sel)})?.dataset.answerSeq === {json.dumps(str(seq7))}"
+            ),
+            "undo-conflict-seq7",
+        )
+        await press("u", "KeyU", "u", 85)
+        await asyncio.sleep(0.12)
+        after_conflict_unbound_u = {
+            "posts": len(writes),
+            "open": daemon.state[dec1].open,
+            "answer": daemon.state[dec1].answer,
+            "answerSeq": daemon.state[dec1].answer_seq,
+            "feedback": await feedback_state(),
+        }
+        await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector({json.dumps(undo_sel)});
+              btn.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+              await {raf2};
+              btn.focus({{ preventScroll: true }});
+              await {raf2};
+            }})()""",
+            session,
+        )
+        await press("u", "KeyU", "u", 85)
+        await _cdp_poll(
+            devtools,
+            session,
+            f'Boolean(document.querySelector(\'[data-answer="{dec1}"]:not([disabled])\'))',
+            "undo-seq7",
+        )
+        posts_after_focused_conflict_u = len(writes)
+
         # 5. Local practice u after an external answer never sends real Undo
         practice_url = (
             f"{base}?shell=drive&clearCache=1#/queue/{dec2}?drive={d1}&applet=/practice-stub.html&practice=1"
@@ -18445,6 +18710,8 @@ async def test_drive_shell_binds_keyboard_undo_and_space_at_phone_width(
                     "seq3": seq3,
                     "seq4": seq4,
                     "seq5": seq5,
+                    "seq6": seq6,
+                    "seq7": seq7,
                     "pickChanged": pick_changed,
                     "writesAfterReplacedPick": writes_after_replaced_pick,
                     "openAfterReplacedPick": open_after_replaced_pick,
@@ -18457,6 +18724,10 @@ async def test_drive_shell_binds_keyboard_undo_and_space_at_phone_width(
                     "postsAfterRevealU": posts_after_reveal_u,
                     "afterSameLabelReplaceU": after_same_label_replace_u,
                     "postsAfterFocusedReplacementU": posts_after_focused_replacement_u,
+                    "spaceCoveredBeforeKeyup": space_covered_before_keyup,
+                    "afterSpaceCoveredKeyup": after_space_covered_keyup,
+                    "afterConflictUnboundU": after_conflict_unbound_u,
+                    "postsAfterFocusedConflictU": posts_after_focused_conflict_u,
                     "practiceUndoOpen": practice_undo_open,
                     "practiceAfterU": practice_after_u,
                     "postsAfterPracticeU": len(writes),
@@ -18506,13 +18777,25 @@ async def test_drive_shell_binds_keyboard_undo_and_space_at_phone_width(
     assert got["afterSameLabelReplaceU"]["feedback"]["visible"] is True
     assert "Answer changed" in got["afterSameLabelReplaceU"]["feedback"]["text"]
     assert got["postsAfterFocusedReplacementU"] == 6
+    assert got["spaceCoveredBeforeKeyup"] == {"covered": True, "activeIsPick": True}
+    assert got["afterSpaceCoveredKeyup"]["posts"] == 6
+    assert got["afterSpaceCoveredKeyup"]["open"] is True
+    assert got["afterSpaceCoveredKeyup"]["exposed"] is True
+    assert got["afterSpaceCoveredKeyup"]["feedback"]["visible"] is True
+    assert got["afterConflictUnboundU"]["posts"] == 8
+    assert got["afterConflictUnboundU"]["open"] is False
+    assert got["afterConflictUnboundU"]["answer"] == "Nightly snap"
+    assert got["afterConflictUnboundU"]["answerSeq"] == got["seq7"]
+    assert got["afterConflictUnboundU"]["feedback"]["visible"] is True
+    assert "Answer changed" in got["afterConflictUnboundU"]["feedback"]["text"]
+    assert got["postsAfterFocusedConflictU"] == 9
     assert got["practiceUndoOpen"] is True
     assert got["practiceAfterU"] == {
         "banner": "",
         "recordedTag": "Real recorded answer",
         "practicePressed": "true",
     }
-    assert got["postsAfterPracticeU"] == 6
+    assert got["postsAfterPracticeU"] == 9
     assert [(w["action"], w.get("value"), w.get("answer_seq")) for w in writes] == [
         (f"answer:{dec1}", "Manual snap", None),
         (f"undo:{dec1}", "", got["seq1"]),
@@ -18520,6 +18803,9 @@ async def test_drive_shell_binds_keyboard_undo_and_space_at_phone_width(
         (f"undo:{dec1}", "", got["seq2"]),
         (f"answer:{dec1}", "Manual snap", None),
         (f"undo:{dec1}", "", got["seq5"]),
+        (f"answer:{dec1}", "Manual snap", None),
+        (f"undo:{dec1}", "", got["seq6"]),
+        (f"undo:{dec1}", "", got["seq7"]),
     ]
     assert daemon.state[dec1].open is True and daemon.state[dec1].answer is None
     assert daemon.state[dec2].open is False and daemon.state[dec2].answer == "No"
