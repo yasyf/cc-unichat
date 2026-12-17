@@ -2167,7 +2167,32 @@ function switchDrive(targetDrive) {
   }
 }
 
+function isControlExposed(el) {
+  if (!(el instanceof Element) || !el.isConnected || el.disabled) return false;
+  if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return false;
+  const x = r.left + r.width / 2;
+  const y = r.top + r.height / 2;
+  if (x < 0 || x >= window.innerWidth || y < 0 || y >= window.innerHeight) return false;
+  let hit = document.elementFromPoint(x, y);
+  while (hit && !el.contains(hit) && hit.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  return Boolean(hit && el.contains(hit));
+}
+
 document.addEventListener('click', (event) => {
+  const clickOrigin = event.composedPath?.()[0] ?? event.target;
+  const kbdBtn = event.isTrusted && event.detail === 0 && !event.pointerType && clickOrigin instanceof Element
+    ? clickOrigin.closest('button')
+    : null;
+  if (kbdBtn && !isControlExposed(kbdBtn)) {
+    event.preventDefault();
+    return;
+  }
   const driveLink = event.target.closest('.drive-link[data-drive]');
   if (driveLink) {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
@@ -2418,6 +2443,14 @@ document.addEventListener('keydown', (event) => {
     return;
   }
 
+  if ((event.key === 'Enter' || event.key === ' ') && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    const btn = origin instanceof Element ? origin.closest('button') : null;
+    if (btn && !isControlExposed(btn)) {
+      event.preventDefault();
+      return;
+    }
+  }
+
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault();
     openSwitcher();
@@ -2452,10 +2485,25 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'u') {
     const ctx = activeDecisionContext();
     const preview = ctx?.item ? activeAppletPreview(ctx.item.id) : null;
-    if (appletPreview.handleAppletKeydown(event, { item: ctx?.item, preview, store: previewStore, route, onUpdate: () => render(), allowDigitPractice: false })) return;
+    if (ctx?.item && preview?.url && appletPreview.isPracticeMode(previewStore, ctx.item.id, route)) {
+      if (typeof document === 'undefined' || [...document.querySelectorAll('[data-practice-clear]')].some((el) => el.dataset.practiceClear === ctx.item.id && isControlExposed(el))) {
+        appletPreview.handleAppletKeydown(event, { item: ctx.item, preview, store: previewStore, route, onUpdate: () => render(), allowDigitPractice: false });
+      }
+      return;
+    }
     const dec = ctx?.item ? decisionOf(ctx.item.id) : null;
-    if (ctx?.item && canUndo(dec)) { event.preventDefault(); submitUndo(ctx.item.id, dec?.answer_seq); }
+    const undoBtn = ctx?.item
+      ? [...document.querySelectorAll('[data-undo]')].find((el) => el.dataset.undo === ctx.item.id && isControlExposed(el))
+      : null;
+    if (undoBtn && canUndo(dec)) { event.preventDefault(); submitUndo(undoBtn.dataset.undo, undoBtn.dataset.answerSeq ?? dec?.answer_seq); }
   }
+});
+
+document.addEventListener('keyup', (event) => {
+  if (event.key !== ' ') return;
+  const origin = event.composedPath?.()[0] ?? event.target;
+  const btn = origin instanceof Element ? origin.closest('button') : null;
+  if (btn && !isControlExposed(btn)) event.preventDefault();
 });
 
 for (const dialog of document.querySelectorAll('dialog')) {
