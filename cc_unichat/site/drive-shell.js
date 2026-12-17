@@ -421,6 +421,21 @@ function isClassicChangeRoute(r) {
 function activeDecisionContext() {
   if (!view || isUnsupportedRoute(route) || laneAliasHref(route) || isClassicChangeRoute(route)) return null;
   const list = visibleQueueItems();
+  if ((route.page === 'page' || route.page === 'item') && route.id?.startsWith('page-dec-')) {
+    const did = route.id.slice(5);
+    const fromList = list.find((q) => q.id === did);
+    if (fromList) {
+      focusId = fromList.id;
+      return { item: fromList, index: list.indexOf(fromList), total: list.length, fromQueue: true, expandPage: true };
+    }
+    const dec = decisionOf(did);
+    if (dec) {
+      focusId = dec.id;
+      return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false, expandPage: true };
+    }
+    if (fetchedItems.get(did) === false) return { missingItem: route.id };
+    return { loadingItem: did };
+  }
   if (route.page === 'item' && route.id) {
     const fromList = list.find((q) => q.id === route.id || q.change === route.id);
     if (fromList) {
@@ -445,20 +460,6 @@ function activeDecisionContext() {
     if (cite) return { citation: cite };
     if (fetchedItems.get(route.id) === false) return { missingItem: route.id };
     return { loadingItem: route.id };
-  }
-  if (route.page === 'page') {
-    const did = route.id.slice(5);
-    const fromList = list.find((q) => q.id === did);
-    if (fromList) {
-      focusId = fromList.id;
-      return { item: fromList, index: list.indexOf(fromList), total: list.length, fromQueue: true, expandPage: true };
-    }
-    const dec = decisionOf(did);
-    if (dec) {
-      focusId = dec.id;
-      return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false, expandPage: true };
-    }
-    return { loadingItem: did };
   }
   const requested = queueTargetId();
   const direct = requested ? list.find((q) => q.id === requested) : null;
@@ -736,7 +737,18 @@ function openClassicRoute(hashHref, replace = false, returnHash = deferredClassi
 }
 
 function openEvidenceRoute(href, trigger = null) {
-  if (!href?.startsWith('#/')) return;
+  const target = view?.links?.[href] ?? href;
+  if (typeof target !== 'string') return;
+  if (!target.startsWith('#/')) {
+    try {
+      const url = new URL(target);
+      if (url.protocol === 'https:' && !/(^|\.)slack\.com$/i.test(url.hostname)) {
+        window.open(url.href, '_blank', 'noopener,noreferrer');
+      }
+    } catch {}
+    return;
+  }
+  href = target;
   const citeId = citedItemId(href);
   if (citeId) {
     const anchor = trigger?.tagName === 'CC-PAGE'
@@ -1086,11 +1098,11 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
   const pageId = `page-${item.id}`;
   const decPage = pageOf(pageId);
-  if (decPage && !view?.pages?.[pageId]?.rows) {
+  if ((decPage || expandPage) && !view?.pages?.[pageId]?.rows) {
     if (stalePages.has(pageId)) {
       stalePages.delete(pageId);
       fetchItem(pageId, true);
-    } else if (!decPage.rows && fetchedItems.get(pageId) !== false && fetchedItems.get(pageId) !== null) {
+    } else if (!decPage?.rows && fetchedItems.get(pageId) !== false && fetchedItems.get(pageId) !== null) {
       fetchItem(pageId);
     }
   }
@@ -1880,7 +1892,8 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   if (view.drives) knownDrives = view.drives;
   streamDrive = view.drive;
   const unresolvedItem = !route.params.has('drive') && route.page === 'item' && route.id
-    && !decisionOf(route.id) && !changeOf(route.id) && !citationOf(route.id) && !laneAliasHref(route);
+    && !decisionOf(route.id) && !changeOf(route.id) && !citationOf(route.id) && !laneAliasHref(route)
+    && !(route.id.startsWith('page-dec-') && (decisionOf(route.id.slice(5)) || pageOf(route.id)));
   if (!unresolvedItem) syncDriveHash(view.drive);
   writeCachedDrive(view.drive, view);
   const toRecheck = [];
@@ -2388,7 +2401,7 @@ document.addEventListener('keydown', (event) => {
     return;
   }
   if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
-  if ($('dialog[open]')) return;
+  if ($('dialog[open]') || event.composedPath?.().some((n) => n.matches?.('dialog[open]'))) return;
 
   // Never bind digits to answer shortcuts (protects >9-option decisions and separates exploring from committing).
   if (/^[0-9]$/.test(event.key)) return;

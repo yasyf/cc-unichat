@@ -7420,6 +7420,18 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
         (close, escape),
         (keys, press["a"]),
     ]
+    shell_lightbox = """(async () => {
+      let btn;
+      while (!(btn = document.querySelector("[data-answer]:not([disabled])"))) await raf2();
+      btn.click();
+      while (!document.querySelector("[data-undo]:not([disabled])")) await raf2();
+      let fold;
+      while (!(fold = document.querySelector(".ds-detail-fold"))) await raf2();
+      if (!fold.open) fold.querySelector("summary").click();
+      (await until(".cc-image-trigger")).click();
+      return await until("dialog.cc-lightbox[open] .cc-lightbox-close");
+    })()"""
+    shell_steps = [(shell_lightbox, press["u"]), (close, escape), (keys, press["u"])]
     focus = """(async () => {
       const el = await (FIND);
       el.focus();
@@ -7454,7 +7466,24 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
                     daemon.state[PR].approved,
                 ]
             )
-        return json.dumps({"seen": seen, "acts": await devtools.evaluate("acts", session)}), b""
+        classic_acts = await devtools.evaluate("acts", session)
+        shell_url = f"{base}?shell=drive&clearCache=1#/item/{dec}"
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": shell_url}, session))["loaderId"])
+        await devtools.evaluate(setup, session)
+        shell_seen = []
+        for find, key in shell_steps:
+            focused = await devtools.evaluate(focus.replace("FIND", find), session)
+            for kind in ("keyDown", "keyUp"):
+                await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
+            shell_seen.append([key["key"], focused, *await devtools.evaluate(after, session), daemon.state[dec].open])
+        return json.dumps(
+            {
+                "seen": seen,
+                "acts": classic_acts,
+                "shell_seen": shell_seen,
+                "shell_acts": await devtools.evaluate("acts", session),
+            }
+        ), b""
 
     monkeypatch.setattr(picture, "drive", drive)
     try:
@@ -7481,6 +7510,12 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
         ["a", True, 4, False, True, H1],
     ]
     assert got["acts"] == [f"key:{dec}", f"key:{dec}", f"review:{PR}", f"key:{APPROVAL}"]
+    assert got["shell_seen"] == [
+        ["u", True, 1, True, False],
+        ["Escape", True, 1, False, False],
+        ["u", True, 2, False, True],
+    ]
+    assert got["shell_acts"] == [f"answer:{dec}", f"undo:{dec}"]
 
 
 def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
@@ -11256,6 +11291,8 @@ async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
     d_c = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d_c, {"question": "route", "lane": "lane-cedar", "channel": None})
     daemon.submit("task", d_c, {"brief": "Measure cedar batch", "needs": {"node": "work"}})
+    task_c = next(t.id for t in daemon.state.of(Task) if t.ask == d_c)
+    run_c = next(r.id for r in daemon.state.of(Run) if r.about == task_c)
 
     daemon.submit("owner.said", "web/orchard", {"text": "Orchard harvest"})
     d_o = f"ask-{daemon.state.seq}"
@@ -11266,6 +11303,27 @@ async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
     d_q = f"ask-{daemon.state.seq}"
     daemon.submit("judge.answered", d_q, {"question": "route", "lane": "lane-quill", "channel": None, "rank": 1})
     daemon.submit("task", d_q, {"brief": "Stabilize quill queue", "needs": {"node": "work"}})
+
+    daemon.submit(
+        "decide",
+        d_c,
+        {
+            "doc": {
+                "title": "Archive cedar logs?",
+                "blocks": [{"kind": "options", "options": [{"label": "Archive"}, {"label": "Keep"}]}],
+            }
+        },
+    )
+    dec_p = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_p,
+        {
+            "page": f"page-{dec_p}",
+            "title": "Archive cedar logs?",
+            "blocks": [{"kind": "text", "text": "Cedar archive evidence."}],
+        },
+    )
 
     daemon.submit(
         "decide",
@@ -11292,12 +11350,15 @@ async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
                     "kind": "text",
                     "text": (
                         "Refs: {ruling-8|Standing ceiling} · {lane-orchard/RL001|Orchard RL001} · "
-                        "{lane-orchard|Orchard lane} · {lane-quill|Quill priority}"
+                        "{lane-orchard|Orchard lane} · {lane-quill|Quill priority} · "
+                        f"{{page-{dec_p}|Archive evidence}}"
                     ),
-                }
+                },
+                {"kind": "tasks", "scope": f"ask:{d_c}"},
             ],
         },
     )
+    produced_url = "https://github.com/o/docs/blob/def456/context/lane-cedar/RS001.md"
     daemon.finish(
         daemon.state.put(
             Ruling(
@@ -11325,6 +11386,17 @@ async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
                 repo="o/docs",
                 commit="abc123",
             ),
+            Record(
+                id="lane-cedar/RS001",
+                wait=None,
+                kind="research",
+                path="context/lane-cedar/RS001.md",
+                title="Cedar benchmark report",
+                status="open",
+                repo="o/docs",
+                commit="def456",
+                run=run_c,
+            ),
         )
     )
 
@@ -11340,7 +11412,8 @@ async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
 
     wait_js = f"""(async () => {{
-      const dC = {json.dumps(d_c)}, dO = {json.dumps(d_o)}, dQ = {json.dumps(d_q)}, decC = {json.dumps(dec_c)};
+      const dC = {json.dumps(d_c)}, dO = {json.dumps(d_o)}, dQ = {json.dumps(d_q)};
+      const decC = {json.dumps(dec_c)}, decP = {json.dumps(dec_p)}, producedUrl = {json.dumps(produced_url)};
       const frame = document.getElementById('app');
       const doc = () => frame.contentDocument, win = () => frame.contentWindow;
       const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
@@ -11372,6 +11445,15 @@ async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
         hasPick: Boolean(doc().querySelector('.ds-pick-btn, [data-answer]')),
         stuckOpening: (doc().querySelector('#main')?.textContent ?? '').includes('Opening decision'),
       }});
+      const snapPageDec = () => ({{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        hashDrive: new URLSearchParams(win().location.hash.split('?')[1] || '').get('drive'),
+        question: doc().querySelector('.ds-question')?.textContent?.trim() ?? '',
+        detailOpen: Boolean(doc().querySelector('.ds-detail-fold')?.open),
+        pageText: doc().querySelector('#ds-cc-page')?.shadowRoot?.textContent?.trim() ?? '',
+        stuckOpening: (doc().querySelector('#main')?.textContent ?? '').includes('Opening decision'),
+      }});
 
       // 1. Real cc-page citation clicks open in-shell popover without navigation or draft loss
       frame.src = `/?shell=drive&clearCache=1#/queue/${{decC}}?drive=${{dC}}`;
@@ -11382,6 +11464,8 @@ async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
         && Boolean(findCcLink('#/item/lane-orchard%2FRL001'))
         && Boolean(findCcLink('#/item/lane-orchard'))
         && Boolean(findCcLink('#/item/lane-quill'))
+        && Boolean(findCcLink(`#/item/page-${{decP}}`))
+        && Boolean(findCcLink(producedUrl))
       ), 'cc-links');
 
       doc().querySelector(`[data-toggle-ask="${{decC}}"]`).click();
@@ -11389,6 +11473,19 @@ async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
       const box = doc().querySelector('#ds-ask-input');
       box.value = 'Check ceiling';
       box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+
+      const opened = [];
+      win().open = (...args) => {{ opened.push(args); return null; }};
+      findCcLink(producedUrl).click();
+      for (const blocked of ['https://example.slack.com/archives/C1/p1', 'javascript:alert(1)']) {{
+        doc().querySelector('#ds-cc-page').dispatchEvent(new CustomEvent('cc-open', {{ bubbles: true, composed: true, detail: {{ route: blocked }} }}));
+      }}
+      const producedClick = {{
+        opened,
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        draft: doc().querySelector('#ds-ask-input')?.value ?? '',
+      }};
 
       findCcLink('#/item/ruling-8').click();
       await waitFor(() => doc()?.querySelector('#cite-popover:not([hidden])'), 'ruling-pop');
@@ -11456,9 +11553,31 @@ async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
       await waitFor(() => win().location.search === '' && doc()?.querySelector('#screen .scope-page') && doc()?.querySelector('#page-heading .eyebrow')?.textContent?.trim() === '↗ Priority' && doc()?.querySelector('.drive-link.selected'), 'direct-quill');
       const directQuill = snapClassic();
 
+      // 4. Inline {{page-dec-*|…}} opens #/item/page-dec-* and renders the named page on click and reload
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decC}}?drive=${{dC}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), 'init-page-dec');
+      doc().querySelector('.ds-detail-fold > summary').click();
+      await waitFor(() => Boolean(findCcLink(`#/item/page-${{decP}}`)), 'page-dec-link');
+      findCcLink(`#/item/page-${{decP}}`).click();
+      await waitFor(() => (
+        win().location.hash.split('?')[0] === `#/item/page-${{decP}}`
+        && (doc()?.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('Cedar archive evidence.')
+      ), 'page-dec-click');
+      const pageDecClick = snapPageDec();
+
+      frame.src = 'about:blank';
+      await waitFor(() => win().location.href === 'about:blank', 'page-dec-blank');
+      frame.src = `/?shell=drive&clearCache=1#/item/page-${{decP}}`;
+      await waitFor(() => (
+        win().location.search.includes('shell=drive')
+        && win().location.hash.includes(`drive=${{dC}}`)
+        && (doc()?.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('Cedar archive evidence.')
+      ), 'page-dec-reload');
+      const pageDecReload = snapPageDec();
+
       document.documentElement.dataset.probe = JSON.stringify({{
-        rulingClick, recordClick, quillDeferred, quillClick, orchardClick, afterBack,
-        directRuling, directRecord, directOrchard, directQuill,
+        producedClick, rulingClick, recordClick, quillDeferred, quillClick, orchardClick, afterBack,
+        directRuling, directRecord, directOrchard, directQuill, pageDecClick, pageDecReload,
       }});
     }})()"""
 
@@ -11474,6 +11593,12 @@ async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
             task.cancel()
 
     got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["producedClick"] == {
+        "opened": [[produced_url, "_blank", "noopener,noreferrer"]],
+        "search": "?shell=drive&clearCache=1",
+        "hashPath": f"#/queue/{dec_c}",
+        "draft": "Check ceiling",
+    }
     assert "shell=drive" in got["rulingClick"]["search"]
     assert got["rulingClick"]["hashPath"] == f"#/queue/{dec_c}"
     assert "Keep batch ceiling under 50." in got["rulingClick"]["popText"]
@@ -11525,6 +11650,11 @@ async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
         "hasPick": False,
         "hasWaitingTitle": False,
     }
+    for snap in (got["pageDecClick"], got["pageDecReload"]):
+        assert "shell=drive" in snap["search"] and snap["hashPath"] == f"#/item/page-{dec_p}"
+        assert snap["hashDrive"] == d_c and snap["question"] == "Archive cedar logs?"
+        assert snap["detailOpen"] is True and snap["stuckOpening"] is False
+        assert "Cedar archive evidence." in snap["pageText"]
 
 
 @pytest.mark.anyio
