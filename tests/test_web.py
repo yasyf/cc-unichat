@@ -14005,6 +14005,138 @@ async def test_drive_shell_refreshes_displayed_evidence_after_edit_and_bound_row
 
 
 @pytest.mark.anyio
+async def test_drive_shell_omits_empty_automatic_fold_and_renders_authored_evidence_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Quartz backup schedule"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-quartz", "channel": None})
+    daemon.submit("task", d1, {"brief": "Measure backup ratios", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Rotate snapshot keys?",
+                "blocks": [
+                    {"kind": "text", "text": "Key rotation applies on the next nightly run."},
+                    {"kind": "options", "options": [{"label": "Rotate weekly"}, {"label": "Keep monthly"}]},
+                ],
+            }
+        },
+    )
+    dec_auto = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Compress cold backups?",
+                "blocks": [
+                    {"kind": "text", "text": "Cold archives hold 90 days of hourly dumps."},
+                    {"kind": "text", "text": "Extra card note on storage quota."},
+                    {"kind": "options", "options": [{"label": "Use zstd"}, {"label": "Keep raw"}]},
+                ],
+            }
+        },
+    )
+    dec_authored = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_authored,
+        {
+            "page": f"page-{dec_authored}",
+            "title": "Compress cold backups?",
+            "summary": "Authored compression summary.",
+            "blocks": [{"kind": "text", "text": "Authored benchmark paragraph."}],
+        },
+    )
+
+    fetched: list[str] = []
+    orig_item_row = web.item_row
+
+    def track_item(state: Any, item_id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
+        fetched.append(item_id)
+        return orig_item_row(state, item_id, at, log)
+
+    monkeypatch.setattr(web, "item_row", track_item)
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const autoPage = {json.dumps(f"page-{dec_auto}")}, decAuthored = {json.dumps(dec_authored)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error(`timeout:${{label}}`)) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      await window.__ccuReady();
+      const settled = () => performance.getEntriesByType('resource')
+        .some((e) => e.name.endsWith(`/api/item/${{autoPage}}`) && e.responseEnd > 0);
+      await waitFor(() => (
+        (document.querySelector('.ds-question')?.textContent ?? '').includes('Rotate snapshot keys?')
+        && settled()
+      ), 'auto-settled');
+      await raf2();
+      const auto = {{
+        hasFold: Boolean(document.querySelector('.ds-detail-fold')),
+        hasCcPage: Boolean(document.querySelector('#ds-cc-page')),
+      }};
+      document.querySelector(`.ds-nav-list a[href*="${{decAuthored}}"]`).click();
+      const ccText = () => document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '';
+      await waitFor(() => (
+        (document.querySelector('.ds-question')?.textContent ?? '').includes('Compress cold backups?')
+        && Boolean(document.querySelector('.ds-detail-fold > summary'))
+        && ccText().includes('Authored benchmark paragraph.')
+        && ccText().includes('Authored compression summary.')
+      ), 'authored-settled');
+      document.querySelector('.ds-detail-fold > summary').click();
+      await raf2();
+      const authored = {{
+        open: Boolean(document.querySelector('.ds-detail-fold')?.open),
+        lightText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+        shadowText: ccText(),
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{ auto, authored }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_auto}?drive={d1}",
+            tmp_path / "evidence-body",
+            size=(1280, 720),
+            wait=wait_js,
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert f"page-{dec_auto}" in fetched and f"page-{dec_authored}" in fetched
+    assert got["auto"] == {"hasFold": False, "hasCcPage": False}
+    assert got["authored"]["open"] is True
+    assert got["authored"]["lightText"].count("Extra card note on storage quota.") == 1
+    assert "Cold archives hold 90 days of hourly dumps." not in got["authored"]["lightText"]
+    assert "Authored compression summary." not in got["authored"]["lightText"]
+    assert got["authored"]["shadowText"].count("Authored compression summary.") == 1
+    assert got["authored"]["shadowText"].count("Authored benchmark paragraph.") == 1
+
+
+@pytest.mark.anyio
 async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_stream(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
