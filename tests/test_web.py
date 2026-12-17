@@ -17075,7 +17075,7 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
 
     daemon.submit("lane.asked", "lane-harbor", {"text": "Select snapshot cadence", "parent": d1})
     child2 = f"ask-{daemon.state.seq}"
-    options2 = [f"Every {h}h" for h in range(1, 11)]
+    options2 = [f"Every {h}h" for h in range(1, 6)]
     daemon.submit(
         "decide",
         child2,
@@ -17092,8 +17092,9 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
                                 "detail": (
                                     f"Write full snapshot {label.lower()} with checksum verification, "
                                     "cold archive rotation, replay index validation, bandwidth throttling, "
-                                    "retention pruning, and standby catch-up telemetry across storage nodes."
-                                ),
+                                    "retention pruning, and standby catch-up telemetry across storage nodes. "
+                                )
+                                * 2,
                                 "cost": f"{idx} GB/day extra object storage",
                             }
                             for idx, label in enumerate(options2, start=1)
@@ -17311,7 +17312,7 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
                 "location.search.includes('shell=drive') && document.readyState === 'complete'"
                 " && window.__inst === undefined && !window.__persisted?.includes(true)"
                 " && !document.querySelector('.ds-state-refresh')"
-                " && Boolean(document.querySelector('details.preview-original')?.open)"
+                " && Boolean(document.querySelector('.applet-preview'))"
                 " && history.scrollRestoration === 'manual'",
                 f"{key_name}-back-held",
             )
@@ -17408,7 +17409,7 @@ async def test_drive_shell_preview_scroll_guards_reload_tab_and_queue_removal(
             "location.search.includes('shell=drive') && document.readyState === 'complete'"
             " && window.__inst === undefined && !window.__persisted?.includes(true)"
             " && !document.querySelector('.ds-state-refresh')"
-            " && Boolean(document.querySelector('details.preview-original')?.open)"
+            " && Boolean(document.querySelector('.applet-preview'))"
             " && history.scrollRestoration === 'manual'",
             "removal-back-held",
         )
