@@ -19441,12 +19441,11 @@ async def test_drive_shell_fallback_evidence_link_focus_survives_paragraph_reord
             nav = await devtools.call("Page.navigate", {"url": target_url}, session)
             if loader := nav.get("loaderId"):
                 await devtools.loaded(loader)
-            await _cdp_poll(
-                devtools,
-                session,
-                f"Boolean(document.querySelector('[data-key=\"card-{dec_id}\"] .ds-detail-fold > summary'))",
-                f"card-{width}",
+            card_ready = (
+                f"Boolean(document.querySelector('[data-key=\"card-{dec_id}\"]') "
+                f"&& document.querySelector('.ds-detail-fold[data-key=\"detail-{dec_id}\"] > summary'))"
             )
+            await _cdp_poll(devtools, session, card_ready, f"card-{width}")
             await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
 
             x, y = await _cdp_hit(
