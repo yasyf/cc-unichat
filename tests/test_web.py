@@ -12306,6 +12306,256 @@ async def test_drive_shell_blocks_undo_and_handoff_while_held_answer_post_is_in_
 
 
 @pytest.mark.anyio
+async def test_drive_shell_undo_binds_answer_seq_and_reconciles_409_winner_or_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]}],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_act, orig_stream = web.served, channel.act, channel.stream
+    orig_decision_row = web.decision_row
+    streams: list[asyncio.StreamWriter] = []
+    answer_seqs: dict[str, int | None] = {}
+    answer_history: list[int] = []
+    undo_posts: list[Any] = []
+    hold_undo, undo_started, release_undo = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    tab_url = f"/?shell=drive#/queue/{dec1}?drive={d1}"
+    probe_html = (
+        b'<!doctype html><html><body style="margin:0;display:flex">'
+        b'<iframe id="tab-a" style="width:640px;height:720px;border:0"></iframe>'
+        b'<iframe id="tab-b" style="width:640px;height:720px;border:0"></iframe>'
+        b"</body></html>"
+    )
+
+    def wrapped_decision_row(
+        state: State, d: Decision, at: float, posts: Mapping[str, Sequence[Post]]
+    ) -> dict[str, Any]:
+        row = orig_decision_row(state, d, at, posts)
+        return row | {"answer_seq": None if row["open"] else answer_seqs.get(d.id)}
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/streams":
+            return 200, picture.response(200, str(len(streams)).encode(), "text/plain")
+        if path == "/test/hold-undo":
+            undo_started.clear()
+            release_undo.clear()
+            hold_undo.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/undo-started":
+            return 200, picture.response(200, b"1" if undo_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-undo":
+            hold_undo.clear()
+            release_undo.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/seqs":
+            return 200, picture.response(200, json.dumps(answer_history).encode(), "application/json")
+        if path == "/test/undos":
+            return 200, picture.response(200, json.dumps(undo_posts).encode(), "application/json")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        action = body["action"]
+        if action == f"undo:{dec1}":
+            undo_posts.append(body.get("answer_seq"))
+            if hold_undo.is_set() and not release_undo.is_set():
+                hold_undo.clear()
+                undo_started.set()
+                await release_undo.wait()
+            cur = daemon.state[dec1]
+            cur_seq = None if cur.open else answer_seqs.get(dec1)
+            want = body.get("answer_seq")
+            if cur.open or not isinstance(want, int) or isinstance(want, bool) or want != cur_seq:
+                err = {"error": "Answer changed.", "answer": None if cur.open else cur.answer, "answer_seq": cur_seq}
+                return 409, picture.response(409, json.dumps(err).encode())
+        status, reply = await orig_act(body, allowed)
+        if status == 200 and action == f"answer:{dec1}":
+            answer_seqs[dec1] = daemon.state.seq
+            answer_history.append(daemon.state.seq)
+        elif status == 200 and action == f"undo:{dec1}":
+            answer_seqs[dec1] = None
+        channel.flush()
+        return status, reply
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "decision_row", wrapped_decision_row)
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dec1 = {json.dumps(dec1)}, tabUrl = {json.dumps(tab_url)};
+      localStorage.clear();
+      const frameA = document.getElementById('tab-a');
+      const frameB = document.getElementById('tab-b');
+      frameA.src = tabUrl;
+      frameB.src = tabUrl;
+      const docA = () => frameA.contentDocument;
+      const docB = () => frameB.contentDocument;
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const seqs = async () => (await fetch('/test/seqs')).json();
+      const undos = async () => (await fetch('/test/undos')).json();
+      const waitFor = (pred, label, ms = 10000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const snap = (d) => ({{
+        receipt: d().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+        hasPick: Boolean(d().querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)),
+        recorded: [...d().querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+        undoSeq: d().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq ?? null,
+      }});
+
+      await waitFor(async () => (
+        Boolean(docA()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+        && Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+        && (await (await fetch('/test/streams')).text()) === '2'
+      ), 'init');
+
+      docA().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(async () => {{
+        const [s1] = await seqs();
+        return s1
+          && docA()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s1)
+          && docB()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s1);
+      }}, 'a-picked-1');
+
+      await fetch('/test/hold-undo');
+      docA().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(async () => (await (await fetch('/test/undo-started')).text()) === '1', 'a-undo-1-held');
+
+      docB().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'b-undid-1');
+      docB().querySelector(`[data-inspect-opt="${{dec1}}"][data-opt-label="Allow overlap"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]:not([disabled])`)), 'b-focus-2');
+      docB().querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]`).click();
+      await waitFor(async () => {{
+        const [, s2] = await seqs();
+        return s2
+          && docB()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s2)
+          && [...docA().querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].some((e) => e.textContent.trim() === 'Allow overlap');
+      }}, 'b-picked-2-streamed-to-a');
+      const undosDuringRefresh = await undos();
+
+      await fetch('/test/release-undo');
+      await waitFor(async () => {{
+        const [, s2] = await seqs();
+        return docA()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s2)
+          && (docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Allow overlap');
+      }}, 'a-settled-winner');
+      await raf2();
+      const afterWinner = snap(docA);
+
+      await fetch('/test/hold-undo');
+      docA().body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      await waitFor(async () => (await (await fetch('/test/undo-started')).text()) === '1', 'a-hotkey-undo-held');
+
+      docB().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]:not([disabled])`)), 'b-undid-2');
+      docB().querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]`).click();
+      await waitFor(async () => {{
+        const [, , s3] = await seqs();
+        return s3 && docB()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s3);
+      }}, 'b-repicked-same-label');
+
+      await fetch('/test/release-undo');
+      await waitFor(async () => {{
+        const [, , s3] = await seqs();
+        return docA()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s3)
+          && (docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Allow overlap');
+      }}, 'a-settled-same-label');
+      await raf2();
+      const afterSameLabel = snap(docA);
+
+      await fetch('/test/hold-undo');
+      docA().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(async () => (await (await fetch('/test/undo-started')).text()) === '1', 'a-undo-3-held');
+
+      docB().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'b-left-open');
+
+      await fetch('/test/release-undo');
+      await waitFor(() => (
+        Boolean(docA()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`))
+        && !docA()?.querySelector(`[data-undo="${{dec1}}"]`)
+      ), 'a-settled-open');
+      await raf2();
+      const afterOpen = snap(docA);
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        undosDuringRefresh, afterWinner, afterSameLabel, afterOpen,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "undo-seq-tabs", size=(1280, 720), wait=wait_js)
+    finally:
+        release_undo.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    seq1, seq2, seq3 = answer_history
+    assert seq1 < seq2 < seq3
+    assert got["undosDuringRefresh"] == [seq1, seq1]
+    assert undo_posts == [seq1, seq1, seq2, seq2, seq3, seq3]
+    assert got["afterWinner"]["hasPick"] is False
+    assert got["afterWinner"]["recorded"] == ["Allow overlap"]
+    assert got["afterWinner"]["undoSeq"] == str(seq2)
+    assert "Allow overlap" in got["afterWinner"]["receipt"] and "Undone" not in got["afterWinner"]["receipt"]
+    assert got["afterSameLabel"]["hasPick"] is False
+    assert got["afterSameLabel"]["recorded"] == ["Allow overlap"]
+    assert got["afterSameLabel"]["undoSeq"] == str(seq3)
+    assert "Allow overlap" in got["afterSameLabel"]["receipt"] and "Undone" not in got["afterSameLabel"]["receipt"]
+    assert got["afterOpen"]["hasPick"] is True and got["afterOpen"]["recorded"] == []
+    assert got["afterOpen"]["undoSeq"] is None and "Undone" not in got["afterOpen"]["receipt"]
+    assert daemon.state[dec1].open is True and daemon.state[dec1].answer is None
+
+
+@pytest.mark.anyio
 async def test_drive_shell_refreshes_displayed_evidence_after_edit_and_bound_row_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
