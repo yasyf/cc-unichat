@@ -82,6 +82,7 @@ record({
     "op": "launch",
     "pid": os.getpid(),
     "mode": mode_arg,
+    "cwd": os.getcwd(),
     "argv": args,
     "exts": exts,
     "agent_dir": os.environ.get("PI_CODING_AGENT_DIR", ""),
@@ -1329,7 +1330,7 @@ async def test_missing_or_invalid_pi_bridge_fails_closed_without_home_path(
     fake_home = tmp_path / "fakehome"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
-    install_cmd = "pi install git:example.com/org/pi-bridge"
+    install_cmd = f"pi install {fake_home}/secret-bridge"
     find_pi = {**hosts.PROFILES["role"]["find"], "model": "pi:claude-haiku-5-5"}
     monkeypatch.setitem(hosts.PROFILES["role"], "find", find_pi)
 
@@ -1337,7 +1338,7 @@ async def test_missing_or_invalid_pi_bridge_fails_closed_without_home_path(
     monkeypatch.setitem(hosts.PROFILES, "pi", no_bridge)
     with pytest.raises(FileNotFoundError) as exc_plain:
         pi.prepare_home(home / "pi", "owner", {}, ())
-    assert "[pi].bridge" in str(exc_plain.value) and "; run:" not in str(exc_plain.value)
+    assert str(exc_plain.value) == "missing [pi].bridge setting"
 
     monkeypatch.setitem(hosts.PROFILES, "pi", {**no_bridge, "install": install_cmd})
     d = make_test_daemon(home)
@@ -1355,7 +1356,10 @@ async def test_missing_or_invalid_pi_bridge_fails_closed_without_home_path(
         )
         runs = [x for x in d.state.of(Run) if x.lane == lane_id]
         assert runs and all(
-            r.outcome == "unstarted" and "[pi].bridge" in (r.result or "") and install_cmd in (r.result or "")
+            r.outcome == "unstarted"
+            and "missing [pi].bridge setting" in (r.result or "")
+            and install_cmd not in (r.result or "")
+            and str(fake_home) not in (r.result or "")
             for r in runs
         )
         assert not log_file.exists()
@@ -1368,8 +1372,8 @@ async def test_missing_or_invalid_pi_bridge_fails_closed_without_home_path(
     with pytest.raises(FileNotFoundError) as exc_bad:
         pi.prepare_home(home / "pi", "owner", {}, ())
     msg = str(exc_bad.value)
-    assert "[pi].bridge" in msg and "~/bad-bridge" in msg and pi.BRIDGE_ENTRY in msg and install_cmd in msg
-    assert str(fake_home) not in msg
+    assert msg == f"invalid [pi].bridge ~/bad-bridge (missing {pi.BRIDGE_ENTRY})"
+    assert str(fake_home) not in msg and install_cmd not in msg
 
     s = State()
     s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "lookup", "channel": "C1"})
@@ -1378,7 +1382,8 @@ async def test_missing_or_invalid_pi_bridge_fails_closed_without_home_path(
     eff = next(e for e in effs if e.kind == "run.start" and e.data["role"] == "find")
     kind, _, data = await run.start("3.0", eff, s)
     assert kind == "run.ended" and data["outcome"] == "unstarted"
-    assert "~/bad-bridge" in data["result"] and install_cmd in data["result"] and str(fake_home) not in data["result"]
+    assert f"invalid [pi].bridge ~/bad-bridge (missing {pi.BRIDGE_ENTRY})" in data["result"]
+    assert str(fake_home) not in data["result"] and install_cmd not in data["result"]
     assert not log_file.exists()
 
     found_rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -1387,39 +1392,155 @@ async def test_missing_or_invalid_pi_bridge_fails_closed_without_home_path(
     monkeypatch.setitem(hosts.PROFILES, "pi", {**no_bridge, "bridge": str(good_dir), "install": install_cmd})
     with pytest.raises(FileNotFoundError) as exc_unset:
         pi.prepare_home(home / "pi", "owner", {}, ())
-    assert "[pi].bridge_rev" in str(exc_unset.value) and install_cmd in str(exc_unset.value)
+    assert str(exc_unset.value) == "[pi].bridge_rev is required and must be a 40-character commit sha"
     kind_u, _, data_u = await run.start("3.1", eff, s)
     assert kind_u == "run.ended" and data_u["outcome"] == "unstarted"
-    assert "[pi].bridge_rev" in data_u["result"] and install_cmd in data_u["result"]
+    assert "[pi].bridge_rev is required and must be a 40-character commit sha" in data_u["result"]
+    assert install_cmd not in data_u["result"] and str(fake_home) not in data_u["result"]
 
     mismatch_cfg = {**no_bridge, "bridge": str(good_dir), "bridge_rev": want_rev, "install": install_cmd}
     monkeypatch.setitem(hosts.PROFILES, "pi", mismatch_cfg)
     with pytest.raises(FileNotFoundError) as exc_rev:
         pi.prepare_home(home / "pi", "owner", {}, ())
     rev_msg = str(exc_rev.value)
-    assert "~/good-bridge" in rev_msg and found_rev in rev_msg and want_rev in rev_msg and install_cmd in rev_msg
-    assert str(fake_home) not in rev_msg
+    assert rev_msg == "[pi].bridge HEAD does not match [pi].bridge_rev"
+    assert found_rev not in rev_msg and str(fake_home) not in rev_msg and install_cmd not in rev_msg
     kind_m, _, data_m = await run.start("3.2", eff, s)
     assert kind_m == "run.ended" and data_m["outcome"] == "unstarted"
-    assert "~/good-bridge" in data_m["result"] and found_rev in data_m["result"] and want_rev in data_m["result"]
-    assert str(fake_home) not in data_m["result"]
+    assert "[pi].bridge HEAD does not match [pi].bridge_rev" in data_m["result"]
+    assert found_rev not in data_m["result"] and str(fake_home) not in data_m["result"]
+    assert install_cmd not in data_m["result"]
 
     s_res = setup_pi_lane()
     s_res, effs_res = step(s_res, 2, "lane.asked", lane_id, {"text": "resident mismatched rev"})
     eff_res = next(e for e in effs_res if e.kind == "run.start" and e.data["role"] == "owner")
     kind_r, _, data_r = await run.start("2.0", eff_res, s_res)
     assert kind_r == "run.ended" and data_r["outcome"] == "unstarted"
-    assert "~/good-bridge" in data_r["result"] and found_rev in data_r["result"] and want_rev in data_r["result"]
-    assert str(fake_home) not in data_r["result"]
+    assert "[pi].bridge HEAD does not match [pi].bridge_rev" in data_r["result"]
+    assert found_rev not in data_r["result"] and str(fake_home) not in data_r["result"]
+    assert install_cmd not in data_r["result"]
+
+    sym_dir = make_bridge(fake_home / "sym-bridge", rev="ref: refs/heads/main")
+    monkeypatch.setitem(
+        hosts.PROFILES,
+        "pi",
+        {**no_bridge, "bridge": str(sym_dir), "bridge_rev": "ref: refs/heads/main", "install": install_cmd},
+    )
+    with pytest.raises(FileNotFoundError) as exc_sym_rev:
+        pi.prepare_home(home / "pi", "owner", {}, ())
+    assert str(exc_sym_rev.value) == "[pi].bridge_rev is required and must be a 40-character commit sha"
+
+    monkeypatch.setitem(
+        hosts.PROFILES,
+        "pi",
+        {**no_bridge, "bridge": str(sym_dir), "bridge_rev": want_rev, "install": install_cmd},
+    )
+    with pytest.raises(FileNotFoundError) as exc_sym_head:
+        pi.prepare_home(home / "pi", "owner", {}, ())
+    assert str(exc_sym_head.value) == "[pi].bridge HEAD does not match [pi].bridge_rev"
 
     no_git = make_bridge(fake_home / "no-git-bridge", rev=None)
+    monkeypatch.setitem(
+        hosts.PROFILES,
+        "pi",
+        {**no_bridge, "bridge": str(no_git), "bridge_rev": "<missing>", "install": install_cmd},
+    )
+    with pytest.raises(FileNotFoundError) as exc_sentinel:
+        pi.prepare_home(home / "pi", "owner", {}, ())
+    assert str(exc_sentinel.value) == "[pi].bridge_rev is required and must be a 40-character commit sha"
+
     monkeypatch.setitem(hosts.PROFILES, "pi", {**mismatch_cfg, "bridge": str(no_git)})
     with pytest.raises(FileNotFoundError) as exc_nogit:
         pi.prepare_home(home / "pi", "owner", {}, ())
     nogit_msg = str(exc_nogit.value)
-    assert "~/no-git-bridge" in nogit_msg and "<missing>" in nogit_msg and want_rev in nogit_msg
-    assert str(fake_home) not in nogit_msg
+    assert nogit_msg == "[pi].bridge is not a git checkout"
+    assert str(fake_home) not in nogit_msg and install_cmd not in nogit_msg
+
+    monkeypatch.setitem(
+        hosts.PROFILES,
+        "pi",
+        {**no_bridge, "bridge": str(good_dir), "bridge_rev": found_rev, "install": install_cmd},
+    )
+    assert pi.resolve_extensions({}) == (str(good_dir),)
+    with pytest.raises(FileNotFoundError) as exc_opt:
+        pi.prepare_home(home / "pi", "owner", {"pi_extensions": [str(fake_home / "missing-ext")]}, ())
+    assert str(exc_opt.value) == "missing pi extension ~/missing-ext"
+    assert str(fake_home) not in str(exc_opt.value) and install_cmd not in str(exc_opt.value)
+
+    head_file = good_dir / ".git" / "HEAD"
+    head_file.chmod(0o000)
+    try:
+        with pytest.raises(FileNotFoundError) as exc_unreadable:
+            pi.prepare_home(home / "pi", "owner", {}, ())
+        assert str(exc_unreadable.value) == "[pi].bridge HEAD is unreadable"
+        kind_un, _, data_un = await run.start("3.3", eff, s)
+        assert kind_un == "run.ended" and data_un["outcome"] == "unstarted"
+        assert data_un["result"] == "FileNotFoundError: [pi].bridge HEAD is unreadable"
+        assert str(fake_home) not in data_un["result"] and install_cmd not in data_un["result"]
+    finally:
+        head_file.chmod(0o644)
+
     assert not log_file.exists()
+
+
+@pytest.mark.anyio
+async def test_relative_bridge_refused_and_absolute_bridge_reaches_argv_from_different_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, _, log_file, _ = setup_fake_env(tmp_path, monkeypatch)
+    daemon_cwd = tmp_path / "daemon-cwd"
+    daemons_body = '{"daemons": {"ccx": {"exposure": "direct"}}}\n'
+    abs_bridge = make_bridge(daemon_cwd / "vendor" / "bridge", daemons=daemons_body)
+    monkeypatch.chdir(daemon_cwd)
+    find_pi = {**hosts.PROFILES["role"]["find"], "model": "pi:claude-haiku-5-5", "pi_extensions": []}
+    monkeypatch.setitem(hosts.PROFILES["role"], "find", find_pi)
+
+    monkeypatch.setitem(
+        hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "bridge": "vendor/bridge", "bridge_rev": BRIDGE_REV}
+    )
+    with pytest.raises(FileNotFoundError) as exc_rel:
+        pi.resolve_extensions({})
+    assert str(exc_rel.value) == "[pi].bridge must be an absolute path"
+
+    s = State()
+    s, _ = step(s, 1, "owner.said", "C1/1.0", {"text": "lookup", "channel": "C1"})
+    s, _ = step(s, 2, "judge.answered", "ask-1", {"question": "route", "lane": "lane-pi"})
+    s, effs = step(s, 3, "task", "ask-1", {"brief": "relative bridge", "role": "find"})
+    eff = next(e for e in effs if e.kind == "run.start" and e.data["role"] == "find")
+    kind, _, data = await run.start("3.0", eff, s)
+    assert kind == "run.ended" and data["outcome"] == "unstarted"
+    assert "[pi].bridge must be an absolute path" in data["result"]
+    assert not log_file.exists()
+
+    monkeypatch.setitem(
+        hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "bridge": str(abs_bridge), "bridge_rev": BRIDGE_REV}
+    )
+    d = make_test_daemon(home)
+    lane_id = "lane-pi"
+    try:
+        d.submit("lane.configured", lane_id, {"model": "pi:claude-haiku-5-5", "driver": pi.DRIVER})
+        d.submit("owner.said", "C1/1.0", {"text": "start resident", "channel": "C1"})
+        r_res = await wait_until(lambda: next((x for x in d.state.of(Run) if x.lane == lane_id and not x.open), None))
+        assert r_res.outcome == "ok"
+
+        ask_id = next(a.id for a in d.state.of(Ask))
+        d.submit("task", ask_id, {"brief": "absolute bridge check", "role": "find"})
+        r_one = await wait_until(lambda: next((x for x in d.state.of(Run) if x.role == "find" and not x.open), None))
+        assert r_one.outcome == "ok"
+
+        launches = [row for ln in log_file.read_text().splitlines() if (row := json.loads(ln)).get("op") == "launch"]
+        by_mode = {row["mode"]: row for row in launches}
+        assert set(by_mode) == {"rpc", "json"}
+        for mode in ("rpc", "json"):
+            row = by_mode[mode]
+            argv = row["argv"]
+            assert Path(row["cwd"]).resolve() != daemon_cwd.resolve()
+            assert row["exts"] == [str(abs_bridge)]
+            pairs = [(argv[i], argv[i + 1]) for i in range(len(argv) - 1) if argv[i] == "-e"]
+            assert ("-e", str(abs_bridge)) in pairs
+            assert (Path(row["agent_dir"]) / "tool-daemons.json").read_text() == daemons_body
+    finally:
+        await cleanup_daemon(d, home, lane_id)
 
 
 @pytest.mark.anyio
@@ -1466,6 +1587,18 @@ async def test_resident_relaunches_on_config_fingerprint_change(
         assert not pi.pid_alive(pid2)
     finally:
         await cleanup_daemon(d, home, lane_id)
+
+
+def test_tilde_bridge_expands_once_and_reports_home_relative(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    user_home = tmp_path / "user-home"
+    monkeypatch.setenv("HOME", str(user_home))
+    bridge = make_bridge(user_home / ".pi" / "bridge")
+    monkeypatch.setitem(hosts.PROFILES, "pi", {**hosts.PROFILES["pi"], "bridge": "~/.pi/bridge", "bridge_rev": BRIDGE_REV})
+    assert pi.resolve_extensions({"pi_extensions": []}) == (str(bridge),)
+    (bridge / pi.BRIDGE_ENTRY).unlink()
+    with pytest.raises(FileNotFoundError) as exc:
+        pi.resolve_extensions({})
+    assert "~/.pi/bridge" in str(exc.value) and str(user_home) not in str(exc.value)
 
 
 def test_prepare_home_replaces_symlinked_destinations_without_following(

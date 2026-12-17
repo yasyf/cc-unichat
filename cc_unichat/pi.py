@@ -30,7 +30,7 @@ QUIET = frozenset(
     "thinking_level_changed session_info_changed compaction_start auto_retry_start".split()
 )
 DEFAULT_FLAGS = ("--offline", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes")
-SAFE_ID = re.compile(r"[^A-Za-z0-9._-]+")
+SAFE_ID, SHA40 = re.compile(r"[^A-Za-z0-9._-]+"), re.compile(r"[0-9a-f]{40}")
 BRIDGE_ENTRY, TOOL_DAEMONS = "packages/pi-cc/extensions/capt-hook.ts", "packages/pi-cc/config/tool-daemons.json"
 PRELUDE = (
     "f=$(mktemp); trap 'rm -f \"$f\"' EXIT; "
@@ -83,21 +83,24 @@ def home_rel(path: Path) -> str:
     return f"~/{path.relative_to(h)}" if path.is_relative_to(h) else str(path)
 
 
-def install_hint(pi_cfg: Mapping[str, Any]) -> str:
-    return f"; run: {h}" if (h := str(pi_cfg.get("install") or "").strip()) else ""
-
-
 def resolve_extensions(profile: Mapping[str, Any]) -> tuple[str, ...]:
     pi_cfg = PROFILES.get("pi") or {}
-    hint = install_hint(pi_cfg)
     if not (raw := str(pi_cfg.get("bridge") or "").strip()):
-        raise FileNotFoundError(f"missing [pi].bridge setting{hint}")
-    if not ((bridge := Path(raw).expanduser()) / BRIDGE_ENTRY).is_file():
-        raise FileNotFoundError(f"invalid [pi].bridge {home_rel(bridge)} (missing {BRIDGE_ENTRY}){hint}")
-    if not (rev := str(pi_cfg.get("bridge_rev") or "").strip()):
-        raise FileNotFoundError(f"missing [pi].bridge_rev setting{hint}")
-    if (got := head.read_text().strip() if (head := bridge / ".git" / "HEAD").is_file() else "<missing>") != rev:
-        raise FileNotFoundError(f"invalid [pi].bridge {home_rel(bridge)} (HEAD {got}, expected {rev}){hint}")
+        raise FileNotFoundError("missing [pi].bridge setting")
+    if not (bridge := Path(raw).expanduser()).is_absolute():
+        raise FileNotFoundError("[pi].bridge must be an absolute path")
+    if not (bridge / BRIDGE_ENTRY).is_file():
+        raise FileNotFoundError(f"invalid [pi].bridge {home_rel(bridge)} (missing {BRIDGE_ENTRY})")
+    if not SHA40.fullmatch(rev := str(pi_cfg.get("bridge_rev") or "").strip()):
+        raise FileNotFoundError("[pi].bridge_rev is required and must be a 40-character commit sha")
+    try:
+        got = head.read_text().strip() if (head := bridge / ".git" / "HEAD").is_file() else None
+    except OSError:
+        raise FileNotFoundError("[pi].bridge HEAD is unreadable") from None
+    if got is None:
+        raise FileNotFoundError("[pi].bridge is not a git checkout")
+    if got != rev:
+        raise FileNotFoundError("[pi].bridge HEAD does not match [pi].bridge_rev")
     cfg = (pi_cfg.get("extensions") or ()) if (r := profile.get("pi_extensions")) is None else r
     items = [s for e in (*cfg, os.environ.get("PI_CC_EXTENSION", "")) if (s := str(e).strip())]
     return tuple(dict.fromkeys((str(bridge), *(str(Path(s).expanduser()) if local_ext(s) else s for s in items))))
@@ -127,7 +130,7 @@ def prepare_home(
     agent_dir, sess_dir, pi_cfg = home / "agents" / role, home / "sessions", PROFILES.get("pi") or {}
     bridge, *rest = resolve_extensions(profile)
     if missing := [home_rel(p) for e in rest if local_ext(e) and not (p := Path(e)).exists()]:
-        raise FileNotFoundError(f"missing pi extension {', '.join(missing)}{install_hint(pi_cfg)}")
+        raise FileNotFoundError(f"missing pi extension {', '.join(missing)}")
     sess_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     exp, servers = pi_cfg.get("exposure", "direct"), {}
     if profile.get("pi_mcp", pi_cfg.get("mcp", True)):
