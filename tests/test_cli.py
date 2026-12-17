@@ -1845,7 +1845,7 @@ async def test_synthetic_restart_preserves_multiple_active_http_box_followers_wh
 ) -> None:
     if not hasattr(select, "kqueue"):
         monkeypatch.setattr(run, "watched", ticking)
-    (tmp_path / "config.toml").write_text('owner = "U1"\n')
+    (tmp_path / "config.toml").write_text('owner = "U1"\n[budget]\njob_caps = 5\n')
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
         probe_sock.bind(("127.0.0.1", 0))
         http_port = probe_sock.getsockname()[1]

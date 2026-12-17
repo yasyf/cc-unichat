@@ -318,15 +318,20 @@ async def capture(
                 transport, _ = await connect(lambda: devtools, stream)
                 closables.remove(stream)
                 closables.append(transport)
+            cancelled = False
             try:
                 drawn = await drive(devtools, url, size, scale, wait, clip)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
             except EOFError:
                 out, err = await comm
                 raise PictureError(tail(out, err) or f"Chrome exited {process.returncode}") from None
-            if process.returncode is None:
-                with contextlib.suppress(EOFError):
-                    await devtools.call("Browser.close")
-                await comm
+            finally:
+                if not cancelled and process.returncode is None:
+                    with contextlib.suppress(EOFError):
+                        await devtools.call("Browser.close")
+                    await comm
             return drawn
     except TimeoutError:
         raise PictureError(f"Chrome took over {CHROME_SECONDS} s to draw {url}") from None
