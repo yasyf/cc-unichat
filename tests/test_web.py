@@ -7214,7 +7214,7 @@ async def test_drive_switch_shows_destination_loading_and_retires_old_stream(tmp
 @pytest.mark.parametrize(
     "case",
     ["own", "conflict", "decision", "pr", "loading-item", "loading-page", "alias-loading", "alias", "alias-card"]
-    + ["queue", "lane", "first-item", "first-alias"],
+    + ["queue", "lane", "first-item", "first-alias", "now-409", "drive", "page-held", "alias-held"],
 )
 async def test_u_and_footer_undo_only_the_decision_the_view_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, size: tuple[int, int]
@@ -7241,6 +7241,11 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
     daemon.submit("page", gone, {"title": "Ship row-missing?", "blocks": [{"kind": "text", "text": "Archived."}]})
     if case in ("alias", "alias-card"):
         daemon.submit("page", open_id, {"title": "Ship open?", "blocks": [{"kind": "text", "text": "Why now."}]})
+    if case == "drive":
+        daemon.submit("owner.said", "web/2", {"text": "Second drive"})
+        other_drive = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", other_drive, {"question": "route", "lane": "lane-two", "channel": None})
+        daemon.submit("task", other_drive, {"brief": "other work", "needs": {"node": "work"}})
     a, target, hold = {
         "own": (ids["open"], f"#/item/{b}", []),
         "conflict": (ids["open"], f"#/item/{b}", []),
@@ -7255,6 +7260,10 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
         "alias-card": (open_id, f"#/item/page-{open_id}", []),
         "queue": (open_id, f"#/queue/{open_id}", []),
         "lane": (open_id, f"#/lane/{quote(MAIN, safe='')}?focus={open_id}", []),
+        "now-409": (open_id, "#/now", []),
+        "page-held": (open_id, f"#/page/page-{open_id}", [open_id, f"page-{open_id}"]),
+        "alias-held": (open_id, f"#/item/page-{open_id}", [open_id, f"page-{open_id}"]),
+        "drive": (open_id, f"#/now?drive={other_drive}" if case == "drive" else "", []),
     }[case]
 
     channel = web.Web(daemon)
@@ -7285,7 +7294,8 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
       window.acts = [];
       window.statuses = [];
       window.held = [];
-      const origFetch = window.fetch, hold = HOLD, rival = RIVAL;
+      const origFetch = window.fetch, hold = HOLD;
+      let rival = RIVAL;
       const headers = () => ({ "X-Ccu-Token": document.querySelector("meta[name=ccu-token]").content });
       window.fetch = async (...args) => {
         const url = String(args[0]);
@@ -7293,16 +7303,19 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
         if (url !== "/act") return origFetch(...args);
         const body = JSON.parse(args[1].body);
         acts.push(body.action);
-        if (rival && body.action === `undo:${rival}`)
-          for (const other of [body, { action: `answer:${rival}`, value: "No" }])
+        if (rival && [`undo:${rival}`, `key:${rival}`].includes(body.action)) {
+          const undo = { action: `undo:${rival}`, value: "", answer_seq: body.answer_seq };
+          for (const other of [undo, { action: `answer:${rival}`, value: "No" }])
             await origFetch("/act", { method: "POST", headers: headers(), body: JSON.stringify(other) });
+          rival = null;
+        }
         const res = await origFetch(...args);
         statuses.push(res.status);
         return res;
       };
     })()"""
     setup = setup.replace("HOLD", json.dumps([f"/api/item/{id}" for id in hold]))
-    setup = setup.replace("RIVAL", json.dumps(b if case == "conflict" else None))
+    setup = setup.replace("RIVAL", json.dumps(b if case in ("conflict", "now-409") else None))
     seen = """(async () => {
       await settled();
       return {
@@ -7355,8 +7368,13 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
             x, y = await devtools.evaluate(point.replace("SEL", json.dumps("#receipt [data-undo]")), session)
             hit = f"document.elementFromPoint({x}, {y})?.closest('[data-undo]')?.dataset.undo ?? null"
             before = await look() | {"hit": await devtools.evaluate(hit, session)}
+            await devtools.evaluate('find("#receipt [data-undo]").focus()', session)
             await devtools.evaluate(f'holdStream = true; location.hash = "{target}"', session)
             await devtools.evaluate("(async () => { while (!queued.length) await raf2(); })()", session)
+            for key in (("Enter", "Enter", "\r", 13), (" ", "Space", " ", 32), ("u", "KeyU", "u", 85)):
+                for kind in ("keyDown", "keyUp"):
+                    at = dict(zip(("key", "code", "text", "windowsVirtualKeyCode"), key, strict=True))
+                    await devtools.call("Input.dispatchKeyEvent", at | {"type": kind}, session)
             held = await look() | {"hit": await devtools.evaluate(hit, session)}
             if size[0] < 600:
                 await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": True}, session)
@@ -7371,6 +7389,10 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
             await devtools.evaluate("(async () => { while (frames <= mark) await raf2(); })()", session)
             steps = {"before": before, "held": held, "tap": tapped, "view": await look()}
         else:
+            if case.endswith("-held"):
+                await devtools.evaluate("window.mark = frames", session)
+                daemon.submit("decision.answered", a, {"answer": "No"})
+                await devtools.evaluate("(async () => { while (frames <= mark) await raf2(); })()", session)
             await devtools.evaluate(f'location.hash = "{target}"', session)
         ready = {
             "pr": "(async () => { while (frames <= answeredAt) await raf2(); })()",
@@ -7379,6 +7401,10 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
             "alias-loading": "(async () => { while (!held.length) await raf2(); })()",
             "first-item": "null",
             "first-alias": "null",
+            "now-409": 'until("#receipt [data-undo]")',
+            "page-held": "(async () => { while (!held.length) await raf2(); })()",
+            "alias-held": "(async () => { while (!held.length) await raf2(); })()",
+            "drive": '(async () => { while (!find(".drive-current")?.textContent.includes("Second")) await raf2() })()',
         }.get(case, f'until("[data-key=card-{b if case in ("own", "conflict") else a}]")')
         await devtools.evaluate(ready, session)
         steps = steps or {"view": await look()}
@@ -7394,6 +7420,14 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
                 key = {"type": kind, "key": "u", "code": "KeyU", "text": "u", "windowsVirtualKeyCode": 85}
                 await devtools.call("Input.dispatchKeyEvent", key, session)
             steps["u"] = await look()
+        if case == "now-409":
+            await devtools.evaluate("window.mark = frames", session)
+            daemon.submit("decide", "ask-1", {"doc": {**QUESTION, "title": "Ship later?"}})
+            await devtools.evaluate("(async () => { while (frames <= mark) await raf2(); await raf2(); })()", session)
+            for kind in ("keyDown", "keyUp"):
+                key = {"type": kind, "key": "u", "code": "KeyU", "text": "u", "windowsVirtualKeyCode": 85}
+                await devtools.call("Input.dispatchKeyEvent", key, session)
+            steps["u2"] = await look()
         await click(
             await devtools.evaluate('find("#receipt [data-undo]") ? "#receipt [data-undo]" : "#receipt"', session)
         )
@@ -7414,24 +7448,24 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
 
     got = json.loads(probe)
     saved, open_, yes = "Ship B? · Yes", [True, None], [False, "Yes"]
-    other = {"footer": saved, "undo": [], "inline": [], "A": open_, "B": yes}
+    other = {"footer": "", "undo": [], "inline": [], "A": open_, "B": yes}
     first = [f"answer:{b}"]
     expected = {
         "own": {
-            "view": {**other, "undo": [b]},
+            "view": {**other, "footer": saved, "undo": [b]},
             "footer": {**other, "footer": "", "B": open_},
             "acts": [[*first, f"undo:{b}"], [200, 200]],
         },
         "conflict": {
-            "view": {**other, "undo": [b]},
+            "view": {**other, "footer": saved, "undo": [b]},
             "footer": {**other, "footer": web.UNDONE, "B": [False, "No"]},
             "acts": [[*first, f"undo:{b}"], [200, 409]],
         },
         "decision": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
         "pr": {
             "view": {**other, "inline": [APPROVAL], "A": [False, "Merge"]},
-            "u": {**other, "footer": ""},
-            "footer": {**other, "footer": ""},
+            "u": other,
+            "footer": other,
             "acts": [[f"review:{PR}", f"answer:{APPROVAL}", *first, f"key:{APPROVAL}"], [200, 200, 200, 200]],
         },
         "loading-item": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
@@ -7439,23 +7473,23 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
         "alias-loading": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
         "alias": {
             "view": {**other, "A": yes},
-            "u": {**other, "footer": ""},
-            "footer": {**other, "footer": ""},
+            "u": other,
+            "footer": other,
             "acts": [[f"answer:{a}", *first, f"key:{a}"], [200, 200, 200]],
         },
         "alias-card": {
             "view": {**other, "A": yes},
-            "card": {**other, "footer": ""},
-            "u": {**other, "footer": ""},
-            "footer": {**other, "footer": ""},
+            "card": other,
+            "u": other,
+            "footer": other,
             "acts": [[f"answer:{a}", *first, f"undo:{a}"], [200, 200, 200]],
         },
         "queue": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
         **{
             name: {
-                "before": {**other, "undo": [b], "hit": b},
-                "held": {**other, "footer": "", "hit": None},
-                "tap": {**other, "footer": "", "queued": True},
+                "before": {**other, "footer": saved, "undo": [b], "hit": b},
+                "held": {**other, "hit": None},
+                "tap": {**other, "queued": True},
                 "view": other,
                 "u": other,
                 "footer": other,
@@ -7464,6 +7498,23 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
             for name in ("first-item", "first-alias")
         },
         "lane": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
+        "now-409": {
+            "view": {**other, "footer": saved, "undo": [b]},
+            "u": (lost := {**other, "footer": web.UNDONE, "B": [False, "No"]}),
+            "u2": lost,
+            "footer": lost,
+            "acts": [[*first, f"key:{b}"], [200, 409]],
+        },
+        "drive": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
+        **{
+            name: {
+                "view": (slack := {**other, "A": [False, "No"]}),
+                "u": slack,
+                "footer": slack,
+                "acts": [first, [200]],
+            }
+            for name in ("page-held", "alias-held")
+        },
     }
     assert got == expected[case]
 
@@ -7947,7 +7998,7 @@ def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
     script = "\n".join(
         [
             "let view = { drive: 'd1', decisions: {}, changes: { 'o/r#1': { head: 'h1' } }, pages: {} };",
-            "let lastAnswer = { id: 'dec-gone', label: 'Yes' }, goKey = 0;",
+            "let lastAnswer = { id: 'dec-gone', label: 'Yes', drive: 'd1' }, goKey = 0;",
             "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
             "const receipts = new Map([['dec-gone', { label: 'Yes', saved: true }]]);",
             "const patched = {}, acts = [];",
@@ -9908,11 +9959,14 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             "    undo_until: future, picked: ['Merge'], options: ['Hold', 'Merge'], change: 'o/r#1' },",
             "} };",
             "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
-            "let lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 }, focusId = 'dec-1';",
+            "let lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10, drive: 'ask-1' }, focusId = 'dec-1';",
             "let focusIndex = 0, goKey = 0, undoneCalls = 0;",
             "const receipts = new Map(), drafts = new Map(), docs = new Map(), patched = {}, posts = [];",
             "const citeState = { id: null }, Element = Object, CSS = { escape: (s) => String(s) };",
-            "const document = { activeElement: null, querySelectorAll: () => [] };",
+            "const shown = () => [...`${choices(focusedItem)}${patched['#receipt'] ?? ''}`.matchAll(",
+            '  /data-undo="([^"]*)"(?: data-answer-seq="(\\d+)")?( disabled)?/g)]',
+            "  .map(([, undo, answerSeq, off]) => ({ dataset: { undo, answerSeq }, disabled: Boolean(off) }));",
+            "const document = { activeElement: null, querySelectorAll: (s) => (s === '[data-undo]' ? shown() : []) };",
             "const patch = (s, h) => { patched[s] = h; };",
             "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: 'tok' } : null);",
             "const inline = (t) => esc(t), token = (s) => String(s), queueSlots = () => [];",
@@ -10044,7 +10098,7 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             "    answered_at: now - 5, undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] };",
             "  serverDecisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 14,",
             "    answered_at: now - 1, undo_until: future + 10, picked: ['Yes'], options: ['Yes', 'No'] };",
-            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 };",
+            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10, drive: 'ask-1' };",
             "  queue.push(resp(409, { error: 'Answer changed', answer: 'Yes', answer_seq: 14 }));",
             "  const sameLabelOk = await act('undo:dec-1', '',",
             "    { receiptId: 'dec-1', label: 'Undo', undo: true, answerSeq: 10 });",
@@ -10053,7 +10107,7 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             "    ok: sameLabelOk, choices: choices(focusedItem), dec: view.decisions['dec-1'],",
             "  };",
             "  receipts.clear();",
-            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 };",
+            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10, drive: 'ask-1' };",
             "  renderReceipt();",
             "  const supersededFooter = { footer: patched['#receipt'], lastAnswer };",
             "  serverDecisions['dec-1'] = { id: 'dec-1', open: true, answer: null, answer_seq: null,",
@@ -10084,7 +10138,7 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             "  receipts.clear();",
             "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10,",
             "    answered_at: now - 5, undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] };",
-            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 };",
+            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10, drive: 'ask-1' };",
             "  let rejectDrop;",
             "  const dropReady = new Promise((r) => {",
             "    queue.push(() => new Promise((_res, rej) => {",
@@ -10106,7 +10160,7 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             "  receipts.clear();",
             "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10,",
             "    answered_at: now - 5, undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] };",
-            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 };",
+            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10, drive: 'ask-1' };",
             "  queue.push(() => Promise.reject(new TypeError('Failed to fetch')));",
             "  const droppedAfterOk = await act('undo:dec-1', '',",
             "    { receiptId: 'dec-1', label: 'Undo', undo: true, answerSeq: 10 });",
