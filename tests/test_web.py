@@ -18591,7 +18591,10 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
         await _cdp_poll(
             devtools,
             session,
-            f"Boolean(document.querySelector({json.dumps(pick_sel)}))",
+            (
+                f"Boolean(document.querySelector({json.dumps(f'{pick_sel}:not([disabled])')}))"
+                " && !document.querySelector('.ds-receipt.pending')"
+            ),
             "feedback-exposed-click-undo",
         )
         posts_after_feedback_exposed_click = len(act_posts)
