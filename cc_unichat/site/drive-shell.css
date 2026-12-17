@@ -802,6 +802,38 @@ html[data-shell="drive"] .app-shell {
   text-underline-offset: 2px;
 }
 
+.ds-cite-panel {
+  padding: 10px 12px;
+  border: 1px solid #d5ddd6;
+  border-radius: 10px;
+  background: #f9fbf8;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ds-cite-panel[hidden] {
+  display: none;
+}
+
+.ds-cite-body {
+  max-height: min(30vh, 220px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.ds-cite-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.preview-original-body > .ds-cite-panel {
+  margin-bottom: 10px;
+}
+
 .ds-table-wrap {
   overflow-x: auto;
   border: 1px solid var(--line);
