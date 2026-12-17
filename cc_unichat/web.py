@@ -117,7 +117,7 @@ def change_row(state: State, c: Change, names: Mapping[str, str]) -> dict[str, A
     ask, app = state.subjects.get(c.ask), c.approval if c.approval and state[c.approval].open else None
     row = {f: getattr(c, f) for f in fs} | {"files": list(c.files), "lead": dict(c.lead), "checks": dict(c.checks)}
     row |= {"reviewed": list(c.reviewed), "stored": list(c.stored), "ask": c.ask, "sections": prcard.row(c.prs[0])}
-    row |= {"tap": c.tap["answer"] if c.tap else None, "approval": app}
+    row |= {"tap": c.tap["answer"] if c.tap else None, "approval": app, "approval_id": c.approval}
     return row | {"project": project_name(state, ask, names) if isinstance(ask, Ask) else None}
 
 
