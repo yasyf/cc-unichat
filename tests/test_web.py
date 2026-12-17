@@ -7216,7 +7216,7 @@ async def test_drive_switch_shows_destination_loading_and_retires_old_stream(tmp
 @pytest.mark.parametrize(
     "case",
     ["own", "conflict", "decision", "pr", "loading-item", "loading-page", "alias-loading", "alias", "alias-card"]
-    + ["queue", "lane", "first-item", "first-alias", "now-409", "drive", "page-held", "alias-held"],
+    + ["queue", "lane", "first-item", "first-alias", "now-409", "fold-409", "drive", "page-held", "alias-held"],
 )
 async def test_u_and_footer_undo_only_the_decision_the_view_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, size: tuple[int, int]
@@ -7248,6 +7248,13 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
         other_drive = f"ask-{daemon.state.seq}"
         daemon.submit("judge.answered", other_drive, {"question": "route", "lane": "lane-two", "channel": None})
         daemon.submit("task", other_drive, {"brief": "other work", "needs": {"node": "work"}})
+    if case == "now-409" and size[0] < 600:
+        for n in range(24):
+            daemon.submit("task", "ask-1", {"brief": f"step {n}", "needs": {"node": "work"}})
+    if case == "fold-409":
+        folded = {"kind": "cards", "items": [b], "fold": True, "title": "Answered"}
+        daemon.submit("page", "ask-1", {"title": "Rollout notes", "blocks": [folded]})
+        general = f"page-{daemon.state.seq}"
     a, target, hold = {
         "own": (ids["open"], f"#/item/{b}", []),
         "conflict": (ids["open"], f"#/item/{b}", []),
@@ -7263,6 +7270,7 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
         "queue": (open_id, f"#/queue/{open_id}", []),
         "lane": (open_id, f"#/lane/{quote(MAIN, safe='')}?focus={open_id}", []),
         "now-409": (open_id, "#/now", []),
+        "fold-409": (open_id, f"#/page/{general}" if case == "fold-409" else "", []),
         "page-held": (open_id, f"#/page/page-{open_id}", [open_id, f"page-{open_id}"]),
         "alias-held": (open_id, f"#/item/page-{open_id}", [open_id, f"page-{open_id}"]),
         "drive": (open_id, f"#/now?drive={other_drive}" if case == "drive" else "", []),
@@ -7317,7 +7325,7 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
       };
     })()"""
     setup = setup.replace("HOLD", json.dumps([f"/api/item/{id}" for id in hold]))
-    setup = setup.replace("RIVAL", json.dumps(b if case in ("conflict", "now-409") else None))
+    setup = setup.replace("RIVAL", json.dumps(b if case in ("conflict", "now-409", "fold-409") else None))
     seen = """(async () => {
       await settled();
       return {
@@ -7326,6 +7334,7 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
         inline: [...document.querySelectorAll(".pr-card-undo [data-undo]")].map((el) => el.dataset.undo),
       };
     })()"""
+    card, footer = f"[data-key=card-{b}]", "#receipt [data-undo]"
     point = """(async () => {
       const el = await until(SEL);
       el.scrollIntoView({ block: "center" });
@@ -7347,6 +7356,15 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
         async def look() -> dict[str, object]:
             got = await devtools.evaluate(seen, session)
             return got | {k: [daemon.state[v].open, daemon.state[v].answer] for k, v in (("A", a), ("B", b))}
+
+        async def press_u(scroll: str = "") -> dict[str, object]:
+            if scroll:
+                await devtools.evaluate(f"find({json.dumps(scroll)})?.scrollIntoView({{ block: 'center' }})", session)
+                await devtools.evaluate("raf2()", session)
+            for kind in ("keyDown", "keyUp"):
+                key = {"type": kind, "key": "u", "code": "KeyU", "text": "u", "windowsVirtualKeyCode": 85}
+                await devtools.call("Input.dispatchKeyEvent", key, session)
+            return await look()
 
         await devtools.call("Page.enable", session=session)
         await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
@@ -7404,6 +7422,7 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
             "first-item": "null",
             "first-alias": "null",
             "now-409": 'until("#receipt [data-undo]")',
+            "fold-409": f'(async () => {{ await until("{card} .answered [data-undo]"); await until("{footer}"); }})()',
             "page-held": "(async () => { while (!held.length) await raf2(); })()",
             "alias-held": "(async () => { while (!held.length) await raf2(); })()",
             "drive": '(async () => { while (!find(".drive-current")?.textContent.includes("Second")) await raf2() })()',
@@ -7417,19 +7436,38 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
                 "(async () => { await settled(); while (frames <= mark) await raf2(); })()", session
             )
             steps["card"] = await look()
-        if case not in ("own", "conflict"):
-            for kind in ("keyDown", "keyUp"):
-                key = {"type": kind, "key": "u", "code": "KeyU", "text": "u", "windowsVirtualKeyCode": 85}
-                await devtools.call("Input.dispatchKeyEvent", key, session)
-            steps["u"] = await look()
         if case == "now-409":
+            top = f'find("{footer}").getBoundingClientRect().top'
+            below = f"(async () => {{ scrollTo(0, 0); await raf2(); return scrollY === 0 && {top} >= innerHeight; }})()"
+            steps["view"]["below"] = await devtools.evaluate(below, session)
+        if case == "fold-409":
+            hidden = f'(el => [el.dataset.answerSeq, el.disabled, el.checkVisibility()])(find("{card} [data-undo]"))'
+            seq, *_ = await devtools.evaluate(hidden, session)
+            steps["u"] = await press_u(footer)
+            winner = f'[undefined, "{seq}"].includes(find("{card} [data-undo]")?.dataset.answerSeq)'
+            await devtools.evaluate(f"(async () => {{ while ({winner}) await raf2(); }})()", session)
+            steps["hidden"] = (await devtools.evaluate(hidden, session))[1:]
+            steps["u2"] = await press_u()
+            x, y = await devtools.evaluate(point.replace("SEL", json.dumps("details.cc-fold > summary")), session)
+            if size[0] < 600:
+                await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": True}, session)
+                for kind, points in (("touchStart", [{"x": x, "y": y}]), ("touchEnd", [])):
+                    await devtools.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}, session)
+            else:
+                for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                    at = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+                    await devtools.call("Input.dispatchMouseEvent", at, session)
+            opened = '(async () => { while (!find("details.cc-fold")?.open) await raf2(); })()'
+            await devtools.evaluate(opened, session)
+            steps["opened"] = await press_u(f"{card} [data-undo]")
+        elif case not in ("own", "conflict"):
+            steps["u"] = await press_u()
+        if case == "now-409":
+            steps["shown"] = await press_u(footer)
             await devtools.evaluate("window.mark = frames", session)
             daemon.submit("decide", "ask-1", {"doc": {**QUESTION, "title": "Ship later?"}})
             await devtools.evaluate("(async () => { while (frames <= mark) await raf2(); await raf2(); })()", session)
-            for kind in ("keyDown", "keyUp"):
-                key = {"type": kind, "key": "u", "code": "KeyU", "text": "u", "windowsVirtualKeyCode": 85}
-                await devtools.call("Input.dispatchKeyEvent", key, session)
-            steps["u2"] = await look()
+            steps["u2"] = await press_u()
         await click(
             await devtools.evaluate('find("#receipt [data-undo]") ? "#receipt [data-undo]" : "#receipt"', session)
         )
@@ -7452,14 +7490,17 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
     saved, open_, yes = "Ship B? · Yes", [True, None], [False, "Yes"]
     other = {"footer": "", "undo": [], "inline": [], "A": open_, "B": yes}
     first = [f"answer:{b}"]
+    shown, lost = {**other, "footer": saved, "undo": [b]}, {**other, "footer": web.UNDONE, "B": [False, "No"]}
+    below = got["view"].pop("below", True)
+    assert below or size[0] > 600
     expected = {
         "own": {
-            "view": {**other, "footer": saved, "undo": [b]},
+            "view": shown,
             "footer": {**other, "footer": "", "B": open_},
             "acts": [[*first, f"undo:{b}"], [200, 200]],
         },
         "conflict": {
-            "view": {**other, "footer": saved, "undo": [b]},
+            "view": shown,
             "footer": {**other, "footer": web.UNDONE, "B": [False, "No"]},
             "acts": [[*first, f"undo:{b}"], [200, 409]],
         },
@@ -7501,11 +7542,21 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
         },
         "lane": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
         "now-409": {
-            "view": {**other, "footer": saved, "undo": [b]},
-            "u": (lost := {**other, "footer": web.UNDONE, "B": [False, "No"]}),
+            "view": shown,
+            "u": shown if below else lost,
+            "shown": lost,
             "u2": lost,
             "footer": lost,
             "acts": [[*first, f"key:{b}"], [200, 409]],
+        },
+        "fold-409": {
+            "view": shown,
+            "u": lost,
+            "hidden": [False, False],
+            "u2": lost,
+            "opened": {**other, "B": open_},
+            "footer": {**other, "B": open_},
+            "acts": [[*first, f"key:{b}", f"key:{b}"], [200, 409, 200]],
         },
         "drive": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
         **{
@@ -10819,7 +10870,9 @@ async def test_joined_drive_shell_applet_preview_and_active_only_reconnect_cost(
             raw_path = (parts[1] if len(parts) > 1 else "/").split("?", 1)[0].lstrip("/")
             file = (repo / raw_path).resolve()
             if file.is_relative_to(repo) and file.is_file():
-                writer.write(picture.response(200, file.read_bytes(), types.get(file.suffix, "application/octet-stream")))
+                writer.write(
+                    picture.response(200, file.read_bytes(), types.get(file.suffix, "application/octet-stream"))
+                )
             else:
                 writer.write(picture.response(404, b""))
             await writer.drain()
@@ -11521,7 +11574,12 @@ async def test_drive_shell_cross_drive_evidence_opens_owning_drive(
     daemon.submit(
         "decide",
         d_a,
-        {"doc": {"title": "Keep weekly archive?", "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}]}},
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}],
+            }
+        },
     )
     dec_a = f"dec-{daemon.state.seq}"
     daemon.submit(
@@ -11544,7 +11602,11 @@ async def test_drive_shell_cross_drive_evidence_opens_owning_drive(
     probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
 
     def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
-        return (200, picture.response(200, probe_html, "text/html")) if path == "/probe.html" else orig_served(path, token, accept)
+        return (
+            (200, picture.response(200, probe_html, "text/html"))
+            if path == "/probe.html"
+            else orig_served(path, token, accept)
+        )
 
     monkeypatch.setattr(web, "served", wrapped_served)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
@@ -11860,7 +11922,10 @@ async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_a
     assert got["draftDeferred"]["shell"] == "drive"
     assert got["draftDeferred"]["draft"] == "Verify snapshot layout"
     assert "draft" in got["draftDeferred"]["notice"].lower()
-    assert f"#/item/{task_b}" in got["draftDeferred"]["newTabHref"] and "shell=drive" not in got["draftDeferred"]["newTabHref"]
+    assert (
+        f"#/item/{task_b}" in got["draftDeferred"]["newTabHref"]
+        and "shell=drive" not in got["draftDeferred"]["newTabHref"]
+    )
     assert got["afterDraftClear"] == {"search": "", "hashDrive": d_b, "selectedDrive": d_b}
     assert got["fallbackDraftDeferred"] == {"shell": "drive", "draft": "Keep inline draft", "hasNotice": True}
     assert got["heldDeferred"]["shell"] == "drive"
@@ -11954,7 +12019,11 @@ async def test_drive_shell_hands_off_generated_and_direct_collection_links_to_cl
     probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
 
     def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
-        return (200, picture.response(200, probe_html, "text/html")) if path == "/probe.html" else orig_served(path, token, accept)
+        return (
+            (200, picture.response(200, probe_html, "text/html"))
+            if path == "/probe.html"
+            else orig_served(path, token, accept)
+        )
 
     monkeypatch.setattr(web, "served", wrapped_served)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
@@ -12054,7 +12123,9 @@ async def test_drive_shell_hands_off_generated_and_direct_collection_links_to_cl
     }})()"""
 
     try:
-        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "collection-links", size=(1280, 720), wait=wait_js)
+        dom, _ = await picture.capture(
+            f"{base}probe.html", tmp_path / "collection-links", size=(1280, 720), wait=wait_js
+        )
     finally:
         server.close()
         if channel.timer:
@@ -12242,7 +12313,11 @@ async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
     probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
 
     def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
-        return (200, picture.response(200, probe_html, "text/html")) if path == "/probe.html" else orig_served(path, token, accept)
+        return (
+            (200, picture.response(200, probe_html, "text/html"))
+            if path == "/probe.html"
+            else orig_served(path, token, accept)
+        )
 
     monkeypatch.setattr(web, "served", wrapped_served)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
@@ -12972,7 +13047,9 @@ async def test_drive_shell_uncertain_answer_rechecks_without_duplicating_write(
             act_attempts += 1
             if drop_next_act:
                 drop_next_act = False
-                headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:] if line)}
+                headers = {
+                    k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:] if line)
+                }
                 await reader.readexactly(int(headers.get("content-length", "0")))
                 writer.close()
                 for s in list(streams):
@@ -13835,7 +13912,10 @@ async def test_drive_shell_undo_binds_answer_seq_and_reconciles_409_winner_or_op
     assert got["afterSameLabel"]["undoLabel"] == "Undo “Allow overlap”"
     assert got["afterSameLabel"]["undoSeq"] == str(seq3)
     assert got["afterSameLabel"]["cachedSeq"] == seq3 and got["afterSameLabel"]["cachedHasMeta"] is True
-    assert "Allow overlap" in got["afterSameLabel"]["receipt"] and "Undo was not applied" in got["afterSameLabel"]["receipt"]
+    assert (
+        "Allow overlap" in got["afterSameLabel"]["receipt"]
+        and "Undo was not applied" in got["afterSameLabel"]["receipt"]
+    )
     assert "Undone" not in got["afterSameLabel"]["receipt"]
     assert got["afterOpen"]["hasPick"] is True and got["afterOpen"]["recorded"] == []
     assert got["afterOpen"]["undoLabel"] is None and got["afterOpen"]["undoSeq"] is None
@@ -14137,7 +14217,7 @@ async def test_drive_shell_bfcache_back_from_classic_handoff_reconnects_live_str
         )
         await devtools.evaluate(f"document.querySelector('[data-undo=\"{dec_a}\"]').click(); true", session)
         result["undo"] = await poll(
-            f"document.querySelector('[data-answer=\"{dec_a}\"][data-value=\"Keep\"]:not([disabled])')"
+            f'document.querySelector(\'[data-answer="{dec_a}"][data-value="Keep"]:not([disabled])\')'
             f" && (document.querySelector('[data-key=\"receipt-{dec_a}\"]')?.textContent ?? '').includes('Undone')"
             f" ? document.querySelector('[data-key=\"receipt-{dec_a}\"]')?.textContent?.trim() : ''",
             "undo-arrived",
@@ -14412,7 +14492,9 @@ async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_h
     }})()"""
 
     try:
-        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "preview-matrix-fixes", size=(1280, 720), wait=wait_js)
+        dom, _ = await picture.capture(
+            f"{base}probe.html", tmp_path / "preview-matrix-fixes", size=(1280, 720), wait=wait_js
+        )
     finally:
         release_get.set()
         for s in list(streams):
@@ -14757,7 +14839,10 @@ async def test_drive_shell_wrong_drive_queue_link_never_shows_another_decisions_
 
     try:
         dom, _ = await picture.capture(
-            f"{base}?shell=drive&clearCache=1#/queue/{dec_b}?drive={d_a}", tmp_path / "wrong-drive", size=(1280, 720), wait=wait_js
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_b}?drive={d_a}",
+            tmp_path / "wrong-drive",
+            size=(1280, 720),
+            wait=wait_js,
         )
     finally:
         server.close()
@@ -14893,7 +14978,10 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             "const citeState = { id: null }, Element = Object, CSS = { escape: (s) => String(s) };",
             "const shown = () => [...`${choices(focusedItem)}${patched['#receipt'] ?? ''}`.matchAll(",
             '  /data-undo="([^"]*)"(?: data-answer-seq="(\\d+)")?( disabled)?/g)]',
-            "  .map(([, undo, answerSeq, off]) => ({ dataset: { undo, answerSeq }, disabled: Boolean(off) }));",
+            "  .map(([, undo, answerSeq, off]) => ({ dataset: { undo, answerSeq }, disabled: Boolean(off),",
+            "    checkVisibility: () => true, getBoundingClientRect: () => ({ top: 0, bottom: 20, left: 0, right: 9 }),",
+            "  }));",
+            "const innerWidth = 1280, innerHeight = 720;",
             "const document = { activeElement: null, querySelectorAll: (s) => (s === '[data-undo]' ? shown() : []) };",
             "const patch = (s, h) => { patched[s] = h; };",
             "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: 'tok' } : null);",
@@ -15133,7 +15221,7 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
             (val, "chosen" in cls.split(), " disabled" in attrs) for cls, val, attrs in re.findall(pattern, html_text)
         ]
 
-    assert 'data-undo="dec-1" data-answer-seq="10"' in got["initialChoices"]
+    assert 'data-undo="dec-1" data-answer-seq="10">Undo <kbd>u</kbd>' in got["initialChoices"]
     assert got["heldBody"] == {"action": "undo:dec-1", "value": "", "answer_seq": 10}
     assert [
         (p["action"], p.get("value"), p.get("answer_seq")) for p in got["posts"] if p["action"] != "answer:dec-1"
@@ -15212,5 +15300,6 @@ def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_ope
         assert host["doc"]["options"] == ["Hold", "Merge"]
         assert 'class="item-receipt action-error"' in host["html"] and "Answer changed" in host["html"]
         assert 'data-undo="dec-2" data-answer-seq="22"' in host["html"]
+    assert ["<kbd>u</kbd>" in host["html"] for host in got["prHostsWinner"].values()] == [False, True, False]
 
     assert "answered" not in got["prOpen"]
