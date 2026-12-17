@@ -489,6 +489,7 @@ function activeDecisionContext() {
       return { item: { id: dec.id, kind: dec.change ? 'change' : 'decision', title: dec.title, options: dec.options, change: dec.change }, index: -1, total: list.length, fromQueue: false, expandPage: true };
     }
     if (fetchedItems.get(did) === false) return { missingItem: route.id };
+    if (fetchedItems.get(did) === 'error') return { failedItem: route.id, failedFetchId: did };
     return { loadingItem: did };
   }
   if (route.page === 'item' && route.id) {
@@ -514,6 +515,7 @@ function activeDecisionContext() {
     const cite = citationOf(route.id);
     if (cite) return { citation: cite };
     if (fetchedItems.get(route.id) === false) return { missingItem: route.id };
+    if (fetchedItems.get(route.id) === 'error') return { failedItem: route.id, failedFetchId: route.id };
     return { loadingItem: route.id };
   }
   const closedItem = (dec) => {
@@ -756,7 +758,10 @@ async function resolveUnknownItem(id) {
     if (cite) { resolvedCitations.set(id, { cite, drive: d.id }); return { kind: 'citation', cite, drive: d.id }; }
   }
 
+  const seqAtStart = switchSeq;
+  let probeFailed = false;
   const aboutView = await probeStreamSnapshot({ about: id });
+  if (switchSeq !== seqAtStart) return null;
   if (aboutView) {
     const alias = laneAliasBaseFromView(aboutView, id);
     if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
@@ -764,6 +769,8 @@ async function resolveUnknownItem(id) {
       resolvedCitations.set(id, { cite: aboutView.citations[id], drive: aboutView.drive });
       return { kind: 'citation', cite: aboutView.citations[id], drive: aboutView.drive };
     }
+  } else {
+    probeFailed = true;
   }
 
   const seen = new Set([view?.drive, aboutView?.drive].filter((d) => d != null));
@@ -771,7 +778,8 @@ async function resolveUnknownItem(id) {
     if (seen.has(d.id)) continue;
     seen.add(d.id);
     const snap = await probeStreamSnapshot({ drive: d.id });
-    if (!snap) continue;
+    if (switchSeq !== seqAtStart) return null;
+    if (!snap) { probeFailed = true; continue; }
     const alias = laneAliasBaseFromView(snap, id);
     if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
     if (snap.citations?.[id]) {
@@ -779,7 +787,7 @@ async function resolveUnknownItem(id) {
       return { kind: 'citation', cite: snap.citations[id], drive: d.id };
     }
   }
-  return null;
+  return probeFailed ? { kind: 'error' } : null;
 }
 
 function classicViewUrl(hashHref) {
@@ -1645,7 +1653,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     if (stalePages.has(pageId)) {
       stalePages.delete(pageId);
       fetchItem(pageId, true);
-    } else if (!decPage.rows && fetchedItems.get(pageId) !== false && fetchedItems.get(pageId) !== null) {
+    } else if (!decPage.rows && fetchedItems.get(pageId) !== false && fetchedItems.get(pageId) !== null && fetchedItems.get(pageId) !== 'error') {
       fetchItem(pageId);
     }
   }
@@ -1846,6 +1854,12 @@ function renderMissingItemMain(id) {
   return `<section class="ds-empty-card" data-missing-item="${esc(id)}"><h1 class="ds-empty-title">This item is not in this drive</h1><p class="ds-empty-note">Could not find ${esc(id)} in the live view.</p><div class="ds-empty-actions"><a class="ds-secondary-btn" data-key="${esc(controlKey('missing-back', id, backHref))}" href="${esc(backHref)}">← Back to drive</a></div></section>`;
 }
 
+function renderFailedItemMain(id, fetchId = id) {
+  const backDrive = view?.drive ?? '';
+  const backHref = withDrive('#/queue', backDrive);
+  return `<section class="ds-empty-card" data-failed-item="${esc(id)}" role="status"><h1 class="ds-empty-title">Could not load this item</h1><p class="ds-empty-note">Could not load ${esc(id)} right now. Check your connection and try again.</p><div class="ds-empty-actions"><button type="button" class="ds-secondary-btn" data-key="${esc(controlKey('retry-item', fetchId))}" data-retry-item="${esc(fetchId)}">Retry</button><a class="ds-secondary-btn" data-key="${esc(controlKey('failed-back', id, backHref))}" href="${esc(backHref)}">← Back to drive</a></div></section>`;
+}
+
 function decorateCitations(el) {
   const root = el?.shadowRoot;
   if (!root) return;
@@ -2012,7 +2026,7 @@ function render() {
   const activeNavLink = document.activeElement?.closest?.('#ds-nav .ds-nav-list a.ds-nav-item') ?? null;
   const activeNavId = activeNavLink?.closest('li[data-key^="nav-"]')?.dataset.key?.slice(4) ?? null;
   renderNav(ctx);
-  if (pendingPreviewRestore && (ctx?.citation || ctx?.missingItem || ctx?.loadingItem)) {
+  if (pendingPreviewRestore && (ctx?.citation || ctx?.missingItem || ctx?.failedItem || ctx?.loadingItem)) {
     retireMismatchedPreviewRestore(pendingPreviewRestore, ctx);
   }
   if (pendingReturn) {
@@ -2035,11 +2049,19 @@ function render() {
     scheduleUndoExpiry();
     return;
   }
+  if (ctx?.failedItem) {
+    appletPreview.patchDom(main, renderFailedItemMain(ctx.failedItem, ctx.failedFetchId));
+    syncBoundUndo(null, main);
+    markPaint('namedFeedbackMs');
+    markPaint('usableRowsMs');
+    scheduleUndoExpiry();
+    return;
+  }
   if (ctx?.loadingItem) {
-    if (fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null) {
+    appletPreview.patchDom(main, '<section class="ds-loading-card" role="status"><h1 class="ds-loading-title">Opening decision…</h1><div class="ds-skeleton-group" aria-hidden="true"><div class="ds-skeleton" style="width:70%"></div><div class="ds-skeleton" style="width:90%"></div></div></section>');
+    if (fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null && fetchedItems.get(ctx.loadingItem) !== 'error') {
       fetchItem(ctx.loadingItem);
     }
-    appletPreview.patchDom(main, '<section class="ds-loading-card" role="status"><h1 class="ds-loading-title">Opening decision…</h1><div class="ds-skeleton-group" aria-hidden="true"><div class="ds-skeleton" style="width:70%"></div><div class="ds-skeleton" style="width:90%"></div></div></section>');
     return;
   }
   const activeFilter = document.activeElement?.matches?.('.ds-option-filter') ? document.activeElement.dataset.optFilter : null;
@@ -2184,12 +2206,14 @@ async function fetchItem(id, force = false) {
   const actSeqAtStart = recAtStart?.actSeq ?? 0;
   const myFetch = ++itemFetchGen;
   itemFetchSeq.set(id, myFetch);
-  if (!fetchedItems.get(id)) fetchedItems.set(id, null);
+  const existing = fetchedItems.get(id);
+  if (!existing || typeof existing !== 'object') fetchedItems.set(id, null);
   try {
     let row = null;
     const res = await fetch(`/api/item/${encodeURIComponent(id)}`, {
       headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
     });
+    const httpError = !res.ok && res.status && res.status !== 404;
     if (res.ok) row = await res.json();
     if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
     const rowSeq = row?.kind === 'decision' ? answerSeqOf(row.answer_seq) : null;
@@ -2214,7 +2238,10 @@ async function fetchItem(id, force = false) {
     if (!row) {
       const resolved = await resolveUnknownItem(id);
       if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
-      if (resolved) {
+      if (resolved?.kind === 'error' || (!resolved && httpError)) {
+        const cur = fetchedItems.get(id);
+        if (!cur || typeof cur !== 'object') fetchedItems.set(id, 'error');
+      } else if (resolved) {
         fetchedItems.delete(id);
         if (resolved.kind === 'citation' && !route.params.has('drive') && resolved.drive && resolved.drive !== view?.drive) {
           connectStream(resolved.drive, '', false);
@@ -2233,8 +2260,11 @@ async function fetchItem(id, force = false) {
     return row;
   } catch {
     if (switchSeq === seqAtStart && itemFetchSeq.get(id) === myFetch) {
-      if (!fetchedItems.get(id)) fetchedItems.set(id, false);
+      const cur = fetchedItems.get(id);
+      if (!cur || typeof cur !== 'object') fetchedItems.set(id, 'error');
       itemFetchSeq.delete(id);
+      if (maybeReload()) return null;
+      if (view) render();
       restorePreviewScroll();
     }
     return null;
@@ -2475,7 +2505,7 @@ function markStalePages(patch, isSnapshot) {
     if (val === null || val?.rows) {
       fetchedItems.delete(pid);
       stalePages.delete(pid);
-    } else if (fetchedItems.get(pid) === false) {
+    } else if (fetchedItems.get(pid) === false || fetchedItems.get(pid) === 'error') {
       fetchedItems.delete(pid);
     } else if (fetchedItems.has(pid)) {
       stalePages.add(pid);
@@ -2484,7 +2514,7 @@ function markStalePages(patch, isSnapshot) {
   if (!isSnapshot && !BOUND_ROW_KEYS.some((k) => k in (patch ?? {}))) return;
   for (const [pid, item] of fetchedItems) {
     if (!pid.startsWith('page-') || view?.pages?.[pid]?.rows) continue;
-    if (item === false && isSnapshot) fetchedItems.delete(pid);
+    if ((item === false || item === 'error') && isSnapshot) fetchedItems.delete(pid);
     else if (item === null || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) stalePages.add(pid);
   }
 }
@@ -2746,6 +2776,9 @@ window.addEventListener('hashchange', () => {
   deferredClassic = null;
   syncRoute();
   armPendingReturn(false);
+  for (const [id, item] of fetchedItems) {
+    if (item === 'error') fetchedItems.delete(id);
+  }
   if (
     route.page === 'queue'
     && !queueTargetId()
@@ -3192,6 +3225,14 @@ document.addEventListener('click', (event) => {
 
   if (event.target.closest('[data-retry-stream]')) {
     connectStream(streamDrive, routeAbout(), true);
+    return;
+  }
+
+  const retryItem = event.target.closest('[data-retry-item]');
+  if (retryItem) {
+    const id = retryItem.dataset.retryItem;
+    if (fetchedItems.get(id) === 'error') fetchedItems.delete(id);
+    render();
     return;
   }
 
