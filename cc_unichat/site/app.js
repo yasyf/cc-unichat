@@ -97,7 +97,7 @@ const decisionOf = (id) => view?.decisions?.[id] ?? fetchedOf(id, 'decision');
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
 const slotKept = (id) => {
   const r = receipts.get(id);
-  return Boolean(canUndo(decisionOf(id)) || r?.saved || r?.undone || r?.pending || r?.uncertain);
+  return Boolean(canUndo(decisionOf(id)) || r?.confirming || r?.undone || r?.pending || r?.uncertain);
 };
 const slotActive = (id) => {
   const s = answeredSlots.get(id);
@@ -148,11 +148,26 @@ const openPageId = () => {
   return route.id.startsWith('dec-') ? (pageOf(`page-${route.id}`)?.id ?? null) : (pageOf(route.id) ? route.id : null);
 };
 const decisionState = (d) => (d ? JSON.stringify([Boolean(d.open), d.answer ?? null, d.answered_at ?? null, d.closed ?? null, d.closed_at ?? null]) : null);
+const supersededAnswers = new Map();
+const appletUrl = () => {
+  if (route.page !== 'item') return null;
+  const raw = route.params.get('applet')?.trim();
+  if (!raw) return null;
+  let url;
+  try { url = new URL(raw, location.href); } catch { return { error: 'Applet URL could not be parsed.' }; }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && url.origin === location.origin)) {
+    return { error: 'Applet URL must use https:// (or same-origin http://).' };
+  }
+  return { url: url.href, host: url.host, sandbox: url.origin === location.origin ? 'allow-scripts' : 'allow-scripts allow-same-origin allow-forms' };
+};
+const previewingDecision = () => Boolean(route.page === 'item' && decisionOf(route.id) && !decisionOf(route.id).change && appletUrl()?.url);
 const reconcileReceipt = (id, d) => {
   const receipt = receipts.get(id);
   if (!receipt || receipt.pending || receipt.error || !d) return false;
   const transitioned = receipt.undo ? Boolean(d.open) : !d.open;
-  if (!transitioned || (d === receipt.stale && !receipt.undone) || receipt.before === decisionState(d)) return false;
+  if (!transitioned || receipt.before === decisionState(d)) return false;
+  if (!receipt.undo && d.answer && receipt.label && d.answer !== receipt.label) supersededAnswers.set(id, { attempted: receipt.label, recorded: d.answer });
+  else if (receipt.undo || d.answer === receipt.label) supersededAnswers.delete(id);
   receipts.delete(id);
   return true;
 };
@@ -1083,7 +1098,7 @@ function renderHostedCard(card) {
     const dec = card.card ? decisionOf(card.card) : (change.approval ? decisionOf(change.approval) : null);
     const cardId = dec?.id ?? card.card ?? change.approval;
     const receipt = cardId ? receipts.get(cardId) : null;
-    const undo = cardId && !receipt?.undone && (canUndo(dec) || receipt?.saved) ? `<div class="pr-card-undo"><button class="text-button" data-undo="${esc(cardId)}"${receipt?.pending && receipt?.undo ? ' disabled' : ''}>Undo <kbd>u</kbd></button></div>` : '';
+    const undo = cardId && !receipt?.undone && canUndo(dec) ? `<div class="pr-card-undo"><button class="text-button" data-undo="${esc(cardId)}"${receipt?.pending && receipt?.undo ? ' disabled' : ''}>Undo <kbd>u</kbd></button></div>` : '';
     return `<div class="pr-card-host" data-key="card-${esc(prId)}">${prCardPage(change, `pr-host-${prId}`, dec)}${undo}</div>`;
   }
   const dec = decisionOf(id);
@@ -1882,14 +1897,14 @@ function runChip(run) {
 
 function actionReceipt(id) {
   const receipt = receipts.get(id);
-  const cls = receipt?.error ? 'action-error' : receipt?.uncertain || receipt?.pending ? 'muted' : '';
-  const undoBtn = receipt?.saved ? ` <button class="text-button" data-undo="${esc(id)}">Undo <kbd>u</kbd></button>` : '';
+  const cls = receipt?.error ? 'action-error' : receipt?.uncertain || receipt?.pending || receipt?.confirming ? 'muted' : '';
   const text = !receipt ? ''
     : receipt.error ? esc(receipt.error)
       : receipt.uncertain ? esc(receipt.uncertain)
         : receipt.pending ? (receipt.undo ? 'Undoing…' : `Sending…${receipt.label ? ` · ${esc(receipt.label)}` : ''}`)
-          : receipt.undone ? '✓ Undone'
-            : `✓ ${receipt.saved ? 'Saved' : 'Sent'}${receipt.label ? ` · ${esc(receipt.label)}` : ''}${undoBtn}`;
+          : receipt.confirming ? `Pending confirmation${receipt.label ? ` · ${esc(receipt.label)}` : ''}`
+            : receipt.undone ? '✓ Undone'
+              : `✓ Sent${receipt.label ? ` · ${esc(receipt.label)}` : ''}`;
   return `<div class="item-receipt ${cls}" data-key="receipt-${esc(id)}" role="status">${text}</div>`;
 }
 
@@ -1901,18 +1916,36 @@ function choices(item) {
   const reopened = Boolean(receipt?.undone);
   const pending = Boolean(receipt && !receipt.error && !reopened);
   const closed = !reopened && decision && !decision.open;
+  const superseded = closed ? supersededAnswers.get(item.id) : null;
   const undoButton = canUndo(decision) ? ` <button class="text-button" data-undo="${esc(item.id)}"${pending ? ' disabled' : ''}>Undo <kbd>u</kbd></button>` : '';
   const outcome = closed && decision.answer
     ? `<p class="answered">${esc(answeredText(decision.answer, decision.answered_at ?? decision.closed_at, true))}${undoButton}</p>`
     : closed && decision.closed
       ? `<p class="answered">${esc(decision.closed)}</p>`
       : '';
+  const supersededNote = superseded && decision.answer === superseded.recorded
+    ? `<p class="superseded-note" role="status">Recorded choice is <strong>${esc(superseded.recorded)}</strong> (answered earlier; your tap “${esc(superseded.attempted)}” did not overwrite it).</p>`
+    : '';
   return `<section class="decision-actions" data-key="choices-${esc(item.id)}" aria-label="Your call"><div class="call-heading"><span class="eyebrow">Your call</span>${item.answering ? '<span class="answering-label"><span class="status-dot live"></span>Answering your question</span>' : ''}</div><div class="choices">${options.map((label, i) => {
     const detail = block?.options.find((o) => o.label === label);
     const recommended = label === block?.recommended;
-    const chosen = closed ? (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer) : Boolean(receipt?.saved && label === receipt.label);
+    const chosen = Boolean(closed && (decision.picked?.length ? decision.picked.includes(label) : label === decision.answer));
     return `<button class="choice ${recommended ? 'recommended' : ''} ${chosen ? 'chosen' : ''}" data-answer="${esc(item.id)}" data-value="${esc(label)}"${pending || closed ? ' disabled' : ''}><span class="choice-top"><span class="choice-label">${esc(label)}</span>${options.length <= 9 ? `<kbd>${i + 1}</kbd>` : ''}</span>${recommended ? `<span class="recommendation">Recommended${block?.reason ? ` — ${inline(block.reason)}` : ''}</span>` : ''}${detail?.detail ? `<span class="choice-detail">${inline(detail.detail)}</span>` : ''}${detail?.cost ? `<span class="choice-cost"><strong>Costs:</strong> ${inline(detail.cost)}</span>` : ''}</button>`;
-  }).join('')}</div>${actionReceipt(item.id)}${outcome}</section>`;
+  }).join('')}</div>${actionReceipt(item.id)}${outcome}${supersededNote}</section>`;
+}
+
+function exitPreviewHref() {
+  const params = new URLSearchParams(route.params);
+  params.delete('applet');
+  return `#/${route.page}/${encodeURIComponent(route.id)}${params.size ? `?${params}` : ''}`;
+}
+
+function appletStageHTML(item, preview) {
+  if (preview.error) {
+    return `<section class="applet-refused" data-key="applet-refused-${esc(item.id)}" role="alert"><div><strong>Applet preview blocked</strong><p>${esc(preview.error)}</p></div><a class="subtle-button" href="${esc(exitPreviewHref())}">Exit preview</a></section>`;
+  }
+  const frameKey = `applet-${token(`${item.id}|${preview.url}`)}`;
+  return `<section class="applet-stage" data-key="applet-stage-${esc(item.id)}" aria-label="Sandboxed decision applet"><div class="applet-stage-head"><div class="applet-bar-id"><span class="applet-badge practice">Practice applet · not sent</span><span class="applet-stage-note">Sandboxed (${esc(preview.host)}) · clicks inside never record an answer</span></div><a class="applet-link" href="${esc(exitPreviewHref())}">Exit preview</a></div><iframe class="applet-frame" data-key="${esc(frameKey)}" data-preserve src="${esc(preview.url)}" sandbox="${esc(preview.sandbox)}" referrerpolicy="no-referrer" title="${esc(`Decision applet preview: ${item.title || 'Decision'}`)}"></iframe></section>`;
 }
 
 function composer(id, general = false) {
@@ -1940,7 +1973,7 @@ function focusCard(item, embedded = false) {
     const cardId = item.id || decision?.id || change.approval || change.id;
     const cardHeading = formatPrTitle(change.title || item.title);
     const receipt = receipts.get(cardId);
-    const undo = !receipt?.undone && (canUndo(decision) || receipt?.saved) ? `<div class="pr-card-undo"><button class="text-button" data-undo="${esc(decision?.id ?? cardId)}"${receipt?.pending && receipt?.undo ? ' disabled' : ''}>Undo <kbd>u</kbd></button></div>` : '';
+    const undo = !receipt?.undone && canUndo(decision) ? `<div class="pr-card-undo"><button class="text-button" data-undo="${esc(decision?.id ?? cardId)}"${receipt?.pending && receipt?.undo ? ' disabled' : ''}>Undo <kbd>u</kbd></button></div>` : '';
     if (embedded) return `<div class="pr-card-host" data-key="card-${esc(cardId)}">${prCardPage(change, `pr-embed-${cardId}`, decision, item)}${undo}</div>`;
     const head = full ? '' : `<div class="pr-focus-head"><div class="card-top"><span class="type-label">${item.rank === 0 ? '<span class="incident-dot"></span>Incident · ' : ''}Pull request</span><span class="card-position">${focusIndex + 1} <span>/ ${queueSlots().length}</span></span></div><div class="card-reason"><span>${esc(item.why)}</span>${item.since != null ? `<time datetime="${new Date(item.since * 1000).toISOString()}" title="Waiting since ${esc(new Date(item.since * 1000).toLocaleString('en-US', { timeZone: zone() }))} ${esc(zoneLabel())}">${relative(item.since)}</time>` : ''}</div></div>`;
     const foot = !full || runs.length ? `<div class="pr-focus-foot">${full ? '' : link(itemHref(item.change || item.id), 'Open full view <span aria-hidden="true">↗</span>', 'full-view-link')}${runs.length ? `<div class="run-chips">${runs.map(runChip).join('')}</div>` : ''}</div>` : '';
@@ -1969,7 +2002,7 @@ function queueHTML() {
   const moving = activeQueueAsks();
   const rowWhy = (q) => {
     const r = receipts.get(q.id), d = decisionOf(q.id);
-    return r?.undone ? 'Undone' : r?.saved ? `Saved · ${r.label}` : d && !d.open && d.answer ? `Answered · ${d.answer}` : (q.answering ? 'Reply in progress' : q.why);
+    return r?.undone ? 'Undone' : r?.confirming ? `Pending · ${r.label}` : d && !d.open && d.answer ? `Answered · ${d.answer}` : (q.answering ? 'Reply in progress' : q.why);
   };
   const top = item
     ? `<div class="queue-layout">${focusCard(item)}${list.length > 1 ? `<aside class="queue-rail" aria-label="Ranked queue"><div class="rail-heading"><span class="eyebrow">In this queue</span><span>${list.length}</span></div><ol>${list.map((q, i) => `<li data-key="rail-${esc(q.id)}"><a href="${esc(focusHref(q.id))}" class="queue-row ${q.id === item.id ? 'selected' : ''}"${q.id === item.id ? ' aria-current="true"' : ''}><span class="row-number">${String(i + 1).padStart(2, '0')}</span><span class="row-content"><span class="row-meta">${q.rank === 0 ? '<span class="incident-dot"></span>' : ''}${esc(q.project ?? '')} · ${q.kind === 'change' ? 'PR' : 'Decision'}</span><span class="row-title"${q.kind === 'change' ? ` title="${esc(q.title)}"` : ''}>${esc(q.kind === 'change' ? formatPrTitle(q.title) : q.title)}</span><span class="row-why">${esc(rowWhy(q))}</span></span></a></li>`).join('')}</ol><div class="rail-step"><button data-step="-1" aria-label="Previous item"${focusIndex === 0 ? ' disabled' : ''}>↑ <kbd>k</kbd></button><button data-step="1" aria-label="Next item"${focusIndex === list.length - 1 ? ' disabled' : ''}>↓ <kbd>j</kbd></button></div></aside>` : ''}</div>`
@@ -3092,7 +3125,8 @@ function itemHTML() {
     const queue = view.queue.find((q) => q.id === decId || q.id === route.id) ?? { ...data, id: decId, kind: data.change ? 'change' : 'decision', options: data.options, rank: 2, why: data.open ? 'waiting on you' : 'done', runs: [], priorities: [] };
     const decPage = pageOf(`page-${route.id}`) ?? pageOf(`page-${decId}`);
     const story = hasDecisionStory(decPage, route.id, decId) && decPage.rows ? `<section class="decision-story"><cc-page id="cc-page-dec" headless data-key="cc-dec-${esc(decId)}" data-preserve></cc-page></section>` : '';
-    return `${focusCard(queue)}${story}`;
+    const preview = !data.change ? appletUrl() : null;
+    return `${preview ? appletStageHTML(queue, preview) : ''}${focusCard(queue)}${story}`;
   }
   if (item.kind === 'Pull request') {
     const closed = ['merged', 'closed'].includes(data.status);
@@ -3103,7 +3137,7 @@ function itemHTML() {
     const reviewSubjects = new Set([route.id, ...questions.flatMap(([id, ask]) => [id, ...ask.tasks])]);
     const reviewRuns = closed ? [] : view.runs.filter((r) => reviewSubjects.has(r.about));
     const receipt = receipts.get(cardId);
-    const undo = !receipt?.undone && (canUndo(decision) || receipt?.saved) ? `<div class="pr-card-undo"><button class="text-button" data-undo="${esc(decision?.id ?? cardId)}"${receipt?.pending && receipt?.undo ? ' disabled' : ''}>Undo <kbd>u</kbd></button></div>` : '';
+    const undo = !receipt?.undone && canUndo(decision) ? `<div class="pr-card-undo"><button class="text-button" data-undo="${esc(decision?.id ?? cardId)}"${receipt?.pending && receipt?.undo ? ' disabled' : ''}>Undo <kbd>u</kbd></button></div>` : '';
     if (closed && data.ask && !askOf(data.ask) && fetchedItems.get(data.ask) !== false) fetchItem(data.ask);
     const tail = closed
       ? relatedItems(data.ask ? [data.ask] : [], 'The original ask')
@@ -3242,6 +3276,7 @@ function renderPage() {
   document.title = route.page === 'item' ? title : title || eyebrow;
   $('.workspace').classList.toggle('priority-page', route.page === 'priority');
   $('.workspace').classList.toggle('canvas-page', hasMap);
+  $('.workspace').classList.toggle('applet-preview-page', previewingDecision());
   patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1"${titleTip ? ` title="${esc(titleTip)}"` : ''}>${esc(title || 'Workstream')}</h1>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>${route.page === 'item' ? '<a class="subtle-button" href="#/queue">← Queue</a>' : route.page === 'agents' && shouldShowMap('agents') ? `<button class="subtle-button" data-command="motion" aria-pressed="${document.documentElement.classList.contains('motion-paused')}">${document.documentElement.classList.contains('motion-paused') ? 'Resume motion' : 'Pause motion'}</button>` : ''}`);
   patch('#page-tools', route.page === 'queue' ? filters() : route.page === 'history' && moments.length ? `<nav class="history-breadcrumb" aria-label="History zoom">${link('#/history', esc(historyRangeLabel()))}${route.params.get('day') ? `<span>/</span>${link(historyHref(route.params.get('day')), esc(dayLabel(route.params.get('day'))))}` : ''}${route.params.get('hour') ? `<span>/</span><span>${esc(hourClock(route.params.get('hour')))}</span>` : ''}</nav>` : '');
   patch('#screen', html);
@@ -3349,6 +3384,7 @@ function renderCcPages() {
 
 function renderContext() {
   if (!view) return;
+  if (previewingDecision()) { patch('#context', ''); $('#context').hidden = true; return; }
   const selected = mapSelected && mapData.get(mapSelected);
   const itemId = route.page === 'item' ? (decisionOf(route.id)?.id || route.id) : null;
   const queued = !selected && isQueuePage() ? focused() : route.page === 'item' ? view.queue.find((q) => q.id === itemId || q.change === itemId) : null;
@@ -3426,13 +3462,14 @@ function renderContext() {
 function renderReceipt() {
   const current = lastAnswer && receipts.get(lastAnswer.id);
   const decision = lastAnswer && decisionOf(lastAnswer.id);
-  if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && fetchedItems.get(lastAnswer.id) !== null && (!decision || (!current?.saved && !canUndo(decision)))) lastAnswer = null;
+  if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && fetchedItems.get(lastAnswer.id) !== null && (!decision || (!current?.confirming && !canUndo(decision)))) lastAnswer = null;
+  const settledLabel = decision && !decision.open && decision.answer ? decision.answer : lastAnswer?.label;
   const html = !lastAnswer ? ''
     : current?.error ? `<span class="action-error">${esc(current.error)}</span>`
       : current?.uncertain ? `<span class="muted">${esc(current.uncertain)}</span>`
         : current?.pending ? `<span class="muted">${current.undo ? 'Undoing…' : 'Sending…'}</span>`
-          : current?.saved ? `<span>✓ Saved · ${esc(lastAnswer.label)}</span><button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>`
-            : `<span>${esc(lastAnswer.label)}</span>${canUndo(decision) ? `<button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>` : ''}`;
+          : current?.confirming ? `<span class="muted">Pending confirmation${lastAnswer.label ? ` · ${esc(lastAnswer.label)}` : ''}</span>`
+            : `<span>${esc(settledLabel)}</span>${canUndo(decision) ? `<button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>` : ''}`;
   patch('#receipt', html);
 }
 
@@ -3448,20 +3485,17 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
   const id = receiptId ?? action;
   const isUndo = Boolean(undo || action.startsWith('undo:') || (action.startsWith('key:') && value === 'u'));
   const prior = receipts.get(id);
-  if (prior?.pending || (prior?.decision && !prior.error && !prior.undone && !(isUndo && prior.saved)) || (answer && !prior?.undone && decisionOf(id)?.open === false)) return false;
+  if (prior?.pending || (prior?.decision && !prior.error && !prior.undone) || (answer && !prior?.undone && decisionOf(id)?.open === false)) return false;
   const decision = Boolean(answer || isUndo);
   const existingSlot = answer ? answeredSlots.get(id) : null;
   const queued = answer ? (view?.queue?.find((q) => q.id === id) ?? existingSlot?.item ?? null) : null;
   const slotIndex = existingSlot ? existingSlot.index : (queued ? queueSlots().findIndex((q) => q.id === id) : -1);
-  const current = decisionOf(id);
-  const staleOpen = isUndo && Boolean(prior?.saved && current?.open);
   const receipt = {
     label,
     pending: true,
     decision,
     undo: isUndo,
-    before: staleOpen ? decisionState({ open: false, answer: prior.label }) : decisionState(current),
-    ...(staleOpen ? { stale: current } : {}),
+    before: decisionState(decisionOf(id)),
   };
   receipts.set(id, receipt);
   if (answer) lastAnswer = { id, label: label || 'Answer sent' };
@@ -3488,7 +3522,7 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
       return false;
     }
     receipt.pending = false;
-    if (answer) receipt.saved = true;
+    if (answer) receipt.confirming = true;
     if (isUndo) {
       receipt.undone = true;
       lastAnswer = null;
@@ -3510,7 +3544,7 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
       ? 'Connection dropped before confirmation — waiting for daemon status.'
       : 'Connection dropped before confirmation — could not confirm whether the daemon recorded this.';
     receipts.set(id, receipt);
-    if (decision && (!(id in (view?.decisions ?? {})) || view.decisions[id] === receipt.stale)) fetchItem(id, true);
+    if (decision && !(id in (view?.decisions ?? {}))) fetchItem(id, true);
     render();
     return false;
   }
@@ -3797,7 +3831,7 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'o' && item) { event.preventDefault(); location.hash = itemHref(item.change || item.id); return; }
   if (event.key === 'u') {
     const picked = [item?.id, lastAnswer?.id];
-    const id = picked.find((x) => x && (canUndo(decisionOf(x)) || receipts.get(x)?.saved));
+    const id = picked.find((x) => x && canUndo(decisionOf(x)));
     if (id) { event.preventDefault(); act(`key:${id}`, 'u', { receiptId: id, label: 'Undo', undo: true }).then((ok) => { if (ok) undone(id); }); }
     return;
   }
@@ -3932,6 +3966,7 @@ function renderLoading(drive) {
   document.title = title;
   $('.workspace')?.classList.toggle('priority-page', false);
   $('.workspace')?.classList.toggle('canvas-page', false);
+  $('.workspace')?.classList.toggle('applet-preview-page', false);
   patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1">${esc(title)}</h1><p>${esc(subtitle)}</p></div>`);
   patch('#page-tools', '');
   patch('#screen', `<div class="empty-state"><h2>Loading…</h2>${dest ? `<p>${esc(dest)}</p>` : ''}</div>`);
@@ -4007,13 +4042,13 @@ function connectStream(drive, about = routeAbout()) {
     }
     headingNameSet = null;
     for (const [id, r] of receipts) {
-      if (id in view.decisions && view.decisions[id] !== r.stale) reconcileReceipt(id, view.decisions[id]);
+      if (id in view.decisions) reconcileReceipt(id, view.decisions[id]);
       else if (r.decision && !r.pending && !r.error) fetchItem(id, true);
     }
     if (maybeReload()) return;
     for (const q of view.queue) {
       const r = receipts.get(q.id);
-      if (!r?.saved && !r?.pending && !r?.uncertain) {
+      if (!r?.confirming && !r?.pending && !r?.uncertain) {
         answeredSlots.delete(q.id);
         if (fetchedOf(q.id, 'decision')) fetchedItems.delete(q.id);
       }

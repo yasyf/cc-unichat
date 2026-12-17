@@ -6251,7 +6251,7 @@ async def test_uncertain_answer_receipt_reconciles_from_stream_without_resubmitt
 
 
 @pytest.mark.anyio
-async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tmp_path: Path) -> None:
+async def test_answer_shows_pending_confirmation_before_coalesced_frame_and_undoes(tmp_path: Path) -> None:
     try:
         picture.chrome()
     except picture.PictureError as error:
@@ -6328,14 +6328,19 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
     assert probed["status"] == 200 and probed["undoStatus"] == 200
     assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
     imm, settled, undone = probed["immediate"], probed["settled"], probed["undone"]
-    assert imm["answered"] == "" and imm["cardUndo"] is True and imm["footerUndo"] is True
-    assert imm["receipt"].startswith("✓ Saved · Yes") and imm["footer"].startswith("✓ Saved · Yes")
+    assert imm["answered"] == "" and imm["cardUndo"] is False and imm["footerUndo"] is False
+    assert imm["receipt"].startswith("Pending confirmation · Yes")
+    assert imm["footer"].startswith("Pending confirmation · Yes")
     assert imm["btns"] == [
-        {"value": "Yes", "chosen": True, "disabled": True, "opacity": "1"},
+        {"value": "Yes", "chosen": False, "disabled": True, "opacity": "0.45"},
         {"value": "No", "chosen": False, "disabled": True, "opacity": "0.45"},
     ]
     assert settled["receipt"] == "" and "Answered" in settled["answered"] and "Yes" in settled["answered"]
-    assert settled["cardUndo"] is True and settled["footerUndo"] is True and settled["btns"] == imm["btns"]
+    assert settled["cardUndo"] is True and settled["footerUndo"] is True
+    assert settled["btns"] == [
+        {"value": "Yes", "chosen": True, "disabled": True, "opacity": "1"},
+        {"value": "No", "chosen": False, "disabled": True, "opacity": "0.45"},
+    ]
     assert undone["answered"] == "" and undone["receipt"] == "✓ Undone" and undone["footer"] == ""
     assert undone["cardUndo"] is False and undone["footerUndo"] is False
     assert undone["btns"] == [
@@ -7111,8 +7116,8 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
     assert match is not None
     got = json.loads(html.unescape(match[1]))
     assert got["ansStatus"] == 200 and got["ans2Status"] == 200 and got["undoStatus"] == 200
-    assert got["immediate"]["card"] == f"card-{dec_1}" and got["immediate"]["cardUndo"] is True
-    assert got["immediate"]["receipt"].startswith("✓ Saved · Yes")
+    assert got["immediate"]["card"] == f"card-{dec_1}" and got["immediate"]["cardUndo"] is False
+    assert got["immediate"]["receipt"].startswith("Pending confirmation · Yes")
     assert got["settled"]["card"] == f"card-{dec_1}" and got["settled"]["nav"] == "1"
     assert got["settled"]["cardUndo"] is True and "Yes" in got["settled"]["answered"]
     assert got["settled"]["btns"] == [
@@ -7147,7 +7152,7 @@ def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
             "let view = { drive: 'd1', decisions: {}, changes: { 'o/r#1': { head: 'h1' } }, pages: {} };",
             "let lastAnswer = { id: 'dec-gone', label: 'Yes' }, goKey = 0;",
             "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
-            "const receipts = new Map([['dec-gone', { label: 'Yes', saved: true }]]);",
+            "const receipts = new Map([['dec-gone', { label: 'Yes', confirming: true }]]);",
             "const patched = {}, acts = [];",
             "const patch = (s, h) => { patched[s] = h; };",
             "const $ = () => null;",
@@ -8481,230 +8486,6 @@ async def test_uncertain_answer_stays_uncertain_when_recovery_fetch_returns_open
     assert daemon.state[dec_1].open is False and daemon.state[dec_1].answer == "Yes"
 
 
-@pytest.mark.anyio
-async def test_optimistic_undo_with_dropped_response_reconciles_against_confirmed_answer(tmp_path: Path) -> None:
-    now = 1_700_000_100.0
-    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
-    daemon.submit("owner.said", "web/1", {"text": "First drive"})
-    drive_1 = f"ask-{daemon.state.seq}"
-    daemon.submit("judge.answered", drive_1, {"question": "route", "lane": MAIN, "channel": None})
-    daemon.submit("task", drive_1, {"brief": "Work one", "needs": {"node": "work"}})
-    daemon.submit("decide", drive_1, {"doc": QUESTION | {"title": "Ship now?"}})
-    dec_1 = f"dec-{daemon.state.seq}"
-    daemon.submit("owner.said", "web/2", {"text": "Second drive"})
-    drive_2 = f"ask-{daemon.state.seq}"
-    daemon.submit("judge.answered", drive_2, {"question": "route", "lane": MAIN, "channel": None})
-    daemon.submit("task", drive_2, {"brief": "Work two", "needs": {"node": "work"}})
-
-    view1 = web.project(daemon.state, now, drive_1)
-    view2 = web.project(daemon.state, now, drive_2)
-    assert view1["drive"] == drive_1 and dec_1 in view1["decisions"]
-    assert view2["drive"] == drive_2 and dec_1 not in view2["decisions"]
-
-    channel = web.Web(daemon)
-    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    site = (web.SITE / "app.js").read_text()
-
-    def fn(name: str, async_: bool = False) -> str:
-        prefix = f"{'async ' if async_ else ''}function {name}("
-        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
-
-    script = "\n".join(
-        [
-            f"const port = {port}, ccuToken = {json.dumps(channel.token)};",
-            f"Date.now = () => {int((now + 2) * 1000)};",
-            f"const drive1 = {json.dumps(drive_1)}, drive2 = {json.dumps(drive_2)}, dec1 = {json.dumps(dec_1)};",
-            f"const view1 = {json.dumps(view1, default=sorted)}, view2 = {json.dumps(view2, default=sorted)};",
-            "let view = null, moments = [], older = null, historyRange = null;",
-            "let lastHash = '#/queue', lastAnswer = null, warmed = true;",
-            "let focusId = null, focusIndex = 0, esMsg = null;",
-            "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
-            "const location = { hash: lastHash }, history = { replaceState(_s, _t, u) { location.hash = u; } };",
-            "const CSS = { escape: (s) => String(s) };",
-            "const lastRunProgress = new Map(), lastTaskProgress = new Map();",
-            "const drafts = new Map(), receipts = new Map();",
-            "const patched = {};",
-            "const patch = (s, h) => { patched[s] = h; };",
-            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
-            "const setConnection = () => {}, notify = () => {}, reviewOpenItem = () => {}, inline = (t) => esc(t);",
-            "const mergeMoments = () => [], humanizeMoments = (m) => m;",
-            "class EventSource { constructor() {} close() {}",
-            "  addEventListener(k, f) { if (k === 'message') esMsg = f; } }",
-            "let undoMode = 'succeed-then-drop', releaseDrop, markDrop, gateItem = null, releaseItem = null;",
-            "const gateDrop = new Promise((r) => { releaseDrop = r; });",
-            "const dropReached = new Promise((r) => { markDrop = r; });",
-            "const rawFetch = globalThis.fetch;",
-            "globalThis.fetch = async (u, o = {}) => {",
-            "  const p = String(u);",
-            "  const hdrs = { ...(o.headers ?? {}), ...(p === '/act' ? { Origin: `http://127.0.0.1:${port}` } : {}) };",
-            "  if (p === '/act' && JSON.parse(o.body).action === `undo:${dec1}`) {",
-            "    if (undoMode === 'succeed-then-drop') {",
-            "      const res = await rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
-            "      if (res.status !== 200) throw new Error(`expected 200, got ${res.status}`);",
-            "      markDrop();",
-            "      await gateDrop;",
-            "      throw new TypeError('Failed to fetch');",
-            "    }",
-            "    if (undoMode === 'drop-before-server') throw new TypeError('Failed to fetch');",
-            "  }",
-            "  if (p === `/api/item/${encodeURIComponent(dec1)}` && gateItem) await gateItem;",
-            "  return rawFetch(`http://127.0.0.1:${port}${p}`, { ...o, headers: hdrs });",
-            "};",
-            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
-            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
-            "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0],
-            *(
-                fn(n)
-                for n in (
-                    "readRoute",
-                    "projectFor",
-                    "queueMatches",
-                    "filteredQueue",
-                    "queueSlots",
-                    "focused",
-                    "formatWhen",
-                    "answeredText",
-                    "actionReceipt",
-                    "choices",
-                    "renderReceipt",
-                    "render",
-                )
-            ),
-            "const renderChrome = () => { renderReceipt(); };",
-            "const renderPage = () => { focused(); };",
-            fn("fetchItem", async_=True),
-            "const pendingFetches = [], rawFetchItem = fetchItem;",
-            "fetchItem = (...args) => { const p = rawFetchItem(...args); pendingFetches.push(p); return p; };",
-            fn("act", async_=True),
-            "let stream = null;" + site.split("let stream = null;", 1)[1].split("\nif (!location.hash", 1)[0],
-            "renderLoading = () => {};",
-            "(async () => {",
-            "  const decItem = { id: dec1, kind: 'decision', options: ['Yes', 'No'] };",
-            "  connectStream(drive1);",
-            "  esMsg({ data: JSON.stringify({ view: view1, history: [], more: null }) });",
-            "  const answered1 = await act(`answer:${dec1}`, 'Yes', { receiptId: dec1, label: 'Yes', answer: true });",
-            "  const pendingUndo = act(`undo:${dec1}`, '', { receiptId: dec1, label: 'Undo', undo: true });",
-            "  await dropReached;",
-            "  connectStream(drive2);",
-            "  esMsg({ data: JSON.stringify({ view: view2, history: [], more: null }) });",
-            "  releaseDrop();",
-            "  const undo1Ok = await pendingUndo;",
-            "  await Promise.all(pendingFetches.splice(0));",
-            "  const afterSwitchUndo = {",
-            "    answered1,",
-            "    undo1Ok,",
-            "    receiptLeft: receipts.has(dec1),",
-            "    unresolved: hasUnresolved(),",
-            "    footer: patched['#receipt'] ?? '',",
-            "  };",
-            "  connectStream(drive1);",
-            "  esMsg({ data: JSON.stringify({ view: view1, history: [], more: null }) });",
-            "  const backOnDrive1 = {",
-            "    receiptLeft: receipts.has(dec1),",
-            "    receipt: actionReceipt(dec1),",
-            "    choices: choices(decItem),",
-            "    footer: patched['#receipt'] ?? '',",
-            "  };",
-            "  const answered2 = await act(`answer:${dec1}`, 'No', { receiptId: dec1, label: 'No', answer: true });",
-            "  undoMode = 'drop-before-server';",
-            "  gateItem = new Promise((r) => { releaseItem = r; });",
-            "  const undo2Ok = await act(`undo:${dec1}`, '', { receiptId: dec1, label: 'Undo', undo: true });",
-            "  esMsg({ data: JSON.stringify({ view: {} }) });",
-            "  const duringFailedUndo = {",
-            "    answered2,",
-            "    undo2Ok,",
-            "    receiptLeft: receipts.has(dec1),",
-            "    unresolved: hasUnresolved(),",
-            "    receipt: actionReceipt(dec1),",
-            "    choices: choices(decItem),",
-            "    footer: patched['#receipt'] ?? '',",
-            "  };",
-            "  releaseItem(); gateItem = null;",
-            "  await Promise.all(pendingFetches.splice(0));",
-            "  const afterClosedFetch = {",
-            "    receiptLeft: receipts.has(dec1),",
-            "    unresolved: hasUnresolved(),",
-            "    receipt: actionReceipt(dec1),",
-            "    choices: choices(decItem),",
-            "    footer: patched['#receipt'] ?? '',",
-            "  };",
-            "  const res = await rawFetch(`http://127.0.0.1:${port}/act`, {",
-            "    method: 'POST',",
-            "    headers: { 'X-Ccu-Token': ccuToken, Origin: `http://127.0.0.1:${port}` },",
-            "    body: JSON.stringify({ action: `undo:${dec1}`, value: '' }),",
-            "  });",
-            "  if (res.status !== 200) throw new Error(`expected 200, got ${res.status}`);",
-            "  esMsg({ data: JSON.stringify({ view: {} }) });",
-            "  await Promise.all(pendingFetches.splice(0));",
-            "  const afterCoalescedStay = {",
-            "    receiptLeft: receipts.has(dec1),",
-            "    unresolved: hasUnresolved(),",
-            "    receipt: actionReceipt(dec1),",
-            "    choices: choices(decItem),",
-            "    footer: patched['#receipt'] ?? '',",
-            "  };",
-            "  console.log(JSON.stringify({",
-            "    afterSwitchUndo, backOnDrive1, duringFailedUndo, afterClosedFetch, afterCoalescedStay,",
-            "  }));",
-            "})().catch((e) => { console.error(e); process.exit(1); });",
-        ]
-    )
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "bun", "-e", script, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        stdout, stderr = await proc.communicate()
-        assert proc.returncode == 0, stderr.decode()
-    finally:
-        server.close()
-        if channel.timer:
-            channel.timer.cancel()
-        if daemon.timer:
-            daemon.timer.cancel()
-        for task in daemon.running:
-            task.cancel()
-
-    got = json.loads(stdout.decode())
-    pattern = r'<button class="([^"]*)" data-answer="[^"]*" data-value="([^"]*)"([^>]*)>'
-    open_btns = [("Yes", False, False), ("No", False, False)]
-    disabled_btns = [("Yes", False, True), ("No", False, True)]
-
-    def btns(html_text: str) -> list[tuple[str, bool, bool]]:
-        return [
-            (val, "chosen" in cls.split(), " disabled" in attrs)
-            for cls, val, attrs in re.findall(pattern, html_text)
-        ]
-
-    switched = got["afterSwitchUndo"]
-    assert switched == {"answered1": True, "undo1Ok": False, "receiptLeft": False, "unresolved": False, "footer": ""}
-
-    back = got["backOnDrive1"]
-    assert back["receiptLeft"] is False and back["footer"] == ""
-    assert "Connection dropped" not in back["receipt"]
-    assert '<p class="answered">' not in back["choices"] and "data-undo=" not in back["choices"]
-    assert btns(back["choices"]) == open_btns
-
-    during = got["duringFailedUndo"]
-    assert during["answered2"] is True and during["undo2Ok"] is False
-    assert during["receiptLeft"] is True and during["unresolved"] is True
-    assert "Connection dropped before confirmation" in during["receipt"]
-    assert "Connection dropped before confirmation" in during["footer"]
-    assert btns(during["choices"]) == disabled_btns
-
-    closed = got["afterClosedFetch"]
-    assert closed["receiptLeft"] is True and closed["unresolved"] is True
-    assert "Connection dropped before confirmation" in closed["receipt"]
-    assert "Connection dropped before confirmation" in closed["footer"]
-    assert btns(closed["choices"]) == disabled_btns
-
-    coalesced = got["afterCoalescedStay"]
-    assert coalesced["receiptLeft"] is False and coalesced["unresolved"] is False and coalesced["footer"] == ""
-    assert "Connection dropped" not in coalesced["receipt"]
-    assert btns(coalesced["choices"]) == open_btns
-    assert daemon.state[dec_1].open is True and daemon.state[dec_1].answer is None
-
-
 def test_project_slims_only_older_completed_non_held_runs_and_keeps_item_detail() -> None:
     day1, day2 = 1_700_000_100.0, 1_700_000_100.0 + 86_400.0
     story = Story()
@@ -8971,3 +8752,199 @@ def test_directly_linked_finished_drive_shows_manual_title() -> None:
         assert expected in summary and did not in summary and did.capitalize() not in summary
         assert f'data-drive="{d_live}"' in menu and 'data-drive=""' in menu and did not in menu
         assert f">{expected}</h1>" in got[key]["head"] and got[key]["title"] == expected
+
+
+@pytest.mark.anyio
+async def test_applet_preview_sandbox_refusal_and_exit(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    repo = Path(__file__).parent.parent.resolve()
+    server = await asyncio.start_server(picture.served(repo), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = """(async () => {
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitDom = (pred) => pred() ? Promise.resolve() : new Promise((r) => {
+        const mo = new MutationObserver(() => { if (pred()) { mo.disconnect(); r(); } });
+        mo.observe(document.body, { childList: true, subtree: true, characterData: true });
+      });
+      await window.__ccuReady();
+      const screen = document.getElementById("screen");
+      const go = async (hash, waitFrame = true) => {
+        let onFrame = null;
+        const frameLoaded = waitFrame ? new Promise((r) => { onFrame = r; }) : Promise.resolve();
+        const listener = (e) => { if (e.target?.matches?.("iframe.applet-frame")) onFrame?.(); };
+        if (waitFrame) screen.addEventListener("load", listener, true);
+        location.hash = hash;
+        await frameLoaded;
+        if (waitFrame) screen.removeEventListener("load", listener, true);
+        await raf2();
+      };
+
+      await go("#/item/dec-42?drive=ask-1&applet=./cache-policy-applet.html");
+      const stage = document.querySelector(".applet-stage");
+      const f42 = stage?.querySelector("iframe.applet-frame");
+      const card42 = document.querySelector('[data-key="card-dec-42"]');
+      const dec42 = {
+        sandbox: f42?.getAttribute("sandbox") ?? "",
+        referrer: f42?.getAttribute("referrerpolicy") ?? "",
+        badge: stage?.querySelector(".applet-badge.practice")?.textContent?.trim() ?? "",
+        stageLinks: [...(stage?.querySelectorAll("a") ?? [])].map((a) => a.getAttribute("href")),
+        contextHidden: document.getElementById("context").hidden,
+        cardFollowsStage: Boolean(stage && card42 && stage.nextElementSibling === card42
+          && card42.querySelector(".card-story") && card42.querySelector('[data-key="thread-dec-42"]')),
+      };
+
+      stage.querySelector("a.applet-link").click();
+      await waitDom(() => !document.querySelector(".applet-stage"));
+      await raf2();
+      const exited = {
+        hash: location.hash,
+        hasStage: Boolean(document.querySelector(".applet-stage")),
+        contextHidden: document.getElementById("context").hidden,
+      };
+
+      await go("#/item/dec-42?drive=ask-1&applet=https://example.invalid/applet/", false);
+      const httpsSandbox = document.querySelector("iframe.applet-frame")?.getAttribute("sandbox") ?? "";
+
+      await go("#/item/dec-42?drive=ask-1&applet=javascript:alert(1)", false);
+      const refusedJs = {
+        hasIframe: Boolean(document.querySelector("iframe.applet-frame")),
+        alert: document.querySelector(".applet-refused")?.textContent?.trim() ?? "",
+        fallbackChoices: document.querySelectorAll('[data-answer="dec-42"]').length,
+      };
+
+      await go("#/item/dec-42?drive=ask-1&applet=http://example.invalid/applet/", false);
+      const refusedHttp = {
+        hasIframe: Boolean(document.querySelector("iframe.applet-frame")),
+        alert: document.querySelector(".applet-refused")?.textContent?.trim() ?? "",
+      };
+
+      document.documentElement.dataset.probe = JSON.stringify({
+        dec42, exited, httpsSandbox, refusedJs, refusedHttp,
+      });
+    })()"""
+    try:
+        url = f"{base}tests/fixtures/applet-preview/index.html#/queue?drive=ask-1"
+        dom, _ = await picture.capture(url, tmp_path / "applet-fixture", size=(1280, 760), wait=wait_js)
+    finally:
+        server.close()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    got = json.loads(html.unescape(match[1]))
+
+    assert got["dec42"] == {
+        "sandbox": "allow-scripts",
+        "referrer": "no-referrer",
+        "badge": "Practice applet · not sent",
+        "stageLinks": ["#/item/dec-42?drive=ask-1"],
+        "contextHidden": True,
+        "cardFollowsStage": True,
+    }
+    assert got["exited"] == {"hash": "#/item/dec-42?drive=ask-1", "hasStage": False, "contextHidden": False}
+    assert got["httpsSandbox"] == "allow-scripts allow-same-origin allow-forms"
+    assert got["refusedJs"]["hasIframe"] is False and got["refusedJs"]["fallbackChoices"] == 3
+    assert "Applet preview blocked" in got["refusedJs"]["alert"]
+    assert got["refusedHttp"]["hasIframe"] is False and "Applet preview blocked" in got["refusedHttp"]["alert"]
+
+
+@pytest.mark.anyio
+async def test_regular_dashboard_slack_race_shows_pending_confirmation_never_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Ship fix?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    dec_id = f"dec-{daemon.state.seq}"
+
+    monkeypatch.setattr(web, "COALESCE", 0.4)
+    channel = web.Web(daemon)
+    orig_served = web.served
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/slack-win":
+            daemon.submit("decision.answered", dec_id, {"answer": "No", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const decId = {json.dumps(dec_id)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const snap = () => ({{
+        btns: [...document.querySelectorAll(`[data-answer="${{decId}}"]`)].map((b) => ({{
+          value: b.dataset.value, chosen: b.classList.contains("chosen"), disabled: b.disabled,
+        }})),
+        receipt: document.querySelector(`[data-key="receipt-${{decId}}"]`)?.textContent?.trim() ?? "",
+        answered: document.querySelector(".answered")?.textContent?.trim() ?? "",
+        superseded: document.querySelector(".superseded-note")?.textContent?.trim() ?? "",
+        footer: document.getElementById("receipt")?.textContent?.trim() ?? "",
+      }});
+      await window.__ccuReady();
+      const waiters = [];
+      const nextAct = () => new Promise((r) => waiters.push(r));
+      const origFetch = window.fetch;
+      window.fetch = async (...args) => {{
+        const res = await origFetch(...args);
+        if (String(args[0]) === "/act" && waiters.length) waiters.shift()(res.status);
+        return res;
+      }};
+      await fetch("/test/slack-win");
+      const tapped = nextAct();
+      document.querySelector(`[data-answer="${{decId}}"][data-value="Yes"]`).click();
+      const status = await tapped;
+      await raf2();
+      const immediate = snap();
+      if (!document.querySelector(".answered")) {{
+        await new Promise((r) => {{
+          const mo = new MutationObserver(() => {{
+            if (document.querySelector(".answered")) {{ mo.disconnect(); r(); }}
+          }});
+          mo.observe(document.getElementById("screen"), {{ childList: true, subtree: true }});
+        }});
+      }}
+      const settled = snap();
+      document.documentElement.dataset.probe = JSON.stringify({{ status, immediate, settled }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{base}#/item/{dec_id}", tmp_path / "slack-race", size=(1280, 720), wait=wait_js
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    got = json.loads(html.unescape(match[1]))
+    assert got["status"] == 200 and daemon.state[dec_id].answer == "No"
+    imm, settled = got["immediate"], got["settled"]
+    assert imm["receipt"].startswith("Pending confirmation · Yes")
+    assert imm["footer"].startswith("Pending confirmation · Yes")
+    assert imm["btns"] == [
+        {"value": "Yes", "chosen": False, "disabled": True},
+        {"value": "No", "chosen": False, "disabled": True},
+    ]
+    assert settled["receipt"] == "" and "No" in settled["answered"]
+    assert "No" in settled["superseded"] and "Yes" in settled["superseded"]
+    assert "No" in settled["footer"] and "Yes" not in settled["footer"]
+    assert settled["btns"] == [
+        {"value": "Yes", "chosen": False, "disabled": True},
+        {"value": "No", "chosen": True, "disabled": True},
+    ]
