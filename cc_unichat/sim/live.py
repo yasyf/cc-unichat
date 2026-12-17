@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from .. import changes, config, picture
+from .. import changes, config, pi, picture
 from ..daemon import Daemon
 from ..effects import EXECUTORS
 from ..judge import QUESTIONS, Pick, Yes, answer, sonnet
@@ -151,7 +151,10 @@ async def fronted(case: Mapping[str, Any]) -> list[str]:
         (home := Path(scratch) / "cc-unichat").mkdir()
         with patch.dict(changes.REPOS, repos), patch("cc_unichat.run.HOME", home):
             with patch("cc_unichat.picture.PICTURES", home / "pictures"):
-                trace = await play(front, home, {kind: EXECUTORS[kind] for kind in REAL})
+                try:
+                    trace = await play(front, home, {kind: EXECUTORS[kind] for kind in REAL})
+                finally:
+                    await pi.terminate_residents(home)
     return grade(front, trace) + ["page"] * bool(case.get("page") and "page" not in [e.kind for e in trace.events])
 
 
@@ -164,7 +167,7 @@ async def prefix_tokens() -> int:
         config = ClaudeConfig(system_prompt=system, tools=(), output_format="json")
         spec = RunSpec(prompt="ok", model="sonnet", cwd=cwd, provider_configs={"claude": config})
         _, usage = backend.accounting((await run(spec, backend=backend)).output.raw)
-        return min(sum(call[f"{kind}_tokens"] for kind in KINDS) for call in usage["iterations"])
+        return min(sum(call[f"{kind}_tokens"] for kind in KINDS) for call in usage["iterations"] or [usage])
 
     with tempfile.TemporaryDirectory() as cwd:
         return await tokens(prefix(), cwd) - await tokens(".", cwd)
