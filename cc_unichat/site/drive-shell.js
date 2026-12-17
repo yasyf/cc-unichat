@@ -1028,7 +1028,7 @@ function restoreActionFocus(main, ctx) {
     const active = document.activeElement;
     if (active && active !== document.body && active !== document.documentElement && !main.contains(active)) return;
     const id = CSS.escape(decId);
-    const wantOpen = target.kind === 'undo' ? cur?.phase !== 'error' : (target.kind === 'answer' && cur?.phase === 'error');
+    const wantOpen = target.kind === 'step' || (target.kind === 'undo' ? cur?.phase !== 'error' : (target.kind === 'answer' && cur?.phase === 'error'));
     const selectors = wantOpen
       ? [...(target.value ? [`[data-answer="${id}"][data-value="${CSS.escape(target.value)}"]`] : []), `[data-answer="${id}"]`]
       : [`[data-undo="${id}"]`, 'a.ds-pick-btn', `[data-toggle-ask="${id}"]`];
@@ -1741,7 +1741,13 @@ function stepDecision(delta) {
   const next = idx === -1
     ? list[delta > 0 ? 0 : list.length - 1]
     : list[Math.max(0, Math.min(list.length - 1, idx + delta))];
-  if (next && next.id !== focusId) location.hash = decisionHref(next.id);
+  if (next && next.id !== focusId) {
+    const href = decisionHref(next.id);
+    pendingFocus = { decId: next.id, kind: 'step' };
+    if (location.hash !== href) location.hash = href;
+    route = readRoute();
+    render();
+  }
 }
 
 function moveFocusedOption(delta) {

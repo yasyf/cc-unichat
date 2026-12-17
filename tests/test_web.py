@@ -10761,27 +10761,41 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
       await raf2();
       const afterUndo = check(pickSel);
 
+      const stepFocuses = [];
+      const checkStep = async (k, undoId) => {
+        if (undoId) document.querySelector(`button[data-undo="${undoId}"]`).focus();
+        const writesBefore = window.__fixtureWrites.length;
+        const id = await step(k);
+        stepFocuses.push({
+          ...check(`button[data-answer="${id}"]`),
+          unsubmitted: window.__fixtureWrites.length === writesBefore
+            && !receipt(id)
+            && Boolean(document.querySelector(`.ds-nav-list li[data-key="nav-${id}"]`)),
+        });
+        return id;
+      };
+
       document.querySelector(pickSel).click();
       await waitFor(() => !document.querySelector('.ds-nav-list li[data-key="nav-dec-42"]') && receipt().includes('Saved'));
       await raf2();
       const dec42Hash = location.hash;
-      const twoJ = await step('j');
+      const twoJ = await checkStep('j');
       location.hash = dec42Hash;
       await waitFor(() => shown() === 'dec-42');
       await raf2();
-      const twoK = await step('k');
+      const twoK = await checkStep('k', 'dec-42');
 
-      await step('k');
+      await checkStep('k');
       await waitFor(() => Boolean(document.querySelector('button[data-answer="dec-43"]')));
       document.querySelector('button[data-answer="dec-43"]').click();
       await waitFor(() => !document.querySelector('.ds-nav-list li[data-key="nav-dec-43"]') && receipt('dec-43').includes('Saved'));
       await raf2();
       const dec43Hash = location.hash;
-      const oneJ = await step('j');
+      const oneJ = await checkStep('j');
       location.hash = dec43Hash;
       await waitFor(() => shown() === 'dec-43');
       await raf2();
-      const oneK = await step('k');
+      const oneK = await checkStep('k', 'dec-43');
 
       await waitFor(() => Boolean(document.querySelector('button[data-answer="dec-44"]')));
       document.querySelector('button[data-answer="dec-44"]').click();
@@ -10803,6 +10817,7 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
         afterAnswer,
         afterUndo,
         afterReopen,
+        stepFocuses,
         steps: { twoJ, twoK, oneJ, oneK, emptyJ, emptyK, emptySameHash },
       });
     })()"""
@@ -10811,8 +10826,9 @@ async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: 
         for name, size in (("phone", (390, 844)), ("desktop", (1200, 900))):
             dom, _ = await picture.capture(url, tmp_path / name, size=size, wait=wait)
             got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
-            for step in (got["afterAnswer"], got["afterUndo"], got["afterReopen"]):
+            for step in (got["afterAnswer"], got["afterUndo"], got["afterReopen"], *got["stepFocuses"]):
                 assert step["ok"] and step["head"] <= step["top"] < step["bottom"] <= step["vh"], (name, got)
+            assert all(step["unsubmitted"] for step in got["stepFocuses"]), (name, got)
             assert got["steps"] == {
                 "twoJ": "dec-43",
                 "twoK": "dec-44",
