@@ -11152,10 +11152,23 @@ async def test_joined_drive_shell_applet_preview_and_active_only_reconnect_cost(
       document.querySelector('.ds-nav-list a[href*="dec-44"]').click();
       await waitFor(() => (document.querySelector('iframe.applet-frame')?.getAttribute('src') ?? '').includes('backup-window-applet.html'));
       await raf2();
-      document.querySelector('[data-answer="dec-44"][data-value="02:00 UTC maintenance window"]').click();
-      await waitFor(() => (document.querySelector('[data-key="receipt-dec-44"]')?.textContent ?? '').includes('Confirming'));
-      const racePending = document.querySelector('[data-key="receipt-dec-44"]')?.textContent?.trim() ?? '';
-      await waitFor(() => (document.querySelector('[data-key="receipt-dec-44"]')?.textContent ?? '').includes('Already answered'));
+      let racePending = '';
+      let sawAlreadyAnswered = false;
+      const observeRaceReceipt = () => {
+        const text = document.querySelector('[data-key="receipt-dec-44"]')?.textContent?.trim() ?? '';
+        if (!text) return;
+        if (text.includes('Already answered')) sawAlreadyAnswered = true;
+        else if (!racePending && !sawAlreadyAnswered && text.includes('Confirming')) racePending = text;
+      };
+      const raceObserver = new MutationObserver(observeRaceReceipt);
+      raceObserver.observe(document.querySelector('#main'), { childList: true, subtree: true, characterData: true });
+      try {
+        document.querySelector('[data-answer="dec-44"][data-value="02:00 UTC maintenance window"]').click();
+        await waitFor(() => Boolean(racePending));
+        await waitFor(() => (document.querySelector('[data-key="receipt-dec-44"]')?.textContent ?? '').includes('Already answered'));
+      } finally {
+        raceObserver.disconnect();
+      }
       const raceSettled = {
         receipt: document.querySelector('[data-key="receipt-dec-44"]')?.textContent?.trim() ?? '',
         superseded: document.querySelector('.superseded-note')?.textContent?.trim() ?? '',
