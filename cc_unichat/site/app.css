@@ -490,7 +490,8 @@ noscript { display: block; padding: 30px; text-align: center; }
   .context { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .context-section > .eyebrow { font-size: 9px; }
   .workspace-footer { gap: 18px; align-items: start; }
-  .quiet-receipt:has(> .muted, > .action-error) { position: fixed; z-index: 45; inset: auto 0 0; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: var(--paper); font-size: 13px; }
+  .workspace-footer:has(> .quiet-receipt > :is(.muted, .action-error)) { position: sticky; z-index: 45; bottom: 0; margin: 0 -16px; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: var(--paper); }
+  .quiet-receipt:has(> .muted, > .action-error) { font-size: 13px; }
   #key-hints { gap: 12px; }
   .history-charts { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .chart-card { padding: 18px; }

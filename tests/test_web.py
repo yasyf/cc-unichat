@@ -9772,7 +9772,9 @@ async def test_uncertain_answer_stays_uncertain_when_recovery_fetch_returns_open
 
 
 @pytest.mark.anyio
-async def test_dropped_answer_warning_wraps_on_screen_readable_with_question_and_pick_at_390(tmp_path: Path) -> None:
+async def test_dropped_answer_warning_wraps_on_screen_clear_of_bottom_controls_at_390(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     try:
         picture.chrome()
     except picture.PictureError as error:
@@ -9801,7 +9803,7 @@ async def test_dropped_answer_warning_wraps_on_screen_readable_with_question_and
         new MutationObserver(done).observe(receipt, {{ childList: true, subtree: true, characterData: true }});
         done();
       }});
-      document.documentElement.dataset.probe = JSON.stringify({{
+      return {{
         footer: receipt.textContent.trim(),
         card: document.querySelector({json.dumps(f'[data-key="receipt-{dec_id}"]')}).textContent.trim(),
         right: receipt.getBoundingClientRect().right,
@@ -9809,12 +9811,38 @@ async def test_dropped_answer_warning_wraps_on_screen_readable_with_question_and
         fontSize: parseFloat(getComputedStyle(receipt.firstElementChild).fontSize),
         scrollWidth: document.documentElement.scrollWidth,
         innerWidth: window.innerWidth,
-      }});
+      }};
     }})()"""
+    lowest = """(async () => {
+      scrollTo(0, document.documentElement.scrollHeight);
+      await new Promise(requestAnimationFrame);
+      const r = document.querySelector('a[href="#/item/ask-1"]').getBoundingClientRect();
+      const [x, y] = [r.x + r.width / 2, r.y + r.height / 2];
+      return [x, y, document.elementFromPoint(x, y)?.closest("a")?.getAttribute("href") ?? null];
+    })()"""
+    after = """(async () => {
+      await new Promise(requestAnimationFrame);
+      return [location.hash, document.getElementById("receipt").textContent.trim()];
+    })()"""
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        metrics = {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+        probed = await devtools.evaluate(wait_js, session)
+        x, y, hit = await devtools.evaluate(lowest, session)
+        for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+            at = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+            await devtools.call("Input.dispatchMouseEvent", at, session)
+        return json.dumps(probed | {"hit": hit, "after": await devtools.evaluate(after, session)}), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
     try:
-        dom, _ = await picture.capture(
-            f"{base}#/item/{dec_id}", tmp_path / "dropped-390", size=(390, 844), wait=wait_js
-        )
+        dom, _ = await picture.capture(f"{base}#/item/{dec_id}", tmp_path / "dropped-390", size=(390, 844))
     finally:
         server.close()
         if channel.timer:
@@ -9824,13 +9852,13 @@ async def test_dropped_answer_warning_wraps_on_screen_readable_with_question_and
         for task in daemon.running:
             task.cancel()
 
-    match = re.search(r'data-probe="([^"]*)"', dom)
-    assert match is not None
-    probed = json.loads(html.unescape(match[1]))
+    probed = json.loads(dom)
     warning = f"{question} · {pick}: Connection dropped before confirmation — waiting for daemon status."
     assert probed["footer"] == warning and probed["card"] == warning
     assert probed["bottom"] <= 844 and probed["fontSize"] >= 12
     assert probed["innerWidth"] == 390 and probed["scrollWidth"] <= 390 and probed["right"] <= 390
+    assert probed["hit"] == "#/item/ask-1"
+    assert probed["after"][0].startswith("#/item/ask-1") and probed["after"][1] == warning
 
 
 @pytest.mark.anyio
