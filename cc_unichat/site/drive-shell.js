@@ -366,7 +366,9 @@ function extractOptionMeta(decision, options) {
   const optBlock = blocks.find((b) => b.kind === 'options');
   const recommended = optBlock?.recommended ?? null;
   const reason = optBlock?.reason ?? '';
-  const leadText = blocks.find((b) => b.kind === 'text' && String(b.text ?? '').trim())?.text ?? '';
+  const leadBlock = blocks.find((b) => b.kind === 'text' && String(b.text ?? '').trim()) ?? null;
+  const leadLines = String(leadBlock?.text ?? '').split(/\r?\n/).map((line) => line.trim()).filter((line) => plainLabel(line));
+  const leadText = leadLines[0] ?? '';
   const byLabel = new Map();
   for (const o of optBlock?.options ?? []) {
     if (o && typeof o === 'object' && o.label) byLabel.set(o.label, o);
@@ -383,8 +385,9 @@ function extractOptionMeta(decision, options) {
       }
     }
   }
-  const extraBlocks = blocks.filter((b) => b !== optBlock && b.text !== leadText);
-  return { recommended, reason, leadText, byLabel, tableFacts, extraBlocks };
+  const leadRest = leadLines.slice(1).map((text) => ({ kind: 'text', text }));
+  const extraBlocks = [...leadRest, ...blocks.filter((b) => b !== optBlock && b !== leadBlock)];
+  return { recommended, reason, leadText, leadRest, byLabel, tableFacts, extraBlocks };
 }
 
 function queueTargetId() {
@@ -1148,7 +1151,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
   const preview = !skipPreview && !change ? activeAppletPreview(item.id) : null;
   if (preview) {
     const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
-    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
+    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `${renderFallbackBlocks(meta.leadRest)}<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
     const footerHtml = `<div class="ds-preview-footer">${closed && nextWaiting ? `<a class="ds-pick-btn" href="${esc(decisionHref(nextWaiting.id))}">Next waiting decision →</a>` : ''}<button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button></div>${askFormHtml}${questionsHtml}`;
     return appletPreview.renderAppletPreview({
       item,
@@ -1247,7 +1250,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
 
   const hasDetails = Boolean(meta.extraBlocks.length || decPage?.summary || decPage?.blocks?.length);
   const detailsHtml = hasDetails
-    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}</div></details></section>`
+    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `${renderFallbackBlocks(meta.leadRest)}<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}</div></details></section>`
     : '';
 
   return `<article class="ds-card" data-key="card-${esc(item.id)}">
