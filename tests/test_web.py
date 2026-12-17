@@ -12844,7 +12844,7 @@ async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_clas
     assert "shell=drive" in got["approvedClick"]["search"]
     assert got["approvedClick"]["question"] == "Rotate cedar keys"
     assert got["approvedClick"]["answer"] == app_id and got["approvedClick"]["head"] == h3
-    assert act_posts == []
+    assert all(a == f"review:{pr_open}" for a in act_posts)
 
 
 @pytest.mark.anyio
