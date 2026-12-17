@@ -17662,3 +17662,382 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     assert result["f4AfterFresh"]["height"] == "612px" and "Tier Beta" in result["f4AfterFresh"]["banner"]
     assert result["f4Acts"] == [(f"answer:{dec1}", "Keep"), (f"answer:{dec2}", "Archive")]
     assert result["f4Dec3Answer"] is None
+
+
+@pytest.mark.anyio
+async def test_drive_shell_locks_cached_preview_choices_on_rebuilt_back_until_fresh_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Bramble sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-bramble", "channel": None})
+    daemon.submit("task", d1, {"brief": "Snapshot retention policy", "needs": {"node": "work"}})
+    doc_initial = {
+        "title": "Choose log retention?",
+        "blocks": [{"kind": "options", "options": [{"label": "Keep weekly"}, {"label": "Compact daily"}]}],
+    }
+    doc_replaced = {
+        "title": "Choose snapshot retention?",
+        "blocks": [{"kind": "options", "options": [{"label": "Hold seven days"}, {"label": "Purge nightly"}]}],
+    }
+    daemon.submit("decide", d1, {"doc": doc_initial})
+    dec1 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_stream, orig_act, orig_served = channel.stream, channel.act, web.served
+    streams: list[asyncio.StreamWriter] = []
+    acts: list[tuple[str, str]] = []
+    open_streams = 0
+    held_opens = 0
+    hold_snapshot = False
+    held_opened = asyncio.Event()
+    release_snapshot = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def wait_eof(reader: asyncio.StreamReader) -> None:
+        eof = asyncio.create_task(reader.read(1))
+        done_wait = asyncio.create_task(finish.wait())
+        try:
+            await asyncio.wait({eof, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in (eof, done_wait):
+                task.cancel()
+            if eof.done() and not eof.cancelled():
+                eof.exception()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        nonlocal open_streams, held_opens
+        open_streams += 1
+        streams.append(writer)
+        try:
+            if hold_snapshot:
+                held_opens += 1
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+                    b": open\n\n"
+                    b'id: 999\ndata: {"seq": 999, "view": {"cost": {"dollars": 1.0}}}\n\n'
+                )
+                await writer.drain()
+                held_opened.set()
+                eof = asyncio.create_task(reader.read(1))
+                rel = asyncio.create_task(release_snapshot.wait())
+                done_wait = asyncio.create_task(finish.wait())
+                try:
+                    done, _ = await asyncio.wait({eof, rel, done_wait}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for task in (eof, rel, done_wait):
+                        task.cancel()
+                    if eof.done() and not eof.cancelled():
+                        eof.exception()
+                if rel in done and eof not in done and not finish.is_set():
+                    writer.write(channel.snapshot(web.project(daemon.state, daemon.now(), d1), after))
+                    await writer.drain()
+                    await wait_eof(reader)
+                return
+            await orig_stream(reader, writer, after, query)
+        finally:
+            open_streams -= 1
+
+    async def wrapped_act(body: Any, allowed: bool) -> tuple[int, bytes]:
+        acts.append((str(body.get("action", "")), str(body.get("value", ""))))
+        return await orig_act(body, allowed)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/plain-away":
+            return 200, web.response(
+                200, b"<!doctype html><title>Away</title><main>Away</main>", "text/html; charset=utf-8", accept
+            )
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = """window.__es = { created: 0, opens: 0, closes: 0, messages: 0 };
+      window.__persisted = [];
+      window.addEventListener('pageshow', (e) => { window.__persisted.push(e.persisted); });
+      const NativeEventSource = window.EventSource;
+      window.EventSource = class extends NativeEventSource {
+        constructor(...args) {
+          super(...args);
+          window.__es.created += 1;
+          this.addEventListener('open', () => { window.__es.opens += 1; });
+          this.addEventListener('message', () => { window.__es.messages += 1; });
+        }
+        close() {
+          window.__es.closes += 1;
+          return super.close();
+        }
+      };"""
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    result: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        nonlocal hold_snapshot
+        target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session=session)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+            session=session,
+        )
+        await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session=session)
+
+        async def wait_js(expr: str, label: str, timeout: float = 6.0) -> Any:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    if val := await devtools.evaluate(expr, session):
+                        return val
+                except picture.PictureError:
+                    pass
+                await asyncio.sleep(0.04)
+            raise AssertionError(f"timeout:{label}")
+
+        async def wait_streams(want: int, label: str, timeout: float = 6.0) -> None:
+            end = time.monotonic() + timeout
+            while open_streams != want:
+                if time.monotonic() >= end:
+                    raise AssertionError(f"timeout:{label}:open_streams={open_streams}")
+                await asyncio.sleep(0.03)
+
+        async def mouse_click(x: float, y: float) -> None:
+            for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                at = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+                await devtools.call("Input.dispatchMouseEvent", at, session)
+
+        async def press_key(key: str, code: str, vkey: int, text: str = "") -> None:
+            for kind in ("keyDown", "keyUp"):
+                payload: dict[str, Any] = {"type": kind, "key": key, "code": code, "windowsVirtualKeyCode": vkey}
+                if text and kind == "keyDown":
+                    payload["text"] = text
+                await devtools.call("Input.dispatchKeyEvent", payload, session)
+
+        nav = await devtools.call("Page.navigate", {"url": url}, session=session)
+        await devtools.loaded(nav["loaderId"])
+        await wait_js(
+            "window.__es.messages >= 1"
+            f" && Boolean(localStorage.getItem('ccu:drive-shell:v1:live:{d1}'))"
+            f" && Boolean(document.querySelector("
+            f"'[data-answer=\"{dec1}\"][data-value=\"Keep weekly\"]:not([disabled])'))",
+            "initial-cached",
+        )
+        # Hold a Web Lock so Chromium discards the page on navigation and performs a rebuilt Back.
+        await devtools.evaluate(
+            """new Promise((resolve) => {
+              window.__inst = 1;
+              navigator.locks.request('rebuilt-back', () => {
+                resolve(true);
+                return new Promise(() => {});
+              });
+            })""",
+            session,
+        )
+
+        await devtools.evaluate(f"location.assign({json.dumps(f'{base}plain-away')}); true", session)
+        await wait_js("location.pathname === '/plain-away' && document.readyState === 'complete'", "plain-away-loaded")
+        await wait_streams(0, "away-stream-closed")
+
+        daemon.submit("decide", d1, {"replaces": dec1, "doc": doc_replaced})
+        hold_snapshot = True
+        held_opened.clear()
+        release_snapshot.clear()
+
+        await devtools.evaluate("history.back(); true", session)
+        await asyncio.wait_for(held_opened.wait(), timeout=6.0)
+        await wait_js(
+            "location.search.includes('shell=drive') && window.__es.messages >= 1 && window.__persisted.length >= 1",
+            "rebuilt-back-loaded",
+        )
+        await devtools.evaluate(raf2, session)
+
+        result["beforeFresh"] = await devtools.evaluate(
+            f"""(() => {{
+              const sel = '.ds-shell button, .ds-shell input, .ds-shell textarea, .ds-shell select';
+              const controls = [...document.querySelectorAll(sel)];
+              const retry = document.querySelector('[data-retry-stream]');
+              const pick = document.querySelector('[data-answer="{dec1}"][data-value="Keep weekly"]');
+              pick?.scrollIntoView({{ block: 'center' }});
+              const pickRect = pick?.getBoundingClientRect();
+              const retryRect = retry?.getBoundingClientRect();
+              return {{
+                instance: window.__inst ?? null,
+                persisted: [...window.__persisted],
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
+                navInert: Boolean(document.querySelector('#ds-nav')?.inert),
+                totalControls: controls.length,
+                enabledNonRetry: controls.filter((el) => !el.matches('[data-retry-stream]') && !el.disabled).length,
+                stalePickDisabled: Boolean(pick?.disabled),
+                staleAskDisabled: Boolean(document.querySelector('[data-toggle-ask="{dec1}"]')?.disabled),
+                retryAvailable: Boolean(retry && !retry.disabled && !retry.closest('[inert]')),
+                staleQuestion: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+                state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+                pickRect: pickRect
+                  ? {{ x: pickRect.left + pickRect.width / 2, y: pickRect.top + pickRect.height / 2 }}
+                  : null,
+                retryRect: retryRect && retryRect.width > 0 && retryRect.height > 0
+                  ? {{ x: retryRect.left + retryRect.width / 2, y: retryRect.top + retryRect.height / 2 }}
+                  : null,
+              }};
+            }})()""",
+            session,
+        )
+        pick_rect = result["beforeFresh"]["pickRect"]
+        retry_rect = result["beforeFresh"]["retryRect"]
+        assert pick_rect is not None and retry_rect is not None
+
+        await mouse_click(pick_rect["x"], pick_rect["y"])
+        await devtools.evaluate(
+            f"""(() => {{
+              document.querySelector('[data-answer="{dec1}"][data-value="Keep weekly"]')?.click();
+              document.querySelector('[data-toggle-ask="{dec1}"]')?.click();
+              return true;
+            }})()""",
+            session,
+        )
+        await press_key("Enter", "Enter", 13, "\r")
+        await press_key(" ", "Space", 32, " ")
+        await press_key("j", "KeyJ", 74, "j")
+        await press_key("u", "KeyU", 85, "u")
+        await devtools.evaluate(raf2, session)
+        await asyncio.sleep(0.05)
+        result["askOpenedWhileLocked"] = await devtools.evaluate(
+            "Boolean(document.querySelector('#ds-ask-input'))", session
+        )
+        result["actsWhileLocked"] = list(acts)
+        result["answerWhileLocked"] = daemon.state[dec1].answer
+
+        lock_snap_js = f"""(() => {{
+              const retry = document.querySelector('[data-retry-stream]');
+              return {{
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                stalePickDisabled: Boolean(document.querySelector('[data-answer="{dec1}"]')?.disabled),
+                retryAvailable: Boolean(retry && !retry.disabled && !retry.closest('[inert]')),
+              }};
+            }})()"""
+
+        held_opened.clear()
+        await mouse_click(retry_rect["x"], retry_rect["y"])
+        await asyncio.wait_for(held_opened.wait(), timeout=6.0)
+        await wait_streams(1, "retry-click-stream")
+        await devtools.evaluate(raf2, session)
+        result["afterRetryClick"] = await devtools.evaluate(lock_snap_js, session)
+
+        held_opened.clear()
+        await press_key("r", "KeyR", 82, "r")
+        await asyncio.wait_for(held_opened.wait(), timeout=6.0)
+        await wait_streams(1, "retry-key-stream")
+        await devtools.evaluate(raf2, session)
+        result["afterRetryKey"] = await devtools.evaluate(lock_snap_js, session)
+        result["heldOpens"] = held_opens
+        result["actsAfterRetries"] = list(acts)
+
+        hold_snapshot = False
+        release_snapshot.set()
+        await wait_js(
+            "!document.querySelector('#main')?.inert"
+            f" && Boolean(document.querySelector("
+            f"'[data-answer=\"{dec1}\"][data-value=\"Hold seven days\"]:not([disabled])'))",
+            "rebuilt-back-fresh-snapshot",
+        )
+        await devtools.evaluate(raf2, session)
+        result["afterFresh"] = await devtools.evaluate(
+            f"""(() => {{
+              const btn = document.querySelector('[data-answer="{dec1}"][data-value="Hold seven days"]');
+              btn?.scrollIntoView({{ block: 'center' }});
+              const rect = btn?.getBoundingClientRect();
+              return {{
+                mainInert: Boolean(document.querySelector('#main')?.inert),
+                headerLeftInert: Boolean(document.querySelector('.ds-header-left')?.inert),
+                retryPresent: Boolean(document.querySelector('[data-retry-stream]')),
+                question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+                staleBtnPresent: Boolean(document.querySelector('[data-answer="{dec1}"][data-value="Keep weekly"]')),
+                freshBtnDisabled: btn?.disabled ?? null,
+                state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+                rect: rect ? {{ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }} : null,
+              }};
+            }})()""",
+            session,
+        )
+        result["actsBeforeFreshClick"] = list(acts)
+        result["answerBeforeFreshClick"] = daemon.state[dec1].answer
+
+        fresh_rect = result["afterFresh"]["rect"]
+        assert fresh_rect is not None
+        await mouse_click(fresh_rect["x"], fresh_rect["y"])
+        result["freshSaved"] = await wait_js(
+            f"(document.querySelector('[data-key=\"receipt-{dec1}\"]')?.textContent ?? '').includes('Hold seven days')"
+            f" && /(Saved|Recorded)/.test(document.querySelector('[data-key=\"receipt-{dec1}\"]')?.textContent ?? '')"
+            f" ? document.querySelector('[data-key=\"receipt-{dec1}\"]').textContent.trim() : ''",
+            "fresh-pick-saved",
+            timeout=4.0,
+        )
+        await devtools.evaluate(raf2, session)
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive#/queue/{dec1}?drive={d1}",
+            tmp_path / "rebuilt-back-cached-lock",
+            size=(1280, 720),
+        )
+    finally:
+        release_snapshot.set()
+        finish.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert result["beforeFresh"]["instance"] is None
+    assert result["beforeFresh"]["persisted"] == [False]
+    assert result["beforeFresh"]["mainInert"] is True
+    assert result["beforeFresh"]["headerLeftInert"] is True
+    assert result["beforeFresh"]["navInert"] is True
+    assert result["beforeFresh"]["totalControls"] > 0 and result["beforeFresh"]["enabledNonRetry"] == 0
+    assert result["beforeFresh"]["stalePickDisabled"] is True
+    assert result["beforeFresh"]["staleAskDisabled"] is True
+    assert result["beforeFresh"]["retryAvailable"] is True
+    assert result["beforeFresh"]["staleQuestion"] == "Choose log retention?"
+    assert "refreshing…" in result["beforeFresh"]["state"] and "last seen" in result["beforeFresh"]["state"]
+
+    assert result["askOpenedWhileLocked"] is False
+    assert result["actsWhileLocked"] == []
+    assert result["answerWhileLocked"] is None
+    assert result["afterRetryClick"] == {"mainInert": True, "stalePickDisabled": True, "retryAvailable": True}
+    assert result["afterRetryKey"] == {"mainInert": True, "stalePickDisabled": True, "retryAvailable": True}
+    assert result["heldOpens"] == 3
+    assert result["actsAfterRetries"] == []
+
+    assert result["afterFresh"]["mainInert"] is False and result["afterFresh"]["headerLeftInert"] is False
+    assert result["afterFresh"]["retryPresent"] is False
+    assert result["afterFresh"]["question"] == "Choose snapshot retention?"
+    assert result["afterFresh"]["staleBtnPresent"] is False
+    assert result["afterFresh"]["freshBtnDisabled"] is False
+    assert "refreshing…" not in result["afterFresh"]["state"] and "last seen" not in result["afterFresh"]["state"]
+    assert result["actsBeforeFreshClick"] == []
+    assert result["answerBeforeFreshClick"] is None
+
+    assert "Hold seven days" in result["freshSaved"]
+    assert daemon.state[dec1].answer == "Hold seven days" and daemon.state[dec1].open is False
+    assert acts == [(f"answer:{dec1}", "Hold seven days")]

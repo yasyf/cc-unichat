@@ -2162,6 +2162,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
     staleAsOf ??= cached?.cachedAt ?? Date.now();
     render();
   } else if (cached) {
+    if (!isSwitch) awaitingFreshView = true;
     switching = null;
     view = structuredClone(cached.view);
     if (view.drives) knownDrives = view.drives;
