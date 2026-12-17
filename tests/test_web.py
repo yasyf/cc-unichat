@@ -11094,6 +11094,187 @@ async def test_drive_shell_handles_cc_page_citations_and_lane_item_aliases(
     }
 
 
+@pytest.mark.anyio
+async def test_drive_shell_typed_generic_page_hash_keeps_draft_and_cancels_on_dismiss_or_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_270.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit("page", d_a, {"title": "Outage report", "blocks": [{"kind": "text", "text": "Root cause details."}]})
+    generic_page = f"page-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Rotate archive keys?",
+                "blocks": [{"kind": "options", "options": [{"label": "Rotate"}, {"label": "Keep"}]}],
+            }
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_served = web.served
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, decA = {json.dumps(dec_a)}, genericPage = {json.dumps(generic_page)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const snap = () => ({{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        hash: win().location.hash,
+        question: doc()?.querySelector('.ds-question')?.textContent?.trim() ?? '',
+        empty: Boolean(doc()?.querySelector('.ds-empty-card')),
+        waiting: doc()?.querySelector('.ds-nav-count')?.textContent?.trim() ?? '',
+        draft: doc()?.querySelector('#ds-ask-input')?.value ?? '',
+        draftVisible: (doc()?.querySelector('#ds-ask-input')?.getBoundingClientRect()?.height ?? 0) > 0,
+        banner: Boolean(doc()?.querySelector('[data-deferred-handoff]')),
+      }});
+
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => doc()?.querySelector('.ds-nav-count')?.textContent?.trim() === '2' && doc()?.querySelector(`[data-toggle-ask="${{decA}}"]`), 'init');
+      doc().querySelector(`[data-toggle-ask="${{decA}}"]`).click();
+      await waitFor(() => doc()?.querySelector('#ds-ask-input'), 'open-ask');
+      const box = doc().querySelector('#ds-ask-input');
+      box.value = 'Hold before switching';
+      box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+
+      win().location.hash = `#/page/${{genericPage}}`;
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'blocked-banner');
+      await new Promise((r) => setTimeout(r, 150));
+      const blocked = snap();
+
+      doc().querySelector('[data-dismiss-handoff]').click();
+      await waitFor(() => !doc()?.querySelector('[data-deferred-handoff]'), 'dismissed');
+      await new Promise((r) => setTimeout(r, 150));
+      const afterDismiss = snap();
+
+      win().history.back();
+      await new Promise((r) => setTimeout(r, 150));
+      const boxAfterBack = doc().querySelector('#ds-ask-input');
+      boxAfterBack.focus();
+      boxAfterBack.value = '';
+      boxAfterBack.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      boxAfterBack.blur();
+      await new Promise((r) => setTimeout(r, 200));
+      const afterDismissBackClear = snap();
+
+      const box2 = doc().querySelector('#ds-ask-input');
+      box2.focus();
+      box2.value = 'Second unsent draft';
+      box2.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      win().location.hash = `#/page/${{genericPage}}`;
+      await waitFor(() => doc()?.querySelector('[data-deferred-handoff]'), 'blocked-banner-2');
+      win().history.back();
+      await waitFor(() => !doc()?.querySelector('[data-deferred-handoff]'), 'back-canceled');
+      const box3 = doc().querySelector('#ds-ask-input');
+      box3.focus();
+      box3.value = '';
+      box3.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      box3.blur();
+      await new Promise((r) => setTimeout(r, 200));
+      const afterDirectBackClear = snap();
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        blocked, afterDismiss, afterDismissBackClear, afterDirectBackClear,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "hash-cancel", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    expected_hash = f"#/queue/{dec_a}?drive={d_a}"
+    assert got["blocked"] == {
+        "shell": "drive",
+        "hash": f"#/page/{generic_page}",
+        "question": "Keep weekly archive?",
+        "empty": False,
+        "waiting": "2",
+        "draft": "Hold before switching",
+        "draftVisible": True,
+        "banner": True,
+    }
+    assert got["afterDismiss"] == {
+        "shell": "drive",
+        "hash": expected_hash,
+        "question": "Keep weekly archive?",
+        "empty": False,
+        "waiting": "2",
+        "draft": "Hold before switching",
+        "draftVisible": True,
+        "banner": False,
+    }
+    assert got["afterDismissBackClear"] == {
+        "shell": "drive",
+        "hash": expected_hash,
+        "question": "Keep weekly archive?",
+        "empty": False,
+        "waiting": "2",
+        "draft": "",
+        "draftVisible": True,
+        "banner": False,
+    }
+    assert got["afterDirectBackClear"] == {
+        "shell": "drive",
+        "hash": expected_hash,
+        "question": "Keep weekly archive?",
+        "empty": False,
+        "waiting": "2",
+        "draft": "",
+        "draftVisible": True,
+        "banner": False,
+    }
+
+
 def test_assets_version_changes_for_each_preview_asset_edit(tmp_path: Path) -> None:
     site = tmp_path / "site"
     shutil.copytree(web.SITE, site)
