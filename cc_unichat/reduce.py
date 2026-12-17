@@ -1044,8 +1044,8 @@ def decided(state: State, event: Event) -> Result:
         return state, []
     if (decision.open or decision.answer is None or decision.closed is not None) if undo else not decision.open:
         return state, []
-    wait, answer, at = (OWNER, None, None) if undo else (None, event.data["answer"], event.at)
-    updated = replace(decision, wait=wait, answer=answer, answered_at=at, picked=())
+    wait, answer, at, seq = (OWNER, None, None, None) if undo else (None, event.data["answer"], event.at, event.seq)
+    updated = replace(decision, wait=wait, answer=answer, answered_at=at, answer_seq=seq, picked=())
     state, drawn = redraw(put_decision(state, event, updated), event, decision.id)
     if undo:
         state, woken = fence_dependents(state, event, (decision.id,), reopen=True)
