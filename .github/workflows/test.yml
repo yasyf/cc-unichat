@@ -57,7 +57,7 @@ jobs:
           .wheel-smoke/bin/ccu --help
 
   macos:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/diag/macos-durations'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -77,4 +77,4 @@ jobs:
 
       - name: Test (pytest)
         timeout-minutes: 10
-        run: uv run pytest --basetemp=/tmp/ccu
+        run: uv run pytest --basetemp=/tmp/ccu -vv --durations=25
