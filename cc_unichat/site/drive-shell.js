@@ -2020,7 +2020,8 @@ async function fetchItem(id, force = false) {
   const seqAtStart = switchSeq;
   const genAtStart = decisionSeenGen.get(id) ?? 0;
   const msgGenAtStart = streamMsgGen;
-  const actSeqAtStart = receipts.get(id)?.actSeq ?? 0;
+  const recAtStart = receipts.get(id);
+  const actSeqAtStart = recAtStart?.actSeq ?? 0;
   const myFetch = ++itemFetchGen;
   itemFetchSeq.set(id, myFetch);
   if (!fetchedItems.get(id)) fetchedItems.set(id, null);
@@ -2031,8 +2032,16 @@ async function fetchItem(id, force = false) {
     });
     if (res.ok) row = await res.json();
     if (switchSeq !== seqAtStart || itemFetchSeq.get(id) !== myFetch) return null;
+    const rowSeq = row?.kind === 'decision' ? answerSeqOf(row.answer_seq) : null;
+    const viewSeq = answerSeqOf(view?.decisions?.[id]?.answer_seq);
+    const fresherConflict = Boolean(
+      recAtStart?.undo && recAtStart.phase === 'conflict' && receipts.get(id) === recAtStart
+      && actSeqAtStart && lastStreamSeq > 0 && lastStreamSeq < actSeqAtStart
+      && !row?.open && row?.answer && rowSeq != null && rowSeq >= actSeqAtStart
+      && (viewSeq == null || rowSeq > viewSeq)
+    );
     const staleDecision = row?.kind === 'decision' && (
-      (decisionSeenGen.get(id) ?? 0) > genAtStart
+      (!fresherConflict && (decisionSeenGen.get(id) ?? 0) > genAtStart)
       || (view?.decisions && id in view.decisions && (
         (actSeqAtStart && lastStreamSeq >= actSeqAtStart)
         || (!actSeqAtStart && streamMsgGen > msgGenAtStart)
