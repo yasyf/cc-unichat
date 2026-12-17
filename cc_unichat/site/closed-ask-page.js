@@ -315,12 +315,13 @@ export function createClosedAskPage({
       if (pg.stale || pg.list_rev !== rev) return refresh();
       const firstAdded = appendRows(pg.rows ?? []);
       cursor = pg.next ?? null;
-      const moveFocus = cursor === null && loadMoreBtn && doc?.activeElement === loadMoreBtn;
-      if (moveFocus && firstAdded) {
-        firstAdded.setAttribute('tabindex', '-1');
-        firstAdded.focus?.();
-      }
+      const focusTarget = cursor === null && loadMoreBtn && doc?.activeElement === loadMoreBtn
+        ? (firstAdded ?? footerStatusEl) : null;
       syncFooter();
+      if (focusTarget) {
+        focusTarget.setAttribute('tabindex', '-1');
+        focusTarget.focus?.();
+      }
       return snapshot();
     }, (err) => {
       if (pendingLoad === run) pendingLoad = null;

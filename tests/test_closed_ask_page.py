@@ -41,10 +41,10 @@ class FakeNode {
   replaceChildren(...nodes) {
     for (const c of this.children) c.parentNode = null;
     this.children = [];
-    for (const n of nodes) this.appendChild(n);
     if (this.ownerDocument.activeElement && !this.ownerDocument.activeElement.isConnected()) {
       this.ownerDocument.activeElement = this.ownerDocument.body;
     }
+    for (const n of nodes) this.appendChild(n);
   }
   isConnected() {
     let cur = this;
@@ -954,4 +954,63 @@ def test_closed_ask_page_final_load_more_moves_focus_and_sizes_touch_target() ->
         "rowTokens": "opus/input: 110",
         "summaryDollars": "$2.25",
         "summaryTokens": "opus/input: 140",
+    }
+
+
+EMPTY_FINAL_LOAD_MORE_FOCUS_JS = r"""
+import { createClosedAskPage } from MODULE_URI;
+""" + FAKE_DOM_JS + r"""
+const ASK_ID = 'ask-empty-final';
+const makeRow = (id) => ({
+  id, version: 1, title: id, role: 'builder', status: 'done', outcome: 'ok', dollars: 0.25, tokens: { 'opus/input': 10 },
+});
+const pages = new Map([
+  [null, { ask: ASK_ID, list_rev: 'rev-1', rows: [makeRow('task-1'), makeRow('task-2')], next: 'cur-end' }],
+  ['cur-end', { ask: ASK_ID, list_rev: 'rev-1', rows: [], next: null }],
+]);
+const sum = {
+  id: ASK_ID, task_count: 2, attempt_count: 2,
+  totals: { dollars: 0.5, tokens: { 'opus/input': 20 } }, version: 1, list_rev: 'rev-1',
+};
+
+const doc = makeDoc();
+const container = doc.createElement('div');
+doc.body.appendChild(container);
+const adapter = createClosedAskPage({
+  id: ASK_ID,
+  container,
+  summary: async () => sum,
+  page: async (_id, cursor) => pages.get(cursor),
+});
+
+const flush = async () => { for (let i = 0; i < 5; i += 1) await Promise.resolve(); };
+const findBtn = () => container.find((x) => x.getAttribute('data-part') === 'load-more');
+
+await adapter.open();
+const btn = findBtn();
+btn.focus();
+btn.dispatchEvent('click');
+await flush();
+
+adapter.destroy();
+console.log(JSON.stringify({
+  btnRemoved: findBtn() === null,
+  focusDroppedToBody: doc.activeElement === doc.body,
+  activePart: doc.activeElement?.getAttribute('data-part') ?? null,
+  activeTabindex: doc.activeElement?.getAttribute('tabindex') ?? null,
+  activeText: doc.activeElement?.textContent ?? null,
+  loaded: adapter.rows.length,
+}));
+"""
+
+
+def test_closed_ask_page_empty_final_load_more_moves_focus_to_completion_count() -> None:
+    got = _run_js(EMPTY_FINAL_LOAD_MORE_FOCUS_JS)
+    assert got == {
+        "btnRemoved": True,
+        "focusDroppedToBody": False,
+        "activePart": "footer-status",
+        "activeTabindex": "-1",
+        "activeText": "Showing 2 of 2 tasks",
+        "loaded": 2,
     }
