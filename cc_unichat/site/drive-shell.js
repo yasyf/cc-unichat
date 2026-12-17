@@ -326,6 +326,7 @@ function pageOf(id) {
 }
 
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
+const answerSeqOf = (value) => (Number.isInteger(value) ? value : null);
 
 function driveLabel(driveId, drives = view?.drives ?? knownDrives) {
   if (driveId == null) return 'Loading drive';
@@ -882,8 +883,9 @@ function renderNav(ctx) {
 
 function receiptHtml(decId, decision) {
   const rec = receiptFor(decId, decision);
+  const undoSeq = Number.isInteger(decision?.answer_seq) ? ` data-answer-seq="${decision.answer_seq}"` : '';
   const undoBtn = canUndo(decision)
-    ? `<button type="button" class="text-button" data-undo="${esc(decId)}"${isPending(decId) ? ' disabled' : ''}>Undo</button>`
+    ? `<button type="button" class="text-button" data-undo="${esc(decId)}"${undoSeq}${isPending(decId) ? ' disabled' : ''}>Undo</button>`
     : '';
   if (rec) {
     if (rec.phase === 'saving') {
@@ -914,7 +916,10 @@ function receiptHtml(decId, decision) {
     }
     if (rec.phase === 'conflict') {
       const when = rec.answeredAt ? ` · ${esc(clock(rec.answeredAt, view?.zone))}` : '';
-      return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status"><span>Already answered: “${esc(rec.recorded)}”${when} — your tap “${esc(rec.label)}” was not saved</span><span class="ds-receipt-actions">${undoBtn}</span></div>`;
+      const detail = rec.undo
+        ? `Already answered: “${esc(rec.recorded)}”${when} — Undo was not applied`
+        : `Already answered: “${esc(rec.recorded)}”${when} — your tap “${esc(rec.label)}” was not saved`;
+      return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status"><span>${detail}</span><span class="ds-receipt-actions">${undoBtn}</span></div>`;
     }
     if (rec.phase === 'closed') {
       return `<div class="ds-receipt conflict" data-key="receipt-${esc(decId)}" role="status"><span>${esc(rec.closed || 'Closed')} — your tap “${esc(rec.label)}” was not saved</span></div>`;
@@ -1076,7 +1081,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
       closed,
       recordedAnswer,
       picked: closed ? dec?.picked : null,
-      superseded: rec?.phase === 'conflict' ? { attempted: rec.label, recorded: rec.recorded } : null,
+      superseded: rec?.phase === 'conflict' && !rec.undo ? { attempted: rec.label, recorded: rec.recorded } : null,
       receiptHtml: receiptHtml(item.id, dec),
       allowDigitHints: false,
       inline: renderInline,
@@ -1419,8 +1424,9 @@ function scheduleUndoExpiry() {
 
 function isStaleReceipt(rec, dec) {
   if (!rec || !dec) return false;
-  if (rec.phase === 'saved') return Boolean(dec.open) || dec.answer !== rec.label;
-  if (rec.phase === 'conflict') return Boolean(dec.open) || dec.answer !== rec.recorded;
+  const sameSeq = rec.answerSeq == null || dec.answer_seq == null || dec.answer_seq === rec.answerSeq;
+  if (rec.phase === 'saved') return Boolean(dec.open) || dec.answer !== rec.label || !sameSeq;
+  if (rec.phase === 'conflict') return Boolean(dec.open) || dec.answer !== rec.recorded || !sameSeq;
   if (rec.phase === 'closed') return Boolean(dec.open) || Boolean(dec.answer) || dec.closed !== rec.closed;
   if (rec.phase === 'undone') return !dec.open;
   return false;
@@ -1438,9 +1444,27 @@ function reconcileDecisionReceipt(decId, dec) {
     receipts.delete(decId);
     return true;
   }
+  if (rec.phase === 'conflict' && rec.answeredAt == null && (dec.answered_at ?? dec.closed_at) != null) {
+    rec.answeredAt = dec.answered_at ?? dec.closed_at;
+    return true;
+  }
   if (rec.undo && ['undoing', 'confirming', 'uncertain'].includes(rec.phase)) {
     if (dec.open) {
       rec.phase = 'undone';
+      rec.checking = false;
+      return true;
+    }
+    if (!dec.open && dec.answer && rec.answerSeq != null && dec.answer_seq != null && dec.answer_seq !== rec.answerSeq) {
+      rec.phase = 'conflict';
+      rec.recorded = dec.answer;
+      rec.answerSeq = dec.answer_seq;
+      rec.answeredAt = dec.answered_at ?? dec.closed_at ?? null;
+      rec.checking = false;
+      return true;
+    }
+    if (!dec.open && dec.closed) {
+      rec.phase = 'closed';
+      rec.closed = dec.closed;
       rec.checking = false;
       return true;
     }
@@ -1450,6 +1474,7 @@ function reconcileDecisionReceipt(decId, dec) {
     if (!dec.open) {
       rec.checking = false;
       if (dec.answer) {
+        rec.answerSeq = answerSeqOf(dec.answer_seq);
         if (dec.answer === rec.label) {
           rec.phase = 'saved';
           rec.answeredAt = dec.answered_at ?? dec.closed_at ?? null;
@@ -1618,14 +1643,86 @@ async function submitAnswer(decId, label, head) {
   }
 }
 
-async function submitUndo(decId) {
+function applyUndoConflict(decId, rec, payload) {
+  const existing = decisionOf(decId);
+  const currentAnswer = typeof payload.answer === 'string' && payload.answer ? payload.answer : null;
+  const currentSeq = answerSeqOf(payload.answer_seq);
+  const existingSeq = answerSeqOf(existing?.answer_seq);
+  const newerSeq = currentSeq ?? rec.answerSeq;
+  if (existing && !existing.open && existing.answer && existingSeq != null && newerSeq != null && existingSeq > newerSeq) {
+    rec.phase = 'conflict';
+    rec.recorded = existing.answer;
+    rec.answerSeq = existingSeq;
+    rec.answeredAt = existing.answered_at ?? existing.closed_at ?? null;
+    rec.error = payload.error || '';
+    return;
+  }
+  const sameExisting = Boolean(
+    currentAnswer && existing && !existing.open && existing.answer === currentAnswer
+    && (currentSeq == null || existingSeq === currentSeq)
+  );
+  const updated = currentAnswer
+    ? {
+      ...(existing ?? { id: decId, kind: 'decision' }),
+      open: false,
+      answer: currentAnswer,
+      answer_seq: currentSeq,
+      answered_at: sameExisting ? existing.answered_at : null,
+      undo_until: sameExisting ? existing.undo_until : null,
+      picked: sameExisting ? (existing.picked ?? []) : [],
+    }
+    : {
+      ...(existing ?? { id: decId, kind: 'decision' }),
+      open: true,
+      answer: null,
+      answer_seq: null,
+      answered_at: null,
+      undo_until: null,
+      picked: [],
+    };
+  if (view?.decisions && decId in view.decisions) view.decisions[decId] = updated;
+  if (fetchedItems.get(decId)?.kind === 'decision') fetchedItems.set(decId, updated);
+  if (currentAnswer) {
+    if (view?.queue) {
+      if (decId === (queueTargetId() || focusId)) pinClosedSlot(decId, visibleQueueItems(), view.drive);
+      view.queue = view.queue.filter((q) => q.id !== decId);
+    }
+    rec.phase = 'conflict';
+    rec.recorded = currentAnswer;
+    rec.answerSeq = currentSeq;
+    rec.answeredAt = updated.answered_at ?? updated.closed_at ?? null;
+    rec.error = payload.error || '';
+  } else {
+    receipts.delete(decId);
+    if (view?.queue && !view.queue.some((q) => q.id === decId)) {
+      const slot = answeredSlots.get(decId);
+      if (slot && slot.drive === view.drive) {
+        view.queue = [...view.queue];
+        view.queue.splice(Math.min(slot.index, view.queue.length), 0, slot.item);
+        answeredSlots.delete(decId);
+      }
+    }
+  }
+  if (view) writeCachedDrive(view.drive, view);
+}
+
+async function submitUndo(decId, capturedSeq = decisionOf(decId)?.answer_seq) {
   if (!decId) return false;
   if (isPending(decId)) return false;
-  const rec = { phase: 'undoing', label: 'Undo', decision: true, undo: true };
+  const answerSeq = answerSeqOf(capturedSeq);
+  const rec = { phase: 'undoing', label: 'Undo', decision: true, undo: true, answerSeq };
   receipts.set(decId, rec);
   render();
   try {
-    const { status, payload } = await postAct(decId, { action: `undo:${decId}`, value: '' });
+    const { status, payload } = await postAct(decId, { action: `undo:${decId}`, value: '', answer_seq: answerSeq });
+    if (status === 409 && payload && Object.hasOwn(payload, 'answer')) {
+      applyUndoConflict(decId, rec, payload);
+      if (!maybeReload()) {
+        render();
+        fetchItem(decId, true);
+      }
+      return false;
+    }
     if (status !== 200) {
       rec.phase = 'error';
       rec.error = payload?.error || `HTTP ${status}`;
@@ -1645,7 +1742,7 @@ async function submitUndo(decId) {
   } catch {
     if (reconcileDecisionReceipt(decId, decisionOf(decId))) {
       if (!maybeReload()) render();
-      return true;
+      return rec.phase === 'undone';
     }
     rec.phase = 'uncertain';
     rec.checking = false;
@@ -2114,7 +2211,9 @@ document.addEventListener('click', (event) => {
 
   const undoBtn = event.target.closest('[data-undo]');
   if (undoBtn) {
-    submitUndo(undoBtn.dataset.undo);
+    const raw = undoBtn.dataset.answerSeq;
+    const seq = raw !== undefined && raw !== '' ? Number(raw) : null;
+    submitUndo(undoBtn.dataset.undo, answerSeqOf(seq));
     return;
   }
 
@@ -2298,7 +2397,7 @@ document.addEventListener('keydown', (event) => {
     const preview = ctx?.item ? activeAppletPreview(ctx.item.id) : null;
     if (appletPreview.handleAppletKeydown(event, { item: ctx?.item, preview, store: previewStore, route, onUpdate: () => render(), allowDigitPractice: false })) return;
     const dec = ctx?.item ? decisionOf(ctx.item.id) : null;
-    if (ctx?.item && canUndo(dec)) { event.preventDefault(); submitUndo(ctx.item.id); }
+    if (ctx?.item && canUndo(dec)) { event.preventDefault(); submitUndo(ctx.item.id, Number.isInteger(dec?.answer_seq) ? dec.answer_seq : null); }
   }
 });
 
