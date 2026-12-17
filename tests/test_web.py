@@ -8350,6 +8350,7 @@ async def test_drive_shell_drops_removed_decision_from_waiting_count_after_undo(
                         "visibleQueueItems",
                         "isStaleReceipt",
                         "reconcileDecisionReceipt",
+                        "streamAtOrPast",
                         "handleStreamMessage",
                     )
                 ),
@@ -25451,3 +25452,219 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
         }, (name, got["editUnambiguous"])
     assert act_posts == [] and daemon.state[dec_ans].open is False and daemon.state[dec_ans].answer == "Keep"
 
+
+def test_drive_shell_orders_undo_conflict_refresh_against_stream_by_revision() -> None:
+    site = (web.SITE / "drive-shell.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    script = "\n".join(
+        [
+            "const nowSec = 1_700_000_100, futureSec = nowSec + 600, decId = 'dec-1';",
+            "Date.now = () => nowSec * 1000;",
+            "const VIEW_MAPS = new Set(['pages', 'tasks', 'asks', 'decisions', 'changes', 'citations', 'links']);",
+            "const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);",
+            "const fetchedItems = new Map(), itemFetchSeq = new Map(), decisionSeenGen = new Map();",
+            "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
+            "let view = null, route = { page: 'queue', id: decId, params: new URLSearchParams() };",
+            "let streamDrive = null, knownDrives = [], switchSeq = 0, switching = null;",
+            "let refreshing = false, staleAsOf = null, focusId = decId, reloadPending = false;",
+            "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0;",
+            "const pageAssets = '';",
+            "const esc = (s) => String(s ?? '');",
+            "const controlKey = (...parts) => parts.join(':');",
+            "const undoControlKey = (id, seq) => controlKey('undo', id, seq ?? '');",
+            "const clock = () => '12:00', clockMs = () => '12:00';",
+            "const isPending = (k) => inFlight.has(k) || UNRESOLVED_PHASES.has(receipts.get(k)?.phase);",
+            "const canUndo = (d) => d?.undo_until != null && Date.now() / 1000 < d.undo_until;",
+            "const answerSeqOf = (v) => (Number.isInteger(v) ? v : (typeof v === 'string' && /^\\d+$/.test(v)"
+            " ? Number(v) : null));",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: 'tok' } : null);",
+            "const writeCachedDrive = () => {}, stopSwitchTimer = () => {}, syncDriveHash = () => {};",
+            "const markStalePages = () => {}, maybeReload = () => false, markPaint = () => {};",
+            "const prefetchWaitingPages = () => {}, connectStream = () => {}, restorePreviewScroll = () => {};",
+            "const resolveUnknownItem = async () => null, render = () => {};",
+            "const changeOf = () => null, citationOf = () => null, laneAliasHref = () => null;",
+            *(
+                fn(n)
+                for n in (
+                    "applyView",
+                    "decisionOf",
+                    "queueTargetId",
+                    "pinClosedSlot",
+                    "openQueueItems",
+                    "visibleQueueItems",
+                    "receiptHtml",
+                    "isStaleReceipt",
+                    "receiptFor",
+                    "reconcileDecisionReceipt",
+                    "streamAtOrPast",
+                    "applyUndoConflict",
+                    "handleStreamMessage",
+                )
+            ),
+            *(fn(n, async_=True) for n in ("fetchItem", "recheckDecision", "postAct", "submitUndo")),
+            "const pendingFetches = [], rawFetchItem = fetchItem;",
+            "fetchItem = (...args) => { const p = rawFetchItem(...args); pendingFetches.push(p); return p; };",
+            "const drainFetches = () => Promise.all(pendingFetches.splice(0));",
+            "const actQueue = [], itemQueue = [];",
+            "const resp = (status, data) => ({ status, ok: status >= 200 && status < 300, json: async () => data });",
+            "globalThis.fetch = async (url) => {",
+            "  const u = String(url);",
+            "  const next = u.startsWith('/api/item/') ? itemQueue.shift() : actQueue.shift();",
+            "  return typeof next === 'function' ? await next() : next;",
+            "};",
+            "const opts = ['Alpha', 'Beta', 'Gamma'];",
+            "const qItem = { id: decId, kind: 'decision', title: 'Choose cache rollout mode', options: opts };",
+            "const openRow = () => ({ id: decId, open: true, answer: null, answer_seq: null, answered_at: null,",
+            "  undo_until: null, options: opts, title: qItem.title });",
+            "const ansRow = (answer, answer_seq, undo_until) => ({ id: decId, open: false, answer, answer_seq,",
+            "  answered_at: nowSec - 2, undo_until, options: opts, title: qItem.title });",
+            "const alpha = () => ansRow('Alpha', 6, futureSec);",
+            "const beta = () => ansRow('Beta', 8, futureSec);",
+            "const gamma = () => ansRow('Gamma', 10, null);",
+            "const reset = () => {",
+            "  view = null; lastStreamSeq = 0; streamMsgGen = 0; decisionGen = 0; itemFetchGen = 0;",
+            "  fetchedItems.clear(); itemFetchSeq.clear(); decisionSeenGen.clear();",
+            "  receipts.clear(); inFlight.clear(); answeredSlots.clear(); pendingFetches.length = 0;",
+            "  handleStreamMessage(0, { history: [], seq: 4, view: { drive: 'ask-1', drive_title: 'Cache sync',",
+            "    drives: [{ id: 'ask-1', title: 'Cache sync' }], zone: 'UTC', queue: [qItem],",
+            "    decisions: { [decId]: openRow() }, pages: {}, asks: {}, tasks: {}, changes: {},",
+            "    citations: {}, links: {}, runs: [] } });",
+            "  handleStreamMessage(0, { seq: 6, view: { queue: [], decisions: { [decId]: alpha() } } });",
+            "};",
+            "const deferItem = (row) => {",
+            "  let release, ready;",
+            "  ready = new Promise((r) => {",
+            "    itemQueue.push(() => new Promise((res) => { release = () => res(resp(200, row)); r(); }));",
+            "  });",
+            "  return { ready, release: () => release() };",
+            "};",
+            "const snap = () => {",
+            "  const dec = decisionOf(decId), html = receiptHtml(decId, dec);",
+            "  return {",
+            "    open: Boolean(dec?.open), answer: dec?.answer ?? null, answerSeq: dec?.answer_seq ?? null,",
+            "    hasReceipt: receipts.has(decId), hasFetched: fetchedItems.has(decId),",
+            "    inOpenQueue: openQueueItems().some((q) => q.id === decId),",
+            "    inVisibleQueue: visibleQueueItems().some((q) => q.id === decId),",
+            "    hasUndo: html.includes('data-undo='),",
+            "    undoSeq: html.match(/data-answer-seq=\"(\\d+)\"/)?.[1] ?? null,",
+            "    receiptText: html.replace(/<[^>]+>/g, ''),",
+            "  };",
+            "};",
+            "(async () => {",
+            "  reset();",
+            "  actQueue.push(resp(409, { error: 'Already changed', answer: 'Beta', answer_seq: 8 }));",
+            "  let gate = deferItem({ kind: 'decision', ...openRow() });",
+            "  await submitUndo(decId, 6);",
+            "  await gate.ready;",
+            "  handleStreamMessage(0, { seq: 6, view: { queue: [], decisions: { [decId]: alpha() } } });",
+            "  gate.release();",
+            "  await drainFetches();",
+            "  const reopenedAfterDelayedAlpha = snap();",
+            "  handleStreamMessage(0, { seq: 8, view: { queue: [], decisions: { [decId]: beta() } } });",
+            "  const reopenedAfterBufferedBeta = snap();",
+            "  handleStreamMessage(0, { seq: 9, view: {} });",
+            "  const reopenedAfterUnrelatedSeq9 = snap();",
+            "  handleStreamMessage(0, { seq: 10, view: { queue: [], decisions: { [decId]: gamma() } } });",
+            "  const reopenedThenNewerGamma = snap();",
+            "",
+            "  reset();",
+            "  actQueue.push(resp(409, { error: 'Already changed', answer: 'Beta', answer_seq: 8 }));",
+            "  itemQueue.push(resp(200, { kind: 'decision', ...gamma() }));",
+            "  await submitUndo(decId, 6);",
+            "  await drainFetches();",
+            "  const gammaAfterGet = snap();",
+            "  handleStreamMessage(0, { seq: 8, view: { queue: [], decisions: { [decId]: beta() } } });",
+            "  const gammaAfterBufferedBeta = snap();",
+            "  handleStreamMessage(0, { seq: 9, view: { queue: [qItem], decisions: { [decId]: openRow() } } });",
+            "  const gammaAfterBufferedReopen = snap();",
+            "  handleStreamMessage(0, { seq: 11, view: { queue: [qItem], decisions: { [decId]: openRow() } } });",
+            "  const gammaThenNewerReopen = snap();",
+            "",
+            "  reset();",
+            "  actQueue.push(resp(409, { error: 'Already changed', answer: 'Beta', answer_seq: 8 }));",
+            "  gate = deferItem({ kind: 'decision', ...openRow() });",
+            "  await submitUndo(decId, 6);",
+            "  await gate.ready;",
+            "  handleStreamMessage(0, { seq: 10, view: { queue: [], decisions: { [decId]: gamma() } } });",
+            "  gate.release();",
+            "  await drainFetches();",
+            "  const newerGammaBeatReopenedGet = snap();",
+            "",
+            "  reset();",
+            "  actQueue.push(resp(409, { error: 'Already changed', answer: 'Beta', answer_seq: 8 }));",
+            "  gate = deferItem({ kind: 'decision', ...gamma() });",
+            "  await submitUndo(decId, 6);",
+            "  await gate.ready;",
+            "  handleStreamMessage(0, { seq: 11, view: { queue: [qItem], decisions: { [decId]: openRow() } } });",
+            "  gate.release();",
+            "  await drainFetches();",
+            "  const newerReopenBeatGammaGet = snap();",
+            "",
+            "  reset();",
+            "  actQueue.push(resp(409, { error: 'Already open', answer: null, answer_seq: null }));",
+            "  gate = deferItem({ kind: 'decision', ...openRow() });",
+            "  await submitUndo(decId, 6);",
+            "  await gate.ready;",
+            "  handleStreamMessage(0, { seq: 6, view: { queue: [], decisions: { [decId]: alpha() } } });",
+            "  gate.release();",
+            "  await drainFetches();",
+            "  const open409AfterDelayedAlpha = snap();",
+            "  handleStreamMessage(0, { seq: 6, view: { queue: [], decisions: { [decId]: alpha() } } });",
+            "  const open409AfterSecondAlpha = snap();",
+            "  handleStreamMessage(0, { seq: 8, view: { queue: [], decisions: { [decId]: beta() } } });",
+            "  const open409ThenNewerBeta = snap();",
+            "",
+            "  console.log(JSON.stringify({",
+            "    reopenedAfterDelayedAlpha, reopenedAfterBufferedBeta, reopenedAfterUnrelatedSeq9,",
+            "    reopenedThenNewerGamma, gammaAfterGet, gammaAfterBufferedBeta, gammaAfterBufferedReopen,",
+            "    gammaThenNewerReopen, newerGammaBeatReopenedGet, newerReopenBeatGammaGet,",
+            "    open409AfterDelayedAlpha, open409AfterSecondAlpha, open409ThenNewerBeta,",
+            "  }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+
+    for key in (
+        "reopenedAfterDelayedAlpha",
+        "reopenedAfterBufferedBeta",
+        "reopenedAfterUnrelatedSeq9",
+        "open409AfterDelayedAlpha",
+        "open409AfterSecondAlpha",
+    ):
+        assert got[key] == {
+            "open": True,
+            "answer": None,
+            "answerSeq": None,
+            "hasReceipt": False,
+            "hasFetched": True,
+            "inOpenQueue": True,
+            "inVisibleQueue": True,
+            "hasUndo": False,
+            "undoSeq": None,
+            "receiptText": "",
+        }, (key, got[key])
+
+    for key in ("reopenedThenNewerGamma", "newerGammaBeatReopenedGet"):
+        assert got[key]["open"] is False and got[key]["answer"] == "Gamma", (key, got[key])
+        assert got[key]["answerSeq"] == 10 and got[key]["hasFetched"] is False, (key, got[key])
+        assert got[key]["hasReceipt"] is False and got[key]["hasUndo"] is False, (key, got[key])
+
+    for key in ("gammaAfterGet", "gammaAfterBufferedBeta", "gammaAfterBufferedReopen"):
+        assert got[key]["open"] is False and got[key]["answer"] == "Gamma", (key, got[key])
+        assert got[key]["answerSeq"] == 10 and got[key]["hasReceipt"] is False, (key, got[key])
+        assert got[key]["hasFetched"] is True and got[key]["inVisibleQueue"] is True, (key, got[key])
+        assert got[key]["hasUndo"] is False and "Recorded · Gamma" in got[key]["receiptText"], (key, got[key])
+
+    for key in ("gammaThenNewerReopen", "newerReopenBeatGammaGet"):
+        assert got[key]["open"] is True and got[key]["answer"] is None, (key, got[key])
+        assert got[key]["hasFetched"] is False and got[key]["inOpenQueue"] is True, (key, got[key])
+        assert got[key]["hasReceipt"] is False and got[key]["hasUndo"] is False, (key, got[key])
+
+    beta = got["open409ThenNewerBeta"]
+    assert beta["open"] is False and beta["answer"] == "Beta" and beta["answerSeq"] == 8, beta
+    assert beta["hasFetched"] is False and beta["hasUndo"] is True and beta["undoSeq"] == "8", beta
