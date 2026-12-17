@@ -7474,11 +7474,11 @@ async def test_digit_undo_and_merge_pressed_in_an_image_lightbox_record_nothing_
         ["u", True, 1, True, False, None],
         ["Escape", True, 1, False, False, None],
         ["u", True, 2, False, True, None],
-        ["a", True, 2, True, True, None],
-        ["Escape", True, 2, False, True, None],
-        ["a", True, 3, False, True, H1],
+        ["a", True, 3, True, True, None],
+        ["Escape", True, 3, False, True, None],
+        ["a", True, 4, False, True, H1],
     ]
-    assert got["acts"] == [f"key:{dec}", f"key:{dec}", f"key:{APPROVAL}"]
+    assert got["acts"] == [f"key:{dec}", f"key:{dec}", f"review:{PR}", f"key:{APPROVAL}"]
 
 
 def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
