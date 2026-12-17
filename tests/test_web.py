@@ -9409,13 +9409,17 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
 
       frame.src = '/?shell=drive#/';
       await waitFor(() => (
-        doc()?.documentElement?.dataset?.shell === 'drive'
+        win().location.search === '?shell=drive'
+        && doc()?.documentElement?.dataset?.shell === 'drive'
         && Boolean(doc()?.querySelector('.ds-switcher .drive-current'))
       ), 'root-hash-stays-in-shell');
       const rootShell = doc().documentElement.dataset.shell;
 
       frame.src = `/?shell=drive&clearCache=1#/queue/${{dec1}}?drive=${{d1}}`;
-      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`)), 'pick-btn');
+      await waitFor(() => (
+        win().location.search.includes('clearCache=1')
+        && Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+      ), 'pick-btn');
       await fetch('/test/arm-stale-fetch');
       doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
       for (let i = 0; i < 80; i++) {{
@@ -9444,7 +9448,8 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
       await fetch('/test/hold-d1');
       frame.src = `/?shell=drive#/item/${{dec1}}?drive=${{d1}}`;
       await waitFor(() => (
-        doc()?.querySelector('.ds-state')?.innerText?.includes('refreshing')
+        win().location.search === '?shell=drive'
+        && doc()?.querySelector('.ds-state')?.innerText?.includes('refreshing')
         && recText().includes('Allow overlap')
       ), 'cached-reopen');
       const cachedReopen = {{
@@ -9462,7 +9467,8 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
         await new Promise((r) => setTimeout(r, 25));
       }}
       await waitFor(() => (
-        doc()?.querySelector('.ds-state')?.innerText?.includes('refreshing')
+        win().location.search.includes('reopen=1')
+        && doc()?.querySelector('.ds-state')?.innerText?.includes('refreshing')
         && doc()?.querySelector('.ds-loading-title')?.textContent?.includes('Opening decision')
       ), 'cached-reopen-dec2-loading');
       await fetch('/test/release-d1');
