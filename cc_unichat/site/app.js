@@ -3468,14 +3468,14 @@ function renderReceipt() {
   const superseded = lastAnswer?.answer_seq != null && decision?.answer_seq != null && decision.answer_seq !== lastAnswer.answer_seq;
   if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && fetchedItems.get(lastAnswer.id) !== null && (!decision || superseded || (!current?.saved && !canUndo(decision)))) lastAnswer = null;
   const named = lastAnswer && namedDecision();
-  if (lastAnswer && (lastAnswer.drive !== view.drive || (named != null && named !== lastAnswer.id))) return patch('#receipt', '');
   const what = lastAnswer && `${lastAnswer.question ? `${esc(lastAnswer.question)} · ` : ''}${esc(lastAnswer.label)}`;
   const undo = lastAnswer && (current?.saved || canUndo(decision)) ? `<button ${undoAttr(lastAnswer.id, decision, current)}>Undo <kbd>u</kbd></button>` : '';
   const html = !lastAnswer ? ''
     : current?.error ? `<span class="action-error">${esc(current.error)}</span>`
       : current?.uncertain ? `<span class="muted">${esc(current.uncertain)}</span>`
         : current?.pending ? `<span class="muted">${current.undo ? 'Undoing…' : 'Sending…'}</span>`
-          : `<span>${current?.saved ? '✓ Saved · ' : ''}${what}</span>${undo}`;
+          : lastAnswer.drive !== view.drive || (named != null && named !== lastAnswer.id) ? ''
+            : `<span>${current?.saved ? '✓ Saved · ' : ''}${what}</span>${undo}`;
   patch('#receipt', html);
 }
 
