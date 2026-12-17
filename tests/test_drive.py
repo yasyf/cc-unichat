@@ -8356,3 +8356,181 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
         if daemon.timer is not None:
             daemon.timer.cancel()
         daemon.log.db.close()
+
+
+async def test_start_window_exhausted_without_or_with_stale_frees_at_suspends_review_and_refreshes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1797462000.0]
+    frees_at, frees_iso = 1797465600.0, "2026-12-17T00:00:00Z"
+    missing_err = (
+        "cc-remote: boat api HTTP 429 (start_window_exhausted): day start window exhausted "
+        "(limit 924, cause plan); the provider returned no machine ID for ccu-1"
+    )
+    stale_err = (
+        "cc-remote: boat api HTTP 429 (start_window_exhausted): minute start window exhausted "
+        f"(limit 12, cause plan, freesAt {frees_iso}); the provider returned no machine ID for ccu-2"
+    )
+    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "REPOS", {})
+    monkeypatch.setitem(hosts.PROFILES["role"], "review", {**hosts.PROFILES["role"]["review"], "host": "remote"})
+    monkeypatch.setattr(run, "detach", lambda *_, **__: 42)
+    monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
+    monkeypatch.setattr(run, "refresh_remote_config", lambda *_, **__: asyncio.sleep(0))
+    monkeypatch.setattr(run, "identities", lambda: ("true", {}))
+
+    claims, checks = [], []
+    claim_err: list[str | None] = [missing_err]
+    replies: list[tuple[int, str]] = [
+        (0, json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0.05})),
+        (1, "boat: unavailable"),
+        (
+            0,
+            json.dumps(
+                {
+                    "ok": True,
+                    "canStart": False,
+                    "nextStartDollars": None,
+                    "startWindowFull": {"window": "day", "limit": 924, "freesAt": frees_iso},
+                }
+            ),
+        ),
+        (
+            0,
+            json.dumps(
+                {
+                    "ok": True,
+                    "canStart": False,
+                    "nextStartDollars": None,
+                    "startWindowFull": {"window": "minute", "limit": 12, "freesAt": frees_iso},
+                }
+            ),
+        ),
+        (0, json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0})),
+    ]
+
+    async def fake_spawned(*argv: str, **_: Any) -> tuple[int, str]:
+        if argv[:3] == ("cc-remote", "pool", "claim"):
+            claims.append(argv[3])
+            if claim_err[0] is not None:
+                return 1, claim_err[0]
+            return 0, json.dumps({"workspace": f"ws-{len(claims)}", "machine": f"bx_{len(claims)}"})
+        if argv == ("boat", "limits", "--json", "--no-update"):
+            checks.append(now[0])
+            return replies.pop(0)
+        return 0, ""
+
+    monkeypatch.setattr(run, "spawned", fake_spawned)
+
+    async def start_exec(effect_id: str, effect: Effect, state: State) -> Outcome:
+        task = state.subjects.get(effect.data["about"])
+        if isinstance(task, Task) and hosts.boxed(task):
+            return await run.start(effect_id, effect, state)
+        started = {"stream": str(tmp_path / f"{effect_id}.jsonl"), "pid": None, "host": "local"}
+        return "run.started", effect.data["run"], started
+
+    async def noop(*_: Any) -> Outcome:
+        return None
+
+    async def settle_running(d: Daemon) -> None:
+        while d.running:
+            await asyncio.gather(*list(d.running))
+
+    execs = {
+        "run.start": start_exec,
+        "run.follow": noop,
+        "host.release": noop,
+        "hold.check": run.hold_check,
+        "judge": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: now[0])
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+        daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+        defn = {
+            "deliverable": "Keep remote reviews alive when start_window_exhausted lacks usable freesAt",
+            "items": [
+                {"id": "w1", "worker": "research", "brief": "Work 1", "criteria": [{"text": "Review 1"}]},
+                {
+                    "id": "w2",
+                    "worker": "research",
+                    "brief": "Work 2",
+                    "criteria": [{"text": "Review 2"}],
+                    "after": ["w1"],
+                },
+            ],
+        }
+        st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+        w1, w2 = st["tasks"]["w1"], st["tasks"]["w2"]
+        r1, r2 = f"{w1}.review", f"{w2}.review"
+        await settle_running(daemon)
+
+        # Missing freesAt suspends w1.review without retrying starts and runs read-only capacity refresh.
+        daemon.submit("run.ended", live_run(daemon.state, w1), {"outcome": "ok", "result": "w1 done"})
+        await settle_running(daemon)
+        hold = daemon.state[hosts.HOLD_BOX]
+        assert isinstance(hold, Hold) and hold.open and hold.check == hold.wait.deadline
+        assert len(claims) == 1 and len(checks) == 1
+        assert daemon.state[r1].open and daemon.state[r1].wait == until(hosts.HOLD_BOX)
+        assert [r.outcome for r in daemon.state.of(Run) if r.about == r1] == ["held"]
+        assert daemon.state[w1].needs.get("reworks", 0) == 0 and not daemon.state.defects
+        assert not dangling(daemon.state) and not stalled(daemon.state)
+        t_st, t_why, _, _ = pages.task_info(daemon.state, daemon.state[r1], [], at=now[0])
+        assert t_st == "held" and t_why and "limit 924" in t_why and "frees" not in t_why
+        assert "frees" not in spend.live(daemon.state, now[0])
+        assert "frees" not in run.projection(daemon.state, "lane-a")["holds"][0]
+
+        # Failed refresh keeps hold without retrying starts; next refresh obtains usable freesAt.
+        now[0] += 60.0
+        daemon.drain()
+        await settle_running(daemon)
+        assert len(claims) == 1 and len(checks) == 2 and daemon.state[hosts.HOLD_BOX].open and not daemon.state.defects
+        now[0] += 60.0
+        daemon.drain()
+        await settle_running(daemon)
+        hold = daemon.state[hosts.HOLD_BOX]
+        assert hold.open and hold.wait.deadline == frees_at and hold.check is None
+        assert len(claims) == 1 and len(checks) == 3
+        assert "frees" in spend.live(daemon.state, now[0])
+        assert "frees" in run.projection(daemon.state, "lane-a")["holds"][0]
+
+        # At refreshed freesAt, hold releases and w1.review completes without rework.
+        claim_err[0] = None
+        now[0] = frees_at
+        daemon.drain()
+        await settle_running(daemon)
+        assert not daemon.state[hosts.HOLD_BOX].open and len(claims) == 2
+        daemon.submit("run.ended", live_run(daemon.state, r1), {"outcome": "ok", "result": _verdict(True)})
+        await settle_running(daemon)
+        assert not daemon.state[r1].open and daemon.state[r1].outcome == "ok"
+
+        # Stale freesAt (<= append time) on w2.review also suspends, ignores stale refresh, then wakes on free capacity.
+        claim_err[0] = stale_err
+        daemon.submit("run.ended", live_run(daemon.state, w2), {"outcome": "ok", "result": "w2 done"})
+        await settle_running(daemon)
+        hold2 = daemon.state[hosts.HOLD_BOX]
+        assert hold2.open and hold2.check == hold2.wait.deadline and len(claims) == 3 and len(checks) == 4
+        assert daemon.state[r2].open and daemon.state[r2].wait == until(hosts.HOLD_BOX)
+        assert [r.outcome for r in daemon.state.of(Run) if r.about == r2] == ["held"]
+        assert daemon.state[w2].needs.get("reworks", 0) == 0 and not daemon.state.defects
+
+        claim_err[0] = None
+        now[0] += 60.0
+        daemon.drain()
+        await settle_running(daemon)
+        assert not daemon.state[hosts.HOLD_BOX].open and len(claims) == 4 and len(checks) == 5
+        daemon.submit("run.ended", live_run(daemon.state, r2), {"outcome": "ok", "result": _verdict(True)})
+        await settle_running(daemon)
+        assert all(not daemon.state[tid].open and daemon.state[tid].outcome == "ok" for tid in (w1, r1, w2, r2))
+        assert daemon.state[w2].needs.get("reworks", 0) == 0 and not daemon.state.defects
+        assert not dangling(daemon.state) and not stalled(daemon.state)
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*daemon.running, return_exceptions=True)
+        if daemon.timer is not None:
+            daemon.timer.cancel()
+        daemon.log.db.close()
