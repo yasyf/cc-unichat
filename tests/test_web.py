@@ -14773,6 +14773,333 @@ async def test_drive_shell_wrong_drive_queue_link_never_shows_another_decisions_
 
 
 @pytest.mark.anyio
+async def test_drive_shell_shortcuts_ignore_covered_controls_and_act_when_exposed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/birch", {"text": "Birch sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-birch", "channel": None})
+    daemon.submit("task", d1, {"brief": "Verify birch snapshots", "needs": {"node": "work"}})
+    task1 = next(t.id for t in daemon.state.of(Task) if t.ask == d1)
+    run1 = next(r.id for r in daemon.state.of(Run) if r.about == task1)
+
+    pr_id, h_merge = "acme/birch#19", "4" * 40
+    daemon.submit("change.reported", pr_id, {"run": run1, "head": h_merge})
+    daemon.submit(
+        "change.read",
+        pr_id,
+        {"asked": h_merge, "head": h_merge, **READ, "title": "feat: Rotate birch keys", "branch": "birch-keys"},
+    )
+    daemon.submit("change.graded", pr_id, {"head": h_merge, "read": h_merge, "kind": None, "verdict": "green"})
+    app_id = daemon.state[pr_id].approval
+    assert app_id is not None and daemon.state[app_id].open
+    daemon.submit(
+        "page",
+        app_id,
+        {
+            "page": f"page-{app_id}",
+            "title": "Rotate birch keys",
+            "blocks": [
+                {
+                    "kind": "table",
+                    "columns": ["Stage", "Note"],
+                    "rows": [[f"Step {i}", f"Synthetic approval check row {i}"] for i in range(1, 25)],
+                }
+            ],
+        },
+    )
+
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Keep nightly snapshot?",
+                "blocks": [
+                    {"kind": "options", "options": [{"label": "Keep nightly"}, {"label": "Drop nightly"}]},
+                    {"kind": "text", "text": "{ruling-7|Retention policy} governs nightly snapshots."},
+                    {
+                        "kind": "table",
+                        "columns": ["Slot", "Status"],
+                        "rows": [[f"Window {i}", f"Synthetic retention row {i}"] for i in range(1, 25)],
+                    },
+                ],
+            }
+        },
+    )
+    dec_id = f"dec-{daemon.state.seq}"
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-7",
+                wait=None,
+                words=(
+                    "Keep at least fourteen nightly snapshots before pruning cold archives, verify checksums after "
+                    "every compaction pass, retain one weekly checkpoint across month boundaries, keep audit metadata "
+                    "for two billing cycles, and confirm restore drills pass before lowering retention."
+                ),
+                scope="birch-retention",
+                at=1_700_000_100.0,
+                source="note-7",
+            )
+        )
+    )
+
+    channel = web.Web(daemon)
+    orig_act = channel.act
+    act_posts: list[tuple[str, str, str | None]] = []
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append((body["action"], str(body.get("value", "")), body.get("head")))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    async def drive_visibility(devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": False},
+            session,
+        )
+        await devtools.call("Page.navigate", {"url": url}, session)
+
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        pick_sel = f'[data-answer="{dec_id}"][data-value="Keep nightly"]'
+        undo_sel = f'[data-undo="{dec_id}"]:not([disabled])'
+        merge_sel = f'[data-answer="{app_id}"][data-value="Merge"][data-head="{h_merge}"]'
+
+        async def press(key: str, code: str, text: str, vk: int) -> None:
+            for kind in ("keyDown", "keyUp"):
+                ev = {"type": kind, "key": key, "code": code, "text": text, "windowsVirtualKeyCode": vk}
+                await devtools.call("Input.dispatchKeyEvent", ev, session)
+
+        async def click_sel(selector: str, label: str) -> None:
+            x, y = await _cdp_hit(devtools, session, f"document.querySelector({json.dumps(selector)})", label)
+            await _cdp_click(devtools, session, x, y)
+
+        await _cdp_poll(
+            devtools,
+            session,
+            f"Boolean(document.querySelector({json.dumps(pick_sel)})) && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            "dec-ready",
+        )
+        await click_sel(".ds-detail-fold > summary", "open-dec-details")
+        await _cdp_poll(devtools, session, "Boolean(document.querySelector('.cite-link[data-cite-id=\"ruling-7\"]'))", "cite-ready")
+
+        # 1. Focused Pick fully covered by the real citation popover (role=dialog)
+        cite_x, cite_y = await devtools.evaluate(
+            f"""(async () => {{
+              const cite = document.querySelector('.cite-link[data-cite-id="ruling-7"]');
+              const top = cite.getBoundingClientRect().top + window.scrollY;
+              window.scrollTo(0, Math.max(0, top - (window.innerHeight - 44)));
+              await {raf2};
+              const r = cite.getBoundingClientRect();
+              return [r.left + r.width / 2, r.top + r.height / 2];
+            }})()""",
+            session,
+        )
+        await _cdp_click(devtools, session, float(cite_x), float(cite_y))
+        await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover:not([hidden])'))", "cite-pop-open")
+        cite_cover = await devtools.evaluate(
+            f"""(async () => {{
+              const pick = document.querySelector({json.dumps(pick_sel)});
+              const pop = document.querySelector('#cite-popover');
+              pick.focus({{ preventScroll: true }});
+              await {raf2};
+              const pr = pick.getBoundingClientRect(), cr = pop.getBoundingClientRect();
+              const hit = document.elementFromPoint(pr.left + pr.width / 2, pr.top + pr.height / 2);
+              return {{
+                role: pop.getAttribute('role'),
+                fullyCovered: cr.left <= pr.left && cr.right >= pr.right && cr.top <= pr.top && cr.bottom >= pr.bottom,
+                hitInPopover: Boolean(hit?.closest('#cite-popover')),
+                activeIsPick: document.activeElement === pick,
+              }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await press(" ", "Space", " ", 32)
+        await asyncio.sleep(0.12)
+        after_covered_pick = {
+            "posts": len(act_posts),
+            "popStillOpen": await devtools.evaluate("Boolean(document.querySelector('#cite-popover:not([hidden])'))", session),
+        }
+
+        # Positive control: Escape closes popover, exposing focused Pick so Enter submits
+        await press("Escape", "Escape", "", 27)
+        await _cdp_poll(devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "cite-pop-closed")
+        exposed_pick = await devtools.evaluate(
+            f"""(() => {{
+              const pick = document.querySelector({json.dumps(pick_sel)});
+              const pr = pick.getBoundingClientRect();
+              const hit = document.elementFromPoint(pr.left + pr.width / 2, pr.top + pr.height / 2);
+              return {{ hitIsPick: Boolean(hit && pick.contains(hit)), activeIsPick: document.activeElement === pick }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(undo_sel)}))", "pick-saved")
+        after_exposed_pick = {"posts": len(act_posts)}
+
+        # 2. Undo hidden under sticky header ignores u and focused Enter; visible Undo responds to u
+        undo_cover = await devtools.evaluate(
+            f"""(async () => {{
+              const undo = document.querySelector({json.dumps(undo_sel)});
+              const docTop = undo.getBoundingClientRect().top + window.scrollY;
+              window.scrollTo(0, Math.max(0, docTop - 10));
+              await {raf2};
+              const ur = undo.getBoundingClientRect();
+              const hr = document.querySelector('#ds-header').getBoundingClientRect();
+              const hit = document.elementFromPoint(ur.left + ur.width / 2, ur.top + ur.height / 2);
+              document.activeElement?.blur?.();
+              return {{
+                underHeader: ur.top >= 0 && ur.bottom <= hr.bottom,
+                hitInHeader: Boolean(hit?.closest('#ds-header')),
+              }};
+            }})()""",
+            session,
+        )
+        await press("u", "KeyU", "u", 85)
+        await devtools.evaluate(f"document.querySelector({json.dumps(undo_sel)})?.focus({{ preventScroll: true }})", session)
+        await press("Enter", "Enter", "\r", 13)
+        await asyncio.sleep(0.12)
+        after_covered_undo = {"posts": len(act_posts)}
+
+        exposed_undo = await devtools.evaluate(
+            f"""(async () => {{
+              window.scrollTo(0, 0);
+              document.activeElement?.blur?.();
+              await {raf2};
+              const undo = document.querySelector({json.dumps(undo_sel)});
+              const ur = undo.getBoundingClientRect();
+              const hit = document.elementFromPoint(ur.left + ur.width / 2, ur.top + ur.height / 2);
+              return Boolean(hit && undo.contains(hit));
+            }})()""",
+            session,
+        )
+        await press("u", "KeyU", "u", 85)
+        await _cdp_poll(devtools, session, f"Boolean(document.querySelector({json.dumps(pick_sel)}))", "undo-reopened")
+        after_exposed_undo = {"posts": len(act_posts)}
+
+        # 3. Focused Merge under sticky header ignores Enter/Space; visible Merge submits on Enter
+        await click_sel(f'.ds-nav-list a[href*="{app_id}"]', "nav-merge")
+        await _cdp_poll(
+            devtools,
+            session,
+            f"Boolean(document.querySelector({json.dumps(merge_sel)})) && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            "merge-ready",
+        )
+        await click_sel(".ds-detail-fold > summary", "open-merge-details")
+        await _cdp_poll(
+            devtools,
+            session,
+            "document.documentElement.scrollHeight > window.innerHeight + 350",
+            "merge-scrollable",
+        )
+        merge_cover = await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector({json.dumps(merge_sel)});
+              const docTop = btn.getBoundingClientRect().top + window.scrollY;
+              window.scrollTo(0, Math.max(0, docTop - 8));
+              await {raf2};
+              btn.focus({{ preventScroll: true }});
+              await {raf2};
+              const br = btn.getBoundingClientRect();
+              const hr = document.querySelector('#ds-header').getBoundingClientRect();
+              const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+              return {{
+                underHeader: br.top >= 0 && br.bottom <= hr.bottom,
+                hitInHeader: Boolean(hit?.closest('#ds-header')),
+                activeIsMerge: document.activeElement === btn,
+              }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await press(" ", "Space", " ", 32)
+        await asyncio.sleep(0.12)
+        after_covered_merge = {"posts": len(act_posts)}
+
+        exposed_merge = await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector({json.dumps(merge_sel)});
+              btn.scrollIntoView({{ block: 'center', inline: 'center' }});
+              await {raf2};
+              const br = btn.getBoundingClientRect();
+              const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+              return {{ hitIsMerge: Boolean(hit && btn.contains(hit)), activeIsMerge: document.activeElement === btn }};
+            }})()""",
+            session,
+        )
+        await press("Enter", "Enter", "\r", 13)
+        await _cdp_poll(devtools, session, f'Boolean(document.querySelector(\'[data-undo="{app_id}"]:not([disabled])\'))', "merge-saved")
+
+        return json.dumps(
+            {
+                "citeCover": cite_cover,
+                "afterCoveredPick": after_covered_pick,
+                "exposedPick": exposed_pick,
+                "afterExposedPick": after_exposed_pick,
+                "undoCover": undo_cover,
+                "afterCoveredUndo": after_covered_undo,
+                "exposedUndo": exposed_undo,
+                "afterExposedUndo": after_exposed_undo,
+                "mergeCover": merge_cover,
+                "afterCoveredMerge": after_covered_merge,
+                "exposedMerge": exposed_merge,
+            }
+        ), b""
+
+    monkeypatch.setattr(picture, "drive", drive_visibility)
+    try:
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_id}?drive={d1}",
+            tmp_path / "visibility",
+            size=(1280, 720),
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(probe)
+    assert got["citeCover"] == {"role": "dialog", "fullyCovered": True, "hitInPopover": True, "activeIsPick": True}
+    assert got["afterCoveredPick"] == {"posts": 0, "popStillOpen": True}
+    assert got["exposedPick"] == {"hitIsPick": True, "activeIsPick": True}
+    assert got["afterExposedPick"] == {"posts": 1}
+    assert got["undoCover"] == {"underHeader": True, "hitInHeader": True}
+    assert got["afterCoveredUndo"] == {"posts": 1}
+    assert got["exposedUndo"] is True
+    assert got["afterExposedUndo"] == {"posts": 2}
+    assert got["mergeCover"] == {"underHeader": True, "hitInHeader": True, "activeIsMerge": True}
+    assert got["afterCoveredMerge"] == {"posts": 2}
+    assert got["exposedMerge"] == {"hitIsMerge": True, "activeIsMerge": True}
+    assert act_posts == [
+        (f"answer:{dec_id}", "Keep nightly", None),
+        (f"undo:{dec_id}", "", None),
+        (f"answer:{app_id}", "Merge", h_merge),
+    ]
+    assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
+    assert daemon.state[app_id].open is False and daemon.state[app_id].answer == "Merge"
+    assert daemon.state[pr_id].approved == h_merge
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("n", [1, 1000])
 async def test_closed_ask_item_rows_keep_order_attempts_late_usage_and_redaction(n: int, tmp_path: Path) -> None:
     retry_brief, secret, tok = "Rebuild parser index", "ghp_1234567890abcdef", {"opus/input": 100}
