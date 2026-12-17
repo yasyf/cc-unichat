@@ -238,6 +238,29 @@ const answeredSlots = new Map();
 const decisionUi = new Map();
 const askDrafts = new Map();
 const previewStore = appletPreview.createPreviewStore();
+const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);
+
+function hasAskDraft() {
+  if ([...askDrafts.values()].some((v) => String(v ?? '').trim())) return true;
+  return [...document.querySelectorAll('[data-ds-ask] textarea')].some((el) => el.value.trim());
+}
+
+function isEditing() {
+  if (hasAskDraft()) return true;
+  let el = document.activeElement;
+  while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+  return Boolean(el?.matches?.('input, textarea, [contenteditable="true"]') || el?.isContentEditable);
+}
+
+const hasUnresolved = () => [...receipts.values()].some((r) => UNRESOLVED_PHASES.has(r.phase));
+
+function maybeReload() {
+  if (!reloadPending || reloading || hasUnresolved() || isEditing()) return false;
+  reloading = true;
+  stream?.close();
+  location.reload();
+  return true;
+}
 
 const metrics = [];
 window.__ccuShellMetrics = metrics;
@@ -576,7 +599,10 @@ function renderNav(ctx) {
     const optCount = (q.options ?? dec?.options ?? []).length;
     let meta = q.kind === 'change' ? 'PR approval' : `${optCount} ${optCount === 1 ? 'option' : 'options'}`;
     let metaCls = '';
-    if (rec?.phase === 'saving' || rec?.phase === 'confirming') { meta = rec.phase === 'confirming' ? 'Confirming…' : 'Saving…'; }
+    if (rec?.phase === 'saving') { meta = 'Saving…'; }
+    else if (rec?.phase === 'confirming') { meta = 'Confirming…'; }
+    else if (rec?.phase === 'uncertain') { meta = rec.checking ? 'Checking status…' : 'Status uncertain'; }
+    else if (rec?.phase === 'undoing') { meta = 'Undoing…'; }
     else if (rec?.phase === 'conflict') { meta = `Recorded: ${rec.recorded}`; metaCls = 'answered'; }
     else if (dec && !dec.open && dec.answer) { meta = `Answered: ${dec.answer}`; metaCls = 'answered'; }
     return `<li data-key="nav-${esc(q.id)}"><a href="${esc(decisionHref(q.id))}" class="ds-nav-item ${selected ? 'selected' : ''}"${selected ? ' aria-current="true"' : ''}><span class="ds-nav-title">${esc(title)}</span><span class="ds-nav-meta ${metaCls}">${esc(meta)}</span></a></li>`;
@@ -607,10 +633,21 @@ function receiptHtml(decId, decision) {
       return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>Saving “${esc(rec.label)}”…</span></div>`;
     }
     if (rec.phase === 'confirming') {
-      return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>Confirming “${esc(rec.label)}”… waiting for authoritative state</span></div>`;
+      const recheckBtn = !rec.checking && rec.checkFailed
+        ? `<span class="ds-receipt-actions"><button type="button" class="text-button" data-recheck="${esc(decId)}">Recheck status</button></span>`
+        : '';
+      return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>Confirming “${esc(rec.label)}”… waiting for authoritative state</span>${recheckBtn}</div>`;
     }
     if (rec.phase === 'uncertain') {
-      return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>Connection dropped before confirmation — checking status…</span></div>`;
+      const subject = rec.undo ? 'Undo' : `“${rec.label}”`;
+      const when = rec.checkedAt ? ` (${clockMs(rec.checkedAt, view?.zone)})` : '';
+      const detail = rec.checking
+        ? `Confirmation uncertain for ${subject} — checking authoritative status…`
+        : rec.checkedOpen
+          ? `Confirmation uncertain for ${subject} — daemon still shows this decision ${rec.undo ? 'answered' : 'open'}${when}; no automatic retry sent.`
+          : `Confirmation uncertain for ${subject} — could not reach daemon to verify; no automatic retry sent.`;
+      const recheckBtn = `<button type="button" class="text-button" data-recheck="${esc(decId)}"${rec.checking ? ' disabled' : ''}>${rec.checking ? 'Checking…' : 'Recheck status'}</button>`;
+      return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>${esc(detail)}</span><span class="ds-receipt-actions">${recheckBtn}</span></div>`;
     }
     if (rec.phase === 'undoing') {
       return `<div class="ds-receipt pending" data-key="receipt-${esc(decId)}" role="status"><span>Undoing…</span></div>`;
@@ -727,7 +764,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
   const meta = extractOptionMeta(dec, options);
   const st = uiFor(item.id, options, meta.recommended);
   const rec = receipts.get(item.id);
-  const busy = Boolean(rec && ['saving', 'confirming', 'uncertain', 'undoing'].includes(rec.phase));
+  const busy = Boolean(rec && UNRESOLVED_PHASES.has(rec.phase));
   const closed = Boolean((dec && !dec.open && rec?.phase !== 'undone') || rec?.phase === 'saved' || rec?.phase === 'conflict' || rec?.phase === 'closed');
   const recordedAnswer = rec?.phase === 'conflict' ? rec.recorded : (rec?.phase === 'saved' ? rec.label : (dec && !dec.open ? dec.answer : null));
 
@@ -841,8 +878,11 @@ function renderDecisionCard(ctx, skipPreview = false) {
   let pickControlsHtml = '';
   if (closed) {
     pickControlsHtml = `${nextWaiting ? `<a class="ds-pick-btn" href="${esc(decisionHref(nextWaiting.id))}">Next waiting decision →</a>` : ''}`;
+  } else if (rec?.phase === 'uncertain') {
+    pickControlsHtml = `<button type="button" class="ds-pick-btn" data-recheck="${esc(item.id)}"${rec.checking ? ' disabled' : ''}>${rec.checking ? 'Checking status…' : 'Recheck status'}</button>`;
   } else if (focusedLabel) {
-    pickControlsHtml = `<button type="button" class="ds-pick-btn" data-answer="${esc(item.id)}" data-value="${esc(focusedLabel)}"${headAttr}${busy ? ' disabled' : ''}>${busy ? (rec?.phase === 'confirming' ? 'Confirming…' : 'Saving…') : `Pick “${esc(focusedLabel)}”`}</button>`;
+    const busyLabel = rec?.phase === 'confirming' ? 'Confirming…' : rec?.phase === 'undoing' ? 'Undoing…' : 'Saving…';
+    pickControlsHtml = `<button type="button" class="ds-pick-btn" data-answer="${esc(item.id)}" data-value="${esc(focusedLabel)}"${headAttr}${busy ? ' disabled' : ''}>${busy ? busyLabel : `Pick “${esc(focusedLabel)}”`}</button>`;
   }
 
   const prInfoHtml = change
@@ -1029,9 +1069,10 @@ function scheduleUndoExpiry() {
 function reconcileDecisionReceipt(decId, dec) {
   const rec = receipts.get(decId);
   if (!rec || !dec) return false;
-  if (rec.phase === 'undoing') {
+  if (rec.undo && ['undoing', 'confirming', 'uncertain'].includes(rec.phase)) {
     if (dec.open) {
       rec.phase = 'undone';
+      rec.checking = false;
       return true;
     }
     return false;
@@ -1043,8 +1084,9 @@ function reconcileDecisionReceipt(decId, dec) {
     }
     return false;
   }
-  if (['saving', 'confirming', 'uncertain'].includes(rec.phase)) {
+  if (!rec.undo && ['saving', 'confirming', 'uncertain'].includes(rec.phase)) {
     if (!dec.open) {
+      rec.checking = false;
       if (dec.answer) {
         if (dec.answer === rec.label) {
           rec.phase = 'saved';
@@ -1292,12 +1334,44 @@ async function fetchItem(id, force = false) {
         if (view) writeCachedDrive(view.drive, view);
       }
     }
+    if (maybeReload()) return row;
     if (view) render();
     return row;
   } catch {
     if (switchSeq === seqAtStart) fetchedItems.set(id, false);
     return null;
   }
+}
+
+async function recheckDecision(decId) {
+  const rec = receipts.get(decId);
+  if (!rec || !['confirming', 'uncertain'].includes(rec.phase) || rec.checking) return null;
+  rec.checking = true;
+  rec.checkFailed = false;
+  render();
+  const genBefore = decisionSeenGen.get(decId) ?? 0;
+  const row = await fetchItem(decId, true);
+  if (receipts.get(decId) !== rec) return row;
+  rec.checking = false;
+  if (!['confirming', 'uncertain'].includes(rec.phase)) {
+    maybeReload();
+    return row;
+  }
+  if (row?.kind === 'decision') {
+    rec.checkedOpen = true;
+    rec.checkFailed = false;
+    rec.checkedAt = Date.now();
+  } else if ((decisionSeenGen.get(decId) ?? 0) > genBefore && decisionOf(decId)) {
+    if (!reconcileDecisionReceipt(decId, decisionOf(decId))) {
+      rec.checkedOpen = true;
+      rec.checkFailed = false;
+      rec.checkedAt = Date.now();
+    }
+  } else {
+    rec.checkFailed = true;
+  }
+  if (!maybeReload()) render();
+  return row;
 }
 
 function prefetchWaitingPages() {
@@ -1309,7 +1383,7 @@ function prefetchWaitingPages() {
 async function submitAnswer(decId, label, head) {
   if (!decId || !label) return false;
   const prior = receipts.get(decId);
-  if (prior && ['saving', 'confirming', 'uncertain', 'undoing'].includes(prior.phase)) return false;
+  if (prior && UNRESOLVED_PHASES.has(prior.phase)) return false;
   const dec = decisionOf(decId);
   if (dec && !dec.open && prior?.phase !== 'undone') return false;
 
@@ -1337,37 +1411,46 @@ async function submitAnswer(decId, label, head) {
     if (status !== 200) {
       rec.phase = 'error';
       rec.error = payload?.error || `HTTP ${status}`;
-      render();
+      if (!maybeReload()) render();
       return false;
     }
     if (['saved', 'conflict', 'closed'].includes(rec.phase)) {
-      render();
+      if (!maybeReload()) render();
       return rec.phase === 'saved';
     }
     if (!reconcileDecisionReceipt(decId, decisionOf(decId))) {
       rec.phase = 'confirming';
+      rec.checking = false;
+      rec.checkFailed = false;
       render();
       if (isFixture && (slackRaceTarget === 'all' || slackRaceTarget === '1' || slackRaceTarget === decId)) {
         // Delay authoritative read slightly in Slack-race fixture so pending confirmation state is observable.
-        setTimeout(() => fetchItem(decId, true), 180);
+        setTimeout(() => recheckDecision(decId), 180);
       } else {
-        fetchItem(decId, true);
+        recheckDecision(decId);
       }
-    } else {
+    } else if (!maybeReload()) {
       render();
     }
     return true;
   } catch {
+    if (reconcileDecisionReceipt(decId, decisionOf(decId))) {
+      if (!maybeReload()) render();
+      return rec.phase === 'saved';
+    }
     rec.phase = 'uncertain';
-    render();
-    fetchItem(decId, true);
+    rec.checking = false;
+    rec.checkedOpen = false;
+    rec.checkFailed = false;
+    rec.checkedAt = null;
+    recheckDecision(decId);
     return false;
   }
 }
 
 async function submitUndo(decId) {
   if (!decId) return false;
-  const rec = { phase: 'undoing', label: 'Undo', decision: true };
+  const rec = { phase: 'undoing', label: 'Undo', decision: true, undo: true };
   receipts.set(decId, rec);
   render();
   try {
@@ -1389,18 +1472,30 @@ async function submitUndo(decId) {
     if (status !== 200) {
       rec.phase = 'error';
       rec.error = payload?.error || `HTTP ${status}`;
-      render();
+      if (!maybeReload()) render();
       return false;
     }
     if (!reconcileDecisionReceipt(decId, decisionOf(decId))) {
-      fetchItem(decId, true);
+      rec.phase = 'confirming';
+      rec.checking = false;
+      rec.checkFailed = false;
+      render();
+      recheckDecision(decId);
+    } else if (!maybeReload()) {
+      render();
     }
-    render();
     return true;
   } catch {
+    if (reconcileDecisionReceipt(decId, decisionOf(decId))) {
+      if (!maybeReload()) render();
+      return true;
+    }
     rec.phase = 'uncertain';
-    render();
-    fetchItem(decId, true);
+    rec.checking = false;
+    rec.checkedOpen = false;
+    rec.checkFailed = false;
+    rec.checkedAt = null;
+    recheckDecision(decId);
     return false;
   }
 }
@@ -1431,9 +1526,14 @@ async function submitAsk(decId, text) {
       render();
       return false;
     }
-    askDrafts.delete(decId);
+    if ((askDrafts.get(decId) ?? '').trim() === text) askDrafts.delete(decId);
+    const box = $(`[data-ds-ask="${CSS.escape(decId)}"] textarea`);
+    if (box && box.value.trim() === text) {
+      box.value = '';
+      if (reloadPending && document.activeElement === box) box.blur();
+    }
     receipts.set(key, { sent: true });
-    render();
+    if (!maybeReload()) render();
     return true;
   } catch {
     receipts.set(key, { error: 'Could not send question right now.' });
@@ -1488,7 +1588,7 @@ function handleStreamMessage(sourceSeq, message, metric) {
   view = next;
   for (const q of view?.queue ?? []) {
     const r = receipts.get(q.id);
-    if (!r || !['saving', 'confirming', 'uncertain', 'undoing'].includes(r.phase)) {
+    if (!r || !UNRESOLVED_PHASES.has(r.phase)) {
       answeredSlots.delete(q.id);
     }
   }
@@ -1497,16 +1597,24 @@ function handleStreamMessage(sourceSeq, message, metric) {
   streamDrive = view.drive;
   syncDriveHash(view.drive);
   writeCachedDrive(view.drive, view);
-  for (const [id] of receipts) {
-    if (view.decisions?.[id]) reconcileDecisionReceipt(id, view.decisions[id]);
+  const toRecheck = [];
+  for (const [id, rec] of receipts) {
+    const dec = view.decisions?.[id];
+    if (dec && reconcileDecisionReceipt(id, dec)) continue;
+    if (isSnapshot && ['confirming', 'uncertain'].includes(rec.phase)) {
+      if (dec && rec.phase === 'uncertain') {
+        rec.checking = false;
+        rec.checkedOpen = true;
+        rec.checkFailed = false;
+        rec.checkedAt = Date.now();
+      } else if (!rec.checking) {
+        toRecheck.push(id);
+      }
+    }
   }
-  if (reloadPending && !reloading && ![...receipts.values()].some((r) => ['saving', 'confirming', 'uncertain', 'undoing'].includes(r.phase))) {
-    reloading = true;
-    stream?.close();
-    location.reload();
-    return;
-  }
+  if (maybeReload()) return;
   render();
+  for (const id of toRecheck) recheckDecision(id);
   markPaint('firstRefreshMs', metric);
   prefetchWaitingPages();
 }
@@ -1755,6 +1863,12 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  const recheckBtn = event.target.closest('[data-recheck]');
+  if (recheckBtn) {
+    recheckDecision(recheckBtn.dataset.recheck);
+    return;
+  }
+
   const toggleAsk = event.target.closest('[data-toggle-ask]');
   if (toggleAsk) {
     const id = toggleAsk.dataset.toggleAsk;
@@ -1810,7 +1924,16 @@ document.addEventListener('input', (event) => {
     return;
   }
   const askForm = event.target.closest('[data-ds-ask]');
-  if (askForm) askDrafts.set(askForm.dataset.dsAsk, event.target.value);
+  if (askForm) {
+    const value = event.target.value;
+    if (value.trim()) askDrafts.set(askForm.dataset.dsAsk, value);
+    else askDrafts.delete(askForm.dataset.dsAsk);
+    maybeReload();
+  }
+});
+
+document.addEventListener('focusout', () => {
+  if (reloadPending) queueMicrotask(maybeReload);
 });
 
 document.addEventListener('submit', async (event) => {
