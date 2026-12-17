@@ -1416,7 +1416,7 @@ async function fetchItem(id, force = false) {
     || ((route.page === 'item' || route.page === 'page')
       && (route.id === id
         || route.id === `page-${id}`
-        || (route.page === 'item' && (askOf(route.id)?.tasks?.includes(id) || currentItem?.data?.ask === id))))
+        || (route.page === 'item' && (askOf(route.id)?.tasks?.includes(id) || taskOf(route.id)?.runs?.includes(id) || currentItem?.data?.ask === id))))
     || Boolean(openPage?.blocks?.some((b) => b.kind === 'run' && (!b.run || b.run === id)))
     || reconciled
     || answeredSlots.has(id)
@@ -3014,7 +3014,7 @@ function historyHTML() {
     const total = countFor(field, filtered);
     const max = Math.max(1, ...rows.map((r) => r[field]));
     return `<section class="chart-card"><div class="chart-card-heading"><span>${label}</span><strong>${total}</strong></div><div class="bar-chart" role="group" aria-label="${label} per ${hourly ? 'hour' : 'day'}">${rows.map((row) => `<a class="chart-bar ${hourly && hour != null && row.day === day && row.hour === hour ? 'selected' : ''}" href="${esc(historyHref(row.day, row.hour))}" style="--bar:${Math.max(3, row[field] / max * 100)}%" aria-label="${esc(`${dayLabel(row.day)}${row.hour != null ? ` ${hourClock(row.hour)}` : ''}: ${row[field]} ${label}`)}" title="${esc(`${rowLabel(row)} · ${row[field]} ${label}`)}"><span class="bar-fill ${row[field] ? '' : 'zero'}"></span></a>`).join('')}</div><div class="chart-axis"><span>${esc(axisStart)}</span><span>${esc(axisEnd)}</span></div></section>`;
-  }).join('')}</div><section class="timeline-panel" id="timeline-zoom" aria-label="Zoomable history"><div class="timeline-heading"><div><span class="eyebrow">${hour != null ? 'One hour' : day ? 'One day' : hourly ? (days.length === 1 ? dayLabel(days[0].day) : 'By hour') : esc(historyRangeLabel())}</span><h2>${day ? `${dayLabel(day, true)}${hour != null ? ` · ${hourClock(hour)}` : ''}` : 'Activity'}</h2></div><div class="timeline-zoom">${day ? link(historyHref(hour != null && !shortSpan ? day : null), '− Zoom out', 'subtle-button') : ''}${hour == null && zoomRow ? link(historyHref(zoomRow.day, hourly ? zoomRow.hour : undefined), '+ Zoom in', 'subtle-button') : ''}</div></div><div class="timeline-scale">${(hourly ? rows.filter((row) => row.moments) : days).map((row) => `<a href="${esc(historyHref(row.day, row.hour))}" class="timeline-day"><span>${esc(rowLabel(row))}</span><span class="timeline-tick" style="--activity:${Math.min(24, 4 + row.moments * 2)}px"></span><small>${row.moments}</small></a>`).join('')}</div><p class="timeline-hint">${hourly ? 'Click an hour to zoom in.' : 'Click a day to zoom in.'} Scroll up to go deeper, down to step back. ${esc(zoneLabel())} time.</p><ol class="timeline">${grouped.slice(0, historyLimit).map((group) => momentGroupHTML(group, day)).join('') || '<li class="timeline-empty">No events in this window.</li>'}</ol>${grouped.length > historyLimit || older != null ? `<button class="subtle-button more-history" data-command="more-history">Show earlier events${grouped.length > historyLimit ? ` <span>${grouped.length - historyLimit}</span>` : ''}</button>` : ''}</section>` : `<div class="empty-state"><h2>No history yet.</h2><p>Asks, decisions, PRs, and finished work will appear here.</p>${older != null ? '<button class="subtle-button more-history" data-command="more-history">Show earlier events</button>' : ''}</div>`}`;
+  }).join('')}</div><section class="timeline-panel" id="timeline-zoom" aria-label="Zoomable history"><div class="timeline-heading"><div><span class="eyebrow">${hour != null ? 'One hour' : day ? 'One day' : hourly ? (days.length === 1 ? dayLabel(days[0].day) : 'By hour') : esc(historyRangeLabel())}</span><h2>${day ? `${dayLabel(day, true)}${hour != null ? ` · ${hourClock(hour)}` : ''}` : 'Activity'}</h2></div><div class="timeline-zoom">${day ? link(historyHref(hour != null && !shortSpan ? day : null), '− Zoom out', 'subtle-button') : ''}${hour == null && zoomRow ? link(historyHref(zoomRow.day, hourly ? zoomRow.hour : undefined), '+ Zoom in', 'subtle-button') : ''}</div></div><div class="timeline-scale">${(hourly ? rows.filter((row) => row.moments) : days).map((row) => `<a href="${esc(historyHref(row.day, row.hour))}" class="timeline-day"><span>${esc(rowLabel(row))}</span><span class="timeline-tick" style="--activity:${Math.min(24, 4 + row.moments * 2)}px"></span><small>${row.moments}</small></a>`).join('')}</div><p class="timeline-hint">${hourly ? 'Click an hour to zoom in.' : 'Click a day to zoom in.'} Scroll up to go deeper, down to step back. ${esc(zoneLabel())} time.</p><ol class="timeline">${grouped.slice(0, historyLimit).map((group) => momentGroupHTML(group, day)).join('') || '<li class="timeline-empty">No events in this window.</li>'}</ol>${grouped.length > historyLimit || older != null ? `<button class="subtle-button more-history" data-command="more-history">Show earlier events${grouped.length > historyLimit ? ` <span>${grouped.length - historyLimit}</span>` : ''}</button>` : ''}</section>` : typeof historyLoading !== 'undefined' && historyLoading ? '<div class="empty-state"><h2>Loading…</h2></div>' : `<div class="empty-state"><h2>No history yet.</h2><p>Asks, decisions, PRs, and finished work will appear here.</p>${older != null ? '<button class="subtle-button more-history" data-command="more-history">Show earlier events</button>' : ''}</div>`}`;
 }
 
 function subject(id) {
@@ -3150,6 +3150,7 @@ function itemHTML() {
     const st = data.status ?? (data.open ? 'working' : 'done');
     if (data.ask && !askOf(data.ask) && fetchedItems.get(data.ask) !== false) fetchItem(data.ask);
     if (!('brief' in data) && fetchedItems.get(data.id) !== false) fetchItem(data.id);
+    for (const rid of data.runs ?? []) if (!runOf(rid) && fetchedItems.get(rid) !== false) fetchItem(rid);
     const attempts = (data.attempts ?? []).map((a, i) => attemptNoteHTML(a, `${route.id}-att-${i}`)).join('');
     const brief = data.brief ? `<details class="brief-disclosure" data-key="task-brief-${esc(route.id)}"><summary>Full brief</summary>${markdown(data.brief, `task-brief-${route.id}`)}</details>` : '';
     return `<article class="item-page" data-key="item-${esc(route.id)}"><span class="status-label ${statusDot(st)}">${esc(st)}</span>${data.reason ? `<p class="work-note ${statusDot(st)}">${esc(data.reason)}</p>` : ''}${errorFold(route.id, data.raw_reason)}${data.progress ? `<p class="progress-lead">${inline(data.progress)}</p>` : ''}${data.open && data.role !== 'parent' ? `<button class="subtle-button" data-stop="${esc(route.id)}">Stop</button>${actionReceipt(`stop:${route.id}`)}` : ''}${attempts}${brief}${data.runs.map((id) => runOf(id)).filter(Boolean).map((r) => `<div class="run-progress" data-key="progress-${esc(r.id)}">${runChip(r)}<p>${esc(r.progress || r.reason || r.status)}</p></div>`).join('')}${relatedItems(data.ask ? [data.ask] : [], 'The original ask')}${thread(route.id, headingCase(item.title))}</article>`;
@@ -3633,6 +3634,7 @@ window.addEventListener('hashchange', () => {
     syncDriveHash(streamDrive);
   }
   if (!view) return switching && renderLoading(streamDrive);
+  if (route.page === 'history' && !historyLoaded && !historyLoading) loadHistory();
   refreshOpenPage();
   render();
   window.scrollTo(0, scrolls.get(lastHash) ?? 0);
@@ -3858,27 +3860,41 @@ function mergeMoments(base, incoming) {
   return out;
 }
 
-async function earlier() {
-  const current = stream;
-  const page = await (await fetch(`/history?${new URLSearchParams({ before: older, drive: streamDrive })}`)).json();
-  if (stream !== current || !view) return;
-  [moments, older] = [mergeMoments(humanizeMoments(page.history), moments), page.more];
-  headingNameSet = null;
-  if (page.range) {
-    historyRange = {
-      from: page.range.from ?? historyRange?.from ?? null,
-      to: historyRange?.to ?? page.range.to ?? null,
-      complete: Boolean(page.range.complete),
-    };
-  }
-  renderPage();
-}
-
 let stream = null;
 let streamDrive = null;
+let historyLoaded = false;
+let historyLoading = false;
 let knownDrives = [];
 let knownNav = [];
 let switching = false;
+
+async function loadHistory(before = null) {
+  const current = stream;
+  if (before == null) historyLoading = true;
+  const qs = new URLSearchParams({ drive: streamDrive });
+  if (before != null) qs.set('before', before);
+  try {
+    const res = await fetch(`/history?${qs}`);
+    if (!res.ok) return;
+    const page = await res.json();
+    if (stream !== current || !view) return;
+    historyLoaded = true;
+    [moments, older] = [mergeMoments(humanizeMoments(page.history), moments), page.more];
+    headingNameSet = null;
+    if (page.range) {
+      historyRange = {
+        from: page.range.from ?? historyRange?.from ?? null,
+        to: historyRange?.to ?? page.range.to ?? null,
+        complete: Boolean(page.range.complete),
+      };
+    }
+  } finally {
+    if (stream === current && before == null) historyLoading = false;
+  }
+  if (stream === current && view && route.page === 'history') renderPage();
+}
+
+const earlier = () => loadHistory(older);
 const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const DRIVE_KEY = 'ccu:drive';
 const savedDrive = () => { try { return localStorage.getItem(DRIVE_KEY) || null; } catch { return null; } };
@@ -3893,7 +3909,7 @@ const routeAbout = () => (['item', 'page', 'queue', 'lane', 'priority'].includes
 function inView(page, id) {
   if (page === 'queue') return view.queue.some((q) => q.id === id) || answeredSlots.get(id)?.drive === view.drive;
   if (page === 'page') return Boolean(view.pages?.[id] || view.listed?.some((p) => p.id === id));
-  if (page === 'item') return Boolean(view.asks[id] || view.tasks[id] || view.changes[id] || view.decisions[id] || view.pages[id] || view.citations?.[id] || view.runs.some((r) => r.id === id));
+  if (page === 'item') return Boolean(view.asks[id] || view.tasks[id] || view.changes[id] || view.decisions[id] || view.pages[id] || view.citations?.[id] || view.runs.some((r) => r.id === id) || Object.values(view.tasks).some((t) => t.runs?.includes(id)));
   return true;
 }
 
@@ -3954,6 +3970,8 @@ function connectStream(drive, about = routeAbout()) {
   stream = null;
   prev?.close();
   streamDrive = drive;
+  historyLoaded = false;
+  historyLoading = false;
   if (prev || hadView) {
     view = null;
     scheduleUndoExpiry();
@@ -3997,6 +4015,8 @@ function connectStream(drive, about = routeAbout()) {
     streamDrive = view.drive;
     syncDriveHash(view.drive);
     if ('history' in message && !message.since) {
+      historyLoaded = Boolean(message.history.length);
+      historyLoading = false;
       [moments, older] = [mergeMoments([], humanizeMoments(message.history)), message.more];
       historyRange = message.range ?? null;
     }
@@ -4022,6 +4042,7 @@ function connectStream(drive, about = routeAbout()) {
       const d = s.drive === view.drive ? view.decisions[id] : null;
       if (d && !d.open) fetchedItems.set(id, { ...d, kind: 'decision' });
     }
+    if (route.page === 'history' && !historyLoaded && !historyLoading) loadHistory();
     refreshOpenPage();
     render();
     if (!warmed) {
@@ -4047,7 +4068,7 @@ window.__ccuReady = async (keep = false) => {
   };
   const settled = () => {
     const s = document.getElementById('screen');
-    if (!view || !s || [...fetchedItems.values()].includes(null) || document.fonts.status !== 'loaded') return false;
+    if (!view || !s || historyLoading || [...fetchedItems.values()].includes(null) || document.fonts.status !== 'loaded') return false;
     return [...document.querySelectorAll('cc-page')].every((p) => {
       const cs = p.dataset.ccState;
       if (cs === 'drawing') return false;
