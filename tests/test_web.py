@@ -17244,6 +17244,7 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         result["backPeakStreams"] = back_peak_streams
         result["finalOpenStreams"] = open_streams
 
+        away_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         phone_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
         phone = (await devtools.call("Target.attachToTarget", {"targetId": phone_target, "flatten": True}))["sessionId"]
         await devtools.call("Page.enable", session=phone)
@@ -17265,9 +17266,9 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
         )
         await devtools.loaded(nav["loaderId"])
         await asyncio.wait_for(initial_opened.wait(), timeout=6.0)
-        await devtools.call("Target.activateTarget", {"targetId": tab6_target})
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
         await wait_js(phone, "document.hidden === true && window.__es.closes >= 1", "phone-f1-nocache-hidden")
-        await wait_streams(1, "phone-f1-nocache-tab6-only")
+        await wait_streams(0, "phone-f1-nocache-hidden-closed")
 
         fail_next_stream = 1
         stream_failed.clear()
@@ -17662,3 +17663,339 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
     assert result["f4AfterFresh"]["height"] == "612px" and "Tier Beta" in result["f4AfterFresh"]["banner"]
     assert result["f4Acts"] == [(f"answer:{dec1}", "Keep"), (f"answer:{dec2}", "Archive")]
     assert result["f4Dec3Answer"] is None
+
+
+@pytest.mark.anyio
+async def test_drive_shell_same_drive_reconnect_recovers_alias_and_refreshes_external_citation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_310.0)
+    daemon.submit("owner.said", "web/da", {"text": "Amber relay"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-amber", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Compact amber snapshots", "needs": {"node": "work"}})
+
+    doc_a_orig = {
+        "title": "Keep daily compaction?",
+        "blocks": [{"kind": "options", "options": [{"label": "Daily"}, {"label": "Weekly"}]}],
+    }
+    doc_a_replaced = {
+        "title": "Switch to hourly compaction?",
+        "blocks": [{"kind": "options", "options": [{"label": "Hourly"}, {"label": "Manual"}]}],
+    }
+    daemon.submit("decide", d_a, {"doc": doc_a_orig})
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", d_a, {"replaces": dec_a, "doc": doc_a_replaced})
+    alias_dec = f"dec-{daemon.state.seq}"
+    assert alias_dec != dec_a and web.replaced(daemon.state, alias_dec, daemon.log) == dec_a
+
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Retain amber audit trail?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep trail"}, {"label": "Trim trail"}]}],
+            }
+        },
+    )
+    dec_a2 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a2,
+        {
+            "page": f"page-{dec_a2}",
+            "title": "Retain amber audit trail?",
+            "blocks": [{"kind": "text", "text": "Amber audit trail evidence note."}],
+        },
+    )
+
+    daemon.submit("owner.said", "web/db", {"text": "Birch relay"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-birch", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Check birch tokens", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d_b,
+        {
+            "doc": {
+                "title": "Rotate birch tokens?",
+                "blocks": [
+                    {"kind": "text", "text": "See {lane-birch/N1|Birch note}."},
+                    {"kind": "options", "options": [{"label": "Rotate"}, {"label": "Defer"}]},
+                ],
+            }
+        },
+    )
+    daemon.finish(
+        daemon.state.put(
+            Record(
+                id="lane-birch/N1",
+                wait=None,
+                kind="note",
+                path="context/lane-birch/N1.md",
+                title="Old birch token note",
+                status="open",
+                repo="o/docs",
+                commit="aaa111",
+            )
+        )
+    )
+    assert "lane-birch/N1" not in web.project(daemon.state, daemon.now(), d_a)["citations"]
+    assert "lane-birch/N1" in web.project(daemon.state, daemon.now(), d_b)["citations"]
+
+    channel = web.Web(daemon)
+    orig_item_row, orig_act = web.item_row, channel.act
+    acts: list[tuple[str, str]] = []
+    alias_item_calls = 0
+    fail_alias_once = True
+
+    def wrapped_item_row(state: Any, item_id: str, at: float, log: Any = None) -> dict[str, Any] | None:
+        nonlocal alias_item_calls, fail_alias_once
+        if item_id == alias_dec:
+            alias_item_calls += 1
+            if fail_alias_once:
+                fail_alias_once = False
+                return None
+        return orig_item_row(state, item_id, at, log)
+
+    async def wrapped_act(body: Any, allowed: bool) -> tuple[int, bytes]:
+        acts.append((str(body.get("action", "")), str(body.get("value", ""))))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(web, "item_row", wrapped_item_row)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = """window.__es = { opens: 0, closes: 0, messages: 0 };
+      const NativeEventSource = window.EventSource;
+      window.EventSource = class extends NativeEventSource {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener('open', () => { window.__es.opens += 1; });
+          this.addEventListener('message', () => { window.__es.messages += 1; });
+        }
+        close() {
+          window.__es.closes += 1;
+          return super.close();
+        }
+      };"""
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    result: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, *_: object) -> tuple[str, bytes]:
+        async def wait_js(session: str, expr: str, label: str, timeout: float = 6.0) -> Any:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    if val := await devtools.evaluate(expr, session):
+                        return val
+                except picture.PictureError:
+                    pass
+                await asyncio.sleep(0.03)
+            raise AssertionError(f"timeout:{label}")
+
+        async def open_tab() -> tuple[str, str]:
+            target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session=session)
+            await devtools.call(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": False},
+                session=session,
+            )
+            await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session=session)
+            return target, session
+
+        away_target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        tab1_target, tab1 = await open_tab()
+        await devtools.call("Target.activateTarget", {"targetId": tab1_target})
+        nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive&clearCache=1#/item/{alias_dec}?drive={d_a}"}, session=tab1
+        )
+        await devtools.loaded(nav["loaderId"])
+        await wait_js(
+            tab1,
+            f"document.querySelector('[data-missing-item]')?.dataset.missingItem === {json.dumps(alias_dec)}",
+            "f1-alias-failed",
+        )
+        result["f1FailedCalls"] = alias_item_calls
+        await devtools.evaluate("window.__sameDoc = 'f1-doc'; true", tab1)
+        closes_before = await devtools.evaluate("window.__es.closes", tab1)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(tab1, f"document.hidden === true && window.__es.closes > {closes_before}", "f1-hidden")
+
+        await devtools.call("Target.activateTarget", {"targetId": tab1_target})
+        await wait_js(
+            tab1,
+            "!document.hidden && !document.querySelector('#main')?.inert"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec_a}\"][data-value=\"Hourly\"]:not([disabled])'))",
+            "f1-alias-recovered",
+        )
+        await devtools.evaluate(raf2, tab1)
+        result["f1"] = await devtools.evaluate(
+            f"""(() => ({{
+              sameDoc: window.__sameDoc === 'f1-doc',
+              question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+              missingPresent: Boolean(document.querySelector('[data-missing-item]')),
+              canonicalBtns: document.querySelectorAll('[data-answer="{dec_a}"]:not([disabled])').length,
+              aliasBtns: document.querySelectorAll('[data-answer="{alias_dec}"]').length,
+            }}))()""",
+            tab1,
+        )
+        result["f1ActsBeforePick"] = list(acts)
+        result["f1AliasItemCalls"] = alias_item_calls
+        await devtools.evaluate("document.querySelector('[data-answer]')?.click(); true", tab1)
+        await wait_js(
+            tab1,
+            f"(document.querySelector('[data-key=\"receipt-{dec_a}\"]')?.textContent ?? '').includes('Hourly')"
+            f" && /(Saved|Recorded)/.test(document.querySelector('[data-key=\"receipt-{dec_a}\"]')?.textContent ?? '')",
+            "f1-canonical-saved",
+        )
+        result["f1ActsAfterPick"] = list(acts)
+        result["f1CanonicalAnswer"] = daemon.state[dec_a].answer
+
+        tab2_target, tab2 = await open_tab()
+        await devtools.call("Target.activateTarget", {"targetId": tab2_target})
+        nav = await devtools.call(
+            "Page.navigate", {"url": f"{base}?shell=drive&clearCache=1#/queue/{dec_a2}?drive={d_a}"}, session=tab2
+        )
+        await devtools.loaded(nav["loaderId"])
+        await wait_js(
+            tab2,
+            f"Boolean(document.querySelector('[data-answer=\"{dec_a2}\"]:not([disabled])'))"
+            " && Boolean(document.querySelector('.ds-detail-fold > summary'))",
+            "f2-ready",
+        )
+        await devtools.evaluate("document.querySelector('.ds-detail-fold > summary')?.click(); true", tab2)
+        await wait_js(
+            tab2,
+            "(document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '').includes('Amber audit trail')",
+            "f2-evidence-ready",
+        )
+        await devtools.evaluate("window.__evPage = document.querySelector('#ds-cc-page'); true", tab2)
+        await devtools.evaluate(
+            "document.dispatchEvent(new CustomEvent('cc-open', { detail: { route: '#/item/lane-birch/N1' } })); true",
+            tab2,
+        )
+        await wait_js(
+            tab2,
+            "(document.querySelector('#cite-popover:not([hidden])')?.textContent ?? '')"
+            ".includes('Old birch token note')",
+            "f2-old-citation",
+        )
+        result["f2BeforeHide"] = await devtools.evaluate(
+            """(() => ({
+              popText: document.querySelector('#cite-popover')?.textContent?.trim() ?? '',
+              samePageNode: document.querySelector('#ds-cc-page') === window.__evPage,
+              hasShadow: Boolean(document.querySelector('#ds-cc-page')?.shadowRoot),
+            }))()""",
+            tab2,
+        )
+        closes_before = await devtools.evaluate("window.__es.closes", tab2)
+        await devtools.call("Target.activateTarget", {"targetId": away_target})
+        await wait_js(tab2, f"document.hidden === true && window.__es.closes > {closes_before}", "f2-hidden")
+
+        daemon.finish(
+            daemon.state.put(
+                Record(
+                    id="lane-birch/N1",
+                    wait=None,
+                    kind="note",
+                    path="context/lane-birch/N1.md",
+                    title="Updated birch token note",
+                    status="open",
+                    repo="o/docs",
+                    commit="bbb222",
+                )
+            )
+        )
+        assert "lane-birch/N1" not in web.project(daemon.state, daemon.now(), d_a)["citations"]
+
+        await devtools.call("Target.activateTarget", {"targetId": tab2_target})
+        await wait_js(
+            tab2,
+            "!document.hidden && !document.querySelector('#main')?.inert"
+            f" && Boolean(document.querySelector('[data-answer=\"{dec_a2}\"]:not([disabled])'))",
+            "f2-returned",
+        )
+        await devtools.evaluate(raf2, tab2)
+        result["f2AfterReturn"] = await devtools.evaluate(
+            """(() => ({
+              detailOpen: Boolean(document.querySelector('.ds-detail-fold')?.open),
+              samePageNode: document.querySelector('#ds-cc-page') === window.__evPage,
+              hasShadow: Boolean(document.querySelector('#ds-cc-page')?.shadowRoot),
+              popHidden: Boolean(document.querySelector('#cite-popover')?.hidden),
+            }))()""",
+            tab2,
+        )
+        await devtools.evaluate(
+            "document.dispatchEvent(new CustomEvent('cc-open', { detail: { route: '#/item/lane-birch/N1' } })); true",
+            tab2,
+        )
+        await wait_js(
+            tab2,
+            "(document.querySelector('#cite-popover:not([hidden])')?.textContent ?? '')"
+            ".includes('Updated birch token note')",
+            "f2-updated-citation",
+        )
+        result["f2Reopened"] = await devtools.evaluate(
+            """(() => ({
+              popText: document.querySelector('#cite-popover')?.textContent?.trim() ?? '',
+              ghHref: document.querySelector('#cite-popover .cite-ext')?.getAttribute('href') ?? '',
+              samePageNode: document.querySelector('#ds-cc-page') === window.__evPage,
+            }))()""",
+            tab2,
+        )
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_a2}?drive={d_a}",
+            tmp_path / "reconnect-alias-and-external-citation",
+            size=(1280, 720),
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert result["f1FailedCalls"] == 1
+    assert result["f1"] == {
+        "sameDoc": True,
+        "question": "Switch to hourly compaction?",
+        "missingPresent": False,
+        "canonicalBtns": 2,
+        "aliasBtns": 0,
+    }
+    assert result["f1ActsBeforePick"] == []
+    assert result["f1AliasItemCalls"] == 2
+    assert result["f1ActsAfterPick"] == [(f"answer:{dec_a}", "Hourly")]
+    assert not any(action == f"answer:{alias_dec}" for action, _ in result["f1ActsAfterPick"])
+    assert result["f1CanonicalAnswer"] == "Hourly"
+
+    assert "Old birch token note" in result["f2BeforeHide"]["popText"]
+    assert result["f2BeforeHide"]["samePageNode"] is True and result["f2BeforeHide"]["hasShadow"] is True
+    assert result["f2AfterReturn"] == {
+        "detailOpen": True,
+        "samePageNode": True,
+        "hasShadow": True,
+        "popHidden": True,
+    }
+    assert "Updated birch token note" in result["f2Reopened"]["popText"]
+    assert "Old birch token note" not in result["f2Reopened"]["popText"]
+    assert result["f2Reopened"]["ghHref"] == "https://github.com/o/docs/blob/bbb222/context/lane-birch/N1.md"
+    assert result["f2Reopened"]["samePageNode"] is True

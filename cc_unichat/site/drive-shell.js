@@ -816,8 +816,6 @@ async function resolveUnknownItem(id) {
     if (!cached) continue;
     const alias = laneAliasBaseFromView(cached, id);
     if (alias) { resolvedLaneAliases.set(id, alias); return { kind: 'lane', base: alias }; }
-    const cite = cached.citations?.[id];
-    if (cite) { resolvedCitations.set(id, { cite, drive: d.id }); return { kind: 'citation', cite, drive: d.id }; }
   }
 
   const aboutView = await probeStreamSnapshot({ about: id });
@@ -2029,8 +2027,7 @@ function markStalePages(patch, isSnapshot) {
   if (!isSnapshot && !BOUND_ROW_KEYS.some((k) => k in (patch ?? {}))) return;
   for (const [pid, item] of fetchedItems) {
     if (!pid.startsWith('page-') || view?.pages?.[pid]?.rows) continue;
-    if (item === false && isSnapshot) fetchedItems.delete(pid);
-    else if (item === null || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) stalePages.add(pid);
+    if (item === null || (item && item.kind === 'page' && (isSnapshot || hasBoundRows(item)))) stalePages.add(pid);
   }
 }
 
@@ -2074,7 +2071,12 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
     message.view?.decisions?.[id] === null
     || (isSnapshot && !(view.decisions && id in view.decisions))
   );
+  if (isSnapshot) resolvedCitations.clear();
   for (const [id, item] of [...fetchedItems]) {
+    if (item === false && isSnapshot) {
+      fetchedItems.delete(id);
+      continue;
+    }
     if (item?.kind !== 'decision') continue;
     if (((view.decisions && id in view.decisions) || isDroppedDecision(id)) && isCaughtUp(id)) {
       fetchedItems.delete(id);
@@ -2140,15 +2142,14 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   const mySeq = switchSeq;
   if (sameDriveReturn) {
     for (const [id, item] of [...fetchedItems]) {
-      if (item === null) fetchedItems.delete(id);
+      if (item === null || item === false) fetchedItems.delete(id);
     }
-    stalePages.clear();
   } else {
     fetchedItems.clear();
-    stalePages.clear();
-    resolvedCitations.clear();
     resolvedLaneAliases.clear();
   }
+  stalePages.clear();
+  resolvedCitations.clear();
   hideCitation(true);
   streamDrive = drive;
   if (document.hidden) awaitingFreshView = true;
