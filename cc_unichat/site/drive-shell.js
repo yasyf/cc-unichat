@@ -395,7 +395,7 @@ function visibleQueueItems() {
 }
 
 function activeDecisionContext() {
-  if (!view) return null;
+  if (!view || isUnsupportedRoute(route)) return null;
   const list = visibleQueueItems();
   if (route.page === 'item' && route.id) {
     const fromList = list.find((q) => q.id === route.id || q.change === route.id);
@@ -418,7 +418,6 @@ function activeDecisionContext() {
     return { loadingItem: route.id };
   }
   if (route.page === 'page') {
-    if (!route.id?.startsWith('page-dec-')) return null;
     const did = route.id.slice(5);
     const fromList = list.find((q) => q.id === did);
     if (fromList) {
@@ -491,7 +490,8 @@ function activeAppletPreview(id) {
 }
 
 const isUnsupportedRoute = (r) => (
-  (r.page === 'item' && /^(?:task|run|ask)-|^page-(?!dec-)/i.test(r.id))
+  ['lane', 'priority', 'project'].includes(r.page)
+  || (r.page === 'item' && /^(?:task|run|ask)-|^page-(?!dec-)/i.test(r.id))
   || (r.page === 'page' && !r.id?.startsWith('page-dec-'))
 );
 
@@ -1810,6 +1810,10 @@ function mountShell() {
 window.addEventListener('hashchange', () => {
   closeSwitcher(false);
   route = readRoute();
+  if (isUnsupportedRoute(route)) {
+    if (!openClassicRoute(location.hash, true)) render();
+    return;
+  }
   if (route.params.has('drive')) {
     const nextDrive = route.params.get('drive');
     if (nextDrive !== streamDrive) {
