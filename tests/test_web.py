@@ -16533,19 +16533,14 @@ async def test_drive_shell_phone_nav_keeps_scrolled_and_focused_chip_across_redr
             snap = await measure()
             if snap["aOffscreen"] and snap["cInRow"]:
                 break
-            await devtools.call(
-                "Input.synthesizeScrollGesture",
-                {
-                    "x": snap["rowRight"] - 20,
-                    "y": snap["rowMidY"],
-                    "xDistance": -220,
-                    "yDistance": 0,
-                    "preventFling": True,
-                    "speed": 1200,
-                    "gestureSourceType": "touch",
-                },
-                session,
-            )
+            sx, sy, ts = snap["rowRight"] - 20, snap["rowMidY"], time.time()
+            drag = [("touchStart", sx, ts)]
+            drag += [("touchMove", sx - 220 * step / 12, ts + 0.016 * step) for step in range(1, 13)]
+            drag += [("touchMove", sx - 220, ts + 0.35), ("touchEnd", None, ts + 0.37)]
+            for kind, px, at in drag:
+                pts = [] if px is None else [{"x": px, "y": sy, "id": 1}]
+                ev = {"type": kind, "touchPoints": pts, "timestamp": at}
+                await devtools.call("Input.dispatchTouchEvent", ev, session)
             await devtools.evaluate(raf2, session)
         before_swipe = await measure()
         await trigger_redraw()
