@@ -148,24 +148,18 @@ const openPageId = () => {
   return route.id.startsWith('dec-') ? (pageOf(`page-${route.id}`)?.id ?? null) : (pageOf(route.id) ? route.id : null);
 };
 const intSeq = (v) => (Number.isInteger(v) ? v : (typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : null));
-const undoSeq = (id, d = decisionOf(id), r = receipts.get(id)) => (
-  (r?.saved ? intSeq(r.answer_seq) : null)
-  ?? intSeq(d?.answer_seq)
-  ?? (typeof lastAnswer !== 'undefined' && lastAnswer?.id === id ? intSeq(lastAnswer.answer_seq) : null)
-);
+const undoSeq = (id, d = decisionOf(id), r = receipts.get(id)) => (r?.saved ? intSeq(r.answer_seq) : null) ?? intSeq(d?.answer_seq);
 const undoAttr = (id, d = decisionOf(id), r = receipts.get(id)) => {
   const seq = undoSeq(id, d, r);
-  return `data-undo="${esc(id)}"${seq != null ? ` data-answer-seq="${esc(seq)}"` : ''}`;
+  return `data-undo="${esc(id)}"${seq != null ? ` data-answer-seq="${seq}"` : ''}`;
 };
-const applyUndoConflict = (id, err, targetSeq = null) => {
-  if (!err || !('answer' in err || 'answer_seq' in err)) return;
-  const nextAnswer = typeof err.answer === 'string' && err.answer ? err.answer : null;
+const applyUndoConflict = (id, err) => {
+  if (!('answer' in err) && !('answer_seq' in err)) return;
+  const nextAnswer = err.answer || null;
   const nextSeq = intSeq(err.answer_seq);
   const open = nextAnswer == null && nextSeq == null;
   const patchDecision = (d) => {
-    if (!d) return d;
     const changed = d.answer !== nextAnswer || intSeq(d.answer_seq) !== nextSeq || Boolean(d.open) !== open;
-    const expired = !open && targetSeq != null && nextSeq === targetSeq;
     return {
       ...d,
       open,
@@ -173,24 +167,22 @@ const applyUndoConflict = (id, err, targetSeq = null) => {
       answer_seq: nextSeq,
       ...(open
         ? { answered_at: null, undo_until: null, picked: [] }
-        : {
-            ...(changed ? { answered_at: null, picked: nextAnswer ? [nextAnswer] : [] } : {}),
-            ...(expired ? { undo_until: null } : {}),
-          }),
+        : changed ? { answered_at: null, picked: nextAnswer ? [nextAnswer] : [] } : {}),
     };
   };
-  if (view?.decisions && id in view.decisions) view.decisions[id] = patchDecision(view.decisions[id]);
+  if (view?.decisions?.[id]) view.decisions[id] = patchDecision(view.decisions[id]);
   const fetched = fetchedOf(id, 'decision');
   if (fetched) fetchedItems.set(id, patchDecision(fetched));
 };
-const decisionState = (d) => (d ? JSON.stringify([Boolean(d.open), d.answer ?? null, intSeq(d.answer_seq), d.answered_at ?? null, d.closed ?? null, d.closed_at ?? null]) : null);
+const decisionState = (d) => (d ? JSON.stringify([Boolean(d.open), d.answer ?? null, d.answer_seq ?? null, d.answered_at ?? null, d.closed ?? null, d.closed_at ?? null]) : null);
 const reconcileReceipt = (id, d) => {
   const receipt = receipts.get(id);
   if (!receipt || receipt.pending || receipt.error || !d) return false;
-  const superseded = receipt.undo && !d.open && intSeq(d.answer_seq) != null && intSeq(receipt.answer_seq) != null && intSeq(d.answer_seq) !== intSeq(receipt.answer_seq);
+  const seq = intSeq(d.answer_seq);
+  const superseded = receipt.undo && !d.open && seq != null && receipt.answer_seq != null && seq !== receipt.answer_seq;
   const transitioned = receipt.undo ? (Boolean(d.open) || superseded) : !d.open;
   if (!transitioned || (d === receipt.stale && !receipt.undone) || receipt.before === decisionState(d)) return false;
-  if (!receipt.undo && typeof lastAnswer !== 'undefined' && lastAnswer?.id === id && lastAnswer.answer_seq == null && intSeq(d.answer_seq) != null) lastAnswer.answer_seq = intSeq(d.answer_seq);
+  if (!receipt.undo && lastAnswer?.id === id && lastAnswer.answer_seq == null && seq != null) lastAnswer.answer_seq = seq;
   receipts.delete(id);
   return true;
 };
@@ -3143,8 +3135,7 @@ function itemHTML() {
     const reviewSubjects = new Set([route.id, ...questions.flatMap(([id, ask]) => [id, ...ask.tasks])]);
     const reviewRuns = closed ? [] : view.runs.filter((r) => reviewSubjects.has(r.about));
     const receipt = receipts.get(cardId);
-    const undoId = decision?.id ?? cardId;
-    const undo = !receipt?.undone && (canUndo(decision) || receipt?.saved) ? `<div class="pr-card-undo"><button class="text-button" ${undoAttr(undoId, decision, receipt)}${receipt?.pending && receipt?.undo ? ' disabled' : ''}>Undo <kbd>u</kbd></button></div>` : (receipt?.error && receipt.undo && decision?.open ? actionReceipt(undoId) : '');
+    const undo = !receipt?.undone && (canUndo(decision) || receipt?.saved) ? `<div class="pr-card-undo"><button class="text-button" ${undoAttr(cardId, decision, receipt)}${receipt?.pending && receipt?.undo ? ' disabled' : ''}>Undo <kbd>u</kbd></button></div>` : (receipt?.error && receipt.undo && decision?.open ? actionReceipt(cardId) : '');
     if (closed && data.ask && !askOf(data.ask) && fetchedItems.get(data.ask) !== false) fetchItem(data.ask);
     const tail = closed
       ? relatedItems(data.ask ? [data.ask] : [], 'The original ask')
@@ -3467,7 +3458,7 @@ function renderContext() {
 function renderReceipt() {
   const current = lastAnswer && receipts.get(lastAnswer.id);
   const decision = lastAnswer && decisionOf(lastAnswer.id);
-  const superseded = Boolean(lastAnswer && decision && intSeq(lastAnswer.answer_seq) != null && intSeq(decision.answer_seq) != null && intSeq(decision.answer_seq) !== intSeq(lastAnswer.answer_seq));
+  const superseded = lastAnswer?.answer_seq != null && decision?.answer_seq != null && decision.answer_seq !== lastAnswer.answer_seq;
   if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && fetchedItems.get(lastAnswer.id) !== null && (!decision || superseded || (!current?.saved && !canUndo(decision)))) lastAnswer = null;
   const html = !lastAnswer ? ''
     : current?.error ? `<span class="action-error">${esc(current.error)}</span>`
@@ -3496,7 +3487,7 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
   const queued = answer ? (view?.queue?.find((q) => q.id === id) ?? existingSlot?.item ?? null) : null;
   const slotIndex = existingSlot ? existingSlot.index : (queued ? queueSlots().findIndex((q) => q.id === id) : -1);
   const current = decisionOf(id);
-  const targetSeq = isUndo ? (intSeq(answerSeq) ?? undoSeq(id, current, prior)) : null;
+  const targetSeq = isUndo ? intSeq(answerSeq) : null;
   const staleOpen = isUndo && Boolean(prior?.saved && current?.open);
   const receipt = {
     label,
@@ -3522,33 +3513,27 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
   };
   render();
   try {
-    const body = {
-      action,
-      value,
-      head,
-      ...(fromCustom ? { fromCustom: true } : {}),
-      ...(isUndo ? { answer_seq: targetSeq } : {}),
-    };
+    const body = { action, value, head, ...(fromCustom ? { fromCustom: true } : {}), ...(isUndo ? { answer_seq: targetSeq } : {}) };
     const response = await fetch('/act', { method: 'POST', headers: { 'X-Ccu-Token': $('meta[name=ccu-token]').content }, body: JSON.stringify(body) });
     if (response.status !== 200) {
       if (response.status === 409 && isUndo) {
         const err = await response.json();
         receipt.error = err.error;
-        applyUndoConflict(id, err, targetSeq);
+        applyUndoConflict(id, err);
+        refresh();
       } else {
         receipt.error = (await response.json()).error;
       }
       receipt.pending = false;
       if (answer && !existingSlot) answeredSlots.delete(id);
-      if (response.status === 409 && isUndo) refresh();
       render();
       return false;
     }
-    const ok = answer && typeof response.json === 'function' ? await response.json().catch(() => null) : null;
+    const ok = answer ? await response.json() : null;
     receipt.pending = false;
     if (answer) {
       receipt.saved = true;
-      const answeredSeq = intSeq(ok?.answer_seq) ?? intSeq(ok?.seq);
+      const answeredSeq = intSeq(ok?.seq);
       if (answeredSeq != null) {
         receipt.answer_seq = answeredSeq;
         if (lastAnswer?.id === id) lastAnswer.answer_seq = answeredSeq;
@@ -3744,8 +3729,7 @@ document.addEventListener('click', (event) => {
   const undo = event.target.closest('[data-undo]');
   if (undo) {
     const id = undo.dataset.undo;
-    const answerSeq = intSeq(undo.dataset.answerSeq) ?? undoSeq(id);
-    act(`undo:${id}`, '', { receiptId: id, label: 'Undo', undo: true, answerSeq }).then((ok) => { if (ok) undone(id); });
+    act(`undo:${id}`, '', { receiptId: id, label: 'Undo', undo: true, answerSeq: intSeq(undo.dataset.answerSeq) }).then((ok) => { if (ok) undone(id); });
     return;
   }
   const stop = event.target.closest('[data-stop]');
