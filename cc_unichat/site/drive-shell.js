@@ -220,6 +220,7 @@ let switching = null;
 let switchTimer = null;
 let refreshing = false;
 let staleAsOf = null;
+let awaitingFreshView = false;
 let focusId = null;
 let switcherFilter = '';
 let reloadPending = false;
@@ -250,6 +251,27 @@ const askDrafts = new Map();
 const previewStore = appletPreview.createPreviewStore();
 const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);
 const isPending = (key) => inFlight.has(key) || UNRESOLVED_PHASES.has(receipts.get(key)?.phase);
+const controlsLocked = () => awaitingFreshView || document.hidden;
+
+function syncControlsLock() {
+  const root = $('.ds-shell');
+  if (!root) return;
+  const locked = controlsLocked();
+  root.inert = locked;
+  if (locked) {
+    for (const el of root.querySelectorAll('button, input, textarea, select')) {
+      if (!el.disabled) {
+        el.disabled = true;
+        el.dataset.dsLocked = '1';
+      }
+    }
+  } else {
+    for (const el of root.querySelectorAll('[data-ds-locked]')) {
+      delete el.dataset.dsLocked;
+      el.disabled = false;
+    }
+  }
+}
 
 function hasAskDraft() {
   if ([...askDrafts.values()].some((v) => String(v ?? '').trim())) return true;
@@ -901,6 +923,7 @@ function renderHeader() {
   }
   document.title = title;
   syncHeaderOffset();
+  syncControlsLock();
 }
 
 function renderNav(ctx) {
@@ -1132,7 +1155,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
     : '';
   const pageId = `page-${item.id}`;
   const decPage = pageOf(pageId);
-  if (decPage && !view?.pages?.[pageId]?.rows) {
+  if (!controlsLocked() && decPage && !view?.pages?.[pageId]?.rows) {
     if (stalePages.has(pageId)) {
       stalePages.delete(pageId);
       fetchItem(pageId, true);
@@ -1424,7 +1447,7 @@ function renderKeysDialog() {
   host.innerHTML = `<dl class="shortcut-list">${rows.map(([k, d]) => `<div><dt><kbd>${esc(k)}</kbd></dt><dd>${esc(d)}</dd></div>`).join('')}</dl>`;
 }
 
-function render() {
+function renderBody() {
   const classicHref = laneAliasHref(route) || (isClassicChangeRoute(route) ? location.hash : null);
   if (classicHref && openClassicRoute(classicHref, true)) return;
   renderHeader();
@@ -1457,7 +1480,7 @@ function render() {
     return;
   }
   if (ctx?.loadingItem) {
-    if (fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null) {
+    if (!controlsLocked() && fetchedItems.get(ctx.loadingItem) !== false && fetchedItems.get(ctx.loadingItem) !== null) {
       fetchItem(ctx.loadingItem);
     }
     appletPreview.patchDom(main, '<section class="ds-loading-card" role="status"><h1 class="ds-loading-title">Opening decision…</h1><div class="ds-skeleton-group" aria-hidden="true"><div class="ds-skeleton" style="width:70%"></div><div class="ds-skeleton" style="width:90%"></div></div></section>');
@@ -1485,6 +1508,14 @@ function render() {
   markPaint('usableRowsMs');
   syncLiveCcPage();
   scheduleUndoExpiry();
+}
+
+function render() {
+  try {
+    renderBody();
+  } finally {
+    syncControlsLock();
+  }
 }
 
 function scheduleUndoExpiry() {
@@ -1643,7 +1674,7 @@ async function fetchItem(id, force = false) {
 
 async function recheckDecision(decId) {
   const rec = receipts.get(decId);
-  if (!rec || !['confirming', 'uncertain'].includes(rec.phase) || rec.checking) return null;
+  if (controlsLocked() || !rec || !['confirming', 'uncertain'].includes(rec.phase) || rec.checking) return null;
   rec.checking = true;
   rec.checkFailed = false;
   render();
@@ -1694,7 +1725,7 @@ async function postAct(key, body) {
 }
 
 async function submitAnswer(decId, label, head) {
-  if (!decId || !label) return false;
+  if (controlsLocked() || !decId || !label) return false;
   const dec = decisionOf(decId);
   if (isPending(decId)) return false;
   if (dec && !dec.open) return false;
@@ -1765,7 +1796,7 @@ function applyUndoConflict(decId, rec, payload) {
 }
 
 async function submitUndo(decId, capturedSeq) {
-  if (!decId || isPending(decId)) return;
+  if (controlsLocked() || !decId || isPending(decId)) return;
   const answerSeq = answerSeqOf(capturedSeq);
   const rec = { phase: 'undoing', label: 'Undo', decision: true, undo: true, answerSeq };
   receipts.set(decId, rec);
@@ -1817,7 +1848,7 @@ async function submitUndo(decId, capturedSeq) {
 
 async function submitAsk(decId, text) {
   const key = `ask:${decId}`;
-  if (isPending(key)) return false;
+  if (controlsLocked() || isPending(key)) return false;
   receipts.set(key, { phase: 'saving' });
   render();
   try {
@@ -1889,9 +1920,9 @@ function markStalePages(patch, isSnapshot) {
 
 function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   if (sourceSeq !== switchSeq) return;
-  if (!('history' in message) && !view) return;
+  const isSnapshot = 'history' in message && Boolean(message.view);
+  if (!isSnapshot && (!view || awaitingFreshView)) return;
   if (message.assets && pageAssets) reloadPending = message.assets !== pageAssets;
-  const isSnapshot = 'history' in message;
   const frameSeq = Number(message.seq ?? lastEventId) || 0;
   if (frameSeq > lastStreamSeq) lastStreamSeq = frameSeq;
   streamMsgGen += 1;
@@ -1905,6 +1936,7 @@ function handleStreamMessage(sourceSeq, message, metric, lastEventId = '') {
   }
   stopSwitchTimer();
   switching = null;
+  if (isSnapshot) awaitingFreshView = false;
   if (message.view) {
     refreshing = false;
     staleAsOf = null;
@@ -1997,6 +2029,7 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
   resolvedLaneAliases.clear();
   hideCitation(true);
   streamDrive = drive;
+  if (document.hidden) awaitingFreshView = true;
 
   const cached = drive != null ? readCachedDrive(drive) : null;
   const metric = startMetric(isSwitch ? 'switch' : 'initial', fromDrive, drive, Boolean(cached));
@@ -2021,18 +2054,20 @@ function connectStream(drive, about = routeAbout(), isSwitch = false) {
       elapsedSec: 0,
     };
     render();
-    switchTimer = setInterval(() => {
-      if (!switching || switchSeq !== mySeq) { stopSwitchTimer(); return; }
-      const nextSec = Math.floor((performance.now() - switching.startedAt) / 1000);
-      if (nextSec !== switching.elapsedSec) {
-        switching.elapsedSec = nextSec;
-        render();
-      }
-    }, 250);
+    if (!document.hidden) {
+      switchTimer = setInterval(() => {
+        if (!switching || switchSeq !== mySeq) { stopSwitchTimer(); return; }
+        const nextSec = Math.floor((performance.now() - switching.startedAt) / 1000);
+        if (nextSec !== switching.elapsedSec) {
+          switching.elapsedSec = nextSec;
+          render();
+        }
+      }, 250);
+    }
   } else {
     render();
   }
-  if (reloading) return;
+  if (reloading || document.hidden) return;
 
   const onMessage = (message, lastEventId = '') => {
     if (mySeq !== switchSeq) return;
@@ -2154,14 +2189,35 @@ window.addEventListener('pageshow', (event) => {
 });
 
 window.addEventListener('message', (event) => {
+  if (controlsLocked()) return;
   appletPreview.handleAppletMessage(event, previewStore, () => render());
 });
 
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stream?.close();
+    stream = null;
+    stopSwitchTimer();
+    awaitingFreshView = true;
+    if (view) {
+      refreshing = true;
+      staleAsOf ??= readCachedDrive(view.drive)?.cachedAt ?? Date.now();
+    }
+    closeSwitcher(false);
+    hideCitation(true);
+    render();
+  } else if (!reloading && !stream) {
+    connectStream(streamDrive ?? undefined, routeAbout(), false);
+  }
+});
+
 document.addEventListener('cc-open', (event) => {
+  if (controlsLocked()) return;
   openEvidenceRoute(event.detail?.route, event.composedPath?.()[0] ?? event.target);
 });
 
 document.addEventListener('pointerover', (event) => {
+  if (controlsLocked()) return;
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
   if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
 });
@@ -2171,6 +2227,7 @@ document.addEventListener('pointerout', (event) => {
 });
 
 document.addEventListener('focusin', (event) => {
+  if (controlsLocked()) return;
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
   if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
 });
@@ -2180,6 +2237,7 @@ document.addEventListener('focusout', (event) => {
 });
 
 function switchDrive(targetDrive) {
+  if (controlsLocked()) return;
   deferredClassic = null;
   hideCitation(true);
   rememberDrive(targetDrive);
@@ -2197,6 +2255,10 @@ function switchDrive(targetDrive) {
 }
 
 document.addEventListener('click', (event) => {
+  if (controlsLocked()) {
+    if (event.target.closest('a[href], summary, button, input, textarea, select')) event.preventDefault();
+    return;
+  }
   const driveLink = event.target.closest('.drive-link[data-drive]');
   if (driveLink) {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
@@ -2340,6 +2402,7 @@ document.addEventListener('click', (event) => {
 });
 
 document.addEventListener('input', (event) => {
+  if (controlsLocked()) return;
   if (appletPreview.handleAppletInput(event, previewStore)) return;
   if (event.target.matches('.ds-switcher-filter')) {
     switcherFilter = event.target.value;
@@ -2377,6 +2440,7 @@ document.addEventListener('focusout', () => {
 });
 
 document.addEventListener('submit', async (event) => {
+  if (controlsLocked()) { event.preventDefault(); return; }
   const form = event.target.closest('[data-ds-ask]');
   if (!form) return;
   event.preventDefault();
@@ -2386,6 +2450,7 @@ document.addEventListener('submit', async (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (controlsLocked()) return;
   const origin = event.composedPath?.()[0] ?? event.target;
   const inSwitcher = origin instanceof Element && origin.closest('.ds-switcher');
   if (inSwitcher && $('.ds-switcher')?.open) {

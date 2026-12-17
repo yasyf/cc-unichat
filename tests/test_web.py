@@ -8315,10 +8315,11 @@ async def test_drive_shell_drops_removed_decision_from_waiting_count_after_undo(
                 "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
                 "let view = null, route = { page: 'queue', id: '', params: new URLSearchParams() };",
                 "let streamDrive = null, knownDrives = [], switchSeq = 0, switching = null;",
-                "let refreshing = false, staleAsOf = null, focusId = null, reloadPending = false;",
+                "let refreshing = false, staleAsOf = null, awaitingFreshView = false, focusId = null, reloadPending = false;",
                 "let decisionGen = 0, itemFetchGen = 0, streamMsgGen = 0, lastStreamSeq = 0;",
                 "const pageAssets = '';",
                 "const isPending = (k) => inFlight.has(k) || UNRESOLVED_PHASES.has(receipts.get(k)?.phase);",
+                "const controlsLocked = () => awaitingFreshView;",
                 "const canUndo = (d) => d?.undo_until != null && nowSec < d.undo_until;",
                 "const answerSeqOf = (v) => (Number.isInteger(v) ? v : (typeof v === 'string' && /^\\d+$/.test(v) ? Number(v) : null));",
                 "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: ccuToken } : null);",
@@ -10835,6 +10836,7 @@ def test_applet_preview_sandbox_practice_isolation_and_eleven_option_guard() -> 
             "const submitUndo = (id) => acts.push({ undo: id }), render = () => {};",
             "const stepDecision = () => {}, moveFocusedOption = () => {}, openSwitcher = () => {};",
             "const switchDrive = () => {}, connectStream = () => {}, routeAbout = () => '';",
+            "const controlsLocked = () => false;",
             *(fn(n) for n in ("withDrive", "previewParamsFor", "decisionHref", "activeAppletPreview")),
             "const renderPreview = (item, preview) => appletPreview.renderAppletPreview({",
             "  item, decision: decisionOf(item.id), preview, store: previewStore, route,",
@@ -16014,4 +16016,236 @@ async def test_drive_shell_marks_active_counts_last_seen_across_disconnect_and_r
         assert got["fresh"]["wait"] == {"cls": "ds-state-wait", "text": "1 waiting on you"}
         assert "last seen" not in got["fresh"]["state"] and "refreshing…" not in got["fresh"]["state"]
         assert got["fresh"]["es"]["messages"] == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.own_chrome
+async def test_drive_shell_closes_hidden_tab_streams_and_locks_controls_until_fresh_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor archive"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-harbor", "channel": None})
+    daemon.submit("task", d1, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    doc1 = {
+        "title": "Keep weekly archive?",
+        "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}],
+    }
+    doc2 = {
+        "title": "Prune cold snapshots?",
+        "blocks": [{"kind": "options", "options": [{"label": "Prune"}, {"label": "Retain"}]}],
+    }
+    daemon.submit("decide", d1, {"doc": doc1})
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit("decide", d1, {"doc": doc2})
+
+    channel = web.Web(daemon)
+    orig_stream, orig_act = channel.stream, channel.act
+    streams: list[asyncio.StreamWriter] = []
+    acts: list[str] = []
+    open_streams = 0
+    hold_reconnect = False
+    reconnect_opened = asyncio.Event()
+    release_snapshot = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        nonlocal open_streams, hold_reconnect
+        open_streams += 1
+        streams.append(writer)
+        try:
+            if hold_reconnect:
+                hold_reconnect = False
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+                    b": open\n\n"
+                    b'id: 999\ndata: {"seq": 999, "view": {"cost": {"dollars": 1.0}}}\n\n'
+                )
+                await writer.drain()
+                reconnect_opened.set()
+                await release_snapshot.wait()
+                writer.write(channel.snapshot(web.project(daemon.state, daemon.now(), d1), after))
+                await writer.drain()
+                await finish.wait()
+                return
+            await orig_stream(reader, writer, after, query)
+        finally:
+            open_streams -= 1
+
+    async def wrapped_act(body: Any, allowed: bool) -> tuple[int, bytes]:
+        acts.append(str(body.get("action", "")))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    spy = """window.__es = { opens: 0, closes: 0, messages: 0 };
+      const NativeEventSource = window.EventSource;
+      window.EventSource = class extends NativeEventSource {
+        constructor(...args) {
+          super(...args);
+          this.addEventListener('open', () => { window.__es.opens += 1; });
+          this.addEventListener('message', () => { window.__es.messages += 1; });
+        }
+        close() {
+          window.__es.closes += 1;
+          return super.close();
+        }
+      };"""
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    result: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        nonlocal hold_reconnect
+        tabs: list[tuple[str, str]] = []
+
+        async def wait_js(session: str, expr: str, label: str, timeout: float = 6.0) -> Any:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                if val := await devtools.evaluate(expr, session):
+                    return val
+                await asyncio.sleep(0.03)
+            raise AssertionError(f"timeout:{label}")
+
+        async def wait_streams(want: int, label: str, timeout: float = 6.0) -> None:
+            end = time.monotonic() + timeout
+            while open_streams != want:
+                if time.monotonic() >= end:
+                    raise AssertionError(f"timeout:{label}:open_streams={open_streams}")
+                await asyncio.sleep(0.03)
+
+        for idx in range(6):
+            target = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": target, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": spy}, session)
+            await devtools.call("Target.activateTarget", {"targetId": target})
+            nav = await devtools.call("Page.navigate", {"url": url}, session)
+            await devtools.loaded(nav["loaderId"])
+            await wait_js(
+                session,
+                f"window.__es.messages >= 1 && Boolean(document.querySelector('[data-answer=\"{dec1}\"]:not([disabled])'))",
+                f"tab-{idx}-ready",
+            )
+            tabs.append((target, session))
+
+        await wait_streams(1, "five-hidden-one-open")
+        result["hiddenTabs"] = [
+            await devtools.evaluate("({ hidden: document.hidden, closes: window.__es.closes })", s)
+            for _, s in tabs[:5]
+        ]
+        tab1_target, tab1 = tabs[0]
+        _, tab6 = tabs[5]
+        result["tab6Visible"] = await devtools.evaluate("document.hidden === false", tab6)
+
+        await devtools.evaluate(f'document.querySelector(\'[data-answer="{dec1}"][data-value="Keep"]\').click(); true', tab6)
+        result["tab6Saved"] = await wait_js(
+            tab6,
+            f"(document.querySelector('[data-key=\"receipt-{dec1}\"]')?.textContent ?? '').includes('Saved')"
+            f" ? document.querySelector('[data-key=\"receipt-{dec1}\"]').textContent.trim() : ''",
+            "tab6-pick-saved",
+            timeout=4.0,
+        )
+
+        hold_reconnect = True
+        await devtools.call("Target.activateTarget", {"targetId": tab1_target})
+        await asyncio.wait_for(reconnect_opened.wait(), timeout=6.0)
+        await wait_streams(1, "tab1-reconnected-tab6-closed")
+        await wait_js(tab1, "window.__es.messages >= 2", "tab1-non-snapshot-delivered")
+        await devtools.evaluate(raf2, tab1)
+        result["beforeFresh"] = await devtools.evaluate(
+            f"""(() => {{
+              const controls = [...document.querySelectorAll('.ds-shell button, .ds-shell input, .ds-shell textarea, .ds-shell select')];
+              return {{
+                hidden: document.hidden,
+                inert: Boolean(document.querySelector('.ds-shell')?.inert),
+                totalControls: controls.length,
+                enabledControls: controls.filter((el) => !el.disabled).length,
+                pickDisabled: Boolean(document.querySelector('[data-answer="{dec1}"]')?.disabled),
+                state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+                messages: window.__es.messages,
+              }};
+            }})()""",
+            tab1,
+        )
+        await devtools.evaluate(
+            f"""(() => {{
+              document.querySelector('[data-answer="{dec1}"]')?.click();
+              document.querySelector('[data-toggle-ask="{dec1}"]')?.click();
+              document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'j', bubbles: true }}));
+              document.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true }}));
+              return true;
+            }})()""",
+            tab1,
+        )
+        await devtools.evaluate(raf2, tab1)
+        result["askOpenedWhileLocked"] = await devtools.evaluate("Boolean(document.querySelector('#ds-ask-input'))", tab1)
+        result["actsWhileLocked"] = list(acts)
+
+        release_snapshot.set()
+        await wait_js(tab1, "window.__es.messages >= 3", "tab1-fresh-snapshot")
+        await devtools.evaluate(raf2, tab1)
+        result["afterFresh"] = await devtools.evaluate(
+            f"""(() => {{
+              return {{
+                inert: Boolean(document.querySelector('.ds-shell')?.inert),
+                receipt: document.querySelector('[data-key="receipt-{dec1}"]')?.textContent?.trim() ?? '',
+                undoDisabled: document.querySelector('[data-undo="{dec1}"]')?.disabled ?? null,
+                askDisabled: document.querySelector('[data-toggle-ask="{dec1}"]')?.disabled ?? null,
+                state: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+              }};
+            }})()""",
+            tab1,
+        )
+        return json.dumps(result), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive#/queue/{dec1}?drive={d1}",
+            tmp_path / "hidden-tab-streams",
+            size=(1280, 720),
+        )
+    finally:
+        release_snapshot.set()
+        finish.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert all(t["hidden"] and t["closes"] >= 1 for t in result["hiddenTabs"])
+    assert result["tab6Visible"] is True
+    assert "Saved" in result["tab6Saved"] and "Keep" in result["tab6Saved"]
+    assert daemon.state[dec1].answer == "Keep"
+    assert result["beforeFresh"]["hidden"] is False
+    assert result["beforeFresh"]["inert"] is True
+    assert result["beforeFresh"]["totalControls"] > 0 and result["beforeFresh"]["enabledControls"] == 0
+    assert result["beforeFresh"]["pickDisabled"] is True
+    assert "refreshing…" in result["beforeFresh"]["state"] and "last seen" in result["beforeFresh"]["state"]
+    assert result["askOpenedWhileLocked"] is False
+    assert result["actsWhileLocked"] == [f"answer:{dec1}"]
+    assert result["afterFresh"]["inert"] is False
+    assert "Recorded" in result["afterFresh"]["receipt"] and "Keep" in result["afterFresh"]["receipt"]
+    assert result["afterFresh"]["undoDisabled"] is False
+    assert result["afterFresh"]["askDisabled"] is False
+    assert "refreshing…" not in result["afterFresh"]["state"] and "last seen" not in result["afterFresh"]["state"]
+    assert acts == [f"answer:{dec1}"]
 
