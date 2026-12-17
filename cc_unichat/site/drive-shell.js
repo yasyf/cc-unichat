@@ -352,7 +352,7 @@ function uiFor(decId, options, recommended) {
   let st = decisionUi.get(decId);
   if (!st) {
     const initial = recommended && options.includes(recommended) ? recommended : (options[0] ?? null);
-    st = { focused: initial, filter: '', showAll: false, compared: new Set(), askOpen: false };
+    st = { focused: initial, filter: '', showAll: false, compared: new Set(), askOpen: false, leadCite: null };
     decisionUi.set(decId, st);
   }
   if (options.length && (!st.focused || !options.includes(st.focused))) {
@@ -366,7 +366,8 @@ function extractOptionMeta(decision, options) {
   const optBlock = blocks.find((b) => b.kind === 'options');
   const recommended = optBlock?.recommended ?? null;
   const reason = optBlock?.reason ?? '';
-  const leadText = blocks.find((b) => b.kind === 'text' && String(b.text ?? '').trim())?.text ?? '';
+  const leadBlock = blocks.find((b) => b.kind === 'text' && String(b.text ?? '').trim()) ?? null;
+  const leadText = leadBlock?.text ?? '';
   const byLabel = new Map();
   for (const o of optBlock?.options ?? []) {
     if (o && typeof o === 'object' && o.label) byLabel.set(o.label, o);
@@ -383,7 +384,7 @@ function extractOptionMeta(decision, options) {
       }
     }
   }
-  const extraBlocks = blocks.filter((b) => b !== optBlock && b.text !== leadText);
+  const extraBlocks = blocks.filter((b) => b !== optBlock && b !== leadBlock);
   return { recommended, reason, leadText, byLabel, tableFacts, extraBlocks };
 }
 
@@ -652,6 +653,16 @@ function toggleCitation(trigger, id) {
     citeState.pinned = false;
     showCitation(anchor, id, true);
   }
+}
+
+function closeLeadCitation(decId) {
+  const st = decId ? decisionUi.get(decId) : null;
+  if (!st?.leadCite) return false;
+  const prev = st.leadCite;
+  st.leadCite = null;
+  render();
+  $(`[data-lead-cite="${CSS.escape(prev)}"][data-dec-id="${CSS.escape(decId)}"]`)?.focus();
+  return true;
 }
 
 function probeStreamSnapshot(params) {
@@ -1009,12 +1020,16 @@ function receiptHtml(decId, decision) {
   return `<div class="ds-receipt" data-key="receipt-${esc(decId)}" role="status"></div>`;
 }
 
-function renderInline(text) {
+function renderInline(text, lead = null) {
   const tokens = [];
   const marked = String(text ?? '').replace(/\{([^{}|\s]+)\|([^{}]+)\}/g, (_, target, words) => {
     const label = plainLabel(words);
     if (citationOf(target)) {
-      tokens.push(`<button type="button" class="cite-link" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(label)}</button>`);
+      const open = lead?.cite === target;
+      const html = lead
+        ? `<button type="button" class="cite-link" data-lead-cite="${esc(target)}" data-dec-id="${esc(lead.id)}" aria-expanded="${open}"${open ? ` aria-controls="ds-lead-cite-${esc(lead.id)}"` : ''}>${esc(label)}</button>`
+        : `<button type="button" class="cite-link" data-cite-id="${esc(target)}" aria-haspopup="dialog">${esc(label)}</button>`;
+      tokens.push(html);
       return `\u0000${tokens.length - 1}\u0000`;
     }
     const raw = view?.links?.[target] ?? laneAliasBase(target) ?? (RAW_ID.test(target) ? `#/${target.startsWith('page-') ? 'page' : 'item'}/${encodeURIComponent(target)}` : '');
@@ -1030,13 +1045,25 @@ function renderInline(text) {
 
 function renderFallbackBlocks(blocks) {
   return (blocks ?? []).map((b) => {
-    if (b.kind === 'text' && b.text) return `<p>${renderInline(b.text)}</p>`;
+    if (b.kind === 'text' && String(b.text ?? '').trim()) return `<p>${renderInline(b.text)}</p>`;
     if (b.kind === 'table' && Array.isArray(b.columns) && Array.isArray(b.rows)) {
       return `<div class="ds-table-wrap"><table class="ds-table"><thead><tr>${b.columns.map((c) => `<th>${esc(plainLabel(c))}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((cell) => `<td>${esc(plainLabel(cell))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
     }
     if (b.kind === 'visual' && b.caption) return `<p class="muted">${esc(b.caption)}</p>`;
     return '';
   }).filter(Boolean).join('');
+}
+
+const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');
+
+function renderEvidenceBody(meta, decPage, pageId) {
+  const extraHtml = renderFallbackBlocks(meta.extraBlocks);
+  const summary = String(decPage?.summary ?? '').trim();
+  const detailBlocks = pageDetailBlocks(decPage);
+  const pageHtml = decPage?.rows
+    ? (summary || detailBlocks.length ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : '')
+    : `${summary ? `<p><strong>${esc(plainLabel(summary))}</strong></p>` : ''}${renderFallbackBlocks(detailBlocks)}`;
+  return `${extraHtml}${pageHtml}`;
 }
 
 function renderComparisonPane(options, st, meta, recordedAnswer) {
@@ -1132,10 +1159,11 @@ function renderDecisionCard(ctx, skipPreview = false) {
     ? `<section class="ds-details"><details class="ds-detail-fold" open><summary>Questions on this decision (${relatedQuestions.length})</summary><div class="ds-detail-body">${relatedQuestions.map((a) => `<p><strong>You:</strong> ${esc(plainLabel(a.words))}</p>`).join('')}</div></details></section>`
     : '';
 
+  const evidenceHtml = renderEvidenceBody(meta, decPage, pageId);
   const preview = !skipPreview && !change ? activeAppletPreview(item.id) : null;
   if (preview) {
     const headerHtml = `<div class="ds-preview-head"><div class="ds-meta"><div>${posParts.join(' · ')}</div></div><h1 class="ds-question">${esc(title)}</h1></div>`;
-    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}`;
+    const originalBody = `${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}${evidenceHtml}`;
     const footerHtml = `<div class="ds-preview-footer">${closed && nextWaiting ? `<a class="ds-pick-btn" href="${esc(decisionHref(nextWaiting.id))}">Next waiting decision →</a>` : ''}<button type="button" class="ds-secondary-btn" data-toggle-ask="${esc(item.id)}" aria-expanded="${st.askOpen}">Ask</button></div>${askFormHtml}${questionsHtml}`;
     return appletPreview.renderAppletPreview({
       item,
@@ -1232,16 +1260,21 @@ function renderDecisionCard(ctx, skipPreview = false) {
     ? `<div class="ds-rec-banner"><strong>Recommended:</strong> ${esc(meta.recommended)}${meta.reason ? ` — ${esc(plainLabel(meta.reason))}` : ''}</div>`
     : '';
 
-  const hasDetails = Boolean(meta.extraBlocks.length || decPage?.summary || decPage?.blocks?.length);
-  const detailsHtml = hasDetails
-    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${decPage?.summary ? `<p><strong>${esc(plainLabel(decPage.summary))}</strong></p>` : ''}${decPage?.rows ? `<cc-page id="ds-cc-page" headless data-page-id="${esc(pageId)}"></cc-page>` : `${renderFallbackBlocks(meta.extraBlocks)}${renderFallbackBlocks(decPage?.blocks)}`}</div></details></section>`
+  const detailsHtml = evidenceHtml
+    ? `<section class="ds-details"><details class="ds-detail-fold" data-key="detail-${esc(item.id)}"${expandPage ? ' open' : ''}><summary>Full comparison &amp; evidence</summary><div class="ds-detail-body">${evidenceHtml}</div></details></section>`
+    : '';
+
+  const leadCite = st.leadCite ? citationOf(st.leadCite) : null;
+  const leadCiteHtml = leadCite
+    ? `<div id="ds-lead-cite-${esc(item.id)}" class="ds-lead-cite" data-key="lead-cite-${esc(item.id)}" data-lead-cite-id="${esc(leadCite.id)}" role="region" aria-label="Supporting citation"><div class="ds-lead-cite-body">${citationHTML(leadCite)}</div><div class="ds-lead-cite-foot"><button type="button" class="text-button" data-close-lead-cite="${esc(item.id)}">Hide citation</button></div></div>`
     : '';
 
   return `<article class="ds-card" data-key="card-${esc(item.id)}">
     <div class="ds-meta"><div>${posParts.join(' · ')}</div></div>
     <h1 class="ds-question">${esc(title)}</h1>
     <div class="ds-lead">
-      ${leadLine ? `<p class="ds-diff">${esc(plainLabel(leadLine))}</p>` : ''}
+      ${leadLine ? `<p class="ds-diff">${renderInline(leadLine, { id: item.id, cite: leadCite?.id ?? null })}</p>` : ''}
+      ${leadCiteHtml}
       ${prInfoHtml}
       ${recBanner}
     </div>
@@ -1377,14 +1410,15 @@ async function syncLiveCcPage() {
     const latest = pageOf(pageId);
     if (!latest?.rows) return;
     wireCcPage(el);
-    const blocks = (latest.blocks ?? []).filter((b) => b.kind !== 'cards').map(hosted);
+    const blocks = pageDetailBlocks(latest).map(hosted);
     el.visualRenderer = async (fig, kind, source) => {
       const { draw } = await (visualsModulePromise ??= import('./visuals.js'));
       const frame = document.createElement('div');
       await draw(frame, kind, source);
       fig.replaceChildren(frame);
     };
-    const doc = { title: cleanLabel(latest.title, 'Decision'), ...(latest.summary ? { summary: latest.summary } : {}), blocks };
+    const summary = String(latest.summary ?? '').trim();
+    const doc = { title: cleanLabel(latest.title, 'Decision'), ...(summary ? { summary: latest.summary } : {}), blocks };
     const docKey = JSON.stringify([pageId, doc]);
     el.now = Date.now();
     if (el._docKey !== docKey) {
@@ -2197,6 +2231,25 @@ document.addEventListener('click', (event) => {
     toggleCitation(cite, cite.dataset.citeId);
     return;
   }
+  const leadCiteBtn = event.target.closest('[data-lead-cite]');
+  if (leadCiteBtn) {
+    event.preventDefault();
+    const decId = leadCiteBtn.dataset.decId;
+    const citeId = leadCiteBtn.dataset.leadCite;
+    const dec = decisionOf(decId);
+    const options = dec?.options ?? (view?.queue?.find((q) => q.id === decId)?.options ?? []);
+    const st = uiFor(decId, options, extractOptionMeta(dec, options).recommended);
+    hideCitation(true);
+    st.leadCite = st.leadCite === citeId ? null : citeId;
+    render();
+    return;
+  }
+  const closeLeadCite = event.target.closest('[data-close-lead-cite]');
+  if (closeLeadCite) {
+    event.preventDefault();
+    closeLeadCitation(closeLeadCite.dataset.closeLeadCite);
+    return;
+  }
   const evidenceLink = event.target.closest('a.ds-evidence-link[href]');
   if (evidenceLink) {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
@@ -2418,9 +2471,9 @@ document.addEventListener('keydown', (event) => {
     return;
   }
 
-  if (event.key === 'Escape' && citeState.id) {
+  if (event.key === 'Escape' && (citeState.id || closeLeadCitation(activeDecisionContext()?.item?.id))) {
     event.preventDefault();
-    hideCitation(true);
+    if (citeState.id) hideCitation(true);
     return;
   }
 
