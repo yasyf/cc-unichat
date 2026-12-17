@@ -23987,7 +23987,7 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
             await wait_reloaded(f"{name}-reload-done-nav")
             reload_after_done = await wait_applet(f"#/item/{dec_ans}", f"{name}-reload-done", need_undo=True)
 
-            await devtools.evaluate("history.forward()", session)
+            await devtools.evaluate("requestAnimationFrame(() => history.forward()); true", session)
             await wait_classic(f"{name}-delay-classic-2")
 
             item_started.clear()
