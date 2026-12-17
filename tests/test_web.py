@@ -9122,30 +9122,39 @@ async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_r
         recorded: [...document.querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
       }};
 
-      // Delayed drive switch to d2 -> immediate named loading, zero stale rows/buttons
+      // Delayed drive switch to d2 -> immediate named loading in the click task, zero stale rows/buttons
       document.querySelector('.ds-switcher .drive-trigger').click();
       await raf2();
+      const metricsBeforeD2 = window.__ccuShellMetrics.length;
       document.querySelector(`.drive-link[data-drive="${{d2}}"]`).click();
-      await raf2();
       const duringSwitch = {{
         trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
         mainText: document.querySelector('#main')?.innerText?.trim(),
         hasOldDecision: document.body.innerText.includes('Allow overlap'),
         answerBtns: document.querySelectorAll('[data-answer]').length,
       }};
+      await raf2();
+      duringSwitch.metricsDelta = window.__ccuShellMetrics.length - metricsBeforeD2;
       await fetch('/test/release-d2');
       await waitFor(() => document.body.innerText.includes('Retry invoices?'));
       const afterD2 = {{
         trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
         question: document.querySelector('.ds-question')?.textContent?.trim(),
       }};
-      // Cached switch back to d1
+      // Cached switch back to d1 -> updates in the click task before hashchange
       document.querySelector('.ds-switcher .drive-trigger').click();
       await raf2();
+      const metricsBeforeBack = window.__ccuShellMetrics.length;
       document.querySelector(`.drive-link[data-drive="${{d1}}"]`).click();
+      const backSync = {{
+        trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+        hasOldDecision: document.body.innerText.includes('Retry invoices?'),
+      }};
       await raf2();
       const backCached = {{
         trigger: document.querySelector('.ds-switcher .drive-current')?.textContent?.trim(),
+        sync: backSync,
+        metricsDelta: window.__ccuShellMetrics.length - metricsBeforeBack,
         lastMetric: window.__ccuShellMetrics.at(-1),
       }};
       document.documentElement.dataset.probe = JSON.stringify({{
@@ -9191,7 +9200,10 @@ async def test_opt_in_drive_shell_preview_isolates_drives_guards_over_nine_and_r
     assert got["duringSwitch"]["trigger"] == "Meridian billing"
     assert "Opening Meridian billing…" in got["duringSwitch"]["mainText"]
     assert got["duringSwitch"]["hasOldDecision"] is False and got["duringSwitch"]["answerBtns"] == 0
+    assert got["duringSwitch"]["metricsDelta"] == 1
     assert got["afterD2"] == {"trigger": "Meridian billing", "question": "Retry invoices?"}
+    assert got["backCached"]["sync"] == {"trigger": "Harbor sync", "hasOldDecision": False}
+    assert got["backCached"]["metricsDelta"] == 1
     assert got["backCached"]["trigger"] == "Harbor sync" and got["backCached"]["lastMetric"]["cached"] is True
     assert daemon.state[dec2].open is True
 
@@ -9603,15 +9615,15 @@ async def test_joined_drive_shell_applet_preview_and_active_only_reconnect_cost(
       const reconnected = await window.__fixtureControl.reconnectActiveOnly('ask-1');
       await raf2();
       const headerAfterReconnect = document.querySelector('.ds-state')?.textContent?.trim() ?? '';
-      // Switching drives removes prior applet immediately
+      // Switching drives removes prior applet immediately in the click task (before hashchange)
       document.querySelector('.ds-switcher .drive-trigger').click();
       await raf2();
       document.querySelector('.drive-link[data-drive="ask-2"]').click();
-      await raf2();
       const duringSwitch = {
         frames: document.querySelectorAll('iframe.applet-frame').length,
         mainText: document.querySelector('#main')?.innerText?.trim() ?? '',
       };
+      await raf2();
       await waitFor(() => document.body.innerText.includes('Meridian billing retry'));
       await raf2();
       const afterSwitch = {
