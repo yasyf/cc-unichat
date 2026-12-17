@@ -47,6 +47,7 @@ does not hold. Branch from a fresh fetch of it instead." >&2
 done
 """
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+BASE_MOVED = re.compile(r"RuntimeError\('gh pr merge .*: GraphQL: Base branch was modified\.")
 NOT_QUEUED = re.compile(
     r"not[ _-]queued|not in (?:the )?queue|not currently submitted to (?:the )?queue|"
     r"auto[- ]merge is not (?:enabled|allowed)|not set to auto[- ]merge",
@@ -214,7 +215,7 @@ class Repo:
         status = "DIRTY" if pr["mergeable"] == "CONFLICTING" else pr["mergeStateStatus"]
         auto = status != "CLEAN" and not admin and pr["repository"]["auto"]
         if status == "DRAFT":
-            await gh("pr", "ready", change.url)
+            raise RuntimeError(f"{change.url} is still a draft; a person marks it ready for review, then --ready")
         if status == "DIRTY" or status == "BEHIND" and not auto:
             return f"It {'conflicts with' if status == 'DIRTY' else 'is behind'} {change.base} and needs a rebase."
         allowed = (m for m in ("squash", "rebase", "merge") if pr["repository"][m])
@@ -753,13 +754,13 @@ def landing(state: State, event: Event) -> Result:
         return state, []
     if not failed:
         return state, [Effect("withdraw", {"change": change.id, "head": head})]
-    if "error" in event.data and change.failed != head:
+    if "error" in event.data and change.failed != head and BASE_MOVED.match(event.data["error"]):
         retry = Effect("enqueue", {"change": change.id, "head": head})
         return advance(state, event, replace(change, failed=head), [retry])
     h = event.data.get("holder")
-    held = {"ready": False, "why": event.data.get("held", ""), "queued": None, "ready_seq": event.seq, "holder": h}
-    extra = (held | ({"marked": None} if h == CONFLICT else {})) if "held" in event.data else {"queued": None}
-    return advance(state, event, replace(change, active=event.at, idles=0, **extra), [], tell=True)
+    held = {"ready": False, "why": event.data.get("held", ""), "ready_seq": event.seq, "holder": h}
+    extra = (held | ({"marked": None} if h == CONFLICT else {})) if "held" in event.data else {"failed": head}
+    return advance(state, event, replace(change, active=event.at, idles=0, queued=None, **extra), [], tell=True)
 
 
 @on("change.withdrawn")

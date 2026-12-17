@@ -480,13 +480,16 @@ def test_holding_a_queued_change_withdraws_it() -> None:
     assert story.state[PR].queued is None
 
 
-def test_a_failed_landing_retries_once_then_wakes_the_lane_unqueued_and_ready_enqueues_again() -> None:
+def moved(story: Story) -> str:
+    merge = f"gh pr merge {story.state[PR].url} --admin --rebase --match-head-commit {H1}"
+    return repr(RuntimeError(f"{merge}: GraphQL: Base branch was modified. Review and try the merge again."))
+
+
+def test_a_base_moved_landing_retries_once_then_wakes_the_lane_unqueued_and_ready_enqueues_again() -> None:
     story = quiet(approved())
-    assert story("change.landing", PR, head=H1, error="Base branch was modified") == [
-        Effect("enqueue", {"change": PR, "head": H1})
-    ]
+    assert story("change.landing", PR, head=H1, error=moved(story)) == [Effect("enqueue", {"change": PR, "head": H1})]
     assert story.state[PR].queued == H1
-    assert story.kinds(story("change.landing", PR, head=H1, error="evicted")) == ["run.start"]
+    assert story.kinds(story("change.landing", PR, head=H1, error=moved(story))) == ["run.start"]
     change = story.state[PR]
     assert (change.queued, change.failed, change.ready, change.approved) == (None, H1, True, H1)
     story("change.read", PR, asked=H1, **READ | {"head": H1})
@@ -494,10 +497,18 @@ def test_a_failed_landing_retries_once_then_wakes_the_lane_unqueued_and_ready_en
     assert enqueues(story("change.reported", PR, ready=True)) == [{"change": PR, "head": H1}]
 
 
+def test_a_draft_landing_wakes_the_lane_unqueued_without_a_retry() -> None:
+    story = quiet(approved())
+    draft = repr(RuntimeError(f"{story.state[PR].url} is still a draft"))
+    assert story.kinds(story("change.landing", PR, head=H1, error=draft)) == ["run.start"]
+    change = story.state[PR]
+    assert (change.queued, change.failed, change.ready, change.approved) == (None, H1, True, H1)
+
+
 def test_a_failed_landing_in_a_stopped_lane_is_not_left_queued() -> None:
     story = quiet(approved())
     story.state = story.state.put(replace(story.state["lane-a"], stopped="the owner stopped it"))
-    assert story("change.landing", PR, head=H1, error="Base branch was modified") == []
+    assert story("change.landing", PR, head=H1, error=moved(story)) == []
     assert (story.state[PR].queued, story.state[PR].failed) == (None, H1)
 
 
@@ -1304,13 +1315,11 @@ async def test_a_repo_with_auto_merge_enables_it_on_a_change_that_is_not_clean(m
 
 
 @pytest.mark.anyio
-async def test_landing_a_draft_marks_it_ready_before_merging(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_landing_a_draft_refuses_before_merging(monkeypatch: pytest.MonkeyPatch) -> None:
     change, calls = approved().state[PR], landing(monkeypatch, "MERGEABLE", "DRAFT", auto=False)
-    assert await Repo("o/r", {}).land(change, admin=True) is None
-    assert calls[1:] == [
-        ("pr", "ready", change.url),
-        ("pr", "merge", change.url, "--admin", "--squash", "--match-head-commit", H1),
-    ]
+    with pytest.raises(RuntimeError, match="still a draft"):
+        await Repo("o/r", {}).land(change, admin=True)
+    assert [c[:2] for c in calls] == [("api", "graphql")]
 
 
 @pytest.mark.anyio
