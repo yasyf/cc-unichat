@@ -10145,3 +10145,429 @@ def test_assets_version_changes_for_each_preview_asset_edit(tmp_path: Path) -> N
         finally:
             target.write_text(orig)
 
+
+@pytest.mark.anyio
+async def test_drive_shell_defers_asset_reload_for_unsent_ask_draft_until_sent_or_cleared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_300.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]},
+                ],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_act, orig_stream = web.served, channel.act, channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    act_posts: list[str] = []
+    hold_act, act_started, release_act = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    v2, v3, v4 = f"{web.ASSETS}-v2", f"{web.ASSETS}-v3", f"{web.ASSETS}-v4"
+    probe_html = (
+        f'<!doctype html><html><body style="margin:0">'
+        f'<iframe id="app" src="/?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}" '
+        f'style="width:1280px;height:720px;border:0"></iframe></body></html>'
+    ).encode()
+
+    def close_streams() -> None:
+        for writer in list(streams):
+            writer.close()
+        streams.clear()
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/upgrade-v2":
+            monkeypatch.setattr(web, "ASSETS", v2)
+            close_streams()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/upgrade-v3":
+            monkeypatch.setattr(web, "ASSETS", v3)
+            close_streams()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/upgrade-v4":
+            monkeypatch.setattr(web, "ASSETS", v4)
+            close_streams()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/reconnect":
+            close_streams()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/hold-act":
+            release_act.clear()
+            act_started.clear()
+            hold_act.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/act-started":
+            return 200, picture.response(200, b"1" if act_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-act":
+            release_act.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: dict[str, str], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append(body["action"])
+        if hold_act.is_set() and not release_act.is_set():
+            act_started.set()
+            await release_act.wait()
+        reply = await orig_act(body, allowed)
+        channel.flush()
+        return reply
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const d1 = {json.dumps(d1)}, dec1 = {json.dumps(dec1)};
+      const v2 = {json.dumps(v2)}, v3 = {json.dumps(v3)}, v4 = {json.dumps(v4)};
+      const cacheKey = `ccu:drive-shell:v1:live:${{d1}}`;
+      const frame = document.getElementById('app');
+      let loads = 1;
+      frame.addEventListener('load', () => {{ loads += 1; }});
+      const doc = () => frame.contentDocument;
+      const win = () => frame.contentWindow;
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const cachedAt = () => {{
+        try {{ return JSON.parse(win().localStorage.getItem(cacheKey) || 'null')?.cachedAt ?? 0; }} catch {{ return 0; }}
+      }};
+      const waitFor = (pred, label, ms = 10000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:loads=${{loads}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-toggle-ask="${{dec1}}"]`)) && cachedAt() > 0, 'init');
+      doc().querySelector(`[data-toggle-ask="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(doc()?.querySelector('#ds-ask-input')), 'open-ask');
+      const box = doc().querySelector('#ds-ask-input');
+      box.focus();
+      box.value = 'Check latency before rolling';
+      box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+
+      await new Promise((r) => setTimeout(r, 15));
+      const beforeFocused = cachedAt();
+      await fetch('/test/upgrade-v2');
+      await waitFor(() => loads > 1 || cachedAt() > beforeFocused, 'focused-upgrade');
+      await raf2();
+      const focused = {{ loads, draft: doc().querySelector('#ds-ask-input')?.value ?? '' }};
+      if (loads !== 1) {{
+        document.documentElement.dataset.probe = JSON.stringify({{ focused }});
+        return;
+      }}
+
+      doc().querySelector('#ds-ask-input').blur();
+      await raf2();
+      await new Promise((r) => setTimeout(r, 15));
+      const beforeBlurred = cachedAt();
+      await fetch('/test/reconnect');
+      await waitFor(() => loads > 1 || cachedAt() > beforeBlurred, 'blurred-reconnect');
+      await raf2();
+      const blurred = {{ loads, draft: doc().querySelector('#ds-ask-input')?.value ?? '' }};
+      if (loads !== 1) {{
+        document.documentElement.dataset.probe = JSON.stringify({{ focused, blurred }});
+        return;
+      }}
+
+      const clearBox = doc().querySelector('#ds-ask-input');
+      clearBox.focus();
+      clearBox.value = '';
+      clearBox.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      clearBox.blur();
+      await waitFor(() => loads === 2 && doc()?.querySelector('meta[name=ccu-assets]')?.content === v2 && Boolean(doc()?.querySelector(`[data-toggle-ask="${{dec1}}"]`)) && cachedAt() > 0, 'after-clear');
+      const afterClear = {{ loads, assets: doc().querySelector('meta[name=ccu-assets]')?.content ?? '' }};
+
+      doc().querySelector(`[data-toggle-ask="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(doc()?.querySelector('#ds-ask-input')), 'open-ask-2');
+      const sendBox = doc().querySelector('#ds-ask-input');
+      sendBox.focus();
+      sendBox.value = 'Ship after canary?';
+      sendBox.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      sendBox.blur();
+      await new Promise((r) => setTimeout(r, 15));
+      const beforeSendUpgrade = cachedAt();
+      await fetch('/test/upgrade-v3');
+      await waitFor(() => loads > 2 || cachedAt() > beforeSendUpgrade, 'send-upgrade');
+      await raf2();
+      const beforeSend = {{ loads, draft: doc().querySelector('#ds-ask-input')?.value ?? '' }};
+      doc().querySelector('.ask-form button[type="submit"]').click();
+      await waitFor(() => loads === 3 && doc()?.querySelector('meta[name=ccu-assets]')?.content === v3 && Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`)) && cachedAt() > 0, 'after-send');
+      const afterSend = {{ loads, assets: doc().querySelector('meta[name=ccu-assets]')?.content ?? '' }};
+
+      await fetch('/test/hold-act');
+      doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(async () => (await (await fetch('/test/act-started')).text()) === '1', 'act-started');
+      await new Promise((r) => setTimeout(r, 15));
+      const beforeHeldUpgrade = cachedAt();
+      await fetch('/test/upgrade-v4');
+      await waitFor(() => loads > 3 || cachedAt() > beforeHeldUpgrade, 'held-upgrade');
+      await raf2();
+      const whileHeld = {{ loads }};
+      await fetch('/test/release-act');
+      await waitFor(() => loads === 4 && doc()?.querySelector('meta[name=ccu-assets]')?.content === v4, 'after-release');
+      const afterRelease = {{ loads, assets: doc().querySelector('meta[name=ccu-assets]')?.content ?? '' }};
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        focused, blurred, afterClear, beforeSend, afterSend, whileHeld, afterRelease,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "draft-reload", size=(1280, 720), wait=wait_js)
+    finally:
+        release_act.set()
+        close_streams()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["focused"] == {"loads": 1, "draft": "Check latency before rolling"}
+    assert got["blurred"] == {"loads": 1, "draft": "Check latency before rolling"}
+    assert got["afterClear"] == {"loads": 2, "assets": v2}
+    assert got["beforeSend"] == {"loads": 2, "draft": "Ship after canary?"}
+    assert got["afterSend"] == {"loads": 3, "assets": v3}
+    assert got["whileHeld"] == {"loads": 3}
+    assert got["afterRelease"] == {"loads": 4, "assets": v4}
+    assert len([a for a in act_posts if a.startswith("ask:")]) == 1
+    assert [a for a in act_posts if a.startswith("answer:")] == [f"answer:{dec1}"]
+    assert daemon.state[dec1].answer == "Keep single"
+
+
+@pytest.mark.anyio
+async def test_drive_shell_uncertain_answer_rechecks_without_duplicating_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    now = 1_700_000_400.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [
+                    {"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]},
+                ],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_stream = web.served, channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    act_attempts = 0
+    item_fetches = 0
+    drop_next_act = False
+    drop_next_item = False
+    probe_html = (
+        f'<!doctype html><html><body style="margin:0">'
+        f'<iframe id="app" src="/?shell=drive&clearCache=1#/queue/{dec1}?drive={d1}" '
+        f'style="width:1280px;height:720px;border:0"></iframe></body></html>'
+    ).encode()
+
+    class ReplayReader:
+        def __init__(self, prefix: bytes, inner: asyncio.StreamReader) -> None:
+            self.buf, self.inner = prefix, inner
+
+        async def readuntil(self, sep: bytes = b"\n") -> bytes:
+            if self.buf:
+                out, self.buf = self.buf, b""
+                return out
+            return await self.inner.readuntil(sep)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.inner, name)
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal act_attempts, item_fetches, drop_next_act, drop_next_item
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            writer.close()
+            return
+        lines = head.decode("latin-1").split("\r\n")
+        first = lines[0]
+        if first.startswith("POST /act "):
+            act_attempts += 1
+            if drop_next_act:
+                drop_next_act = False
+                headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in lines[1:] if line)}
+                await reader.readexactly(int(headers.get("content-length", "0")))
+                writer.close()
+                for s in list(streams):
+                    s.close()
+                streams.clear()
+                return
+        if first.startswith(f"GET /api/item/{dec1} "):
+            item_fetches += 1
+            if drop_next_item:
+                drop_next_item = False
+                writer.close()
+                return
+        await channel.handle(ReplayReader(head, reader), writer, True)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        nonlocal drop_next_act, drop_next_item
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/arm-restart-drop":
+            drop_next_act = True
+            drop_next_item = True
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/counts":
+            body = json.dumps({"acts": act_attempts, "items": item_fetches, "open": daemon.state[dec1].open}).encode()
+            return 200, picture.response(200, body)
+        if path == "/test/record-authoritative":
+            daemon.submit("decision.answered", dec1, {"answer": "Keep single", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const d1 = {json.dumps(d1)}, dec1 = {json.dumps(dec1)};
+      const cacheKey = `ccu:drive-shell:v1:live:${{d1}}`;
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument;
+      const win = () => frame.contentWindow;
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const cachedAt = () => {{
+        try {{ return JSON.parse(win().localStorage.getItem(cacheKey) || 'null')?.cachedAt ?? 0; }} catch {{ return 0; }}
+      }};
+      const counts = async () => (await fetch('/test/counts')).json();
+      const waitFor = (pred, label, ms = 10000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+
+      await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`)) && cachedAt() > 0, 'init');
+      await fetch('/test/arm-restart-drop');
+      await new Promise((r) => setTimeout(r, 15));
+      const beforeDrop = cachedAt();
+      doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(() => cachedAt() > beforeDrop, 'reconnect-after-drop');
+      await raf2();
+
+      const snap = () => ({{
+        receipt: doc().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+        primary: doc().querySelector('.ds-pick-btn')?.textContent?.trim() ?? '',
+        hasRecheck: Boolean(doc().querySelector(`[data-recheck="${{dec1}}"]:not([disabled])`)),
+      }});
+      const afterReconnect = {{ ...snap(), counts: await counts() }};
+      if (!afterReconnect.hasRecheck) {{
+        document.documentElement.dataset.probe = JSON.stringify({{ afterReconnect }});
+        return;
+      }}
+
+      const itemsBeforeOpenRecheck = afterReconnect.counts.items;
+      doc().querySelector(`[data-recheck="${{dec1}}"]`).click();
+      await waitFor(async () => (await counts()).items > itemsBeforeOpenRecheck && Boolean(doc()?.querySelector(`[data-recheck="${{dec1}}"]:not([disabled])`)), 'open-recheck');
+      await raf2();
+      const afterOpenRecheck = {{ ...snap(), counts: await counts() }};
+
+      await fetch('/test/record-authoritative');
+      doc().querySelector(`[data-recheck="${{dec1}}"]`).click();
+      await waitFor(() => (doc()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Saved'), 'saved-recheck');
+      await raf2();
+      const afterAuthoritativeRecheck = {{ ...snap(), counts: await counts() }};
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        afterReconnect, afterOpenRecheck, afterAuthoritativeRecheck,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "uncertain-act", size=(1280, 720), wait=wait_js)
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    after_reconnect = got["afterReconnect"]
+    assert after_reconnect["counts"]["acts"] == 1 and after_reconnect["counts"]["open"] is True
+    assert "Saving" not in after_reconnect["primary"] and "Saving" not in after_reconnect["receipt"]
+    assert "Not saved" not in after_reconnect["receipt"] and "✓ Saved" not in after_reconnect["receipt"]
+    assert "uncertain" in after_reconnect["receipt"].lower() and "open" in after_reconnect["receipt"].lower()
+    assert after_reconnect["hasRecheck"] is True
+
+    after_open = got["afterOpenRecheck"]
+    assert after_open["counts"]["acts"] == 1 and after_open["counts"]["open"] is True
+    assert after_open["counts"]["items"] > after_reconnect["counts"]["items"]
+    assert "uncertain" in after_open["receipt"].lower() and "✓ Saved" not in after_open["receipt"]
+    assert "Not saved" not in after_open["receipt"] and after_open["hasRecheck"] is True
+
+    after_saved = got["afterAuthoritativeRecheck"]
+    assert after_saved["counts"]["acts"] == 1
+    assert "✓ Saved" in after_saved["receipt"] and "Keep single" in after_saved["receipt"]
+    assert daemon.state[dec1].answer == "Keep single"
+
+
