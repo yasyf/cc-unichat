@@ -24483,3 +24483,779 @@ async def test_drive_shell_citation_activation_retires_deferred_handoff(
         else:
             assert after["noticeClicks"] == [], (name, res)
             assert res["opened"] == [], (name, res)
+
+
+@pytest.mark.anyio
+async def test_drive_shell_notice_middle_click_and_lead_citation_dismissal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_360.0)
+    daemon.submit("owner.said", "web/spruce", {"text": "Spruce depot"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-spruce", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Seasonal archive audit", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Rotate seasonal ledger?",
+                "blocks": [
+                    {"kind": "text", "text": "Seasonal rotation follows {ruling-62|Lead retention policy}."},
+                    {"kind": "options", "options": [{"label": "Rotate"}, {"label": "Hold"}]},
+                ],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Rotate seasonal ledger?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": "Supporting references: {lane-alder|Alder stream} · {ruling-61|Archive rule}",
+                }
+            ],
+        },
+    )
+    daemon.submit("owner.said", "web/alder", {"text": "Alder index"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-alder", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Index replay pass", "needs": {"node": "work"}})
+    daemon.submit("decide", d_b, {"doc": QUESTION | {"title": "Compact alder index?"}})
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-61",
+                wait=None,
+                words="Archive books stay sealed during seasonal turnover.",
+                scope="spruce-archive",
+                at=1_700_000_160.0,
+                source="note-61",
+            ),
+            Ruling(
+                id="ruling-62",
+                wait=None,
+                words="Lead retention policy keeps cold copies pinned.",
+                scope="spruce-rollover",
+                at=1_700_000_161.0,
+                source="note-62",
+            ),
+        )
+    )
+
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    held_lane: str | None = None
+    probe_started, release_probe, probe_closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        if held_lane and f"about={held_lane}" in query:
+            probe_started.set()
+            await release_probe.wait()
+            try:
+                await orig_stream(reader, writer, after, query)
+            finally:
+                probe_closed.set()
+            return
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    seq_after_setup = daemon.state.seq
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    draft_text = "Verify seasonal rollover"
+    lane_route = "#/item/lane-alder"
+    cite_route = "#/item/ruling-61"
+    cite_sel = f'button.cc-link.cc-cite-link[data-cc-open="{cite_route}"][data-cite-id="ruling-61"]'
+    lead_sel = '.ds-lead .ds-diff .cite-link[data-lead-cite="ruling-62"]'
+    lead_panel_sel = '.ds-lead .ds-lead-cite[data-lead-cite-id="ruling-62"]'
+    hide_sel = f'[data-close-lead-cite="{dec_a}"]'
+    enter_key = {
+        "key": "Enter",
+        "code": "Enter",
+        "text": "\r",
+        "windowsVirtualKeyCode": 13,
+        "nativeVirtualKeyCode": 13,
+    }
+    esc_key = {"key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27}
+    backspace_key = {"key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8}
+    delete_key = {"key": "Delete", "code": "Delete", "windowsVirtualKeyCode": 46, "nativeVirtualKeyCode": 46}
+
+    async def drive_notice_and_dismiss(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        nonlocal held_lane
+        tab, session = "", ""
+
+        async def press(key: dict[str, object]) -> None:
+            for kind in ("keyDown", "keyUp"):
+                await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
+
+        async def press_tab(reverse: bool = False) -> None:
+            if reverse:
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "rawKeyDown",
+                        "key": "Shift",
+                        "code": "ShiftLeft",
+                        "windowsVirtualKeyCode": 16,
+                        "nativeVirtualKeyCode": 16,
+                        "modifiers": 8,
+                    },
+                    session,
+                )
+            for kind in ("rawKeyDown", "keyUp"):
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": kind,
+                        "key": "Tab",
+                        "code": "Tab",
+                        "windowsVirtualKeyCode": 9,
+                        "nativeVirtualKeyCode": 9,
+                        "modifiers": 8 if reverse else 0,
+                    },
+                    session,
+                )
+            if reverse:
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "keyUp",
+                        "key": "Shift",
+                        "code": "ShiftLeft",
+                        "windowsVirtualKeyCode": 16,
+                        "nativeVirtualKeyCode": 16,
+                        "modifiers": 0,
+                    },
+                    session,
+                )
+
+        async def tab_to(finder: str, label: str, limit: int = 30) -> None:
+            step_expr = f"""(() => {{
+              const target = ({finder});
+              if (!target) return 'missing';
+              let at = document.activeElement;
+              while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
+              if (at === target) return 'hit';
+              const host = (n) => {{
+                let cur = n;
+                while (cur && cur.getRootNode?.() instanceof ShadowRoot) cur = cur.getRootNode().host;
+                return cur;
+              }};
+              const a = host(at), b = host(target);
+              if (!a || a === document.body || a === document.documentElement) return 'forward';
+              const pos = a === b ? at.compareDocumentPosition(target) : a.compareDocumentPosition(b);
+              return (pos & (Node.DOCUMENT_POSITION_PRECEDING | Node.DOCUMENT_POSITION_CONTAINS))
+                ? 'backward' : 'forward';
+            }})()"""
+            for _ in range(limit):
+                state = await devtools.evaluate(step_expr, session)
+                if state == "hit":
+                    return
+                if state == "missing":
+                    raise AssertionError(f"tab-target-missing:{label}")
+                await press_tab(reverse=(state == "backward"))
+            raise AssertionError(f"tab-target-not-reached:{label}")
+
+        async def page_targets() -> dict[str, str]:
+            infos = (await devtools.call("Target.getTargets"))["targetInfos"]
+            return {t["targetId"]: t.get("url", "") for t in infos if t.get("type") == "page"}
+
+        async def wait_opened_lane(before: set[str], label: str) -> dict[str, Any]:
+            origin = base.rstrip("/")
+            expected = {f"{origin}/#/lane/lane-alder", f"{origin}/#/lane/lane-alder?drive={d_a}"}
+            end = time.monotonic() + 5.0
+            opened_id = ""
+            opened_url = ""
+            while time.monotonic() < end:
+                now = await page_targets()
+                found = [(tid, u) for tid, u in now.items() if tid not in before and u in expected]
+                if found:
+                    opened_id, opened_url = found[0]
+                    break
+                await asyncio.sleep(0.05)
+            if not opened_id:
+                raise AssertionError(f"timeout:new-tab:{label}")
+            new_session = (await devtools.call("Target.attachToTarget", {"targetId": opened_id, "flatten": True}))[
+                "sessionId"
+            ]
+            try:
+                await _cdp_poll(
+                    devtools,
+                    new_session,
+                    """(() => (
+                      location.search === ''
+                      && location.hash.split('?')[0] === '#/lane/lane-alder'
+                      && Boolean(document.querySelector('#screen .scope-page'))
+                      && (document.querySelector('#screen .scope-page')?.textContent ?? '')
+                        .includes('Compact alder index?')
+                    ))()""",
+                    f"new-tab-dest:{label}",
+                )
+                dest = await devtools.evaluate(
+                    """(() => ({
+                      search: location.search,
+                      hashPath: location.hash.split('?')[0],
+                      shell: document.documentElement.dataset.shell ?? null,
+                      scopePage: Boolean(document.querySelector('#screen .scope-page')),
+                      hasAlder: (document.querySelector('#screen .scope-page')?.textContent ?? '')
+                        .includes('Compact alder index?'),
+                    }))()""",
+                    new_session,
+                )
+                opened_count = len([tid for tid in await page_targets() if tid not in before])
+            finally:
+                await devtools.call("Target.closeTarget", {"targetId": opened_id})
+                await devtools.call("Page.bringToFront", {}, session)
+                await devtools.evaluate(raf2, session)
+            return dest | {"targetUrl": opened_url, "openedCount": opened_count}
+
+        async def locate_target(finder: str, label: str) -> tuple[float, float]:
+            expr = f"""(async () => {{
+              const deepAt = (x, y) => {{
+                let hit = document.elementFromPoint(x, y);
+                while (hit?.shadowRoot) {{
+                  const inner = hit.shadowRoot.elementFromPoint(x, y);
+                  if (!inner || inner === hit) break;
+                  hit = inner;
+                }}
+                return hit;
+              }};
+              const el = ({finder});
+              if (!el) return null;
+              const hitAt = () => {{
+                const r = el.getClientRects()[0] ?? el.getBoundingClientRect();
+                if (!r || r.width <= 0 || r.height <= 0) return null;
+                const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                const hit = deepAt(x, y);
+                return hit && el.contains(hit) ? [x, y] : null;
+              }};
+              let pt = hitAt();
+              if (!pt) {{
+                el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                await {raf2};
+                pt = hitAt();
+              }}
+              return pt;
+            }})()"""
+            x, y = await _cdp_poll(devtools, session, expr, f"hit:{label}")
+            return float(x), float(y)
+
+        async def pointer_target(finder: str, label: str, mobile: bool) -> None:
+            x, y = await locate_target(finder, label)
+            await (_cdp_touch if mobile else _cdp_click)(devtools, session, x, y)
+
+        async def activate(finder: str, label: str, mode: str, mobile: bool) -> None:
+            if mode == "pointer":
+                await pointer_target(finder, label, mobile)
+            else:
+                await tab_to(finder, label)
+                await press(enter_key)
+
+        async def type_draft(mode: str, mobile: bool, tag: str) -> None:
+            ask_finder = "document.querySelector('#ds-ask-input')"
+            if mode == "pointer":
+                await pointer_target(ask_finder, f"ask-type:{tag}", mobile)
+            else:
+                await tab_to(ask_finder, f"ask-type:{tag}")
+            await _cdp_poll(devtools, session, "document.activeElement?.id === 'ds-ask-input'", f"ask-focus:{tag}")
+            for ch in draft_text:
+                upper = ch.upper()
+                key = {
+                    "key": ch,
+                    "code": "Space" if ch == " " else f"Key{upper}",
+                    "windowsVirtualKeyCode": ord(upper),
+                    "nativeVirtualKeyCode": ord(upper),
+                    "modifiers": 8 if ch.isupper() else 0,
+                }
+                await devtools.call(
+                    "Input.dispatchKeyEvent",
+                    key | {"type": "keyDown", "text": ch, "unmodifiedText": ch.lower()},
+                    session,
+                )
+                await devtools.call("Input.dispatchKeyEvent", key | {"type": "keyUp"}, session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('#ds-ask-input')?.value === {json.dumps(draft_text)}",
+                f"ask-typed:{tag}",
+            )
+
+        async def clear_draft(use_pointer: bool, mobile: bool, tag: str) -> list[str]:
+            ask_finder = "document.querySelector('#ds-ask-input')"
+            if use_pointer:
+                await pointer_target(ask_finder, f"ask-clear:{tag}", mobile)
+            else:
+                await tab_to(ask_finder, f"ask-clear:{tag}")
+            await _cdp_poll(devtools, session, "document.activeElement?.id === 'ds-ask-input'", f"ask-active:{tag}")
+            await devtools.call(
+                "Input.dispatchKeyEvent",
+                {
+                    "type": "rawKeyDown",
+                    "key": "a",
+                    "code": "KeyA",
+                    "windowsVirtualKeyCode": 65,
+                    "nativeVirtualKeyCode": 65,
+                    "commands": ["selectAll"],
+                },
+                session,
+            )
+            await devtools.call(
+                "Input.dispatchKeyEvent",
+                {
+                    "type": "keyUp",
+                    "key": "a",
+                    "code": "KeyA",
+                    "windowsVirtualKeyCode": 65,
+                    "nativeVirtualKeyCode": 65,
+                },
+                session,
+            )
+            await press(backspace_key)
+            for _ in range(40):
+                pos = await devtools.evaluate(
+                    """(() => {
+                      const box = document.querySelector('#ds-ask-input');
+                      return box ? [box.value.length, box.selectionStart ?? 0] : [0, 0];
+                    })()""",
+                    session,
+                )
+                if not pos[0]:
+                    break
+                await press(backspace_key if pos[1] > 0 else delete_key)
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelector('#ds-ask-input')?.value === ''",
+                f"ask-cleared:{tag}",
+            )
+            return await devtools.evaluate("window.__askInputs", session)
+
+        async def run_case(
+            width: int, height: int, mobile: bool, action: str, mode: str, tag: str
+        ) -> dict[str, Any]:
+            nonlocal tab, session, held_lane
+            if tab:
+                await devtools.call("Target.closeTarget", {"targetId": tab})
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
+            session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=session)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+            await devtools.call("Page.bringToFront", {}, session)
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call(
+                "Emulation.setTouchEmulationEnabled",
+                {"enabled": True, "maxTouchPoints": 1} if mobile else {"enabled": False},
+                session,
+            )
+            target = url.replace("clearCache=1", f"clearCache=1&case={tag}")
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": target}, session))["loaderId"])
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => Boolean(
+                  location.search.includes('shell=drive')
+                  && !document.querySelector('.ds-shell')?.inert
+                  && !document.querySelector('.ds-state-wait.cached, .ds-state-refresh')
+                  && document.querySelector('.ds-detail-fold > summary')
+                  && document.querySelector({json.dumps(f'[data-toggle-ask="{dec_a}"]')})
+                  && document.querySelector({json.dumps(lead_sel)})
+                ))()""",
+                f"shell:{tag}",
+            )
+            with_draft = action.startswith("notice_")
+            await devtools.evaluate(
+                f"""(() => {{
+                  window.__citeTrusted = [];
+                  window.__noticeClicks = [];
+                  window.__noticeAuxClicks = [];
+                  window.__askInputs = [];
+                  window.__escTrusted = 0;
+                  window.addEventListener('click', (e) => {{
+                    if (!e.isTrusted) return;
+                    const noticeLink = e.composedPath?.().find(
+                      (n) => n instanceof Element && n.matches?.('[data-handoff-new-tab]')
+                    );
+                    if (noticeLink) window.__noticeClicks.push(noticeLink.getAttribute('href'));
+                    const hit = e.composedPath?.().find(
+                      (n) => n instanceof Element && n.matches?.(
+                        '[data-cc-open], [data-lead-cite], [data-close-lead-cite]'
+                      )
+                    );
+                    if (hit) {{
+                      window.__citeTrusted.push({{
+                        target: hit.dataset.ccOpen || hit.dataset.leadCite || `hide:${{hit.dataset.closeLeadCite}}`,
+                        mode: e.detail > 0 ? 'pointer' : 'key',
+                      }});
+                    }}
+                  }}, true);
+                  window.addEventListener('auxclick', (e) => {{
+                    if (!e.isTrusted) return;
+                    const noticeLink = e.composedPath?.().find(
+                      (n) => n instanceof Element && n.matches?.('[data-handoff-new-tab]')
+                    );
+                    if (noticeLink) {{
+                      window.__noticeAuxClicks.push({{
+                        href: noticeLink.getAttribute('href'),
+                        button: e.button,
+                      }});
+                    }}
+                  }}, true);
+                  window.addEventListener('input', (e) => {{
+                    if (e.isTrusted && e.target?.id === 'ds-ask-input') window.__askInputs.push(e.target.value);
+                  }}, true);
+                  window.addEventListener('keydown', (e) => {{
+                    if (e.isTrusted && e.key === 'Escape') window.__escTrusted += 1;
+                  }}, true);
+                  const fold = document.querySelector('.ds-detail-fold');
+                  if (fold && !fold.open) fold.querySelector('summary')?.click();
+                  if ({json.dumps(with_draft)}) {{
+                    document.querySelector({json.dumps(f'[data-toggle-ask="{dec_a}"]')})?.click();
+                  }}
+                }})()""",
+                session,
+            )
+            await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const root = document.querySelector('#ds-cc-page')?.shadowRoot;
+                  const draftReady = !{json.dumps(with_draft)} || Boolean(document.querySelector('#ds-ask-input'));
+                  return Boolean(
+                    location.search.includes('shell=drive')
+                    && !document.querySelector('.ds-shell')?.inert
+                    && document.querySelector('.ds-detail-fold')?.open
+                    && draftReady
+                    && document.querySelector({json.dumps(lead_sel)})
+                    && root?.querySelector('button.cc-link[data-cc-open="{lane_route}"]')
+                    && root?.querySelector({json.dumps(cite_sel)})
+                  );
+                }})()""",
+                f"ready:{tag}",
+            )
+
+            lane_finder = (
+                "document.querySelector('#ds-cc-page')?.shadowRoot"
+                f"?.querySelector('button.cc-link[data-cc-open=\"{lane_route}\"]')"
+            )
+            lead_finder = f"document.querySelector({json.dumps(lead_sel)})"
+            hide_finder = f"document.querySelector({json.dumps(hide_sel)})"
+            link_finder = "document.querySelector('[data-handoff-new-tab]')"
+
+            if with_draft:
+                await type_draft(mode, mobile, tag)
+                await activate(lane_finder, f"lane:{tag}", mode, mobile)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    """(() => Boolean(
+                      document.querySelector('[data-deferred-handoff]')
+                      && document.querySelector('[data-handoff-new-tab]')?.getAttribute('href') === '/#/lane/lane-alder'
+                    ))()""",
+                    f"paused:{tag}",
+                )
+                await devtools.evaluate(raf2, session)
+                before_targets = set(await page_targets())
+                during_press = None
+                notice_before_enter = None
+                if action == "notice_middle":
+                    x, y = await locate_target(link_finder, f"notice-link:{tag}")
+                    await devtools.call(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0},
+                        session,
+                    )
+                    await devtools.call(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mousePressed", "x": x, "y": y, "button": "middle", "buttons": 4, "clickCount": 1},
+                        session,
+                    )
+                    during_press = await devtools.evaluate(
+                        f"""(async () => {{
+                          await {raf2};
+                          await new Promise((r) => setTimeout(r, 50));
+                          return {{
+                            hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
+                            clicks: window.__noticeClicks,
+                            auxClicks: window.__noticeAuxClicks,
+                          }};
+                        }})()""",
+                        session,
+                    )
+                    await devtools.call(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mouseReleased", "x": x, "y": y, "button": "middle", "buttons": 0, "clickCount": 1},
+                        session,
+                    )
+                elif action == "notice_key":
+                    await tab_to(link_finder, f"notice-link:{tag}")
+                    notice_before_enter = await devtools.evaluate(
+                        "Boolean(document.querySelector('[data-deferred-handoff]'))", session
+                    )
+                    await press(enter_key)
+                else:
+                    await pointer_target(link_finder, f"notice-link:{tag}", mobile=True)
+
+                opened = await wait_opened_lane(before_targets, tag)
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    "!document.querySelector('[data-deferred-handoff]')",
+                    f"notice-cleared:{tag}",
+                )
+                mid = await devtools.evaluate(
+                    """(() => ({
+                      hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
+                      draft: document.querySelector('#ds-ask-input')?.value ?? null,
+                      noticeClicks: window.__noticeClicks,
+                      auxClicks: window.__noticeAuxClicks,
+                    }))()""",
+                    session,
+                )
+                ask_inputs = await clear_draft(mode == "pointer", mobile, tag)
+                await press_tab()
+                after = await devtools.evaluate(
+                    f"""(async () => {{
+                      await {raf2};
+                      await new Promise((r) => setTimeout(r, 150));
+                      return {{
+                        search: location.search,
+                        hashPath: location.hash.split('?')[0],
+                        shell: document.documentElement.dataset.shell ?? null,
+                        hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
+                        draft: document.querySelector('#ds-ask-input')?.value ?? null,
+                        noticeClicks: window.__noticeClicks,
+                        auxClicks: window.__noticeAuxClicks,
+                      }};
+                    }})()""",
+                    session,
+                )
+                extra_targets = [u for tid, u in (await page_targets()).items() if tid not in before_targets]
+                return {
+                    "duringPress": during_press,
+                    "noticeBeforeEnter": notice_before_enter,
+                    "opened": opened,
+                    "mid": mid,
+                    "askInputs": ask_inputs,
+                    "after": after,
+                    "extraTargets": extra_targets,
+                }
+
+            await activate(lead_finder, f"lead-open:{tag}", mode, mobile)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => (
+                  (document.querySelector({json.dumps(lead_panel_sel)})?.textContent ?? '')
+                    .includes('Lead retention policy keeps cold copies pinned.')
+                ))()""",
+                f"lead-opened:{tag}",
+            )
+            held_lane = "lane-alder"
+            probe_started.clear()
+            probe_closed.clear()
+            release_probe.clear()
+            await activate(lane_finder, f"lane:{tag}", mode, mobile)
+            await asyncio.wait_for(probe_started.wait(), timeout=5.0)
+            while_held = await devtools.evaluate(
+                f"""(() => ({{
+                  leadOpen: Boolean(document.querySelector({json.dumps(lead_panel_sel)})),
+                  hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
+                  hashPath: location.hash.split('?')[0],
+                }}))()""",
+                session,
+            )
+            if action == "pending_close_trigger":
+                await activate(lead_finder, f"lead-close:{tag}", mode, mobile)
+            elif action == "pending_close_escape":
+                await press(esc_key)
+            else:
+                await activate(hide_finder, f"lead-hide:{tag}", mode, mobile)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"!document.querySelector({json.dumps(lead_panel_sel)})",
+                f"lead-closed:{tag}",
+            )
+            await devtools.evaluate(raf2, session)
+            trusted = await devtools.evaluate("window.__citeTrusted", session)
+            esc_trusted = await devtools.evaluate("window.__escTrusted", session)
+            release_probe.set()
+            await asyncio.wait_for(probe_closed.wait(), timeout=5.0)
+            held_lane = None
+            await _cdp_poll(
+                devtools,
+                session,
+                """(() => (
+                  location.search === ''
+                  && location.hash.split('?')[0] === '#/lane/lane-alder'
+                  && Boolean(document.querySelector('#screen .scope-page'))
+                  && (document.querySelector('#screen .scope-page')?.textContent ?? '')
+                    .includes('Compact alder index?')
+                ))()""",
+                f"pending-handoff:{tag}",
+            )
+            after = await devtools.evaluate(
+                """(() => ({
+                  search: location.search,
+                  hashPath: location.hash.split('?')[0],
+                  shell: document.documentElement.dataset.shell ?? null,
+                  scopePage: Boolean(document.querySelector('#screen .scope-page')),
+                  hasAlder: (document.querySelector('#screen .scope-page')?.textContent ?? '')
+                    .includes('Compact alder index?'),
+                }))()""",
+                session,
+            )
+            return {
+                "whileHeld": while_held,
+                "trusted": trusted,
+                "escTrusted": esc_trusted,
+                "after": after,
+            }
+
+        cases = (
+            ("desktop_notice_middle", 1280, 720, False, "notice_middle", "pointer"),
+            ("desktop_notice_key", 1280, 720, False, "notice_key", "key"),
+            ("phone_notice_tap", 390, 844, True, "notice_tap", "pointer"),
+            ("desktop_pending_close_trigger_key", 1280, 720, False, "pending_close_trigger", "key"),
+            ("desktop_pending_close_trigger_mouse", 1280, 720, False, "pending_close_trigger", "pointer"),
+            ("phone_pending_close_trigger_touch", 390, 844, True, "pending_close_trigger", "pointer"),
+            ("desktop_pending_close_escape_key", 1280, 720, False, "pending_close_escape", "key"),
+            ("phone_pending_close_hide_touch", 390, 844, True, "pending_close_hide", "pointer"),
+        )
+        out = {name: await run_case(w, h, mob, act, mode, name) for name, w, h, mob, act, mode in cases}
+        return json.dumps(out), b""
+
+    try:
+        monkeypatch.setattr(picture, "drive", drive_notice_and_dismiss)
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_a}?drive={d_a}",
+            tmp_path / "notice-middle-click-dismiss",
+            size=(1280, 720),
+        )
+    finally:
+        held_lane = None
+        release_probe.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    assert daemon.state.seq == seq_after_setup
+    got = json.loads(probe)
+    origin = base.rstrip("/")
+
+    for name in ("desktop_notice_middle", "desktop_notice_key", "phone_notice_tap"):
+        res = got[name]
+        assert draft_text in res["askInputs"] and res["askInputs"][-1] == "", (name, res)
+        opened = res["opened"]
+        assert opened["openedCount"] == 1, (name, res)
+        assert opened["targetUrl"] in (f"{origin}/#/lane/lane-alder", f"{origin}/#/lane/lane-alder?drive={d_a}"), (
+            name,
+            res,
+        )
+        assert opened["search"] == "" and opened["hashPath"] == "#/lane/lane-alder", (name, res)
+        assert opened["shell"] is None and opened["scopePage"] is True and opened["hasAlder"] is True, (name, res)
+        assert res["extraTargets"] == [], (name, res)
+        if name == "desktop_notice_middle":
+            assert res["duringPress"] == {"hasNotice": True, "clicks": [], "auxClicks": []}, (name, res)
+            assert res["mid"] == {
+                "hasNotice": False,
+                "draft": draft_text,
+                "noticeClicks": [],
+                "auxClicks": [{"href": "/#/lane/lane-alder", "button": 1}],
+            }, (name, res)
+        else:
+            if name == "desktop_notice_key":
+                assert res["noticeBeforeEnter"] is True, (name, res)
+            assert res["mid"] == {
+                "hasNotice": False,
+                "draft": draft_text,
+                "noticeClicks": ["/#/lane/lane-alder"],
+                "auxClicks": [],
+            }, (name, res)
+        after = res["after"]
+        assert "shell=drive" in after["search"] and after["shell"] == "drive", (name, res)
+        assert after["hashPath"] == f"#/queue/{dec_a}", (name, res)
+        assert after["hasNotice"] is False and after["draft"] == "", (name, res)
+        assert after["noticeClicks"] == res["mid"]["noticeClicks"], (name, res)
+        assert after["auxClicks"] == res["mid"]["auxClicks"], (name, res)
+
+    for name, expected_trusted, expected_esc in (
+        (
+            "desktop_pending_close_trigger_key",
+            [
+                {"target": "ruling-62", "mode": "key"},
+                {"target": lane_route, "mode": "key"},
+                {"target": "ruling-62", "mode": "key"},
+            ],
+            0,
+        ),
+        (
+            "desktop_pending_close_trigger_mouse",
+            [
+                {"target": "ruling-62", "mode": "pointer"},
+                {"target": lane_route, "mode": "pointer"},
+                {"target": "ruling-62", "mode": "pointer"},
+            ],
+            0,
+        ),
+        (
+            "phone_pending_close_trigger_touch",
+            [
+                {"target": "ruling-62", "mode": "pointer"},
+                {"target": lane_route, "mode": "pointer"},
+                {"target": "ruling-62", "mode": "pointer"},
+            ],
+            0,
+        ),
+        (
+            "desktop_pending_close_escape_key",
+            [{"target": "ruling-62", "mode": "key"}, {"target": lane_route, "mode": "key"}],
+            1,
+        ),
+        (
+            "phone_pending_close_hide_touch",
+            [
+                {"target": "ruling-62", "mode": "pointer"},
+                {"target": lane_route, "mode": "pointer"},
+                {"target": f"hide:{dec_a}", "mode": "pointer"},
+            ],
+            0,
+        ),
+    ):
+        res = got[name]
+        assert res["whileHeld"] == {"leadOpen": True, "hasNotice": False, "hashPath": f"#/queue/{dec_a}"}, (name, res)
+        assert res["trusted"] == expected_trusted, (name, res)
+        assert res["escTrusted"] == expected_esc, (name, res)
+        assert res["after"] == {
+            "search": "",
+            "hashPath": "#/lane/lane-alder",
+            "shell": None,
+            "scopePage": True,
+            "hasAlder": True,
+        }, (name, res)

@@ -695,7 +695,6 @@ function scheduleHideCitation() {
 function toggleCitation(trigger, id) {
   const anchor = trigger && typeof trigger.getBoundingClientRect === 'function' ? trigger : null;
   if (citeState.pinned && citeState.id === id && (!anchor || citeState.trigger === anchor)) {
-    evidenceNavSeq += 1;
     hideCitation(true);
   } else {
     if (cancelDeferredClassic()) renderHeader();
@@ -1038,20 +1037,20 @@ function openClassicRoute(hashHref, replace = false, returnHash = deferredClassi
 
 function openEvidenceRoute(href, trigger = null) {
   if (typeof href !== 'string') return;
+  const citeId = href.startsWith('#/') ? citedItemId(href) : null;
+  if (citeId) {
+    const anchor = trigger?.tagName === 'CC-PAGE'
+      ? trigger.shadowRoot?.querySelector(`[data-cc-open="${CSS.escape(href)}"]`) ?? trigger
+      : trigger;
+    toggleCitation(anchor, citeId);
+    return;
+  }
   const navSeq = ++evidenceNavSeq;
   if (!href.startsWith('#/')) {
     try {
       const url = new URL(href);
       if (url.protocol === 'https:' && !/(^|\.)slack\.com$/i.test(url.hostname)) window.open(url.href, '_blank', 'noopener,noreferrer');
     } catch {}
-    return;
-  }
-  const citeId = citedItemId(href);
-  if (citeId) {
-    const anchor = trigger?.tagName === 'CC-PAGE'
-      ? trigger.shadowRoot?.querySelector(`[data-cc-open="${CSS.escape(href)}"]`) ?? trigger
-      : trigger;
-    toggleCitation(anchor, citeId);
     return;
   }
   hideCitation(true);
@@ -2875,8 +2874,7 @@ document.addEventListener('click', (event) => {
     const options = dec?.options ?? (view?.queue?.find((q) => q.id === decId)?.options ?? []);
     const st = uiFor(decId, options, extractOptionMeta(dec, options).recommended);
     const closing = st.leadCite === citeId;
-    if (closing) evidenceNavSeq += 1;
-    else cancelDeferredClassic();
+    if (!closing) cancelDeferredClassic();
     hideCitation(true);
     st.leadCite = closing ? null : citeId;
     render();
@@ -3017,6 +3015,14 @@ document.addEventListener('click', (event) => {
   if (cmd) {
     if (cmd.dataset.command === 'keys') $('#keys-dialog')?.showModal();
     if (cmd.dataset.command === 'close-dialog') cmd.closest('dialog')?.close();
+  }
+});
+
+document.addEventListener('auxclick', (event) => {
+  if (event.button !== 1 || event.defaultPrevented) return;
+  if (event.target instanceof Element && event.target.closest('[data-handoff-new-tab]')) {
+    cancelDeferredClassic();
+    setTimeout(render, 0);
   }
 });
 
