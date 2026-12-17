@@ -6251,7 +6251,7 @@ async def test_uncertain_answer_receipt_reconciles_from_stream_without_resubmitt
 
 
 @pytest.mark.anyio
-async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tmp_path: Path) -> None:
+async def test_answer_shows_pending_confirmation_before_coalesced_frame_and_undoes(tmp_path: Path) -> None:
     try:
         picture.chrome()
     except picture.PictureError as error:
@@ -6328,14 +6328,20 @@ async def test_confirmed_answer_shows_saved_and_chosen_before_coalesced_frame(tm
     assert probed["status"] == 200 and probed["undoStatus"] == 200
     assert daemon.state[dec_id].open is True and daemon.state[dec_id].answer is None
     imm, settled, undone = probed["immediate"], probed["settled"], probed["undone"]
-    assert imm["answered"] == "" and imm["cardUndo"] is True and imm["footerUndo"] is True
-    assert imm["receipt"].startswith("✓ Saved · Yes") and imm["footer"].startswith("✓ Saved · Yes")
+    assert imm["answered"] == "" and imm["cardUndo"] is False and imm["footerUndo"] is False
+    assert imm["receipt"].startswith("Pending confirmation · Yes")
+    assert imm["footer"].startswith("Pending confirmation · Yes")
+    assert "Saved" not in imm["receipt"] and "Saved" not in imm["footer"]
     assert imm["btns"] == [
-        {"value": "Yes", "chosen": True, "disabled": True, "opacity": "1"},
+        {"value": "Yes", "chosen": False, "disabled": True, "opacity": "0.45"},
         {"value": "No", "chosen": False, "disabled": True, "opacity": "0.45"},
     ]
     assert settled["receipt"] == "" and "Answered" in settled["answered"] and "Yes" in settled["answered"]
-    assert settled["cardUndo"] is True and settled["footerUndo"] is True and settled["btns"] == imm["btns"]
+    assert settled["cardUndo"] is True and settled["footerUndo"] is True
+    assert settled["btns"] == [
+        {"value": "Yes", "chosen": True, "disabled": True, "opacity": "1"},
+        {"value": "No", "chosen": False, "disabled": True, "opacity": "0.45"},
+    ]
     assert undone["answered"] == "" and undone["receipt"] == "✓ Undone" and undone["footer"] == ""
     assert undone["cardUndo"] is False and undone["footerUndo"] is False
     assert undone["btns"] == [
@@ -7111,8 +7117,8 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
     assert match is not None
     got = json.loads(html.unescape(match[1]))
     assert got["ansStatus"] == 200 and got["ans2Status"] == 200 and got["undoStatus"] == 200
-    assert got["immediate"]["card"] == f"card-{dec_1}" and got["immediate"]["cardUndo"] is True
-    assert got["immediate"]["receipt"].startswith("✓ Saved · Yes")
+    assert got["immediate"]["card"] == f"card-{dec_1}" and got["immediate"]["cardUndo"] is False
+    assert got["immediate"]["receipt"].startswith("Pending confirmation · Yes")
     assert got["settled"]["card"] == f"card-{dec_1}" and got["settled"]["nav"] == "1"
     assert got["settled"]["cardUndo"] is True and "Yes" in got["settled"]["answered"]
     assert got["settled"]["btns"] == [
@@ -7147,7 +7153,7 @@ def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
             "let view = { drive: 'd1', decisions: {}, changes: { 'o/r#1': { head: 'h1' } }, pages: {} };",
             "let lastAnswer = { id: 'dec-gone', label: 'Yes' }, goKey = 0;",
             "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
-            "const receipts = new Map([['dec-gone', { label: 'Yes', saved: true }]]);",
+            "const receipts = new Map([['dec-gone', { label: 'Yes', confirming: true }]]);",
             "const patched = {}, acts = [];",
             "const patch = (s, h) => { patched[s] = h; };",
             "const $ = () => null;",
@@ -8971,3 +8977,287 @@ def test_directly_linked_finished_drive_shows_manual_title() -> None:
         assert expected in summary and did not in summary and did.capitalize() not in summary
         assert f'data-drive="{d_live}"' in menu and 'data-drive=""' in menu and did not in menu
         assert f">{expected}</h1>" in got[key]["head"] and got[key]["title"] == expected
+
+
+@pytest.mark.anyio
+async def test_applet_preview_fixture_sandbox_eleven_options_and_slack_race(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    repo = Path(__file__).parent.parent.resolve()
+    types = picture.TYPES | {".json": "application/json"}
+    served_paths: set[str] = set()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
+            rel = head[0].split(" ", 2)[1].partition("?")[0].lstrip("/")
+            file = (repo / rel).resolve()
+            if file.is_relative_to(repo) and file.is_file():
+                served_paths.add(rel)
+                reply = picture.response(200, file.read_bytes(), types.get(file.suffix, "application/octet-stream"))
+            else:
+                reply = picture.response(404, b"", "text/plain")
+            writer.write(reply)
+            await writer.drain()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = """(async () => {
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitDom = (pred) => pred() ? Promise.resolve() : new Promise((r) => {
+        const mo = new MutationObserver(() => { if (pred()) { mo.disconnect(); r(); } });
+        mo.observe(document.body, { childList: true, subtree: true, characterData: true });
+      });
+      await window.__ccuReady();
+      const waiters = [];
+      const nextAct = () => new Promise((r) => waiters.push(r));
+      const origFetch = window.fetch;
+      window.fetch = async (...args) => {
+        const res = await origFetch(...args);
+        if (String(args[0]) === "/act" && waiters.length) waiters.shift()(res.status);
+        return res;
+      };
+      const screen = document.getElementById("screen");
+      const go = async (hash, waitFrame = true) => {
+        let onFrame = null;
+        const frameLoaded = waitFrame ? new Promise((r) => { onFrame = r; }) : Promise.resolve();
+        const listener = (e) => { if (e.target?.matches?.("iframe.applet-frame")) onFrame?.(); };
+        if (waitFrame) screen.addEventListener("load", listener, true);
+        location.hash = hash;
+        await frameLoaded;
+        if (waitFrame) screen.removeEventListener("load", listener, true);
+        await raf2();
+      };
+      const chosenOf = (id) => [...document.querySelectorAll(`[data-answer="${id}"].chosen`)]
+        .map((b) => b.dataset.value);
+
+      await go("#/item/dec-42?drive=ask-1&applet=./cache-policy-applet.html");
+      const f42 = document.querySelector("iframe.applet-frame");
+      let parentBlocked = false;
+      try { void f42.contentWindow.document; } catch { parentBlocked = true; }
+      const opaque = f42.contentDocument === null && parentBlocked;
+      window.dispatchEvent(new MessageEvent("message", {
+        data: { type: "cc-ui:answer", id: "b0", card: "dec-42", label: "Fixed TTL window" },
+        source: f42.contentWindow,
+      }));
+      await raf2();
+      const dec42 = {
+        sandbox: f42.getAttribute("sandbox"),
+        referrer: f42.getAttribute("referrerpolicy"),
+        badge: document.querySelector(".applet-badge.practice")?.textContent?.trim() ?? "",
+        detail: document.querySelector(".choice-detail")?.textContent?.trim() ?? "",
+        reason: document.querySelector(".recommendation")?.textContent?.trim() ?? "",
+        opaque,
+        writes: window.__fixtureWrites.length,
+      };
+
+      await go("#/item/dec-42?drive=ask-1&applet=https://example.invalid/applet/", false);
+      const httpsSandbox = document.querySelector("iframe.applet-frame")?.getAttribute("sandbox") ?? "";
+
+      await go("#/item/dec-42?drive=ask-1&applet=javascript:alert(1)", false);
+      const refused = {
+        hasIframe: Boolean(document.querySelector("iframe.applet-frame")),
+        alert: document.querySelector(".applet-refused")?.textContent?.trim() ?? "",
+        fallbackChoices: document.querySelectorAll('[data-answer="dec-42"]').length,
+      };
+
+      await go("#/item/dec-43?drive=ask-1&applet=./retention-applet.html");
+      const kbdCount = document.querySelectorAll(".decision-actions kbd").length;
+      for (const key of ["1", "0", "1", "1"]) {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      }
+      await raf2();
+      const writesAfterDigits = window.__fixtureWrites.length;
+      const pick10 = nextAct();
+      document.querySelector('[data-answer="dec-43"][data-value="180 days cold archive"]').click();
+      await pick10;
+      await raf2();
+      const elevenPending = {
+        receipt: document.querySelector('[data-key="receipt-dec-43"]')?.textContent?.trim() ?? "",
+        footer: document.getElementById("receipt")?.textContent?.trim() ?? "",
+        chosen: chosenOf("dec-43"),
+      };
+      await waitDom(() => document.querySelector('[data-key="card-dec-43"] .answered'));
+      const elevenSettled = {
+        answered: document.querySelector('[data-key="card-dec-43"] .answered')?.textContent?.trim() ?? "",
+        chosen: chosenOf("dec-43"),
+      };
+
+      await go("#/item/dec-44?drive=ask-1&applet=./backup-window-applet.html");
+      const raceTap = nextAct();
+      document.querySelector('[data-answer="dec-44"][data-value="02:00 UTC maintenance window"]').click();
+      await raceTap;
+      await raf2();
+      const racePending = {
+        receipt: document.querySelector('[data-key="receipt-dec-44"]')?.textContent?.trim() ?? "",
+        footer: document.getElementById("receipt")?.textContent?.trim() ?? "",
+        chosen: chosenOf("dec-44"),
+      };
+      await waitDom(() => document.querySelector('[data-key="card-dec-44"] .answered'));
+      const raceSettled = {
+        answered: document.querySelector('[data-key="card-dec-44"] .answered')?.textContent?.trim() ?? "",
+        chosen: chosenOf("dec-44"),
+        superseded: document.querySelector(".superseded-note")?.textContent?.trim() ?? "",
+        footer: document.getElementById("receipt")?.textContent?.trim() ?? "",
+      };
+
+      document.documentElement.dataset.probe = JSON.stringify({
+        dec42, httpsSandbox, refused, kbdCount, writesAfterDigits,
+        elevenPending, elevenSettled, racePending, raceSettled,
+      });
+    })()"""
+    try:
+        url = f"{base}tests/fixtures/applet-preview/index.html?delay=150#/queue?drive=ask-1"
+        dom, _ = await picture.capture(url, tmp_path / "applet-fixture", size=(1280, 760), wait=wait_js)
+    finally:
+        server.close()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    got = json.loads(html.unescape(match[1]))
+
+    expected_fixture_files = {
+        f"tests/fixtures/applet-preview/{name}"
+        for name in (
+            "index.html",
+            "fixture-runtime.js",
+            "cc-ui-stub.js",
+            "stream.json",
+            "cache-policy-applet.html",
+            "retention-applet.html",
+            "backup-window-applet.html",
+        )
+    }
+    assert expected_fixture_files <= served_paths
+
+    assert got["dec42"]["sandbox"] == "allow-scripts"
+    assert got["dec42"]["referrer"] == "no-referrer"
+    assert "Practice" in got["dec42"]["badge"]
+    assert "Refreshes expiry on read" in got["dec42"]["detail"]
+    assert "Keeps active sessions hot" in got["dec42"]["reason"]
+    assert got["dec42"]["opaque"] is True and got["dec42"]["writes"] == 0
+    assert got["httpsSandbox"] == "allow-scripts allow-same-origin allow-forms"
+    assert got["refused"]["hasIframe"] is False
+    assert "Applet preview blocked" in got["refused"]["alert"] and got["refused"]["fallbackChoices"] == 3
+
+    assert got["kbdCount"] == 0 and got["writesAfterDigits"] == 0
+    assert "Pending confirmation" in got["elevenPending"]["receipt"]
+    assert "Saved" not in got["elevenPending"]["receipt"] and got["elevenPending"]["chosen"] == []
+    assert "180 days cold archive" in got["elevenSettled"]["answered"]
+    assert got["elevenSettled"]["chosen"] == ["180 days cold archive"]
+
+    assert "Pending confirmation" in got["racePending"]["receipt"]
+    assert "Saved" not in got["racePending"]["receipt"] and "Saved" not in got["racePending"]["footer"]
+    assert got["racePending"]["chosen"] == []
+    assert "04:00 UTC rolling snapshot" in got["raceSettled"]["answered"]
+    assert got["raceSettled"]["chosen"] == ["04:00 UTC rolling snapshot"]
+    assert "04:00 UTC rolling snapshot" in got["raceSettled"]["superseded"]
+    assert "02:00 UTC maintenance window" in got["raceSettled"]["superseded"]
+    assert "Saved" not in got["raceSettled"]["footer"]
+
+
+@pytest.mark.anyio
+async def test_regular_dashboard_slack_race_shows_pending_confirmation_never_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Ship fix?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    dec_id = f"dec-{daemon.state.seq}"
+
+    monkeypatch.setattr(web, "COALESCE", 0.4)
+    channel = web.Web(daemon)
+    orig_served = web.served
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/slack-win":
+            daemon.submit("decision.answered", dec_id, {"answer": "No", "source": "slack"})
+            return 200, picture.response(200, b"ok", "text/plain")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const decId = {json.dumps(dec_id)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const snap = () => ({{
+        btns: [...document.querySelectorAll(`[data-answer="${{decId}}"]`)].map((b) => ({{
+          value: b.dataset.value, chosen: b.classList.contains("chosen"), disabled: b.disabled,
+        }})),
+        receipt: document.querySelector(`[data-key="receipt-${{decId}}"]`)?.textContent?.trim() ?? "",
+        answered: document.querySelector(".answered")?.textContent?.trim() ?? "",
+        superseded: document.querySelector(".superseded-note")?.textContent?.trim() ?? "",
+        footer: document.getElementById("receipt")?.textContent?.trim() ?? "",
+      }});
+      await window.__ccuReady();
+      const waiters = [];
+      const nextAct = () => new Promise((r) => waiters.push(r));
+      const origFetch = window.fetch;
+      window.fetch = async (...args) => {{
+        const res = await origFetch(...args);
+        if (String(args[0]) === "/act" && waiters.length) waiters.shift()(res.status);
+        return res;
+      }};
+      await fetch("/test/slack-win");
+      const tapped = nextAct();
+      document.querySelector(`[data-answer="${{decId}}"][data-value="Yes"]`).click();
+      const status = await tapped;
+      await raf2();
+      const immediate = snap();
+      if (!document.querySelector(".answered")) {{
+        await new Promise((r) => {{
+          const mo = new MutationObserver(() => {{
+            if (document.querySelector(".answered")) {{ mo.disconnect(); r(); }}
+          }});
+          mo.observe(document.getElementById("screen"), {{ childList: true, subtree: true }});
+        }});
+      }}
+      const settled = snap();
+      document.documentElement.dataset.probe = JSON.stringify({{ status, immediate, settled }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{base}#/item/{dec_id}", tmp_path / "slack-race", size=(1280, 720), wait=wait_js
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    match = re.search(r'data-probe="([^"]*)"', dom)
+    assert match is not None
+    got = json.loads(html.unescape(match[1]))
+    assert got["status"] == 200 and daemon.state[dec_id].answer == "No"
+    imm, settled = got["immediate"], got["settled"]
+    assert imm["receipt"].startswith("Pending confirmation · Yes")
+    assert imm["footer"].startswith("Pending confirmation · Yes")
+    assert "Saved" not in imm["receipt"] and "Saved" not in imm["footer"]
+    assert imm["btns"] == [
+        {"value": "Yes", "chosen": False, "disabled": True},
+        {"value": "No", "chosen": False, "disabled": True},
+    ]
+    assert settled["receipt"] == "" and "No" in settled["answered"]
+    assert "No" in settled["superseded"] and "Yes" in settled["superseded"]
+    assert "Saved" not in settled["footer"]
+    assert settled["btns"] == [
+        {"value": "Yes", "chosen": False, "disabled": True},
+        {"value": "No", "chosen": True, "disabled": True},
+    ]

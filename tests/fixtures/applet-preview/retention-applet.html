@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Log Retention Schedule Explorer (11 options)</title>
+  <style>
+    :root { --ink:#222b29; --muted:#66726d; --line:#e2e8e2; --panel:#f7f9f6; --accent:#266b5c; --accent-soft:#eaf4ee; --amber:#8c5a0d; --amber-soft:#fef3d6; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+    * { box-sizing:border-box; }
+    body { margin:0; padding:12px; color:var(--ink); background:#fff; font-size:13px; line-height:1.4; }
+    .eyebrow { display:block; font-size:10px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; color:var(--accent); }
+    h1 { margin:2px 0 8px; font-size:15px; font-weight:600; }
+    .filters { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:var(--panel); margin-bottom:10px; }
+    .group { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+    .pill-btn { padding:4px 10px; border:1px solid #d4ddd5; border-radius:999px; background:#fff; color:var(--ink); font:inherit; font-size:12px; cursor:pointer; min-height:30px; }
+    .pill-btn[aria-pressed="true"] { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+    .budget { display:flex; align-items:center; gap:8px; font-size:12px; color:var(--muted); flex:1 1 170px; }
+    .budget input { flex:1; accent-color:var(--accent); min-width:80px; }
+    .budget strong { color:var(--ink); font-variant-numeric:tabular-nums; white-space:nowrap; }
+    .layout { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); gap:10px; }
+    .compare-card { padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:#f8fbf9; display:grid; gap:7px; align-content:start; }
+    .compare-card h2 { margin:0; font-size:14px; font-weight:600; }
+    .stat-row { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; }
+    .stat { padding:5px 7px; border-radius:7px; background:#fff; border:1px solid var(--line); }
+    .stat span { display:block; font-size:10px; color:var(--muted); }
+    .stat strong { font-size:13px; font-variant-numeric:tabular-nums; }
+    .list { display:grid; gap:5px; max-height:220px; overflow-y:auto; }
+    .tier { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 10px; border:1px solid var(--line); border-radius:8px; background:#fff; cursor:pointer; text-align:left; font:inherit; min-height:34px; width:100%; }
+    .tier.selected { border-color:var(--accent); background:var(--accent-soft); }
+    .tier.muted-out { opacity:.48; }
+    .tier strong { font-size:12px; }
+    .tier small { color:var(--muted); font-size:11px; white-space:nowrap; }
+    .try-btn { padding:6px 10px; border:1px dashed #cfa049; border-radius:8px; background:#fffaf0; color:var(--amber); font:inherit; font-size:11.5px; font-weight:600; cursor:pointer; min-height:34px; }
+    .try-btn:hover { background:var(--amber-soft); }
+    .practice-status { margin-top:8px; padding:7px 10px; border-radius:8px; border:1px dashed #d4a34a; background:var(--amber-soft); color:var(--amber); font-size:12px; }
+    svg { display:block; width:100%; height:auto; }
+    @media (max-width:640px) { body { padding:10px; } .layout { grid-template-columns:1fr; } .list { max-height:150px; } }
+  </style>
+</head>
+<body>
+  <span class="eyebrow">Deciding tradeoff · Audit window vs monthly storage spend (11 tiers)</span>
+  <h1>Narrow retention tiers by compliance floor and budget</h1>
+  <div class="filters" role="region" aria-label="Narrowing criteria">
+    <div class="group" role="group" aria-label="Minimum retention floor">
+      <button type="button" class="pill-btn" data-floor="0" aria-pressed="false">Any</button>
+      <button type="button" class="pill-btn" data-floor="30" aria-pressed="false">30d+</button>
+      <button type="button" class="pill-btn" data-floor="90" aria-pressed="true">90d+ audit</button>
+      <button type="button" class="pill-btn" data-floor="180" aria-pressed="false">180d+ finance</button>
+    </div>
+    <label class="budget">
+      <span>Budget</span>
+      <input id="budget-slider" type="range" min="60" max="320" step="20" value="240" aria-label="Monthly budget in dollars">
+      <strong id="budget-val">$240/mo</strong>
+    </label>
+  </div>
+  <div class="layout">
+    <div id="focus" class="compare-card" aria-live="polite"></div>
+    <div id="list" class="list" role="listbox" aria-label="All eleven retention options"></div>
+  </div>
+  <div id="practice-status" class="practice-status" role="status" hidden></div>
+  <script>
+    const TIERS = [
+      { label: '3 days hot', days: 3, cost: 18, latency: '0.2 s', tier: 'Hot SSD' },
+      { label: '7 days hot', days: 7, cost: 38, latency: '0.2 s', tier: 'Hot SSD' },
+      { label: '14 days hot', days: 14, cost: 72, latency: '0.3 s', tier: 'Hot SSD' },
+      { label: '21 days hot', days: 21, cost: 105, latency: '0.3 s', tier: 'Hot SSD' },
+      { label: '30 days hot', days: 30, cost: 148, latency: '0.4 s', tier: 'Hot SSD' },
+      { label: '45 days warm', days: 45, cost: 124, latency: '1.1 s', tier: 'Warm object' },
+      { label: '60 days warm', days: 60, cost: 142, latency: '1.2 s', tier: 'Warm object' },
+      { label: '90 days warm', days: 90, cost: 176, latency: '1.4 s', tier: 'Warm object', recommended: true },
+      { label: '120 days cold', days: 120, cost: 194, latency: '4.8 s', tier: 'Cold index' },
+      { label: '180 days cold archive', days: 180, cost: 228, latency: '9.5 s', tier: 'Cold archive' },
+      { label: '365 days cold archive', days: 365, cost: 310, latency: '18 s', tier: 'Cold archive' },
+    ];
+    let floorDays = 90, maxBudget = 240, selectedLabel = '90 days warm', practicePick = '';
+    const matches = (t) => t.days >= floorDays && t.cost <= maxBudget;
+    const render = () => {
+      document.getElementById('budget-val').textContent = `$${maxBudget}/mo`;
+      for (const b of document.querySelectorAll('[data-floor]')) b.setAttribute('aria-pressed', String(Number(b.dataset.floor) === floorDays));
+      const cur = TIERS.find((t) => t.label === selectedLabel) ?? TIERS[7];
+      const pct = Math.min(100, Math.round((cur.cost / maxBudget) * 100));
+      const over = cur.cost > maxBudget;
+      document.getElementById('focus').innerHTML = `
+        <div><span class="eyebrow">${cur.recommended ? 'Recommended · ' : ''}${cur.tier}</span><h2>${cur.label}</h2></div>
+        <div class="stat-row"><div class="stat"><span>Monthly cost</span><strong>$${cur.cost}</strong></div><div class="stat"><span>Lookback</span><strong>${cur.days}d</strong></div><div class="stat"><span>Query p95</span><strong>${cur.latency}</strong></div></div>
+        <svg viewBox="0 0 320 34" role="img" aria-label="Budget usage bar"><rect x="0" y="6" width="320" height="12" rx="6" fill="#e7ece6"/><rect x="0" y="6" width="${Math.round(pct * 3.2)}" height="12" rx="6" fill="${over ? '#ac4d3a' : '#266b5c'}"/><text x="0" y="31" font-size="11" fill="#5c6862">${over ? `Exceeds $${maxBudget}/mo target by $${cur.cost - maxBudget}` : `Fits within $${maxBudget}/mo target (${pct}% used)`}</text></svg>
+        <button type="button" class="try-btn" data-practice="${cur.label}">Practice pick (not sent): ${cur.label}</button>`;
+      const ordered = [...TIERS].sort((a, b) => Number(matches(b)) - Number(matches(a)));
+      document.getElementById('list').innerHTML = ordered.map((t) => `<button type="button" class="tier ${t.label === selectedLabel ? 'selected' : ''} ${matches(t) ? '' : 'muted-out'}" role="option" aria-selected="${t.label === selectedLabel}" data-tier="${t.label}"><strong>${t.label}</strong><small>$${t.cost}/mo · ${t.latency}</small></button>`).join('');
+      const status = document.getElementById('practice-status');
+      status.hidden = !practicePick;
+      if (practicePick) status.textContent = `Practice pick inside applet: "${practicePick}" — isolated, never sent to ccu. Choose deliberately below to record.`;
+    };
+    document.addEventListener('click', (event) => {
+      const floorBtn = event.target.closest('[data-floor]');
+      if (floorBtn) {
+        floorDays = Number(floorBtn.dataset.floor);
+        const firstFit = TIERS.find(matches);
+        if (firstFit && !matches(TIERS.find((t) => t.label === selectedLabel))) selectedLabel = firstFit.label;
+        render(); return;
+      }
+      const tierBtn = event.target.closest('[data-tier]');
+      if (tierBtn) { selectedLabel = tierBtn.dataset.tier; render(); return; }
+      const prac = event.target.closest('[data-practice]');
+      if (prac) { practicePick = prac.dataset.practice; render(); }
+    });
+    document.getElementById('budget-slider').addEventListener('input', (event) => { maxBudget = Number(event.target.value); render(); });
+    render();
+  </script>
+</body>
+</html>
