@@ -17372,10 +17372,10 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
 
             await wait_handoff_links(f"handoff-links-replace-{tag}")
             await click_link(f"#/item/{task_a}")
+            c_prep = await focus_handoff(href_b, f"handoff-b-replace-{tag}")
             arm_probe("lane-birch")
             await click_link("#/item/lane-birch")
             await asyncio.wait_for(probe_started.wait(), timeout=5.0)
-            c_prep = await focus_handoff(href_b, f"handoff-b-replace-{tag}")
             release_probe.set()
             await _cdp_poll(
                 devtools,
@@ -17419,6 +17419,13 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
             arm_probe("lane-alder")
             await click_link("#/item/lane-alder")
             await asyncio.wait_for(probe_started.wait(), timeout=5.0)
+            await click_link("#/item/lane-birch")
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('[data-handoff-new-tab]')?.getAttribute('href') === {json.dumps(href_c)}",
+                f"handoff-c-before-dismiss-{tag}",
+            )
             d_prep = await devtools.evaluate(
                 """(() => {
                   const btn = document.querySelector('[data-dismiss-handoff]');
@@ -22091,7 +22098,11 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             "doc": {
                 "title": "Archive monthly ledger?",
                 "blocks": [
-                    {"kind": "text", "text": "Monthly archive cadence controls cold replica retention."},
+                    {
+                        "kind": "text",
+                        "text": "Monthly archive cadence controls cold replica retention. {ruling-43|Lead rule}",
+                    },
+                    {"kind": "text", "text": "Body context: {ruling-42|Body rule}"},
                     {"kind": "options", "options": [{"label": "Archive"}, {"label": "Keep"}]},
                 ],
             }
@@ -22107,7 +22118,10 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             "blocks": [
                 {
                     "kind": "text",
-                    "text": "Supporting context: {lane-willow|Willow lane} · {ruling-41|Ledger rule}",
+                    "text": (
+                        "Supporting context: {lane-willow|Willow lane}"
+                        " · {ruling-41|Ledger rule} · {lane-cedar|Cedar lane}"
+                    ),
                 }
             ],
         },
@@ -22117,23 +22131,27 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
     daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-willow", "channel": None})
     daemon.submit("task", d_b, {"brief": "Catalog replay check", "needs": {"node": "work"}})
     daemon.submit("decide", d_b, {"doc": QUESTION | {"title": "Rotate catalog key?"}})
-    daemon.finish(
-        daemon.state.put(
-            Ruling(
-                id="ruling-41",
-                wait=None,
-                words="Keep monthly ledger snapshots bounded before rotation.",
-                scope="maple-cap",
-                at=1_700_000_120.0,
-                source="note-41",
+    daemon.submit("owner.said", "web/cedar", {"text": "Cedar archive"})
+    d_c = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_c, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_c, {"brief": "Archive digest check", "needs": {"node": "work"}})
+    daemon.submit("decide", d_c, {"doc": QUESTION | {"title": "Verify cedar checksum?"}})
+    for rid, words, scope, src in (
+        ("ruling-41", "Keep monthly ledger snapshots bounded before rotation.", "maple-cap", "note-41"),
+        ("ruling-42", "Keep replica retention audits concise.", "maple-body", "note-42"),
+        ("ruling-43", "Prefer scheduled snapshots over ad-hoc copies.", "maple-lead", "note-43"),
+    ):
+        daemon.finish(
+            daemon.state.put(
+                Ruling(id=rid, wait=None, words=words, scope=scope, at=1_700_000_120.0, source=src)
             )
         )
-    )
 
     channel = web.Web(daemon)
     orig_stream = channel.stream
     streams: list[asyncio.StreamWriter] = []
     held_lane: str | None = None
+    closing = False
     probe_started, release_probe, probe_closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def wrapped_stream(
@@ -22144,11 +22162,13 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             probe_started.set()
             await release_probe.wait()
             try:
-                await orig_stream(reader, writer, after, query)
+                if not closing and not writer.is_closing():
+                    await orig_stream(reader, writer, after, query)
             finally:
                 probe_closed.set()
             return
-        await orig_stream(reader, writer, after, query)
+        if not closing and not writer.is_closing():
+            await orig_stream(reader, writer, after, query)
 
     monkeypatch.setattr(web, "COALESCE", 0.05)
     monkeypatch.setattr(channel, "stream", wrapped_stream)
@@ -22156,6 +22176,7 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
     raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
     lane_route = "#/item/lane-willow"
+    cedar_route = "#/item/lane-cedar"
     cite_route = "#/item/ruling-41"
     tab_key = {"key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "nativeVirtualKeyCode": 9}
     enter_key = {
@@ -22165,6 +22186,7 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
         "windowsVirtualKeyCode": 13,
         "nativeVirtualKeyCode": 13,
     }
+    esc_key = {"key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27}
 
     async def drive_supporting_order(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
         nonlocal held_lane
@@ -22174,7 +22196,14 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             for kind in ("keyDown", "keyUp"):
                 await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
 
-        async def click_shadow_link(route: str, label: str) -> None:
+        async def hover_at(x: float, y: float) -> None:
+            await devtools.call(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0, "pointerType": "mouse"},
+                session,
+            )
+
+        async def point_for(finder: str, label: str) -> tuple[float, float]:
             expr = f"""(async () => {{
               const deepAt = (x, y) => {{
                 let hit = document.elementFromPoint(x, y);
@@ -22185,8 +22214,7 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                 }}
                 return hit;
               }};
-              const el = document.querySelector('#ds-cc-page')?.shadowRoot
-                ?.querySelector({json.dumps(f'button.cc-link[data-cc-open="{route}"]')});
+              const el = ({finder});
               if (!el) return null;
               const hitAt = () => {{
                 const r = el.getClientRects()[0] ?? el.getBoundingClientRect();
@@ -22203,13 +22231,26 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
               }}
               return pt;
             }})()"""
-            x, y = await _cdp_poll(devtools, session, expr, f"shadow-hit:{label}")
-            await _cdp_click(devtools, session, float(x), float(y))
+            x, y = await _cdp_poll(devtools, session, expr, f"hit:{label}")
+            return float(x), float(y)
 
-        async def run_case(
-            width: int, height: int, mobile: bool, with_draft: bool, mode: str, tag: str
-        ) -> dict[str, Any]:
-            nonlocal tab, session, held_lane
+        async def shadow_link_point(route: str, label: str) -> tuple[float, float]:
+            finder = (
+                "document.querySelector('#ds-cc-page')?.shadowRoot"
+                f"?.querySelector({json.dumps(f'button.cc-link[data-cc-open="{route}"]')})"
+            )
+            return await point_for(finder, label)
+
+        async def click_shadow_link(route: str, label: str) -> None:
+            x, y = await shadow_link_point(route, label)
+            await _cdp_click(devtools, session, x, y)
+
+        async def click_selector(selector: str, label: str) -> None:
+            x, y = await point_for(f"document.querySelector({json.dumps(selector)})", label)
+            await _cdp_click(devtools, session, x, y)
+
+        async def open_case(width: int, height: int, mobile: bool, with_draft: bool, tag: str) -> None:
+            nonlocal tab, session
             if tab:
                 await devtools.call("Target.closeTarget", {"targetId": tab})
             tab = (await devtools.call("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
@@ -22237,6 +22278,7 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             await devtools.evaluate(
                 f"""(() => {{
                   window.__citeTrusted = [];
+                  window.__citeInspect = [];
                   window.addEventListener('click', (e) => {{
                     if (!e.isTrusted) return;
                     const hit = e.composedPath?.().find((n) => n instanceof Element && n.matches?.('[data-cc-open]'));
@@ -22244,6 +22286,13 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                       window.__citeTrusted.push({{ open: hit.dataset.ccOpen, mode: e.detail > 0 ? 'pointer' : 'key' }});
                     }}
                   }}, true);
+                  for (const kind of ['pointerover', 'focusin']) {{
+                    document.addEventListener(kind, (e) => {{
+                      if (!e.isTrusted) return;
+                      const hit = e.target?.closest?.('.cite-link[data-cite-id]');
+                      if (hit) window.__citeInspect.push({{ id: hit.dataset.citeId, kind, area: 'body' }});
+                    }}, true);
+                  }}
                   const fold = document.querySelector('.ds-detail-fold');
                   if (fold && !fold.open) fold.querySelector('summary')?.click();
                   if ({json.dumps(with_draft)}) {{
@@ -22266,11 +22315,29 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                     && !document.querySelector('.ds-state-wait.cached, .ds-state-refresh')
                     && document.querySelector('.ds-detail-fold')?.open
                     && draftReady
+                    && document.querySelector('button.cite-link[data-cite-id="ruling-42"]')
+                    && document.querySelector('[data-lead-cite="ruling-43"]')
                     && root?.querySelector('button.cc-link[data-cc-open="{lane_route}"]')
+                    && root?.querySelector('button.cc-link[data-cc-open="{cedar_route}"]')
                     && root?.querySelector({json.dumps(cite_sel)})
                   );
                 }})()""",
                 f"ready:{tag}",
+            )
+            await devtools.evaluate(
+                """(() => {
+                  const root = document.querySelector('#ds-cc-page').shadowRoot;
+                  for (const kind of ['pointerover', 'focusin']) {
+                    root.addEventListener(kind, (e) => {
+                      if (!e.isTrusted) return;
+                      const hit = e.composedPath?.().find(
+                        (n) => n instanceof Element && n.matches?.('.cc-cite-link[data-cite-id]'),
+                      );
+                      if (hit) window.__citeInspect.push({ id: hit.dataset.citeId, kind, area: 'supporting' });
+                    }, true);
+                  }
+                })()""",
+                session,
             )
             if with_draft:
                 await devtools.evaluate(
@@ -22282,18 +22349,19 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                     session,
                 )
 
-            held_lane = "lane-willow"
+        async def start_held_lane(lane: str, route: str, use_pointer: bool, tag: str) -> None:
+            nonlocal held_lane
+            held_lane = lane
             probe_started.clear()
             probe_closed.clear()
             release_probe.clear()
-
-            if mode == "pointer":
-                await click_shadow_link(lane_route, f"lane:{tag}")
+            if use_pointer:
+                await click_shadow_link(route, f"lane:{tag}")
             else:
                 await devtools.evaluate(
                     f"""(async () => {{
                       const el = document.querySelector('#ds-cc-page').shadowRoot
-                        .querySelector('button.cc-link[data-cc-open="{lane_route}"]');
+                        .querySelector({json.dumps(f'button.cc-link[data-cc-open="{route}"]')});
                       el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
                       el.focus({{ preventScroll: true }});
                       await {raf2};
@@ -22303,6 +22371,40 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                 await press(enter_key)
             await asyncio.wait_for(probe_started.wait(), timeout=5.0)
 
+        async def snap() -> dict[str, Any]:
+            return await devtools.evaluate(
+                f"""(async () => {{
+                  await {raf2};
+                  await new Promise((r) => setTimeout(r, 150));
+                  const resume = document.querySelector('[data-resume-handoff]');
+                  return {{
+                    search: location.search,
+                    hash: location.hash,
+                    hashPath: location.hash.split('?')[0],
+                    shell: document.documentElement.dataset.shell ?? null,
+                    popoverOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+                    popoverText: document.querySelector('#cite-popover')?.textContent?.trim() ?? '',
+                    leadOpen: Boolean(document.querySelector('#ds-lead-cite-{dec_a}')),
+                    hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
+                    noticeText: document.querySelector('[data-deferred-handoff]')?.textContent?.trim() ?? '',
+                    newTabHref: document.querySelector('[data-handoff-new-tab]')?.getAttribute('href') ?? null,
+                    hasResume: Boolean(resume),
+                    resumeDisabled: Boolean(resume?.disabled),
+                    resumeTarget: resume?.getAttribute('data-resume-handoff') ?? null,
+                    draft: document.querySelector('#ds-ask-input')?.value ?? null,
+                    trusted: window.__citeTrusted,
+                    inspected: window.__citeInspect,
+                  }};
+                }})()""",
+                session,
+            )
+
+        async def run_activate_case(
+            width: int, height: int, mobile: bool, with_draft: bool, mode: str, tag: str
+        ) -> dict[str, Any]:
+            nonlocal held_lane
+            await open_case(width, height, mobile, with_draft, tag)
+            await start_held_lane("lane-willow", lane_route, mode == "pointer", tag)
             if mode == "pointer":
                 await click_shadow_link(cite_route, f"cite:{tag}")
             else:
@@ -22313,7 +22415,6 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                 )
                 await _cdp_poll(devtools, session, active_expr, f"tab-cite:{tag}")
                 await press(enter_key)
-
             await _cdp_poll(
                 devtools,
                 session,
@@ -22327,35 +22428,283 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                 f"cite-open:{tag}",
             )
             await devtools.evaluate(raf2, session)
+            release_probe.set()
+            await asyncio.wait_for(probe_closed.wait(), timeout=5.0)
+            held_lane = None
+            return await snap()
+
+        async def run_uninterrupted_control() -> dict[str, Any]:
+            nonlocal held_lane
+            await open_case(1280, 720, False, False, "control")
+            await start_held_lane("lane-willow", lane_route, True, "control")
+            release_probe.set()
+            await asyncio.wait_for(probe_closed.wait(), timeout=5.0)
+            held_lane = None
+            return await _cdp_poll(
+                devtools,
+                session,
+                """(() => (
+                  location.search === ''
+                  && location.hash.split('?')[0] === '#/lane/lane-willow'
+                  && document.documentElement.dataset.shell !== 'drive'
+                  ? { search: location.search, hashPath: location.hash.split('?')[0] }
+                  : null
+                ))()""",
+                "control-nav",
+            )
+
+        async def run_passive_case(
+            width: int,
+            height: int,
+            mobile: bool,
+            with_draft: bool,
+            area: str,
+            trigger: str,
+            dismiss_pop: bool,
+            action: str,
+            tag: str,
+        ) -> dict[str, Any]:
+            nonlocal held_lane
+            await open_case(width, height, mobile, with_draft, tag)
+            await start_held_lane("lane-willow", lane_route, trigger == "hover", tag)
+            cite_id = "ruling-41" if area == "supporting" else "ruling-42"
+            expected_text = (
+                "Keep monthly ledger snapshots bounded" if area == "supporting" else "Keep replica retention audits"
+            )
+            if trigger == "hover":
+                if area == "supporting":
+                    x, y = await shadow_link_point(cite_route, f"hover:{tag}")
+                else:
+                    x, y = await point_for(
+                        'document.querySelector(\'button.cite-link[data-cite-id="ruling-42"]\')', f"hover:{tag}"
+                    )
+                await hover_at(x, y)
+                event_kind = "pointerover"
+            else:
+                if area == "body":
+                    await devtools.evaluate(
+                        f"""(async () => {{
+                          const el = document.querySelector('.ds-detail-fold > summary');
+                          el.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                          el.focus({{ preventScroll: true }});
+                          await {raf2};
+                        }})()""",
+                        session,
+                    )
+                await press(tab_key)
+                active_expr = (
+                    "document.querySelector('#ds-cc-page')?.shadowRoot?.activeElement?.dataset?.citeId"
+                    f" === {json.dumps(cite_id)}"
+                    if area == "supporting"
+                    else f"document.activeElement?.dataset?.citeId === {json.dumps(cite_id)}"
+                )
+                await _cdp_poll(devtools, session, active_expr, f"tab:{tag}")
+                event_kind = "focusin"
+
+            await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => (
+                  window.__citeInspect.some(
+                    (e) => (
+                      e.id === {json.dumps(cite_id)}
+                      && e.kind === {json.dumps(event_kind)}
+                      && e.area === {json.dumps(area)}
+                    )
+                  )
+                  && (document.querySelector('#cite-popover:not([hidden])')?.textContent ?? '')
+                    .includes({json.dumps(expected_text)})
+                ))()""",
+                f"passive-open:{tag}",
+            )
+            if dismiss_pop:
+                if trigger == "hover":
+                    await hover_at(4, 4)
+                else:
+                    await press(esc_key)
+                await _cdp_poll(
+                    devtools, session, "!document.querySelector('#cite-popover:not([hidden])')", f"pop-closed:{tag}"
+                )
 
             release_probe.set()
             await asyncio.wait_for(probe_closed.wait(), timeout=5.0)
             held_lane = None
-            return await devtools.evaluate(
+            paused_snap = await snap()
+
+            if action == "dismiss":
+                if trigger == "hover":
+                    await click_selector("[data-dismiss-handoff]", f"dismiss:{tag}")
+                else:
+                    await devtools.evaluate(
+                        "document.querySelector('[data-dismiss-handoff]').focus({ preventScroll: true })", session
+                    )
+                    await _cdp_poll(
+                        devtools,
+                        session,
+                        "!document.querySelector('#cite-popover:not([hidden])')",
+                        f"dismiss-pop:{tag}",
+                    )
+                    await press(enter_key)
+                await _cdp_poll(devtools, session, "!document.querySelector('[data-deferred-handoff]')", f"gone:{tag}")
+                return {"paused": paused_snap, "after": await snap()}
+
+            blocked_snap = None
+            unlocked_snap = None
+            if with_draft:
+                rx, ry = await point_for("document.querySelector('[data-resume-handoff]')", f"disabled-resume:{tag}")
+                await _cdp_click(devtools, session, rx, ry)
+                blocked_snap = await snap()
+                await devtools.evaluate(
+                    """(() => {
+                      const box = document.querySelector('#ds-ask-input');
+                      box.focus();
+                      box.value = '';
+                      box.dispatchEvent(new Event('input', { bubbles: true }));
+                      box.blur();
+                    })()""",
+                    session,
+                )
+                await _cdp_poll(
+                    devtools,
+                    session,
+                    "Boolean(document.querySelector('[data-resume-handoff]:not([disabled])'))",
+                    f"resume-enabled:{tag}",
+                )
+                unlocked_snap = await snap()
+
+            await click_selector("[data-resume-handoff]:not([disabled])", f"resume:{tag}")
+            resumed = await _cdp_poll(
+                devtools,
+                session,
+                """(() => (
+                  location.search === ''
+                  && location.hash.split('?')[0] === '#/lane/lane-willow'
+                  && document.documentElement.dataset.shell !== 'drive'
+                  ? { search: location.search, hashPath: location.hash.split('?')[0] }
+                  : null
+                ))()""",
+                f"resumed:{tag}",
+            )
+            return {
+                "paused": paused_snap,
+                "blocked": blocked_snap,
+                "unlocked": unlocked_snap,
+                "resumed": resumed,
+            }
+
+        async def run_newer_request_wins() -> dict[str, Any]:
+            nonlocal held_lane
+            await open_case(1280, 720, False, True, "newer-wins")
+            await devtools.evaluate("location.hash = '#/lane/lane-willow'", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelector('[data-handoff-new-tab]')?.getAttribute('href') === '/#/lane/lane-willow'",
+                "old-a-paused",
+            )
+            await start_held_lane("lane-cedar", cedar_route, True, "newer-wins")
+            after_w_click = await devtools.evaluate(
                 f"""(async () => {{
                   await {raf2};
-                  await new Promise((r) => setTimeout(r, 150));
                   return {{
-                    search: location.search,
-                    hashPath: location.hash.split('?')[0],
-                    shell: document.documentElement.dataset.shell ?? null,
-                    popoverOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
-                    popoverText: document.querySelector('#cite-popover')?.textContent?.trim() ?? '',
                     hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
-                    draft: document.querySelector('#ds-ask-input')?.value ?? null,
-                    trusted: window.__citeTrusted,
+                    hash: location.hash,
                   }};
                 }})()""",
                 session,
             )
+            await devtools.evaluate(
+                """(() => {
+                  const box = document.querySelector('#ds-ask-input');
+                  box.focus();
+                  box.value = '';
+                  box.dispatchEvent(new Event('input', { bubbles: true }));
+                  box.blur();
+                })()""",
+                session,
+            )
+            after_draft_clear = await snap()
+            release_probe.set()
+            await asyncio.wait_for(probe_closed.wait(), timeout=5.0)
+            held_lane = None
+            final_nav = await _cdp_poll(
+                devtools,
+                session,
+                """(() => (
+                  location.search === ''
+                  && location.hash.split('?')[0] === '#/lane/lane-cedar'
+                  && document.documentElement.dataset.shell !== 'drive'
+                  ? { search: location.search, hashPath: location.hash.split('?')[0] }
+                  : null
+                ))()""",
+                "cedar-won",
+            )
+            return {
+                "afterWClick": after_w_click,
+                "afterDraftClear": after_draft_clear,
+                "finalNav": final_nav,
+            }
 
-        cases = (
-            ("desktop_no_draft_pointer", 1280, 720, False, False, "pointer"),
-            ("desktop_draft_key", 1280, 720, False, True, "key"),
-            ("phone_no_draft_key", 390, 844, True, False, "key"),
-            ("phone_draft_pointer", 390, 844, True, True, "pointer"),
+        async def run_lead_case() -> dict[str, Any]:
+            nonlocal held_lane
+            await open_case(1280, 720, False, True, "lead-policy")
+            lx, ly = await point_for('document.querySelector(\'[data-lead-cite="ruling-43"]\')', "lead-hover")
+            await hover_at(lx, ly)
+            after_hover = await snap()
+            await click_selector('[data-lead-cite="ruling-43"]', "lead-open")
+            await _cdp_poll(
+                devtools, session, f"Boolean(document.querySelector('#ds-lead-cite-{dec_a}'))", "lead-shown"
+            )
+            await start_held_lane("lane-willow", lane_route, True, "lead-lane")
+            release_probe.set()
+            await asyncio.wait_for(probe_closed.wait(), timeout=5.0)
+            held_lane = None
+            await _cdp_poll(
+                devtools,
+                session,
+                "document.querySelector('[data-handoff-new-tab]')?.getAttribute('href') === '/#/lane/lane-willow'",
+                "lead-handoff-ready",
+            )
+            await click_selector('[data-lead-cite="ruling-43"]', "lead-dismiss")
+            await _cdp_poll(
+                devtools, session, f"!document.querySelector('#ds-lead-cite-{dec_a}')", "lead-dismissed"
+            )
+            after_dismiss = await snap()
+            await click_selector('[data-lead-cite="ruling-43"]', "lead-reactivate")
+            await _cdp_poll(
+                devtools, session, f"Boolean(document.querySelector('#ds-lead-cite-{dec_a}'))", "lead-reopened"
+            )
+            after_activate = await snap()
+            return {
+                "afterHover": after_hover,
+                "afterDismiss": after_dismiss,
+                "afterActivate": after_activate,
+            }
+
+        out: dict[str, Any] = {
+            name: await run_activate_case(w, h, mob, draft, mode, name)
+            for name, w, h, mob, draft, mode in (
+                ("desktop_no_draft_pointer", 1280, 720, False, False, "pointer"),
+                ("desktop_draft_key", 1280, 720, False, True, "key"),
+                ("phone_no_draft_key", 390, 844, True, False, "key"),
+                ("phone_draft_pointer", 390, 844, True, True, "pointer"),
+            )
+        }
+        out["uninterrupted_control"] = await run_uninterrupted_control()
+        out["supporting_hover_resume"] = await run_passive_case(
+            1280, 720, False, False, "supporting", "hover", True, "resume", "supp-hover-resume"
         )
-        out = {name: await run_case(w, h, mob, draft, mode, name) for name, w, h, mob, draft, mode in cases}
+        out["supporting_tab_dismiss"] = await run_passive_case(
+            390, 844, True, False, "supporting", "tab", False, "dismiss", "supp-tab-dismiss"
+        )
+        out["body_hover_draft_resume"] = await run_passive_case(
+            1280, 720, False, True, "body", "hover", True, "resume", "body-hover-draft"
+        )
+        out["body_tab_dismiss"] = await run_passive_case(
+            390, 844, True, False, "body", "tab", True, "dismiss", "body-tab-dismiss"
+        )
+        out["newer_request_wins"] = await run_newer_request_wins()
+        out["lead_policy"] = await run_lead_case()
         return json.dumps(out), b""
 
     try:
@@ -22366,11 +22715,17 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             size=(1280, 720),
         )
     finally:
+        closing = True
         held_lane = None
         release_probe.set()
         for s in list(streams):
             s.close()
         server.close()
+        if probe_started.is_set() and not probe_closed.is_set():
+            try:
+                await asyncio.wait_for(probe_closed.wait(), timeout=1.0)
+            except TimeoutError:
+                pass
         if channel.timer:
             channel.timer.cancel()
         if daemon.timer:
@@ -22397,6 +22752,53 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             {"open": lane_route, "mode": mode},
             {"open": cite_route, "mode": mode},
         ], (name, res)
+
+    assert got["uninterrupted_control"] == {"search": "", "hashPath": "#/lane/lane-willow"}
+
+    sh = got["supporting_hover_resume"]
+    assert sh["paused"]["shell"] == "drive" and sh["paused"]["hashPath"] == f"#/queue/{dec_a}", sh
+    assert sh["paused"]["popoverOpen"] is False and sh["paused"]["hasNotice"] is True, sh
+    assert sh["paused"]["newTabHref"] == "/#/lane/lane-willow", sh
+    assert sh["paused"]["resumeTarget"] == "/#/lane/lane-willow", sh
+    assert sh["paused"]["hasResume"] is True and sh["paused"]["resumeDisabled"] is False, sh
+    assert sh["resumed"] == {"search": "", "hashPath": "#/lane/lane-willow"}, sh
+
+    st = got["supporting_tab_dismiss"]
+    assert st["paused"]["shell"] == "drive" and st["paused"]["hashPath"] == f"#/queue/{dec_a}", st
+    assert st["paused"]["popoverOpen"] is True and st["paused"]["hasNotice"] is True, st
+    assert st["paused"]["newTabHref"] == "/#/lane/lane-willow" and st["paused"]["resumeDisabled"] is False, st
+    assert st["after"]["shell"] == "drive" and st["after"]["hashPath"] == f"#/queue/{dec_a}", st
+    assert st["after"]["hasNotice"] is False, st
+
+    bh = got["body_hover_draft_resume"]
+    assert bh["paused"]["shell"] == "drive" and bh["paused"]["hashPath"] == f"#/queue/{dec_a}", bh
+    assert bh["paused"]["hasNotice"] is True and bh["paused"]["newTabHref"] == "/#/lane/lane-willow", bh
+    assert bh["paused"]["hasResume"] is True and bh["paused"]["resumeDisabled"] is True, bh
+    assert bh["paused"]["draft"] == "Check monthly ledger retention", bh
+    assert bh["blocked"]["shell"] == "drive" and bh["blocked"]["draft"] == "Check monthly ledger retention", bh
+    assert bh["blocked"]["hasNotice"] is True and bh["blocked"]["resumeDisabled"] is True, bh
+    assert bh["unlocked"]["shell"] == "drive" and bh["unlocked"]["hashPath"] == f"#/queue/{dec_a}", bh
+    assert bh["unlocked"]["hasNotice"] is True and bh["unlocked"]["resumeDisabled"] is False, bh
+    assert bh["resumed"] == {"search": "", "hashPath": "#/lane/lane-willow"}, bh
+
+    bt = got["body_tab_dismiss"]
+    assert bt["paused"]["shell"] == "drive" and bt["paused"]["hashPath"] == f"#/queue/{dec_a}", bt
+    assert bt["paused"]["popoverOpen"] is False and bt["paused"]["hasNotice"] is True, bt
+    assert bt["paused"]["newTabHref"] == "/#/lane/lane-willow" and bt["paused"]["resumeDisabled"] is False, bt
+    assert bt["after"]["shell"] == "drive" and bt["after"]["hashPath"] == f"#/queue/{dec_a}", bt
+    assert bt["after"]["hasNotice"] is False, bt
+
+    nw = got["newer_request_wins"]
+    assert nw["afterWClick"] == {"hasNotice": False, "hash": f"#/queue/{dec_a}?drive={d_a}"}, nw
+    assert nw["afterDraftClear"]["shell"] == "drive" and nw["afterDraftClear"]["hashPath"] == f"#/queue/{dec_a}", nw
+    assert nw["afterDraftClear"]["hasNotice"] is False, nw
+    assert nw["finalNav"] == {"search": "", "hashPath": "#/lane/lane-cedar"}, nw
+
+    lp = got["lead_policy"]
+    assert lp["afterHover"]["leadOpen"] is False and lp["afterHover"]["popoverOpen"] is False, lp
+    assert lp["afterDismiss"]["leadOpen"] is False and lp["afterDismiss"]["hasNotice"] is True, lp
+    assert lp["afterDismiss"]["newTabHref"] == "/#/lane/lane-willow", lp
+    assert lp["afterActivate"]["leadOpen"] is True and lp["afterActivate"]["hasNotice"] is False, lp
 
 
 @pytest.mark.anyio
