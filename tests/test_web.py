@@ -4,7 +4,9 @@ import asyncio
 import html
 import json
 import re
+import shutil
 import subprocess
+import sys
 import time
 import weakref
 import zlib
@@ -10167,6 +10169,28 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
     assert "shell=drive" not in got["fallbackBlock"]["linkHref"]
 
 
+def test_assets_version_changes_for_each_preview_asset_edit(tmp_path: Path) -> None:
+    site = tmp_path / "site"
+    shutil.copytree(web.SITE, site)
+    probe = (
+        "import sys; from pathlib import Path; "
+        "import cc_unichat.picture as p; p.SITE = Path(sys.argv[1]); "
+        "import cc_unichat.web as w; print(w.ASSETS)"
+    )
 
+    def version() -> str:
+        return subprocess.run(
+            [sys.executable, "-c", probe, str(site)], text=True, capture_output=True, check=True
+        ).stdout.strip()
 
+    base = version()
+    assert base == web.ASSETS
+    for name in ("drive-shell.js", "drive-shell.css", "applet-preview.js"):
+        target = site / name
+        orig = target.read_text()
+        target.write_text(f"{orig}\n/* probe */\n")
+        try:
+            assert version() != base, f"ASSETS unchanged after editing {name}"
+        finally:
+            target.write_text(orig)
 
