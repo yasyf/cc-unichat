@@ -287,14 +287,18 @@ function nodeContains(ancestor, node) {
   return false;
 }
 
-function controlRect(el) {
-  if (!(el instanceof Element) || !el.isConnected || el.disabled) return null;
+function controlRects(el) {
+  if (!(el instanceof Element) || !el.isConnected || el.disabled) return [];
   if (typeof el.checkVisibility === 'function'
       && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) {
-    return null;
+    return [];
   }
+  const rects = typeof el.getClientRects === 'function'
+    ? [...el.getClientRects()].filter((r) => r.width > 0 && r.height > 0)
+    : [];
+  if (rects.length) return rects;
   const r = el.getBoundingClientRect();
-  return r.width > 0 && r.height > 0 ? r : null;
+  return r.width > 0 && r.height > 0 ? [r] : [];
 }
 
 function rectsIntersect(a, b) {
@@ -425,23 +429,28 @@ function hitAtPoint(el, x, y) {
 }
 
 export function exposedControlRegions(el, { ignore = null } = {}) {
-  const raw = controlRect(el);
-  if (!raw) return { regions: [], reason: 'hidden', occluder: null };
+  const raw = controlRects(el);
+  if (!raw.length) return { regions: [], reason: 'hidden', occluder: null };
   for (const dlg of document.querySelectorAll('dialog[open]')) {
     if (nodeContains(dlg, el) || dlg === ignore) continue;
     let isModal = false;
     try { isModal = dlg.matches(':modal'); } catch {}
     if (isModal) return { regions: [], reason: 'dialog', occluder: dlg };
   }
-  const clipped = clipRectToAncestors(el, raw);
-  if (!clipped.rect) {
+  let regions = [];
+  let clippedBy = null;
+  for (const r of raw) {
+    const clipped = clipRectToAncestors(el, r);
+    if (clipped.rect) regions.push(clipped.rect);
+    else if (!clipped.offscreen && !clippedBy) clippedBy = clipped.clippedBy;
+  }
+  if (!regions.length) {
     return {
       regions: [],
-      reason: clipped.offscreen ? 'offscreen' : 'clipped',
-      occluder: clipped.clippedBy,
+      reason: clippedBy ? 'clipped' : 'offscreen',
+      occluder: clippedBy,
     };
   }
-  let regions = [clipped.rect];
   let blocker = null;
   for (const occ of knownOccluders(el, ignore)) {
     if (!regions.some((r) => rectsIntersect(r, occ.rect))) continue;

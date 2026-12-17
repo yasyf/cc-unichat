@@ -12527,6 +12527,46 @@ async def test_drive_shell_decision_lead_page_link_opens_classic_and_returns_on_
         }, (name, vp["afterBack"])
 
 
+def test_control_visibility_uses_wrapped_inline_client_rects() -> None:
+    preview_uri = (web.SITE / "applet-preview.js").resolve().as_uri()
+    script = "\n".join(
+        [
+            "class Element { constructor() { this.isConnected = true; this.disabled = false; this.parentNode = null; this.parentElement = null; this.style = {}; } matches() { return false; } }",
+            "const body = new Element(), docEl = new Element(), parent = new Element(), link = new Element(), hdr = new Element();",
+            "hdr.id = 'ds-header'; parent.parentNode = parent.parentElement = body; link.parentNode = link.parentElement = parent;",
+            "const r1 = { left: 26, top: 285, right: 361, bottom: 299, width: 335, height: 14 };",
+            "const r2 = { left: 26, top: 303, right: 353, bottom: 317, width: 327, height: 14 };",
+            "let hdrRect = { left: 0, top: 0, right: 390, bottom: 84, width: 390, height: 84 };",
+            "hdr.getBoundingClientRect = () => hdrRect;",
+            "link.getClientRects = () => [r1, r2];",
+            "link.getBoundingClientRect = () => ({ left: 26, top: 285, right: 361, bottom: 317, width: 335, height: 32 });",
+            "const inRect = (r, x, y) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;",
+            "globalThis.Element = Element;",
+            "globalThis.window = { innerWidth: 390, innerHeight: 844 };",
+            "globalThis.getComputedStyle = () => ({ display: 'inline', visibility: 'visible', opacity: '1', pointerEvents: 'auto', position: 'static', overflowX: 'visible', overflowY: 'visible' });",
+            "globalThis.document = {",
+            "  documentElement: docEl, body,",
+            "  querySelectorAll: () => [],",
+            "  querySelector: (s) => (s === '#ds-header' ? hdr : null),",
+            "  elementFromPoint: (x, y) => (inRect(hdrRect, x, y) ? hdr : (inRect(r1, x, y) || inRect(r2, x, y) ? link : parent)),",
+            "};",
+            f"const {{ controlVisibility }} = await import({json.dumps(preview_uri)});",
+            "const open = controlVisibility(link);",
+            "hdrRect = { left: 0, top: 0, right: 390, bottom: 300, width: 390, height: 300 };",
+            "const partial = controlVisibility(link);",
+            "hdrRect = { left: 0, top: 0, right: 390, bottom: 320, width: 390, height: 320 };",
+            "const covered = controlVisibility(link);",
+            "console.log(JSON.stringify({ open: { exposed: open.exposed, reason: open.reason }, partial: { exposed: partial.exposed, reason: partial.reason }, covered: { exposed: covered.exposed, reason: covered.reason } }));",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+    assert got == {
+        "open": {"exposed": True, "reason": None},
+        "partial": {"exposed": True, "reason": None},
+        "covered": {"exposed": False, "reason": "header"},
+    }, got
+
+
 @pytest.mark.anyio
 async def test_drive_shell_phone_lead_third_line_link_and_citation_via_trusted_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
