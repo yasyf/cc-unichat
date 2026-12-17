@@ -22653,7 +22653,8 @@ async def test_drive_shell_skip_link_and_stream_advance_feedback_clear(
             }
         },
     )
-    dec1 = f"dec-{daemon.state.seq}"
+    dec1_seq = daemon.state.seq
+    dec1, post1 = f"dec-{dec1_seq}", f"post-{dec1_seq}"
     daemon.submit(
         "page",
         dec1,
@@ -22805,7 +22806,11 @@ async def test_drive_shell_skip_link_and_stream_advance_feedback_clear(
         await devtools.evaluate(f"(async () => {{ await {raf2}; window.__fbStart = performance.now(); }})()", session)
         feedback_before_advance = await feedback_state()
 
-        daemon.submit("decision.answered", dec1, {"answer": "Daily archive", "source": "slack"})
+        daemon.submit(
+            "effect.failed",
+            f"{dec1_seq}.0",
+            {"kind": "publish", "error": "SlackRefused('bad')", "refused": {"post": post1}},
+        )
         channel.flush()
         await _cdp_poll(
             devtools,
@@ -22863,5 +22868,6 @@ async def test_drive_shell_skip_link_and_stream_advance_feedback_clear(
     assert got["afterAdvance"]["feedback"] == {"visible": False, "text": ""}
     assert got["afterAdvance"]["elapsedMs"] < 2000
     assert writes == []
-    assert daemon.state[dec1].open is False and daemon.state[dec1].answer == "Daily archive"
+    assert pages.rejected(daemon.state, daemon.state[dec1]) and daemon.state[dec1].answer is None
+    assert dec1 not in web.project(daemon.state, daemon.now(), d1)["decisions"]
     assert daemon.state[dec2].open is True
