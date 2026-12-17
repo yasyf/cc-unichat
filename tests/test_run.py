@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 
-from cc_unichat import changes, cli, codex, config, context, drive, effects, intake, reduce, run, spend
+from cc_unichat import changes, cli, codex, config, context, drive, effects, intake, pi, reduce, run, spend
 from cc_unichat.changes import REPOS, Approval, Change, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
@@ -6263,7 +6263,7 @@ async def test_stopping_a_live_run_emits_one_stopped_ended_event_and_a_dead_open
     lost_pid = server.state[lost_run_id].pid
     assert lost_pid is not None
     os.killpg(lost_pid, 9)
-    await until_true(lambda: not run.living(lost_pid))
+    await until_true(lambda: not pi.pid_alive(lost_pid))
     gate.touch()
     deadline = server.state[lost_run_id].wait.deadline
     server.submit("deadline.fired", lost_run_id, {"deadline": deadline})
@@ -7912,9 +7912,9 @@ def test_a_job_ends_everything_its_command_started_when_it_exits_or_is_stopped(s
         job.terminate()
     job.communicate(timeout=5)
     deadline = time.monotonic() + 2
-    while run.living(child) and time.monotonic() < deadline:
+    while pi.pid_alive(child) and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert not run.living(child)
+    assert not pi.pid_alive(child)
 
 
 def test_a_job_stopped_while_it_launches_ends_its_quiet_command(tmp_path: Path) -> None:
@@ -7933,6 +7933,6 @@ def test_a_job_stopped_while_it_launches_ends_its_quiet_command(tmp_path: Path) 
     subprocess.run([sys.executable, "-c", stop_inside_popen + run.JOB_PY, command], capture_output=True, timeout=5)
     child = int(pid.read_text())
     deadline = time.monotonic() + 2
-    while run.living(child) and time.monotonic() < deadline:
+    while pi.pid_alive(child) and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert not run.living(child)
+    assert not pi.pid_alive(child)

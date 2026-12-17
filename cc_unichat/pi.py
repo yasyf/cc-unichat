@@ -237,7 +237,7 @@ def pid_alive(pid: int | None, started_ms: int | None = None) -> bool:
             os.kill(pid, 0)
         except (ProcessLookupError, PermissionError):
             return False
-    return started_ms is None or (actual := pid_started_ms(pid)) is None or abs(actual - started_ms) <= 2000
+    return started_ms is None or ((actual := pid_started_ms(pid)) is not None and abs(actual - started_ms) <= 2000)
 
 
 def entry_alive(entry: Mapping[str, Any] | None) -> bool:
@@ -435,21 +435,25 @@ async def terminate_resident(
     reg: Mapping[str, Any] | None, meta: Mapping[str, Any] | None = None, *, timeout: float = 5.0
 ) -> None:
     reg, meta = reg or {}, meta or {}
-    started, pi_pid, pgid = reg.get("pid_started_ms"), reg.get("pid"), meta.get("pgid")
-    pi_pid, pgid = (pi_pid if pid_alive(pi_pid, started) else None), (pgid if pid_alive(pgid) else None)
+    targets = [
+        (pid, fn, started)
+        for pid, fn, started in (
+            (reg.get("pid"), os.kill, reg.get("pid_started_ms")),
+            (meta.get("pgid"), os.killpg, meta.get("pgid_started_ms")),
+        )
+        if started is not None and pid_alive(pid, started)
+    ]
     with suppress(ProcessLookupError, PermissionError):
-        if pi_pid:
-            os.kill(pi_pid, signal.SIGTERM)
-        elif pgid:
-            os.killpg(pgid, signal.SIGTERM)
+        for pid, fn, _ in targets[:1]:
+            fn(pid, signal.SIGTERM)
     deadline, step = asyncio.get_running_loop().time() + timeout, 0.02
-    while asyncio.get_running_loop().time() < deadline and (pid_alive(pi_pid, started) or pid_alive(pgid)):
+    while asyncio.get_running_loop().time() < deadline and any(pid_alive(pid, st) for pid, _, st in targets):
         await effects.wait(step)
         step = min(step * 1.5, 0.1)
-    for target, fn, st in ((pi_pid, os.kill, started), (pgid, os.killpg, None)):
-        if pid_alive(target, st):
+    for pid, fn, started in targets:
+        if pid_alive(pid, started):
             with suppress(ProcessLookupError, PermissionError):
-                fn(target, signal.SIGKILL)
+                fn(pid, signal.SIGKILL)
     if sid := reg.get("id") or meta.get("session"):
         remove_stale_registry(sid)
 

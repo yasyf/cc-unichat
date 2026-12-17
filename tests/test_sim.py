@@ -314,7 +314,7 @@ async def test_a_sim_run_that_crashes_ends_every_resident_it_started(
     async def crash(scenario: Scenario, home: Path, executors: Any = None) -> None:
         resident = subprocess.Popen(["sh", "-c", "sleep 60 & wait"], start_new_session=True)
         spawned.append(resident)
-        pi.write_meta(home, "lane-main", {"pgid": resident.pid})
+        pi.write_meta(home, "lane-main", {"pgid": resident.pid, "pgid_started_ms": pi.pid_started_ms(resident.pid)})
         raise RuntimeError("sim crashed")
 
     monkeypatch.setattr(live, "play", crash)

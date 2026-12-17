@@ -1046,6 +1046,7 @@ async def start_pi_resident(
             gate_out = res_out.with_suffix(".pid")
             pgid = detach(cmd, res_out, b"", gate_out, local_env, fifo=fifo, cleanup=(fifo, sys_file))
             meta = {"session": new_sid, "pgid": pgid, "out": str(res_out), "fifo": str(fifo), "config": cfg}
+            meta["pgid_started_ms"] = pi.pid_started_ms(pgid)
             pi.write_meta(HOME, lane_id, meta)
             spawned = (meta, fifo, sys_file)
             alive = await pi.wait_registry(new_sid, res_out, pgid=pgid, stopped=lambda: stopped_reason(state, cur))
@@ -1993,18 +1994,6 @@ def read_pid(path: Path) -> int | None:
         return None
 
 
-def living(pid: int | None) -> bool:
-    if pid is None:
-        return False
-    try:
-        return not os.waitpid(pid, os.WNOHANG)[0]
-    except ChildProcessError:
-        try:
-            return os.kill(pid, 0) is None
-        except (ProcessLookupError, PermissionError):
-            return False
-
-
 def inspect_stream(stream: Path, *, seen: set[str] | None = None) -> Spool:
     if not stream.is_file():
         return {}, 0, None, None, None, {}, 0, None
@@ -2058,7 +2047,7 @@ async def stop(id: str, effect: Effect, state: State) -> Outcome:
 
 
 async def ours(pid: int | None, stream: Path) -> bool:
-    gates = [g for g in stream.parent.glob(f"{stream.stem}*.pid") if read_pid(g) == pid] if living(pid) else []
+    gates = [g for g in stream.parent.glob(f"{stream.stem}*.pid") if read_pid(g) == pid] if pi.pid_alive(pid) else []
     if not gates:
         return False
     code, shown = await spawned("ps", "-ww", "-o", "command=", "-p", str(pid))

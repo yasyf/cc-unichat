@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 import pytest
 
-from cc_unichat import picture, run
+from cc_unichat import picture, pi, run
 from cc_unichat.changes import REPOS, Repo
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import EXECUTORS, Outcome
@@ -696,7 +696,7 @@ async def _run_real_daemon_kill_and_restart(
         # Let SPIKE_DOWN finish cleanly while zero daemon process exists.
         gate_down.touch()
         await until_true(lambda: stream_down.is_file() and '"ccu.exit"' in stream_down.read_text())
-        await until_true(lambda: not run.living(pid_down))
+        await until_true(lambda: not pi.pid_alive(pid_down))
         os.kill(pid_live, 0)
 
         # Start daemon 2 via cli.serve against the same temp HOME / log.db.
@@ -774,7 +774,7 @@ async def _run_real_daemon_kill_and_restart(
         gate_down.touch()
         gate_live.touch()
         deadline = time.monotonic() + 2.0
-        while any(run.living(pid) for pid in pids) and time.monotonic() < deadline:
+        while any(pi.pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
             time.sleep(0.02)
 
 
@@ -787,7 +787,7 @@ async def test_proof_real_daemon_kill_and_restart_preserves_live_run_and_queues_
     pids: list[int] = []
     await _run_real_daemon_kill_and_restart(tmp_path, tracked_pids=pids)
     assert len(pids) == 2
-    assert not any(run.living(pid) for pid in pids)
+    assert not any(pi.pid_alive(pid) for pid in pids)
     assert await _ps_lines_for(str(tmp_path)) == []
 
 
@@ -797,7 +797,7 @@ async def test_proof_real_daemon_kill_and_restart_cleans_detached_runs_on_failur
     with pytest.raises(AssertionError, match=fail_at):
         await _run_real_daemon_kill_and_restart(tmp_path, fail_at=fail_at, tracked_pids=pids)
     assert len(pids) == 2
-    assert not any(run.living(pid) for pid in pids)
+    assert not any(pi.pid_alive(pid) for pid in pids)
     assert await _ps_lines_for(str(tmp_path)) == []
 
 

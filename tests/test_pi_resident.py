@@ -8,6 +8,7 @@ import select
 import signal
 import socket
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -1066,3 +1067,43 @@ async def test_defect_03_live_steer_stops_at_failed_delivery(tmp_path: Path, mon
         assert not any(x.get("subject_id") == f"{r1.id}:inbox" and x.get("seq") == s2.seq for x in rows)
     finally:
         await cleanup_daemon(d, home, lane_id)
+
+
+def spawn_group() -> subprocess.Popen[bytes]:
+    return subprocess.Popen(["sleep", "60"], start_new_session=True)
+
+
+@pytest.mark.anyio
+async def test_a_resident_ends_when_its_group_start_identity_matches() -> None:
+    proc = spawn_group()
+    started = pi.pid_started_ms(proc.pid)
+    await pi.terminate_resident(None, {"pgid": proc.pid, "pgid_started_ms": started}, timeout=5.0)
+    assert proc.wait(timeout=5) is not None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("recorded", [None, 1])
+async def test_a_group_with_a_different_or_missing_start_identity_is_not_signalled(recorded: int | None) -> None:
+    proc = spawn_group()
+    try:
+        meta = {"pgid": proc.pid} | ({"pgid_started_ms": recorded} if recorded else {})
+        await pi.terminate_resident({"pid": proc.pid}, meta, timeout=0.1)
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+@pytest.mark.anyio
+async def test_a_process_whose_start_time_cannot_be_read_is_not_signalled(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = spawn_group()
+    try:
+        started = pi.pid_started_ms(proc.pid)
+        monkeypatch.setattr(pi, "pid_started_ms", lambda pid: None)
+        await pi.terminate_resident(
+            {"pid": proc.pid, "pid_started_ms": started}, {"pgid": proc.pid, "pgid_started_ms": started}, timeout=0.1
+        )
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait()
