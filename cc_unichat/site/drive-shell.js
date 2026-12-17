@@ -816,6 +816,18 @@ function deferredHandoffHtml() {
   return `<div class="ds-receipt pending ds-handoff-notice" data-deferred-handoff="1" role="status"><span>Paused opening in classic view until ${why}.</span><span class="ds-receipt-actions"><a class="text-button" href="${esc(classicViewUrl(deferredClassic.href))}" target="_blank" rel="noopener noreferrer" data-handoff-new-tab="1">Open in new tab ↗</a><button type="button" class="text-button" data-dismiss-handoff="1">Dismiss</button></span></div>`;
 }
 
+function syncHeaderOffset() {
+  const root = $('.ds-shell');
+  const header = $('#ds-header');
+  if (!root || !header) return;
+  const h = Math.ceil(header.getBoundingClientRect().height);
+  if (h <= 0) return;
+  const next = `${h}px`;
+  if (root.style.getPropertyValue('--ds-header-height') !== next) {
+    root.style.setProperty('--ds-header-height', next);
+  }
+}
+
 function renderHeader() {
   const activeId = switching ? switching.drive : (view?.drive ?? streamDrive);
   const title = switching ? switching.title : driveLabel(activeId);
@@ -886,6 +898,7 @@ function renderHeader() {
     }
   }
   document.title = title;
+  syncHeaderOffset();
 }
 
 function renderNav(ctx) {
@@ -2090,6 +2103,7 @@ function mountShell() {
   root.innerHTML = '<header class="ds-header" id="ds-header"></header><div class="ds-body" id="ds-body"><nav class="ds-nav" id="ds-nav" aria-label="Waiting decisions"></nav><main class="ds-main" id="main" tabindex="-1"></main></div>';
   if (existing) existing.replaceWith(root);
   else document.body.prepend(root);
+  if (typeof ResizeObserver === 'function') new ResizeObserver(syncHeaderOffset).observe($('#ds-header', root));
   renderKeysDialog();
 }
 
