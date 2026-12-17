@@ -100,6 +100,45 @@ def test_the_queue_puts_decisions_and_pr_approvals_together_most_urgent_first() 
     assert queue[2]["options"] == ["Merge", "Hold"]
 
 
+def test_queue_task_labels_prefer_bounded_advances_over_raw_title_and_brief() -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Ship checkout redesign")
+    story("judge.answered", "ask-1", question="route", lane="lane-main", channel=None)
+    story("decide", "ask-1", doc=QUESTION | {"title": "Start staged rollout?"})
+    dec_adv = f"dec-{story.state.seq}"
+    story("decide", "ask-1", doc=QUESTION | {"title": "Keep legacy receipts?"})
+    dec_fb = f"dec-{story.state.seq}"
+    long_adv = (
+        "Confirm checkout receipts keep accurate totals across every regional billing cluster "
+        "after switching payment providers over"
+    )
+    story(
+        "task",
+        "ask-1",
+        brief="Verify task-9001 raw checkout deploy step",
+        advances="Keep confirmed totals visible during rollout",
+        after=[dec_adv],
+    )
+    t_adv = f"task-{story.state.seq}"
+    story.state = story.state.put(replace(story.state[t_adv], title="Run raw checkout check"))
+    story("task", "ask-1", brief="Verify task-9002 long advances", advances=long_adv, after=[dec_adv])
+    t_long = f"task-{story.state.seq}"
+    story("task", "ask-1", brief="Verify receipt emails arrive", after=[dec_fb])
+    t_fb = f"task-{story.state.seq}"
+
+    by_id = {row["id"]: row for row in web.project(story.state, 0.0)["queue"]}
+    assert by_id[dec_adv]["unlocks"] == [
+        {"id": t_adv, "kind": "task", "title": "Keep confirmed totals visible during rollout"},
+        {"id": t_long, "kind": "task", "title": "Confirm checkout receipts keep accurate totals across every…"},
+    ]
+    assert by_id[dec_adv]["why"] == (
+        "holds up “Keep confirmed totals visible during rollout” "
+        "and “Confirm checkout receipts keep accurate totals across every…”"
+    )
+    assert by_id[dec_fb]["unlocks"] == [{"id": t_fb, "kind": "task", "title": "Verify receipt emails arrive"}]
+    assert by_id[dec_fb]["why"] == "holds up “Verify receipt emails arrive”"
+
+
 def test_within_a_rank_what_blocks_more_comes_first() -> None:
     story = board()
     story("decide", "ask-1", doc=QUESTION | {"title": "Which flake?"})
@@ -230,8 +269,7 @@ def test_hotkeys_do_their_action() -> None:
     )
     with pytest.raises(web.WebError):
         web.pressed(state["dec-9"], "a", None)
-    with pytest.raises(web.WebError):
-        web.pressed(state["dec-9"], "u", None)
+    assert web.pressed(state["dec-9"], "u", None) == ("decision.undone", "dec-9", {"source": "web"})
 
 
 def test_a_question_on_an_item_reaches_that_items_lane_naming_it() -> None:
@@ -3217,10 +3255,14 @@ async def test_undo_window_projects_undo_until_hides_after_deadline_and_refuses_
     view = web.project(daemon.state, now[0])
     assert view["decisions"]["dec-3"]["undo_until"] == 1_700_000_600.0
     assert view["decisions"][lane_dec]["undo_until"] == 1_700_000_600.0
-    assert web.item_row(daemon.state, "page-dec-3", now[0])["rows"]["b0"]["decisions"][0]["undo_until"] == 1_700_000_600.0
+    assert (
+        web.item_row(daemon.state, "page-dec-3", now[0])["rows"]["b0"]["decisions"][0]["undo_until"] == 1_700_000_600.0
+    )
     assert {p["id"]: p for p in view["listed"]}["page-dec-3"]["undo_until"] == 1_700_000_600.0
 
-    status, _ = await channel.act({"action": "undo:dec-3"}, allowed=True)
+    status, _ = await channel.act(
+        {"action": "undo:dec-3", "answer_seq": daemon.state["dec-3"].answer_seq}, allowed=True
+    )
     assert status == 200 and daemon.state["dec-3"].open
     assert web.project(daemon.state, now[0])["decisions"]["dec-3"]["undo_until"] is None
 
@@ -3325,6 +3367,80 @@ async def test_late_undo_before_timer_callback_fires_deadline_first_and_keeps_an
         daemon.timer.cancel()
     for task in daemon.running:
         task.cancel()
+
+
+@pytest.mark.anyio
+async def test_a_delayed_undo_from_a_second_tab_never_erases_a_newer_answer(tmp_path: Path) -> None:
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    daemon.submit("post.published", "post-3", {"ref": "C1/3.0", "drawn": "d3"})
+    channel = web.Web(daemon)
+
+    assert (await channel.act({"action": "answer:dec-3", "value": "Yes"}, allowed=True))[0] == 200
+    seen = web.project(daemon.state, daemon.now())["decisions"]["dec-3"]["answer_seq"]
+    assert seen == max(e.seq for e in daemon.log.events(after=0) if e.kind == "decision.answered")
+    assert (await channel.act({"action": "undo:dec-3", "answer_seq": seen}, allowed=True))[0] == 200
+    assert (await channel.act({"action": "answer:dec-3", "value": "Yes"}, allowed=True))[0] == 200
+    newer, before = daemon.state["dec-3"].answer_seq, daemon.state.seq
+    assert newer > seen
+
+    stale = [
+        {"action": "undo:dec-3", "answer_seq": seen},
+        {"action": "key:dec-3", "value": "u", "answer_seq": seen},
+        {"action": "undo:dec-3"},
+        {"action": "undo:dec-3", "answer_seq": newer},
+        {"action": "undo:dec-3", "answer_seq": newer},
+    ]
+    got = [
+        (status, json.loads(raw.partition(b"\r\n\r\n")[2]))
+        for status, raw in [await channel.act(body, allowed=True) for body in stale]
+    ]
+    won = {"error": web.UNDONE, "answer": "Yes", "answer_seq": newer}
+    none = {"error": web.UNDONE, "answer": None, "answer_seq": None}
+    assert got == [(409, won), (409, won), (409, won), (200, {"seq": daemon.state.seq}), (409, none)]
+    assert [e.kind for e in daemon.log.events(after=before) if e.kind.startswith("decision.")] == ["decision.undone"]
+    assert daemon.state["dec-3"].open
+
+    if daemon.timer:
+        daemon.timer.cancel()
+    for task in daemon.running:
+        task.cancel()
+
+
+@pytest.mark.anyio
+async def test_an_undoable_answer_saved_without_answer_seq_binds_to_its_answering_event_on_restart(
+    tmp_path: Path,
+) -> None:
+    path, now = tmp_path / "log.db", [1_700_000_000.0]
+    daemon = Daemon(Log(path), {}, now=lambda: now[0])
+    daemon.submit("owner.said", "C1/1.0", {"text": "ship it", "channel": "C1"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": "lane-a", "channel": "C1"})
+    daemon.submit("decide", "ask-1", {"doc": QUESTION})
+    answering = daemon.submit("decision.answered", "dec-3", {"answer": "Yes", "source": "web"}).seq
+    now[0] += 1.0
+    daemon.submit("decision.answered", "dec-3", {"answer": "No", "source": "web"})
+    row = json.loads(daemon.log.db.execute("select data from subjects where id = 'dec-3'").fetchone()[0])
+    del row["answer_seq"]
+    daemon.log.db.execute("update subjects set data = ? where id = 'dec-3'", (json.dumps(row),))
+    for task in daemon.running:
+        task.cancel()
+    if daemon.timer:
+        daemon.timer.cancel()
+    daemon.log.db.close()
+
+    restarted = Daemon(Log(path), {}, now=lambda: now[0])
+    assert restarted.state["dec-3"].answer_seq is None
+    restarted.started()
+    seen = web.project(restarted.state, now[0])["decisions"]["dec-3"]["answer_seq"]
+    status, _ = await web.Web(restarted).act({"action": "key:dec-3", "value": "u", "answer_seq": seen}, allowed=True)
+    assert (seen, status, restarted.state["dec-3"].answer) == (answering, 200, None)
+    for task in restarted.running:
+        task.cancel()
+    if restarted.timer:
+        restarted.timer.cancel()
+    restarted.log.db.close()
 
 
 @pytest.mark.anyio
@@ -3750,8 +3866,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
         "const HISTORY_LABELS" + site.split("const HISTORY_LABELS", 1)[1].split("\n\nfunction momentDisplay", 1)[0]
     )
     pr_cards = (
-        "const PR_VIDEO_LINE"
-        + site.split("const PR_VIDEO_LINE", 1)[1].split("\nfunction renderHostedCard", 1)[0]
+        "const PR_VIDEO_LINE" + site.split("const PR_VIDEO_LINE", 1)[1].split("\nfunction renderHostedCard", 1)[0]
     )
     script = "\n".join(
         [
@@ -4373,8 +4488,7 @@ def test_site_attempts_history_folding_pr_titles_ranges_and_original_ask() -> No
     ) in got["prItemHeading"]
     assert got["prItemDocTitle"] == "Weekly macOS legs on demand + monthly"
     assert (
-        '<cc-page headless class="doc-page pr-card-page" data-doc="pr-item-yasyf/daemonkit#76"'
-        in got["prItemScreen"]
+        '<cc-page headless class="doc-page pr-card-page" data-doc="pr-item-yasyf/daemonkit#76"' in got["prItemScreen"]
     )
     assert got["prItemDoc"]["blocks"][0]["kind"] == "change"
     assert got["prItemDoc"]["blocks"][0]["url"] == "https://github.com/yasyf/daemonkit/pull/76"
@@ -4839,7 +4953,7 @@ def test_site_post_titles_and_progress_word_clip() -> None:
             "      ],",
             "    },",
             "    'ask-same': {",
-            '      id: \'ask-same\', title: "A heartbeat tracks the run; it doesn\'t renew a host lease",',
+            "      id: 'ask-same', title: \"A heartbeat tracks the run; it doesn't renew a host lease\",",
             "      status: 'done', open: true, tasks: [], changes: [], decisions: [], on: [],",
             "      posts: [",
             "        { id: 'post-same', at: 1030, doc: {",
@@ -4948,14 +5062,12 @@ def test_site_post_titles_and_progress_word_clip() -> None:
         {"kind": "text", "text": "\nOutro"},
     ]
     assert '<p class="post-title">Started tracing heartbeat and host lease code</p>' in got["askHtml"]
-    assert (
-        got["askHtml"].index('<p class="post-title">Started tracing heartbeat and host lease code</p>')
-        < got["askHtml"].index('data-doc="post-post-old"')
-    )
+    assert got["askHtml"].index('<p class="post-title">Started tracing heartbeat and host lease code</p>') < got[
+        "askHtml"
+    ].index('data-doc="post-post-old"')
     assert '<p class="post-title">Restart claims a fresh host instead</p>' in got["askHtml"]
-    assert (
-        got["askHtml"].index('<p class="post-title">Restart claims a fresh host instead</p>')
-        < got["askHtml"].index('data-doc="thread-post-thread"')
+    assert got["askHtml"].index('<p class="post-title">Restart claims a fresh host instead</p>') < got["askHtml"].index(
+        'data-doc="thread-post-thread"'
     )
     assert "post-title" not in got["sameHtml"] and headline not in got["sameHtml"]
     assert 'data-doc="post-post-same"' in got["sameHtml"]
@@ -5570,7 +5682,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             "const renderDocs = () => {}, renderMap = () => {}, renderContext = () => {};",
             "const icon = () => '', isQueuePage = () => false;",
             "const shouldShowMap = () => false, hideCitation = () => {}, reviewOpenItem = () => {};",
-            "const thread = (id) => `<thread data-id=\"${id}\"></thread>`, subject = () => null;",
+            'const thread = (id) => `<thread data-id="${id}"></thread>`, subject = () => null;',
             "const filteredQueue = () => [], currentActionItem = () => null, queueHTML = () => '', filters = () => '';",
             "const nowHTML = () => '', scopeAsks = () => [], scopeHTML = () => '', agentsHTML = () => '';",
             "const historyHTML = () => '', historyRangeLabel = () => '', historyHref = () => '';",
@@ -5636,7 +5748,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             f"  const decListed = view.listed.find((p) => p.id === {json.dumps(f'page-{dec_new}')})?.title;",
             "  const sidebar = sidebarPagesHTML(), switcher = driveSwitcherHTML();",
             "  const hrefFor = (id, html = sidebar) => {",
-            "    const m = html.match(new RegExp(`href=\"(#/page/${id}[^\"]*)\"`));",
+            '    const m = html.match(new RegExp(`href="(#/page/${id}[^"]*)"`));',
             "    if (!m) throw new Error(`missing sidebar link for ${id}`);",
             "    return m[1].replaceAll('&amp;', '&');",
             "  };",
@@ -5650,7 +5762,7 @@ async def test_sidebar_page_clicks_fetch_detail_in_selected_drive_without_reconn
             "  const laneRefetched = await open(hrefFor('page-lane-new'));",
             "  watchBlank = false;",
             "  const streamsBeforeSwitch = [...streamUrls];",
-            "  const outSwitch = switcher.match(/href=\"(#\\/now\\?drive=)\"/)[1];",
+            '  const outSwitch = switcher.match(/href="(#\\/now\\?drive=)"/)[1];',
             "  location.hash = outSwitch; onHash();",
             "  view = applyView(null, outside);",
             "  const outSidebar = sidebarPagesHTML();",
@@ -5726,7 +5838,9 @@ def test_tasks_slice_omits_duplicate_keys_and_closed_run_defers_brief_to_item_ro
 
 
 @pytest.mark.anyio
-async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_pages_and_item_views(tmp_path: Path) -> None:
+async def test_outside_lazy_details_preserve_embedded_run_answers_live_lane_pages_and_item_views(
+    tmp_path: Path,
+) -> None:
     now = 1_700_000_100.0
     daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
     daemon.submit("lane.configured", "lane-out", {"context": "o/docs:context/out-proj", "channel": "C1"})
@@ -6245,7 +6359,9 @@ async def test_uncertain_answer_receipt_reconciles_from_stream_without_resubmitt
     assert "Sending…" in got["frames"][0]["receipt"] and "Sending…" in got["frames"][0]["footer"]
     assert got["commitUncertain"]["ok"] is False and got["commitUncertain"]["dupOk"] is False
     for text in (got["commitUncertain"]["receipt"], got["commitUncertain"]["footer"]):
-        assert "Not recorded" not in text and "action-error" not in text and "✓ Sent" not in text and "Saved" not in text
+        assert (
+            "Not recorded" not in text and "action-error" not in text and "✓ Sent" not in text and "Saved" not in text
+        )
     assert "Undo" not in got["commitUncertain"]["footer"] and ">Yes<" not in got["commitUncertain"]["footer"]
     assert got["commitUncertain"]["choices"].count(" disabled") == 2
     assert "chosen" not in got["commitUncertain"]["choices"]
@@ -6621,8 +6737,7 @@ def test_pr_card_renders_video_diagrams_sections_stack_and_actions_via_cc_ui() -
     lookups = "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0]
     humanizers = "const SHELLS" + site.split("const SHELLS", 1)[1].split("\nfunction humanizeMoments", 1)[0]
     pr_cards = (
-        "const PR_VIDEO_LINE"
-        + site.split("const PR_VIDEO_LINE", 1)[1].split("\nfunction renderHostedCard", 1)[0]
+        "const PR_VIDEO_LINE" + site.split("const PR_VIDEO_LINE", 1)[1].split("\nfunction renderHostedCard", 1)[0]
     )
 
     script = "\n".join(
@@ -7555,6 +7670,9 @@ async def test_retained_answered_slot_keeps_confirmed_state_when_omitted_from_pr
             "  esMsg({ data: JSON.stringify({ view: view0, history: [], more: null }) });",
             "  const answered = await act(`answer:${dec1}`, 'Yes',",
             "    { receiptId: dec1, label: 'Yes', answer: true });",
+            "  const live1 = await (await rawFetch(`http://127.0.0.1:${port}/api/item/${encodeURIComponent(dec1)}`,",
+            "    { headers: { 'X-Ccu-Token': ccuToken } })).json();",
+            "  delta1.decisions[dec1].answer_seq = live1.answer_seq;",
             "  esMsg({ data: JSON.stringify({ view: delta1 }) });",
             "  const confirmed = { receiptLeft: receipts.has(dec1) };",
             "  esMsg({ data: JSON.stringify({ view: view2, history: [], more: null }) });",
@@ -7965,6 +8083,9 @@ async def test_cached_undo_expires_on_schedule_without_user_interaction(tmp_path
             "  connectStream(drive);",
             "  esMsg({ data: JSON.stringify({ view: view0, history: [], more: null }) });",
             "  await act(`answer:${dec1}`, 'Yes', { receiptId: dec1, label: 'Yes', answer: true });",
+            "  const live1 = await (await rawFetch(`http://127.0.0.1:${port}/api/item/${encodeURIComponent(dec1)}`,",
+            "    { headers: { 'X-Ccu-Token': ccuToken } })).json();",
+            "  delta1.decisions[dec1].answer_seq = live1.answer_seq;",
             "  esMsg({ data: JSON.stringify({ view: delta1 }) });",
             "  esMsg({ data: JSON.stringify({ view: view2, history: [], more: null }) });",
             "  const before = {",
@@ -8190,7 +8311,7 @@ async def test_expired_unfocused_answered_slot_releases_slot_and_cache(tmp_path:
             "    focusId,",
             "    has1: answeredSlots.has(dec1), cached1: fetchedItems.has(dec1),",
             "    has2: answeredSlots.has(dec2), cached2: fetchedItems.has(dec2),",
-            "    dec2HasUndo: rendered.includes(`data-undo=\"${dec2}\"`),",
+            '    dec2HasUndo: rendered.includes(`data-undo="${dec2}"`),',
             "    nextAt: timers.size === 1 ? [...timers.values()][0].at : null,",
             "  };",
             "  const fired2 = fireNext();",
@@ -8199,7 +8320,7 @@ async def test_expired_unfocused_answered_slot_releases_slot_and_cache(tmp_path:
             "    slots: queueSlots().map((q) => q.id),",
             "    focusId,",
             "    has2: answeredSlots.has(dec2), cached2: fetchedItems.has(dec2),",
-            "    dec2HasUndo: rendered.includes(`data-undo=\"${dec2}\"`),",
+            '    dec2HasUndo: rendered.includes(`data-undo="${dec2}"`),',
             "    footer: patched['#receipt'] ?? '',",
             "    timersLeft: timers.size,",
             "  };",
@@ -8592,7 +8713,8 @@ async def test_optimistic_undo_with_dropped_response_reconciles_against_confirme
             "  connectStream(drive1);",
             "  esMsg({ data: JSON.stringify({ view: view1, history: [], more: null }) });",
             "  const answered1 = await act(`answer:${dec1}`, 'Yes', { receiptId: dec1, label: 'Yes', answer: true });",
-            "  const pendingUndo = act(`undo:${dec1}`, '', { receiptId: dec1, label: 'Undo', undo: true });",
+            "  const pendingUndo = act(`undo:${dec1}`, '',",
+            "    { receiptId: dec1, label: 'Undo', undo: true, answerSeq: undoSeq(dec1) });",
             "  await dropReached;",
             "  connectStream(drive2);",
             "  esMsg({ data: JSON.stringify({ view: view2, history: [], more: null }) });",
@@ -8617,7 +8739,8 @@ async def test_optimistic_undo_with_dropped_response_reconciles_against_confirme
             "  const answered2 = await act(`answer:${dec1}`, 'No', { receiptId: dec1, label: 'No', answer: true });",
             "  undoMode = 'drop-before-server';",
             "  gateItem = new Promise((r) => { releaseItem = r; });",
-            "  const undo2Ok = await act(`undo:${dec1}`, '', { receiptId: dec1, label: 'Undo', undo: true });",
+            "  const undo2Ok = await act(`undo:${dec1}`, '',",
+            "    { receiptId: dec1, label: 'Undo', undo: true, answerSeq: undoSeq(dec1) });",
             "  esMsg({ data: JSON.stringify({ view: {} }) });",
             "  const duringFailedUndo = {",
             "    answered2,",
@@ -8640,7 +8763,8 @@ async def test_optimistic_undo_with_dropped_response_reconciles_against_confirme
             "  const res = await rawFetch(`http://127.0.0.1:${port}/act`, {",
             "    method: 'POST',",
             "    headers: { 'X-Ccu-Token': ccuToken, Origin: `http://127.0.0.1:${port}` },",
-            "    body: JSON.stringify({ action: `undo:${dec1}`, value: '' }),",
+            "    body: JSON.stringify({ action: `undo:${dec1}`, value: '',",
+            "      answer_seq: fetchedOf(dec1, 'decision')?.answer_seq }),",
             "  });",
             "  if (res.status !== 200) throw new Error(`expected 200, got ${res.status}`);",
             "  esMsg({ data: JSON.stringify({ view: {} }) });",
@@ -8680,8 +8804,7 @@ async def test_optimistic_undo_with_dropped_response_reconciles_against_confirme
 
     def btns(html_text: str) -> list[tuple[str, bool, bool]]:
         return [
-            (val, "chosen" in cls.split(), " disabled" in attrs)
-            for cls, val, attrs in re.findall(pattern, html_text)
+            (val, "chosen" in cls.split(), " disabled" in attrs) for cls, val, attrs in re.findall(pattern, html_text)
         ]
 
     switched = got["afterSwitchUndo"]
@@ -8899,9 +9022,7 @@ async def test_selected_drive_scopes_history_spend_now_counts_and_links(
 def test_directly_linked_finished_drive_shows_manual_title() -> None:
     story = Story()
 
-    def make_drive(
-        src: str, words: str, lane: str, manual: str, *, close: bool = False, aid: str | None = None
-    ) -> str:
+    def make_drive(src: str, words: str, lane: str, manual: str, *, close: bool = False, aid: str | None = None) -> str:
         if aid:
             story("lane.configured", lane, channel=None)
             story.state = story.state.put(Ask(id=aid, wait=OWNER, words=words, source=aid, lane=lane))
@@ -12306,6 +12427,244 @@ async def test_drive_shell_blocks_undo_and_handoff_while_held_answer_post_is_in_
 
 
 @pytest.mark.anyio
+async def test_drive_shell_undo_binds_answer_seq_and_reconciles_409_winner_or_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]}],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served, orig_act, orig_stream = web.served, channel.act, channel.stream
+    streams: list[asyncio.StreamWriter] = []
+    answer_history: list[int] = []
+    undo_posts: list[Any] = []
+    hold_undo, undo_started, release_undo = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    tab_url = f"/?shell=drive#/queue/{dec1}?drive={d1}"
+    probe_html = (
+        b'<!doctype html><html><body style="margin:0;display:flex">'
+        b'<iframe id="tab-a" style="width:640px;height:720px;border:0"></iframe>'
+        b'<iframe id="tab-b" style="width:640px;height:720px;border:0"></iframe>'
+        b"</body></html>"
+    )
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        if path == "/test/streams":
+            return 200, picture.response(200, str(len(streams)).encode(), "text/plain")
+        if path == "/test/hold-undo":
+            undo_started.clear()
+            release_undo.clear()
+            hold_undo.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/undo-started":
+            return 200, picture.response(200, b"1" if undo_started.is_set() else b"0", "text/plain")
+        if path == "/test/release-undo":
+            hold_undo.clear()
+            release_undo.set()
+            return 200, picture.response(200, b"ok", "text/plain")
+        if path == "/test/seqs":
+            return 200, picture.response(200, json.dumps(answer_history).encode(), "application/json")
+        if path == "/test/undos":
+            return 200, picture.response(200, json.dumps(undo_posts).encode(), "application/json")
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        action = body["action"]
+        if action == f"undo:{dec1}":
+            undo_posts.append(body.get("answer_seq"))
+            if hold_undo.is_set() and not release_undo.is_set():
+                hold_undo.clear()
+                undo_started.set()
+                await release_undo.wait()
+        status, reply = await orig_act(body, allowed)
+        if status == 200 and action == f"answer:{dec1}":
+            answer_history.append(daemon.state[dec1].answer_seq)
+        channel.flush()
+        return status, reply
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dec1 = {json.dumps(dec1)}, tabUrl = {json.dumps(tab_url)};
+      localStorage.clear();
+      const frameA = document.getElementById('tab-a');
+      const frameB = document.getElementById('tab-b');
+      frameA.src = tabUrl;
+      frameB.src = tabUrl;
+      const docA = () => frameA.contentDocument;
+      const docB = () => frameB.contentDocument;
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const seqs = async () => (await fetch('/test/seqs')).json();
+      const undos = async () => (await fetch('/test/undos')).json();
+      const waitFor = (pred, label, ms = 10000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = async () => {{
+          let ok = false;
+          try {{ ok = Boolean(await pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+      const snap = (d) => ({{
+        receipt: d().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+        hasPick: Boolean(d().querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)),
+        recorded: [...d().querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+        undoLabel: d().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.textContent?.trim() ?? null,
+        undoSeq: d().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq ?? null,
+      }});
+
+      await waitFor(async () => (
+        Boolean(docA()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+        && Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
+        && (await (await fetch('/test/streams')).text()) === '2'
+      ), 'init');
+
+      docA().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
+      await waitFor(async () => {{
+        const [s1] = await seqs();
+        return s1
+          && docA()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s1)
+          && docB()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s1);
+      }}, 'a-picked-1');
+
+      await fetch('/test/hold-undo');
+      docA().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(async () => (await (await fetch('/test/undo-started')).text()) === '1', 'a-undo-1-held');
+
+      docB().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'b-undid-1');
+      docB().querySelector(`[data-inspect-opt="${{dec1}}"][data-opt-label="Allow overlap"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]:not([disabled])`)), 'b-focus-2');
+      docB().querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]`).click();
+      await waitFor(async () => {{
+        const [, s2] = await seqs();
+        return s2
+          && docB()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s2)
+          && [...docA().querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].some((e) => e.textContent.trim() === 'Allow overlap');
+      }}, 'b-picked-2-streamed-to-a');
+      const undosDuringRefresh = await undos();
+
+      await fetch('/test/release-undo');
+      await waitFor(async () => {{
+        const [, s2] = await seqs();
+        return docA()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s2)
+          && (docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Undo was not applied');
+      }}, 'a-settled-winner');
+      await raf2();
+      const afterWinner = snap(docA);
+
+      await fetch('/test/hold-undo');
+      docA().body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      await waitFor(async () => (await (await fetch('/test/undo-started')).text()) === '1', 'a-hotkey-undo-held');
+
+      docB().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]:not([disabled])`)), 'b-undid-2');
+      docB().querySelector(`[data-answer="${{dec1}}"][data-value="Allow overlap"]`).click();
+      await waitFor(async () => {{
+        const [, , s3] = await seqs();
+        return s3 && docB()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s3);
+      }}, 'b-repicked-same-label');
+
+      await fetch('/test/release-undo');
+      await waitFor(async () => {{
+        const [, , s3] = await seqs();
+        return docA()?.querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq === String(s3)
+          && (docA()?.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Undo was not applied');
+      }}, 'a-settled-same-label');
+      await raf2();
+      const afterSameLabel = snap(docA);
+
+      await fetch('/test/hold-undo');
+      docA().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(async () => (await (await fetch('/test/undo-started')).text()) === '1', 'a-undo-3-held');
+
+      docB().querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(docB()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'b-left-open');
+
+      await fetch('/test/release-undo');
+      await waitFor(() => (
+        Boolean(docA()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`))
+        && !docA()?.querySelector(`[data-undo="${{dec1}}"]`)
+      ), 'a-settled-open');
+      await raf2();
+      const afterOpen = snap(docA);
+
+      document.documentElement.dataset.probe = JSON.stringify({{
+        undosDuringRefresh, afterWinner, afterSameLabel, afterOpen,
+      }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "undo-seq-tabs", size=(1280, 720), wait=wait_js)
+    finally:
+        release_undo.set()
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    seq1, seq2, seq3 = answer_history
+    assert seq1 < seq2 < seq3
+    assert got["undosDuringRefresh"] == [seq1, seq1]
+    assert undo_posts == [seq1, seq1, seq2, seq2, seq3, seq3]
+    assert got["afterWinner"]["hasPick"] is False
+    assert got["afterWinner"]["recorded"] == ["Allow overlap"]
+    assert got["afterWinner"]["undoLabel"] == "Undo “Allow overlap”"
+    assert got["afterWinner"]["undoSeq"] == str(seq2)
+    assert "Allow overlap" in got["afterWinner"]["receipt"] and "Undo was not applied" in got["afterWinner"]["receipt"]
+    assert "Undone" not in got["afterWinner"]["receipt"] and "your tap" not in got["afterWinner"]["receipt"]
+    assert got["afterSameLabel"]["hasPick"] is False
+    assert got["afterSameLabel"]["recorded"] == ["Allow overlap"]
+    assert got["afterSameLabel"]["undoLabel"] == "Undo “Allow overlap”"
+    assert got["afterSameLabel"]["undoSeq"] == str(seq3)
+    assert "Allow overlap" in got["afterSameLabel"]["receipt"] and "Undo was not applied" in got["afterSameLabel"]["receipt"]
+    assert "Undone" not in got["afterSameLabel"]["receipt"]
+    assert got["afterOpen"]["hasPick"] is True and got["afterOpen"]["recorded"] == []
+    assert got["afterOpen"]["undoLabel"] is None and got["afterOpen"]["undoSeq"] is None
+    assert "Undone" not in got["afterOpen"]["receipt"]
+    assert daemon.state[dec1].open is True and daemon.state[dec1].answer is None
+
+
+@pytest.mark.anyio
 async def test_drive_shell_refreshes_displayed_evidence_after_edit_and_bound_row_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -13202,3 +13561,353 @@ def test_cold_drives_list_reports_waiting_counts_for_every_drive_row() -> None:
         raise MissingDriveWaiting(f"cold drive rows omit waiting: {[r['id'] for r in cold['drives']]}")
     for row in cold["drives"]:
         assert "waiting" in row and type(row["waiting"]) is int and row["waiting"] == oracle[row["id"]]
+
+
+def test_classic_undo_sends_captured_answer_seq_and_reconciles_409_winner_or_open() -> None:
+    site = (web.SITE / "app.js").read_text()
+
+    def fn(name: str, async_: bool = False) -> str:
+        prefix = f"{'async ' if async_ else ''}function {name}("
+        return f"{prefix}{site.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    click_head = site.split("document.addEventListener('click', ", 1)[1]
+    click_fn = click_head.split("\n});\n\ndocument.addEventListener('change'", 1)[0] + "\n}"
+    key_fn = site.rsplit("document.addEventListener('keydown', ", 1)[1].split("\n});\n", 1)[0] + "\n}"
+    script = "\n".join(
+        [
+            "const now = 1_700_000_100, future = now + 600;",
+            "Date.now = () => now * 1000;",
+            "let view = { drive: 'ask-1', queue: [], pages: {}, asks: {}, tasks: {}, runs: [], changes: {",
+            "  'o/r#1': { id: 'o/r#1', title: 'Fix bug', head: 'h1', status: 'open',",
+            "    approval: 'dec-2', options: ['Hold', 'Merge'] },",
+            "}, decisions: {",
+            "  'dec-1': { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10, answered_at: now - 5,",
+            "    undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] },",
+            "  'dec-2': { id: 'dec-2', open: false, answer: 'Merge', answer_seq: 20, answered_at: now - 5,",
+            "    undo_until: future, picked: ['Merge'], options: ['Hold', 'Merge'], change: 'o/r#1' },",
+            "} };",
+            "let route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "let lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 }, focusId = 'dec-1';",
+            "let focusIndex = 0, goKey = 0, undoneCalls = 0;",
+            "const receipts = new Map(), drafts = new Map(), docs = new Map(), patched = {}, posts = [];",
+            "const citeState = { id: null }, Element = Object, CSS = { escape: (s) => String(s) };",
+            "const document = { activeElement: null, querySelectorAll: () => [] };",
+            "const patch = (s, h) => { patched[s] = h; };",
+            "const $ = (s) => (s === 'meta[name=ccu-token]' ? { content: 'tok' } : null);",
+            "const inline = (t) => esc(t), token = (s) => String(s), queueSlots = () => [];",
+            "const humanizeRow = () => {}, humanizePageRows = () => {}, pageDecisionId = () => null;",
+            "const isPrimaryDecision = () => false, link = (_h, t) => t, runChip = () => '';",
+            "const thread = () => '', relatedItems = () => '';",
+            "const subject = (id) => (id === 'o/r#1' ? { kind: 'Pull request', title: 'Fix bug',",
+            "  data: view.changes['o/r#1'] } : null);",
+            "const openComposer = () => {}, isQueuePage = () => true, step = () => {};",
+            "const prStatus = () => ({ status: 'waiting', tone: 'neutral' });",
+            "const parsePrBody = () => ({ media: [], diagrams: [], sections: {}, risk: '' });",
+            "const formatPrTitle = (t) => t, prChecks = () => null, prReview = () => null;",
+            "const prStack = () => null, prKey = (c) => c.id;",
+            "const undone = () => { undoneCalls += 1; };",
+            "const focusedItem = { id: 'dec-1', kind: 'decision', options: ['Yes', 'No'] };",
+            "const prQueueItem = { id: 'dec-2', kind: 'change', change: 'o/r#1', title: 'Fix bug',",
+            "  why: 'waiting on you', rank: 2, runs: [], options: ['Hold', 'Merge'] };",
+            "const currentActionItem = () => focusedItem;",
+            "const render = () => { renderReceipt(); };",
+            "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0],
+            "const fetchedItems" + site.split("const fetchedItems", 1)[1].split("\nconst citeState", 1)[0],
+            *(
+                fn(n)
+                for n in (
+                    "formatWhen",
+                    "answeredText",
+                    "actionReceipt",
+                    "choices",
+                    "renderReceipt",
+                    "prCardBlock",
+                    "prCardPage",
+                    "renderHostedCard",
+                    "focusCard",
+                    "itemHTML",
+                )
+            ),
+            fn("fetchItem", async_=True),
+            "const pendingFetches = [], rawFetchItem = fetchItem;",
+            "fetchItem = (...args) => { const p = rawFetchItem(...args); pendingFetches.push(p); return p; };",
+            fn("act", async_=True),
+            f"const onClick = {click_fn};",
+            f"const onKey = {key_fn};",
+            "const queue = [], itemQueue = [], serverDecisions = {};",
+            "const resp = (status, data) => ({ status, ok: status >= 200 && status < 300, json: async () => data });",
+            "globalThis.fetch = async (url, opts = {}) => {",
+            "  const u = String(url);",
+            "  if (u.startsWith('/api/item/')) {",
+            "    const id = decodeURIComponent(u.slice('/api/item/'.length));",
+            "    const next = itemQueue.length ? itemQueue.shift() : null;",
+            "    if (next) return typeof next === 'function' ? await next(id) : next;",
+            "    const row = serverDecisions[id];",
+            "    return row ? resp(200, { kind: 'decision', ...row }) : resp(404, { error: 'missing' });",
+            "  }",
+            "  const body = JSON.parse(opts.body);",
+            "  posts.push(body);",
+            "  const next = queue.shift();",
+            "  return typeof next === 'function' ? await next(body) : next;",
+            "};",
+            "const tick = () => new Promise((r) => setTimeout(r, 0));",
+            "const drainFetches = () => Promise.all(pendingFetches.splice(0));",
+            "const snapPrHosts = () => {",
+            "  const queueHtml = focusCard(prQueueItem);",
+            "  const queueDoc = docs.get('pr-focus-dec-2').blocks[0];",
+            "  route = { page: 'item', id: 'o/r#1', params: new URLSearchParams() };",
+            "  const itemHtml = itemHTML();",
+            "  const itemDoc = docs.get('pr-item-o/r#1').blocks[0];",
+            "  route = { page: 'queue', id: '', params: new URLSearchParams() };",
+            "  const hostedHtml = renderHostedCard({ kind: 'pr', id: 'o/r#1', card: 'dec-2',",
+            "    title: 'Fix bug', head: 'h1', status: 'open', options: ['Hold', 'Merge'] });",
+            "  const hostedDoc = docs.get('pr-host-o/r#1').blocks[0];",
+            "  return { queue: { html: queueHtml, doc: queueDoc }, item: { html: itemHtml, doc: itemDoc },",
+            "    hosted: { html: hostedHtml, doc: hostedDoc } };",
+            "};",
+            "(async () => {",
+            "  const initialChoices = choices(focusedItem);",
+            "  let releaseHeld;",
+            "  const heldReady = new Promise((r) => {",
+            "    queue.push((b) => new Promise((res) => {",
+            "      releaseHeld = () => res(resp(409, { error: 'Answer changed', answer: 'No', answer_seq: 12 }));",
+            "      r(b);",
+            "    }));",
+            "  });",
+            "  const btn = { dataset: { undo: 'dec-1', answerSeq: '10' } };",
+            "  onClick({ target: { closest: (sel) => (sel === '[data-undo]' ? btn : null) } });",
+            "  const heldBody = await heldReady;",
+            "  view.decisions['dec-1'] = { ...view.decisions['dec-1'], answer: 'No', answer_seq: 12,",
+            "    answered_at: now - 2, undo_until: future + 5, picked: ['No'] };",
+            "  serverDecisions['dec-1'] = view.decisions['dec-1'];",
+            "  releaseHeld();",
+            "  await tick();",
+            "  await drainFetches();",
+            "  const afterWinner409 = {",
+            "    choices: choices(focusedItem), footer: patched['#receipt'], undoneCalls, dec: view.decisions['dec-1'],",
+            "  };",
+            "  receipts.clear();",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10,",
+            "    answered_at: now - 5, undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] };",
+            "  let releaseStale409, releaseStaleItem;",
+            "  const stale409Ready = new Promise((r) => {",
+            "    queue.push(() => new Promise((res) => {",
+            "      releaseStale409 = () => res(resp(409, { error: 'Answer changed', answer: 'No', answer_seq: 12 }));",
+            "      r();",
+            "    }));",
+            "  });",
+            "  const staleItemReady = new Promise((r) => {",
+            "    itemQueue.push(() => new Promise((res) => {",
+            "      releaseStaleItem = () => res(resp(200, { kind: 'decision', id: 'dec-1', open: false,",
+            "        answer: 'Yes', answer_seq: 16, answered_at: now - 1, undo_until: future + 30,",
+            "        picked: ['Yes'], options: ['Yes', 'No'] }));",
+            "      r();",
+            "    }));",
+            "  });",
+            "  const pendingStale409 = act('undo:dec-1', '',",
+            "    { receiptId: 'dec-1', label: 'Undo', undo: true, answerSeq: 10 });",
+            "  await stale409Ready;",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 16,",
+            "    answered_at: now - 1, undo_until: future + 30, picked: ['Yes'], options: ['Yes', 'No'] };",
+            "  releaseStale409();",
+            "  await pendingStale409;",
+            "  await staleItemReady;",
+            "  const stale409Immediate = { dec: view.decisions['dec-1'], choices: choices(focusedItem) };",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: true, answer: null, answer_seq: null,",
+            "    answered_at: null, undo_until: null, picked: [], options: ['Yes', 'No'] };",
+            "  releaseStaleItem();",
+            "  await drainFetches();",
+            "  const staleItemVsStream = { dec: view.decisions['dec-1'], choices: choices(focusedItem) };",
+            "  receipts.clear();",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10,",
+            "    answered_at: now - 5, undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] };",
+            "  serverDecisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 14,",
+            "    answered_at: now - 1, undo_until: future + 10, picked: ['Yes'], options: ['Yes', 'No'] };",
+            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 };",
+            "  queue.push(resp(409, { error: 'Answer changed', answer: 'Yes', answer_seq: 14 }));",
+            "  const sameLabelOk = await act('undo:dec-1', '',",
+            "    { receiptId: 'dec-1', label: 'Undo', undo: true, answerSeq: 10 });",
+            "  await drainFetches();",
+            "  const afterSameLabel409 = {",
+            "    ok: sameLabelOk, choices: choices(focusedItem), dec: view.decisions['dec-1'],",
+            "  };",
+            "  receipts.clear();",
+            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 };",
+            "  renderReceipt();",
+            "  const supersededFooter = { footer: patched['#receipt'], lastAnswer };",
+            "  serverDecisions['dec-1'] = { id: 'dec-1', open: true, answer: null, answer_seq: null,",
+            "    answered_at: null, undo_until: null, picked: [], options: ['Yes', 'No'] };",
+            "  queue.push(resp(409, { error: 'Already open', answer: null, answer_seq: null }));",
+            "  onKey({ key: 'u', target: { closest: () => null }, preventDefault() {} });",
+            "  await tick();",
+            "  await drainFetches();",
+            "  const afterOpen409 = { choices: choices(focusedItem), undoneCalls, dec: view.decisions['dec-1'] };",
+            "  receipts.clear();",
+            "  queue.push(resp(200, { seq: 18 }), resp(200, { seq: 19 }));",
+            "  await act('answer:dec-1', 'Yes', { receiptId: 'dec-1', label: 'Yes', answer: true });",
+            "  const afterOptimisticAnswer = actionReceipt('dec-1');",
+            "  onKey({ key: 'u', target: { closest: () => null }, preventDefault() {} });",
+            "  await tick();",
+            "  const afterOptimisticUndo = { undoneCalls };",
+            "  receipts.clear();",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10,",
+            "    answered_at: now - 5, undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] };",
+            "  queue.push(resp(200, { seq: 21 }));",
+            "  await act('undo:dec-1', '', { receiptId: 'dec-1', label: 'Undo', undo: true, answerSeq: 10 });",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 22,",
+            "    answered_at: now, undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] };",
+            "  const reconciledSuperseded = reconcileReceipt('dec-1', view.decisions['dec-1']);",
+            "  const afterSupersededReconcile = {",
+            "    reconciledSuperseded, receiptLeft: receipts.has('dec-1'), choices: choices(focusedItem),",
+            "  };",
+            "  receipts.clear();",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10,",
+            "    answered_at: now - 5, undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] };",
+            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 };",
+            "  let rejectDrop;",
+            "  const dropReady = new Promise((r) => {",
+            "    queue.push(() => new Promise((_res, rej) => {",
+            "      rejectDrop = () => rej(new TypeError('Failed to fetch')); r();",
+            "    }));",
+            "  });",
+            "  const pendingDrop = act('undo:dec-1', '',",
+            "    { receiptId: 'dec-1', label: 'Undo', undo: true, answerSeq: 10 });",
+            "  await dropReady;",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'No', answer_seq: 12,",
+            "    answered_at: now - 1, undo_until: future + 5, picked: ['No'], options: ['Yes', 'No'] };",
+            "  rejectDrop();",
+            "  const droppedFirstOk = await pendingDrop;",
+            "  const droppedStreamFirst = {",
+            "    ok: droppedFirstOk, receiptLeft: receipts.has('dec-1'), unresolved: hasUnresolved(),",
+            "    uncertain: receipts.get('dec-1')?.uncertain ?? '',",
+            "    receipt: actionReceipt('dec-1'), footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  receipts.clear();",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'Yes', answer_seq: 10,",
+            "    answered_at: now - 5, undo_until: future, picked: ['Yes'], options: ['Yes', 'No'] };",
+            "  lastAnswer = { id: 'dec-1', label: 'Yes', answer_seq: 10 };",
+            "  queue.push(() => Promise.reject(new TypeError('Failed to fetch')));",
+            "  const droppedAfterOk = await act('undo:dec-1', '',",
+            "    { receiptId: 'dec-1', label: 'Undo', undo: true, answerSeq: 10 });",
+            "  view.decisions['dec-1'] = { id: 'dec-1', open: false, answer: 'No', answer_seq: 12,",
+            "    answered_at: now - 1, undo_until: future + 5, picked: ['No'], options: ['Yes', 'No'] };",
+            "  const reconciledDropped = reconcileReceipt('dec-1', view.decisions['dec-1']);",
+            "  const droppedStreamAfter = {",
+            "    ok: droppedAfterOk, reconciledDropped, receiptLeft: receipts.has('dec-1'),",
+            "    unresolved: hasUnresolved(), uncertain: receipts.get('dec-1')?.uncertain ?? '',",
+            "    receipt: actionReceipt('dec-1'), footer: patched['#receipt'] ?? '',",
+            "  };",
+            "  receipts.clear();",
+            "  serverDecisions['dec-2'] = { id: 'dec-2', open: false, answer: 'Hold', answer_seq: 22,",
+            "    answered_at: now - 1, undo_until: future + 20, picked: ['Hold'],",
+            "    options: ['Hold', 'Merge'], change: 'o/r#1' };",
+            "  queue.push(resp(409, { error: 'Answer changed', answer: 'Hold', answer_seq: 22 }));",
+            "  await act('undo:dec-2', '', { receiptId: 'dec-2', label: 'Undo', undo: true, answerSeq: 20 });",
+            "  await drainFetches();",
+            "  const prWinner = prCardBlock(view.changes['o/r#1'], view.decisions['dec-2']);",
+            "  const prHostsWinner = snapPrHosts();",
+            "  serverDecisions['dec-2'] = { id: 'dec-2', open: true, answer: null, answer_seq: null,",
+            "    answered_at: null, undo_until: null, picked: [], options: ['Hold', 'Merge'], change: 'o/r#1' };",
+            "  queue.push(resp(409, { error: 'Already open', answer: null, answer_seq: null }));",
+            "  await act('undo:dec-2', '', { receiptId: 'dec-2', label: 'Undo', undo: true, answerSeq: 22 });",
+            "  await drainFetches();",
+            "  const prOpen = prCardBlock(view.changes['o/r#1'], view.decisions['dec-2']);",
+            "  console.log(JSON.stringify({",
+            "    initialChoices, heldBody, posts, afterWinner409, stale409Immediate, staleItemVsStream,",
+            "    afterSameLabel409, supersededFooter, afterOpen409, afterOptimisticAnswer, afterOptimisticUndo,",
+            "    afterSupersededReconcile, droppedStreamFirst, droppedStreamAfter,",
+            "    prWinner, prHostsWinner, prOpen,",
+            "  }));",
+            "})().catch((e) => { console.error(e); process.exit(1); });",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+
+    pattern = r'<button class="([^"]*)" data-answer="[^"]*" data-value="([^"]*)"([^>]*)>'
+
+    def btns(html_text: str) -> list[tuple[str, bool, bool]]:
+        return [
+            (val, "chosen" in cls.split(), " disabled" in attrs) for cls, val, attrs in re.findall(pattern, html_text)
+        ]
+
+    assert 'data-undo="dec-1" data-answer-seq="10"' in got["initialChoices"]
+    assert got["heldBody"] == {"action": "undo:dec-1", "value": "", "answer_seq": 10}
+    assert [
+        (p["action"], p.get("value"), p.get("answer_seq")) for p in got["posts"] if p["action"] != "answer:dec-1"
+    ] == [
+        ("undo:dec-1", "", 10),
+        ("undo:dec-1", "", 10),
+        ("undo:dec-1", "", 10),
+        ("key:dec-1", "u", 14),
+        ("key:dec-1", "u", 18),
+        ("undo:dec-1", "", 10),
+        ("undo:dec-1", "", 10),
+        ("undo:dec-1", "", 10),
+        ("undo:dec-2", "", 20),
+        ("undo:dec-2", "", 22),
+    ]
+
+    w409 = got["afterWinner409"]
+    assert w409["undoneCalls"] == 0 and w409["dec"]["answer"] == "No" and w409["dec"]["answer_seq"] == 12
+    assert w409["dec"]["answered_at"] == 1_700_000_098 and w409["dec"]["undo_until"] == 1_700_000_705
+    assert "Undone" not in w409["choices"] and "Answer changed" in w409["choices"]
+    assert 'data-undo="dec-1" data-answer-seq="12"' in w409["choices"]
+    assert btns(w409["choices"]) == [("Yes", False, True), ("No", True, True)]
+    assert "Answer changed" in w409["footer"] and "data-undo=" not in w409["footer"]
+
+    stale_imm = got["stale409Immediate"]
+    assert stale_imm["dec"]["answer"] == "Yes" and stale_imm["dec"]["answer_seq"] == 16
+    assert stale_imm["dec"]["answered_at"] == 1_700_000_099 and stale_imm["dec"]["undo_until"] == 1_700_000_730
+    assert "Answer changed" in stale_imm["choices"] and 'data-undo="dec-1" data-answer-seq="16"' in stale_imm["choices"]
+    assert btns(stale_imm["choices"]) == [("Yes", True, True), ("No", False, True)]
+
+    stale_item = got["staleItemVsStream"]
+    assert stale_item["dec"]["open"] is True and stale_item["dec"]["answer"] is None
+    assert stale_item["dec"]["answer_seq"] is None
+    assert "Answer changed" in stale_item["choices"] and "data-undo=" not in stale_item["choices"]
+    assert btns(stale_item["choices"]) == [("Yes", False, False), ("No", False, False)]
+
+    same = got["afterSameLabel409"]
+    assert same["ok"] is False and same["dec"]["answer"] == "Yes" and same["dec"]["answer_seq"] == 14
+    assert same["dec"]["answered_at"] == 1_700_000_099 and same["dec"]["undo_until"] == 1_700_000_710
+    assert "Undone" not in same["choices"] and "Answer changed" in same["choices"]
+    assert 'data-undo="dec-1" data-answer-seq="14"' in same["choices"]
+    assert btns(same["choices"]) == [("Yes", True, True), ("No", False, True)]
+    assert got["supersededFooter"] == {"footer": "", "lastAnswer": None}
+
+    opened = got["afterOpen409"]
+    assert opened["undoneCalls"] == 0 and opened["dec"]["open"] is True
+    assert opened["dec"]["answer"] is None and opened["dec"]["answer_seq"] is None
+    assert "Undone" not in opened["choices"] and "Already open" in opened["choices"]
+    assert '<p class="answered">' not in opened["choices"] and "data-undo=" not in opened["choices"]
+    assert btns(opened["choices"]) == [("Yes", False, False), ("No", False, False)]
+
+    assert 'data-undo="dec-1" data-answer-seq="18"' in got["afterOptimisticAnswer"]
+    assert got["afterOptimisticUndo"] == {"undoneCalls": 1}
+
+    sup = got["afterSupersededReconcile"]
+    assert sup["reconciledSuperseded"] is True and sup["receiptLeft"] is False
+    assert "Undone" not in sup["choices"] and 'data-undo="dec-1" data-answer-seq="22"' in sup["choices"]
+
+    drop_first = got["droppedStreamFirst"]
+    assert drop_first["ok"] is False and drop_first["receiptLeft"] is True and drop_first["unresolved"] is True
+    assert "Connection dropped before confirmation" in drop_first["uncertain"]
+    assert "Connection dropped before confirmation" in drop_first["receipt"]
+    assert "Connection dropped before confirmation" in drop_first["footer"]
+
+    drop_after = got["droppedStreamAfter"]
+    assert drop_after["ok"] is False and drop_after["reconciledDropped"] is False
+    assert drop_after["receiptLeft"] is True and drop_after["unresolved"] is True
+    assert "Connection dropped before confirmation" in drop_after["uncertain"]
+    assert "Connection dropped before confirmation" in drop_after["receipt"]
+    assert "Connection dropped before confirmation" in drop_after["footer"]
+
+    expected_pr_answered = {"label": "Hold", "at": 1_700_000_099, "head": "h1"}
+    assert got["prWinner"]["answered"] == expected_pr_answered and "error" not in got["prWinner"]["answered"]
+    for host in got["prHostsWinner"].values():
+        assert host["doc"]["answered"] == expected_pr_answered and "error" not in host["doc"]["answered"]
+        assert host["doc"]["options"] == ["Hold", "Merge"]
+        assert 'class="item-receipt action-error"' in host["html"] and "Answer changed" in host["html"]
+        assert 'data-undo="dec-2" data-answer-seq="22"' in host["html"]
+
+    assert "answered" not in got["prOpen"]

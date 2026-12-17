@@ -7138,6 +7138,42 @@ async def test_review_verdict_fallback_across_offset_and_restart(tmp_path: Path)
     )
 
 
+@pytest.mark.parametrize("role", ["research", "review"])
+def test_earlier_finding_stays_in_steps_while_cleanup_is_final_result(tmp_path: Path, role: str) -> None:
+    head = "Synthetic finding: two issues in the sample module."
+    finding = "\n".join([head, *(f"Observation {n}: the sample value drifts by {n} units." for n in range(1, 61))])
+    cleanup = "Removed the scratch files."
+    events = [
+        {"type": "ccu.start", "host": "local"},
+        *(_assistant_event(f"p{i}", [{"type": "text", "text": f"Step {i}."}]) for i in range(50)),
+        _assistant_event("m1", [{"type": "text", "text": finding}]),
+        _result_event(finding),
+        _result_event(""),
+        _assistant_event("m2", [{"type": "text", "text": cleanup}]),
+        _result_event(cleanup),
+        {"type": "ccu.exit", "code": 0},
+    ]
+    _write_jsonl(stream := tmp_path / f"finding-{role}.jsonl", events)
+    about = "task-1.sample.review" if role == "review" else "task-1.sample"
+    done = run.ended_from(Run(id="run-51", wait=OWNER, role=role, about=about), run.inspect_stream(stream), stream)
+    assert done is not None and done[:2] == ("run.ended", "run-51")
+    assert done[2]["outcome"] == "ok" and done[2]["result"] == cleanup
+    assert (full := run.steps(stream, 0, 100))["next"] is None and len(rows := full["steps"]) == 52
+    fi = next(i for i, s in enumerate(rows) if s["tool"] == "note" and s.get("output") == finding)
+    assert (rows[fi]["title"], rows[fi]["description"], rows[fi]["ok"]) == (head, head, True)
+    tail = [(s["tool"], s["description"], s["title"], "output" in s) for s in rows[fi + 1 :]]
+    assert tail == [("note", cleanup, cleanup, False)]
+    pages: list[list[dict[str, Any]]] = []
+    after: int | None = 0
+    while after is not None:
+        page = run.steps(stream, after, 50)
+        pages.append(page["steps"])
+        after = page["next"]
+    paged = [s for batch in pages for s in batch]
+    assert len(pages) == 2 and len(pages[0]) == 50 and paged == rows
+    assert [s for s in paged if s["tool"] == "note" and s.get("output") == finding] == [rows[fi]]
+
+
 async def test_checkout_keeps_configured_clones_and_falls_back_to_isolated_public_https(
     fakes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

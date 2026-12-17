@@ -42,6 +42,7 @@ MOMENTS = (
 STALE = "Not recorded: this card changed since it was drawn. Read it again, then answer."
 FORBIDDEN = "Not recorded: the daemon did not recognize this tab. Reload the page, then answer."
 CUSTOM = "Not recorded: custom frames may not send write actions."
+UNDONE = "Undo did not apply: the answer changed or this tab is out of date. Save drafts, then reload to see it."
 SLIM_RUN_DROPS = frozenset("attach outcome result progress has_steps summary task_title held ask".split())
 SECRET = re.compile(
     r"(?i:([?&](?:access_token|token|signature|sig|x-amz-signature|x-amz-credential)=)[^&\s\"'\\]+)"
@@ -160,7 +161,7 @@ def task_row(
 def decision_row(state: State, d: Decision, at: float, posts: Mapping[str, Sequence[Post]]) -> dict[str, Any]:
     ch = d.change if isinstance(d, Approval) else None
     live = d.open and not pages.rejected(state, d, posts)
-    row = {f: getattr(d, f) for f in ("id", "answered_at", "closed_at", "picked", "ask", "lane")}
+    row = {f: getattr(d, f) for f in ("id", "answered_at", "answer_seq", "closed_at", "picked", "ask", "lane")}
     row |= {"answer": pages.answer_label(d) if d.answer else None, "open": live, "doc": d.doc}
     row |= {"title": state[ch].title if ch else title(d.doc) or d.title, "change": ch}
     row |= {"undo_until": undo_until(state, d.id), "status": "waiting on you" if live else "done"}
@@ -459,7 +460,7 @@ def item(
     ask, change = owning(state, decision.id), state[decision.change] if isinstance(decision, Approval) else None
     kinds = (
         (Change, 0, "change", lambda s: s.title or s.id),
-        (Task, 1, "task", lambda s: pages.heading(s.title, s.brief, 60)),
+        (Task, 1, "task", lambda s: pages.heading((a := s.advances.strip()) or s.title, a or s.brief, 60)),
         (Decision, 2, "decision", lambda s: title(s.doc) or s.title or s.id),
         (Ask, 3, "ask", lambda s: pages.ask_heading(state, s, 60)),
     )
@@ -813,6 +814,10 @@ class Web:
         self.daemon.drain()
         if (rule := RULES.get(outcome[0])) and (why := rule(self.daemon.state.subjects, outcome[1], outcome[2])):
             return 409, response(409, json.dumps({"error": why}).encode())
+        d = outcome[0] == "decision.undone" and self.daemon.state[outcome[1]]
+        if d and (d.answer_seq is None or d.answer_seq != body.get("answer_seq")):
+            won = {"answer": pages.answer_label(d) if d.answer else None, "answer_seq": d.answer_seq}
+            return 409, response(409, json.dumps({"error": UNDONE} | won).encode())
         state = self.daemon.submit(*outcome)
         if outcome[0] == "decision.answered" and state[outcome[1]].answer is None:
             return 409, response(409, json.dumps({"error": STALE}).encode())
@@ -860,7 +865,7 @@ def pressed(decision: Decision, key: str, head: str | None) -> Outcome:
     match key:
         case "a" if isinstance(decision, Approval):
             return "decision.answered", decision.id, {"answer": APPROVE, "source": "web", "head": head}
-        case "u" if decision.answer is not None:
+        case "u":
             return "decision.undone", decision.id, {"source": "web"}
         case digit if len(labels) <= 9 and digit.isdigit() and 0 < int(digit) <= len(labels):
             return "decision.answered", decision.id, {"answer": labels[int(digit) - 1], "source": "web", "head": head}

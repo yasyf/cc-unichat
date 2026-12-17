@@ -932,7 +932,11 @@ def daemon_started(state: State, event: Event) -> Result:
     filled, seen, has_seen = d.get("answered_at", {}), set(d.get("following", ())), "following" in d
     stopping = set(d.get("stopping", ()))
     updates: list[Subject] = [replace(r, lapses=0, wait=Wait(deadline=event.at + RUN_LEASE)) for r in live]
-    updates += [replace(state[id], answered_at=at) for id, at in filled.items()]
+    seqs = d.get("answer_seq", {})
+    fills = (state[id] for id in filled | seqs)
+    updates += [
+        replace(x, answered_at=filled.get(x.id, x.answered_at), answer_seq=seqs.get(x.id, x.answer_seq)) for x in fills
+    ]
     effects = [Effect("run.check", {"run": r.id}) for r in live if r.stream is not None]
     effects += [follow(r, 0) for r in live if r.stream is not None and has_seen and r.id not in seen]
     effects += [
@@ -1044,8 +1048,8 @@ def decided(state: State, event: Event) -> Result:
         return state, []
     if (decision.open or decision.answer is None or decision.closed is not None) if undo else not decision.open:
         return state, []
-    wait, answer, at = (OWNER, None, None) if undo else (None, event.data["answer"], event.at)
-    updated = replace(decision, wait=wait, answer=answer, answered_at=at, picked=())
+    wait, answer, at, seq = (OWNER, None, None, None) if undo else (None, event.data["answer"], event.at, event.seq)
+    updated = replace(decision, wait=wait, answer=answer, answered_at=at, answer_seq=seq, picked=())
     state, drawn = redraw(put_decision(state, event, updated), event, decision.id)
     if undo:
         state, woken = fence_dependents(state, event, (decision.id,), reopen=True)

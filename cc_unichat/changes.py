@@ -860,14 +860,15 @@ def tapped(state: State, event: Event) -> Result:
         posts = [p for p in state.of(Post) if p.about == approval.id and p.ref and not (p.gone or p.folded)]
         return state, [Effect("publish", {"post": p.id, "force": True}) for p in posts]
     if isinstance(approval, PastQueue):
-        updated = replace(approval, wait=None, answer=answer, answered_at=event.at)
+        updated = replace(approval, wait=None, answer=answer, answered_at=event.at, answer_seq=event.seq)
         state, drawn = redraw(reduce.put_decision(state, event, updated), event, approval.id)
         if answer != PAST or approval.head != change.head:
             return advance(state, event, replace(change, bypass=None), drawn, tell=True)
         return advance(state, event, replace(change, past=change.head, bypass=None, queued=None), drawn)
     if event.data.get("head") != change.head or change.read != change.head:
         return redraw(state, event, approval.id)
-    state = reduce.put_decision(state, event, replace(approval, wait=None, answer=answer, answered_at=event.at))
+    updated = replace(approval, wait=None, answer=answer, answered_at=event.at, answer_seq=event.seq)
+    state = reduce.put_decision(state, event, updated)
     tap = {**event.data, "seq": event.seq, "at": event.at}
     approved, scope = change.head if answer == APPROVE else None, "" if answer in (APPROVE, HOLD) else answer
     change = replace(change, tap=tap, approved=approved, scope=scope, changed="", active=event.at, idles=0)
@@ -887,12 +888,12 @@ def untapped(state: State, event: Event) -> Result:
     if approval.open or approval.answer is None or approval.closed is not None or not current or not change.open:
         return state, []
     if isinstance(approval, PastQueue):
-        updated = replace(approval, wait=OWNER, answer=None, answered_at=None)
+        updated = replace(approval, wait=OWNER, answer=None, answered_at=None, answer_seq=None)
         state, drawn = redraw(reduce.put_decision(state, event, updated), event, approval.id)
         change = replace(change, past=None, bypass=approval.id)
     else:
         body = offer(change)
-        updated = replace(approval, wait=OWNER, answer=None, answered_at=None, doc=body)
+        updated = replace(approval, wait=OWNER, answer=None, answered_at=None, answer_seq=None, doc=body)
         state = reduce.put_decision(state, event, updated)
         change = replace(change, tap=None, approved=None, scope="", judging=None, active=event.at, idles=0)
         same = asks(change) and approval.id == f"{change.id}@{change.head[:7]}"
