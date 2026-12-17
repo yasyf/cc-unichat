@@ -19429,7 +19429,7 @@ async def test_drive_shell_fallback_evidence_link_focus_survives_paragraph_reord
         for width, height, mobile in ((390, 844, True), (1280, 720, False)):
             daemon.submit("decide", d1, {"replaces": dec_id, "doc": doc_ab})
             channel.flush()
-            tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            tab = (await devtools.call("Target.createTarget", {"url": "about:blank", "newWindow": True}))["targetId"]
             session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
             await devtools.call("Page.enable", session=session)
             await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
