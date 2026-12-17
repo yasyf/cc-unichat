@@ -14,7 +14,7 @@ import pytest
 from click.testing import CliRunner
 from jsonschema import Draft202012Validator
 
-from cc_unichat import cli, pages, run, slack, web
+from cc_unichat import cli, pages, picture, run, slack, web
 from cc_unichat.changes import Approval, Change
 from cc_unichat.cli import main
 from cc_unichat.daemon import TOOLS, Daemon
@@ -1148,6 +1148,62 @@ async def test_install_renames_atomically_and_replaces_older_versions(
     assert pages.installed()
     assert not (site / "node_modules").exists()
     assert [p.name for p in modules.parent.iterdir() if p.name.startswith(".install-")] == []
+
+
+class CrossBuildUiReplaced(AssertionError): ...
+
+
+@pytest.mark.anyio
+@pytest.mark.xfail(strict=True, raises=CrossBuildUiReplaced, reason="build B install replaces build A cc-ui")
+async def test_build_a_serves_own_cc_ui_after_b_installs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    site_a, site_b, modules = tmp_path / "siteA", tmp_path / "siteB", tmp_path / "state/ui/node_modules"
+    payloads, path, mods = {"0.6.1": "A", "0.6.2": "B"}, "/node_modules/cc-ui/dist/arch-map.js", (pages, picture, web)
+    runs: list[str] = []
+    for site, ver in ((site_a, "0.6.1"), (site_b, "0.6.2")):
+        site.mkdir()
+        (site / "package.json").write_text(json.dumps({"dependencies": {"cc-ui": f"github:yasyf/cc-ui#v{ver}"}}))
+        (site / "bun.lock").write_text("")
+        (site / "index.html").write_text(f'<meta name="ccu-assets" content="{{{{assets}}}}">{payloads[ver]}')
+
+    def pin_of(folder: Path) -> str:
+        return json.loads((folder / "package.json").read_text())["dependencies"]["cc-ui"].rpartition("#v")[2]
+
+    def use_site(site: Path) -> None:
+        for mod in mods:
+            monkeypatch.setattr(mod, "SITE", site)
+
+    def served(target: str) -> tuple[int, bytes]:
+        status, raw = web.served(target, "tok")
+        return status, raw.partition(b"\r\n\r\n")[2]
+
+    async def fake_bun(cmd: list[str], *, cwd: Path, **_: Any) -> None:
+        assert cmd == ["bun", "install", "--frozen-lockfile"] and (cwd / "bun.lock").is_file()
+        ver, ui = pin_of(cwd), cwd / "node_modules/cc-ui"
+        (ui / "dist").mkdir(parents=True)
+        (ui / "package.json").write_text(json.dumps({"version": ver}))
+        (ui / "dist/arch-map.js").write_text(payloads[ver])
+        runs.append(ver)
+
+    for mod in mods:
+        monkeypatch.setattr(mod, "MODULES", modules)
+    monkeypatch.setattr(pages.anyio, "run_process", fake_bun)
+    assert (pin_of(site_a), pin_of(site_b)) == ("0.6.1", "0.6.2") and pin_of(site_a) != pin_of(site_b)
+    use_site(site_a)
+    assert not pages.installed()
+    await pages.install()
+    assert pages.installed() and runs == ["0.6.1"] and served(path) == (200, b"A")
+    assets_a, index_a = web.ASSETS, served("/")
+    assert assets_a and index_a == (200, f'<meta name="ccu-assets" content="{assets_a}">A'.encode())
+    use_site(site_b)
+    assert not pages.installed()
+    await pages.install()
+    assert pages.installed() and runs == ["0.6.1", "0.6.2"] and served(path) == (200, b"B")
+    assert (index_b := served("/"))[0] == 200 and b">B" in index_b[1]
+    use_site(site_a)
+    got, index_after, assets_after = served(path), served("/"), web.ASSETS
+    if got == (200, b"B") and not pages.installed() and assets_after == assets_a and index_after == index_a:
+        raise CrossBuildUiReplaced("build A served build B cc-ui bytes with unchanged asset identity")
+    assert got == (200, b"A") and pages.installed() and index_after == index_a
 
 
 def test_a_decision_page_draws_its_card_first_whether_empty_or_redrawn_about_its_lane() -> None:
