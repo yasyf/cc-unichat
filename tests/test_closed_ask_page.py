@@ -66,6 +66,9 @@ class FakeNode {
     this.parentNode = null;
     next.parentNode = parent;
     parent.children[idx] = next;
+    if (this.ownerDocument.activeElement && !this.ownerDocument.activeElement.isConnected()) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
   }
   addEventListener(type, fn) {
     const set = this.listeners.get(type) ?? new Set();
@@ -553,9 +556,8 @@ def test_closed_ask_page_adapter_bounds_reads_paginates_linearly_and_handles_lat
     ]
     assert "failed: timeout" in got["retryNodeText"]
     assert got["lostRow"] == {"dollars": 1.25, "tokens": {"opus/input": 100}, "version": 2}
-    # Linear DOM row creations: n + 2 initial/scrolled rows + 1 in-place v2 replacement for task-1
-    # (+ 1 in-place v2 replacement for task-4 when n=1 because it was already loaded).
-    assert got["rowLiCreationsThroughFullScroll"] == n + 2 + (2 if n == 1 else 1)
+    # Linear DOM row creations: exactly n + 2 rows; late usage updates existing <li> nodes in place.
+    assert got["rowLiCreationsThroughFullScroll"] == n + 2
 
     # Stale and mismatched list_rev refresh both summary and rows without mixing.
     assert got["staleScrollResult"] == {
@@ -898,8 +900,34 @@ const afterFinal = {
   activeTabindex: doc.activeElement?.getAttribute('tabindex') ?? null,
 };
 
+const focusedRowBefore = doc.activeElement;
+await adapter.applyUsage({
+  summary: {
+    ...sum,
+    version: 2,
+    totals: { dollars: 2.25, tokens: { 'opus/input': 140 } },
+  },
+  row: {
+    ...makeRow('task-3'),
+    version: 2,
+    dollars: 1.5,
+    tokens: { 'opus/input': 110 },
+  },
+});
+const afterUsage = {
+  focusDroppedToBody: doc.activeElement === doc.body,
+  sameRowNode: doc.activeElement === focusedRowBefore,
+  activeRowId: doc.activeElement?.getAttribute('data-row-id') ?? null,
+  activeRowVersion: doc.activeElement?.getAttribute('data-row-version') ?? null,
+  activeTabindex: doc.activeElement?.getAttribute('tabindex') ?? null,
+  rowDollars: doc.activeElement?.find((x) => x.className === 'closed-ask-row-dollars')?.textContent ?? null,
+  rowTokens: doc.activeElement?.find((x) => x.className === 'closed-ask-row-tokens')?.textContent ?? null,
+  summaryDollars: statText(container, 'dollars'),
+  summaryTokens: statText(container, 'tokens'),
+};
+
 adapter.destroy();
-console.log(JSON.stringify({ btnStyle, afterIntermediate, afterFinal }));
+console.log(JSON.stringify({ btnStyle, afterIntermediate, afterFinal, afterUsage }));
 """
 
 
@@ -915,4 +943,15 @@ def test_closed_ask_page_final_load_more_moves_focus_and_sizes_touch_target() ->
         "focusDroppedToBody": False,
         "activeRowId": "task-3",
         "activeTabindex": "-1",
+    }
+    assert got["afterUsage"] == {
+        "focusDroppedToBody": False,
+        "sameRowNode": True,
+        "activeRowId": "task-3",
+        "activeRowVersion": "2",
+        "activeTabindex": "-1",
+        "rowDollars": "$1.50",
+        "rowTokens": "opus/input: 110",
+        "summaryDollars": "$2.25",
+        "summaryTokens": "opus/input: 140",
     }

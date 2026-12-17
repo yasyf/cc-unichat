@@ -53,23 +53,19 @@ function renderSummaryNode(doc, sum) {
   return header;
 }
 
-function renderRowNode(doc, row) {
-  const li = createEl(doc, 'li', 'closed-ask-row', null, {
-    'data-row-id': row.id,
-    'data-row-version': row.version,
-  });
+function renderRowNode(doc, row, li = createEl(doc, 'li', 'closed-ask-row', null, { 'data-row-id': row.id })) {
+  li.setAttribute('data-row-version', String(row.version));
   const head = createEl(doc, 'div', 'closed-ask-row-head');
   head.appendChild(createEl(doc, 'span', 'closed-ask-row-title', row.title));
   head.appendChild(createEl(doc, 'span', 'closed-ask-row-role', row.role));
   head.appendChild(createEl(doc, 'span', 'closed-ask-row-status', row.status));
   if (row.outcome != null) head.appendChild(createEl(doc, 'span', 'closed-ask-row-outcome', row.outcome));
-  li.appendChild(head);
 
   const usage = createEl(doc, 'div', 'closed-ask-row-usage');
   usage.appendChild(createEl(doc, 'span', 'closed-ask-row-dollars', formatMoney(row.dollars)));
   usage.appendChild(createEl(doc, 'span', 'closed-ask-row-tokens', formatTokens(row.tokens)));
-  li.appendChild(usage);
 
+  const children = [head, usage];
   const attempts = row.attempts;
   if (attempts?.length) {
     const list = createEl(doc, 'ul', 'closed-ask-attempts');
@@ -77,8 +73,9 @@ function renderRowNode(doc, row) {
       const label = [attempt.role, attempt.status, attempt.reason].filter(Boolean).join(' · ');
       list.appendChild(createEl(doc, 'li', 'closed-ask-attempt', label, { 'data-attempt-id': attempt.id }));
     }
-    li.appendChild(list);
+    children.push(list);
   }
+  li.replaceChildren(...children);
   return li;
 }
 
@@ -216,9 +213,7 @@ export function createClosedAskPage({
     rows[idx] = row;
     if (rowsEl) {
       const prev = rowNodes.get(row.id);
-      const next = renderRowNode(doc, row);
-      rowNodes.set(row.id, next);
-      if (prev) prev.replaceWith(next);
+      if (prev) renderRowNode(doc, row, prev);
     }
   }
 
