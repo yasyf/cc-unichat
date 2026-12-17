@@ -230,6 +230,7 @@ let switcherFilter = '';
 let reloadPending = false;
 let reloading = false;
 let undoTimer = null;
+let pendingFocus = null;
 let ccPageModulePromise = null;
 let kindsModulePromise = null;
 let visualsModulePromise = null;
@@ -902,10 +903,49 @@ function renderKeysDialog() {
   host.innerHTML = `<dl class="shortcut-list">${rows.map(([k, d]) => `<div><dt><kbd>${esc(k)}</kbd></dt><dd>${esc(d)}</dd></div>`).join('')}</dl>`;
 }
 
+function visibleFocusable(host, selectors) {
+  for (const sel of selectors) {
+    for (const el of host.querySelectorAll(sel)) {
+      if (el.disabled || el.hidden || el.closest('[hidden], details:not([open]) > :not(summary)')) continue;
+      if (el.getClientRects().length > 0) return el;
+    }
+  }
+  return null;
+}
+
+function restoreActionFocus(main, ctx) {
+  if (!pendingFocus) return;
+  const decId = ctx?.item?.id;
+  if (!decId || decId !== pendingFocus.decId) {
+    if (decId) pendingFocus = null;
+    return;
+  }
+  const rec = receipts.get(decId);
+  if (rec && ['saving', 'confirming', 'uncertain', 'undoing'].includes(rec.phase)) return;
+  const target = pendingFocus;
+  pendingFocus = null;
+  const active = document.activeElement;
+  if (active && active !== document.body && active !== document.documentElement && !main.contains(active)) return;
+  const id = CSS.escape(decId);
+  const answerSelectors = [
+    ...(target.value ? [`[data-answer="${id}"][data-value="${CSS.escape(target.value)}"]`] : []),
+    `[data-answer="${id}"]`,
+    `[data-toggle-ask="${id}"]`,
+  ];
+  const closedSelectors = [
+    `[data-undo="${id}"]`,
+    'a.ds-pick-btn',
+    `[data-toggle-ask="${id}"]`,
+  ];
+  const wantOpen = target.kind === 'undo' ? rec?.phase !== 'error' : rec?.phase === 'error';
+  visibleFocusable(main, wantOpen ? answerSelectors : closedSelectors)?.focus();
+}
+
 function render() {
   renderHeader();
   const main = $('#main');
   if (switching) {
+    pendingFocus = null;
     renderNav(null);
     appletPreview.patchDom(main, renderLoadingMain());
     markPaint('namedFeedbackMs');
@@ -934,6 +974,8 @@ function render() {
       inp.focus();
       if (selStart != null) inp.setSelectionRange(selStart, selStart);
     }
+  } else {
+    restoreActionFocus(main, ctx);
   }
   const optList = $('.ds-opt-list', main);
   const focusedRow = optList && ($('.ds-opt-row.recorded', optList) || $('.ds-opt-row.focused', optList));
@@ -1211,6 +1253,7 @@ async function submitAnswer(decId, label, head) {
     answeredSlots.set(decId, { item: qItem, index: list.indexOf(qItem), drive: view?.drive });
   }
   const rec = { phase: 'saving', label, decision: true };
+  pendingFocus = { decId, kind: 'answer', value: label };
   receipts.set(decId, rec);
   render();
 
@@ -1266,6 +1309,9 @@ async function submitAnswer(decId, label, head) {
 
 async function submitUndo(decId) {
   if (!decId) return false;
+  const dec = decisionOf(decId);
+  const prior = receipts.get(decId);
+  pendingFocus = { decId, kind: 'undo', value: dec?.answer || (prior?.phase === 'saved' ? prior.label : null) };
   const rec = { phase: 'undoing', label: 'Undo', decision: true };
   receipts.set(decId, rec);
   render();

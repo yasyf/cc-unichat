@@ -9640,3 +9640,97 @@ async def test_joined_drive_shell_applet_preview_and_active_only_reconnect_cost(
     assert "applet=" not in got["afterSwitch"]["hash"]
 
 
+@pytest.mark.anyio
+async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    repo = Path(__file__).resolve().parent.parent
+    server = await asyncio.start_server(picture.served(repo), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    url = (
+        f"{base}/tests/fixtures/applet-preview/index.html"
+        "?shell=drive&clearCache=1&delay=80"
+        "#/queue/dec-42?drive=ask-1&applet=./cache-policy-applet.html"
+    )
+    wait = """(async () => {
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred) => new Promise((r, rej) => {
+        const end = performance.now() + 4000;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick)
+        );
+        tick();
+      });
+      const receipt = () => document.querySelector('[data-key="receipt-dec-42"]')?.textContent ?? '';
+      const describeActive = () => {
+        const el = document.activeElement;
+        return {
+          tag: el?.tagName ?? null,
+          undo: el?.dataset?.undo ?? null,
+          answer: el?.dataset?.answer ?? null,
+          value: el?.dataset?.value ?? null,
+          disabled: Boolean(el?.disabled),
+          inMain: Boolean(el && document.querySelector('#main')?.contains(el)),
+          visible: Boolean(el && el.getClientRects().length > 0),
+        };
+      };
+      await window.__ccuReady();
+      const sel = '[data-answer="dec-42"][data-value="Fixed TTL window"]';
+      await waitFor(() => Boolean(document.querySelector(sel)));
+      await raf2();
+      const pick = document.querySelector(sel);
+      pick.focus();
+      const beforeAnswer = describeActive();
+      pick.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      pick.click();
+      await waitFor(() => receipt().includes('Saved'));
+      await new Promise((r) => setTimeout(r, 120));
+      await raf2();
+      const afterAnswer = describeActive();
+      const undoKey = new KeyboardEvent('keydown', { key: 'u', bubbles: true, cancelable: true });
+      document.activeElement.dispatchEvent(undoKey);
+      await waitFor(() => receipt().includes('Undone'));
+      await new Promise((r) => setTimeout(r, 120));
+      await raf2();
+      const afterUndo = describeActive();
+      document.documentElement.dataset.probe = JSON.stringify({ beforeAnswer, afterAnswer, afterUndo });
+    })()"""
+
+    try:
+        dom, _ = await picture.capture(url, tmp_path / "focus", size=(1200, 900), wait=wait)
+    finally:
+        server.close()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["beforeAnswer"] == {
+        "tag": "BUTTON",
+        "undo": None,
+        "answer": "dec-42",
+        "value": "Fixed TTL window",
+        "disabled": False,
+        "inMain": True,
+        "visible": True,
+    }
+    assert got["afterAnswer"] == {
+        "tag": "BUTTON",
+        "undo": "dec-42",
+        "answer": None,
+        "value": None,
+        "disabled": False,
+        "inMain": True,
+        "visible": True,
+    }
+    assert got["afterUndo"] == {
+        "tag": "BUTTON",
+        "undo": None,
+        "answer": "dec-42",
+        "value": "Fixed TTL window",
+        "disabled": False,
+        "inMain": True,
+        "visible": True,
+    }
+
+
