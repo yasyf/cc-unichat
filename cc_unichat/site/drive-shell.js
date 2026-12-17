@@ -1791,10 +1791,12 @@ function wireCcPage(el) {
   el._dsWired = true;
   const root = el.shadowRoot;
   root.addEventListener('pointerover', (e) => {
+    if (e.pointerType === 'touch') return;
     const btn = e.target?.closest?.('.cc-cite-link[data-cite-id]');
     if (btn && !citeState.pinned) showCitation(btn, btn.dataset.citeId, false);
   });
   root.addEventListener('pointerout', (e) => {
+    if (e.pointerType === 'touch') return;
     if (e.target?.closest?.('.cc-cite-link[data-cite-id]')) scheduleHideCitation();
   });
   root.addEventListener('focusin', (e) => {
@@ -2720,11 +2722,13 @@ document.addEventListener('cc-open', (event) => {
 });
 
 document.addEventListener('pointerover', (event) => {
+  if (event.pointerType === 'touch') return;
   const cite = event.target?.closest?.('.cite-link[data-cite-id]');
   if (cite && !citeState.pinned) showCitation(cite, cite.dataset.citeId, false);
 });
 
 document.addEventListener('pointerout', (event) => {
+  if (event.pointerType === 'touch') return;
   if (event.target?.closest?.('.cite-link[data-cite-id]')) scheduleHideCitation();
 });
 

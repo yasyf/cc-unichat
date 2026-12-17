@@ -22246,7 +22246,9 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             x, y = await point_for(f"document.querySelector({json.dumps(selector)})", label)
             await _cdp_click(devtools, session, x, y)
 
-        async def open_case(width: int, height: int, mobile: bool, with_draft: bool, tag: str) -> None:
+        async def open_case(
+            width: int, height: int, mobile: bool, with_draft: bool, tag: str, touch: bool = False
+        ) -> None:
             nonlocal tab, session
             if tab:
                 await devtools.call("Target.closeTarget", {"targetId": tab})
@@ -22257,6 +22259,11 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
             await devtools.call("Page.bringToFront", {}, session)
             metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
             await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call(
+                "Emulation.setTouchEmulationEnabled",
+                {"enabled": True, "maxTouchPoints": 1} if touch else {"enabled": False},
+                session,
+            )
             target = url.replace("clearCache=1", f"clearCache=1&case={tag}")
             await devtools.loaded((await devtools.call("Page.navigate", {"url": target}, session))["loaderId"])
             await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
@@ -22287,7 +22294,14 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                     document.addEventListener(kind, (e) => {{
                       if (!e.isTrusted) return;
                       const hit = e.target?.closest?.('.cite-link[data-cite-id]');
-                      if (hit) window.__citeInspect.push({{ id: hit.dataset.citeId, kind, area: 'body' }});
+                      if (hit) {{
+                        window.__citeInspect.push({{
+                          id: hit.dataset.citeId,
+                          kind,
+                          area: 'body',
+                          pointerType: e.pointerType ?? null,
+                        }});
+                      }}
                     }}, true);
                   }}
                   const fold = document.querySelector('.ds-detail-fold');
@@ -22330,7 +22344,14 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                       const hit = e.composedPath?.().find(
                         (n) => n instanceof Element && n.matches?.('.cc-cite-link[data-cite-id]'),
                       );
-                      if (hit) window.__citeInspect.push({ id: hit.dataset.citeId, kind, area: 'supporting' });
+                      if (hit) {
+                        window.__citeInspect.push({
+                          id: hit.dataset.citeId,
+                          kind,
+                          area: 'supporting',
+                          pointerType: e.pointerType ?? null,
+                        });
+                      }
                     }, true);
                   }
                 })()""",
@@ -22678,6 +22699,69 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
                 "afterActivate": after_activate,
             }
 
+        async def run_touch_scroll_case(area: str, tag: str) -> dict[str, Any]:
+            nonlocal held_lane
+            await open_case(390, 844, True, False, tag, touch=True)
+            await devtools.evaluate(
+                f"(async () => {{ document.body.style.paddingBottom = '900px'; await {raf2}; }})()",
+                session,
+            )
+            lx, ly = await shadow_link_point(lane_route, f"touch-lane:{tag}")
+            held_lane = "lane-willow"
+            probe_started.clear()
+            probe_closed.clear()
+            release_probe.clear()
+            await _cdp_touch(devtools, session, lx, ly)
+            await asyncio.wait_for(probe_started.wait(), timeout=5.0)
+            if area == "supporting":
+                sx, sy = await shadow_link_point(cite_route, f"touch-scroll:{tag}")
+            else:
+                sx, sy = await point_for(
+                    'document.querySelector(\'button.cite-link[data-cite-id="ruling-42"]\')',
+                    f"touch-scroll:{tag}",
+                )
+            before_y = await devtools.evaluate("Math.round(window.scrollY)", session)
+            delta = min(180.0, max(80.0, sy - 40.0))
+            ts = time.time()
+            drag = [("touchStart", sy, ts)]
+            drag += [("touchMove", sy - delta * step / 12, ts + 0.016 * step) for step in range(1, 13)]
+            drag += [("touchMove", sy - delta, ts + 0.35), ("touchEnd", None, ts + 0.37)]
+            for kind, py, at in drag:
+                pts = [] if py is None else [{"x": sx, "y": py, "id": 1}]
+                ev = {"type": kind, "touchPoints": pts, "timestamp": at}
+                await devtools.call("Input.dispatchTouchEvent", ev, session)
+            during = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => (
+                  Math.round(window.scrollY) > {before_y}
+                    ? {{
+                        scrollY: Math.round(window.scrollY),
+                        popoverOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+                        hasNotice: Boolean(document.querySelector('[data-deferred-handoff]')),
+                        inspected: window.__citeInspect,
+                      }}
+                    : null
+                ))()""",
+                f"touch-scrolled:{tag}",
+            )
+            release_probe.set()
+            await asyncio.wait_for(probe_closed.wait(), timeout=5.0)
+            held_lane = None
+            nav = await _cdp_poll(
+                devtools,
+                session,
+                """(() => (
+                  location.search === ''
+                  && location.hash.split('?')[0] === '#/lane/lane-willow'
+                  && document.documentElement.dataset.shell !== 'drive'
+                  ? { search: location.search, hashPath: location.hash.split('?')[0] }
+                  : null
+                ))()""",
+                f"touch-scroll-nav:{tag}",
+            )
+            return {"beforeY": before_y, "during": during, "nav": nav}
+
         out: dict[str, Any] = {
             name: await run_activate_case(w, h, mob, draft, mode, name)
             for name, w, h, mob, draft, mode in (
@@ -22702,6 +22786,8 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
         )
         out["newer_request_wins"] = await run_newer_request_wins()
         out["lead_policy"] = await run_lead_case()
+        out["supporting_touch_scroll"] = await run_touch_scroll_case("supporting", "touch-scroll-supp")
+        out["body_touch_scroll"] = await run_touch_scroll_case("body", "touch-scroll-body")
         return json.dumps(out), b""
 
     try:
@@ -22796,6 +22882,20 @@ async def test_drive_shell_supporting_citation_invalidates_held_lane_lookup(
     assert lp["afterDismiss"]["leadOpen"] is False and lp["afterDismiss"]["hasNotice"] is True, lp
     assert lp["afterDismiss"]["newTabHref"] == "/#/lane/lane-willow", lp
     assert lp["afterActivate"]["leadOpen"] is True and lp["afterActivate"]["hasNotice"] is False, lp
+
+    for name, area, cite_id in (
+        ("supporting_touch_scroll", "supporting", "ruling-41"),
+        ("body_touch_scroll", "body", "ruling-42"),
+    ):
+        ts_res = got[name]
+        assert ts_res["during"]["scrollY"] > ts_res["beforeY"], (name, ts_res)
+        assert ts_res["during"]["popoverOpen"] is False, (name, ts_res)
+        assert ts_res["during"]["hasNotice"] is False, (name, ts_res)
+        assert any(
+            e == {"id": cite_id, "kind": "pointerover", "area": area, "pointerType": "touch"}
+            for e in ts_res["during"]["inspected"]
+        ), (name, ts_res)
+        assert ts_res["nav"] == {"search": "", "hashPath": "#/lane/lane-willow"}, (name, ts_res)
 
 
 @pytest.mark.anyio
