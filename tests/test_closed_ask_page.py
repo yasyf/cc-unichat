@@ -689,3 +689,140 @@ def test_closed_ask_page_short_page_load_more_and_revision_rollover() -> None:
         "rowDollars": 1.75,
     }
     assert got["afterStaleAndOtherPrefix"] == got["afterForward"]
+
+
+DELAYED_READ_RACES_JS = r"""
+import { createClosedAskPage } from MODULE_URI;
+""" + FAKE_DOM_JS + r"""
+const ASK_ID = 'ask-races';
+const makeRow = (id, version, dollars) => ({
+  id, version, title: id, role: 'builder', status: 'done', outcome: 'ok', dollars, tokens: { 'opus/input': 100 },
+});
+const makeSum = (rev, version, dollars) => ({
+  id: ASK_ID,
+  task_count: 2,
+  attempt_count: 2,
+  totals: { dollars, tokens: { 'opus/input': 200 } },
+  version,
+  list_rev: rev,
+});
+
+const doc = makeDoc();
+const container = doc.createElement('div');
+const calls = [];
+const initSumDef = deferred();
+let activeRev = 'rev-1';
+let initHold = true;
+
+const adapter = createClosedAskPage({
+  id: ASK_ID,
+  container,
+  summary: async (id) => {
+    calls.push(['summary', id]);
+    if (initHold) {
+      initHold = false;
+      return initSumDef.promise;
+    }
+    return activeRev === 'rev-1' ? makeSum('rev-1', 1, 250.3) : makeSum('rev-2', 1, 10.0);
+  },
+  page: async (id, cursor) => {
+    calls.push(['page', id, cursor]);
+    if (activeRev === 'rev-2') {
+      return { ask: ASK_ID, list_rev: 'rev-2', rows: [makeRow('task-1003', 1, 0.0)], next: null };
+    }
+    if (cursor === null) {
+      return { ask: ASK_ID, list_rev: 'rev-1', rows: [makeRow('task-1', 1, 0.25)], next: 'cur-2' };
+    }
+    return { ask: ASK_ID, list_rev: 'rev-1', rows: [makeRow('task-1003', 1, 0.0)], next: null };
+  },
+});
+
+// 1. Hold initial summary while feed advances $250.30 -> $251.55 before first render.
+const opening = adapter.open();
+await Promise.resolve();
+await adapter.applyUsage({
+  summary: makeSum('rev-1', 2, 251.55),
+  row: makeRow('task-1', 2, 1.5),
+});
+initSumDef.resolve(makeSum('rev-1', 1, 250.3));
+await opening;
+const afterHeldOpen = {
+  reads: calls.length,
+  sumVer: adapter.summary.version,
+  dollars: statText(container, 'dollars'),
+  task1Ver: adapter.getRow('task-1').version,
+  task1Dollars: adapter.getRow('task-1').dollars,
+};
+
+// 2. Same-list refresh returning stale v1 must not overwrite newer summary or row;
+//    unloaded row update arriving beforehand must survive until its page arrives.
+await adapter.applyUsage({
+  summary: makeSum('rev-1', 3, 252.8),
+  row: makeRow('task-1003', 2, 1.25),
+});
+await adapter.refresh();
+const afterSameRevRefresh = {
+  reads: calls.length,
+  sumVer: adapter.summary.version,
+  dollars: statText(container, 'dollars'),
+  task1Ver: adapter.getRow('task-1').version,
+  task1Dollars: adapter.getRow('task-1').dollars,
+};
+
+// 3. Later page returns row v1 $0 instead of newer feed v2 $1.25.
+await adapter.loadMore();
+const rowNode = container.find((x) => x.getAttribute('data-row-id') === 'task-1003');
+const afterLaterPage = {
+  reads: calls.length,
+  rowVer: adapter.getRow('task-1003').version,
+  rowDollars: adapter.getRow('task-1003').dollars,
+  domVer: rowNode?.getAttribute('data-row-version') ?? null,
+  domDollars: rowNode?.find((x) => x.className === 'closed-ask-row-dollars')?.textContent ?? null,
+};
+
+// New list_rev starts fresh without comparing against rev-1 versions.
+activeRev = 'rev-2';
+await adapter.refresh();
+const afterNewRev = {
+  listRev: adapter.listRev,
+  sumVer: adapter.summary.version,
+  dollars: statText(container, 'dollars'),
+  rowVer: adapter.getRow('task-1003').version,
+  rowDollars: adapter.getRow('task-1003').dollars,
+};
+
+adapter.destroy();
+console.log(JSON.stringify({ afterHeldOpen, afterSameRevRefresh, afterLaterPage, afterNewRev }));
+"""
+
+
+def test_closed_ask_page_delayed_read_races() -> None:
+    got = _run_js(DELAYED_READ_RACES_JS)
+    assert got["afterHeldOpen"] == {
+        "reads": 2,
+        "sumVer": 2,
+        "dollars": "$251.55",
+        "task1Ver": 2,
+        "task1Dollars": 1.5,
+    }
+    assert got["afterSameRevRefresh"] == {
+        "reads": 4,
+        "sumVer": 3,
+        "dollars": "$252.80",
+        "task1Ver": 2,
+        "task1Dollars": 1.5,
+    }
+    assert got["afterLaterPage"] == {
+        "reads": 5,
+        "rowVer": 2,
+        "rowDollars": 1.25,
+        "domVer": "2",
+        "domDollars": "$1.25",
+    }
+    assert got["afterNewRev"] == {
+        "listRev": "rev-2",
+        "sumVer": 1,
+        "dollars": "$10.00",
+        "rowVer": 1,
+        "rowDollars": 0.0,
+    }

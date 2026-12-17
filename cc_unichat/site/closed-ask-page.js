@@ -127,6 +127,34 @@ export function createClosedAskPage({
   const rowNodes = new Map();
   let pendingLoad = null;
   let pendingRefresh = null;
+  const revCache = new Map();
+
+  function revEntry(rev) {
+    let entry = revCache.get(rev);
+    if (!entry) {
+      entry = { summary: null, rows: new Map() };
+      revCache.set(rev, entry);
+    }
+    return entry;
+  }
+
+  function rememberSummary(rev, sum) {
+    if (rev == null || !sum || sum.id !== id) return sum;
+    const entry = revEntry(rev);
+    if (!entry.summary || isNewerVersion(sum.version, entry.summary.version)) entry.summary = sum;
+    return entry.summary;
+  }
+
+  function rememberRow(rev, row) {
+    if (rev == null || !row) return row;
+    const rowsById = revEntry(rev).rows;
+    const prev = rowsById.get(row.id);
+    if (!prev || isNewerVersion(row.version, prev.version)) {
+      rowsById.set(row.id, row);
+      return row;
+    }
+    return prev;
+  }
 
   let rootEl = null;
   let summaryEl = null;
@@ -196,17 +224,18 @@ export function createClosedAskPage({
   function appendRows(incoming) {
     const frag = rowsEl ? doc.createDocumentFragment() : null;
     for (const row of incoming) {
-      const existingIdx = rowIndex.get(row.id);
+      const effectiveRow = rememberRow(listRev, row);
+      const existingIdx = rowIndex.get(effectiveRow.id);
       if (existingIdx !== undefined) {
-        if (isNewerVersion(row.version, rows[existingIdx].version)) replaceRowAt(existingIdx, row);
+        if (isNewerVersion(effectiveRow.version, rows[existingIdx].version)) replaceRowAt(existingIdx, effectiveRow);
         continue;
       }
       const idx = rows.length;
-      rows.push(row);
-      rowIndex.set(row.id, idx);
+      rows.push(effectiveRow);
+      rowIndex.set(effectiveRow.id, idx);
       if (frag) {
-        const node = renderRowNode(doc, row);
-        rowNodes.set(row.id, node);
+        const node = renderRowNode(doc, effectiveRow);
+        rowNodes.set(effectiveRow.id, node);
         frag.appendChild(node);
       }
     }
@@ -214,8 +243,15 @@ export function createClosedAskPage({
   }
 
   function commitFresh(sum, pg) {
-    currentSummary = sum;
-    listRev = sum.list_rev;
+    const rev = sum.list_rev;
+    if (listRev !== rev) {
+      const keep = revCache.get(rev);
+      revCache.clear();
+      if (keep) revCache.set(rev, keep);
+    }
+    const effectiveSummary = rememberSummary(rev, sum);
+    currentSummary = effectiveSummary;
+    listRev = rev;
     cursor = pg.next ?? null;
     opened = true;
     rows = [];
@@ -223,7 +259,7 @@ export function createClosedAskPage({
     rowNodes.clear();
     if (rootEl) {
       rootEl.setAttribute('data-list-rev', String(listRev));
-      const nextSummaryEl = renderSummaryNode(doc, sum);
+      const nextSummaryEl = renderSummaryNode(doc, effectiveSummary);
       summaryEl.replaceWith(nextSummaryEl);
       summaryEl = nextSummaryEl;
       rowsEl.replaceChildren();
@@ -291,12 +327,20 @@ export function createClosedAskPage({
   }
 
   function applyUsage(update) {
-    if (!update || !opened) return Promise.resolve(snapshot());
+    if (!update) return Promise.resolve(snapshot());
     const ask = update.ask ?? update.summary?.id ?? id;
     if (ask !== id) return Promise.resolve(snapshot());
+    const summaryRev = update.summary?.list_rev ?? update.list_rev ?? listRev;
+    const rowRev = update.row?.list_rev ?? update.list_rev ?? update.summary?.list_rev ?? listRev;
+    if (!update.stale) {
+      if (update.summary && update.summary.id === id) rememberSummary(summaryRev, update.summary);
+      if (update.row) rememberRow(rowRev, update.row);
+    }
+    if (!opened) return Promise.resolve(snapshot());
     const mismatchedRev =
       (update.list_rev != null && update.list_rev !== listRev)
-      || (update.summary?.list_rev != null && update.summary.list_rev !== listRev);
+      || (update.summary?.list_rev != null && update.summary.list_rev !== listRev)
+      || (update.row?.list_rev != null && update.row.list_rev !== listRev);
     if (update.stale || mismatchedRev) return refresh();
 
     const nextSum = update.summary;
@@ -332,6 +376,7 @@ export function createClosedAskPage({
     epoch += 1;
     pendingLoad = null;
     pendingRefresh = null;
+    revCache.clear();
     if (resolvedScrollTarget && typeof resolvedScrollTarget.removeEventListener === 'function') {
       resolvedScrollTarget.removeEventListener('scroll', scrollHandler);
     }
