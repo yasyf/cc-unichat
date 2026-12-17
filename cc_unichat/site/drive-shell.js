@@ -481,10 +481,7 @@ function activeAppletPreview(id) {
 
 const isUnsupportedRoute = (r) => r.page === 'item' && /^(?:task|run|ask)-/i.test(r.id);
 
-function classicViewUrl(hashHref) {
-  const drive = view?.drive ?? streamDrive;
-  return `${location.pathname}${drive != null ? withDrive(hashHref, drive) : hashHref}`;
-}
+const classicViewUrl = (hashHref) => `${location.pathname}${hashHref}`;
 
 function openClassicRoute(hashHref, replace = false) {
   const target = classicViewUrl(hashHref);

@@ -10078,6 +10078,118 @@ async def test_drive_shell_routes_evidence_links_and_drops_stale_decision_fetche
     assert "shell=drive" not in got["fallbackBlock"]["linkHref"]
 
 
+@pytest.mark.anyio
+async def test_drive_shell_cross_drive_evidence_opens_owning_drive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_250.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+
+    daemon.submit("owner.said", "web/db", {"text": "Linden ledger"})
+    d_b = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_b, {"question": "route", "lane": "lane-linden", "channel": None})
+    daemon.submit("task", d_b, {"brief": "Ledger replay check", "needs": {"node": "work"}})
+    task_b = next(t.id for t in daemon.state.of(Task) if t.ask == d_b)
+    run_b = next(r.id for r in daemon.state.of(Run) if r.about == task_b)
+    assert [web.href(daemon.state, tid) for tid in (task_b, run_b, d_b)] == [
+        f"#/item/{tid}" for tid in (task_b, run_b, d_b)
+    ]
+
+    daemon.submit(
+        "decide",
+        d_a,
+        {"doc": {"title": "Keep weekly archive?", "blocks": [{"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]}]}},
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_a,
+        {
+            "page": f"page-{dec_a}",
+            "title": "Keep weekly archive?",
+            "blocks": [
+                {
+                    "kind": "text",
+                    "text": f"Evidence: {{{task_b}|Ledger task}} · {{{run_b}|Ledger run}} · {{{d_b}|Linden ask}}",
+                }
+            ],
+        },
+    )
+
+    channel = web.Web(daemon)
+    orig_served = web.served
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        return (200, picture.response(200, probe_html, "text/html")) if path == "/probe.html" else orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, dB = {json.dumps(d_b)}, decA = {json.dumps(dec_a)};
+      const targets = {json.dumps([task_b, run_b, d_b])};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const driveState = () => ({{
+        hashDrive: new URLSearchParams(win().location.hash.split('?')[1] || '').get('drive'),
+        selectedDrive: doc().querySelector('.drive-link.selected')?.dataset?.drive ?? null,
+      }});
+      const waitFor = (pred, label = 'timeout', ms = 6000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => {{
+          let ok = false;
+          try {{ ok = Boolean(pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}:${{win()?.location?.href ?? ''}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+
+      const results = {{}};
+      for (const id of targets) {{
+        frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+        await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-detail-fold > summary'), `fold-${{id}}`);
+        doc().querySelector('.ds-detail-fold > summary').click();
+        const findLink = () => doc().querySelector('#ds-cc-page')?.shadowRoot?.querySelector(`button.cc-link[data-cc-open="#/item/${{id}}"]`);
+        await waitFor(() => Boolean(findLink()), `link-${{id}}`);
+        findLink().click();
+        await waitFor(() => win().location.search === '' && doc().querySelector(`article.item-page[data-key="item-${{id}}"]`) && doc().querySelector('.drive-link.selected'), `classic-${{id}}`);
+        results[id] = driveState();
+      }}
+
+      frame.src = `/?shell=drive#/item/${{targets[0]}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search === '' && doc().querySelector(`article.item-page[data-key="item-${{targets[0]}}"]`) && doc().querySelector('.drive-link.selected'), 'explicit-drive');
+      document.documentElement.dataset.probe = JSON.stringify({{ results, explicit: driveState() }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "xdrive", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    for tid in (task_b, run_b, d_b):
+        assert got["results"][tid] == {"hashDrive": d_b, "selectedDrive": d_b}
+    assert got["explicit"] == {"hashDrive": d_a, "selectedDrive": d_a}
+
+
 def test_assets_version_changes_for_each_preview_asset_edit(tmp_path: Path) -> None:
     site = tmp_path / "site"
     shutil.copytree(web.SITE, site)
