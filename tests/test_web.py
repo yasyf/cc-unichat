@@ -12127,6 +12127,491 @@ async def test_drive_shell_defers_unsafe_evidence_handoff_routes_generic_pages_a
 
 
 @pytest.mark.anyio
+async def test_drive_shell_decision_lead_page_link_opens_classic_and_returns_on_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: 1_700_000_262.0)
+    daemon.submit("owner.said", "web/da", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit(
+        "page",
+        d_a,
+        {"title": "Archive status", "blocks": [{"kind": "text", "text": "Current replication health."}]},
+    )
+    status_page = f"page-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [
+                    {
+                        "kind": "text",
+                        "text": f"Check {{{status_page}|the status page}} and {{not-a-route|plain note}} before deciding.",
+                    },
+                    {"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]},
+                ],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    orig_served = web.served
+    probe_html = b'<!doctype html><html><body style="margin:0"><iframe id="app" src="about:blank" style="width:1280px;height:720px;border:0"></iframe></body></html>'
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/probe.html":
+            return 200, picture.response(200, probe_html, "text/html")
+        return orig_served(path, token, accept)
+
+    monkeypatch.setattr(web, "served", wrapped_served)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+    wait_js = f"""(async () => {{
+      const dA = {json.dumps(d_a)}, decA = {json.dumps(dec_a)};
+      const frame = document.getElementById('app');
+      const doc = () => frame.contentDocument, win = () => frame.contentWindow;
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => {{
+          let ok = false;
+          try {{ ok = Boolean(pred()); }} catch {{}}
+          if (ok) r();
+          else if (performance.now() > end) rej(new Error(`timeout:${{label}}`));
+          else requestAnimationFrame(tick);
+        }};
+        tick();
+      }});
+
+      frame.src = `/?shell=drive&clearCache=1#/queue/${{decA}}?drive=${{dA}}`;
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-lead .ds-diff a.ds-evidence-link'), 'lead-link');
+      const leadP = doc().querySelector('.ds-lead .ds-diff');
+      const links = [...leadP.querySelectorAll('a.ds-evidence-link')];
+      const lead = {{
+        text: leadP.textContent.trim(),
+        links: links.map((a) => ({{ text: a.textContent.trim(), href: a.getAttribute('href') }})),
+      }};
+      links[0].click();
+      await waitFor(() => win().location.search === '' && doc()?.querySelector('#cc-page-view') && doc()?.querySelector('#page-heading h1')?.textContent?.includes('Archive status'), 'classic-page');
+      const classic = {{
+        search: win().location.search,
+        hashPath: win().location.hash.split('?')[0],
+        heading: doc().querySelector('#page-heading h1')?.textContent?.trim() ?? '',
+        hasPick: Boolean(doc().querySelector('.ds-pick-btn')),
+      }};
+      win().history.back();
+      await waitFor(() => win().location.search.includes('shell=drive') && doc()?.querySelector('.ds-question')?.textContent?.includes('Keep weekly archive?') && doc()?.querySelector('.ds-lead .ds-diff a.ds-evidence-link'), 'back-decision');
+      const afterBack = {{
+        shell: doc()?.documentElement?.dataset?.shell ?? null,
+        question: doc().querySelector('.ds-question')?.textContent?.trim() ?? '',
+        leadHref: doc().querySelector('.ds-lead .ds-diff a.ds-evidence-link')?.getAttribute('href') ?? '',
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{ lead, classic, afterBack }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(f"{base}probe.html", tmp_path / "lead-page-link", size=(1280, 720), wait=wait_js)
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert got["lead"] == {
+        "text": "Check the status page and plain note before deciding.",
+        "links": [{"text": "the status page", "href": f"/#/page/{status_page}"}],
+    }
+    assert got["classic"] == {
+        "search": "",
+        "hashPath": f"#/page/{status_page}",
+        "heading": "Archive status",
+        "hasPick": False,
+    }
+    assert got["afterBack"] == {
+        "shell": "drive",
+        "question": "Keep weekly archive?",
+        "leadHref": f"/#/page/{status_page}",
+    }
+
+
+@pytest.mark.anyio
+async def test_drive_shell_phone_lead_third_line_link_and_citation_via_trusted_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/cedar", {"text": "Cedar archive"})
+    d_a = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d_a, {"question": "route", "lane": "lane-cedar", "channel": None})
+    daemon.submit("task", d_a, {"brief": "Archive snapshot layout", "needs": {"node": "work"}})
+    daemon.submit(
+        "page",
+        d_a,
+        {"title": "Archive status", "blocks": [{"kind": "text", "text": "Current replication health."}]},
+    )
+    status_page = f"page-{daemon.state.seq}"
+    long_ruling = " ".join(
+        f"Retention check {i}: keep archive batches bounded and verifiable before rotating snapshots."
+        for i in range(1, 25)
+    )
+    lead_text = (
+        "Weekly archive rotation changes how long nightly snapshots remain mirrored across warm replicas "
+        "before pruning older regional segments, so review "
+        f"{{ruling-9|batch ceiling}} and {{{status_page}|status page}}."
+    )
+    daemon.submit(
+        "decide",
+        d_a,
+        {
+            "doc": {
+                "title": "Keep weekly archive?",
+                "blocks": [
+                    {"kind": "text", "text": lead_text},
+                    {"kind": "options", "options": [{"label": "Keep"}, {"label": "Daily"}]},
+                ],
+            }
+        },
+    )
+    dec_a = f"dec-{daemon.state.seq}"
+    daemon.finish(
+        daemon.state.put(
+            Ruling(
+                id="ruling-9",
+                wait=None,
+                words=long_ruling,
+                scope="cedar-cap",
+                at=1_700_000_100.0,
+                source="note-9",
+            )
+        )
+    )
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    cite_sel = '.ds-lead .ds-diff .cite-link[data-lead-cite="ruling-9"]'
+    link_sel = ".ds-lead .ds-diff a.ds-evidence-link"
+
+    async def drive_phone_lead(
+        devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object
+    ) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        metrics = {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": True}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+
+        raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        tab_key = {"key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9}
+        enter_key = {"key": "Enter", "code": "Enter", "text": "\r", "windowsVirtualKeyCode": 13}
+        esc_key = {"key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}
+
+        async def press(key: dict[str, object]) -> None:
+            for kind in ("keyDown", "keyUp"):
+                await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
+
+        async def click_inline(sel: str, label: str) -> None:
+            expr = f"""(async () => {{
+              const el = document.querySelector({json.dumps(sel)});
+              if (!el) return null;
+              const r0 = el.getClientRects()[0] ?? el.getBoundingClientRect();
+              if (!r0 || r0.width <= 0 || r0.height <= 0) return null;
+              if (r0.top < 72 || r0.bottom > window.innerHeight - 72) {{
+                el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                await {raf2};
+              }}
+              const r = el.getClientRects()[0] ?? el.getBoundingClientRect();
+              const x = r.left + r.width / 2, y = r.top + r.height / 2;
+              const hit = document.elementFromPoint(x, y);
+              if (!hit || !el.contains(hit)) return null;
+              return [x, y];
+            }})()"""
+            x, y = await _cdp_poll(devtools, session, expr, f"inline-hit:{label}")
+            await _cdp_click(devtools, session, float(x), float(y))
+
+        async def click_el(sel: str, label: str) -> None:
+            x, y = await _cdp_hit(devtools, session, f"document.querySelector({json.dumps(sel)})", label)
+            await _cdp_click(devtools, session, x, y)
+
+        async def tab_to(sel: str, label: str, limit: int = 20) -> None:
+            for _ in range(limit):
+                await press(tab_key)
+                if await devtools.evaluate(
+                    f"Boolean(document.activeElement?.matches?.({json.dumps(sel)}))", session
+                ):
+                    return
+            raise AssertionError(f"tab-target-not-reached:{label}")
+
+        async def arm_trusted() -> None:
+            await devtools.evaluate(
+                """(() => {
+                  if (window.__leadTrustedArmed) return;
+                  window.__leadTrustedArmed = true;
+                  const rec = (tag) => {
+                    const log = JSON.parse(sessionStorage.getItem('leadTrusted') || '[]');
+                    log.push(tag);
+                    sessionStorage.setItem('leadTrusted', JSON.stringify(log));
+                  };
+                  window.addEventListener('click', (e) => {
+                    if (!e.isTrusted) return;
+                    const mode = e.detail > 0 ? 'pointer' : 'key';
+                    if (e.target?.closest?.('[data-lead-cite="ruling-9"]')) rec(`cite-${mode}`);
+                    if (e.target?.closest?.('.ds-lead .ds-diff a.ds-evidence-link')) rec(`link-${mode}`);
+                  }, true);
+                })()""",
+                session,
+            )
+
+        async def wait_drive_ready(tag: str) -> None:
+            await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => location.search.includes('shell=drive')
+                  && Boolean(document.querySelector({json.dumps(cite_sel)}))
+                  && Boolean(document.querySelector({json.dumps(link_sel)})))()""",
+                f"drive-ready:{tag}",
+            )
+            await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+            await arm_trusted()
+
+        async def wait_classic(tag: str) -> dict[str, Any]:
+            return await _cdp_poll(
+                devtools,
+                session,
+                """(() => {
+                  const heading = document.querySelector('#page-heading h1')?.textContent?.trim() ?? '';
+                  if (location.search !== '' || !heading.includes('Archive status')) return null;
+                  return {
+                    search: location.search,
+                    hashPath: location.hash.split('?')[0],
+                    heading,
+                    hasPick: Boolean(document.querySelector('.ds-pick-btn')),
+                  };
+                })()""",
+                f"classic:{tag}",
+            )
+
+        await wait_drive_ready("init")
+        await devtools.evaluate("sessionStorage.removeItem('leadTrusted'); true", session)
+        layout = await devtools.evaluate(
+            f"""(() => {{
+              const p = document.querySelector('.ds-lead .ds-diff');
+              const pr = p.getBoundingClientRect();
+              const lh = parseFloat(getComputedStyle(p).lineHeight);
+              const cb = p.querySelector({json.dumps(cite_sel)}).getClientRects()[0];
+              const lb = p.querySelector({json.dumps(link_sel)}).getClientRects()[0];
+              return {{
+                unclipped: p.scrollHeight <= p.clientHeight + 1,
+                citeLine: Math.floor((cb.top - pr.top + 2) / lh) + 1,
+                linkLine: Math.floor((lb.top - pr.top + 2) / lh) + 1,
+                citeInside: cb.top >= pr.top - 1 && cb.bottom <= pr.bottom + 1,
+                linkInside: lb.top >= pr.top - 1 && lb.bottom <= pr.bottom + 1,
+              }};
+            }})()""",
+            session,
+        )
+
+        await click_inline(cite_sel, "pointer-cite")
+        open_check = await _cdp_poll(
+            devtools,
+            session,
+            f"""(async () => {{
+              const panel = document.querySelector('.ds-lead .ds-lead-cite');
+              const pick = document.querySelector('.ds-pick-btn[data-answer="{dec_a}"]');
+              if (!panel || !pick) return null;
+              await {raf2};
+              const panelRect = panel.getBoundingClientRect();
+              const pickRect = pick.getBoundingClientRect();
+              const hit = document.elementFromPoint(pickRect.left + pickRect.width / 2, pickRect.top + pickRect.height / 2);
+              return {{
+                popoverOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+                expanded: document.querySelector({json.dumps(cite_sel)})?.getAttribute('aria-expanded'),
+                hasStart: panel.textContent.includes('Retention check 1:'),
+                hasEnd: panel.textContent.includes('Retention check 24:'),
+                panelBottom: Math.round(panelRect.bottom),
+                pickTop: Math.round(pickRect.top),
+                pickHit: Boolean(hit && pick.contains(hit)),
+                overflowX: document.documentElement.scrollWidth > window.innerWidth,
+                pageHref: document.querySelector({json.dumps(link_sel)})?.getAttribute('href') ?? '',
+              }};
+            }})()""",
+            "cite-open",
+        )
+
+        await click_el(f'.ds-pick-btn[data-answer="{dec_a}"]', "pointer-pick")
+        undo_check = await _cdp_poll(
+            devtools,
+            session,
+            f"""(async () => {{
+              const undo = document.querySelector('[data-undo="{dec_a}"]:not([disabled])');
+              const panel = document.querySelector('.ds-lead .ds-lead-cite');
+              if (!undo || !panel) return null;
+              await {raf2};
+              const panelRect = panel.getBoundingClientRect();
+              const undoRect = undo.getBoundingClientRect();
+              const hit = document.elementFromPoint(undoRect.left + undoRect.width / 2, undoRect.top + undoRect.height / 2);
+              return {{
+                panelOpen: Boolean(panel),
+                panelBottom: Math.round(panelRect.bottom),
+                undoTop: Math.round(undoRect.top),
+                undoHit: Boolean(hit && undo.contains(hit)),
+              }};
+            }})()""",
+            "undo-ready",
+        )
+
+        await click_el(f'[data-undo="{dec_a}"]', "pointer-undo")
+        await _cdp_poll(
+            devtools,
+            session,
+            f'Boolean(document.querySelector(\'.ds-pick-btn[data-answer="{dec_a}"]:not([disabled])\'))',
+            "pick-restored",
+        )
+        await click_el(f'[data-close-lead-cite="{dec_a}"]', "pointer-close-cite")
+        closed_check = await _cdp_poll(
+            devtools,
+            session,
+            f"""(() => !document.querySelector('.ds-lead .ds-lead-cite') ? ({{
+              expanded: document.querySelector({json.dumps(cite_sel)})?.getAttribute('aria-expanded'),
+              hasPanel: Boolean(document.querySelector('.ds-lead .ds-lead-cite')),
+            }}) : null)()""",
+            "cite-closed",
+        )
+
+        await devtools.evaluate("document.querySelector('.ds-switcher .drive-trigger')?.focus(); true", session)
+        await tab_to(cite_sel, "tab-cite")
+        await press(enter_key)
+        key_cite_open = await _cdp_poll(
+            devtools,
+            session,
+            f"""(() => {{
+              const panel = document.querySelector('.ds-lead .ds-lead-cite');
+              if (!panel) return null;
+              return {{
+                popoverOpen: Boolean(document.querySelector('#cite-popover:not([hidden])')),
+                expanded: document.querySelector({json.dumps(cite_sel)})?.getAttribute('aria-expanded'),
+                hasEnd: panel.textContent.includes('Retention check 24:'),
+              }};
+            }})()""",
+            "key-cite-open",
+        )
+        await press(esc_key)
+        key_cite_closed = await _cdp_poll(
+            devtools,
+            session,
+            f"""(() => !document.querySelector('.ds-lead .ds-lead-cite') ? ({{
+              expanded: document.querySelector({json.dumps(cite_sel)})?.getAttribute('aria-expanded'),
+              focusedCite: Boolean(document.activeElement?.matches?.({json.dumps(cite_sel)})),
+            }}) : null)()""",
+            "key-cite-closed",
+        )
+
+        await tab_to(link_sel, "tab-link", limit=5)
+        await press(enter_key)
+        key_link_classic = await wait_classic("key-link")
+        await devtools.evaluate("history.back(); true", session)
+        await wait_drive_ready("after-key-back")
+
+        await click_inline(link_sel, "pointer-link")
+        pointer_link_classic = await wait_classic("pointer-link")
+        await devtools.evaluate("history.back(); true", session)
+        await wait_drive_ready("after-pointer-back")
+
+        after_back = await devtools.evaluate(
+            f"""(() => ({{
+              shell: document.documentElement.dataset.shell ?? null,
+              question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+              leadHref: document.querySelector({json.dumps(link_sel)})?.getAttribute('href') ?? '',
+              trusted: JSON.parse(sessionStorage.getItem('leadTrusted') || '[]'),
+            }}))()""",
+            session,
+        )
+        return json.dumps(
+            {
+                "layout": layout,
+                "openCheck": open_check,
+                "undoCheck": undo_check,
+                "closedCheck": closed_check,
+                "keyCiteOpen": key_cite_open,
+                "keyCiteClosed": key_cite_closed,
+                "keyLinkClassic": key_link_classic,
+                "pointerLinkClassic": pointer_link_classic,
+                "afterBack": after_back,
+            }
+        ), b""
+
+    monkeypatch.setattr(picture, "drive", drive_phone_lead)
+    try:
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_a}?drive={d_a}",
+            tmp_path / "phone-lead-cite",
+            size=(390, 844),
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    assert got["layout"]["unclipped"] is True
+    assert got["layout"]["citeLine"] >= 3 and got["layout"]["linkLine"] >= 3
+    assert got["layout"]["citeInside"] is True and got["layout"]["linkInside"] is True
+    assert got["openCheck"]["popoverOpen"] is False
+    assert got["openCheck"]["expanded"] == "true"
+    assert got["openCheck"]["hasStart"] is True and got["openCheck"]["hasEnd"] is True
+    assert got["openCheck"]["panelBottom"] <= got["openCheck"]["pickTop"]
+    assert got["openCheck"]["pickHit"] is True
+    assert got["openCheck"]["overflowX"] is False
+    assert got["openCheck"]["pageHref"] == f"/#/page/{status_page}"
+    assert got["undoCheck"]["panelOpen"] is True
+    assert got["undoCheck"]["panelBottom"] <= got["undoCheck"]["undoTop"]
+    assert got["undoCheck"]["undoHit"] is True
+    assert got["closedCheck"] == {"expanded": "false", "hasPanel": False}
+    assert got["keyCiteOpen"] == {"popoverOpen": False, "expanded": "true", "hasEnd": True}
+    assert got["keyCiteClosed"] == {"expanded": "false", "focusedCite": True}
+    expected_classic = {
+        "search": "",
+        "hashPath": f"#/page/{status_page}",
+        "heading": "Archive status",
+        "hasPick": False,
+    }
+    assert got["keyLinkClassic"] == expected_classic
+    assert got["pointerLinkClassic"] == expected_classic
+    assert got["afterBack"] == {
+        "shell": "drive",
+        "question": "Keep weekly archive?",
+        "leadHref": f"/#/page/{status_page}",
+        "trusted": ["cite-pointer", "cite-key", "link-key", "link-pointer"],
+    }
+    assert daemon.state[dec_a].open is True
+
+
+@pytest.mark.anyio
 async def test_drive_shell_hands_off_generated_and_direct_collection_links_to_classic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -14270,6 +14755,138 @@ async def test_drive_shell_refreshes_displayed_evidence_after_edit_and_bound_row
     assert "Audit snapshot lock" in got["afterBound"]["text"]
     assert got["afterBound"]["sameEl"] is True and got["afterBound"]["open"] is True
     assert edit_seq_after_edit and daemon.state[page_id].edit == edit_seq_after_edit[0]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_omits_empty_automatic_fold_and_renders_authored_evidence_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/d1", {"text": "Quartz backup schedule"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-quartz", "channel": None})
+    daemon.submit("task", d1, {"brief": "Measure backup ratios", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Rotate snapshot keys?",
+                "blocks": [
+                    {"kind": "text", "text": "Key rotation applies on the next nightly run."},
+                    {"kind": "options", "options": [{"label": "Rotate weekly"}, {"label": "Keep monthly"}]},
+                ],
+            }
+        },
+    )
+    dec_auto = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Compress cold backups?",
+                "blocks": [
+                    {"kind": "text", "text": "Cold archives hold 90 days of hourly dumps."},
+                    {"kind": "text", "text": "Extra card note on storage quota."},
+                    {"kind": "options", "options": [{"label": "Use zstd"}, {"label": "Keep raw"}]},
+                ],
+            }
+        },
+    )
+    dec_authored = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec_authored,
+        {
+            "page": f"page-{dec_authored}",
+            "title": "Compress cold backups?",
+            "summary": "Authored compression summary.",
+            "blocks": [{"kind": "text", "text": "Authored benchmark paragraph."}],
+        },
+    )
+
+    fetched: list[str] = []
+    orig_item_row = web.item_row
+
+    def track_item(state: Any, item_id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
+        fetched.append(item_id)
+        return orig_item_row(state, item_id, at, log)
+
+    monkeypatch.setattr(web, "item_row", track_item)
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = f"""(async () => {{
+      const autoPage = {json.dumps(f"page-{dec_auto}")}, decAuthored = {json.dumps(dec_authored)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label, ms = 8000) => new Promise((r, rej) => {{
+        const end = performance.now() + ms;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error(`timeout:${{label}}`)) : requestAnimationFrame(tick)
+        );
+        tick();
+      }});
+      await window.__ccuReady();
+      const settled = () => performance.getEntriesByType('resource')
+        .some((e) => e.name.endsWith(`/api/item/${{autoPage}}`) && e.responseEnd > 0);
+      await waitFor(() => (
+        (document.querySelector('.ds-question')?.textContent ?? '').includes('Rotate snapshot keys?')
+        && settled()
+      ), 'auto-settled');
+      await raf2();
+      const auto = {{
+        hasFold: Boolean(document.querySelector('.ds-detail-fold')),
+        hasCcPage: Boolean(document.querySelector('#ds-cc-page')),
+      }};
+      document.querySelector(`.ds-nav-list a[href*="${{decAuthored}}"]`).click();
+      const ccText = () => document.querySelector('#ds-cc-page')?.shadowRoot?.textContent ?? '';
+      await waitFor(() => (
+        (document.querySelector('.ds-question')?.textContent ?? '').includes('Compress cold backups?')
+        && Boolean(document.querySelector('.ds-detail-fold > summary'))
+        && ccText().includes('Authored benchmark paragraph.')
+        && ccText().includes('Authored compression summary.')
+      ), 'authored-settled');
+      document.querySelector('.ds-detail-fold > summary').click();
+      await raf2();
+      const authored = {{
+        open: Boolean(document.querySelector('.ds-detail-fold')?.open),
+        lightText: document.querySelector('.ds-detail-body')?.textContent ?? '',
+        shadowText: ccText(),
+      }};
+      document.documentElement.dataset.probe = JSON.stringify({{ auto, authored }});
+    }})()"""
+
+    try:
+        dom, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue/{dec_auto}?drive={d1}",
+            tmp_path / "evidence-body",
+            size=(1280, 720),
+            wait=wait_js,
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    assert f"page-{dec_auto}" in fetched and f"page-{dec_authored}" in fetched
+    assert got["auto"] == {"hasFold": False, "hasCcPage": False}
+    assert got["authored"]["open"] is True
+    assert got["authored"]["lightText"].count("Extra card note on storage quota.") == 1
+    assert "Cold archives hold 90 days of hourly dumps." not in got["authored"]["lightText"]
+    assert "Authored compression summary." not in got["authored"]["lightText"]
+    assert got["authored"]["shadowText"].count("Authored compression summary.") == 1
+    assert got["authored"]["shadowText"].count("Authored benchmark paragraph.") == 1
 
 
 @pytest.mark.anyio

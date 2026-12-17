@@ -377,6 +377,30 @@ html[data-shell="drive"] .app-shell {
   color: #3f4b43;
 }
 
+.ds-lead-cite {
+  padding: 10px 12px;
+  border: 1px solid #d5ddd6;
+  border-radius: 10px;
+  background: #f9fbf8;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ds-lead-cite-body {
+  max-height: min(30vh, 200px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.ds-lead-cite-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
 .ds-rec-banner {
   padding: 8px 12px;
   border-radius: 9px;
@@ -1083,6 +1107,9 @@ html[data-shell="drive"] .app-shell {
 
   .ds-diff {
     font-size: 12px;
+  }
+
+  .ds-diff:not(:has(a, button)) {
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
