@@ -7214,7 +7214,7 @@ async def test_drive_switch_shows_destination_loading_and_retires_old_stream(tmp
 @pytest.mark.parametrize(
     "case",
     ["own", "conflict", "decision", "pr", "loading-item", "loading-page", "alias-loading", "alias", "alias-card"]
-    + ["queue", "lane"],
+    + ["queue", "lane", "first-item", "first-alias"],
 )
 async def test_u_and_footer_undo_only_the_decision_the_view_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, size: tuple[int, int]
@@ -7249,6 +7249,8 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
         "loading-item": (gone, f"#/item/{gone}", [gone]),
         "loading-page": (gone, f"#/page/page-{gone}", [gone, f"page-{gone}"]),
         "alias-loading": (gone, f"#/item/page-{gone}", [gone, f"page-{gone}"]),
+        "first-item": (gone, f"#/item/{gone}", []),
+        "first-alias": (gone, f"#/item/page-{gone}", []),
         "alias": (open_id, f"#/item/page-{open_id}", []),
         "alias-card": (open_id, f"#/item/page-{open_id}", []),
         "queue": (open_id, f"#/queue/{open_id}", []),
@@ -7259,9 +7261,20 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
     frames = """window.frames = 0;
+      window.holdStream = false;
+      window.queued = [];
       window.EventSource = class extends EventSource {
-        constructor(...args) { super(...args); this.addEventListener("message", () => { window.frames += 1; }); }
-      };"""
+        constructor(...args) {
+          super(...args);
+          this.held = window.holdStream;
+          this.addEventListener("message", () => { window.frames += 1; });
+        }
+        addEventListener(type, fn, ...rest) {
+          const wrapped = (e) => (type === "message" && this.held ? queued.push(() => fn(e)) : fn(e));
+          super.addEventListener(type, wrapped, ...rest);
+        }
+      };
+      window.release = () => { holdStream = false; queued.splice(0).forEach((f) => f()); };"""
     setup = """(async () => {
       window.raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       window.find = (sel) => document.querySelector(sel)
@@ -7337,15 +7350,38 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
             await devtools.evaluate(
                 f'(async () => {{ await settled(); await until("[data-key=card-{answered}] .answered"); }})()', session
             )
-        await devtools.evaluate(f'location.hash = "{target}"', session)
+        steps = {}
+        if case.startswith("first-"):
+            x, y = await devtools.evaluate(point.replace("SEL", json.dumps("#receipt [data-undo]")), session)
+            hit = f"document.elementFromPoint({x}, {y})?.closest('[data-undo]')?.dataset.undo ?? null"
+            before = await look() | {"hit": await devtools.evaluate(hit, session)}
+            await devtools.evaluate(f'holdStream = true; location.hash = "{target}"', session)
+            await devtools.evaluate("(async () => { while (!queued.length) await raf2(); })()", session)
+            held = await look() | {"hit": await devtools.evaluate(hit, session)}
+            if size[0] < 600:
+                await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": True}, session)
+                for kind, points in (("touchStart", [{"x": x, "y": y}]), ("touchEnd", [])):
+                    await devtools.call("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points}, session)
+            else:
+                for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+                    at = {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}
+                    await devtools.call("Input.dispatchMouseEvent", at, session)
+            tapped = await look() | {"queued": await devtools.evaluate("queued.length > 0", session)}
+            await devtools.evaluate("window.mark = frames; release()", session)
+            await devtools.evaluate("(async () => { while (frames <= mark) await raf2(); })()", session)
+            steps = {"before": before, "held": held, "tap": tapped, "view": await look()}
+        else:
+            await devtools.evaluate(f'location.hash = "{target}"', session)
         ready = {
             "pr": "(async () => { while (frames <= answeredAt) await raf2(); })()",
             "loading-item": "(async () => { while (!held.length) await raf2(); })()",
             "loading-page": "(async () => { while (!held.length) await raf2(); })()",
             "alias-loading": "(async () => { while (!held.length) await raf2(); })()",
+            "first-item": "null",
+            "first-alias": "null",
         }.get(case, f'until("[data-key=card-{b if case in ("own", "conflict") else a}]")')
         await devtools.evaluate(ready, session)
-        steps = {"view": await look()}
+        steps = steps or {"view": await look()}
         if case == "alias-card":
             await devtools.evaluate("window.mark = frames", session)
             await click(f'.answered [data-undo="{a}"]')
@@ -7415,6 +7451,18 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
             "acts": [[f"answer:{a}", *first, f"undo:{a}"], [200, 200, 200]],
         },
         "queue": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
+        **{
+            name: {
+                "before": {**other, "undo": [b], "hit": b},
+                "held": {**other, "footer": "", "hit": None},
+                "tap": {**other, "footer": "", "queued": True},
+                "view": other,
+                "u": other,
+                "footer": other,
+                "acts": [first, [200]],
+            }
+            for name in ("first-item", "first-alias")
+        },
         "lane": {"view": other, "u": other, "footer": other, "acts": [first, [200]]},
     }
     assert got == expected[case]

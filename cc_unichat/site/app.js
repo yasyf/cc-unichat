@@ -3462,6 +3462,7 @@ function renderContext() {
 }
 
 function renderReceipt() {
+  if (!view) return patch('#receipt', '');
   const current = lastAnswer && receipts.get(lastAnswer.id);
   const decision = lastAnswer && decisionOf(lastAnswer.id);
   const superseded = lastAnswer?.answer_seq != null && decision?.answer_seq != null && decision.answer_seq !== lastAnswer.answer_seq;
@@ -4004,6 +4005,7 @@ function renderLoading(drive) {
   patch('#context', '');
   const ctx = $('#context');
   if (ctx) ctx.hidden = true;
+  renderReceipt();
   patch('#connection', '<span class="connection-dot"></span>Connecting');
   patch('#mobile-connection', '<span class="connection-dot"></span>Connecting');
   renderMap();
