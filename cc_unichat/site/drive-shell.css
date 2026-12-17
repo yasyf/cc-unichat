@@ -204,6 +204,7 @@ html[data-shell="drive"] .app-shell {
   gap: 20px;
   padding: 16px 24px 28px;
   align-items: start;
+  align-content: start;
 }
 
 .ds-body.ds-body-single {
