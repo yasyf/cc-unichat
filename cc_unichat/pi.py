@@ -60,11 +60,7 @@ def resolve_model(role: str, profile: Mapping[str, Any], lane_model: str | None 
         return p, m
     if spec.startswith(("gpt-", "o1", "o3", "o4")):
         return "openai", spec
-    return ("anthropic" if spec.startswith("claude-") else None), spec
-
-
-def provider_env(provider: str | None) -> set[str]:
-    return {"OPENAI_API_KEY"} if provider == "openai" else set()
+    return ("amazon-bedrock", f"us.anthropic.{spec}") if spec.startswith("claude-") else (None, spec)
 
 
 def resolve_binary() -> str:

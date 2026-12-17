@@ -632,7 +632,8 @@ def test_defect_12_pi_lane_model_only_overrides_owner() -> None:
     owner_prof = hosts.PROFILES["role"]["owner"]
     assert pi.is_pi("owner", owner_prof, "pi:haiku") is True
     assert pi.is_resident("owner", owner_prof, "pi:haiku") is True
-    assert pi.resolve_model("owner", owner_prof, "pi:haiku") == ("anthropic", "claude-haiku-5-5")
+    assert pi.resolve_model("owner", owner_prof, "pi:haiku") == ("amazon-bedrock", "us.anthropic.claude-haiku-5-5")
+    assert pi.resolve_model("owner", owner_prof, "pi:claude-sonnet-5-5") == ("amazon-bedrock", "us.anthropic.claude-sonnet-5-5")
 
     for role in ("find", "operator", "research", "review", "side"):
         prof = hosts.PROFILES["role"][role]
