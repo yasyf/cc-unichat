@@ -7095,7 +7095,7 @@ async def test_wide_mermaid_shows_scroll_cue_and_fade_at_390(tmp_path: Path) -> 
     assert start["hasBoxClass"] is True and start["barOutsideBox"] is True
     assert 0 < start["clientWidth"] < 390 and start["scrollWidth"] > start["clientWidth"] + 100
     assert start["scrollLeft"] is None and start["scrollRight"] == "1"
-    assert start["hintText"] == "Scroll →" and start["hintDisplay"] == "inline-flex" and start["hintWidth"] > 0
+    assert start["hintText"] == "Scroll →" and start["hintDisplay"] == "flex" and start["hintWidth"] > 0
     assert start["hintBelowFrame"] is True and start["barBelowHint"] is True
     assert start["afterContent"] == '""' and start["afterOpacity"] == "1" and "linear-gradient" in start["afterBg"]
     assert start["beforeContent"] == '""' and start["beforeOpacity"] == "0"
