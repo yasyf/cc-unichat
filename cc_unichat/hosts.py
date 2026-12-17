@@ -433,8 +433,13 @@ class CursorCloud:
 
     async def followup(self, aid: str, text: str, *, steer: bool = False) -> dict[str, Any]:
         body = {"prompt": {"text": text}} | ({"delivery": "steer"} if steer else {})
-        r = await self.call("POST", f"/v1/agents/{aid}/runs", ok=() if steer else (409,), json=body)
-        return await self.followup(aid, text, steer=True) if r.status_code == 409 else r.json()
+        r = await self.call("POST", f"/v1/agents/{aid}/runs", ok=(409,), json=body)
+        if r.status_code == 409 and "agent_archived" in r.text:
+            await self.call("POST", f"/v1/agents/{aid}/unarchive")
+            r = await self.call("POST", f"/v1/agents/{aid}/runs", ok=(409,), json=body)
+        if r.status_code == 409 and not steer:
+            return await self.followup(aid, text, steer=True)
+        return r.raise_for_status().json()
 
     async def status(self, aid: str, rid: str | None = None) -> dict[str, Any]:
         if not rid and not (rid := (a := (await self.call("GET", f"/v1/agents/{aid}")).json()).get("latestRunId")):

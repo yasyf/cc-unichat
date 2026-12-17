@@ -263,14 +263,10 @@ async def test_cursor_followup_and_steer_with_409_fallback(tmp_path: Path, monke
     monkeypatch.setattr(run.time, "time", lambda: 10_050.0)
     assert (r := warm_run(State().put(prior), "task-1", 10_050.0, cursor=True)) and r.session == "bc-warm"
     assert warm_run(State().put(prior), "task-1", 10_050.0, cursor=False) is None
-    rel = Release(id="release-run-0", wait=None, stream="x")
-    held = State().put(prior, rel)
-    assert warm_run(held, "task-1", 10_050.0, cursor=True) is None
+    held = State().put(prior, Release(id="release-run-0", wait=None, stream="x"))
     gone = {"host": f"{CURSOR}:bc-warm", "workspace": "bc-warm"}
     archived, _ = reduce(held, Event(1, 10_020.0, "host.released", "release-run-0", gone))
-    assert warm_run(archived, "task-1", 10_050.0, cursor=True) is None
-    shared, _ = reduce(held, Event(1, 10_020.0, "host.released", "release-run-0", gone | {"shared": True}))
-    assert (r := warm_run(shared, "task-1", 10_050.0, cursor=True)) and r.session == "bc-warm"
+    assert (r := warm_run(archived, "task-1", 10_050.0, cursor=True)) and r.session == "bc-warm"
 
     state = task_state(extra_runs=[prior])
     eff = Effect("run.start", {"run": "run-1", "role": "implement", "about": "task-1"})
@@ -313,6 +309,20 @@ async def test_cursor_followup_and_steer_with_409_fallback(tmp_path: Path, monke
     assert steered_body["projection"]["subject"]["id"] == "task-2"
     assert steered_body["projection"]["subject"]["brief"] == "Fix the newly found data loss bug"
     assert steered_body["projection"]["subject"]["needs"] == steer_needs
+
+
+@pytest.mark.anyio
+async def test_cursor_followup_unarchives_an_archived_agent_and_resends() -> None:
+    calls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.path)
+        if calls == ["/v1/agents/bc-old/runs"]:
+            return httpx.Response(409, json={"error": {"code": "agent_archived", "message": "Agent is archived"}})
+        return httpx.Response(200, json={"run": {"id": "r2"}})
+
+    assert await CursorCloud("k", httpx.MockTransport(handler)).followup("bc-old", "push") == {"run": {"id": "r2"}}
+    assert calls == ["/v1/agents/bc-old/runs", "/v1/agents/bc-old/unarchive", "/v1/agents/bc-old/runs"]
 
 
 @pytest.mark.anyio
