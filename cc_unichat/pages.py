@@ -166,7 +166,7 @@ def held_on(state: State, ids: Iterable[str], at: float = 0.0) -> str | None:
     if not (h := next((s for i in ids if isinstance(s := state.subjects.get(i), Hold) and s.open), None)):
         return None
     if (due := h.wait.deadline) is None:
-        return h.why
+        return f"{h.why}, frees unknown"
     same = not at or clock(state, due, "%Y-%m-%d") == clock(state, at, "%Y-%m-%d")
     return f"{h.why}, frees {clock(state, due, '%-I:%M %p %Z' if same else '%b %-d %-I:%M %p %Z')}"
 

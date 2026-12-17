@@ -14,7 +14,7 @@ from cc_unichat import changes, cli, drive, hosts, pages, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Run, State, Task, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Lane, Run, State, Task, Wait, until
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_reduce import ASKED, Story, refusal
 
@@ -8298,4 +8298,54 @@ async def test_boat_start_window_hold_waits_until_frees_at_and_recovers_jobs_and
             await asyncio.gather(*daemon.running, return_exceptions=True)
         if daemon.timer is not None:
             daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+def test_show_json_and_task_resolve_hold_box_waits_and_unknown_provider_time(tmp_path: Path) -> None:
+    now, frees_at = 1797462000.0, 1797465600.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: now)
+    try:
+        daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT)
+        known = Hold(id=hosts.HOLD_BOX, wait=Wait(deadline=frees_at), why="Box start limit (day, limit 924)")
+        daemon.state = daemon.state.put(
+            Lane(id="lane-a", wait=OWNER, channel="C1"),
+            Ask(id="ask-1", wait=OWNER, words="run box work", source="ask-1", lane="lane-a"),
+            known,
+            Task(id="task-1", wait=until(hosts.HOLD_BOX), ask="ask-1", lane="lane-a", brief="box job", role="job"),
+            Task(id="task-2", wait=until("run-2"), ask="ask-1", lane="lane-a", brief="held run", role="job"),
+            Run(id="run-2", wait=until(hosts.HOLD_BOX), role="job", about="task-2", lane="lane-a", held={}),
+        )
+        want = {
+            "id": hosts.HOLD_BOX,
+            "why": known.why,
+            "until": frees_at,
+            "frees": spend.clock(daemon.state, frees_at),
+        }
+        bare = daemon.answer({"kind": "show", "subject": "", "data": {"json": True}})
+        assert bare["held"] == ["run-2", "task-1"] and bare["holds"] == [want]
+        assert daemon.answer({"kind": "show", "subject": "task-1"})["hold"] == want
+        assert daemon.answer({"kind": "show", "subject": "task-2"})["hold"] == want
+        assert not dangling(daemon.state) and not stalled(daemon.state)
+
+        unknown = Hold(id=hosts.HOLD_BOX, wait=OWNER, why="Box start limit")
+        daemon.state = daemon.state.put(unknown)
+        want_unknown = {"id": hosts.HOLD_BOX, "why": unknown.why, "until": None, "frees": "unknown"}
+        bare_u = daemon.answer({"kind": "show", "subject": "", "data": {"json": True}})
+        assert bare_u["held"] == ["run-2", "task-1"] and bare_u["holds"] == [want_unknown]
+        assert daemon.answer({"kind": "show", "subject": "task-1"})["hold"] == want_unknown
+        assert f"{hosts.HOLD_BOX}  {unknown.why}, frees unknown" in spend.live(daemon.state, now)
+        assert run.projection(daemon.state, "lane-a")["holds"] == [want_unknown]
+        assert pages.held_on(daemon.state, daemon.state["task-1"].wait.until, now) == f"{unknown.why}, frees unknown"
+        assert not dangling(daemon.state) and not stalled(daemon.state)
+
+        daemon.state = daemon.state.put(
+            replace(unknown, wait=None),
+            replace(daemon.state["task-1"], wait=OWNER),
+            replace(daemon.state["run-2"], wait=None, held=None, outcome="ok"),
+            replace(daemon.state["task-2"], wait=None, outcome="ok"),
+        )
+        bare_done = daemon.answer({"kind": "show", "subject": "", "data": {"json": True}})
+        assert bare_done["held"] == [] and "holds" not in bare_done
+        assert "hold" not in daemon.answer({"kind": "show", "subject": "task-1"})
+    finally:
         daemon.log.db.close()
