@@ -6,7 +6,7 @@ import re
 import socket
 import time
 from collections.abc import Callable, Mapping
-from contextlib import closing, nullcontext
+from contextlib import closing, nullcontext, suppress
 from dataclasses import asdict
 from itertools import takewhile
 from pathlib import Path
@@ -20,7 +20,7 @@ from .log import Log
 from .model import Ask, Decision, Effect, Event, Lane, Run, State, Task
 
 Watcher = Callable[[State, State, Event], None]
-SLEPT, PUT_WAIT, START_PREP = 60.0, 25.0, 2
+SLEPT, PUT_WAIT, SHUTDOWN_WAIT, START_PREP = 60.0, 25.0, 5.0, 2
 STARTING = "daemon is starting up; try again shortly"
 TOOLS = frozenset(
     "say decide page task task.updated task.stopped lane.stopped ruling change.reported lane.configured context.put "
@@ -204,7 +204,9 @@ class Daemon:
         self.running: set[asyncio.Task[None]] = set()
         self.follows: dict[str, asyncio.Task[None]] = {}
         self.followers: dict[asyncio.Event, str] = {}
+        self.reading: set[asyncio.StreamWriter] = set()
         self.awake = asyncio.Event()
+        self.stopping = False
         self.publishing: dict[str, str] = {}
         self.prep: dict[str, asyncio.Semaphore] = {}
         self.watchers: list[Watcher] = []
@@ -476,7 +478,7 @@ class Daemon:
         return reply
 
     async def wait_ready(self) -> None:
-        while not self.ready:
+        while not self.ready and not self.stopping:
             self.awake.clear()
             await self.awake.wait()
 
@@ -501,14 +503,14 @@ class Daemon:
         moved, sent, seen = asyncio.Event(), int(body.get("lines") or 0), {}
         self.followers[moved] = task
         try:
-            while True:
+            while not self.stopping:
                 moved.clear()
                 lines, code = runner.box_lines(self.state, task, seen)
                 said = [*lines[sent:], *[f"exit {code}"] * (code is not None)]
                 writer.write("".join(f"{line}\n" for line in said).encode())
                 sent = max(sent, len(lines))
                 await writer.drain()
-                if code is not None:
+                if code is not None or self.stopping:
                     return
                 live = [Path(r.stream) for r in self.state.live(Run) if r.about == task and r.stream]
                 if not (live and live[-1].is_file()):
@@ -522,15 +524,41 @@ class Daemon:
         finally:
             self.followers.pop(moved, None)
 
+    async def shutdown(self, server: asyncio.Server) -> None:
+        server.close()
+        self.stopping = True
+        self.awake.set()
+        for moved in self.followers:
+            moved.set()
+        for writer in list(self.reading):
+            writer.close()
+        try:
+            await asyncio.wait_for(server.wait_closed(), SHUTDOWN_WAIT)
+        except TimeoutError:
+            server.abort_clients()
+            await server.wait_closed()
+
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            if not (line := await reader.readline()):
+            if self.stopping:
                 return
-            if line.startswith(b"POST /box "):
-                head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
-                hdrs = {k.strip().lower(): v.strip() for k, _, v in (h.partition(":") for h in head if h)}
-                body = json.loads(await reader.readexactly(int(hdrs.get("content-length", "0"))))
+            body: Mapping[str, Any] | None = None
+            self.reading.add(writer)
+            try:
+                if not (line := await reader.readline()):
+                    return
+                if line.startswith(b"POST /box "):
+                    head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
+                    hdrs = {k.strip().lower(): v.strip() for k, _, v in (h.partition(":") for h in head if h)}
+                    body = json.loads(await reader.readexactly(int(hdrs.get("content-length", "0"))))
+            finally:
+                self.reading.discard(writer)
+            if self.stopping:
+                return
+            if body is not None:
                 await self.wait_ready()
+                if self.stopping:
+                    return
                 r = self.state.subjects.get(body.get("run") or "")
                 caller = r if isinstance(r, Run) and r.open and hosts.local(r) else None
                 return await self.box(writer, caller, body, local=True)
@@ -549,3 +577,5 @@ class Daemon:
             pass
         finally:
             writer.close()
+            with suppress(ConnectionError):
+                await writer.wait_closed()
