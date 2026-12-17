@@ -1776,18 +1776,27 @@ window.addEventListener('message', (event) => {
 
 document.addEventListener('cc-open', (event) => openEvidenceRoute(event.detail?.route));
 
+function switchDrive(targetDrive) {
+  rememberDrive(targetDrive);
+  switcherFilter = '';
+  closeSwitcher(false);
+  const nextHash = withDrive('#/queue', targetDrive);
+  if (location.hash !== nextHash) location.hash = nextHash;
+  route = readRoute();
+  if (targetDrive !== streamDrive) {
+    focusId = null;
+    connectStream(targetDrive, '', true);
+  } else {
+    render();
+  }
+}
+
 document.addEventListener('click', (event) => {
   const driveLink = event.target.closest('.drive-link[data-drive]');
   if (driveLink) {
-    const targetDrive = driveLink.dataset.drive;
-    rememberDrive(targetDrive);
-    switcherFilter = '';
-    closeSwitcher(false);
-    const nextHash = withDrive('#/queue', targetDrive);
-    if (location.hash === nextHash && targetDrive !== streamDrive) {
-      event.preventDefault();
-      connectStream(targetDrive, '', true);
-    }
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    event.preventDefault();
+    switchDrive(driveLink.dataset.drive);
     return;
   }
   if (!event.target.closest('.ds-switcher')) closeSwitcher(false);
@@ -1883,7 +1892,7 @@ document.addEventListener('click', (event) => {
 
   const back = event.target.closest('[data-switch-back]');
   if (back) {
-    location.hash = withDrive('#/queue', back.dataset.switchBack);
+    switchDrive(back.dataset.switchBack);
     return;
   }
 
@@ -2016,7 +2025,7 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 's') { event.preventDefault(); openSwitcher(); return; }
   if (event.key === 'Escape' && switching?.fromDrive) {
     event.preventDefault();
-    location.hash = withDrive('#/queue', switching.fromDrive);
+    switchDrive(switching.fromDrive);
     return;
   }
   if (event.key === 'r' && switching) {
