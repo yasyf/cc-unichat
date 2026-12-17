@@ -98,6 +98,46 @@ def test_the_queue_puts_decisions_and_pr_approvals_together_most_urgent_first() 
     assert queue[2]["options"] == ["Merge", "Hold"]
 
 
+def test_queue_task_labels_prefer_bounded_advances_over_raw_title_and_brief() -> None:
+    story = Story()
+    story("owner.said", "web/1", text="Ship checkout redesign")
+    story("judge.answered", "ask-1", question="route", lane="lane-main", channel=None)
+    story("decide", "ask-1", doc=QUESTION | {"title": "Start staged rollout?"})
+    dec_adv = f"dec-{story.state.seq}"
+    story("decide", "ask-1", doc=QUESTION | {"title": "Keep legacy receipts?"})
+    dec_fb = f"dec-{story.state.seq}"
+    long_adv = (
+        "Confirm checkout receipts keep accurate totals across every regional billing cluster "
+        "after switching payment providers over"
+    )
+    story(
+        "task",
+        "ask-1",
+        brief="Verify task-9001 raw checkout deploy step",
+        advances="Keep confirmed totals visible during rollout",
+        after=[dec_adv],
+    )
+    t_adv = f"task-{story.state.seq}"
+    story.state = story.state.put(replace(story.state[t_adv], title="Run raw checkout check"))
+    story("task", "ask-1", brief="Verify task-9002 long advances", advances=long_adv, after=[dec_adv])
+    t_long = f"task-{story.state.seq}"
+    story("task", "ask-1", brief="Verify receipt emails arrive", after=[dec_fb])
+    t_fb = f"task-{story.state.seq}"
+
+    by_id = {row["id"]: row for row in web.project(story.state, 0.0)["queue"]}
+    assert by_id[dec_adv]["unlocks"] == [
+        {"id": t_adv, "kind": "task", "title": "Keep confirmed totals visible during rollout"},
+        {"id": t_long, "kind": "task", "title": "Confirm checkout receipts keep accurate totals across every…"},
+        {"id": "ask-1", "kind": "ask", "title": "Ship checkout redesign"},
+    ]
+    assert by_id[dec_adv]["why"] == "holds up “Keep confirmed totals visible during rollout” and 2 more"
+    assert by_id[dec_fb]["unlocks"] == [
+        {"id": t_fb, "kind": "task", "title": "Verify receipt emails arrive"},
+        {"id": "ask-1", "kind": "ask", "title": "Ship checkout redesign"},
+    ]
+    assert by_id[dec_fb]["why"] == "holds up “Verify receipt emails arrive” and “Ship checkout redesign”"
+
+
 def test_within_a_rank_what_blocks_more_comes_first() -> None:
     story = board()
     story("decide", "ask-1", doc=QUESTION | {"title": "Which flake?"})
