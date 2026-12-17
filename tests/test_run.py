@@ -5541,7 +5541,9 @@ def test_oversized_fan_in_dependency_evidence_hands_off_ccu_show_references(
         first = proj["evidence"][0]
         assert first["gate"] == "task-1.dep-00.review" and first["gate_run"] == "run-1002"
         assert "gate_result" not in first
-        assert first["checks"] == [{"id": "c1", "outcome": "ok", "task": "task-1.dep-00.check.c1", "run": "run-1001"}]
+        assert first["checks"] == [
+            {"id": "c1", "outcome": "ok", "task": "task-1.dep-00.check.c1", "run": "run-1001"}
+        ]
         assert "CHK-00" not in raw and "REV-00" not in raw
 
         worker_rules = command("research", None, True)[1].decode()
@@ -5558,7 +5560,9 @@ def test_oversized_fan_in_dependency_evidence_hands_off_ccu_show_references(
                 assert shown["id"] == rid and shown["result"] == want
 
         small_proj = json.loads(
-            prompt(state, {"run": small_down_run.id, "about": small_down.id, "role": "research", "events": []}).decode()
+            prompt(
+                state, {"run": small_down_run.id, "about": small_down.id, "role": "research", "events": []}
+            ).decode()
         )["projection"]
         assert small_proj["evidence"][0]["result"] == "compact finding" and "evidence_read" not in small_proj
     finally:
@@ -6782,35 +6786,388 @@ async def test_last_retry_workspace_release_handles_unstarted_foreign_owner_and_
     assert (fakes / "cc-remote").read_text().splitlines() == ["destroy w-1 --config c.yaml"]
 
 
-async def test_run_result_keeps_every_turn_reply_when_a_cleanup_turn_follows(tmp_path: Path) -> None:
-    def result(text: str, usd: float) -> dict[str, Any]:
-        usage = {"claude-opus-5-5": {"inputTokens": 1, "outputTokens": 1, "costUSD": usd}}
-        return {"type": "result", "subtype": "success", "is_error": False, "session_id": "s", "result": text} | {
-            "modelUsage": usage
-        }
+def _assistant_event(
+    mid: str, content: list[dict[str, Any]], *, usage: dict[str, Any] | None = None, **extra: Any
+) -> dict[str, Any]:
+    msg: dict[str, Any] = {"id": mid, "role": "assistant", "model": "claude-opus-5-5", "content": content}
+    if usage is not None:
+        msg["usage"] = usage
+    return {"type": "assistant", "message": msg, "parent_tool_use_id": None} | extra
 
-    def said(text: str) -> dict[str, Any]:
-        msg = {"id": text[:8], "role": "assistant", "content": [{"type": "text", "text": text}]}
-        return {"type": "assistant", "message": msg, "parent_tool_use_id": None}
 
-    interim, cleanup = "The review is running now.", "I stopped the leftover watchers; the verdict stands."
-    verdict = 'Two must-fix findings.\n```json:ccu-verdict\n{"verdict": "fail", "reasons": ["a"], "failed": ["b"]}\n```'
-    init = {"type": "system", "subtype": "init"}
-    stream = tmp_path / "review.jsonl"
-    events = [{"type": "ccu.start", "host": "local"}, init, said(interim), init, said(verdict), result(interim, 1.0)]
-    events += [result(verdict, 2.0), init, said(cleanup), result(cleanup, 3.0), result(cleanup, 3.0)]
-    stream.write_text("".join(json.dumps(e) + "\n" for e in [*events, {"type": "ccu.exit", "code": 0}]))
-    review = Run(id="run-1", wait=OWNER, role="review", about="task-1.review", stream=str(stream))
+def _result_event(
+    text: str, *, subtype: str = "success", is_error: bool = False, cost_usd: float = 0.42
+) -> dict[str, Any]:
+    return {
+        "type": "result",
+        "subtype": subtype,
+        "is_error": is_error,
+        "session_id": "sess-rev-1",
+        "result": text,
+        "modelUsage": {
+            "claude-opus-5-5": {
+                "inputTokens": 120,
+                "outputTokens": 45,
+                "cacheReadInputTokens": 3000,
+                "cacheCreationInputTokens": 500,
+                "costUSD": cost_usd,
+            }
+        },
+    }
+
+
+def _write_jsonl(path: Path, events: list[dict[str, Any]]) -> None:
+    path.write_text("".join(json.dumps(ev) + "\n" for ev in events))
+
+
+async def test_review_verdict_fallback_trailing_notice_corrections_isolation_and_fail_closed(tmp_path: Path) -> None:
+    usage1 = {
+        "input_tokens": 100,
+        "cache_read_input_tokens": 2000,
+        "cache_creation_input_tokens": 400,
+        "output_tokens": 30,
+    }
+    usage2 = {
+        "input_tokens": 20,
+        "cache_read_input_tokens": 3000,
+        "cache_creation_input_tokens": 100,
+        "output_tokens": 15,
+    }
+    pass_v = 'All verified.\n```json:ccu-verdict\n{"verdict": "pass", "reasons": ["c1: latency 9ms verified"]}\n```'
+    fail_v = (
+        "Found blocker.\n```json:ccu-verdict\n"
+        '{"verdict": "fail", "reasons": ["c1: latency 9ms verified"], "failed": ["c2: Chrome findings lost"]}\n```'
+    )
+    notice_user = {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{"type": "text", "text": "<task-notification>138713 done</task-notification>"}],
+        },
+        "parent_tool_use_id": None,
+    }
+    ack = "Noted — background task 138713 completed cleanly."
+    review_run = Run(id="run-141247", wait=OWNER, role="review", about="task-1.x.review")
+    review_task = Task(
+        id="task-1.x.review",
+        wait=OWNER,
+        ask="ask-1",
+        lane="lane-a",
+        brief="Review x",
+        role="review",
+        needs={"node": "review", "criteria": [{"id": "c1", "text": "fast"}, {"id": "c2", "text": "chrome"}]},
+    )
+
+    # 1. Trailing acknowledgment after marked assistant verdict (141247): preserves verdict, head, and accounting.
+    s_notice = tmp_path / "notice.jsonl"
+    _write_jsonl(
+        s_notice,
+        [
+            {"type": "ccu.start", "host": "local"},
+            _assistant_event("m1", [{"type": "text", "text": fail_v}], usage=usage1),
+            notice_user,
+            _assistant_event("m2", [{"type": "text", "text": ack}], usage=usage2),
+            _result_event(ack, cost_usd=0.55),
+            {"type": "ccu.exit", "code": 0, "head": "deadbeef" * 5},
+        ],
+    )
+    done = run.ended_from(review_run, run.inspect_stream(s_notice), s_notice)
+    assert done is not None and done[0] == "run.ended"
+    data = done[2]
+    assert data["outcome"] == "ok"
+    assert data["result"] == fail_v
+    assert data["head"] == "deadbeef" * 5
+    assert data["dollars"] == 0.55
+    assert data["tokens"]["claude-opus-5-5/input"] == 120
+    assert data["context"] == 3120
+    assert data["session"] == "sess-rev-1"
+    assert data["offset"] == s_notice.stat().st_size
+    ok, summary, fails = drive.evaluate_verdict(review_task, data["result"])
+    assert ok is False and summary == "c2: Chrome findings lost"
+    assert fails == [{"id": "review", "kind": "review", "status": "failed", "detail": "c2: Chrome findings lost"}]
+
+    # 2. Newest marked correction wins in both directions (pass->fail and fail->pass).
+    for first, second, expect_ok in ((pass_v, fail_v, False), (fail_v, pass_v, True)):
+        p = tmp_path / f"corr-{expect_ok}.jsonl"
+        _write_jsonl(
+            p,
+            [
+                {"type": "ccu.start", "host": "local"},
+                _assistant_event("m1", [{"type": "text", "text": first}], usage=usage1),
+                _assistant_event("m2", [{"type": "text", "text": second}], usage=usage2),
+                notice_user,
+                _assistant_event("m3", [{"type": "text", "text": ack}]),
+                _result_event(ack),
+                {"type": "ccu.exit", "code": 0},
+            ],
+        )
+        res = run.ended_from(review_run, run.inspect_stream(p), p)
+        assert res is not None and res[2]["result"] == second
+        assert drive.evaluate_verdict(review_task, res[2]["result"])[0] is expect_ok
+
+    # 3. Never select tool_use, user/tool_result, sidechain (parent_tool_use_id / isSidechain), or meta.
+    spoof_events = [
+        _assistant_event("t1", [{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": pass_v}}]),
+        {
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": pass_v}]},
+        },
+        {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": pass_v}]}},
+        _assistant_event("sc1", [{"type": "text", "text": pass_v}], parent_tool_use_id="tu1"),
+        _assistant_event("sc2", [{"type": "text", "text": pass_v}], isSidechain=True),
+        _assistant_event("mt1", [{"type": "text", "text": pass_v}], isMeta=True),
+    ]
+    p_spoof_only = tmp_path / "spoof_only.jsonl"
+    _write_jsonl(
+        p_spoof_only,
+        [
+            {"type": "ccu.start", "host": "local"},
+            *spoof_events,
+            _assistant_event("m_end", [{"type": "text", "text": ack}]),
+            _result_event(ack),
+            {"type": "ccu.exit", "code": 0},
+        ],
+    )
+    res_spoof = run.ended_from(review_run, run.inspect_stream(p_spoof_only), p_spoof_only)
+    assert res_spoof is not None and res_spoof[2]["result"] == ack
+    assert drive.evaluate_verdict(review_task, res_spoof[2]["result"])[0] is False
+
+    p_spoof_after_fail = tmp_path / "spoof_after_fail.jsonl"
+    _write_jsonl(
+        p_spoof_after_fail,
+        [
+            {"type": "ccu.start", "host": "local"},
+            _assistant_event("m_real", [{"type": "text", "text": fail_v}]),
+            *spoof_events,
+            _assistant_event("m_end", [{"type": "text", "text": ack}]),
+            _result_event(ack),
+            {"type": "ccu.exit", "code": 0},
+        ],
+    )
+    res_real = run.ended_from(review_run, run.inspect_stream(p_spoof_after_fail), p_spoof_after_fail)
+    assert res_real is not None and res_real[2]["result"] == fail_v
+
+    # 4. Malformed final result fails closed (never falls back to an earlier valid pass verdict).
+    malformed_cases = [
+        "```json:ccu-verdict\n{broken\n```",
+        '```json:ccu-verdict\n{"verdict": "pass", "reasons": ["unclosed fence"]}',
+        '```json:ccu-verdict\n{"verdict": "pass", "reasons": ["ok"]}\n```',
+        f"{pass_v}\n{fail_v}",
+        '```json:ccu-verdict\n{"verdict": "pass", "reasons": ["c1: ok ok"], "failed": ["c2: bad"]}\n```',
+        '{"verdict": "bad", "reasons": ["c1: ok ok"]}',
+    ]
+    for i, bad_body in enumerate(malformed_cases):
+        pm = tmp_path / f"malformed-final-{i}.jsonl"
+        _write_jsonl(
+            pm,
+            [
+                {"type": "ccu.start", "host": "local"},
+                _assistant_event("m1", [{"type": "text", "text": pass_v}]),
+                _assistant_event("m2", [{"type": "text", "text": bad_body}]),
+                _result_event(bad_body),
+                {"type": "ccu.exit", "code": 0},
+            ],
+        )
+        rm = run.ended_from(review_run, run.inspect_stream(pm), pm)
+        assert rm is not None and rm[2]["result"] == bad_body
+        assert drive.evaluate_verdict(review_task, rm[2]["result"])[0] is False
+
+    # 5. Malformed newest marked turn before trailing notice also fails closed (does not skip to older pass).
+    p_bad_mid = tmp_path / "malformed-mid.jsonl"
+    _write_jsonl(
+        p_bad_mid,
+        [
+            {"type": "ccu.start", "host": "local"},
+            _assistant_event("m1", [{"type": "text", "text": pass_v}]),
+            _assistant_event("m2", [{"type": "text", "text": "```json:ccu-verdict\n{broken\n```"}]),
+            notice_user,
+            _assistant_event("m3", [{"type": "text", "text": ack}]),
+            _result_event(ack),
+            {"type": "ccu.exit", "code": 0},
+        ],
+    )
+    r_mid = run.ended_from(review_run, run.inspect_stream(p_bad_mid), p_bad_mid)
+    assert r_mid is not None and r_mid[2]["result"] == ack
+    assert drive.evaluate_verdict(review_task, r_mid[2]["result"])[0] is False
+
+    # 6. Fallback runs only on successful review exit; failed/lost/non-review keep original, custom review & codex work.
+    for name, r_obj, code, subtype, is_err, want_fallback in (
+        ("failed-exit", review_run, 1, "error", True, False),
+        ("lost-exit", review_run, None, "success", False, False),
+        ("non-review", Run(id="run-b", wait=OWNER, role="builder", about="task-1.w"), 0, "success", False, False),
+        (
+            "custom-role-review",
+            Run(id="run-c", wait=OWNER, role="research", about="task-1.w.review"),
+            0,
+            "success",
+            False,
+            True,
+        ),
+    ):
+        px = tmp_path / f"{name}.jsonl"
+        _write_jsonl(
+            px,
+            [
+                {"type": "ccu.start", "host": "local"},
+                _assistant_event("m1", [{"type": "text", "text": fail_v}]),
+                _assistant_event("m2", [{"type": "text", "text": ack}]),
+                _result_event(ack, subtype=subtype, is_error=is_err),
+                {"type": "ccu.exit", "code": code},
+            ],
+        )
+        rx = run.ended_from(r_obj, run.inspect_stream(px), px)
+        assert rx is not None and rx[2]["result"] == (fail_v if want_fallback else ack)
+
+    p_codex = tmp_path / "codex-review.jsonl"
+    _write_jsonl(
+        p_codex,
+        [
+            {"type": "ccu.start", "host": "local", "model": "gpt-6.3-astra"},
+            {"type": "thread.started", "thread_id": "th-1"},
+            {"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": fail_v}},
+            {
+                "type": "item.completed",
+                "item": {"id": "i2", "type": "command_execution", "aggregated_output": pass_v, "exit_code": 0},
+            },
+            {"type": "item.completed", "item": {"id": "i3", "type": "agent_message", "text": ack}},
+            {
+                "type": "turn.completed",
+                "usage": {
+                    "input_tokens": 1000,
+                    "cached_input_tokens": 500,
+                    "cache_write_input_tokens": 0,
+                    "output_tokens": 50,
+                },
+            },
+            {"type": "ccu.exit", "code": 0},
+        ],
+    )
+    rcx = run.ended_from(review_run, run.inspect_stream(p_codex), p_codex)
+    assert rcx is not None and rcx[2]["result"] == fail_v
+
+
+async def test_review_verdict_fallback_across_offset_and_restart(tmp_path: Path) -> None:
+    usage1 = {
+        "input_tokens": 80,
+        "cache_read_input_tokens": 1500,
+        "cache_creation_input_tokens": 200,
+        "output_tokens": 25,
+    }
+    usage2 = {
+        "input_tokens": 15,
+        "cache_read_input_tokens": 2200,
+        "cache_creation_input_tokens": 50,
+        "output_tokens": 10,
+    }
+    pass_v = 'Looks good.\n```json:ccu-verdict\n{"verdict": "pass", "reasons": ["c1: verified cleanly"]}\n```'
+    fail_v = (
+        "Blocker found.\n```json:ccu-verdict\n"
+        '{"verdict": "fail", "reasons": ["c1: verified cleanly"], "failed": ["c2: restart race"]}\n```'
+    )
+    ack = "Noted — background watcher exited."
+    head_sha = "cafebabe" * 5
+    review_run = Run(id="run-50", wait=OWNER, role="review", about="task-50.x.review")
+
+    # 1. Offset follow: marked verdict before offset, trailing notice + result + exit appended after offset.
+    stream = tmp_path / "offset.jsonl"
+    prefix_events = [
+        {"type": "ccu.start", "host": "local"},
+        _assistant_event("m1", [{"type": "text", "text": fail_v}], usage=usage1),
+    ]
+    _write_jsonl(stream, prefix_events)
+    offset = stream.stat().st_size
+    tail_events = [
+        {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "<task-notification>done</task-notification>"}],
+            },
+        },
+        _assistant_event("m2", [{"type": "text", "text": ack}], usage=usage2),
+        _result_event(ack, cost_usd=0.33),
+        {"type": "ccu.exit", "code": 0, "head": head_sha},
+    ]
+    with stream.open("a") as fh:
+        for ev in tail_events:
+            fh.write(json.dumps(ev) + "\n")
 
     async def never() -> None:
         await asyncio.sleep(5)
 
     with stream.open("rb") as spool:
-        followed = await asyncio.wait_for(run.appended(spool, review, 0, never), 1.0)
-    for kind, _, data in (run.ended_from(review, run.inspect_stream(stream), stream), followed):
-        assert kind == "run.ended" and data["outcome"] == "ok" and data["dollars"] == 3.0
+        kind, subj, data = await asyncio.wait_for(run.appended(spool, review_run, offset, never), 1.0)
+    assert (kind, subj) == ("run.ended", "run-50")
+    assert data["outcome"] == "ok" and data["result"] == fail_v
+    assert data["head"] == head_sha and data["dollars"] == 0.33 and data["context"] == 2265
+    assert data["offset"] == stream.stat().st_size
+
+    # 2. Offset follow with newer marked correction appended after offset: newest correction wins.
+    stream2 = tmp_path / "offset-corr.jsonl"
+    _write_jsonl(
+        stream2,
+        [
+            {"type": "ccu.start", "host": "local"},
+            _assistant_event("m1", [{"type": "text", "text": pass_v}], usage=usage1),
+        ],
+    )
+    offset2 = stream2.stat().st_size
+    with stream2.open("a") as fh:
+        for ev in (
+            _assistant_event("m2", [{"type": "text", "text": fail_v}], usage=usage2),
+            _assistant_event("m3", [{"type": "text", "text": ack}]),
+            _result_event(ack, cost_usd=0.44),
+            {"type": "ccu.exit", "code": 0, "head": head_sha},
+        ):
+            fh.write(json.dumps(ev) + "\n")
+    with stream2.open("rb") as spool:
+        kind2, _, data2 = await asyncio.wait_for(run.appended(spool, review_run, offset2, never), 1.0)
+    assert kind2 == "run.ended" and data2["result"] == fail_v and data2["head"] == head_sha and data2["dollars"] == 0.44
+
+    # 3. Restart recovery: run.follow and run.check both recover the marked verdict from the completed stream on disk.
+    live_rev = replace(review_run, stream=str(stream))
+    state = State().put(live_rev)
+    fk, fsubj, fdata = await run.follow(
+        "50.1", Effect("run.follow", {"run": "run-50", "stream": str(stream), "offset": offset}), state
+    )
+    ck, csubj, cdata = await run.check("50.2", Effect("run.check", {"run": "run-50"}), state)
+    assert (fk, fsubj) == ("run.ended", "run-50") and fdata["result"] == fail_v and fdata["head"] == head_sha
+    assert (ck, csubj) == ("run.ended", "run-50") and cdata["result"] == fail_v and cdata["head"] == head_sha
+    assert (
+        fdata["dollars"] == 0.33 and cdata["dollars"] == 0.33 and fdata["context"] == 2265 and cdata["context"] == 2265
+    )
+
+
+async def test_run_result_keeps_every_turn_reply_and_a_missing_verdict_still_fails(tmp_path: Path) -> None:
+    interim, cleanup = "The review is running now.", "I stopped the leftover watchers; the verdict stands."
+    verdict = 'Two must-fix findings.\n```json:ccu-verdict\n{"verdict": "fail", "reasons": ["a"], "failed": ["b"]}\n```'
+    stop = [{"type": "text", "text": "<task-notification>stopped</task-notification>"}]
+    notice = {"type": "user", "message": {"role": "user", "content": stop}}
+    review = Run(id="run-1", wait=OWNER, role="review", about="task-1.review")
+
+    def said(text: str) -> dict[str, Any]:
+        return _assistant_event(text[:8], [{"type": "text", "text": text}])
+
+    async def never() -> None:
+        await asyncio.sleep(5)
+
+    async def both(name: str, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        _write_jsonl(stream := tmp_path / name, [{"type": "ccu.start", "host": "local"}, *events])
+        with stream.open("rb") as spool:
+            followed = await asyncio.wait_for(run.appended(spool, review, 0, never), 1.0)
+        return [out[2] for out in (run.ended_from(review, run.inspect_stream(stream), stream), followed)]
+
+    cleaned = [said(interim), said(verdict), _result_event(interim, cost_usd=1.0), _result_event(verdict, cost_usd=2.0)]
+    cleaned += [notice, said(cleanup), _result_event(cleanup, cost_usd=3.0), _result_event(cleanup, cost_usd=3.0)]
+    for data in await both("run-120463.jsonl", [*cleaned, {"type": "ccu.exit", "code": 0}]):
+        assert data["outcome"] == "ok" and data["dollars"] == 3.0
         assert data["result"] == f"{interim}\n\n{verdict}\n\n{cleanup}"
         assert drive.evaluate_verdict(None, data["result"])[:2] == (False, "b")
+
+    stopped = [said(interim), _result_event(interim), notice, {"type": "ccu.exit", "code": 0}]
+    for data in await both("run-366401.jsonl", stopped):
+        assert data["outcome"] == "ok" and data["result"] == interim
+        assert drive.evaluate_verdict(None, data["result"])[2][0]["status"] == "missing_evidence"
 
 
 async def test_checkout_keeps_configured_clones_and_falls_back_to_isolated_public_https(

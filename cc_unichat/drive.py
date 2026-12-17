@@ -113,13 +113,19 @@ def substantive(v: str) -> bool:
     return sum(any(c.isalnum() for c in w) for w in v.split()) >= 2
 
 
+def verdict_marked(body: str | None) -> bool:
+    return bool(body and ("ccu-verdict" in body or ((s := body.strip()).startswith("{") and '"verdict"' in s)))
+
+
 def evaluate_verdict(review_task: Task | None, body: str | None) -> tuple[bool, str, list[dict[str, Any]]]:
     """Validate reviewer pass/fail verdict with reasons; never treat plain, malformed, or thin output as passing."""
 
     def bad(status: str, detail: str) -> tuple[bool, str, list[dict[str, Any]]]:
         return False, detail[:500], [{"id": "review", "kind": "review", "status": status, "detail": detail}]
 
-    v = parse_json(blocks[-1] if (blocks := VERDICT_RE.findall(body or "")) else (body or ""))
+    if len(blocks := VERDICT_RE.findall(body or "")) > 1:
+        return bad("missing_evidence", "ambiguous review output: multiple verdict blocks")
+    v = parse_json(blocks[0] if blocks else (body or ""))
     crit = ", ".join(c["id"] for c in (review_task.needs.get("criteria") or () if review_task else ())) or "review"
     if "verdict" not in v:
         excerpt = " ".join((body or "").split())[:200]
