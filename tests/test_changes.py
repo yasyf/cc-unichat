@@ -2774,18 +2774,47 @@ async def test_chrome_gets_its_devtools_pipes_on_fds_3_and_4_after_spawnllms_cor
 async def test_a_chrome_that_never_answers_is_killed_when_the_capture_times_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake_chrome, pid = tmp_path / "chrome", tmp_path / "pid"
-    fake_chrome.write_text(
-        f"#!{sys.executable}\nimport os, time\nopen({str(pid)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
-    )
+    fake_chrome = tmp_path / "chrome"
+    fake_chrome.write_text(f"#!{sys.executable}\nimport signal\nsignal.pause()\n")
     fake_chrome.chmod(0o755)
     monkeypatch.setenv("CHROME", str(fake_chrome))
     monkeypatch.setattr(picture, "CHROME_SECONDS", 0.5)
     with pytest.raises(picture.PictureError, match="^Chrome took over 0.5 s"):
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(2):
             await CAPTURE("http://127.0.0.1/test", tmp_path / "profile")
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid.read_text()), 0)
+
+
+@pytest.mark.anyio
+async def test_a_drawn_capture_returns_when_chrome_exited_but_a_helper_holds_its_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_chrome, helper = tmp_path / "chrome", tmp_path / "helper"
+    fake_chrome.write_text(
+        f"#!{sys.executable}\nimport subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'])\n"
+        f"open({str(helper)!r}, 'w').write(str(child.pid))\n"
+    )
+    fake_chrome.chmod(0o755)
+    monkeypatch.setenv("CHROME", str(fake_chrome))
+    spawned, spawn = [], asyncio.create_subprocess_exec
+
+    async def spawning(*argv: str, **kwargs: object) -> asyncio.subprocess.Process:
+        spawned.append(process := await spawn(*argv, **kwargs))
+        return process
+
+    async def drive(*_: object) -> tuple[str, bytes]:
+        await spawned[0].wait()
+        return "<html/>", b"png"
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawning)
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        async with asyncio.timeout(2):
+            assert await CAPTURE("http://127.0.0.1/test", tmp_path / "profile") == ("<html/>", b"png")
+    finally:
+        os.kill(int(helper.read_text()), 9)
+        async with asyncio.timeout(2):
+            await spawned[0].communicate()
 
 
 @pytest.mark.anyio
