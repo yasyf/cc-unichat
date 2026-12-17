@@ -1322,7 +1322,6 @@ async def test_every_role_runs_light_at_high_or_medium_effort_with_no_advisor(
     else:
         assert profile["model"] in ("opus", "sonnet")
         assert "--advisor" not in argv
-        assert argv[argv.index("--disallowedTools") + 1] == "AskUserQuestion,EnterPlanMode,ExitPlanMode"
         assert ("--strict-mcp-config" in argv) is (role not in ("operator", "research"))
         settings = json.loads(argv[argv.index("--settings") + 1])
         assert settings["autoMemoryEnabled"] is False
@@ -1371,9 +1370,15 @@ def test_a_roles_configured_mcp_servers_and_denied_tools_reach_it_and_a_builder_
     assert json.loads(owner[owner.index("--mcp-config") + 1])["mcpServers"] == SEARCH
     assert json.loads(builder[builder.index("--mcp-config") + 1]) == {"mcpServers": {}}
     assert [owner[i + 1] for i, arg in enumerate(owner) if arg == "--disallowedTools"] == [
-        "AskUserQuestion,EnterPlanMode,ExitPlanMode",
+        "AskUserQuestion,EnterPlanMode,ExitPlanMode,ScheduleWakeup,CronCreate",
         "mcp__plugin_metrics__delete_*,mcp__plugin_metrics__edit_*",
     ]
+
+
+def test_a_headless_worker_refuses_scheduled_wakes_so_a_finished_run_frees_its_slot() -> None:
+    argv = command("builder", None, False)[0]
+    refused = argv[argv.index("--disallowedTools") + 1].split(",")
+    assert "ScheduleWakeup" in refused and "CronCreate" in refused
 
 
 def test_checkout_and_a_strict_mcp_config_are_two_settings(monkeypatch: pytest.MonkeyPatch) -> None:

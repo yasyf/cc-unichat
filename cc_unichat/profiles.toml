@@ -41,7 +41,7 @@ args = [
 prelude = ["sh", "-c", 'f=$(mktemp) && trap "rm -f $f" 0 && trap "exit 143" HUP INT TERM && dd bs=$0 count=1 of="$f" 2>/dev/null && "$@" --append-system-prompt-file "$f"']
 settings = { autoMemoryEnabled = false, skillListingMaxDescChars = 300, enabledPlugins = { "captain-hook@captain-hook" = true } }
 packs = ["cc-notes@cc-notes"]
-disallowed = ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]
+disallowed = ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "ScheduleWakeup", "CronCreate"]
 denied = []
 
 [session.roots]
@@ -178,3 +178,15 @@ gemini = { input_tokens = 3.0, output_tokens = 15.0, cache_read_input_tokens = 0
 approval = false
 admin_merge = true
 email = "709645+yasyf@users.noreply.github.com"
+
+[pi]
+args = ["--offline", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes"]
+extensions = []
+mcp = true
+exposure = "direct"
+
+[pi.aliases]
+fable = "anthropic/claude-fable-5-2"
+opus = "anthropic/claude-opus-5-5"
+sonnet = "anthropic/claude-sonnet-5-5"
+haiku = "anthropic/claude-haiku-5-5"

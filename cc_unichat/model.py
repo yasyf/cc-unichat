@@ -71,6 +71,8 @@ class Lane(Subject):
     stopped: str | None = None
     stopped_at: float | None = None
     cleanup_owner: str | None = None
+    session: str | None = None
+    driver: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -181,6 +183,7 @@ class Run(Subject):
     warned: bool = False
     released: bool | None = None
     usage: str | None = None
+    driver: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

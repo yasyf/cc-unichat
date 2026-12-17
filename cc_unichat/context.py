@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from . import config, drive, hosts, model
+from . import config, drive, hosts, model, pi
 from .changes import CONFIG, PLUGIN, RED, REPOS, gh, repo, spawned
 from .doc import REF
 from .effects import EXECUTORS, HOME, Outcome, Refused, executor, wait
@@ -254,6 +254,7 @@ def configured(state: State, event: Event) -> Result:
     lane = replace(
         old,
         model=data.get("model") or old.model,
+        driver=(pi.DRIVER if pi.is_pi_model(m) else None) if (m := data.get("model")) else old.driver,
         context=new_ctx or old.context,
         indexed=old.indexed if same_ctx else None,
         channel=data.get("channel") or old.channel,
@@ -286,8 +287,8 @@ def configured(state: State, event: Event) -> Result:
 
 
 RULES["lane.configured"] = lambda _s, _subject, data: (
-    f"unknown model {m}: expected one of {', '.join(MODELS)}"
-    if (m := data.get("model")) is not None and m not in MODELS
+    f"unknown model {m}: expected one of {', '.join(MODELS)} or pi:<model>"
+    if (m := data.get("model")) is not None and m not in MODELS and not pi.is_pi_model(m)
     else "context must be owner/repo:path"
     if (c := data.get("context")) is not None and not (split_context(c)[0] and valid_rel(split_context(c)[1]))
     else None

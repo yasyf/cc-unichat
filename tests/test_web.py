@@ -7259,6 +7259,104 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
     assert daemon.state[dec_2].open is False and daemon.state[dec_2].answer == "Yes"
 
 
+@pytest.mark.anyio
+async def test_digit_pressed_on_a_decision_map_leaves_it_unanswered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    arch = {
+        "arch": 1,
+        "name": "logs",
+        "title": "Run logs",
+        "nodes": [
+            {"id": "worker", "kind": "worker", "name": "Worker", "role": "Writes logs"},
+            {"id": "bucket", "kind": "store", "name": "Bucket", "role": "Keeps logs", "medium": "bucket"},
+        ],
+        "edges": [{"from": "worker", "to": "bucket", "label": "copies"}],
+        "stories": [{"id": "copy", "label": "Copy", "steps": [{"from": "worker", "to": "bucket", "say": "Copies"}]}],
+    }
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/1", {"text": "Where do logs go?"})
+    daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
+    visual = {"kind": "visual", "visual": "arch", "source": json.dumps(arch)}
+    daemon.submit("decide", "ask-1", {"doc": {**QUESTION, "blocks": [visual, *QUESTION["blocks"]]}})
+    dec = f"dec-{daemon.state.seq}"
+
+    channel = web.Web(daemon)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    setup = """(async () => {
+      window.raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const find = (sel) =>
+        [...document.querySelectorAll("cc-page")].map((p) => p.shadowRoot?.querySelector(sel)).find(Boolean);
+      window.until = async (sel) => { let el; while (!(el = find(sel))) await raf2(); return el; };
+      await window.__ccuReady();
+      window.acts = [];
+      const origFetch = window.fetch;
+      window.fetch = (...args) => {
+        if (String(args[0]) === "/act") acts.push(JSON.parse(args[1].body).action);
+        return origFetch(...args);
+      };
+      document.addEventListener("keydown", (e) => { window.pressed = [e.isTrusted, e.composedPath()[0]]; }, true);
+    })()"""
+    targets = {
+        "chip": 'until(".smap .smap-chip")',
+        "opener": 'until(".smap [data-z=open]")',
+        "dialog": '(await until(".smap [data-z=open]")).click(), await until("dialog.smap-dialog[open]")',
+        "dialogChip": 'until("dialog.smap-dialog[open] .smap-chip")',
+        "button": '(await until("dialog.smap-dialog[open]")).close(), document.querySelector("[data-command=keys]")',
+    }
+    focus = """(async () => {
+      window.pressed = null;
+      const el = window.target = await (%s);
+      el.focus();
+      let at = document.activeElement;
+      while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
+      return at === el;
+    })()"""
+    after = """(async () => {
+      await raf2();
+      return [pressed[0], pressed[1] === target, acts.length];
+    })()"""
+    key = {"key": "1", "code": "Digit1", "text": "1", "windowsVirtualKeyCode": 49}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+        await devtools.evaluate(setup, session)
+        seen = {}
+        for name, find in targets.items():
+            focused = await devtools.evaluate(focus % find, session)
+            for kind in ("keyDown", "keyUp"):
+                await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
+            seen[name] = [focused, *await devtools.evaluate(after, session)]
+        return json.dumps({"seen": seen, "acts": await devtools.evaluate("acts", session)}), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        probe, _ = await picture.capture(f"{base}#/item/{dec}", tmp_path / "map-digit", size=(1280, 720))
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+
+    got = json.loads(probe)
+    hit = [True, True, True]
+    assert got["seen"] == {name: [*hit, int(name == "button")] for name in targets}
+    assert got["acts"] == [f"key:{dec}"]
+
+
 def test_unloaded_decision_clears_footer_and_approve_key_labels_merge() -> None:
     site = (web.SITE / "app.js").read_text()
     helpers = "const esc" + site.split("const esc", 1)[1].split("\nconst paths", 1)[0]

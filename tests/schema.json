@@ -738,6 +738,10 @@
       "default": true,
       "type": "float"
     },
+    "driver": {
+      "default": true,
+      "type": "str | None"
+    },
     "held": {
       "default": true,
       "type": "tuple[int, ...]"
@@ -771,6 +775,10 @@
       "type": "int"
     },
     "run": {
+      "default": true,
+      "type": "str | None"
+    },
+    "session": {
       "default": true,
       "type": "str | None"
     },
@@ -1263,6 +1271,10 @@
     "dollars": {
       "default": true,
       "type": "float"
+    },
+    "driver": {
+      "default": true,
+      "type": "str | None"
     },
     "finished": {
       "default": true,

@@ -89,8 +89,15 @@ class Eta(click.ParamType):
         return ts
 
 
+def current_run() -> str | None:
+    if (p := os.environ.get("CCU_RUN_FILE")) and (path := Path(p)).is_file():
+        if rid := path.read_text().strip():
+            return rid
+    return os.environ.get("CCU_RUN")
+
+
 def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
-    request = {"kind": kind, "subject": subject, "data": {"run": os.environ.get("CCU_RUN"), **data}}
+    request = {"kind": kind, "subject": subject, "data": {"run": current_run(), **data}}
     if url := os.environ.get("CCU_URL"):
         r = httpx.post(f"{url.rstrip('/')}/ccu", json=request, timeout=30.0)
         line = (r if r.status_code == 403 else r.raise_for_status()).text.strip()
@@ -308,7 +315,7 @@ def box(ref: str | None, repo: str | None, task: str | None, command: tuple[str,
     url = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
     repo = repo or (m[1] if (m := re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)) else None)
     body = {"command": shell_command(command)} | ({"ref": ref} if ref else {}) | ({"repo": repo} if repo else {})
-    base, who = os.environ.get("CCU_URL"), {"run": r} if (r := os.environ.get("CCU_RUN")) else {}
+    base, who = os.environ.get("CCU_URL"), {"run": r} if (r := current_run()) else {}
     lines, url = 0, f"{base.rstrip('/')}/box" if base else "http://localhost/box"
     via = httpx.HTTPTransport(retries=BOX_CONNECTS, **({} if base else {"uds": str(HOME / "ccu.sock")}))
     with httpx.Client(transport=via, timeout=None) as client:
@@ -644,7 +651,7 @@ def context_put(files: tuple[IO[str], ...], name: str, lane_id: str, read: str, 
 @click.option("--project", help="Project subfolder under the context root when no lane is active.")
 def search(query: str, lane_id: str | None, project: str | None) -> None:
     """Semantic search over a project context directory via ccx."""
-    lid = lane_id or ((rid := os.environ.get("CCU_RUN")) and rpc("show", rid).get("lane"))
+    lid = lane_id or ((rid := current_run()) and rpc("show", rid).get("lane"))
     shown = rpc("show", lid) if lid else {}
     if ctx := shown.get("context"):
         if not shown.get("indexed"):
@@ -689,13 +696,13 @@ def tell(text: str, operator: bool, lane: str | None, done: str | None) -> None:
     """Pass a note to your lane's live coordinator, which reads it at its next tool call, to the operator, or to any
     other lane, such as a background session's, whose reply comes back to your lane."""
     to = {"operator": True} if operator else {"to": lane} if lane else {}
-    send("tell", os.environ["CCU_RUN"], text=text, **to, **({"done": done} if done else {}))
+    send("tell", current_run() or os.environ["CCU_RUN"], text=text, **to, **({"done": done} if done else {}))
 
 
 @main.command()
 def inbox() -> None:
     """Print what reached this run since its last check, one `kind: text` line each, and mark it read."""
-    for item in rpc("inbox", os.environ["CCU_RUN"])["items"]:
+    for item in rpc("inbox", current_run() or os.environ["CCU_RUN"])["items"]:
         click.echo(f"{item['kind']}: {item['text']}")
 
 
