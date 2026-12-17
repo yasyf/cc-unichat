@@ -713,7 +713,7 @@ function hasOpenCitation(decId = activeDecisionContext()?.item?.id ?? null) {
 
 function isKeyBlockedButton(btn) {
   return !isControlExposed(btn) || (
-    hasOpenSupportingCitation() && btn.matches('[data-answer], [data-undo], [data-ds-ask] button[type="submit"]')
+    hasOpenCitation() && btn.matches('[data-answer], [data-undo], [data-ds-ask] button[type="submit"]')
   );
 }
 
@@ -2886,7 +2886,7 @@ document.addEventListener('keydown', (event) => {
   }
   if (!view) return;
   if (event.key === 'j' || event.key === 'k') {
-    if (typeof document !== 'undefined' && hasOpenSupportingCitation()) return;
+    if (typeof document !== 'undefined' && hasOpenCitation()) return;
     event.preventDefault();
     stepDecision(event.key === 'j' ? 1 : -1);
     return;

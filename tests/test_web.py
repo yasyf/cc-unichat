@@ -18710,6 +18710,34 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 })()""",
                 session,
             )
+            lead_pick_ready = await devtools.evaluate(
+                f"""(async () => {{
+                  const pick = document.querySelector('.ds-pick-btn[data-answer="{dec_fold}"]');
+                  pick.scrollIntoView({{ block: 'center' }});
+                  await {raf2};
+                  const r = pick.getBoundingClientRect();
+                  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                  pick.focus({{ preventScroll: true }});
+                  return Boolean(hit && pick.contains(hit) && document.activeElement === pick);
+                }})()""",
+                session,
+            )
+            await press("Enter", "Enter", 13, "\r")
+            await press("j", "KeyJ", 74, "j")
+            same_after_lead_j = await devtools.evaluate(
+                f"location.hash.includes({json.dumps(dec_fold)})", session
+            )
+            await press("k", "KeyK", 75, "k")
+            await devtools.evaluate(raf2, session)
+            lead_open_key_guard = await devtools.evaluate(
+                f"""({{
+                  leadOpen: Boolean(document.querySelector('.ds-lead-cite')),
+                  sameAfterJ: {json.dumps(same_after_lead_j)},
+                  sameAfterK: location.hash.includes({json.dumps(dec_fold)}),
+                }})""",
+                session,
+            )
+            acts_during_lead_cite = list(acts[acts_start:])
             await tap_finder(occ1_finder, f"{vp_name}-switch-support", touch)
             await _cdp_poll(devtools, session, "document.querySelector('#cite-popover')?.hidden === false", f"{vp_name}-support-open")
             switch_to_support = await devtools.evaluate(
@@ -19033,6 +19061,9 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
                 "acts_after_covered": acts_after_covered,
                 "key_hide_return": key_hide_return,
                 "switch_to_lead": switch_to_lead,
+                "lead_pick_ready": lead_pick_ready,
+                "lead_open_key_guard": lead_open_key_guard,
+                "acts_during_lead_cite": acts_during_lead_cite,
                 "switch_to_support": switch_to_support,
                 "input_dismiss": input_dismiss,
                 "esc_after_modal": esc_after_modal,
@@ -19097,6 +19128,9 @@ async def test_drive_shell_supporting_citations_deep_identity_switching_and_esca
         assert got["acts_after_covered"] == [], vp_name
         assert got["key_hide_return"] == {"supportHidden": True, "focusedOcc1": True}, vp_name
         assert got["switch_to_lead"] == {"leadOpen": True, "supportHidden": True, "focusedOldOcc2": False}, vp_name
+        assert got["lead_pick_ready"] is True, vp_name
+        assert got["lead_open_key_guard"] == {"leadOpen": True, "sameAfterJ": True, "sameAfterK": True}, vp_name
+        assert got["acts_during_lead_cite"] == [], vp_name
         assert got["switch_to_support"] == {"leadOpen": False, "supportHidden": False, "focusedOldLead": False}, vp_name
         assert got["input_dismiss"] == {"supportHidden": True, "focusedFilter": True}, vp_name
         assert got["esc_after_modal"] == {"modal": False, "supportHidden": False, "filter": "solar"}, vp_name
