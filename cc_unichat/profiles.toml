@@ -188,6 +188,7 @@ exposure = "direct"
 [pi.env]
 AWS_PROFILE = "plat-sandbox"
 AWS_REGION = "us-east-1"
+PI_CC_PERMISSION_MODE = "bypassPermissions"
 
 [pi.aliases]
 fable = "amazon-bedrock/us.anthropic.claude-fable-5"
