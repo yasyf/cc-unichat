@@ -9323,7 +9323,7 @@ async def test_applet_preview_failed_confirmation_fetch_recovers_via_stream_and_
             f"const deltaRace = {json.dumps(delta_race, default=sorted)};",
             f"const deltaPlain = {json.dumps(delta_plain, default=sorted)};",
             f"Date.now = () => {int((now + 2) * 1000)};",
-            "let view = null, moments = [], older = null, historyRange = null, headingNameSet = null;",
+            "let view = null, moments = [], older = null, historyRange = null;",
             f"let lastHash = {json.dumps(hash_race)}, lastAnswer = null, warmed = true,",
             "  focusId = decRace, focusIndex = 0;",
             f"let route = {{ page: 'item', id: decRace,",
