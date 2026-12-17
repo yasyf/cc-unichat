@@ -1692,3 +1692,120 @@ def test_model_free_drive_check_jobs_bypass_spend_gating_without_exempting_other
         assert held.held is not None and held.wait == until(BUDGET)
     raises = list(story.state.live(Raise))
     assert len(raises) == 1 and raises[0].key == ask_a and raises[0].amount == 1.0
+
+
+def test_separate_drive_other_and_meta_base_ceilings_preserve_raises_and_saved_state(tmp_path: Path) -> None:
+    import json
+
+    from cc_unichat import config
+    from cc_unichat.log import Log
+    from cc_unichat.spend import ceiling
+
+    db = tmp_path / "budget.db"
+    log, state, at = Log(db), State(), 100.0
+
+    def step(kind: str, subject: str, data: dict[str, object], ts: float | None = None) -> list[Effect]:
+        nonlocal state
+        state, box = log.append(state, at if ts is None else ts, kind, subject, data)
+        return [e for _, e in box]
+
+    # Pre-upgrade old budget.configured event and saved state without drive / meta_base load cleanly.
+    old_cfg = {"ceilings": {"0": 5000.0, "1": 3000.0, "2": 3500.0}, "meta": 0.15, "zone": NY, "caps": 10}
+    step("budget.configured", BUDGET, old_cfg)
+    raw_row = json.loads(log.db.execute("select data from subjects where id = ?", (BUDGET,)).fetchone()[0])
+    raw_row.pop("drive", None)
+    raw_row.pop("meta_base", None)
+    saved_schema = json.loads(log.db.execute("select value from state where key = 'schema'").fetchone()[0])
+    saved_schema["Budget"].pop("drive", None)
+    saved_schema["Budget"].pop("meta_base", None)
+    with log.db:
+        log.db.execute("update subjects set data = ? where id = ?", (json.dumps(raw_row), BUDGET))
+        log.db.execute("update state set value = ? where key = 'schema'", (json.dumps(saved_schema),))
+    log.db.close()
+
+    log = Log(db)
+    loaded = log.replay()
+    assert loaded == log.replay(rebuild=True)
+    assert loaded[BUDGET].drive is None and loaded[BUDGET].meta_base is None
+    state = loaded
+
+    # Separate drive ($7000), non-drive rank 2 ($3500), and meta base ($525) via config merge + budget.configured.
+    merged = config.merged(DEFAULT, {"ceilings": {"2": 3500}, "drive": 7000, "meta_base": 525, "zone": NY, "caps": 10})
+    step("budget.configured", BUDGET, merged)
+    assert state[BUDGET].ceilings == {"0": 5000.0, "1": 3000.0, "2": 3500.0}
+    assert state[BUDGET].drive == 7000.0 and state[BUDGET].meta_base == 525.0
+
+    # Meta stops at $525 base; approving its $525 Raise lifts meta to $1050 today only.
+    step("owner.said", "CM/1.0", {"text": "meta work", "channel": "CM"})
+    ask_m = f"ask-{state.seq}"
+    step("judge.answered", ask_m, {"question": "route", "lane": META, "channel": "CM"})
+    step("run.ended", state[META].run, {"outcome": "ok", "dollars": 525.0})
+    step("task", ask_m, {"brief": "meta task"})
+    r_m = next(r for r in state.live(Run) if r.about == f"task-{state.seq}")
+    assert r_m.held is not None and r_m.wait == until(BUDGET)
+    raise_m = next(r for r in state.live(Raise) if r.key == "meta")
+    assert raise_m.amount == 525.0 and raise_m.label == "Raise $525 today"
+    released = step("decision.answered", raise_m.id, {"answer": raise_m.label})
+    assert any(e.kind == "run.start" and e.data["run"] == r_m.id for e in released)
+    step("run.ended", r_m.id, {"outcome": "ok", "dollars": 100.0})
+
+    # Non-drive rank 2 stops at $3500 (including $625 rank-2 meta spend), not $7000.
+    step("owner.said", "C3/1.0", {"text": "other work", "channel": "C3"})
+    ask_o = f"ask-{state.seq}"
+    step("judge.answered", ask_o, {"question": "route", "lane": "lane-other", "channel": "C3"})
+    step("run.ended", state["lane-other"].run, {"outcome": "ok", "dollars": 2875.0})
+    step("task", ask_o, {"brief": "other task"})
+    r_o = next(r for r in state.live(Run) if r.about == f"task-{state.seq}")
+    assert r_o.held is not None and r_o.wait == until(BUDGET)
+    raise_o = next(r for r in state.live(Raise) if r.key == "2")
+    assert raise_o.amount == 3500.0 and raise_o.label == "Raise $3,500 today"
+
+    # Two drives each get an independent $7000 ceiling unaffected by other ($3500).
+    asks: dict[str, str] = {}
+    for lid, ch, name in (("lane-a", "C1", "Alpha"), ("lane-b", "C2", "Beta")):
+        step("lane.configured", lid, {"channel": ch})
+        drive = {
+            "deliverable": name,
+            "items": [
+                {"id": "w1", "worker": "builder", "brief": "part 1"},
+                {"id": "w2", "worker": "builder", "brief": "part 2", "after": ["w1"]},
+            ],
+        }
+        step("drive.started", lid, {"drive": drive})
+        asks[name] = f"ask-{state.seq}"
+    ask_a, ask_b = asks["Alpha"], asks["Beta"]
+    r_a1 = next(r.id for r in state.live(Run) if r.about == f"task-{ask_a.split('-')[1]}.w1")
+    eff_a2 = step("run.ended", r_a1, {"outcome": "ok", "dollars": 3500.0})
+    assert any(e.kind == "run.start" and e.data["about"] == f"task-{ask_a.split('-')[1]}.w2" for e in eff_a2)
+    r_a2 = next(r.id for r in state.live(Run) if r.about == f"task-{ask_a.split('-')[1]}.w2")
+    step("run.ended", r_a2, {"outcome": "ok", "dollars": 3500.0})
+    step("task", ask_a, {"brief": "part 3"})
+    r_a3 = next(r for r in state.live(Run) if r.about == f"task-{state.seq}")
+    assert r_a3.held is not None and r_a3.wait == until(BUDGET)
+    raise_a = next(r for r in state.live(Raise) if r.key == ask_a)
+    assert raise_a.amount == 7000.0 and raise_a.label == "Raise $7,000 today"
+
+    r_b1 = next(r.id for r in state.live(Run) if r.about == f"task-{ask_b.split('-')[1]}.w1")
+    eff_b2 = step("run.ended", r_b1, {"outcome": "ok", "dollars": 3500.0})
+    assert any(e.kind == "run.start" and e.data["about"] == f"task-{ask_b.split('-')[1]}.w2" for e in eff_b2)
+
+    caps = summary(state, at)["ceilings"]
+    assert caps["incident"] == pytest.approx([0.0, 5000.0])
+    assert caps["priority"] == pytest.approx([0.0, 3000.0])
+    assert caps["other"] == pytest.approx([3500.0, 3500.0])
+    assert caps[f"drive Alpha ({ask_a})"] == pytest.approx([7000.0, 7000.0])
+    assert caps[f"drive Beta ({ask_b})"] == pytest.approx([3500.0, 7000.0])
+    assert caps["meta"] == pytest.approx([625.0, 1050.0])
+
+    # Raising rank 2 ("other") today does not alter meta_base ($525 + $525 today); midnight resets raises.
+    step("decision.answered", raise_o.id, {"answer": raise_o.label})
+    assert ceiling(state, "2", at) == 7000.0 and ceiling(state, "meta", at) == 1050.0
+    next_day = state[BUDGET].wait.deadline
+    step("deadline.fired", BUDGET, {"deadline": next_day}, ts=next_day)
+    assert ceiling(state, ask_a, next_day) == 7000.0
+    assert ceiling(state, ask_b, next_day) == 7000.0
+    assert ceiling(state, "2", next_day) == 3500.0
+    assert ceiling(state, "meta", next_day) == 525.0
+    assert log.replay() == log.replay(rebuild=True) == state
+    assert not state.defects
+    log.db.close()

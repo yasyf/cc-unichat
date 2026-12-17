@@ -198,12 +198,12 @@ async def install_ui(daemon: Daemon) -> None:
 
 async def serve() -> None:
     await changes.load(HOME / "config.toml")
-    config = tomllib.loads((HOME / "config.toml").read_text())
+    home = tomllib.loads((HOME / "config.toml").read_text())
     table = dict(EXECUTORS)
     running = Daemon(Log(HOME / "log.db"), table, replay=replay_remembering_sent, defer=True)
-    table["subscribe"] = intake.subscriber(running.submit, config["owner"])
+    table["subscribe"] = intake.subscriber(running.submit, home["owner"])
     table["cci.follow"] = cci.follower(running)
-    pre = asyncio.create_task(intake.connect(intake.SOCKET, running.log.enqueue, config["owner"], lambda: None))
+    pre = asyncio.create_task(intake.connect(intake.SOCKET, running.log.enqueue, home["owner"], lambda: None))
     try:
         async with await running.listen(HOME / "ccu.sock") as server:
             click.echo(f"dashboard: {' '.join(await web.Web(running).listen(home=HOME))}")
@@ -212,7 +212,7 @@ async def serve() -> None:
             await asyncio.gather(pre, return_exceptions=True)
             running.finish(state)
             rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
-            cfg = spend.DEFAULT | config.get("budget", {}) | ({"repo_caps": rc} if rc else {})
+            cfg = config.merged(spend.DEFAULT, home.get("budget", {})) | ({"repo_caps": rc} if rc else {})
             running.started()
             running.submit("budget.configured", spend.BUDGET, cfg)
             running.resume()

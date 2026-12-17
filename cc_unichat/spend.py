@@ -28,6 +28,8 @@ class Budget(Subject):
     ceilings: Mapping[str, float]
     meta: float
     zone: str
+    drive: float | None = None
+    meta_base: float | None = None
     long_run_hours: float | None = None
     caps: Mapping[str, int] | int | None = None
     job_caps: int | None = None
@@ -44,7 +46,8 @@ class Raise(Decision):
 
 def budget(state: State) -> Budget:
     ceilings = {str(r): float(d) for r, d in DEFAULT["ceilings"].items()}
-    default = Budget(id=BUDGET, wait=None, ceilings=ceilings, meta=DEFAULT["meta"], zone=DEFAULT["zone"])
+    floats = {k: float(v) for k in ("drive", "meta_base") if (v := DEFAULT.get(k)) is not None}
+    default = Budget(id=BUDGET, wait=None, ceilings=ceilings, meta=DEFAULT["meta"], zone=DEFAULT["zone"], **floats)
     return state.subjects.get(BUDGET) or default
 
 
@@ -147,7 +150,9 @@ def ceiling(state: State, key: str, at: float, adds: Mapping[str, float] | None 
 
 def allowance(state: State, key: str, at: float, adds: Mapping[str, float] | None = None) -> float:
     plan, mr = budget(state), str(getattr(state.subjects.get(META), "rank", 2))
-    return plan.meta * ceiling(state, mr, at, adds) if key == "meta" else plan.ceilings.get(key, plan.ceilings["2"])
+    if key == "meta":
+        return plan.meta * ceiling(state, mr, at, adds) if plan.meta_base is None else plan.meta_base
+    return plan.ceilings[key] if key in plan.ceilings else (plan.ceilings["2"] if plan.drive is None else plan.drive)
 
 
 def tally(state: State, runs: Iterable[Run], works: set[str], out: dict[str, float] | None = None) -> dict[str, float]:
@@ -371,8 +376,9 @@ def configured(state: State, event: Event) -> Result:
     was = state.subjects.get(BUDGET)
     data, ceilings = event.data, {str(rank): float(dollars) for rank, dollars in event.data["ceilings"].items()}
     wait, get = Wait(deadline=bounds(event.at, data["zone"])[1]), data.get
+    floats = {k: float(v) for k in ("drive", "meta_base") if (v := get(k)) is not None}
     optional = {k: get(k) for k in ("caps", "long_run_hours", "job_caps")} | {"repo_caps": get("repo_caps") or {}}
-    plan = Budget(id=BUDGET, wait=wait, ceilings=ceilings, meta=data["meta"], zone=data["zone"], **optional)
+    plan = Budget(id=BUDGET, wait=wait, ceilings=ceilings, meta=data["meta"], zone=data["zone"], **optional, **floats)
     lane = state.subjects.get(META) or Lane(id=META, wait=OWNER, channel=dashboard(META))
     state = state.put(plan, replace(lane, channel=data.get("channel", lane.channel)))
     regrade = [read(c) for c in state.live(Change) if c.kind is None and not setting(c.repo, "approval", True)]
