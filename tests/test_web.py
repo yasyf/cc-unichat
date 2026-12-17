@@ -7143,7 +7143,9 @@ async def test_queue_keeps_answered_slot_against_second_click_and_undoes_immedia
 
 
 @pytest.mark.anyio
-async def test_digit_pressed_on_a_decision_map_leaves_it_unanswered(tmp_path: Path) -> None:
+async def test_digit_pressed_on_a_decision_map_leaves_it_unanswered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     try:
         picture.chrome()
     except picture.PictureError as error:
@@ -7170,38 +7172,59 @@ async def test_digit_pressed_on_a_decision_map_leaves_it_unanswered(tmp_path: Pa
     channel = web.Web(daemon)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
-    wait_js = """(async () => {
-      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    setup = """(async () => {
+      window.raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const find = (sel) =>
         [...document.querySelectorAll("cc-page")].map((p) => p.shadowRoot?.querySelector(sel)).find(Boolean);
-      const until = async (sel) => { let el; while (!(el = find(sel))) await raf2(); return el; };
+      window.until = async (sel) => { let el; while (!(el = find(sel))) await raf2(); return el; };
       await window.__ccuReady();
-      const acts = [];
+      window.acts = [];
       const origFetch = window.fetch;
       window.fetch = (...args) => {
         if (String(args[0]) === "/act") acts.push(JSON.parse(args[1].body).action);
         return origFetch(...args);
       };
-      const press = async (el) => {
-        el.focus();
-        el.dispatchEvent(new KeyboardEvent("keydown", { key: "1", bubbles: true, composed: true, cancelable: true }));
-        await raf2();
-        return acts.length;
-      };
-      const seen = {};
-      seen.chip = await press(await until(".smap .smap-chip"));
-      const opener = await until(".smap .smap-open");
-      seen.opener = await press(opener);
-      opener.click();
-      const dialog = await until("dialog.smap-dialog[open]");
-      seen.dialog = await press(dialog);
-      seen.dialogChip = await press(await until("dialog.smap-dialog[open] .smap-chip"));
-      dialog.close();
-      seen.plain = await press(document.body);
-      document.documentElement.dataset.probe = JSON.stringify({ seen, acts });
+      document.addEventListener("keydown", (e) => { window.pressed = e; }, true);
     })()"""
+    targets = {
+        "chip": 'until(".smap .smap-chip")',
+        "opener": 'until(".smap .smap-open")',
+        "dialog": '(await until(".smap .smap-open")).click(), await until("dialog.smap-dialog[open]")',
+        "dialogChip": 'until("dialog.smap-dialog[open] .smap-chip")',
+        "button": '(await until("dialog.smap-dialog[open]")).close(), document.querySelector("[data-command=keys]")',
+    }
+    focus = """(async () => {
+      window.pressed = null;
+      const el = window.target = await (%s);
+      el.focus();
+      let at = document.activeElement;
+      while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
+      return at === el;
+    })()"""
+    after = """(async () => {
+      await raf2();
+      return [pressed.isTrusted, pressed.composedPath()[0] === target, acts.length];
+    })()"""
+    key = {"key": "1", "code": "Digit1", "text": "1", "windowsVirtualKeyCode": 49}
+
+    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+        await devtools.evaluate(setup, session)
+        seen = {}
+        for name, find in targets.items():
+            focused = await devtools.evaluate(focus % find, session)
+            for kind in ("keyDown", "keyUp"):
+                await devtools.call("Input.dispatchKeyEvent", key | {"type": kind}, session)
+            seen[name] = [focused, *await devtools.evaluate(after, session)]
+        return json.dumps({"seen": seen, "acts": await devtools.evaluate("acts", session)}), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
     try:
-        dom, _ = await picture.capture(f"{base}#/item/{dec}", tmp_path / "map-digit", size=(1280, 720), wait=wait_js)
+        probe, _ = await picture.capture(f"{base}#/item/{dec}", tmp_path / "map-digit", size=(1280, 720))
     finally:
         server.close()
         if channel.timer:
@@ -7211,10 +7234,9 @@ async def test_digit_pressed_on_a_decision_map_leaves_it_unanswered(tmp_path: Pa
         for task in daemon.running:
             task.cancel()
 
-    match = re.search(r'data-probe="([^"]*)"', dom)
-    assert match is not None
-    got = json.loads(html.unescape(match[1]))
-    assert got["seen"] == {"chip": 0, "opener": 0, "dialog": 0, "dialogChip": 0, "plain": 1}
+    got = json.loads(probe)
+    hit = [True, True, True]
+    assert got["seen"] == {name: [*hit, int(name == "button")] for name in targets}
     assert got["acts"] == [f"key:{dec}"]
 
 
