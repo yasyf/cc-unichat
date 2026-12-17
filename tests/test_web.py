@@ -12614,7 +12614,7 @@ async def test_drive_shell_undo_binds_answer_seq_and_reconciles_409_winner_or_op
     base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
 
     wait_js = f"""(async () => {{
-      const dec1 = {json.dumps(dec1)}, tabUrl = {json.dumps(tab_url)};
+      const d1 = {json.dumps(d1)}, dec1 = {json.dumps(dec1)}, tabUrl = {json.dumps(tab_url)};
       localStorage.clear();
       const frameA = document.getElementById('tab-a');
       const frameB = document.getElementById('tab-b');
@@ -12636,13 +12636,19 @@ async def test_drive_shell_undo_binds_answer_seq_and_reconciles_409_winner_or_op
         }};
         tick();
       }});
-      const snap = (d) => ({{
-        receipt: d().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
-        hasPick: Boolean(d().querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)),
-        recorded: [...d().querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
-        undoLabel: d().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.textContent?.trim() ?? null,
-        undoSeq: d().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq ?? null,
-      }});
+      const snap = (d) => {{
+        const cached = JSON.parse(frameA.contentWindow.localStorage.getItem(`ccu:drive-shell:v1:live:${{d1}}`) || 'null')?.view?.decisions?.[dec1];
+        return {{
+          receipt: d().querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent?.trim() ?? '',
+          hasPick: Boolean(d().querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)),
+          recorded: [...d().querySelectorAll('.ds-opt-row.recorded .ds-opt-label')].map((e) => e.textContent.trim()),
+          undoLabel: d().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.textContent?.trim() ?? null,
+          undoSeq: d().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`)?.dataset?.answerSeq ?? null,
+          cachedSeq: cached?.answer_seq ?? null,
+          cachedHasMeta: Boolean(cached?.answered_at != null && cached?.undo_until != null),
+          cachedOpen: cached?.open ?? null,
+        }};
+      }};
 
       await waitFor(async () => (
         Boolean(docA()?.querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`))
@@ -12748,16 +12754,19 @@ async def test_drive_shell_undo_binds_answer_seq_and_reconciles_409_winner_or_op
     assert got["afterWinner"]["recorded"] == ["Allow overlap"]
     assert got["afterWinner"]["undoLabel"] == "Undo “Allow overlap”"
     assert got["afterWinner"]["undoSeq"] == str(seq2)
+    assert got["afterWinner"]["cachedSeq"] == seq2 and got["afterWinner"]["cachedHasMeta"] is True
     assert "Allow overlap" in got["afterWinner"]["receipt"] and "Undo was not applied" in got["afterWinner"]["receipt"]
     assert "Undone" not in got["afterWinner"]["receipt"] and "your tap" not in got["afterWinner"]["receipt"]
     assert got["afterSameLabel"]["hasPick"] is False
     assert got["afterSameLabel"]["recorded"] == ["Allow overlap"]
     assert got["afterSameLabel"]["undoLabel"] == "Undo “Allow overlap”"
     assert got["afterSameLabel"]["undoSeq"] == str(seq3)
+    assert got["afterSameLabel"]["cachedSeq"] == seq3 and got["afterSameLabel"]["cachedHasMeta"] is True
     assert "Allow overlap" in got["afterSameLabel"]["receipt"] and "Undo was not applied" in got["afterSameLabel"]["receipt"]
     assert "Undone" not in got["afterSameLabel"]["receipt"]
     assert got["afterOpen"]["hasPick"] is True and got["afterOpen"]["recorded"] == []
     assert got["afterOpen"]["undoLabel"] is None and got["afterOpen"]["undoSeq"] is None
+    assert got["afterOpen"]["cachedOpen"] is True and got["afterOpen"]["cachedSeq"] is None
     assert "Undone" not in got["afterOpen"]["receipt"]
     assert daemon.state[dec1].open is True and daemon.state[dec1].answer is None
 
