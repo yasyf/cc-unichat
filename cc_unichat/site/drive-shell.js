@@ -10,6 +10,7 @@ const MD_LINK = /(!?)\[([^\][]+)\]\(([^)\r\n]*)\)/g;
 const INLINE_TOKEN = /\{([^{}|\s]+)\|([^{}]+)\}|(!?)\[([^\][]+)\]\(([^)\r\n]*)\)/g;
 const CODE_SPAN = /`([^`]+)`/g;
 const HEADING_RE = /^\s*(#{1,6})\s+\S/;
+const BARE_VALUE = /^(?:[<>]=?|[+\-~≤≥≈])?\s*[$€£¥]?\d(?:[.,:]\d|[\d/\-–—×x%+]|\s+(?=[\d/\-–—×x]))*(?:\s*[A-Za-z°µμ%]+(?:\/[A-Za-z]+)*)?$/;
 
 function maskCode(text, code = []) {
   return String(text ?? '').replace(CODE_SPAN, (_, inner) => {
@@ -76,19 +77,28 @@ function lineIdentity(line) {
 
 const headingPath = (stack) => stack.map((h) => h.key).join('\u0004');
 
-function annotateLines(text, startStack = []) {
+function annotateLines(text, startStack = [], startProse = '') {
   let stack = startStack;
+  let prose = startProse;
   const entries = [];
   for (const line of textLines(text)) {
     const key = lineIdentity(line);
     const m = line.match(HEADING_RE);
     const level = m ? m[1].length : 0;
     const isHeading = level > 0;
-    if (isHeading) stack = [...stack.filter((h) => h.level < level), { level, key }];
+    if (isHeading) {
+      stack = [...stack.filter((h) => h.level < level), { level, key }];
+      prose = '';
+    }
     const heading = headingPath(stack);
-    entries.push({ line, key, heading, level, isHeading, ctx: `${heading}\u0003${isHeading ? 'h' : 'l'}\u0003${key}` });
+    const bare = !isHeading && BARE_VALUE.test(key);
+    const ctx = bare
+      ? `${heading}\u0003v\u0003${prose}\u0003${key}`
+      : `${heading}\u0003${isHeading ? 'h' : 'l'}\u0003${key}`;
+    if (!isHeading && !bare) prose = key;
+    entries.push({ line, key, heading, level, isHeading, ctx });
   }
-  return { entries, stack };
+  return { entries, stack, prose };
 }
 
 const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;
@@ -446,7 +456,7 @@ function extractOptionMeta(decision, options) {
   const recommended = optBlock?.recommended ?? null;
   const reason = optBlock?.reason ?? '';
   const leadBlock = blocks.find((b) => b.kind === 'text' && textLines(b.text).length) ?? null;
-  const leadAnnotated = leadBlock ? annotateLines(leadBlock.text) : { entries: [], stack: [] };
+  const leadAnnotated = leadBlock ? annotateLines(leadBlock.text) : { entries: [], stack: [], prose: '' };
   const leadText = leadAnnotated.entries[0]?.line ?? '';
   const byLabel = new Map();
   for (const o of optBlock?.options ?? []) {
@@ -483,6 +493,7 @@ function extractOptionMeta(decision, options) {
   }
   let seenLead = !leadBlock;
   let headingStack = leadAnnotated.stack;
+  let prose = leadAnnotated.prose;
   let emittedHeading = headingPath(leadAnnotated.stack);
   let pendingHeadings = [];
   const flushPending = (into) => {
@@ -510,12 +521,14 @@ function extractOptionMeta(decision, options) {
     if (b === optBlock) continue;
     if (b === leadBlock) {
       seenLead = true;
+      prose = leadAnnotated.prose;
       continue;
     }
     if (b.kind === 'text') {
-      const annotated = annotateLines(b.text, headingStack);
+      const annotated = annotateLines(b.text, headingStack, prose);
       if (!annotated.entries.length) continue;
       headingStack = annotated.stack;
+      prose = annotated.prose;
       const kept = [];
       for (const e of annotated.entries) {
         if (seenLead && leadKeys.has(e.ctx)) {
@@ -539,6 +552,7 @@ function extractOptionMeta(decision, options) {
       });
       continue;
     }
+    if (seenLead) prose = '';
     if (pendingHeadings.length) flushPending(null);
     extraBlocks.push(b);
   }
@@ -1524,10 +1538,15 @@ function renderEvidenceBody(meta, decPage, pageId) {
       : [],
   );
   let pageStack = [];
+  let pageProse = summaryAnnotated.prose;
   for (const b of detailBlocks) {
-    if (b.kind !== 'text') continue;
-    const annotated = annotateLines(b.text, pageStack);
+    if (b.kind !== 'text') {
+      pageProse = '';
+      continue;
+    }
+    const annotated = annotateLines(b.text, pageStack, pageProse);
     pageStack = annotated.stack;
+    pageProse = annotated.prose;
     if (!annotated.entries.length) continue;
     pageBlockKeys.add(annotated.entries.map((e) => e.ctx).join('\n'));
     for (const e of annotated.entries) pageLineKeys.add(e.ctx);

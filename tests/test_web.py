@@ -24709,3 +24709,87 @@ console.log(JSON.stringify({
     assert "<p>Overview</p>" in nh
     assert "<p>Metrics</p>" in nh
     assert "ds-table" in nh
+
+
+def test_drive_shell_preserves_bare_measurements_under_distinct_prose() -> None:
+    shell_js = (web.SITE / "drive-shell.js").read_text()
+
+    def fn(name: str) -> str:
+        prefix = f"function {name}("
+        return f"{prefix}{shell_js.split(prefix, 1)[1].split('\n}\n', 1)[0]}\n}}"
+
+    helpers = "const INLINE_REF = " + shell_js.split("const INLINE_REF = ", 1)[1].split("\nconst RAW_ID = ", 1)[0]
+    script = "\n".join(
+        [
+            "const esc = (v) => String(v ?? '').replace(/[&<>\"']/g, (c) => "
+            "({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));",
+            "const RAW_ID = /^(?:ask|task|dec|run|page)-[A-Za-z0-9._-]+$/i;",
+            "const view = null, citationOf = () => null, laneAliasBase = () => null;",
+            "const controlKey = (...parts) => parts.join(':');",
+            "const readRoute = () => null, isUnsupportedRoute = () => false;",
+            "const isClassicChangeRoute = () => false, classicViewUrl = (x) => x;",
+            "const pageDetailBlocks = (page) => (page?.blocks ?? []).filter((b) => b.kind !== 'cards');",
+            helpers,
+            fn("extractOptionMeta"),
+            fn("renderInline"),
+            fn("renderFallbackBlocks"),
+            fn("renderEvidenceBody"),
+            """
+const opts = ['Keep warm', 'Keep cold'];
+const cacheDec = {
+  doc: {
+    blocks: [
+      { kind: 'text', text: 'Warm cache, milliseconds\\n**4**' },
+      { kind: 'text', text: 'Cold cache, seconds' },
+      { kind: 'text', text: '4' },
+      { kind: 'options', options: opts.map((label) => ({ label })) },
+    ],
+  },
+};
+const meta = extractOptionMeta(cacheDec, opts);
+const plainHtml = renderEvidenceBody(meta, null, 'page-dec-cache');
+const authoredHtml = renderEvidenceBody(
+  meta,
+  {
+    summary: '',
+    blocks: [
+      { kind: 'text', text: 'Warm cache, milliseconds' },
+      { kind: 'text', text: '4' },
+    ],
+    rows: [{ id: 'r1' }],
+  },
+  'page-dec-cache',
+);
+const repeatMeta = extractOptionMeta(
+  {
+    doc: {
+      blocks: [
+        { kind: 'text', text: 'Warm cache, milliseconds\\n**4**' },
+        { kind: 'text', text: 'Warm cache, milliseconds\\n4' },
+        { kind: 'text', text: 'Cold cache, seconds' },
+        { kind: 'text', text: '4' },
+        { kind: 'options', options: opts.map((label) => ({ label })) },
+      ],
+    },
+  },
+  opts,
+);
+console.log(JSON.stringify({
+  leadText: meta.leadText,
+  extraTexts: meta.extraBlocks.map((b) => b.text),
+  plainHtml,
+  authoredHtml,
+  repeatTexts: repeatMeta.extraBlocks.map((b) => b.text),
+}));
+""",
+        ]
+    )
+    got = json.loads(subprocess.run(["bun", "-e", script], text=True, capture_output=True, check=True).stdout)
+
+    assert got["leadText"] == "Warm cache, milliseconds"
+    assert got["extraTexts"] == ["**4**", "Cold cache, seconds", "4"]
+    assert got["plainHtml"] == "<p>4</p><p>Cold cache, seconds</p><p>4</p>"
+    assert got["authoredHtml"] == (
+        '<p>Cold cache, seconds</p><p>4</p><cc-page id="ds-cc-page" headless data-page-id="page-dec-cache"></cc-page>'
+    )
+    assert got["repeatTexts"] == ["**4**", "Cold cache, seconds", "4"]
