@@ -271,22 +271,21 @@ def capped(role: str) -> bool:
     return role not in ("owner", "side", "judge", "parent")
 
 
-def host(run: Run) -> str | None:
-    if run.role == JOB:
-        return "local" if run.host == "local" else BOX
-    return PROFILES["role"].get(run.role, {}).get("host")
+def host(subject: Run | Task | str | None) -> str | None:
+    if isinstance(subject, Run | Task):
+        if subject.role == JOB:
+            h = subject.host if isinstance(subject, Run) else subject.needs.get("host")
+            return "local" if h == "local" else BOX
+        subject = subject.role
+    return PROFILES["role"].get(subject, {}).get("host") if isinstance(subject, str) else None
 
 
-def local(run: Run) -> bool:
-    return host(run) == "local"
+def local(subject: Run | Task | str | None) -> bool:
+    return host(subject) == "local"
 
 
 def boxed(subject: Task | Run) -> bool:
-    if isinstance(subject, Run):
-        return host(subject) in ("remote", BOX)
-    if subject.role == JOB:
-        return subject.needs.get("host") != "local"
-    return PROFILES["role"].get(subject.role, {}).get("host") == "remote"
+    return host(subject) in ("remote", BOX)
 
 
 def lane_caps(state: State, lane: Lane) -> dict[str, Any]:
