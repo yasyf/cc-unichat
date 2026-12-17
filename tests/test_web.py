@@ -11375,3 +11375,422 @@ def test_cold_drives_list_reports_waiting_counts_for_every_drive_row() -> None:
         raise MissingDriveWaiting(f"cold drive rows omit waiting: {[r['id'] for r in cold['drives']]}")
     for row in cold["drives"]:
         assert "waiting" in row and type(row["waiting"]) is int and row["waiting"] == oracle[row["id"]]
+
+
+@pytest.mark.anyio
+async def test_drive_shell_keeps_keyboard_focus_after_answer_and_undo(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    repo = Path(__file__).resolve().parent.parent
+    server = await asyncio.start_server(picture.served(repo), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    url = (
+        f"{base}/tests/fixtures/applet-preview/index.html"
+        "?shell=drive&clearCache=1&delay=80"
+        "#/queue/dec-42?drive=ask-1&applet=./cache-policy-applet.html"
+    )
+    wait = """(async () => {
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred) => new Promise((r, rej) => {
+        const end = performance.now() + 4000;
+        const tick = () => (
+          pred() ? r() : performance.now() > end ? rej(new Error('timeout')) : requestAnimationFrame(tick)
+        );
+        tick();
+      });
+      const receipt = (id = 'dec-42') => document.querySelector(`[data-key="receipt-${id}"]`)?.textContent ?? '';
+      const shown = () => document.querySelector('.applet-preview')?.dataset.key?.replace(/^applet-preview-ask-1-/, '') ?? null;
+      const hashId = () => location.hash.split('?')[0].split('/')[2] ?? null;
+      const key = (k) => (document.activeElement || document.body)
+        .dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+      const step = async (k) => {
+        const prev = location.hash;
+        key(k);
+        if (location.hash !== prev) await waitFor(() => shown() === hashId());
+        await raf2();
+        return shown();
+      };
+      const check = (sel) => {
+        const el = document.activeElement;
+        const r = el?.getBoundingClientRect();
+        const tr = document.querySelector('#main h1.ds-question')?.getBoundingClientRect();
+        const head = document.querySelector('.ds-header')?.getBoundingClientRect().bottom ?? 0;
+        const cs = el ? getComputedStyle(el) : null;
+        return {
+          ok: Boolean(el?.matches(sel) && !el.disabled),
+          tabIndex: el?.getAttribute('tabindex'),
+          ring: Boolean(cs && cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) >= 2),
+          top: r ? Math.round(r.top) : -1,
+          bottom: r ? Math.round(r.bottom) : -1,
+          titleTop: tr ? Math.round(tr.top) : -1,
+          titleBottom: tr ? Math.round(tr.bottom) : -1,
+          head: Math.round(head),
+          vh: window.innerHeight,
+        };
+      };
+      await window.__ccuReady();
+      const pickSel = 'button[data-answer="dec-42"][data-value="Fixed TTL window"]';
+      await waitFor(() => Boolean(document.querySelector(pickSel)));
+      await raf2();
+      const pick = document.querySelector(pickSel);
+      pick.focus();
+      pick.click();
+      await waitFor(() => receipt().includes('Saved'));
+      await new Promise((r) => setTimeout(r, 120));
+      await raf2();
+      const afterAnswer = check('button[data-undo="dec-42"]');
+      key('u');
+      await waitFor(() => receipt().includes('Undone'));
+      await new Promise((r) => setTimeout(r, 120));
+      await raf2();
+      const afterUndo = check(pickSel);
+
+      const tallStyle = document.createElement('style');
+      tallStyle.textContent = '.applet-frame { height: 960px !important; }';
+      document.head.append(tallStyle);
+      const tallSteps = [];
+      for (const [k, expectId] of [['j', 'dec-43'], ['k', 'dec-42']]) {
+        window.scrollTo(0, 700);
+        await raf2();
+        const writesBefore = window.__fixtureWrites.length;
+        const id = await step(k);
+        const pr = document.querySelector(`button[data-answer="${id}"]`)?.getBoundingClientRect();
+        const titleEl = document.querySelector('#main h1.ds-question');
+        const nextControl = document.querySelector('#main button, #main a[href], #main input');
+        tallSteps.push({
+          ...check('#main h1.ds-question'),
+          id,
+          expectId,
+          pickBottom: pr ? Math.round(pr.bottom) : -1,
+          naturalOrder: Boolean(
+            titleEl && nextControl
+            && (titleEl.compareDocumentPosition(nextControl) & Node.DOCUMENT_POSITION_FOLLOWING)
+          ),
+          unsubmitted: window.__fixtureWrites.length === writesBefore
+            && !receipt(id).includes('Saved')
+            && Boolean(document.querySelector(`.ds-nav-list li[data-key="nav-${id}"]`)),
+        });
+      }
+      tallStyle.remove();
+      window.scrollTo(0, 0);
+      await raf2();
+
+      const stepFocuses = [];
+      const checkStep = async (k, undoId) => {
+        if (undoId) document.querySelector(`button[data-undo="${undoId}"]`).focus();
+        const writesBefore = window.__fixtureWrites.length;
+        const id = await step(k);
+        const pr = document.querySelector(`button[data-answer="${id}"]`)?.getBoundingClientRect();
+        stepFocuses.push({
+          ...check(`button[data-answer="${id}"], #main h1.ds-question`),
+          pickedFocus: Boolean(document.activeElement?.matches(`button[data-answer="${id}"]`)),
+          titleFocus: Boolean(document.activeElement?.matches('#main h1.ds-question')),
+          pickBottom: pr ? Math.round(pr.bottom) : -1,
+          unsubmitted: window.__fixtureWrites.length === writesBefore
+            && !receipt(id)
+            && Boolean(document.querySelector(`.ds-nav-list li[data-key="nav-${id}"]`)),
+        });
+        return id;
+      };
+
+      document.querySelector(pickSel).click();
+      await waitFor(() => !document.querySelector('.ds-nav-list li[data-key="nav-dec-42"]') && receipt().includes('Saved'));
+      await raf2();
+      const dec42Hash = location.hash;
+      const twoJ = await checkStep('j');
+      location.hash = dec42Hash;
+      await waitFor(() => shown() === 'dec-42');
+      await raf2();
+      const twoK = await checkStep('k', 'dec-42');
+
+      await checkStep('k');
+      await waitFor(() => Boolean(document.querySelector('button[data-answer="dec-43"]')));
+      document.querySelector('button[data-answer="dec-43"]').click();
+      await waitFor(() => !document.querySelector('.ds-nav-list li[data-key="nav-dec-43"]') && receipt('dec-43').includes('Saved'));
+      await raf2();
+      const dec43Hash = location.hash;
+      const oneJ = await checkStep('j');
+      location.hash = dec43Hash;
+      await waitFor(() => shown() === 'dec-43');
+      await raf2();
+      const oneK = await checkStep('k', 'dec-43');
+
+      await waitFor(() => Boolean(document.querySelector('button[data-answer="dec-44"]')));
+      document.querySelector('button[data-answer="dec-44"]').click();
+      await waitFor(() => !document.querySelector('.ds-nav-list li'));
+      await raf2();
+      const emptyHash = location.hash;
+      const emptyJ = await step('j');
+      const emptyK = await step('k');
+      const emptySameHash = location.hash === emptyHash;
+      document.querySelector('.ds-answered-fold > summary').click();
+      await raf2();
+      const savedRow = document.querySelector('.ds-answered-list a[href*="dec-42"]');
+      savedRow.focus();
+      key('Enter');
+      await waitFor(() => shown() === 'dec-42');
+      await raf2();
+      const afterReopen = check('button[data-undo="dec-42"]');
+      document.documentElement.dataset.probe = JSON.stringify({
+        afterAnswer,
+        afterUndo,
+        afterReopen,
+        tallSteps,
+        stepFocuses,
+        steps: { twoJ, twoK, oneJ, oneK, emptyJ, emptyK, emptySameHash },
+      });
+    })()"""
+
+    try:
+        for name, size in (("phone", (390, 844)), ("desktop", (1200, 900))):
+            dom, _ = await picture.capture(url, tmp_path / name, size=size, wait=wait)
+            got = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+            for step in (got["afterAnswer"], got["afterUndo"], got["afterReopen"], *got["stepFocuses"], *got["tallSteps"]):
+                assert step["ok"] and step["head"] <= step["top"] < step["bottom"] <= step["vh"], (name, got)
+            for step in got["stepFocuses"]:
+                assert step["ring"] and step["unsubmitted"], (name, got)
+                assert step["head"] <= step["titleTop"] < step["titleBottom"] <= step["vh"], (name, got)
+                assert (
+                    step["pickedFocus"]
+                    if step["pickBottom"] <= step["vh"]
+                    else (step["titleFocus"] and step["tabIndex"] == "-1")
+                ), (name, got)
+                if name == "desktop":
+                    assert step["pickedFocus"], (name, got)
+            assert len(got["tallSteps"]) == 2, (name, got)
+            for step in got["tallSteps"]:
+                assert step["id"] == step["expectId"] and step["ring"] and step["unsubmitted"], (name, got)
+                assert step["tabIndex"] == "-1" and step["naturalOrder"] and step["pickBottom"] > step["vh"], (name, got)
+            assert got["steps"] == {
+                "twoJ": "dec-43",
+                "twoK": "dec-44",
+                "oneJ": "dec-44",
+                "oneK": "dec-44",
+                "emptyJ": "dec-44",
+                "emptyK": "dec-44",
+                "emptySameHash": True,
+            }, (name, got)
+    finally:
+        server.close()
+
+
+@pytest.mark.anyio
+async def test_drive_shell_moves_answered_row_out_of_waiting_and_keeps_receipt_and_undo(tmp_path: Path) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            path = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ")[1].split("?", 1)[0]
+            writer.write(web.served(path, "tok")[1])
+            await writer.drain()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    wait_js = """(async () => {
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label) => new Promise((r, rej) => {
+        const end = performance.now() + 6000;
+        const tick = () => pred() ? r() : performance.now() > end ? rej(new Error(label)) : requestAnimationFrame(tick);
+        tick();
+      });
+      const tap = (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) throw new Error(`missing ${sel}`);
+        const rect = el.getBoundingClientRect();
+        if (
+          getComputedStyle(el).visibility === 'hidden'
+          || rect.width <= 0
+          || rect.height <= 0
+          || (el.checkVisibility && !el.checkVisibility())
+        ) {
+          throw new Error(`hidden ${sel}`);
+        }
+        el.click();
+        return { width: Math.round(rect.width), height: Math.round(rect.height) };
+      };
+      const snap = () => ({
+        waitingCount: document.querySelector('.ds-nav-count')?.textContent?.trim() ?? null,
+        waitingKeys: [...document.querySelectorAll('.ds-nav-list li')].map((li) => li.dataset.key),
+        answeredOpen: document.querySelector('.ds-answered-fold')?.open ?? false,
+        answeredCount:
+          document.querySelector('.ds-answered-fold > summary span:last-child')?.textContent?.trim() ?? null,
+        answeredHrefs: [...document.querySelectorAll('.ds-answered-list a')].map((a) => a.getAttribute('href')),
+        cardKey: document.querySelector('.ds-card')?.dataset.key ?? null,
+        cardMeta: document.querySelector('.ds-card .ds-meta')?.textContent?.trim() ?? '',
+        receipt: document.querySelector('.ds-receipt')?.textContent?.trim() ?? '',
+        hasUndo: Boolean(document.querySelector('[data-undo="dec-5013"]')),
+        hasPick: Boolean(document.querySelector('[data-answer="dec-5013"]')),
+        overflowX: document.documentElement.scrollWidth > window.innerWidth,
+      });
+      await window.__ccuReady();
+      await waitFor(() => Boolean(document.querySelector('[data-answer="dec-5013"]')), 'ready');
+      tap('[data-answer="dec-5013"]');
+      await waitFor(
+        () => (document.querySelector('[data-key="receipt-dec-5013"]')?.textContent ?? '').includes('Saved'),
+        'saved',
+      );
+      await new Promise((r) => setTimeout(r, 650));
+      await raf2();
+      const afterPick = snap();
+
+      tap('.ds-switcher .drive-trigger');
+      await raf2();
+      tap('.drive-link[data-drive="ask-502"]');
+      await waitFor(
+        () => (document.querySelector('.ds-question')?.textContent ?? '').includes('Meridian billing'),
+        'ask-502',
+      );
+      tap('.ds-switcher .drive-trigger');
+      await raf2();
+      tap('.drive-link[data-drive="ask-501"]');
+      await waitFor(
+        () => (document.querySelector('.ds-switcher .drive-current')?.textContent ?? '').includes('Harbor sync')
+          && !(document.querySelector('.ds-state')?.textContent ?? '').includes('refreshing'),
+        'back',
+      );
+      await raf2();
+      const afterSwitchBack = snap();
+
+      const answeredSummaryBox = tap('.ds-answered-fold > summary');
+      await raf2();
+      const answeredLinkBox = tap('.ds-answered-list a[href*="dec-5013"]');
+      await waitFor(() => document.querySelector('.ds-card')?.dataset.key === 'card-dec-5013', 'reopen');
+      await raf2();
+      const afterReopen = snap();
+
+      const undoBox = tap('[data-undo="dec-5013"]');
+      await waitFor(() => Boolean(document.querySelector('[data-answer="dec-5013"]'))
+        && (document.querySelector('[data-key="receipt-dec-5013"]')?.textContent ?? '').includes('Undone'), 'undo');
+      await raf2();
+      const onUndo = snap();
+      await waitFor(
+        () => (document.querySelector('.ds-card .ds-meta')?.textContent ?? '').toLowerCase().includes('waiting'),
+        'undo-refresh',
+      );
+      await raf2();
+      document.documentElement.dataset.probe = JSON.stringify({
+        afterPick, afterSwitchBack, afterReopen, onUndo, afterUndo: snap(),
+        boxes: { answeredSummaryBox, answeredLinkBox, undoBox },
+      });
+    })()"""
+    runs: dict[int, dict[str, Any]] = {}
+    try:
+        for size in ((390, 844), (1280, 800)):
+            dom, _ = await picture.capture(
+                f"{base}?shell=drive&fixture=preview&staleFetch=dec-5013&clearCache=1#/queue/dec-5013?drive=ask-501",
+                tmp_path / f"grouping-{size[0]}",
+                size=size,
+                wait=wait_js,
+            )
+            runs[size[0]] = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    finally:
+        server.close()
+
+    for width, got in runs.items():
+        for key in ("afterPick", "afterSwitchBack", "afterReopen"):
+            assert got[key]["waitingCount"] == "2"
+            assert got[key]["waitingKeys"] == ["nav-dec-5011", "nav-dec-5012"]
+            assert got[key]["answeredCount"] == "2"
+            assert any("dec-5013" in href for href in got[key]["answeredHrefs"])
+            assert got[key]["overflowX"] is False
+        for key in ("afterPick", "afterReopen"):
+            assert got[key]["cardKey"] == "card-dec-5013"
+            assert "Answered decision" in got[key]["cardMeta"] and "waiting" not in got[key]["cardMeta"].lower()
+            assert "✓ Saved · Keep single lease check" in got[key]["receipt"]
+            assert got[key]["hasUndo"] is True
+        assert got["afterReopen"]["answeredOpen"] is True
+        for key in ("onUndo", "afterUndo"):
+            assert got[key]["waitingCount"] == "3"
+            assert len(got[key]["waitingKeys"]) == 3 and "nav-dec-5013" in got[key]["waitingKeys"]
+            assert got[key]["answeredCount"] == "1"
+            assert "Decision 1 of 3" in got[key]["cardMeta"]
+            assert "✓ Undone" in got[key]["receipt"] and got[key]["hasPick"] is True
+            assert got[key]["overflowX"] is False
+        assert "waiting" in got["afterUndo"]["cardMeta"].lower()
+        if width <= 720:
+            assert all(box["height"] >= 44 for box in got["boxes"].values())
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=time.time)
+    daemon.submit("owner.said", "web/d1", {"text": "Harbor sync"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-one", "channel": None})
+    daemon.submit("task", d1, {"brief": "Replay crash benchmark", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Allow overlap?",
+                "blocks": [{"kind": "options", "options": [{"label": "Keep single"}, {"label": "Allow overlap"}]}],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit("decision.answered", dec1, {"answer": "Keep single", "source": "web"})
+
+    channel = web.Web(daemon)
+    live_server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    live_base = f"http://127.0.0.1:{live_server.sockets[0].getsockname()[1]}/"
+    undo_wait = f"""(async () => {{
+      const dec1 = {json.dumps(dec1)};
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const waitFor = (pred, label) => new Promise((r, rej) => {{
+        const end = performance.now() + 8000;
+        const tick = () => pred() ? r() : performance.now() > end ? rej(new Error(label)) : requestAnimationFrame(tick);
+        tick();
+      }});
+      const snap = () => ({{
+        headerState: document.querySelector('.ds-state')?.textContent?.trim() ?? '',
+        waitingCount: document.querySelector('.ds-nav-count')?.textContent?.trim() ?? null,
+        waitingKeys: [...document.querySelectorAll('.ds-nav-list li')].map((li) => li.dataset.key),
+        answeredCount:
+          document.querySelector('.ds-answered-fold > summary span:last-child')?.textContent?.trim() ?? null,
+        cardMeta: document.querySelector('.ds-card .ds-meta')?.textContent?.trim() ?? '',
+        receipt: document.querySelector('.ds-receipt')?.textContent?.trim() ?? '',
+        hasPick: Boolean(document.querySelector(`[data-answer="${{dec1}}"]`)),
+      }});
+      await waitFor(() => Boolean(document.querySelector(`[data-undo="${{dec1}}"]`)), 'ready');
+      document.querySelector(`[data-undo="${{dec1}}"]`).click();
+      await waitFor(() => Boolean(document.querySelector(`[data-answer="${{dec1}}"]`))
+        && (document.querySelector(`[data-key="receipt-${{dec1}}"]`)?.textContent ?? '').includes('Undone'), 'pick');
+      await raf2();
+      const onPick = snap();
+      await waitFor(
+        () => (document.querySelector('.ds-card .ds-meta')?.textContent ?? '').toLowerCase().includes('waiting'),
+        'refresh',
+      );
+      await raf2();
+      document.documentElement.dataset.probe = JSON.stringify({{ onPick, afterRefresh: snap() }});
+    }})()"""
+    try:
+        dom, _ = await picture.capture(
+            f"{live_base}?shell=drive&clearCache=1#/item/{dec1}?drive={d1}",
+            tmp_path / "grouping-live-undo",
+            size=(1280, 800),
+            wait=undo_wait,
+        )
+        live = json.loads(html.unescape(re.search(r'data-probe="([^"]*)"', dom)[1]))
+    finally:
+        live_server.close()
+
+    for key in ("onPick", "afterRefresh"):
+        assert "1 waiting on you" in live[key]["headerState"]
+        assert "Nothing waits on you" not in live[key]["headerState"]
+        assert live[key]["waitingCount"] == "1"
+        assert live[key]["waitingKeys"] == [f"nav-{dec1}"]
+        assert live[key]["answeredCount"] is None
+        assert "Decision 1 of 1" in live[key]["cardMeta"]
+        assert "✓ Undone" in live[key]["receipt"] and live[key]["hasPick"] is True
+    assert "waiting" not in live["onPick"]["cardMeta"].lower()
+    assert "waiting" in live["afterRefresh"]["cardMeta"].lower()
