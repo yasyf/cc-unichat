@@ -25419,3 +25419,655 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
         }, (name, got["editUnambiguous"])
     assert act_posts == [] and daemon.state[dec_ans].open is False and daemon.state[dec_ans].answer == "Keep"
 
+
+@pytest.mark.anyio
+async def test_drive_shell_back_restores_decision_identity_drawer_and_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    clock_now = 1_700_001_000.0
+    daemon = Daemon(Log(tmp_path / "log.db"), {}, now=lambda: clock_now)
+
+    def add_drive(label: str, lane: str) -> str:
+        nonlocal clock_now
+        clock_now += 10.0
+        daemon.submit("owner.said", f"web/{lane}", {"text": label})
+        ask_id = f"ask-{daemon.state.seq}"
+        daemon.submit("judge.answered", ask_id, {"question": "route", "lane": lane, "channel": None})
+        daemon.submit("task", ask_id, {"brief": f"Track {label}", "needs": {"node": "work"}})
+        return ask_id
+
+    def add_decision(
+        ask_id: str,
+        title: str,
+        options: list[str],
+        lead: str,
+        *,
+        replaces: str | None = None,
+    ) -> str:
+        nonlocal clock_now
+        clock_now += 10.0
+        payload: dict[str, Any] = {
+            "doc": {
+                "title": title,
+                "blocks": [
+                    {"kind": "text", "text": lead},
+                    {"kind": "options", "options": [{"label": opt} for opt in options]},
+                ],
+            }
+        }
+        if replaces is not None:
+            payload["replaces"] = replaces
+        daemon.submit("decide", ask_id, payload)
+        return f"dec-{daemon.state.seq}"
+
+    fixtures: dict[str, dict[str, str]] = {}
+    for vp in ("phone390", "desktop1280"):
+        d_ans = add_drive(f"Lantern cadence {vp}", f"lane-cadence-{vp}")
+        daemon.submit(
+            "page",
+            d_ans,
+            {"title": f"Lantern log {vp}", "blocks": [{"kind": "text", "text": "Beacon heartbeat is steady."}]},
+        )
+        ans_page = f"page-{daemon.state.seq}"
+        dec_ans_a = add_decision(
+            d_ans,
+            f"Pick lantern polling cadence {vp}?",
+            ["Every 30s", "Every 5m"],
+            f"Review {{{ans_page}|Lantern log}} before deciding.",
+        )
+        dec_ans_b = add_decision(
+            d_ans,
+            f"Pick ferry retry limit {vp}?",
+            ["Two retries", "Four retries"],
+            "Compare ferry retry limits.",
+        )
+
+        d_wd = add_drive(f"Beacon watch {vp}", f"lane-watch-{vp}")
+        daemon.submit(
+            "page",
+            d_wd,
+            {"title": f"Beacon notes {vp}", "blocks": [{"kind": "text", "text": "Watch window notes."}]},
+        )
+        wd_page = f"page-{daemon.state.seq}"
+        dec_wd_a = add_decision(
+            d_wd,
+            f"Keep night beacon sweep {vp}?",
+            ["Keep sweep", "Pause sweep"],
+            f"Read {{{wd_page}|Beacon notes}} first.",
+        )
+        dec_wd_b = add_decision(
+            d_wd,
+            f"Tune foghorn interval {vp}?",
+            ["Short blast", "Long blast"],
+            "Foghorn interval options.",
+        )
+
+        d_chg = add_drive(f"Orchard schedule {vp}", f"lane-orchard-{vp}")
+        daemon.submit(
+            "page",
+            d_chg,
+            {"title": f"Orchard notes {vp}", "blocks": [{"kind": "text", "text": "Soil moisture readings."}]},
+        )
+        chg_page = f"page-{daemon.state.seq}"
+        dec_chg = add_decision(
+            d_chg,
+            f"Choose orchard watering schedule {vp}?",
+            ["Dawn mist", "Noon drip", "Dusk soak", "Pulse east", "Pulse west", "Manual hose"],
+            f"Inspect {{{chg_page}|Orchard notes}} before picking.",
+        )
+
+        d_nav = add_drive(f"Harbor berths {vp}", f"lane-berth-{vp}")
+        dec_other = add_decision(
+            d_nav,
+            f"Set tugboat standby count {vp}?",
+            ["One tug", "Two tugs"],
+            "Standby tugboat sizing.",
+        )
+        dec_six = add_decision(
+            d_nav,
+            f"Pick harbor berth slot {vp}?",
+            ["North pier", "South pier", "East slip", "West slip", "Outer buoy", "Dry dock"],
+            f"Coordinate with {{{dec_other}|Tugboat standby count}} before choosing a berth.",
+        )
+        fixtures[vp] = {
+            "d_ans": d_ans,
+            "ans_page": ans_page,
+            "dec_ans_a": dec_ans_a,
+            "dec_ans_b": dec_ans_b,
+            "d_wd": d_wd,
+            "wd_page": wd_page,
+            "dec_wd_a": dec_wd_a,
+            "dec_wd_b": dec_wd_b,
+            "d_chg": d_chg,
+            "chg_page": chg_page,
+            "dec_chg": dec_chg,
+            "d_nav": d_nav,
+            "dec_other": dec_other,
+            "dec_six": dec_six,
+        }
+
+    hidden_ids: set[str] = set()
+    channel = web.Web(daemon)
+    orig_project, orig_item_row, orig_served, orig_act = web.project, web.item_row, web.served, channel.act
+    act_posts: list[tuple[str, str]] = []
+    applet_html = (
+        b"<!doctype html><meta charset=utf-8><body style='margin:0;padding:12px;font:14px sans-serif'>"
+        b"<div style='height:660px'><h1>Lantern applet</h1><p>Sandboxed visual preview.</p></div>"
+        b"<script>parent.postMessage({ type: 'ccu:applet-height', height: 680 }, '*');</script></body>"
+    )
+
+    def wrapped_project(state: State, at: float, drive: str | None = None, about: str | None = None) -> dict[str, Any]:
+        out = orig_project(state, at, drive, about)
+        if hidden_ids:
+            out["decisions"] = {k: v for k, v in out["decisions"].items() if k not in hidden_ids}
+            out["queue"] = [q for q in out["queue"] if q["id"] not in hidden_ids]
+        return out
+
+    def wrapped_item_row(state: State, id: str, at: float, log: Log | None = None) -> dict[str, Any] | None:
+        if id in hidden_ids:
+            return None
+        return orig_item_row(state, id, at, log)
+
+    def wrapped_served(path: str, token: str, accept: str = "") -> tuple[int, bytes]:
+        if path == "/test/lantern-applet.html":
+            return 200, picture.response(200, applet_html, "text/html; charset=utf-8")
+        if path in ("/", "/index.html"):
+            code, raw = orig_served(path, token, accept)
+            return code, raw.replace(b"Cache-Control: no-cache\r\n", b"Cache-Control: no-store\r\n", 1)
+        return orig_served(path, token, accept)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        act_posts.append((str(body.get("action", "")), str(body.get("value", ""))))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    monkeypatch.setattr(web, "project", wrapped_project)
+    monkeypatch.setattr(web, "item_row", wrapped_item_row)
+    monkeypatch.setattr(web, "served", wrapped_served)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    settle_frames = """(async () => {
+      if (window.__ccuReady) await window.__ccuReady();
+      for (let i = 0; i < 16; i += 1) await new Promise((r) => requestAnimationFrame(r));
+    })()"""
+    draft_text = "Confirm pier depth before switching"
+    results: dict[str, Any] = {}
+
+    async def drive(devtools: picture.DevTools, _url: str, *_: object) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        is_mobile = False
+
+        async def press(finder: str, label: str) -> None:
+            x, y = await _cdp_hit_inline(devtools, session, finder, label)
+            await (_cdp_touch if is_mobile else _cdp_click)(devtools, session, x, y)
+
+        async def open_url(target_url: str) -> None:
+            for dest in ("about:blank", target_url):
+                await devtools.loaded((await devtools.call("Page.navigate", {"url": dest}, session))["loaderId"])
+
+        async def wait_classic(title_part: str, label: str) -> None:
+            await _cdp_poll(
+                devtools,
+                session,
+                "location.search === ''"
+                " && Boolean(document.querySelector('#cc-page-view'))"
+                " && (document.querySelector('#page-heading h1')?.textContent ?? '')"
+                f".includes({json.dumps(title_part)})",
+                label,
+            )
+
+        async def open_details(sel: str, label: str) -> None:
+            if not await devtools.evaluate(f"Boolean(document.querySelector({json.dumps(sel)})?.open)", session):
+                await press(f"document.querySelector({json.dumps(f'{sel} > summary')})", label)
+            await _cdp_poll(
+                devtools, session, f"Boolean(document.querySelector({json.dumps(sel)})?.open)", f"{label}-open"
+            )
+
+        for name, width, height, mobile in (("phone390", 390, 844, True), ("desktop1280", 1280, 720, False)):
+            fx = fixtures[name]
+            is_mobile = mobile
+            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile}
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+            await devtools.call(
+                "Emulation.setTouchEmulationEnabled",
+                {"enabled": True, "maxTouchPoints": 1} if mobile else {"enabled": False},
+                session,
+            )
+
+            # 1a. Bare queue A applet -> classic page -> A answered elsewhere -> Back shows closed A, never B.
+            bare_ans_url = (
+                f"{base}?shell=drive&clearCache=1#/queue?drive={fx['d_ans']}&applet=/test/lantern-applet.html"
+            )
+            await open_url(bare_ans_url)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(fx['dec_ans_a'])}"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-1a-init",
+            )
+            await open_details(".preview-original", f"{name}-1a-orig")
+            ans_link = f'.preview-original-body a.ds-evidence-link[href="/#/page/{fx["ans_page"]}"]'
+            await press(f"document.querySelector({json.dumps(ans_link)})", f"{name}-1a-classic")
+            await wait_classic(f"Lantern log {name}", f"{name}-1a-classic-loaded")
+            daemon.submit("decision.answered", fx["dec_ans_a"], {"answer": "Every 30s", "source": "slack"})
+            await devtools.evaluate("history.back()", session)
+            bare_answered = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const frame = document.querySelector('iframe.applet-frame');
+                  if (!location.search.includes('shell=drive')
+                    || document.querySelector('.ds-state-refresh') || !frame) return null;
+                  const bNav = [...document.querySelectorAll('#ds-nav a.ds-nav-item')]
+                    .find((a) => (a.getAttribute('href') ?? '').includes({json.dumps(fx["dec_ans_b"])}));
+                  return {{
+                    question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+                    frameDec: frame.dataset.appletFrame ?? null,
+                    enabledAnswers: document.querySelectorAll('[data-answer]:not([disabled])').length,
+                    liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_ans_b"]}"]').length,
+                    receipt: document.querySelector('.ds-receipt')?.textContent?.trim() ?? '',
+                    bNavHasApplet: (bNav?.getAttribute('href') ?? '').includes('applet='),
+                  }};
+                }})()""",
+                f"{name}-1a-back",
+            )
+
+            # 1c. Forward to classic page -> A gone (404) -> Back shows unavailable, never B with A applet.
+            await devtools.evaluate("history.forward()", session)
+            await wait_classic(f"Lantern log {name}", f"{name}-1c-classic")
+            hidden_ids.add(fx["dec_ans_a"])
+            await devtools.evaluate("history.back()", session)
+            bare_gone = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const miss = document.querySelector('[data-missing-item="{fx["dec_ans_a"]}"]');
+                  if (!location.search.includes('shell=drive')
+                    || document.querySelector('.ds-state-refresh') || !miss) return null;
+                  const backHref = miss.querySelector('a')?.getAttribute('href') ?? '';
+                  return {{
+                    missingId: miss.dataset.missingItem ?? null,
+                    hasIframe: Boolean(document.querySelector('iframe.applet-frame')),
+                    enabledAnswers: document.querySelectorAll('[data-answer]:not([disabled])').length,
+                    liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_ans_b"]}"]').length,
+                    backHasApplet: backHref.includes('applet='),
+                  }};
+                }})()""",
+                f"{name}-1c-back",
+            )
+            hidden_ids.discard(fx["dec_ans_a"])
+
+            # 1b. Bare queue A applet -> classic page -> A withdrawn -> Back shows withdrawn A, never B.
+            bare_wd_url = f"{base}?shell=drive&clearCache=1#/queue?drive={fx['d_wd']}&applet=/test/lantern-applet.html"
+            await open_url(bare_wd_url)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(fx['dec_wd_a'])}"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-1b-init",
+            )
+            await open_details(".preview-original", f"{name}-1b-orig")
+            wd_link = f'.preview-original-body a.ds-evidence-link[href="/#/page/{fx["wd_page"]}"]'
+            await press(f"document.querySelector({json.dumps(wd_link)})", f"{name}-1b-classic")
+            await wait_classic(f"Beacon notes {name}", f"{name}-1b-classic-loaded")
+            daemon.submit(
+                "say",
+                fx["d_wd"],
+                {
+                    "doc": {"title": "Withdrawn", "blocks": [{"kind": "text", "text": "No longer needed."}]},
+                    "withdraws": fx["dec_wd_a"],
+                },
+            )
+            await devtools.evaluate("history.back()", session)
+            bare_withdrawn = await _cdp_poll(
+                devtools,
+                session,
+                f"""(() => {{
+                  const frame = document.querySelector('iframe.applet-frame');
+                  if (!location.search.includes('shell=drive')
+                    || document.querySelector('.ds-state-refresh') || !frame) return null;
+                  return {{
+                    question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
+                    frameDec: frame.dataset.appletFrame ?? null,
+                    enabledAnswers: document.querySelectorAll('[data-answer]:not([disabled])').length,
+                    liveBButtons: document.querySelectorAll('[data-answer="{fx["dec_wd_b"]}"]').length,
+                    modeDisabled: [...document.querySelectorAll('[data-preview-mode]')].every((b) => b.disabled),
+                  }};
+                }})()""",
+                f"{name}-1b-back",
+            )
+
+            # 2. Same ID changed question/options -> Back invalidates stale practice and open folds.
+            chg_url = (
+                f"{base}?shell=drive&clearCache=1"
+                f"#/queue/{fx['dec_chg']}?drive={fx['d_chg']}&applet=/test/lantern-applet.html"
+            )
+            await open_url(chg_url)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(fx['dec_chg'])}"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-2-init",
+            )
+            await press("document.querySelector('[data-preview-mode=\"practice\"]')", f"{name}-2-practice")
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('[data-preview-mode=\"practice\"].active'))",
+                f"{name}-2-practice-on",
+            )
+            await press(
+                f'document.querySelector(\'[data-practice-pick="{fx["dec_chg"]}"][data-value="Dawn mist"]\')',
+                f"{name}-2-pick",
+            )
+            await _cdp_poll(
+                devtools, session, "Boolean(document.querySelector('.practice-banner'))", f"{name}-2-picked"
+            )
+            await open_details(".preview-option-drawer", f"{name}-2-drawer")
+            await open_details(".preview-original", f"{name}-2-orig")
+            chg_link = f'.preview-original-body a.ds-evidence-link[href="/#/page/{fx["chg_page"]}"]'
+            await press(f"document.querySelector({json.dumps(chg_link)})", f"{name}-2-classic")
+            await wait_classic(f"Orchard notes {name}", f"{name}-2-classic-loaded")
+            add_decision(
+                fx["d_chg"],
+                f"Select greenhouse vent mode {name}?",
+                ["Passive louver", "Timed fan"],
+                f"Inspect {{{fx['chg_page']}|Orchard notes}} before picking.",
+                replaces=fx["dec_chg"],
+            )
+            await devtools.evaluate("history.back()", session)
+            changed_card = await _cdp_poll(
+                devtools,
+                session,
+                """(() => {
+                  const q = document.querySelector('.ds-question')?.textContent?.trim() ?? '';
+                  if (!location.search.includes('shell=drive')
+                    || document.querySelector('.ds-state-refresh')
+                    || !q.includes('Select greenhouse vent mode')) return null;
+                  const opts = [...document.querySelectorAll('.applet-answer-card .choice-label')]
+                    .map((el) => el.textContent.trim());
+                  return {
+                    question: q,
+                    options: opts,
+                    realActive: Boolean(document.querySelector('[data-preview-mode="real"].active')),
+                    practiceActive: Boolean(document.querySelector('[data-preview-mode="practice"].active')),
+                    hasPracticeBanner: Boolean(document.querySelector('.practice-banner')),
+                    origOpen: Boolean(document.querySelector('.preview-original')?.open),
+                    drawerOpen: Boolean(document.querySelector('.preview-option-drawer')?.open),
+                  };
+                })()""",
+                f"{name}-2-back",
+            )
+
+            # 3. Six choices with drawer + Original expanded -> lead link to another decision same doc -> Back.
+            six_href = f"#/queue/{fx['dec_six']}"
+            six_url = f"{base}?shell=drive&clearCache=1{six_href}?drive={fx['d_nav']}&applet=/test/lantern-applet.html"
+            other_href = f"#/queue/{fx['dec_other']}"
+            lead_sel = (
+                f"document.querySelector('.preview-original-body a.ds-evidence-link[href={json.dumps(other_href)}]')"
+            )
+            await open_url(six_url)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"document.querySelector('iframe.applet-frame')?.dataset?.appletFrame === {json.dumps(fx['dec_six'])}"
+                " && document.querySelector('iframe.applet-frame')?.style?.height === '680px'"
+                " && !document.querySelector('.ds-state-refresh')",
+                f"{name}-3-init",
+            )
+            await open_details(".preview-option-drawer", f"{name}-3-drawer")
+            await open_details(".preview-original", f"{name}-3-orig")
+            await press(lead_sel, f"{name}-3-lead")
+            await _cdp_poll(
+                devtools,
+                session,
+                f"location.hash.split('?')[0] === {json.dumps(other_href)}"
+                " && (document.querySelector('.ds-question')?.textContent ?? '').includes('Set tugboat standby count')",
+                f"{name}-3-dest",
+            )
+            await devtools.evaluate("history.back()", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"location.hash.split('?')[0] === {json.dumps(six_href)}"
+                " && Boolean(document.querySelector('.preview-option-drawer'))",
+                f"{name}-3-back-1",
+            )
+            await devtools.evaluate(
+                f"(async () => {{ await {raf2}; await new Promise((r) => setTimeout(r, 80)); }})()", session
+            )
+            drawer_back_1 = await devtools.evaluate(
+                """({
+                  drawerOpen: Boolean(document.querySelector('.preview-option-drawer')?.open),
+                  origOpen: Boolean(document.querySelector('.preview-original')?.open),
+                  savedDrawerOpen: Boolean(history.state?.ccuPreviewHandoff?.drawerOpen),
+                  savedOrigOpen: Boolean(history.state?.ccuPreviewHandoff?.originalOpen),
+                  activeText: document.activeElement?.textContent?.trim() ?? null,
+                  activeIsLink: Boolean(document.activeElement?.matches?.('a.ds-evidence-link')),
+                })""",
+                session,
+            )
+            await devtools.evaluate("history.forward()", session)
+            await _cdp_poll(
+                devtools, session, f"location.hash.split('?')[0] === {json.dumps(other_href)}", f"{name}-3-fwd"
+            )
+            await devtools.evaluate("history.back()", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"location.hash.split('?')[0] === {json.dumps(six_href)}"
+                " && Boolean(document.querySelector('.preview-option-drawer'))",
+                f"{name}-3-back-2",
+            )
+            await devtools.evaluate(
+                f"(async () => {{ await {raf2}; await new Promise((r) => setTimeout(r, 80)); }})()", session
+            )
+            drawer_back_2 = await devtools.evaluate(
+                """({
+                  drawerOpen: Boolean(document.querySelector('.preview-option-drawer')?.open),
+                  origOpen: Boolean(document.querySelector('.preview-original')?.open),
+                  savedDrawerOpen: Boolean(history.state?.ccuPreviewHandoff?.drawerOpen),
+                  savedOrigOpen: Boolean(history.state?.ccuPreviewHandoff?.originalOpen),
+                })""",
+                session,
+            )
+
+            # 4. Ask open with unsent draft -> lead link -> reload destination -> Back restores draft + scroll.
+            await press(f"document.querySelector('[data-toggle-ask=\"{fx['dec_six']}\"]')", f"{name}-4-ask")
+            await _cdp_poll(devtools, session, "Boolean(document.querySelector('#ds-ask-input'))", f"{name}-4-ask-open")
+            await devtools.evaluate(
+                f"""(() => {{
+                  const box = document.querySelector('#ds-ask-input');
+                  box.value = {json.dumps(draft_text)};
+                  box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                }})()""",
+                session,
+            )
+            scroll_before = await devtools.evaluate(
+                f"""(async () => {{
+                  const link = {lead_sel};
+                  link.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+                  await {raf2};
+                  return Math.round(window.scrollY);
+                }})()""",
+                session,
+            )
+            await press(lead_sel, f"{name}-4-lead")
+            await _cdp_poll(
+                devtools,
+                session,
+                f"location.hash.split('?')[0] === {json.dumps(other_href)}"
+                " && (document.querySelector('.ds-question')?.textContent ?? '').includes('Set tugboat standby count')",
+                f"{name}-4-dest",
+            )
+            await devtools.evaluate("window.__beforeReload = 1; location.reload(); true", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                "window.__beforeReload === undefined"
+                " && performance.getEntriesByType('navigation')[0]?.type === 'reload'"
+                " && (document.querySelector('.ds-question')?.textContent ?? '').includes('Set tugboat standby count')",
+                f"{name}-4-reloaded",
+            )
+            await devtools.evaluate("history.back()", session)
+            await _cdp_poll(
+                devtools,
+                session,
+                f"location.hash.split('?')[0] === {json.dumps(six_href)}"
+                " && !document.querySelector('.ds-state-refresh')"
+                " && Boolean(document.querySelector('iframe.applet-frame'))"
+                " && Boolean(document.querySelector('#ds-ask-input'))"
+                " && Boolean(document.activeElement?.matches?.('a.ds-evidence-link'))",
+                f"{name}-4-back",
+            )
+            await devtools.evaluate(settle_frames, session)
+            draft_back = await devtools.evaluate(
+                f"""(() => {{
+                  const box = document.querySelector('#ds-ask-input');
+                  const active = document.activeElement;
+                  const hdr = document.querySelector('#ds-header')?.getBoundingClientRect()?.bottom ?? 0;
+                  const r = active?.getBoundingClientRect?.() ?? null;
+                  const needle = {json.dumps(draft_text)};
+                  return {{
+                    askOpen: Boolean(box),
+                    draft: box?.value ?? '',
+                    drawerOpen: Boolean(document.querySelector('.preview-option-drawer')?.open),
+                    origOpen: Boolean(document.querySelector('.preview-original')?.open),
+                    activeIsLink: Boolean(active?.matches?.('a.ds-evidence-link')),
+                    activeText: active?.textContent?.trim() ?? null,
+                    linkOnscreen: Boolean(
+                      r && r.height > 0 && r.top >= Math.floor(hdr) - 1 && r.bottom <= window.innerHeight + 1
+                    ),
+                    scrollAfter: Math.round(window.scrollY),
+                    inLocalStorage: Object.values(localStorage).some((v) => String(v).includes(needle)),
+                    inSessionStorage: Object.values(sessionStorage).some((v) => String(v).includes(needle)),
+                  }};
+                }})()""",
+                session,
+            )
+
+            # Verify draft does not leak into another tab opened on the same URL.
+            tab2 = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+            sess2 = (await devtools.call("Target.attachToTarget", {"targetId": tab2, "flatten": True}))["sessionId"]
+            await devtools.call("Page.enable", session=sess2)
+            await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, sess2)
+            await devtools.call("Emulation.setDeviceMetricsOverride", metrics, sess2)
+            await devtools.loaded((await devtools.call("Page.navigate", {"url": six_url}, sess2))["loaderId"])
+            other_tab = await _cdp_poll(
+                devtools,
+                sess2,
+                f"""(() => {{
+                  const f = document.querySelector('iframe.applet-frame');
+                  if (f?.dataset?.appletFrame !== {json.dumps(fx["dec_six"])}
+                    || document.querySelector('.ds-state-refresh')) return null;
+                  return {{
+                    askOpen: Boolean(document.querySelector('#ds-ask-input')),
+                    draft: document.querySelector('#ds-ask-input')?.value ?? '',
+                  }};
+                }})()""",
+                f"{name}-4-other-tab",
+            )
+            await devtools.call("Target.closeTarget", {"targetId": tab2})
+
+            results[name] = {
+                "bareAnswered": bare_answered,
+                "bareGone": bare_gone,
+                "bareWithdrawn": bare_withdrawn,
+                "changedCard": changed_card,
+                "drawerBack1": drawer_back_1,
+                "drawerBack2": drawer_back_2,
+                "scrollBefore": scroll_before,
+                "draftBack": draft_back,
+                "otherTab": other_tab,
+            }
+        return json.dumps(results), b""
+
+    monkeypatch.setattr(picture, "drive", drive)
+    try:
+        await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue?drive={fixtures['phone390']['d_ans']}",
+            tmp_path / "back-return-state",
+            size=(1280, 720),
+        )
+    finally:
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    for name in ("phone390", "desktop1280"):
+        fx = fixtures[name]
+        got = results[name]
+        assert got["bareAnswered"] == {
+            "question": f"Pick lantern polling cadence {name}?",
+            "frameDec": fx["dec_ans_a"],
+            "enabledAnswers": 0,
+            "liveBButtons": 0,
+            "receipt": got["bareAnswered"]["receipt"],
+            "bNavHasApplet": False,
+        }, (name, got["bareAnswered"])
+        assert "Recorded · Every 30s" in got["bareAnswered"]["receipt"], (name, got["bareAnswered"])
+        assert got["bareGone"] == {
+            "missingId": fx["dec_ans_a"],
+            "hasIframe": False,
+            "enabledAnswers": 0,
+            "liveBButtons": 0,
+            "backHasApplet": False,
+        }, (name, got["bareGone"])
+        assert got["bareWithdrawn"] == {
+            "question": f"Keep night beacon sweep {name}?",
+            "frameDec": fx["dec_wd_a"],
+            "enabledAnswers": 0,
+            "liveBButtons": 0,
+            "modeDisabled": True,
+        }, (name, got["bareWithdrawn"])
+        assert got["changedCard"] == {
+            "question": f"Select greenhouse vent mode {name}?",
+            "options": ["Passive louver", "Timed fan"],
+            "realActive": True,
+            "practiceActive": False,
+            "hasPracticeBanner": False,
+            "origOpen": False,
+            "drawerOpen": False,
+        }, (name, got["changedCard"])
+        assert got["drawerBack1"] == {
+            "drawerOpen": True,
+            "origOpen": True,
+            "savedDrawerOpen": True,
+            "savedOrigOpen": True,
+            "activeText": "Tugboat standby count",
+            "activeIsLink": True,
+        }, (name, got["drawerBack1"])
+        assert got["drawerBack2"] == {
+            "drawerOpen": True,
+            "origOpen": True,
+            "savedDrawerOpen": True,
+            "savedOrigOpen": True,
+        }, (name, got["drawerBack2"])
+        assert got["scrollBefore"] > 200, (name, got["scrollBefore"])
+        db = got["draftBack"]
+        assert db["askOpen"] is True and db["draft"] == draft_text, (name, db)
+        assert db["drawerOpen"] is True and db["origOpen"] is True, (name, db)
+        assert db["activeIsLink"] is True and db["activeText"] == "Tugboat standby count", (name, db)
+        assert db["linkOnscreen"] is True, (name, db)
+        assert abs(db["scrollAfter"] - got["scrollBefore"]) <= 40, (name, got["scrollBefore"], db["scrollAfter"])
+        assert db["inLocalStorage"] is False and db["inSessionStorage"] is False, (name, db)
+        assert got["otherTab"] == {"askOpen": False, "draft": ""}, (name, got["otherTab"])
+    assert act_posts == []
