@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -93,15 +94,21 @@ def rpc(kind: str, subject: str, **data: Any) -> dict[str, Any]:
     request = {"kind": kind, "subject": subject, "data": {"run": os.environ.get("CCU_RUN"), **data}}
     if url := os.environ.get("CCU_URL"):
         r = httpx.post(f"{url.rstrip('/')}/ccu", json=request, timeout=30.0)
-        line = (r if r.status_code == 403 else r.raise_for_status()).text.strip()
+        raw, framed = (r if r.status_code == 403 else r.raise_for_status()).text, False
     else:
         with socket.socket(socket.AF_UNIX) as client:
             client.connect(str(HOME / "ccu.sock"))
             client.sendall(json.dumps(request).encode() + b"\n")
-            line = client.makefile().readline().strip()
-    if not line:
-        raise click.ClickException("daemon dropped the request")
-    if why := (reply := json.loads(line)).get("refused") or reply.get("failed"):
+            raw, framed = client.makefile().readline(), True
+    if not (line := raw.strip()):
+        raise click.ClickException("daemon dropped the request (mutation may have applied; check state, never replay)")
+    try:
+        reply = json.loads(line) if not framed or raw.endswith("\n") else None
+    except ValueError:
+        reply = None
+    if not isinstance(reply, dict):
+        raise click.ClickException("incomplete daemon reply (mutation may have applied; check state, never replay)")
+    if why := reply.get("refused") or reply.get("failed"):
         raise click.ClickException(str(why))
     return reply
 
@@ -204,27 +211,40 @@ async def serve() -> None:
     table["subscribe"] = intake.subscriber(running.submit, config["owner"])
     table["cci.follow"] = cci.follower(running)
     pre = asyncio.create_task(intake.connect(intake.SOCKET, running.log.enqueue, config["owner"], lambda: None))
+    loop, stop = asyncio.get_running_loop(), asyncio.Event()
+    loop.add_signal_handler(signal.SIGTERM, lambda: (loop.remove_signal_handler(signal.SIGTERM), stop.set()))
+    channel, servers = web.Web(running), []
     try:
-        async with await running.listen(HOME / "ccu.sock") as server:
-            click.echo(f"dashboard: {' '.join(await web.Web(running).listen(home=HOME))}")
-            state = await running.replay()
-            pre.cancel()
-            await asyncio.gather(pre, return_exceptions=True)
-            running.finish(state)
-            rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
-            cfg = spend.DEFAULT | config.get("budget", {}) | ({"repo_caps": rc} if rc else {})
-            running.started()
-            running.submit("budget.configured", spend.BUDGET, cfg)
-            running.resume()
-            running.submit("transport.start", intake.TRANSPORT, {})
-            for drive in cci.drives():
-                running.submit("cci.start", f"cci:{drive}", {})
-            async with await webhook.listen(running, webhook.secret(HOME)):
-                running.running.add(task := asyncio.create_task(install_ui(running), name="ui.install"))
-                task.add_done_callback(running.running.discard)
-                await server.serve_forever()
-    finally:
+        servers.append(await running.listen(HOME / "ccu.sock"))
+        click.echo(f"dashboard: {' '.join(await channel.listen(home=HOME))}")
+        state = await running.replay()
         pre.cancel()
+        await asyncio.gather(pre, return_exceptions=True)
+        if stop.is_set():
+            return
+        running.finish(state)
+        rc = {n: dict(c) for n, r in changes.REPOS.items() if isinstance(c := r.config.get("caps"), Mapping)}
+        cfg = spend.DEFAULT | config.get("budget", {}) | ({"repo_caps": rc} if rc else {})
+        running.started()
+        running.submit("budget.configured", spend.BUDGET, cfg)
+        running.resume()
+        running.submit("transport.start", intake.TRANSPORT, {})
+        for drive in cci.drives():
+            running.submit("cci.start", f"cci:{drive}", {})
+        hooks = await webhook.listen(running, webhook.secret(HOME))
+        try:
+            running.running.add(task := asyncio.create_task(install_ui(running), name="ui.install"))
+            task.add_done_callback(running.running.discard)
+            await stop.wait()
+        finally:
+            hooks.close()
+            hooks.abort_clients()
+            await hooks.wait_closed()
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+        pre.cancel()
+        channel.close()
+        await running.shutdown(*servers, *channel.servers)
         await asyncio.gather(pre, return_exceptions=True)
 
 

@@ -8,6 +8,7 @@ import ssl
 import zlib
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote
@@ -632,6 +633,7 @@ class Web:
         self.token = webhook.secret(daemon.log.path.parent, "web-token").decode()
         self.streams: dict[asyncio.Event, dict[str, Any]] = {}
         self.digests: dict[asyncio.Event, list[dict[str, Any]]] = {}
+        self.servers: list[asyncio.Server] = []
         self.timer: asyncio.TimerHandle | None = None
         daemon.watchers.append(self.changed)
         sql, db = f"create index moments on events (seq) where {MOMENTS}", daemon.log.db
@@ -672,8 +674,15 @@ class Web:
                 p["news"] = [*p.get("news", []), *told][-PAGE:]
             if said and self.drives[woke] == m_drive:
                 p["moments"] = [*p.get("moments", []), *said][-PAGE:]
-        if self.timer is None:
+        if self.timer is None and not self.daemon.stopping:
             self.timer = asyncio.get_running_loop().call_later(COALESCE, self.flush)
+
+    def close(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        for woke in self.streams:
+            woke.set()
 
     def flush(self) -> None:
         if self.timer is not None:
@@ -724,6 +733,7 @@ class Web:
     async def listen(self, port: int = PORT, home: Path | None = None) -> list[str]:
         """Serve on loopback and on this machine's tailnet addresses; return the links, the tailnet one first."""
         server = await asyncio.start_server(lambda r, w: self.handle(r, w, True), "127.0.0.1", port)
+        self.servers.append(server)
         port = port or server.sockets[0].getsockname()[1]
         if (net := await tailscale() if home else None) is None:
             return [f"http://127.0.0.1:{port}/"]
@@ -735,20 +745,29 @@ class Web:
             if await run(*cmd) is not None:
                 (tls := ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)).load_cert_chain(cert, key)
         for address in net["addresses"]:
-            await asyncio.start_server(lambda r, w: self.handle(r, w, False), address, port, ssl=tls)
+            srv = await asyncio.start_server(lambda r, w: self.handle(r, w, False), address, port, ssl=tls)
+            self.servers.append(srv)
         scheme, host = ("https", net["name"]) if tls else ("http", net["name"].split(".")[0])
         effects.URL = f"{scheme}://{host}:{port}/"
         return [effects.URL, f"http://127.0.0.1:{port}/"]
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, local: bool) -> None:
+        self.daemon.track()
         try:
-            head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
+            if self.daemon.stopping:
+                return
+            with self.daemon.reader(writer):
+                head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
+            if self.daemon.stopping:
+                return
             method, target, _ = head[0].split(" ", 2)
             headers = {k.strip().lower(): v.strip() for k, _, v in (line.partition(":") for line in head[1:] if line)}
             path, _, query = target.partition("?")
             signed = secrets.compare_digest(headers.get("x-ccu-token", ""), self.token)
             if path == "/box":  # a box caller rides through a restart: hold it till ready
                 await self.daemon.wait_ready()
+                if self.daemon.stopping:
+                    return
             api = path.startswith("/api/item/") or (path.startswith("/api/run/") and path.endswith("/steps"))
             if not self.daemon.ready and (path in ("/stream", "/history", "/act", "/ccu", "/box") or api):
                 if path == "/stream":
@@ -775,7 +794,10 @@ class Web:
                 body = SECRET.sub(r"\1…", json.dumps(out, default=sorted)).encode() if out else b""
                 reply = response(403 if not signed else 200 if out else 404, body)
             elif method == "POST" and path in ("/act", "/ccu", "/box"):
-                body = json.loads(await reader.readexactly(int(headers.get("content-length", "0"))))
+                with self.daemon.reader(writer):
+                    body = json.loads(await reader.readexactly(int(headers.get("content-length", "0"))))
+                if self.daemon.stopping:
+                    return
                 raw = None if local else await run("tailscale", "whois", "--json", writer.get_extra_info("peername")[0])
                 who = json.loads(raw) if raw is not None else None
                 if path != "/act":
@@ -802,6 +824,8 @@ class Web:
             pass
         finally:
             writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
 
     async def act(self, body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
         if not allowed or body.get("fromCustom"):
@@ -836,9 +860,9 @@ class Web:
         eof.add_done_callback(lambda _: woke.set())
         try:
             await writer.drain()
-            while True:
+            while not self.daemon.stopping:
                 await woke.wait()
-                if eof.done():
+                if eof.done() or self.daemon.stopping:
                     return
                 woke.clear()
                 raw = f"id: {pending['seq']}\ndata: {json.dumps(pending, default=sorted)}\n\n".encode()
