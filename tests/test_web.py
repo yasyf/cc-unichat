@@ -25,7 +25,7 @@ from cc_unichat.changes import Approval, Change
 from cc_unichat.clock import deadlines
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
-from cc_unichat.hosts import META
+from cc_unichat.hosts import CAPS, META
 from cc_unichat.log import Log
 from cc_unichat.meta import Defect
 from cc_unichat.model import (
@@ -14931,10 +14931,20 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
                 "options": [
                     {
                         "label": name,
-                        "detail": f"Run {name.lower()} archive snapshots across active replicas.",
-                        "cost": f"Predictable {name.lower()} storage overhead across shards.",
+                        "detail": f"Run {name.lower()} archive snapshots across active replicas and retain checksums.",
+                        "cost": f"Predictable {name.lower()} storage and verification overhead across shards.",
                     }
                     for name in ("Weekly", "Daily", "Monthly", "Manual")
+                ],
+            },
+            {
+                "kind": "table",
+                "columns": ["Option", "Retention", "Recovery", "Storage"],
+                "rows": [
+                    ["Weekly", "90 days across cold buckets", "Under 15 minutes from last checkpoint", "1.4 TB/mo"],
+                    ["Daily", "30 days across warm buckets", "Under 3 minutes from last checkpoint", "4.8 TB/mo"],
+                    ["Monthly", "365 days across glacier buckets", "Under 2 hours from last checkpoint", "0.4 TB/mo"],
+                    ["Manual", "Operator-managed retention", "Depends on last manual snapshot", "Variable"],
                 ],
             },
         ],
@@ -14963,6 +14973,7 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
         streams.append(writer)
         await orig_stream(reader, writer, after, query)
 
+    monkeypatch.setitem(CAPS, 2, 10)
     monkeypatch.setattr(web, "COALESCE", 0.05)
     monkeypatch.setattr(channel, "stream", wrapped_stream)
     server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
@@ -14976,10 +14987,11 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
         session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
         await devtools.call("Page.enable", session=session)
         await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
 
         async def send_tab() -> None:
-            for kind in ("keyDown", "keyUp"):
-                key = {"type": kind, "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9}
+            for kind in ("rawKeyDown", "keyUp"):
+                key = {"type": kind, "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9, "nativeVirtualKeyCode": 9}
                 await devtools.call("Input.dispatchKeyEvent", key, session)
 
         async def open_at(width: int, height: int, mobile: bool) -> None:
@@ -15042,8 +15054,13 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
                 session,
             )
             tab_ok = None
+            tab_after = None
             if next_selector is not None:
                 await send_tab()
+                tab_after = await devtools.evaluate(
+                    "(() => { const a = document.activeElement; return a ? `${a.tagName}:${a.className}` : null; })()",
+                    session,
+                )
                 tab_ok = await devtools.evaluate(
                     f"document.activeElement === document.querySelector({json.dumps(next_selector)})",
                     session,
@@ -15055,6 +15072,7 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
                 "y0": prep["y0"],
                 "scrollDelta": after["y1"] - prep["y0"],
                 "tabOk": tab_ok,
+                "tabAfter": tab_after,
             }
 
         nav1 = f'.ds-nav-list li[data-key="nav-{dec1}"] a'
@@ -15069,8 +15087,10 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
         }
         await open_at(390, 844, True)
         phone = {
-            "switcher": await check(".ds-switcher > .ds-trigger", ".ds-keys-btn", scroll_y=140),
-            "shortcuts": await check(".ds-keys-btn", nav1, scroll_y=140),
+            "switcher": await check(".ds-switcher > .ds-trigger", nav1, scroll_y=140),
+            "switcherRow": await check(
+                f'.ds-switcher .drive-link[data-drive="{d_b}"]', open_switcher=True, scroll_y=140
+            ),
             "waitingRow": await check(nav1, nav2),
         }
         return json.dumps({"desktop": desktop, "phone": phone}), b""
@@ -15098,11 +15118,14 @@ async def test_drive_shell_preserves_focus_and_scroll_across_stream_updates(
         if name == "switcherRow":
             assert res["switcherOpen"] is True
         if name in ("switcher", "shortcuts", "waitingRow"):
-            assert res["tabOk"] is True, (name, res)
+            assert res["tabOk"] is True, (name, res["tabAfter"])
     for name, res in got["phone"].items():
         assert res["focused"] is True and res["sameNode"] is True and res["scrollDelta"] == 0, (name, res)
-        assert res["tabOk"] is True, (name, res)
-        if name in ("switcher", "shortcuts"):
+        if name == "switcherRow":
+            assert res["switcherOpen"] is True
+        if name in ("switcher", "waitingRow"):
+            assert res["tabOk"] is True, (name, res["tabAfter"])
+        if name in ("switcher", "switcherRow"):
             assert res["y0"] > 0, (name, res)
 
 
