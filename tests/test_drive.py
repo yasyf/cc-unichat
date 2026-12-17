@@ -8532,7 +8532,7 @@ async def test_remote_claim_interrupted_before_reply_replays_same_step_across_re
         await claim_entered.wait()
         [(id1, eff1)] = daemon.log.pending("run.start")
         run1, step, header_path = eff1.data["run"], "ccu-" + id1.replace(".", "-"), tmp_path / "runs" / f"{id1}.jsonl"
-        assert not daemon.state.of(Hold) and claims == [step] and list(allocated) == [step]
+        assert not any(daemon.state.of(Hold)) and claims == [step] and list(allocated) == [step]
         assert not header_path.exists() and not header_path.with_suffix(".pid").exists()
         assert daemon.state[run1].stream is None and daemon.state[run1].workspace is None
     finally:
@@ -8549,7 +8549,7 @@ async def test_remote_claim_interrupted_before_reply_replays_same_step_across_re
             await asyncio.gather(*list(restarted.running))
         r1 = (s := restarted.state)[run1]
         head = {"type": "ccu.start", "driver": hosts.BOX, "host": "bx_1", "workspace": "ws-1", "step": step}
-        assert not s.of(Hold) and claims == [step, step]
+        assert not any(s.of(Hold)) and claims == [step, step]
         assert allocated == {step: {"workspace": "ws-1", "machine": "bx_1"}}
         assert list((tmp_path / "runs").glob("*.jsonl")) == [header_path] and run.header(header_path)[0] == head
         assert [json.loads(raw) for raw in header_path.read_text().splitlines()] == [head]
