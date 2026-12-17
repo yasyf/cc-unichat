@@ -23998,8 +23998,16 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
             await _cdp_poll(
                 devtools, session, "Boolean(document.querySelector('.ds-loading-card'))", f"{name}-delay-reload-wait"
             )
+            await devtools.evaluate("window.__beforeReload = 1; true", session)
+            for key_ev in (
+                {"key": "r", "code": "KeyR", "windowsVirtualKeyCode": 82, "nativeVirtualKeyCode": 82, "modifiers": 4},
+                {"key": "r", "code": "KeyR", "windowsVirtualKeyCode": 82, "nativeVirtualKeyCode": 82, "modifiers": 2},
+                {"key": "F5", "code": "F5", "windowsVirtualKeyCode": 116, "nativeVirtualKeyCode": 116, "modifiers": 0},
+            ):
+                for kind in ("rawKeyDown", "keyUp"):
+                    await devtools.call("Input.dispatchKeyEvent", key_ev | {"type": kind}, session)
             item_started.clear()
-            await devtools.evaluate("window.__beforeReload = 1; location.reload(); true", session)
+            await devtools.evaluate("location.reload(); true", session)
             await asyncio.wait_for(item_started.wait(), timeout=5.0)
             await wait_reloaded(f"{name}-delay-reload-nav")
             await _cdp_poll(
@@ -24010,6 +24018,11 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
             )
             release_item.set()
             delayed_reload = await wait_applet(f"#/item/{dec_ans}", f"{name}-delay-reload-done", need_undo=True)
+            delayed_reload_new_doc = await devtools.evaluate(
+                "window.__beforeReload === undefined"
+                " && performance.getEntriesByType('navigation')[0]?.type === 'reload'",
+                session,
+            )
 
             hold_item.clear()
             release_item.set()
@@ -24152,6 +24165,7 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
                 "delayedControl": delayed_control,
                 "reloadAfterDone": reload_after_done,
                 "delayedReload": delayed_reload,
+                "delayedReloadNewDoc": delayed_reload_new_doc,
                 "afterRelease": after_release,
                 "afterU": after_u,
                 "reloadAfterRelinquish": reload_after_relinquish,
@@ -24196,6 +24210,7 @@ async def test_applet_preview_return_relinquishes_on_filter_guards_edits_and_rep
                 "activeIsLink": True,
                 "hasUndo": True,
             }, (name, key, got[key])
+        assert got["delayedReloadNewDoc"] is True, name
         for key in ("reloadAfterDone", "reloadAfterRelinquish"):
             assert got[key]["activeIsLink"] is False and got[key]["hasUndo"] is True, (name, key, got[key])
         assert got["afterRelease"] == {"switcherOpen": True, "filterFocused": True, "activeIsLink": False}, name

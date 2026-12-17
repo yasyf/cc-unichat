@@ -2781,7 +2781,8 @@ window.addEventListener('wheel', onUserInteract, { passive: true });
 window.addEventListener('touchstart', onUserInteract, { passive: true });
 window.addEventListener('pointerdown', onUserInteract, { passive: true });
 window.addEventListener('keydown', (event) => {
-  if (!['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) clearPendingReturn();
+  const reloadKey = !event.altKey && (event.key === 'F5' || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'r'));
+  if (!['Shift', 'Control', 'Alt', 'Meta'].includes(event.key) && !reloadKey) clearPendingReturn();
   const cancelKey = event.key === 'Tab'
     ? (!event.metaKey && !event.ctrlKey && !event.altKey)
     : ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key);
