@@ -266,10 +266,295 @@ export function handleAppletInput(event, store) {
   return true;
 }
 
-export function handleAppletKeydown(event, { item, preview, store, route, onUpdate, allowDigitPractice = true } = {}) {
+function nodeContains(ancestor, node) {
+  let cur = node;
+  while (cur) {
+    if (cur === ancestor) return true;
+    cur = cur.parentNode ?? cur.host ?? null;
+  }
+  return false;
+}
+
+function controlRect(el) {
+  if (!(el instanceof Element) || !el.isConnected || el.disabled) return null;
+  if (typeof el.checkVisibility === 'function'
+      && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) {
+    return null;
+  }
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 ? r : null;
+}
+
+function rectsIntersect(a, b) {
+  return b.right > a.left && b.left < a.right && b.bottom > a.top && b.top < a.bottom;
+}
+
+function rectArea(r) {
+  return Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
+}
+
+function subtractRect(rects, occ) {
+  if (!occ || occ.right <= occ.left || occ.bottom <= occ.top) return rects;
+  const out = [];
+  for (const a of rects) {
+    if (!rectsIntersect(a, occ)) {
+      out.push(a);
+      continue;
+    }
+    if (occ.top > a.top) out.push({ left: a.left, top: a.top, right: a.right, bottom: occ.top });
+    if (occ.bottom < a.bottom) out.push({ left: a.left, top: occ.bottom, right: a.right, bottom: a.bottom });
+    const midTop = Math.max(a.top, occ.top);
+    const midBottom = Math.min(a.bottom, occ.bottom);
+    if (midBottom > midTop) {
+      if (occ.left > a.left) out.push({ left: a.left, top: midTop, right: occ.left, bottom: midBottom });
+      if (occ.right < a.right) out.push({ left: occ.right, top: midTop, right: a.right, bottom: midBottom });
+    }
+  }
+  return out;
+}
+
+function clipRectToAncestors(el, r) {
+  let left = Math.max(0, r.left);
+  let top = Math.max(0, r.top);
+  let right = Math.min(window.innerWidth, r.right);
+  let bottom = Math.min(window.innerHeight, r.bottom);
+  if (right <= left || bottom <= top) return { rect: null, clippedBy: null, offscreen: true };
+  if (getComputedStyle(el).position === 'fixed') {
+    return { rect: { left, top, right, bottom }, clippedBy: null, offscreen: false };
+  }
+  let cur = el.parentElement ?? el.getRootNode?.()?.host ?? null;
+  while (cur && cur !== document.documentElement && cur !== document.body) {
+    const cs = getComputedStyle(cur);
+    const clipX = /^(hidden|clip|scroll|auto)$/.test(cs.overflowX);
+    const clipY = /^(hidden|clip|scroll|auto)$/.test(cs.overflowY);
+    if (clipX || clipY) {
+      const cr = cur.getBoundingClientRect();
+      if (clipX) {
+        left = Math.max(left, cr.left);
+        right = Math.min(right, cr.right);
+      }
+      if (clipY) {
+        top = Math.max(top, cr.top);
+        bottom = Math.min(bottom, cr.bottom);
+      }
+      if (right <= left || bottom <= top) return { rect: null, clippedBy: cur, offscreen: false };
+    }
+    cur = cur.parentElement ?? cur.getRootNode?.()?.host ?? null;
+  }
+  return { rect: { left, top, right, bottom }, clippedBy: null, offscreen: false };
+}
+
+function visibleOccluderRect(occ) {
+  if (!occ || occ.hidden || !occ.isConnected) return null;
+  const cs = getComputedStyle(occ);
+  if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') return null;
+  const r = occ.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, right: r.right, bottom: r.bottom } : null;
+}
+
+function elementLayerRank(el) {
+  let cur = el;
+  while (cur) {
+    if (cur.matches?.('dialog[open]')) return 1000;
+    if (cur.id === 'cite-popover') return 90;
+    if (cur.matches?.('.ds-switcher[open] .drive-menu')) return 60;
+    if (cur.id === 'ds-header') return 50;
+    if (cur.matches?.('.ds-pick-bar') && /^(sticky|fixed)$/.test(getComputedStyle(cur).position)) return 10;
+    cur = cur.parentElement ?? cur.getRootNode?.()?.host ?? null;
+  }
+  return 0;
+}
+
+function knownOccluders(el, ignore) {
+  const rank = elementLayerRank(el);
+  const candidates = [];
+  for (const dlg of document.querySelectorAll('dialog[open]')) {
+    if (!nodeContains(dlg, el) && dlg !== ignore) candidates.push({ el: dlg, kind: 'dialog', rank: 1000 });
+  }
+  const pop = document.querySelector('#cite-popover');
+  if (pop && !pop.hidden && pop !== ignore) candidates.push({ el: pop, kind: 'popover', rank: 90 });
+  const menu = document.querySelector('.ds-switcher[open] .drive-menu');
+  if (menu && menu !== ignore) candidates.push({ el: menu, kind: 'menu', rank: 60 });
+  const header = document.querySelector('#ds-header');
+  if (header && header !== ignore) candidates.push({ el: header, kind: 'header', rank: 50 });
+  const pickBar = document.querySelector('.ds-pick-bar');
+  if (pickBar && pickBar !== ignore && /^(sticky|fixed)$/.test(getComputedStyle(pickBar).position)) {
+    candidates.push({ el: pickBar, kind: 'pick-bar', rank: 10 });
+  }
+  const out = [];
+  for (const item of candidates) {
+    if (item.rank <= rank || nodeContains(item.el, el) || nodeContains(el, item.el)) continue;
+    const rect = visibleOccluderRect(item.el);
+    if (rect) out.push({ ...item, rect });
+  }
+  return out;
+}
+
+function hitAtPoint(el, x, y) {
+  if (x < 0 || x >= window.innerWidth || y < 0 || y >= window.innerHeight) return { ok: false, hit: null };
+  let hit = document.elementFromPoint(x, y);
+  while (hit && !nodeContains(el, hit) && hit.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  return { ok: Boolean(hit && nodeContains(el, hit)), hit };
+}
+
+export function exposedControlRegions(el, { ignore = null } = {}) {
+  const raw = controlRect(el);
+  if (!raw) return { regions: [], reason: 'hidden', occluder: null };
+  for (const dlg of document.querySelectorAll('dialog[open]')) {
+    if (nodeContains(dlg, el) || dlg === ignore) continue;
+    let isModal = false;
+    try { isModal = dlg.matches(':modal'); } catch {}
+    if (isModal) return { regions: [], reason: 'dialog', occluder: dlg };
+  }
+  const clipped = clipRectToAncestors(el, raw);
+  if (!clipped.rect) {
+    return {
+      regions: [],
+      reason: clipped.offscreen ? 'offscreen' : 'clipped',
+      occluder: clipped.clippedBy,
+    };
+  }
+  let regions = [clipped.rect];
+  let blocker = null;
+  for (const occ of knownOccluders(el, ignore)) {
+    if (!regions.some((r) => rectsIntersect(r, occ.rect))) continue;
+    blocker ??= occ;
+    regions = subtractRect(regions, occ.rect);
+    if (!regions.length) break;
+  }
+  const usable = regions
+    .filter((r) => r.right - r.left >= 1 && r.bottom - r.top >= 1)
+    .sort((a, b) => rectArea(b) - rectArea(a));
+  return {
+    regions: usable,
+    reason: usable.length ? null : (blocker?.kind ?? 'overlay'),
+    occluder: usable.length ? null : (blocker?.el ?? null),
+  };
+}
+
+export function controlVisibility(el, { ignore = null } = {}) {
+  const { regions, reason, occluder } = exposedControlRegions(el, { ignore });
+  if (!regions.length) return { exposed: false, reason, occluder, region: null };
+  const prevPointerEvents = ignore ? ignore.style.pointerEvents : '';
+  if (ignore) ignore.style.pointerEvents = 'none';
+  try {
+    const queue = [...regions];
+    let hitBlocker = null;
+    for (let steps = 0; queue.length && steps < 16; steps += 1) {
+      const reg = queue.shift();
+      const cx = (reg.left + reg.right) / 2;
+      const cy = (reg.top + reg.bottom) / 2;
+      const { ok, hit } = hitAtPoint(el, cx, cy);
+      if (ok) return { exposed: true, reason: null, occluder: null, region: reg };
+      if (hit && !nodeContains(hit, el) && hit !== document.documentElement && hit !== document.body) {
+        hitBlocker ??= hit;
+        const hr = hit.getBoundingClientRect();
+        if (hr.width > 0 && hr.height > 0 && rectsIntersect(reg, hr)) {
+          const rest = subtractRect([reg], hr).filter((r) => r.right - r.left >= 1 && r.bottom - r.top >= 1);
+          rest.sort((a, b) => rectArea(b) - rectArea(a));
+          queue.push(...rest);
+        }
+      }
+    }
+    const kind = hitBlocker?.closest?.('#cite-popover')
+      ? 'popover'
+      : hitBlocker?.closest?.('.drive-menu')
+        ? 'menu'
+        : hitBlocker?.closest?.('#ds-header')
+          ? 'header'
+          : hitBlocker?.closest?.('dialog[open]')
+            ? 'dialog'
+            : 'overlay';
+    return { exposed: false, reason: kind, occluder: hitBlocker, region: null };
+  } finally {
+    if (ignore) ignore.style.pointerEvents = prevPointerEvents;
+  }
+}
+
+export function isControlExposed(el, opts = {}) {
+  return controlVisibility(el, opts).exposed;
+}
+
+export function revealControl(el, { ignore = null, allowScroll = true } = {}) {
+  const vis = controlVisibility(el, { ignore });
+  if (vis.exposed) return { revealed: true, changed: false, vis };
+  if (!allowScroll || ['dialog', 'popover', 'menu', 'hidden'].includes(vis.reason)) {
+    return { revealed: false, changed: false, vis };
+  }
+  const prevX = window.scrollX;
+  const prevY = window.scrollY;
+  const navList = el.closest?.('.ds-nav-list');
+  if (navList && navList.scrollWidth > navList.clientWidth) {
+    const lr = navList.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    if (er.left < lr.left || er.right > lr.right) {
+      navList.scrollLeft = Math.max(0, navList.scrollLeft + (er.left - lr.left) - (lr.width - er.width) / 2);
+    }
+  }
+  const optList = el.closest?.('.ds-opt-list, .ds-nav');
+  if (optList && optList.scrollHeight > optList.clientHeight) {
+    const lr = optList.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    if (er.top < lr.top || er.bottom > lr.bottom) {
+      optList.scrollTop = Math.max(0, optList.scrollTop + (er.top - lr.top) - (lr.height - er.height) / 2);
+    }
+  }
+  const header = document.querySelector('#ds-header');
+  const headerBottom = header && !nodeContains(header, el) ? Math.ceil(header.getBoundingClientRect().bottom) : 0;
+  const topSafe = headerBottom + 12;
+  const pickBar = document.querySelector('.ds-pick-bar');
+  const pickSticky = pickBar && !nodeContains(pickBar, el)
+    && /^(sticky|fixed)$/.test(getComputedStyle(pickBar).position);
+  const bottomSafe = pickSticky ? Math.floor(pickBar.getBoundingClientRect().top) - 12 : window.innerHeight - 12;
+  const er = el.getBoundingClientRect();
+  let dy = 0;
+  if (er.top < topSafe || er.bottom > bottomSafe) {
+    const band = bottomSafe - topSafe;
+    const targetTop = er.height <= band ? topSafe + (band - er.height) / 2 : topSafe;
+    dy = er.top - targetTop;
+  }
+  let dx = 0;
+  if (er.left < 0) dx = er.left - 12;
+  else if (er.right > window.innerWidth) dx = er.right - window.innerWidth + 12;
+  if (dx || dy) window.scrollBy(dx, dy);
+  const after = controlVisibility(el, { ignore });
+  return {
+    revealed: after.exposed,
+    changed: window.scrollX !== prevX || window.scrollY !== prevY || after.exposed,
+    vis: after,
+  };
+}
+
+export function handleAppletKeydown(
+  event,
+  { item, preview, store, route, onUpdate, onRefused, allowDigitPractice = true } = {},
+) {
   if (!item || !preview?.url || !isPracticeMode(store, item.id, route)) return false;
   if (event.key === 'u') {
     if (store?.practicePicks?.has(item.id)) {
+      if (typeof document !== 'undefined') {
+        const btns = [...document.querySelectorAll('[data-practice-clear]')].filter(
+          (el) => el.dataset.practiceClear === item.id,
+        );
+        if (!btns.some((el) => isControlExposed(el))) {
+          event.preventDefault();
+          const target = btns[0] ?? null;
+          const vis = target ? controlVisibility(target) : { exposed: false, reason: 'hidden', occluder: null };
+          const outcome = target && vis.reason !== 'offscreen'
+            ? revealControl(target)
+            : { revealed: false, changed: false, vis };
+          onRefused?.({
+            kind: 'practice-clear',
+            control: target,
+            reason: outcome.revealed ? 'revealed' : vis.reason,
+          });
+          return true;
+        }
+      }
       event.preventDefault();
       clearPracticePick(store, item.id);
       onUpdate?.();
