@@ -945,8 +945,8 @@ async def start_pi_resident(
     provider, model_id = pi.resolve_model(data["role"], profile, bound.model)
     mcp = bool(profile.get("pi_mcp", PROFILES.get("pi", {}).get("mcp", True)))
     exts, sys_rules = pi.resolve_extensions(profile), role_rules(data["role"], rules)
-    extra_args = profile.get("args", ())
-    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, mcp, list(exts), list(extra_args))
+    extra_args, pi_env = profile.get("args", ()), PROFILES["pi"].get("env", {})
+    cfg = pi.config_fingerprint(provider, model_id, effort, sys_rules, mcp, list(exts), list(extra_args), pi_env)
 
     def started_out(pid: Any, model: Any, sid: Any) -> Outcome:
         info = {"stream": str(stream), "pid": pid, "host": "local", "model": model, "session": sid}
