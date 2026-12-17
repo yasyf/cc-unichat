@@ -2375,6 +2375,12 @@ document.addEventListener('focusin', (event) => {
 
 document.addEventListener('click', (event) => {
   const clickOrigin = event.composedPath?.()[0] ?? event.target;
+  if (clickOrigin instanceof Element && clickOrigin.closest('#ds-kbd-feedback')) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    clearKbdFeedback();
+    return;
+  }
   const kbdCtrl = event.isTrusted && event.detail === 0 && !event.pointerType
     ? activatableControl(clickOrigin, 'Enter')
     : null;

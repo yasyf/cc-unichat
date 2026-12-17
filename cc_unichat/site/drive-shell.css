@@ -1280,9 +1280,10 @@ html[data-shell="drive"] .app-shell {
 
 .ds-kbd-feedback {
   position: fixed;
-  left: 50%;
+  inset-inline: 0;
   bottom: 16px;
-  transform: translateX(-50%);
+  width: fit-content;
+  margin-inline: auto;
   z-index: 95;
   max-width: min(440px, calc(100vw - 24px));
   padding: 8px 14px;
@@ -1294,7 +1295,6 @@ html[data-shell="drive"] .app-shell {
   font-weight: 540;
   line-height: 1.4;
   box-shadow: 0 8px 24px #14281b33;
-  pointer-events: none;
 }
 
 .ds-kbd-feedback[hidden] {

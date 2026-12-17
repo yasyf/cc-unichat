@@ -14028,8 +14028,22 @@ async def test_drive_shell_undo_binds_answer_seq_and_reconciles_409_winner_or_op
       await raf2();
       const afterWinner = snap(docA);
 
-      await fetch('/test/hold-undo');
       docA().body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      await waitFor(() => Boolean(docA()?.querySelector('#ds-kbd-feedback:not([hidden])')), 'a-winner-u-refused');
+      await raf2();
+      const winnerFb = docA().querySelector('#ds-kbd-feedback');
+      const afterUnfocusedWinnerU = {{
+        ...snap(docA),
+        undos: await undos(),
+        feedbackVisible: Boolean(winnerFb && !winnerFb.hidden),
+        feedbackText: winnerFb && !winnerFb.hidden ? winnerFb.textContent.trim() : '',
+      }};
+
+      const winnerUndo = docA().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`);
+      winnerUndo.focus();
+      await raf2();
+      await fetch('/test/hold-undo');
+      winnerUndo.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
       await waitFor(async () => (await (await fetch('/test/undo-started')).text()) === '1', 'a-hotkey-undo-held');
 
       docB().querySelector(`[data-undo="${{dec1}}"]`).click();
@@ -14065,7 +14079,7 @@ async def test_drive_shell_undo_binds_answer_seq_and_reconciles_409_winner_or_op
       const afterOpen = snap(docA);
 
       document.documentElement.dataset.probe = JSON.stringify({{
-        undosDuringRefresh, afterWinner, afterSameLabel, afterOpen,
+        undosDuringRefresh, afterWinner, afterUnfocusedWinnerU, afterSameLabel, afterOpen,
       }});
     }})()"""
 
@@ -14095,6 +14109,12 @@ async def test_drive_shell_undo_binds_answer_seq_and_reconciles_409_winner_or_op
     assert got["afterWinner"]["cachedSeq"] == seq2 and got["afterWinner"]["cachedHasMeta"] is True
     assert "Allow overlap" in got["afterWinner"]["receipt"] and "Undo was not applied" in got["afterWinner"]["receipt"]
     assert "Undone" not in got["afterWinner"]["receipt"] and "your tap" not in got["afterWinner"]["receipt"]
+    assert got["afterUnfocusedWinnerU"]["undos"] == [seq1, seq1]
+    assert got["afterUnfocusedWinnerU"]["hasPick"] is False
+    assert got["afterUnfocusedWinnerU"]["recorded"] == ["Allow overlap"]
+    assert got["afterUnfocusedWinnerU"]["undoSeq"] == str(seq2)
+    assert got["afterUnfocusedWinnerU"]["feedbackVisible"] is True
+    assert "Answer changed" in got["afterUnfocusedWinnerU"]["feedbackText"]
     assert got["afterSameLabel"]["hasPick"] is False
     assert got["afterSameLabel"]["recorded"] == ["Allow overlap"]
     assert got["afterSameLabel"]["undoLabel"] == "Undo “Allow overlap”"
@@ -14627,7 +14647,7 @@ async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_h
       const cached = JSON.parse(win().localStorage.getItem(`ccu:drive-shell:v1:live:${{d1}}`) || 'null');
       const afterHeldGetUndo = {{ ...snap(), cachedOpen: cached?.view?.decisions?.[dec1]?.open ?? null }};
 
-      // W1: losing tap shows Undo explicitly tied to winning B, never hidden while u still targets B
+      // W1: losing tap shows Undo tied to winning B; u stays unbound until winning Undo is focused
       await fetch('/test/slack-win-b');
       doc().querySelector(`[data-answer="${{dec1}}"][data-value="Keep single"]`).click();
       await waitFor(() => (
@@ -14639,6 +14659,19 @@ async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_h
       const conflictSnap = snap();
 
       doc().body.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
+      await waitFor(() => Boolean(doc()?.querySelector('#ds-kbd-feedback:not([hidden])')), 'w1-key-u-refused');
+      await raf2();
+      const w1Fb = doc().querySelector('#ds-kbd-feedback');
+      const afterUnfocusedKeyU = {{
+        ...snap(),
+        feedbackVisible: Boolean(w1Fb && !w1Fb.hidden),
+        feedbackText: w1Fb && !w1Fb.hidden ? w1Fb.textContent.trim() : '',
+      }};
+
+      const winUndo = doc().querySelector(`[data-undo="${{dec1}}"]:not([disabled])`);
+      winUndo.focus();
+      await raf2();
+      winUndo.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'u', bubbles: true, cancelable: true }}));
       await waitFor(() => Boolean(doc()?.querySelector(`[data-answer="${{dec1}}"]:not([disabled])`)), 'w1-key-u-undone');
       await fetch('/test/flush');
       await raf2();
@@ -14675,7 +14708,7 @@ async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_h
       navRoutes.explicit = await handoffNav(`#/now?drive=${{d2}}`, '#/now', 'explicit');
 
       document.documentElement.dataset.probe = JSON.stringify({{
-        afterFastGetUndo, afterHeldGetUndo, conflictSnap, afterKeyU, navRoutes,
+        afterFastGetUndo, afterHeldGetUndo, conflictSnap, afterUnfocusedKeyU, afterKeyU, navRoutes,
       }});
     }})()"""
 
@@ -14705,6 +14738,11 @@ async def test_drive_shell_restores_undo_within_flush_labels_conflict_undo_and_h
     assert "Already answered: “Allow overlap”" in conflict["receipt"] and "Keep single" in conflict["receipt"]
     assert "Saved" not in conflict["receipt"]
     assert conflict["undoLabel"] == "Undo “Allow overlap”"
+    assert got["afterUnfocusedKeyU"]["hasPick"] is False
+    assert got["afterUnfocusedKeyU"]["recorded"] == ["Allow overlap"]
+    assert got["afterUnfocusedKeyU"]["undoLabel"] == "Undo “Allow overlap”"
+    assert got["afterUnfocusedKeyU"]["feedbackVisible"] is True
+    assert "Answer changed" in got["afterUnfocusedKeyU"]["feedbackText"]
     assert got["afterKeyU"]["hasPick"] is True and "Undone" in got["afterKeyU"]["receipt"]
     assert daemon.state[dec1].open is True and daemon.state[dec1].answer is None
 
@@ -16569,7 +16607,44 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
             devtools, session, "Boolean(document.querySelector('#cite-popover[hidden]'))", "strip-pop-closed"
         )
 
-        # 7c. Painted pointer-events:none refusal feedback covers focused Undo; 1st Enter reveals, 2nd activates
+        # 7c. Painted feedback covers Undo: Enter reveals then activates; covered click uncovers, 2nd activates
+        async def cover_undo_with_feedback() -> dict[str, Any]:
+            await press("u", "KeyU", "u", 85)
+            await _cdp_poll(
+                devtools,
+                session,
+                "Boolean(document.querySelector('#ds-kbd-feedback:not([hidden])'))",
+                "feedback-painted",
+            )
+            return await devtools.evaluate(
+                f"""(async () => {{
+                  const btn = document.querySelector({json.dumps(undo_sel)});
+                  const fb = document.querySelector('#ds-kbd-feedback').getBoundingClientRect();
+                  const cur = btn.getBoundingClientRect();
+                  window.scrollBy(0, (cur.top + cur.height / 2) - (fb.top + fb.bottom) / 2);
+                  await {raf2};
+                  btn.focus({{ preventScroll: true }});
+                  await {raf2};
+                  const ur = btn.getBoundingClientRect();
+                  const fr = document.querySelector('#ds-kbd-feedback').getBoundingClientRect();
+                  const cx = ur.left + ur.width / 2, cy = ur.top + ur.height / 2;
+                  const hit = document.elementFromPoint(cx, cy);
+                  return {{
+                    geom: {{
+                      coveredByFeedback: (
+                        fr.left <= ur.left && ur.right <= fr.right && fr.top <= ur.top && ur.bottom <= fr.bottom
+                      ),
+                      hitIsFeedback: Boolean(hit && hit.closest('#ds-kbd-feedback')),
+                      hitPassesThrough: Boolean(hit && btn.contains(hit)),
+                      activeIsUndo: document.activeElement === btn,
+                    }},
+                    cx,
+                    cy,
+                  }};
+                }})()""",
+                session,
+            )
+
         daemon.submit("decision.undone", dec_id, {"source": "slack"})
         daemon.submit("decision.answered", dec_id, {"answer": "Keep cold", "source": "slack"})
         channel.flush()
@@ -16580,32 +16655,7 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
             f"document.querySelector({json.dumps(undo_sel)})?.dataset.answerSeq === {json.dumps(str(seq_feedback))}",
             "feedback-cov-seq",
         )
-        await press("u", "KeyU", "u", 85)
-        await _cdp_poll(
-            devtools, session, "Boolean(document.querySelector('#ds-kbd-feedback:not([hidden])'))", "feedback-painted"
-        )
-        feedback_cover_geom = await devtools.evaluate(
-            f"""(async () => {{
-              const btn = document.querySelector({json.dumps(undo_sel)});
-              const fb = document.querySelector('#ds-kbd-feedback').getBoundingClientRect();
-              const cur = btn.getBoundingClientRect();
-              window.scrollBy(0, (cur.top + cur.height / 2) - (fb.top + fb.bottom) / 2);
-              await {raf2};
-              btn.focus({{ preventScroll: true }});
-              await {raf2};
-              const ur = btn.getBoundingClientRect();
-              const fr = document.querySelector('#ds-kbd-feedback').getBoundingClientRect();
-              const hit = document.elementFromPoint(ur.left + ur.width / 2, ur.top + ur.height / 2);
-              return {{
-                coveredByFeedback: (
-                  fr.left <= ur.left && ur.right <= fr.right && fr.top <= ur.top && ur.bottom <= fr.bottom
-                ),
-                hitPassesThrough: Boolean(hit && btn.contains(hit)),
-                activeIsUndo: document.activeElement === btn,
-              }};
-            }})()""",
-            session,
-        )
+        feedback_cover_geom = (await cover_undo_with_feedback())["geom"]
         await press("Enter", "Enter", "\r", 13)
         await asyncio.sleep(0.12)
         after_feedback_first_enter = {
@@ -16626,6 +16676,33 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
             devtools, session, f"Boolean(document.querySelector({json.dumps(pick_sel)}))", "feedback-revealed-undo"
         )
         posts_after_feedback_reveal_enter = len(act_posts)
+
+        daemon.submit("decision.answered", dec_id, {"answer": "Keep cold", "source": "slack"})
+        channel.flush()
+        seq_feedback_click = daemon.state[dec_id].answer_seq
+        await _cdp_poll(
+            devtools,
+            session,
+            f"document.querySelector({json.dumps(undo_sel)})?.dataset.answerSeq === {json.dumps(str(seq_feedback_click))}",
+            "feedback-click-seq",
+        )
+        feedback_click = await cover_undo_with_feedback()
+        feedback_click_geom = feedback_click["geom"]
+        await _cdp_click(devtools, session, float(feedback_click["cx"]), float(feedback_click["cy"]))
+        await asyncio.sleep(0.12)
+        after_feedback_cover_click = {
+            "posts": len(act_posts),
+            **(await check_revealed(undo_sel)),
+            "feedback": await feedback_state(),
+        }
+        await _cdp_click(devtools, session, float(feedback_click["cx"]), float(feedback_click["cy"]))
+        await _cdp_poll(
+            devtools,
+            session,
+            f"Boolean(document.querySelector({json.dumps(pick_sel)}))",
+            "feedback-exposed-click-undo",
+        )
+        posts_after_feedback_exposed_click = len(act_posts)
 
         # 7d. Positive 0.75px strips under header and unknown overlay activate on trusted Enter
         subpx_header_geom = await devtools.evaluate(
@@ -16807,6 +16884,9 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
                 "feedbackCoverGeom": feedback_cover_geom,
                 "afterFeedbackFirstEnter": after_feedback_first_enter,
                 "postsAfterFeedbackRevealEnter": posts_after_feedback_reveal_enter,
+                "feedbackClickGeom": feedback_click_geom,
+                "afterFeedbackCoverClick": after_feedback_cover_click,
+                "postsAfterFeedbackExposedClick": posts_after_feedback_exposed_click,
                 "subpxHeaderGeom": subpx_header_geom,
                 "postsAfterSubpxHeader": posts_after_subpx_header,
                 "subpxOverlayGeom": subpx_overlay_geom,
@@ -16876,7 +16956,8 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
     assert got["postsAfterNarrowStrip"] == 6
     assert got["feedbackCoverGeom"] == {
         "coveredByFeedback": True,
-        "hitPassesThrough": True,
+        "hitIsFeedback": True,
+        "hitPassesThrough": False,
         "activeIsUndo": True,
     }
     assert got["afterFeedbackFirstEnter"]["posts"] == 6
@@ -16885,15 +16966,25 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
     assert got["afterFeedbackFirstEnter"]["activeIsEl"] is True
     assert got["afterFeedbackFirstEnter"]["feedback"]["visible"] is True
     assert got["postsAfterFeedbackRevealEnter"] == 7
+    assert got["feedbackClickGeom"] == {
+        "coveredByFeedback": True,
+        "hitIsFeedback": True,
+        "hitPassesThrough": False,
+        "activeIsUndo": True,
+    }
+    assert got["afterFeedbackCoverClick"]["posts"] == 7
+    assert got["afterFeedbackCoverClick"]["exposed"] is True
+    assert got["afterFeedbackCoverClick"]["feedback"]["visible"] is False
+    assert got["postsAfterFeedbackExposedClick"] == 8
     assert 0.5 < got["subpxHeaderGeom"]["stripPx"] < 1.0, got["subpxHeaderGeom"]
     assert got["subpxHeaderGeom"]["stripHitsControl"] is True
     assert got["subpxHeaderGeom"]["activeIsControl"] is True
-    assert got["postsAfterSubpxHeader"] == 8
+    assert got["postsAfterSubpxHeader"] == 9
     assert 0.5 < got["subpxOverlayGeom"]["stripPx"] < 1.0, got["subpxOverlayGeom"]
     assert got["subpxOverlayGeom"]["centerHitsOverlay"] is True
     assert got["subpxOverlayGeom"]["stripHitsControl"] is True
     assert got["subpxOverlayGeom"]["activeIsControl"] is True
-    assert got["postsAfterSubpxOverlay"] == 9
+    assert got["postsAfterSubpxOverlay"] == 10
     assert got["coveredClear"] == {"underHeader": True, "hitInHeader": True}
     assert got["afterCoveredClearFirstU"]["stillPresent"] is True
     assert got["afterCoveredClearFirstU"]["revealed"] is True
@@ -16905,6 +16996,7 @@ async def test_drive_shell_phone_narrow_strip_refusal_and_header_focus(
         (f"undo:{dec_id}", "", None),
         (f"answer:{app_id}", "Merge", h_merge),
         (f"answer:{dec_id}", "Keep cold", None),
+        (f"undo:{dec_id}", "", None),
         (f"undo:{dec_id}", "", None),
         (f"answer:{dec_id}", "Keep cold", None),
         (f"undo:{dec_id}", "", None),
