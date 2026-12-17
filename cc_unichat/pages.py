@@ -26,7 +26,7 @@ from .hosts import JOB, META, PROFILES, blocked_by, blockers, capped, failed_anc
 from .model import Ask, Decision, Effect, Event, Hold, Lane, Post, Record, Run, State, Subject, Task, Wait
 from .picture import MODULES, SITE
 from .reduce import BEFORE, HANDLERS, MAIN, RULES, Result, addressed, live_by, on, publish, redraw, undo_until, unheard
-from .spend import BUDGET, Raise, answered_card, clock, lane_of, summary
+from .spend import BUDGET, Raise, answered_card, clock, hold_until, lane_of, summary
 
 COST, DASHBOARD, OK = "cost", "http://127.0.0.1:41330/", ("ok", "handoff", "due", "forwarded", "answered")
 BOUND = set("cards live progress tasks waits approve stack staging path change cost metrics custom".split())
@@ -165,8 +165,8 @@ def failure(outcome: str | None, result: str | None = None) -> str:
 def held_on(state: State, ids: Iterable[str], at: float = 0.0) -> str | None:
     if not (h := next((s for i in ids if isinstance(s := state.subjects.get(i), Hold) and s.open), None)):
         return None
-    if (due := h.wait.deadline) is None:
-        return h.why
+    if (due := hold_until(h)) is None:
+        return f"{h.why}, frees unknown"
     same = not at or clock(state, due, "%Y-%m-%d") == clock(state, at, "%Y-%m-%d")
     return f"{h.why}, frees {clock(state, due, '%-I:%M %p %Z' if same else '%b %-d %-I:%M %p %Z')}"
 

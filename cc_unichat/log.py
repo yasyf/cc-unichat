@@ -8,7 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .model import Effect, Event, Run, State, Subject, Undo, Wait, until
+from .model import Effect, Event, Run, State, Subject, Undo, Wait, box_waiter, until
 from .reduce import reduce
 
 SCHEMA = """
@@ -127,7 +127,8 @@ def load_state(
     if bad := next(((k, i) for i, k, _ in rows if k not in table), None):
         raise StateError(f"saved state cannot load {bad[0]} ({bad[1]}): unknown subject class")
     subjects = {id: decode(table[kind], data, current[kind], moved.get(kind, ()), id) for id, kind, data in rows}
-    return State(MappingProxyType(subjects), seq, MappingProxyType(defects)), saved, current, moved
+    hw = frozenset(id for id, s in subjects.items() if box_waiter(s))
+    return State(MappingProxyType(subjects), seq, MappingProxyType(defects), hw), saved, current, moved
 
 
 def owned(state: State, effects: Sequence[Effect]) -> dict[str, tuple[str, State]]:

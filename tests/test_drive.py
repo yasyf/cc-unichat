@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
 from random import Random
@@ -14,7 +15,7 @@ from cc_unichat import changes, cli, drive, hosts, pages, run, spend
 from cc_unichat.daemon import Daemon
 from cc_unichat.effects import Outcome
 from cc_unichat.log import Log
-from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Run, State, Task, until
+from cc_unichat.model import OWNER, Ask, Decision, Effect, Event, Hold, Lane, Run, State, Subject, Task, Wait, until
 from cc_unichat.sim.grade import dangling, stalled
 from tests.test_reduce import ASKED, Story, refusal
 
@@ -7350,9 +7351,7 @@ async def test_box_worker_records_and_pushes_exit_commit_for_its_check(
 
 
 @pytest.mark.anyio
-async def test_only_box_drive_work_items_record_and_push_head(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_only_box_drive_work_items_record_and_push_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import shutil
     import subprocess
     import sys
@@ -8479,3 +8478,390 @@ async def test_remote_workspace_header_replays_across_hold_box_restart_without_r
         if restarted.timer is not None:
             restarted.timer.cancel()
         restarted.log.db.close()
+
+
+async def test_provider_quota_hold_surfaces_in_spend_and_show_and_wakes_on_verified_demand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1797462000.0]
+    stale_iso = "2026-12-16T23:00:00Z"
+    frees_at, frees_iso = 1797465600.0, "2026-12-17T00:00:00Z"
+    frees_at2, frees_iso2 = 1797469200.0, "2026-12-17T01:00:00Z"
+    missing_err = (
+        "cc-remote: boat api HTTP 429 (start_window_exhausted): day start window exhausted "
+        "(limit 924, cause plan); the provider returned no machine ID for ccu-1"
+    )
+    stale_err = (
+        "cc-remote: boat api HTTP 429 (start_window_exhausted): minute start window exhausted "
+        f"(limit 12, cause plan, freesAt {stale_iso}); the provider returned no machine ID for ccu-2"
+    )
+    known_err = (
+        "cc-remote: boat api HTTP 429 (start_window_exhausted): day start window exhausted "
+        f"(limit 924, cause plan, freesAt {frees_iso2}); the provider returned no machine ID for ccu-3"
+    )
+    for bad in (
+        "{}",
+        json.dumps({"ok": True, "canStart": True}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": None}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": "0"}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": False}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": -0.05}),
+        json.dumps({"ok": True, "canStart": False, "nextStartDollars": 0}),
+        json.dumps({"ok": False, "canStart": True, "nextStartDollars": 0}),
+        {"ok": True, "canStart": True, "nextStartDollars": float("nan")},
+        {"ok": True, "canStart": True, "nextStartDollars": float("inf")},
+    ):
+        assert not run.usable_capacity(bad), bad
+    for good in (
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0}),
+        json.dumps({"canStart": True, "nextStartDollars": 0.0}),
+        json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0.05}),
+    ):
+        assert run.usable_capacity(good), good
+
+    (tmp_path / "config.toml").write_text('[remote]\ncommand = ["cc-remote"]\n')
+    monkeypatch.setattr(cli, "HOME", tmp_path)
+    monkeypatch.delenv("CCU_URL", raising=False)
+    monkeypatch.setattr(run, "HOME", tmp_path)
+    monkeypatch.setattr(run, "REPOS", {})
+    monkeypatch.setattr(run, "HOLD_CHECK_TIMEOUT", 0.02)
+    monkeypatch.setitem(hosts.PROFILES["role"], "review", {**hosts.PROFILES["role"]["review"], "host": "remote"})
+    monkeypatch.setattr(run, "detach", lambda *_, **__: 42)
+    monkeypatch.setattr(run, "keyed", lambda *_, **__: asyncio.sleep(0))
+    monkeypatch.setattr(run, "refresh_remote_config", lambda *_, **__: asyncio.sleep(0))
+    monkeypatch.setattr(run, "identities", lambda: ("true", {}))
+
+    claims, checks = [], []
+    claim_err: list[str | None] = [missing_err]
+    replies: list[Any] = [
+        (0, json.dumps({"ok": True, "canStart": True, "nextStartDollars": None})),
+        (1, "boat: unavailable"),
+        "timeout",
+        (
+            0,
+            json.dumps(
+                {
+                    "ok": True,
+                    "canStart": False,
+                    "nextStartDollars": None,
+                    "startWindowFull": {"window": "minute", "limit": 12, "freesAt": stale_iso},
+                }
+            ),
+        ),
+        (
+            0,
+            json.dumps(
+                {
+                    "ok": True,
+                    "canStart": False,
+                    "nextStartDollars": None,
+                    "startWindowFull": {"window": "day", "limit": 924, "freesAt": frees_iso},
+                }
+            ),
+        ),
+        (0, json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0.05})),
+        (0, json.dumps({"ok": True, "canStart": False, "nextStartDollars": None})),
+        (0, json.dumps({"ok": True, "canStart": True, "nextStartDollars": 0})),
+    ]
+
+    async def fake_spawned(*argv: str, **_: Any) -> tuple[int, str]:
+        if argv[:3] == ("cc-remote", "pool", "claim"):
+            claims.append(argv[3])
+            if claim_err[0] is not None:
+                return 1, claim_err[0]
+            return 0, json.dumps({"workspace": f"ws-{len(claims)}", "machine": f"bx_{len(claims)}"})
+        if argv == ("boat", "limits", "--json", "--no-update"):
+            checks.append(now[0])
+            reply = replies.pop(0)
+            if reply == "timeout":
+                await asyncio.get_running_loop().create_future()
+            return reply
+        return 0, ""
+
+    monkeypatch.setattr(run, "spawned", fake_spawned)
+
+    async def start_exec(effect_id: str, effect: Effect, state: State) -> Outcome:
+        task = state.subjects.get(effect.data["about"])
+        if isinstance(task, Task) and hosts.boxed(task):
+            return await run.start(effect_id, effect, state)
+        started = {"stream": str(tmp_path / f"{effect_id}.jsonl"), "pid": None, "host": "local"}
+        return "run.started", effect.data["run"], started
+
+    async def noop(*_: Any) -> Outcome:
+        return None
+
+    async def released(_id: str, effect: Effect, _state: State) -> Outcome:
+        return "host.released", effect.data["release"], {}
+
+    async def settle_running(d: Daemon) -> None:
+        while d.running:
+            await asyncio.gather(*list(d.running))
+
+    async def ccu(*args: str) -> str:
+        res = await asyncio.to_thread(CliRunner().invoke, cli.main, list(args))
+        assert res.exit_code == 0, res.output
+        return res.output
+
+    execs = {
+        "run.start": start_exec,
+        "run.follow": noop,
+        "host.release": released,
+        "hold.check": run.hold_check,
+        "judge": noop,
+        "title": noop,
+    }
+    daemon = Daemon(Log(tmp_path / "log.db"), execs, now=lambda: now[0])
+    try:
+        async with await daemon.listen(tmp_path / "ccu.sock"):
+            daemon.submit("budget.configured", spend.BUDGET, spend.DEFAULT | {"caps": 10, "job_caps": 10})
+            daemon.submit("lane.configured", "lane-a", {"channel": "C1"})
+            defn = {
+                "deliverable": "Surface provider quota holds and wake on verified demand",
+                "items": [
+                    {"id": "w1", "worker": "research", "brief": "Work 1", "criteria": [{"text": "Review 1"}]},
+                    {
+                        "id": "w2",
+                        "worker": "research",
+                        "brief": "Work 2",
+                        "criteria": [{"text": "Review 2"}],
+                        "after": ["w1"],
+                    },
+                ],
+            }
+            st = daemon.answer({"kind": "drive.started", "subject": "lane-a", "data": {"drive": defn}})
+            ask_id, w1, w2 = st["ask"], st["tasks"]["w1"], st["tasks"]["w2"]
+            r1, r2 = f"{w1}.review", f"{w2}.review"
+            await settle_running(daemon)
+
+            # Idle: zero boat limits checks, plain spend omits holds/held, show --json empty.
+            now[0] += 120.0
+            daemon.drain()
+            await settle_running(daemon)
+            assert checks == []
+            plain_idle = await ccu("spend")
+            assert "Holds (" not in plain_idle and "Held (" not in plain_idle
+            show_idle = json.loads(await ccu("show", "--json"))
+            assert show_idle["held"] == [] and "holds" not in show_idle
+
+            # Missing freesAt suspends r1, checks once, displays reason + frees unknown (never scheduling deadline).
+            daemon.submit("run.ended", live_run(daemon.state, w1), {"outcome": "ok", "result": "w1 done"})
+            await settle_running(daemon)
+            hold = daemon.state[hosts.HOLD_BOX]
+            assert isinstance(hold, Hold) and hold.open and hold.check == hold.wait.deadline
+            assert len(claims) == 1 and len(checks) == 1
+            assert daemon.state[r1].open and daemon.state[r1].wait == until(hosts.HOLD_BOX)
+            assert [r.outcome for r in daemon.state.of(Run) if r.about == r1] == ["held"]
+            sched_clock = spend.clock(daemon.state, hold.wait.deadline)
+            want_unknown = {
+                "id": hosts.HOLD_BOX,
+                "why": "Box start limit (day, limit 924)",
+                "until": None,
+                "frees": "unknown",
+            }
+            plain_u = await ccu("spend")
+            assert f"Holds (1):\n  {hosts.HOLD_BOX}  Box start limit (day, limit 924), frees unknown" in plain_u
+            assert f"Held (1): {r1}" in plain_u and sched_clock not in plain_u
+            show_u = json.loads(await ccu("show", "--json"))
+            assert show_u["held"] == [r1] and show_u["holds"] == [want_unknown]
+            assert json.loads(await ccu("show", r1))["hold"] == want_unknown
+            assert f"{hosts.HOLD_BOX}  Box start limit (day, limit 924), frees unknown" in spend.live(
+                daemon.state, now[0]
+            )
+            assert run.projection(daemon.state, "lane-a")["holds"] == [want_unknown]
+            t_st, t_why, _, _ = pages.task_info(daemon.state, daemon.state[r1], [], at=now[0])
+            assert t_st == "held" and t_why == "Box start limit (day, limit 924), frees unknown"
+            assert not daemon.state.defects and not dangling(daemon.state) and not stalled(daemon.state)
+
+            # Failed, timed-out, and stale-freesAt rechecks keep the unknown hold without releasing or retrying starts.
+            for expected in (2, 3, 4):
+                now[0] += 60.0
+                daemon.drain()
+                await settle_running(daemon)
+                h = daemon.state[hosts.HOLD_BOX]
+                assert len(claims) == 1 and len(checks) == expected and h.open and h.check == h.wait.deadline
+                assert not daemon.state.defects
+
+            # Refresh with future provider freesAt upgrades hold to known freesAt and displays it everywhere.
+            now[0] += 60.0
+            daemon.drain()
+            await settle_running(daemon)
+            hold_k = daemon.state[hosts.HOLD_BOX]
+            assert hold_k.open and hold_k.wait.deadline == frees_at and hold_k.check == now[0] + 60.0
+            want_known = {
+                "id": hosts.HOLD_BOX,
+                "why": "Box start limit (day, limit 924)",
+                "until": frees_at,
+                "frees": spend.clock(daemon.state, frees_at),
+            }
+            plain_k = await ccu("spend")
+            assert f"  {hosts.HOLD_BOX}  Box start limit (day, limit 924), frees {want_known['frees']}" in plain_k
+            assert f"Held (1): {r1}" in plain_k
+            assert json.loads(await ccu("show", "--json"))["holds"] == [want_known]
+            assert json.loads(await ccu("show", r1))["hold"] == want_known
+
+            # Verified paid capacity wakes r1 early before freesAt without rework.
+            claim_err[0] = None
+            now[0] += 60.0
+            assert now[0] < frees_at
+            daemon.drain()
+            await settle_running(daemon)
+            assert len(checks) == 6 and not daemon.state[hosts.HOLD_BOX].open and len(claims) == 2
+            daemon.submit("run.ended", live_run(daemon.state, r1), {"outcome": "ok", "result": _verdict(True)})
+            await settle_running(daemon)
+            assert not daemon.state[r1].open and daemon.state[r1].outcome == "ok"
+            plain_done = await ccu("spend")
+            assert "Holds (" not in plain_done and "Held (" not in plain_done
+            show_done = json.loads(await ccu("show", "--json"))
+            assert show_done["held"] == [] and "holds" not in show_done
+            assert "hold" not in json.loads(await ccu("show", r1))
+
+            # Idle after release performs zero boat limits checks.
+            now[0] += 180.0
+            daemon.drain()
+            await settle_running(daemon)
+            assert len(checks) == 6
+
+            # Stale freesAt on w2.review suspends as unknown, then wakes on included capacity (nextStartDollars=0).
+            claim_err[0] = stale_err
+            daemon.submit("run.ended", live_run(daemon.state, w2), {"outcome": "ok", "result": "w2 done"})
+            await settle_running(daemon)
+            assert (
+                daemon.state[hosts.HOLD_BOX].open
+                and daemon.state[hosts.HOLD_BOX].check == daemon.state[hosts.HOLD_BOX].wait.deadline
+            )
+            assert json.loads(await ccu("show", "--json"))["holds"][0]["frees"] == "unknown"
+            assert len(claims) == 3 and len(checks) == 7
+
+            claim_err[0] = None
+            now[0] += 60.0
+            daemon.drain()
+            await settle_running(daemon)
+            assert not daemon.state[hosts.HOLD_BOX].open and len(claims) == 4 and len(checks) == 8
+            daemon.submit("run.ended", live_run(daemon.state, r2), {"outcome": "ok", "result": _verdict(True)})
+            await settle_running(daemon)
+
+            # Demand only: stopping the sole held box job suppresses boat limits checks until timed close.
+            claim_err[0] = known_err
+            daemon.answer(
+                {
+                    "kind": "task",
+                    "subject": ask_id,
+                    "data": {"role": "job", "brief": "stop me", "needs": {"command": "echo x"}},
+                }
+            )
+            j_stop = f"task-{daemon.state.seq}"
+            await settle_running(daemon)
+            assert daemon.state[hosts.HOLD_BOX].open and daemon.state.hold_waiters == frozenset({j_stop})
+            daemon.submit("task.stopped", j_stop, {"why": "cancelled"})
+            assert daemon.state.hold_waiters == frozenset()
+            now[0] += 60.0
+            daemon.drain()
+            await settle_running(daemon)
+            assert len(checks) == 8
+            now[0] = frees_at2
+            daemon.drain()
+            await settle_running(daemon)
+            assert not daemon.state[hosts.HOLD_BOX].open and len(checks) == 8
+            assert all(not daemon.state[tid].open and daemon.state[tid].outcome == "ok" for tid in (w1, r1, w2, r2))
+            assert not daemon.state.defects and not dangling(daemon.state) and not stalled(daemon.state)
+    finally:
+        for t in list(daemon.running):
+            t.cancel()
+        if daemon.running:
+            await asyncio.gather(*daemon.running, return_exceptions=True)
+        if daemon.timer is not None:
+            daemon.timer.cancel()
+        daemon.log.db.close()
+
+
+def test_show_json_and_spend_read_visits_stay_bounded_at_1_and_25000_idle_and_held() -> None:
+    class CountedSubjects(Mapping[str, Subject]):
+        def __init__(self, data: Mapping[str, Subject]) -> None:
+            self._data = data
+            self.steps = 0
+            self.gets = 0
+
+        def __getitem__(self, key: str) -> Subject:
+            self.gets += 1
+            return self._data[key]
+
+        def __contains__(self, key: object) -> bool:
+            return key in self._data
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def __iter__(self) -> Iterator[str]:
+            for key in self._data:
+                self.steps += 1
+                yield key
+
+    now = 1797462000.0
+    plan = spend.Budget(
+        id=spend.BUDGET,
+        wait=Wait(deadline=now + 3600.0),
+        ceilings={str(k): float(v) for k, v in spend.DEFAULT["ceilings"].items()},
+        meta=spend.DEFAULT["meta"],
+        zone=spend.DEFAULT["zone"],
+    )
+    lane = Lane(id="lane-a", wait=OWNER, channel="C1")
+    ask = Ask(id="ask-1", wait=OWNER, words="run box work", source="ask-1", lane="lane-a")
+
+    for n in (1, 25_000):
+        filler = [
+            Task(id=f"task-bg-{i}", wait=None, ask="ask-1", lane="lane-a", brief="done", role="job", outcome="ok")
+            for i in range(1, n + 1)
+        ]
+        idle_base = State().put(plan, lane, ask, *filler)
+        idle_counts = CountedSubjects(idle_base.subjects)
+        idle = replace(idle_base, subjects=idle_counts)
+
+        # Direct hold lookup on idle makes zero scans and one key lookup.
+        assert spend.open_holds(idle) == [] and idle_counts.steps == 0 and idle_counts.gets == 1
+
+        idle_counts.steps = idle_counts.gets = 0
+        idle_hosts = spend.hosts(idle, now)
+        assert idle_hosts["held"] == [] and "holds" not in idle_hosts
+        assert idle_counts.steps == len(idle.subjects)
+
+        idle_counts.steps = idle_counts.gets = 0
+        idle_summary = spend.summary(idle, now)
+        assert idle_summary["held"] == [] and "holds" not in idle_summary
+        idle_spend_scans = idle_counts.steps // len(idle.subjects)
+        assert idle_counts.steps % len(idle.subjects) == 0
+
+        # Transitioning subjects updates the waiter index incrementally without rescanning on read.
+        hold = Hold(
+            id=hosts.HOLD_BOX, wait=Wait(deadline=now + 60.0), why="Box start limit (day, limit 924)", check=now + 60.0
+        )
+        t1 = Task(id="task-held-1", wait=until(hosts.HOLD_BOX), ask="ask-1", lane="lane-a", brief="box 1", role="job")
+        t2 = Task(id="task-held-2", wait=until("run-held-2"), ask="ask-1", lane="lane-a", brief="box 2", role="job")
+        r2 = Run(id="run-held-2", wait=until(hosts.HOLD_BOX), role="job", about="task-held-2", lane="lane-a", held={})
+        held_base = idle_base.put(hold, t1, t2, r2)
+        assert held_base.hold_waiters == frozenset({"run-held-2", "task-held-1"})
+        held_counts = CountedSubjects(held_base.subjects)
+        held = replace(held_base, subjects=held_counts)
+
+        want = {"id": hosts.HOLD_BOX, "why": hold.why, "until": None, "frees": "unknown"}
+        assert spend.open_holds(held) == [want] and held_counts.steps == 0 and held_counts.gets <= 2
+
+        held_counts.steps = held_counts.gets = 0
+        assert spend.task_hold(held, t1) == want and spend.task_hold(held, t2) == want
+        assert held_counts.steps == 0 and held_counts.gets <= 6
+
+        held_counts.steps = held_counts.gets = 0
+        held_hosts = spend.hosts(held, now)
+        assert held_hosts["held"] == ["run-held-2", "task-held-1"] and held_hosts["holds"] == [want]
+        assert held_counts.steps == len(held.subjects)
+
+        held_counts.steps = held_counts.gets = 0
+        held_summary = spend.summary(held, now)
+        assert held_summary["held"] == ["run-held-2", "task-held-1"] and held_summary["holds"] == [want]
+        assert held_counts.steps // len(held.subjects) == idle_spend_scans
+        assert held_counts.steps % len(held.subjects) == 0
+        plain = spend.brief(held_summary)
+        assert f"Holds (1):\n  {hosts.HOLD_BOX}  {hold.why}, frees unknown" in plain
+        assert "Held (2): run-held-2, task-held-1" in plain
+
+        cleared = held_base.put(replace(t1, wait=OWNER), replace(r2, wait=None, held=None, outcome="ok"))
+        assert cleared.hold_waiters == frozenset()

@@ -6,7 +6,7 @@ from functools import cached_property
 from types import MappingProxyType
 from typing import Any
 
-WEB = "web/"
+WEB, HOLD_BOX = "web/", "hold-box"
 
 
 class Stall(Exception):
@@ -196,6 +196,7 @@ class Undo(Subject):
 @dataclass(frozen=True, kw_only=True)
 class Hold(Subject):
     why: str
+    check: float | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -236,20 +237,39 @@ class Effect:
     data: Mapping[str, Any]
 
 
+def box_waiter(s: Subject) -> bool:
+    return (isinstance(s, Task) or (isinstance(s, Run) and s.held is not None)) and (
+        s.wait is not None and HOLD_BOX in s.wait.until
+    )
+
+
 @dataclass(frozen=True)
 class State:
     subjects: Mapping[str, Subject] = MappingProxyType({})
     seq: int = 0
     defects: Mapping[str, int] = MappingProxyType({})
+    _hold_waiters: frozenset[str] | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self._hold_waiters is None and not self.subjects:
+            object.__setattr__(self, "_hold_waiters", frozenset())
 
     def __getitem__(self, id: str) -> Any:
         return self.subjects[id]
 
     def put(self, *subjects: Subject) -> State:
-        return replace(self, subjects=MappingProxyType({**self.subjects, **{s.id: s for s in subjects}}))
+        added = {s.id: s for s in subjects}
+        nxt = MappingProxyType({**self.subjects, **added})
+        if (hw := self._hold_waiters) is not None:
+            add = {id for id, s in added.items() if box_waiter(s)}
+            rem = {id for id, s in added.items() if id in hw and not box_waiter(s)}
+            hw = (hw - rem) | add if (add or rem) else hw
+        return replace(self, subjects=nxt, _hold_waiters=hw)
 
     def drop(self, *ids: str) -> State:
-        return replace(self, subjects=MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids}))
+        nxt = MappingProxyType({k: v for k, v in self.subjects.items() if k not in ids})
+        hw = None if self._hold_waiters is None else self._hold_waiters - set(ids)
+        return replace(self, subjects=nxt, _hold_waiters=hw)
 
     def of[S: Subject](self, cls: type[S]) -> Iterator[S]:
         return (s for s in self.subjects.values() if isinstance(s, cls))
@@ -259,6 +279,12 @@ class State:
 
     def defect(self, signature: str) -> State:
         return replace(self, defects=MappingProxyType({**self.defects, signature: self.defects.get(signature, 0) + 1}))
+
+    @cached_property
+    def hold_waiters(self) -> frozenset[str]:
+        if self._hold_waiters is not None:
+            return self._hold_waiters
+        return frozenset(s.id for s in self.subjects.values() if box_waiter(s))
 
     @cached_property
     def running_about(self) -> frozenset[str]:

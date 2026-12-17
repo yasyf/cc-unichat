@@ -12,12 +12,13 @@ from typing import Any
 import httpx
 
 from . import config
+from .model import HOLD_BOX as HOLD_BOX
 from .model import Decision, Lane, Run, State, Task
 
 PROFILES = config.settings()
 CAPS = {int(rank): cap for rank, cap in PROFILES["caps"].items()}
 LOCAL, BOXES = PROFILES["hosts"]["local"], PROFILES["hosts"]["boxes"]
-META, CURSOR, CURSOR_API, JOB, BOX, HOLD_BOX = "lane-meta", "cursor", "https://api.cursor.com", "job", "box", "hold-box"
+META, CURSOR, CURSOR_API, JOB, BOX = "lane-meta", "cursor", "https://api.cursor.com", "job", "box"
 EVIDENCE_CHARS = 200_000
 TERMINAL = frozenset({"FINISHED", "ERROR", "CANCELLED", "EXPIRED", "ARCHIVED"})
 CURSOR_OWNERS = frozenset(o.lower() for o in PROFILES["hosts"].get("cursor_owners", ()))
