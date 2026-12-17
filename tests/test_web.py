@@ -8313,6 +8313,7 @@ async def test_drive_shell_drops_removed_decision_from_waiting_count_after_undo(
                 "const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);",
                 "const fetchedItems = new Map(), itemFetchSeq = new Map(), decisionSeenGen = new Map();",
                 "const receipts = new Map(), inFlight = new Set(), answeredSlots = new Map();",
+                "const resolvedCitations = new Map();",
                 "let view = null, route = { page: 'queue', id: '', params: new URLSearchParams() };",
                 "let streamDrive = null, knownDrives = [], switchSeq = 0, switching = null;",
                 "let refreshing = false, staleAsOf = null, awaitingFreshView = false;",
@@ -17666,6 +17667,7 @@ async def test_drive_shell_closes_hidden_and_pagehide_streams_and_locks_until_fr
 
 
 @pytest.mark.anyio
+@pytest.mark.own_chrome
 async def test_drive_shell_same_drive_reconnect_recovers_alias_and_refreshes_external_citation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -17846,7 +17848,10 @@ async def test_drive_shell_same_drive_reconnect_recovers_alias_and_refreshes_ext
               question: document.querySelector('.ds-question')?.textContent?.trim() ?? '',
               missingPresent: Boolean(document.querySelector('[data-missing-item]')),
               canonicalBtns: document.querySelectorAll('[data-answer="{dec_a}"]:not([disabled])').length,
-              aliasBtns: document.querySelectorAll('[data-answer="{alias_dec}"]').length,
+              canonicalOpts: document.querySelectorAll('[data-inspect-opt="{dec_a}"]:not([disabled])').length,
+              aliasBtns: document.querySelectorAll(
+                '[data-answer="{alias_dec}"], [data-inspect-opt="{alias_dec}"]',
+              ).length,
             }}))()""",
             tab1,
         )
@@ -17978,7 +17983,8 @@ async def test_drive_shell_same_drive_reconnect_recovers_alias_and_refreshes_ext
         "sameDoc": True,
         "question": "Switch to hourly compaction?",
         "missingPresent": False,
-        "canonicalBtns": 2,
+        "canonicalBtns": 1,
+        "canonicalOpts": 2,
         "aliasBtns": 0,
     }
     assert result["f1ActsBeforePick"] == []
