@@ -1124,9 +1124,9 @@ async def test_run_start_rechecks_lane_agent_cap_for_local_research_and_dual_cap
     # Lowering lane cap to 1 after r1 was admitted causes run.start to hold r1 against the lane agent cap.
     story("budget.configured", BUDGET, **(DEFAULT | {"caps": 1, "job_caps": 2}))
     outcome = await run.start("10.0", start_r1, story.state)
-    assert outcome == ("run.held", start_r1.data["run"], dict(start_r1.data))
+    assert outcome == ("run.held", start_r1.data["run"], dict(start_r1.data) | {"effect": "10.0"})
     story(outcome[0], outcome[1], **outcome[2])
-    assert story.state[start_r1.data["run"]].held == start_r1.data
+    assert story.state[start_r1.data["run"]].held == (dict(start_r1.data) | {"effect": "10.0"})
     assert pages.run_status(story.state, story.state[start_r1.data["run"]]) == (
         "held",
         "Waiting for an agent slot",
@@ -1139,7 +1139,7 @@ async def test_run_start_rechecks_lane_agent_cap_for_local_research_and_dual_cap
     story("task", "ask-2", brief="j2", role=JOB, needs={"command": "echo 2", "host": BOX})
     story("budget.configured", BUDGET, **(DEFAULT | {"caps": 1, "job_caps": 1}))
     j_outcome = await run.start("11.0", start_j1, story.state)
-    assert j_outcome == ("run.held", start_j1.data["run"], dict(start_j1.data))
+    assert j_outcome == ("run.held", start_j1.data["run"], dict(start_j1.data) | {"effect": "11.0"})
     story(j_outcome[0], j_outcome[1], **j_outcome[2])
     assert pages.run_status(story.state, story.state[start_j1.data["run"]]) == (
         "held",
@@ -1164,7 +1164,7 @@ async def test_run_start_rechecks_lane_agent_cap_for_local_research_and_dual_cap
     loc_story("owner.said", "C4/1.0", text="lane d", channel="C4")
     loc_story("judge.answered", f"ask-{loc_story.state.seq}", question="route", lane="lane-d", channel="C4")
     loc_outcome = await run.start("12.0", start_lj, loc_story.state)
-    assert loc_outcome == ("run.held", start_lj.data["run"], dict(start_lj.data))
+    assert loc_outcome == ("run.held", start_lj.data["run"], dict(start_lj.data) | {"effect": "12.0"})
     loc_story(loc_outcome[0], loc_outcome[1], **loc_outcome[2])
     assert pages.run_status(loc_story.state, loc_story.state[start_lj.data["run"]]) == (
         "held",

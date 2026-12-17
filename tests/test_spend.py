@@ -414,13 +414,14 @@ async def test_a_pending_start_is_held_when_a_ceiling_was_reached_since_it_was_a
     start = next(e for e in story.effects if e.kind == "run.start" and e.data["run"] == "run-5")
     story("run.ended", "run-3", outcome="ok", dollars=1.0)
     outcome = await run.start("5.0", start, story.state)
-    assert outcome == ("run.held", "run-5", dict(start.data))
+    expected = dict(start.data) | {"effect": "5.0"}
+    assert outcome == ("run.held", "run-5", expected)
     assert not (tmp_path / "runs").exists()
     story(outcome[0], outcome[1], **outcome[2])
-    assert story.state["run-5"].held == start.data and story.state["run-5"].wait == until(BUDGET)
+    assert story.state["run-5"].held == expected and story.state["run-5"].wait == until(BUDGET)
     raised = next(story.state.of(Raise))
     effects = story("decision.answered", raised.id, answer=raised.label)
-    assert start in effects
+    assert Effect("run.start", expected) in effects
 
 
 @pytest.mark.anyio
