@@ -12905,19 +12905,19 @@ async def test_drive_shell_hands_off_pr_item_links_without_open_approval_to_clas
     daemon.submit(
         "change.read",
         pr_open,
-        {"asked": H1, "head": H1, **READ, "title": "feat: add cedar index", "branch": "cedar-index"},
+        {"asked": H1, "head": H1, **READ, "title": "feat: Add cedar index", "branch": "cedar-index"},
     )
     daemon.submit("change.reported", pr_merged, {"run": run_a, "head": H2})
     daemon.submit(
         "change.read",
         pr_merged,
-        {"asked": H2, "head": H2, **READ, "title": "fix: prune cedar cache", "state": "merged", "branch": "cedar-prune"},
+        {"asked": H2, "head": H2, **READ, "title": "fix: Prune cedar cache", "state": "merged", "branch": "cedar-prune"},
     )
     daemon.submit("change.reported", pr_approved, {"run": run_a, "head": h3})
     daemon.submit(
         "change.read",
         pr_approved,
-        {"asked": h3, "head": h3, **READ, "title": "feat: rotate cedar keys", "branch": "cedar-keys"},
+        {"asked": h3, "head": h3, **READ, "title": "feat: Rotate cedar keys", "branch": "cedar-keys"},
     )
     daemon.submit("change.graded", pr_approved, {"head": h3, "read": h3, "kind": None, "verdict": "green"})
     app_id = daemon.state[pr_approved].approval
