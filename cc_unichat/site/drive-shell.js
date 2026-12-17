@@ -234,11 +234,13 @@ const pageAssets = $('meta[name=ccu-assets]')?.content ?? '';
 const fetchedItems = new Map();
 const decisionSeenGen = new Map();
 const receipts = new Map();
+const inFlight = new Set();
 const answeredSlots = new Map();
 const decisionUi = new Map();
 const askDrafts = new Map();
 const previewStore = appletPreview.createPreviewStore();
 const UNRESOLVED_PHASES = new Set(['saving', 'confirming', 'uncertain', 'undoing']);
+const isPending = (key) => inFlight.has(key) || UNRESOLVED_PHASES.has(receipts.get(key)?.phase);
 
 function hasAskDraft() {
   if ([...askDrafts.values()].some((v) => String(v ?? '').trim())) return true;
@@ -252,7 +254,7 @@ function isEditing() {
   return Boolean(el?.matches?.('input, textarea, [contenteditable="true"]') || el?.isContentEditable);
 }
 
-const hasUnresolved = () => [...receipts.values()].some((r) => UNRESOLVED_PHASES.has(r.phase));
+const hasUnresolved = () => inFlight.size > 0 || [...receipts.values()].some((r) => UNRESOLVED_PHASES.has(r.phase));
 const hasProblemReceipt = () => [...receipts.values()].some((r) => ['error', 'conflict', 'closed'].includes(r.phase) || Boolean(r.error));
 
 function maybeReload() {
@@ -388,7 +390,7 @@ function visibleQueueItems() {
   const merged = [...open];
   const activeId = queueTargetId() || focusId;
   const kept = [...answeredSlots.entries()]
-    .filter(([id, s]) => !openIds.has(id) && s.drive === view.drive && (id === activeId || canUndo(decisionOf(id)) || receipts.has(id)))
+    .filter(([id, s]) => !openIds.has(id) && s.drive === view.drive && (id === activeId || canUndo(decisionOf(id)) || receipts.has(id) || inFlight.has(id)))
     .sort(([, a], [, b]) => a.index - b.index);
   for (const [, s] of kept) merged.splice(Math.min(s.index, merged.length), 0, s.item);
   return merged;
@@ -658,7 +660,7 @@ function renderNav(ctx) {
 function receiptHtml(decId, decision) {
   const rec = receiptFor(decId, decision);
   const undoBtn = canUndo(decision)
-    ? `<button type="button" class="text-button" data-undo="${esc(decId)}"${rec?.phase === 'undoing' ? ' disabled' : ''}>Undo</button>`
+    ? `<button type="button" class="text-button" data-undo="${esc(decId)}"${isPending(decId) ? ' disabled' : ''}>Undo</button>`
     : '';
   if (rec) {
     if (rec.phase === 'saving') {
@@ -796,7 +798,7 @@ function renderDecisionCard(ctx, skipPreview = false) {
   const meta = extractOptionMeta(dec, options);
   const st = uiFor(item.id, options, meta.recommended);
   const rec = receiptFor(item.id, dec);
-  const busy = Boolean(rec && UNRESOLVED_PHASES.has(rec.phase));
+  const busy = isPending(item.id);
   const closed = Boolean(dec ? !dec.open : (rec?.phase === 'saved' || rec?.phase === 'conflict' || rec?.phase === 'closed'));
   const recordedAnswer = dec
     ? (!dec.open ? (dec.answer ?? null) : null)
@@ -1113,7 +1115,7 @@ function receiptFor(decId, dec) {
 
 function reconcileDecisionReceipt(decId, dec) {
   const rec = receipts.get(decId);
-  if (!rec || !dec) return false;
+  if (!rec || !dec || inFlight.has(decId)) return false;
   if (isStaleReceipt(rec, dec)) {
     receipts.delete(decId);
     return true;
@@ -1422,11 +1424,28 @@ function prefetchWaitingPages() {
   for (const pid of targets) fetchItem(pid);
 }
 
+async function postAct(key, body) {
+  inFlight.add(key);
+  try {
+    if (isFixture) {
+      const r = await fixtureAct(body);
+      return { status: r.status, payload: r.json };
+    }
+    const res = await fetch('/act', {
+      method: 'POST',
+      headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, payload: await res.json().catch(() => ({})) };
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
 async function submitAnswer(decId, label, head) {
   if (!decId || !label) return false;
   const dec = decisionOf(decId);
-  const prior = receiptFor(decId, dec);
-  if (prior && UNRESOLVED_PHASES.has(prior.phase)) return false;
+  if (isPending(decId)) return false;
   if (dec && !dec.open) return false;
 
   pinClosedSlot(decId, visibleQueueItems(), view?.drive);
@@ -1435,30 +1454,12 @@ async function submitAnswer(decId, label, head) {
   render();
 
   try {
-    let status;
-    let payload;
-    if (isFixture) {
-      const r = await fixtureAct({ action: `answer:${decId}`, value: label, head });
-      status = r.status;
-      payload = r.json;
-    } else {
-      const res = await fetch('/act', {
-        method: 'POST',
-        headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
-        body: JSON.stringify({ action: `answer:${decId}`, value: label, head }),
-      });
-      status = res.status;
-      payload = await res.json().catch(() => ({}));
-    }
+    const { status, payload } = await postAct(decId, { action: `answer:${decId}`, value: label, head });
     if (status !== 200) {
       rec.phase = 'error';
       rec.error = payload?.error || `HTTP ${status}`;
       if (!maybeReload()) render();
       return false;
-    }
-    if (['saved', 'conflict', 'closed'].includes(rec.phase)) {
-      if (!maybeReload()) render();
-      return rec.phase === 'saved';
     }
     if (!reconcileDecisionReceipt(decId, decisionOf(decId))) {
       rec.phase = 'confirming';
@@ -1474,7 +1475,7 @@ async function submitAnswer(decId, label, head) {
     } else if (!maybeReload()) {
       render();
     }
-    return true;
+    return rec.phase !== 'conflict' && rec.phase !== 'closed';
   } catch {
     if (reconcileDecisionReceipt(decId, decisionOf(decId))) {
       if (!maybeReload()) render();
@@ -1492,26 +1493,12 @@ async function submitAnswer(decId, label, head) {
 
 async function submitUndo(decId) {
   if (!decId) return false;
-  if (UNRESOLVED_PHASES.has(receipts.get(decId)?.phase)) return false;
+  if (isPending(decId)) return false;
   const rec = { phase: 'undoing', label: 'Undo', decision: true, undo: true };
   receipts.set(decId, rec);
   render();
   try {
-    let status;
-    let payload;
-    if (isFixture) {
-      const r = await fixtureAct({ action: `undo:${decId}`, value: '' });
-      status = r.status;
-      payload = r.json;
-    } else {
-      const res = await fetch('/act', {
-        method: 'POST',
-        headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
-        body: JSON.stringify({ action: `undo:${decId}`, value: '' }),
-      });
-      status = res.status;
-      payload = await res.json().catch(() => ({}));
-    }
+    const { status, payload } = await postAct(decId, { action: `undo:${decId}`, value: '' });
     if (status !== 200) {
       rec.phase = 'error';
       rec.error = payload?.error || `HTTP ${status}`;
@@ -1545,26 +1532,12 @@ async function submitUndo(decId) {
 
 async function submitAsk(decId, text) {
   const key = `ask:${decId}`;
-  if (UNRESOLVED_PHASES.has(receipts.get(key)?.phase)) return false;
+  if (isPending(key)) return false;
   receipts.set(key, { phase: 'saving' });
   render();
   try {
     const action = `ask:${crypto.randomUUID()}:${decId}`;
-    let status;
-    let payload;
-    if (isFixture) {
-      const r = await fixtureAct({ action, value: text });
-      status = r.status;
-      payload = r.json;
-    } else {
-      const res = await fetch('/act', {
-        method: 'POST',
-        headers: { 'X-Ccu-Token': $('meta[name=ccu-token]')?.content ?? '' },
-        body: JSON.stringify({ action, value: text }),
-      });
-      status = res.status;
-      payload = await res.json().catch(() => ({}));
-    }
+    const { status, payload } = await postAct(key, { action, value: text });
     if (status !== 200) {
       receipts.set(key, { error: payload?.error || `HTTP ${status}` });
       render();
@@ -1631,8 +1604,7 @@ function handleStreamMessage(sourceSeq, message, metric) {
   }
   view = next;
   for (const q of view?.queue ?? []) {
-    const r = receipts.get(q.id);
-    if (!r || !UNRESOLVED_PHASES.has(r.phase)) {
+    if (!isPending(q.id)) {
       answeredSlots.delete(q.id);
     }
   }
