@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import html
 import json
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import weakref
 import zlib
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -7211,6 +7213,55 @@ async def test_drive_switch_shows_destination_loading_and_retires_old_stream(tmp
     assert "Connected" in got["loaded"]["conn"]
 
 
+class SharedChrome:
+    def __init__(self, loop: asyncio.AbstractEventLoop, devtools: picture.DevTools) -> None:
+        self.loop, self.devtools = loop, devtools
+
+    async def on[T](self, work: Coroutine[Any, Any, T]) -> T:
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(work, self.loop))
+
+    async def call(self, method: str, params: dict[str, Any] | None = None, session: str = "") -> dict[str, Any]:
+        return await self.on(self.devtools.call(method, params, session))
+
+    async def evaluate(self, expression: str, session: str) -> Any:
+        return await self.on(self.devtools.evaluate(expression, session))
+
+    async def loaded(self, loader_id: str) -> None:
+        await self.on(self.devtools.loaded(loader_id))
+
+
+@pytest.fixture(scope="module")
+def undo_chrome(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SharedChrome]:
+    """One Chrome for every Undo case, on its own loop and thread; each case opens its own browser context."""
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+    loop, ready, stop = asyncio.new_event_loop(), concurrent.futures.Future[picture.DevTools](), asyncio.Event()
+
+    async def park(devtools: picture.DevTools, *_: object) -> tuple[str, bytes]:
+        ready.set_result(devtools)
+        await stop.wait()
+        return "", b""
+
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(picture, "drive", park)
+        patch.setattr(picture, "CHROME_SECONDS", None)
+        profile = tmp_path_factory.mktemp("undo-chrome")
+        launched = asyncio.run_coroutine_threadsafe(picture.capture("about:blank", profile), loop)
+        concurrent.futures.wait([ready, launched], return_when=concurrent.futures.FIRST_COMPLETED)
+        if not ready.done():
+            launched.result()
+    yield SharedChrome(loop, ready.result())
+    loop.call_soon_threadsafe(stop.set)
+    launched.result(timeout=60)
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join()
+    loop.close()
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("size", [(390, 844), (1280, 720)], ids=["phone", "desktop"])
 @pytest.mark.parametrize(
@@ -7219,13 +7270,8 @@ async def test_drive_switch_shows_destination_loading_and_retires_old_stream(tmp
     + ["queue", "lane", "first-item", "first-alias"],
 )
 async def test_u_and_footer_undo_only_the_decision_the_view_names(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, size: tuple[int, int]
+    tmp_path: Path, undo_chrome: SharedChrome, case: str, size: tuple[int, int]
 ) -> None:
-    try:
-        picture.chrome()
-    except picture.PictureError as error:
-        pytest.skip(str(error))
-
     daemon = Daemon(Log(tmp_path / "log.db"), {})
     daemon.submit("owner.said", "web/1", {"text": "Ship fixes?"})
     daemon.submit("judge.answered", "ask-1", {"question": "route", "lane": MAIN, "channel": None})
@@ -7321,8 +7367,9 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
       return [r.x + r.width / 2, r.y + r.height / 2];
     })()"""
 
-    async def drive(devtools: picture.DevTools, url: str, *_: object) -> tuple[str, bytes]:
-        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+    async def drive(devtools: SharedChrome, url: str) -> str:
+        new = {"url": "about:blank", "browserContextId": context}
+        tab = (await devtools.call("Target.createTarget", new))["targetId"]
         session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
 
         async def click(sel: str) -> None:
@@ -7400,12 +7447,14 @@ async def test_u_and_footer_undo_only_the_decision_the_view_names(
             await devtools.evaluate('find("#receipt [data-undo]") ? "#receipt [data-undo]" : "#receipt"', session)
         )
         steps["footer"] = await look()
-        return json.dumps(steps | {"acts": await devtools.evaluate("[acts, statuses]", session)}), b""
+        return json.dumps(steps | {"acts": await devtools.evaluate("[acts, statuses]", session)})
 
-    monkeypatch.setattr(picture, "drive", drive)
+    context = (await undo_chrome.call("Target.createBrowserContext"))["browserContextId"]
     try:
-        probe, _ = await picture.capture(f"{base}#/item/{b}", tmp_path / "named-undo", size=size)
+        async with asyncio.timeout(picture.CHROME_SECONDS):
+            probe = await drive(undo_chrome, f"{base}#/item/{b}")
     finally:
+        await undo_chrome.call("Target.disposeBrowserContext", {"browserContextId": context})
         server.close()
         if channel.timer:
             channel.timer.cancel()

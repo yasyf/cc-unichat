@@ -19,6 +19,7 @@ jobs:
         run: python3 .github/denylist.py
 
   test:
+    if: github.ref != 'refs/heads/test/preview-browser-timing'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -57,7 +58,7 @@ jobs:
           .wheel-smoke/bin/ccu --help
 
   macos:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test/preview-browser-timing'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
