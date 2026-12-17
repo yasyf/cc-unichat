@@ -18835,15 +18835,24 @@ async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_point
 
     now = [1_700_000_400.0]
 
-    def doc_with(title: str, options: list[str]) -> dict[str, Any]:
+    def doc_with(
+        title: str,
+        options: list[str],
+        *,
+        note: str = "Choose which grove schedule applies to the next cycle.",
+        detail: str = "",
+    ) -> dict[str, Any]:
         return {
             "title": title,
             "blocks": [
-                {"kind": "text", "text": "Choose which grove schedule applies to the next cycle."},
+                {"kind": "text", "text": note},
                 {
                     "kind": "options",
                     "recommended": options[0],
-                    "options": [{"label": opt} for opt in options],
+                    "options": [
+                        {"label": opt, **({"detail": detail} if detail and opt == "Cedar" else {})}
+                        for opt in options
+                    ],
                 },
             ],
         }
@@ -18865,6 +18874,20 @@ async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_point
     now[0] += 1.0
     daemon.submit("decide", d1, {"doc": doc_with("Select fourth grove?", ["Alder", "Birch", "Cedar"])})
     dec4 = f"dec-{daemon.state.seq}"
+    now[0] += 1.0
+    daemon.submit(
+        "decide",
+        d1,
+        {"doc": doc_with("Select fifth grove?", ["Alder", "Birch", "Cedar"], detail="Morning inspection")},
+    )
+    dec5 = f"dec-{daemon.state.seq}"
+    now[0] += 1.0
+    daemon.submit(
+        "decide",
+        d1,
+        {"doc": doc_with("Select sixth grove?", ["Alder", "Birch", "Cedar"], detail="Morning inspection")},
+    )
+    dec6 = f"dec-{daemon.state.seq}"
 
     channel = web.Web(daemon)
     orig_act = channel.act
@@ -18887,8 +18910,15 @@ async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_point
         await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
         await devtools.call("Page.bringToFront", {}, session)
 
-        async def nav(path: str, dec: str, width: int, height: int, touch: bool) -> None:
-            metrics = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": touch}
+        async def nav(
+            path: str, dec: str, width: int, height: int, touch: bool, mobile: bool | None = None
+        ) -> None:
+            metrics = {
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": 1,
+                "mobile": touch if mobile is None else mobile,
+            }
             await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
             await devtools.call("Emulation.setTouchEmulationEnabled", {"enabled": touch}, session)
             for at in ("about:blank", f"{base}{path}"):
@@ -18920,16 +18950,25 @@ async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_point
                 at |= {"button": "left", "clickCount": 1}
             await devtools.call("Input.dispatchMouseEvent", at, session)
 
-        async def replace(dec: str, title: str, options: list[str]) -> None:
+        async def replace(
+            dec: str,
+            title: str,
+            options: list[str],
+            *,
+            note: str | None = None,
+            detail: str = "",
+            poll: str = "",
+        ) -> None:
             now[0] += 1.0
-            daemon.submit("decide", d1, {"replaces": dec, "doc": doc_with(title, options)})
+            kwargs: dict[str, Any] = {"detail": detail}
+            if note is not None:
+                kwargs["note"] = note
+            daemon.submit("decide", d1, {"replaces": dec, "doc": doc_with(title, options, **kwargs)})
             channel.flush()
-            await _cdp_poll(
-                devtools,
-                session,
-                f'document.querySelector(\'[data-answer="{dec}"]\')?.dataset.value === {json.dumps(options[0])}',
-                f"replace-{dec}-{options[0]}",
+            expr = poll or (
+                f'document.querySelector(\'[data-answer="{dec}"]\')?.dataset.value === {json.dumps(options[0])}'
             )
+            await _cdp_poll(devtools, session, expr, f"replace-{dec}-{options[0]}")
             await devtools.evaluate(raf2, session)
 
         async def wait_saved(dec: str) -> None:
@@ -19043,6 +19082,58 @@ async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_point
         await wait_saved(dec4)
         deliberate_390 = [len(writes), daemon.state[dec4].open, pages.answer_label(daemon.state[dec4])]
 
+        question_cases: dict[str, Any] = {}
+        for tag, path, dec, width, height, mobile, title_sel, next_title in (
+            ("390", f"#/item/{dec5}", dec5, 390, 844, True, "#page-heading h1", "Retire fifth grove?"),
+            (
+                "1280",
+                f"#/queue/{dec6}",
+                dec6,
+                1280,
+                720,
+                False,
+                f'[data-key="card-{dec6}"] .card-title',
+                "Retire sixth grove?",
+            ),
+        ):
+            await nav(path, dec, width, height, True, mobile=mobile)
+            tx0, ty0 = await center(f'[data-answer="{dec}"][data-value="Alder"]')
+            await touch_ev("touchStart", [{"x": tx0, "y": ty0}])
+            await replace(
+                dec,
+                next_title,
+                ["Alder", "Birch", "Cedar"],
+                detail="Morning inspection",
+                poll=(
+                    f"document.querySelector({json.dumps(title_sel)})?.textContent?.trim() === {json.dumps(next_title)}"
+                ),
+            )
+            await touch_ev("touchEnd", [])
+            await asyncio.sleep(0.1)
+            await devtools.evaluate(raf2, session)
+            question_cases[f"question_during_{tag}"] = [len(writes), daemon.state[dec].open]
+
+            tx0, ty0 = await center(f'[data-answer="{dec}"][data-value="Alder"]')
+            await touch_ev("touchStart", [{"x": tx0, "y": ty0}])
+            await replace(
+                dec,
+                next_title,
+                ["Alder", "Birch", "Cedar"],
+                note="Updated grove cycle note.",
+                detail="Evening inspection",
+                poll=(
+                    f'document.querySelector(\'[data-answer="{dec}"][data-value="Cedar"] .choice-detail\')'
+                    '?.textContent?.trim() === "Evening inspection"'
+                ),
+            )
+            await touch_ev("touchEnd", [])
+            await wait_saved(dec)
+            question_cases[f"detail_during_{tag}"] = [
+                len(writes),
+                daemon.state[dec].open,
+                pages.answer_label(daemon.state[dec]),
+            ]
+
         return json.dumps(
             {
                 "reorder_before_1280": reorder_before_1280,
@@ -19059,6 +19150,7 @@ async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_point
                 "reorder_before_390": reorder_before_390,
                 "reorder_repeat_390": reorder_repeat_390,
                 "deliberate_390": deliberate_390,
+                **question_cases,
             }
         ), b""
 
@@ -19092,10 +19184,16 @@ async def test_classic_choice_clicks_ignore_live_reorder_and_relabel_under_point
     assert got["reorder_before_390"] == [3, True]
     assert got["reorder_repeat_390"] == [3, True]
     assert got["deliberate_390"] == [4, False, "Birch"]
+    assert got["question_during_390"] == [4, True]
+    assert got["detail_during_390"] == [5, False, "Alder"]
+    assert got["question_during_1280"] == [5, True]
+    assert got["detail_during_1280"] == [6, False, "Alder"]
     assert [(w["action"], w["value"]) for w in writes] == [
         (f"answer:{dec1}", "Alder"),
         (f"answer:{dec2}", "Cedar"),
         (f"answer:{dec3}", "Cedar"),
         (f"answer:{dec4}", "Birch"),
+        (f"answer:{dec5}", "Alder"),
+        (f"answer:{dec6}", "Alder"),
     ]
 

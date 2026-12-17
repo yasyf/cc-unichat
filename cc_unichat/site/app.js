@@ -189,6 +189,15 @@ function maybeReload() {
   return true;
 }
 const choiceKey = (el) => (el ? `${el.dataset.answer}\0${el.dataset.value}` : null);
+const choiceQuestion = (el) => {
+  const id = el?.dataset?.answer;
+  if (!id) return null;
+  const decision = decisionOf(id);
+  const queued = view?.queue?.find((q) => q.id === id);
+  return String(decision?.doc?.title ?? '').trim()
+    || String(decision?.title ?? '').trim()
+    || String(queued?.title ?? '').trim();
+};
 const choiceAt = (pos) => (pos && typeof document !== 'undefined' && typeof document.elementFromPoint === 'function'
   ? document.elementFromPoint(pos.x, pos.y)?.closest?.('[data-answer]') ?? null
   : null);
@@ -209,7 +218,12 @@ const guardChoiceRedraw = (draw) => {
   }
   if (choicePointer.press) {
     const under = choiceAt(choicePointer.press);
-    if (!choicePointer.press.btn?.isConnected || under !== choicePointer.press.btn || choiceKey(under) !== choicePointer.press.key) {
+    if (
+      !choicePointer.press.btn?.isConnected
+      || under !== choicePointer.press.btn
+      || choiceKey(under) !== choicePointer.press.key
+      || choiceQuestion(under) !== choicePointer.press.question
+    ) {
       choicePointer.press.blocked = true;
     }
   }
@@ -220,7 +234,11 @@ const choiceClickBlocked = (event, answer) => {
   choicePointer.press = null;
   return Boolean(
     press?.blocked
-    || (press && (press.btn !== answer || press.key !== choiceKey(answer)))
+    || (press && (
+      press.btn !== answer
+      || press.key !== choiceKey(answer)
+      || press.question !== choiceQuestion(answer)
+    ))
     || (event.pointerType !== 'touch' && staleChoiceAt(answer, event.clientX, event.clientY))
   );
 };
@@ -3788,7 +3806,7 @@ document.addEventListener('pointerdown', (event) => {
     if (choicePointer.stale && (x !== choicePointer.stale.x || y !== choicePointer.stale.y)) choicePointer.stale = null;
   }
   const blocked = Boolean(hover && staleChoiceAt(btn, x, y));
-  choicePointer.press = { key: choiceKey(btn), btn, x, y, blocked };
+  choicePointer.press = { key: choiceKey(btn), question: choiceQuestion(btn), btn, x, y, blocked };
 }, true);
 
 document.addEventListener('click', (event) => {
