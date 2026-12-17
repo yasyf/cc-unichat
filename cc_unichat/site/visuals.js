@@ -43,6 +43,7 @@ const MERMAID_THEME = {
   dropShadow: "none",
 };
 const MERMAID_CSS = `.node rect{rx:6px;ry:6px}.edgeLabel,.edgeLabel p{color:${MUTED};font-size:13px}.labelBkg{background:#fff}`;
+const ACTIVE = new Set(["script", "iframe", "frame", "object", "embed", "base", "meta", "link", "form", "animate", "animatemotion", "animatetransform", "set"]);
 const DOT_FONT = { fontname: "Helvetica,Arial,sans-serif", fontsize: 12 };
 const CSS = `
 .visual-code{margin:0;padding:8px 12px;width:max-content;max-width:760px;box-sizing:border-box;font:12.5px/1.5 ${MONO};color:#1f2328;background:#f6f8fa;border:1px solid #d1d9e0;border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4}
@@ -357,9 +358,17 @@ export function warm() {
   loadViz().catch(() => {});
 }
 
+function inert(root) {
+  for (const node of root.querySelectorAll("*")) {
+    if (ACTIVE.has(node.localName.toLowerCase())) node.remove();
+    else for (const { name, value } of [...node.attributes]) if (/^on/i.test(name) || (/(^|:)href$/i.test(name) && !/^https?:\/\//i.test(value) && (node.localName === "a" || !value.startsWith("#")))) node.removeAttribute(name);
+  }
+  return root;
+}
+
 async function mermaid(host, source) {
   const { svg } = await (await loadMermaid()).render(`visual-mermaid-${++mermaidCount}`, source);
-  host.innerHTML = svg;
+  host.replaceChildren(inert(Object.assign(host.ownerDocument.createElement("template"), { innerHTML: svg }).content));
   const drawn = host.querySelector("svg");
   drawn.removeAttribute("width");
   drawn.style.width = `${Math.min(drawn.viewBox.baseVal.width, WIDEST)}px`;
@@ -370,7 +379,7 @@ async function dot(host, source) {
   const drawn = (await loadViz()).renderSVGElement(source, { graphAttributes: DOT_FONT, nodeAttributes: DOT_FONT, edgeAttributes: { ...DOT_FONT, fontsize: 11 } });
   drawn.style.maxWidth = "100%";
   drawn.style.height = "auto";
-  host.replaceChildren(drawn);
+  host.replaceChildren(inert(drawn));
 }
 
 async function arch(host, source) {

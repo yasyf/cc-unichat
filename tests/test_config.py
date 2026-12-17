@@ -480,6 +480,18 @@ async def test_an_empty_visual_fails_with_picture_error_while_a_valid_chart_draw
     assert out.is_file() and len(drawn) == 1 and png_box(out) == drawn_box(drawn[0])
 
 
+async def test_a_diagram_keeps_its_labels_and_web_links_and_drops_other_links(
+    tmp_path: Path, layers: tuple[Path, Path], drawn: list[str]
+) -> None:
+    pics = tmp_path / "pictures"
+    await picture.draw("mermaid", "flowchart LR\n  A[Start] --> B[Done]", pics)
+    await picture.draw(
+        "dot", 'digraph { a [URL="https://example.com/a"]; b [URL="ftp://example.com/b"]; a -> b }', pics
+    )
+    assert ">Start<" in drawn[0] and ">Done<" in drawn[0]
+    assert re.findall(r'xlink:href="([^"]*)"', drawn[1]) == ["https://example.com/a"]
+
+
 async def test_arch_picture_preserves_statuses_badges_roles_notes_and_zoomed_start(
     tmp_path: Path, layers: tuple[Path, Path], drawn: list[str]
 ) -> None:
