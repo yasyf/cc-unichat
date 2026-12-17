@@ -1,19 +1,5 @@
-// Minimal cc-ui stand-in so the real site/app.js runs directly from a static file server
+// Minimal cc-page stand-in so the real site/drive-shell.js runs directly from a static file server
 // without requiring bun install or node_modules/cc-ui in a raw git checkout.
-
-export function validate() {
-  return [];
-}
-
-export function mount(host) {
-  host.innerHTML = '<div class="empty-state"><p class="muted">Fixture map preview</p></div>';
-  return {
-    ready: Promise.resolve(),
-    update() {},
-    show() {},
-    destroy() { host.innerHTML = ''; },
-  };
-}
 
 class CcPageStub extends HTMLElement {
   constructor() {

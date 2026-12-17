@@ -1,7 +1,6 @@
 import { mount, validate } from './node_modules/cc-ui/dist/arch-map.js';
 import './node_modules/cc-ui/dist/cc-page.js';
 import { diagram, hosted, isDrive } from './kinds.js';
-import * as appletPreview from './applet-preview.js';
 
 let visualsLoaded;
 const loadVisuals = () => (visualsLoaded ??= import('./visuals.js').catch((error) => { visualsLoaded = undefined; throw error; }));
@@ -98,7 +97,7 @@ const decisionOf = (id) => view?.decisions?.[id] ?? fetchedOf(id, 'decision');
 const canUndo = (decision) => decision?.undo_until != null && Date.now() / 1000 < decision.undo_until;
 const slotKept = (id) => {
   const r = receipts.get(id);
-  return Boolean(canUndo(decisionOf(id)) || r?.saved || r?.undone || r?.pending || r?.confirming || r?.uncertain);
+  return Boolean(canUndo(decisionOf(id)) || r?.saved || r?.undone || r?.pending || r?.uncertain);
 };
 const slotActive = (id) => {
   const s = answeredSlots.get(id);
@@ -149,29 +148,11 @@ const openPageId = () => {
   return route.id.startsWith('dec-') ? (pageOf(`page-${route.id}`)?.id ?? null) : (pageOf(route.id) ? route.id : null);
 };
 const decisionState = (d) => (d ? JSON.stringify([Boolean(d.open), d.answer ?? null, d.answered_at ?? null, d.closed ?? null, d.closed_at ?? null]) : null);
-const supersededAnswers = new Map();
-const previewStore = typeof appletPreview !== 'undefined' ? appletPreview.createPreviewStore() : null;
-const appletRouteDecisionId = () => (typeof appletPreview !== 'undefined'
-  ? appletPreview.resolveAppletDecisionId(typeof route !== 'undefined' ? route : null, { decisionOf, pageOf, queue: view?.queue })
-  : null);
-const appletPreviewFor = (id) => (typeof appletPreview !== 'undefined'
-  ? appletPreview.appletPreviewFor(id, typeof route !== 'undefined' ? route : null, { decisionOf, pageOf, queue: view?.queue })
-  : null);
 const reconcileReceipt = (id, d) => {
   const receipt = receipts.get(id);
   if (!receipt || receipt.pending || receipt.error || !d) return false;
   const transitioned = receipt.undo ? Boolean(d.open) : !d.open;
   if (!transitioned || (d === receipt.stale && !receipt.undone) || receipt.before === decisionState(d)) return false;
-  if (receipt.confirm) {
-    if (d.answer && receipt.label && d.answer !== receipt.label) {
-      supersededAnswers.set(id, { attempted: receipt.label, recorded: d.answer });
-    } else if (d.answer === receipt.label) {
-      supersededAnswers.delete(id);
-    }
-    if (typeof lastAnswer !== 'undefined' && lastAnswer?.id === id && d.answer) lastAnswer = { id, label: d.answer };
-  } else if (receipt.undo) {
-    supersededAnswers.delete(id);
-  }
   receipts.delete(id);
   return true;
 };
@@ -1417,10 +1398,6 @@ async function fetchItem(id, force = false) {
       if (row.id && row.id !== id) fetchedItems.set(row.id, row);
       if (row.kind === 'decision') {
         reconciled = reconcileReceipt(row.id ?? id, row) || (Boolean(row.id && row.id !== id) && reconcileReceipt(id, row));
-        const key = row.id ?? id;
-        if (reconciled && view?.decisions && key in view.decisions) {
-          view.decisions[key] = row;
-        }
       }
       if (row.kind === 'ask' && route.page === 'item' && (route.id === id || route.id === row.id)) {
         for (const tid of row.tasks ?? []) if (!taskOf(tid)) fetchItem(tid);
@@ -1669,7 +1646,6 @@ function answer(card, label, head) {
 // A custom block's frame runs code we did not write, so its taps are dropped; the frames drawing the
 // drive's own kinds run kinds.js, so a tap from one of them answers as a tap on the card would.
 addEventListener('message', (e) => {
-  if (typeof appletPreview !== 'undefined' && appletPreview.handleAppletMessage(e, previewStore, () => renderPage())) return;
   const msg = e.data;
   if (msg?.type !== 'cc-ui:answer' || typeof msg.id !== 'string') return;
   const page = [...document.querySelectorAll('cc-page')].find((el) => el.shadowRoot?.querySelector(`iframe[data-cc-frame="${CSS.escape(msg.id)}"]`)?.contentWindow === e.source);
@@ -1789,7 +1765,6 @@ function focused() {
 
 function focusHref(id) {
   const params = new URLSearchParams(route.params);
-  if (route.id !== id) { params.delete('applet'); params.delete('practice'); }
   if (route.page === 'queue') return `#/queue/${encodeURIComponent(id)}${params.size ? `?${params}` : ''}`;
   params.set('focus', id);
   return `#/${route.page}/${encodeURIComponent(route.id)}?${params}`;
@@ -1798,8 +1773,6 @@ function focusHref(id) {
 function queueHref(updates = {}) {
   const params = new URLSearchParams(route.params);
   params.delete('focus');
-  params.delete('applet');
-  params.delete('practice');
   for (const [key, value] of entries(updates)) value == null || value === '' || (key === 'show' && value === 'all') ? params.delete(key) : params.set(key, value);
   const base = ['project', 'priority', 'lane'].includes(route.page) ? `#/${route.page}/${encodeURIComponent(route.id)}` : '#/queue';
   return base + (params.size ? `?${params}` : '');
@@ -1909,15 +1882,14 @@ function runChip(run) {
 
 function actionReceipt(id) {
   const receipt = receipts.get(id);
-  const cls = receipt?.error ? 'action-error' : receipt?.uncertain || receipt?.pending || receipt?.confirming ? 'muted' : '';
+  const cls = receipt?.error ? 'action-error' : receipt?.uncertain || receipt?.pending ? 'muted' : '';
   const undoBtn = receipt?.saved ? ` <button class="text-button" data-undo="${esc(id)}">Undo <kbd>u</kbd></button>` : '';
   const text = !receipt ? ''
     : receipt.error ? esc(receipt.error)
       : receipt.uncertain ? esc(receipt.uncertain)
         : receipt.pending ? (receipt.undo ? 'Undoing…' : `Sending…${receipt.label ? ` · ${esc(receipt.label)}` : ''}`)
-          : receipt.confirming ? `Pending confirmation${receipt.label ? ` · ${esc(receipt.label)}` : ''} — waiting for recorded choice…`
-            : receipt.undone ? '✓ Undone'
-              : `✓ ${receipt.saved ? 'Saved' : 'Sent'}${receipt.label ? ` · ${esc(receipt.label)}` : ''}${undoBtn}`;
+          : receipt.undone ? '✓ Undone'
+            : `✓ ${receipt.saved ? 'Saved' : 'Sent'}${receipt.label ? ` · ${esc(receipt.label)}` : ''}${undoBtn}`;
   return `<div class="item-receipt ${cls}" data-key="receipt-${esc(id)}" role="status">${text}</div>`;
 }
 
@@ -1943,54 +1915,6 @@ function choices(item) {
   }).join('')}</div>${actionReceipt(item.id)}${outcome}</section>`;
 }
 
-function decisionPreviewHTML(item, preview, { story = '', showThread = true } = {}) {
-  const decId = item.id;
-  if (preview.error) {
-    return appletPreview.renderAppletPreview({
-      item,
-      preview,
-      store: previewStore,
-      route,
-      fallbackHtml: `${focusCard(item, false, true)}${story}`,
-      driveKey: view?.drive ?? '',
-    });
-  }
-  const decision = decisionOf(decId);
-  const receipt = receipts.get(decId);
-  const reopened = Boolean(receipt?.undone);
-  const busy = Boolean(receipt && !receipt.error && !reopened);
-  const closed = Boolean(!reopened && decision && !decision.open);
-  const recordedAnswer = closed ? (decision?.answer ?? null) : (receipt?.saved ? receipt.label : null);
-  const practiceOn = appletPreview.isPracticeMode(previewStore, decId, route);
-  const undoButton = canUndo(decision) ? ` <button type="button" class="text-button" data-undo="${esc(decId)}"${busy ? ' disabled' : ''}>Undo <kbd>u</kbd></button>` : '';
-  const outcomeHtml = closed && decision.answer
-    ? `<p class="answered">${esc(answeredText(decision.answer, decision.answered_at ?? decision.closed_at, true))}${practiceOn ? ' <span class="muted">(real recorded answer)</span>' : undoButton}</p>`
-    : closed && decision.closed
-      ? `<p class="answered">${esc(decision.closed)}</p>`
-      : '';
-  const doc = decision?.doc ? { ...decision.doc, blocks: (decision.doc.blocks ?? []).filter((b) => !(b.kind === 'text' && b.text.startsWith(`{page-${decId}|`))) } : null;
-  const docHtml = docPage(doc, `story-${decId}`, { choices: false });
-  return appletPreview.renderAppletPreview({
-    item,
-    decision,
-    preview,
-    store: previewStore,
-    route,
-    busy,
-    closed,
-    recordedAnswer,
-    picked: closed ? decision?.picked : null,
-    superseded: closed ? supersededAnswers.get(decId) : null,
-    receiptHtml: actionReceipt(decId),
-    outcomeHtml,
-    allowDigitHints: true,
-    inline,
-    originalHtml: `${docHtml ? `<div class="card-story">${docHtml}</div>` : ''}${story}`,
-    footerHtml: showThread ? thread(decId, item.title || '') : '',
-    driveKey: view?.drive ?? '',
-  });
-}
-
 function composer(id, general = false) {
   const key = id || 'general';
   const receipt = receipts.get(`ask:${key}`);
@@ -2006,13 +1930,9 @@ function thread(id, pageTitle = '', { composer: showComposer = true } = {}) {
   return `<section class="item-thread" data-key="thread-${esc(id)}" aria-label="Questions about this item">${threads.length ? `<div class="thread-posts">${threads.map(([key, ask]) => `<article data-key="${esc(key)}"><div class="thread-question"><span class="avatar">Y</span><p>${inline(ask.words)}</p></div>${ask.posts.map((post) => `<div class="thread-reply" data-key="${esc(post.id)}">${postPage(post.doc, `thread-${post.id}`, pageTitle)}</div>`).join('')}${(ask.pages ?? []).map((p) => `<div class="thread-reply" data-key="page-${esc(p.id)}">${link(`#/page/${encodeURIComponent(p.id)}`, `${esc(pageLabel(p))} ↗`)}</div>`).join('')}${!ask.posts.length && !(ask.pages?.length) ? `<p class="thread-wait"><span class="status-dot ${statusDot(ask.status)}"></span>${esc(ask.progress || (ask.status === 'working' ? 'working on it' : ask.status))}</p>` : ''}</article>`).join('')}</div>` : ''}${showComposer ? `<details class="ask-details" data-key="composer-${esc(id)}" data-composer="${esc(id)}"${composers.has(id) ? ' open' : ''}><summary><span>Ask about this <span aria-hidden="true">↗</span></span><kbd>/</kbd></summary>${composer(id)}</details>` : ''}</section>`;
 }
 
-function focusCard(item, embedded = false, skipPreview = false) {
+function focusCard(item, embedded = false) {
   const decision = decisionOf(item.id);
   const change = item.change ? changeOf(item.change) : null;
-  if (!embedded && !skipPreview && !change && route.page === 'queue' && route.id === item.id) {
-    const preview = appletPreviewFor(item.id);
-    if (preview) return decisionPreviewHTML(item, preview);
-  }
   const runs = item.runs.map((id) => view.runs.find((r) => r.id === id)).filter(Boolean);
   const heading = embedded ? 'h3' : 'h2';
   const full = (!embedded && route.page === 'item') || isPrimaryDecision(item.id);
@@ -3172,8 +3092,6 @@ function itemHTML() {
     const queue = view.queue.find((q) => q.id === decId || q.id === route.id) ?? { ...data, id: decId, kind: data.change ? 'change' : 'decision', options: data.options, rank: 2, why: data.open ? 'waiting on you' : 'done', runs: [], priorities: [] };
     const decPage = pageOf(`page-${route.id}`) ?? pageOf(`page-${decId}`);
     const story = hasDecisionStory(decPage, route.id, decId) && decPage.rows ? `<section class="decision-story"><cc-page id="cc-page-dec" headless data-key="cc-dec-${esc(decId)}" data-preserve></cc-page></section>` : '';
-    const preview = !data.change ? appletPreviewFor(decId) : null;
-    if (preview) return decisionPreviewHTML(queue, preview, { story });
     return `${focusCard(queue)}${story}`;
   }
   if (item.kind === 'Pull request') {
@@ -3295,15 +3213,7 @@ function renderPage() {
       if (decId && !decisionOf(decId) && fetchedItems.get(decId) !== false) fetchItem(decId);
       title = pageLabel(page); eyebrow = decId ? 'Decision' : 'Page'; subtitle = '';
       const askLine = page.ask ? `<p class="page-ask">${page.ask.title === title ? link(itemHref(page.ask.id), 'Open original ask ↗') : `Answers ${link(itemHref(page.ask.id), esc(headingCase(page.ask.title)))}`}</p>` : '';
-      const dec = decId ? decisionOf(decId) : null;
-      const preview = dec && !dec.change ? appletPreviewFor(dec.id || decId) : null;
-      if (preview) {
-        const id = dec.id || decId;
-        const queue = view.queue.find((q) => q.id === id) ?? { ...dec, id, kind: 'decision', options: dec.options, rank: 2, why: dec.open ? 'waiting on you' : 'done', runs: [], priorities: [] };
-        html = decisionPreviewHTML(queue, preview, { story: `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page></div>` });
-      } else {
-        html = `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${decId ? thread(decId, title) : ''}</div>`;
-      }
+      html = `<div class="generated-page">${askLine}<cc-page id="cc-page-view" headless data-key="cc-page-${esc(page.id)}" data-preserve></cc-page>${decId ? thread(decId, title) : ''}</div>`;
     } else if (fetchedItems.get(route.id) !== false) {
       fetchItem(route.id);
       if (route.id.startsWith('page-dec-') && !decisionOf(route.id.slice(5)) && fetchedItems.get(route.id.slice(5)) !== false) fetchItem(route.id.slice(5));
@@ -3329,12 +3239,9 @@ function renderPage() {
     html = '<div class="empty-state"><a href="#/queue">Back to your queue →</a></div>';
   }
   const hasMap = (route.page === 'agents' && shouldShowMap('agents')) || (route.page === 'now' && shouldShowMap('now'));
-  const previewTarget = appletRouteDecisionId();
-  const previewing = Boolean(previewTarget && appletPreviewFor(previewTarget)?.url);
   document.title = route.page === 'item' ? title : title || eyebrow;
   $('.workspace').classList.toggle('priority-page', route.page === 'priority');
   $('.workspace').classList.toggle('canvas-page', hasMap);
-  $('.workspace').classList.toggle('applet-preview-page', previewing);
   patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1"${titleTip ? ` title="${esc(titleTip)}"` : ''}>${esc(title || 'Workstream')}</h1>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>${route.page === 'item' ? '<a class="subtle-button" href="#/queue">← Queue</a>' : route.page === 'agents' && shouldShowMap('agents') ? `<button class="subtle-button" data-command="motion" aria-pressed="${document.documentElement.classList.contains('motion-paused')}">${document.documentElement.classList.contains('motion-paused') ? 'Resume motion' : 'Pause motion'}</button>` : ''}`);
   patch('#page-tools', route.page === 'queue' ? filters() : route.page === 'history' && moments.length ? `<nav class="history-breadcrumb" aria-label="History zoom">${link('#/history', esc(historyRangeLabel()))}${route.params.get('day') ? `<span>/</span>${link(historyHref(route.params.get('day')), esc(dayLabel(route.params.get('day'))))}` : ''}${route.params.get('hour') ? `<span>/</span><span>${esc(hourClock(route.params.get('hour')))}</span>` : ''}</nav>` : '');
   patch('#screen', html);
@@ -3442,12 +3349,6 @@ function renderCcPages() {
 
 function renderContext() {
   if (!view) return;
-  const previewTarget = appletRouteDecisionId();
-  if (previewTarget && appletPreviewFor(previewTarget)?.url) {
-    patch('#context', '');
-    $('#context').hidden = true;
-    return;
-  }
   const selected = mapSelected && mapData.get(mapSelected);
   const itemId = route.page === 'item' ? (decisionOf(route.id)?.id || route.id) : null;
   const queued = !selected && isQueuePage() ? focused() : route.page === 'item' ? view.queue.find((q) => q.id === itemId || q.change === itemId) : null;
@@ -3525,15 +3426,13 @@ function renderContext() {
 function renderReceipt() {
   const current = lastAnswer && receipts.get(lastAnswer.id);
   const decision = lastAnswer && decisionOf(lastAnswer.id);
-  if (lastAnswer && !current?.pending && !current?.confirming && !current?.error && !current?.uncertain && fetchedItems.get(lastAnswer.id) !== null && (!decision || (!current?.saved && !canUndo(decision)))) lastAnswer = null;
-  const settledLabel = decision && !decision.open && decision.answer ? decision.answer : lastAnswer?.label;
+  if (lastAnswer && !current?.pending && !current?.error && !current?.uncertain && fetchedItems.get(lastAnswer.id) !== null && (!decision || (!current?.saved && !canUndo(decision)))) lastAnswer = null;
   const html = !lastAnswer ? ''
     : current?.error ? `<span class="action-error">${esc(current.error)}</span>`
       : current?.uncertain ? `<span class="muted">${esc(current.uncertain)}</span>`
         : current?.pending ? `<span class="muted">${current.undo ? 'Undoing…' : 'Sending…'}</span>`
-          : current?.confirming ? `<span class="muted">Pending confirmation${lastAnswer.label ? ` · ${esc(lastAnswer.label)}` : ''}</span>`
-            : current?.saved ? `<span>✓ Saved · ${esc(lastAnswer.label)}</span><button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>`
-              : `<span>${esc(settledLabel)}</span>${canUndo(decision) ? `<button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>` : ''}`;
+          : current?.saved ? `<span>✓ Saved · ${esc(lastAnswer.label)}</span><button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>`
+            : `<span>${esc(lastAnswer.label)}</span>${canUndo(decision) ? `<button data-undo="${esc(lastAnswer.id)}">Undo <kbd>u</kbd></button>` : ''}`;
   patch('#receipt', html);
 }
 
@@ -3545,7 +3444,7 @@ function render() {
   scheduleUndoExpiry();
 }
 
-async function act(action, value, { receiptId, label = '', answer = false, undo = false, head, fromCustom = false, confirm = false } = {}) {
+async function act(action, value, { receiptId, label = '', answer = false, undo = false, head, fromCustom = false } = {}) {
   const id = receiptId ?? action;
   const isUndo = Boolean(undo || action.startsWith('undo:') || (action.startsWith('key:') && value === 'u'));
   const prior = receipts.get(id);
@@ -3561,7 +3460,6 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
     pending: true,
     decision,
     undo: isUndo,
-    ...(confirm ? { confirm: true } : {}),
     before: staleOpen ? decisionState({ open: false, answer: prior.label }) : decisionState(current),
     ...(staleOpen ? { stale: current } : {}),
   };
@@ -3590,17 +3488,12 @@ async function act(action, value, { receiptId, label = '', answer = false, undo 
       return false;
     }
     receipt.pending = false;
-    if (answer) {
-      if (confirm) receipt.confirming = true;
-      else receipt.saved = true;
-    }
+    if (answer) receipt.saved = true;
     if (isUndo) {
       receipt.undone = true;
-      supersededAnswers.delete(id);
       lastAnswer = null;
     }
     if (decision) reconcileReceipt(id, decisionOf(id));
-    if ((answer && confirm && receipts.get(id)?.confirming) || (isUndo && appletPreviewFor(id)?.url)) fetchItem(id, true);
     refresh();
     render();
     maybeReload();
@@ -3657,11 +3550,6 @@ function openComposer(id) {
 
 function currentActionItem() {
   if (isQueuePage()) return focused();
-  if (route.page === 'page' && route.params.has('applet')) {
-    const decId = route.id.startsWith('page-') ? route.id.slice(5) : null;
-    const dec = decId ? decisionOf(decId) : null;
-    if (dec && !dec.change) return view.queue.find((q) => q.id === dec.id) ?? { ...dec, id: dec.id || decId, kind: 'decision' };
-  }
   if (route.page !== 'item') return null;
   const dec = decisionOf(route.id);
   const id = dec?.id || route.id;
@@ -3786,9 +3674,8 @@ document.addEventListener('click', (event) => {
   if (cite) { event.preventDefault(); toggleCitation(cite, cite.dataset.citeId); return; }
   if (citeState.id && !event.target.closest('#cite-popover')) hideCitation(true);
   if (event.target.closest('.skip-link')) { event.preventDefault(); $('#main').focus(); return; }
-  if (typeof appletPreview !== 'undefined' && appletPreview.handleAppletClick(event, previewStore, () => renderPage())) return;
   const answer = event.target.closest('[data-answer]');
-  if (answer) { act(`answer:${answer.dataset.answer}`, answer.dataset.value, { receiptId: answer.dataset.answer, label: answer.dataset.value, answer: true, head: answer.dataset.head, confirm: answer.dataset.confirm === '1' }); return; }
+  if (answer) { act(`answer:${answer.dataset.answer}`, answer.dataset.value, { receiptId: answer.dataset.answer, label: answer.dataset.value, answer: true, head: answer.dataset.head }); return; }
   const undo = event.target.closest('[data-undo]');
   if (undo) { act(`undo:${undo.dataset.undo}`, '', { receiptId: undo.dataset.undo, label: 'Undo', undo: true }).then((ok) => { if (ok) undone(undo.dataset.undo); }); return; }
   const stop = event.target.closest('[data-stop]');
@@ -3853,7 +3740,6 @@ document.addEventListener('change', (event) => {
 });
 
 document.addEventListener('input', (event) => {
-  if (typeof appletPreview !== 'undefined' && appletPreview.handleAppletInput(event, previewStore)) return;
   const form = event.target.closest('[data-ask]');
   if (form) {
     drafts.set(form.dataset.ask || 'general', event.target.value);
@@ -3909,21 +3795,18 @@ document.addEventListener('keydown', (event) => {
   if (event.key === '/') { event.preventDefault(); openComposer(route.page === 'item' ? route.id : pageDec || item?.id || ''); return; }
   if (event.key === 'j' || event.key === 'k') { if (isQueuePage()) event.preventDefault(); step(event.key === 'j' ? 1 : -1); return; }
   if (event.key === 'o' && item) { event.preventDefault(); location.hash = itemHref(item.change || item.id); return; }
-  const preview = item ? appletPreviewFor(item.id) : null;
-  if (typeof appletPreview !== 'undefined' && appletPreview.handleAppletKeydown(event, { item, preview, store: previewStore, route, onUpdate: () => { if (typeof renderPage === 'function') renderPage(); }, allowDigitPractice: true })) return;
   if (event.key === 'u') {
     const picked = [item?.id, lastAnswer?.id];
     const id = picked.find((x) => x && (canUndo(decisionOf(x)) || receipts.get(x)?.saved));
     if (id) { event.preventDefault(); act(`key:${id}`, 'u', { receiptId: id, label: 'Undo', undo: true }).then((ok) => { if (ok) undone(id); }); }
     return;
   }
-  const previewing = Boolean(preview?.url);
   const curReceipt = item && receipts.get(item.id);
   const curDecision = item && decisionOf(item.id);
   if (!item || (curReceipt && !curReceipt.error && !curReceipt.undone) || (!curReceipt?.undone && curDecision && !curDecision.open)) return;
   if (event.key === 'a' && item.kind === 'change' || /^[1-9]$/.test(event.key) && item.options?.length <= 9 && item.options[Number(event.key) - 1]) {
     event.preventDefault();
-    act(`key:${item.id}`, event.key, { receiptId: item.id, label: event.key === 'a' ? 'Merge' : item.options[Number(event.key) - 1], answer: true, head: view.changes[item.change]?.head, confirm: previewing });
+    act(`key:${item.id}`, event.key, { receiptId: item.id, label: event.key === 'a' ? 'Merge' : item.options[Number(event.key) - 1], answer: true, head: view.changes[item.change]?.head });
   }
 });
 
@@ -4049,7 +3932,6 @@ function renderLoading(drive) {
   document.title = title;
   $('.workspace')?.classList.toggle('priority-page', false);
   $('.workspace')?.classList.toggle('canvas-page', false);
-  $('.workspace')?.classList.toggle('applet-preview-page', false);
   patch('#page-heading', `<div><div class="eyebrow">${esc(eyebrow)}</div><h1 tabindex="-1">${esc(title)}</h1><p>${esc(subtitle)}</p></div>`);
   patch('#page-tools', '');
   patch('#screen', `<div class="empty-state"><h2>Loading…</h2>${dest ? `<p>${esc(dest)}</p>` : ''}</div>`);
