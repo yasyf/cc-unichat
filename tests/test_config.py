@@ -1913,6 +1913,45 @@ def _pdf_extract_pages(pdf_bytes: bytes) -> list[str]:
     return pages_text
 
 
+def _arch_growth_init_js(*, stall: bool = False) -> str:
+    stall_js = (
+        "let stalled = false; const origST = window.setTimeout;"
+        "window.setTimeout = function(fn, ms, ...args) {"
+        "  const id = origST.call(this, fn, ms, ...args);"
+        "  if (ms === 60 && nudged && !stalled) {"
+        "    stalled = true;"
+        "    requestAnimationFrame(() => requestAnimationFrame(() => {"
+        "      const t = performance.now(); while (performance.now() - t < 150) {}"
+        "    }));"
+        "  }"
+        "  return id;"
+        "};"
+        if stall
+        else ""
+    )
+    return (
+        "(() => {"
+        "  const styles = [], origAttach = Element.prototype.attachShadow;"
+        "  Element.prototype.attachShadow = function(init) {"
+        "    const sr = origAttach.call(this, init);"
+        "    if (this.localName === 'cc-page') {"
+        "      const st = document.createElement('style');"
+        "      st.textContent = '[data-cc-arch-key] .arch, [data-cc-arch-key] .smap"
+        " { grid-template-columns: minmax(0, 1fr); } [data-cc-arch-key] .arch-map"
+        " { min-width: 0; } [data-cc-arch-key] .smap-canvas { width: 1600px !important; }';"
+        "      sr.appendChild(st); styles.push(st);"
+        "    }"
+        "    return sr;"
+        "  };"
+        f"  let nudged = false; {stall_js}"
+        "  window.addEventListener('resize', () => {"
+        "    if (nudged || window.innerHeight <= 720) return;"
+        "    nudged = true; for (const st of styles) st.remove();"
+        "  });"
+        "})();"
+    )
+
+
 async def test_dashboard_tall_ten_stage_decision_remeasures_after_resize_and_stays_bounded(
     tmp_path: Path, drawn: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1946,19 +1985,9 @@ async def test_dashboard_tall_ten_stage_decision_remeasures_after_resize_and_sta
         max_bottom=p_mob["footer"]["rect"][1] + 2,
     )
 
-    # 390 px deterministic post-resize growth (576 -> 760 diagram cap raising document 4161 -> 4345).
+    # 390 px deterministic post-resize growth (wide -> stacked inline-fit layout via ResizeObserver).
     probe.resizes.clear()
-    probe.init_js = """(() => {
-      let nudged = false;
-      window.addEventListener("resize", () => {
-        if (nudged || window.innerHeight <= 720) return;
-        nudged = true;
-        for (const p of document.querySelectorAll("cc-page")) {
-          const host = p.shadowRoot?.querySelector("[data-cc-arch-key]");
-          if (host) host.style.width = `${host.getBoundingClientRect().width - 2}px`;
-        }
-      });
-    })();"""
+    probe.init_js = _arch_growth_init_js()
     await picture.capture(
         f"{base}#/page/page-dec-3", tmp_path / "tall-390-grow", size=(390, 720), wait=live.READY, clip=_full_box
     )
@@ -2180,7 +2209,7 @@ async def test_dashboard_actual_print_media_and_pdf_suppress_nav_and_preserve_sc
     tmp_path: Path, drawn: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pinned = json.loads((picture.SITE / "package.json").read_text())["dependencies"]["cc-ui"]
-    assert pinned.endswith("#v0.6.1")
+    assert pinned.endswith("#v0.6.2")
     app_css = (picture.SITE / "app.css").read_text()
     assert ".smap.printing" not in app_css and ".smap.printing" not in picture.PAGE
 
@@ -2342,29 +2371,7 @@ async def test_dashboard_forced_arch_growth_waits_past_main_thread_stall_before_
     base = await _serve_decision(tmp_path, _tall_decision(), "lane-claims", "tall-stall.db")
     probe = _ChromeProbe(monkeypatch)
     probe.post_js = DASHBOARD_POST_PROBE
-    probe.init_js = """(() => {
-      let nudged = false, stalled = false;
-      const origST = window.setTimeout;
-      window.setTimeout = function(fn, ms, ...args) {
-        const id = origST.call(this, fn, ms, ...args);
-        if (ms === 60 && nudged && !stalled) {
-          stalled = true;
-          requestAnimationFrame(() => requestAnimationFrame(() => {
-            const t = performance.now();
-            while (performance.now() - t < 150) {}
-          }));
-        }
-        return id;
-      };
-      window.addEventListener("resize", () => {
-        if (nudged || window.innerHeight <= 720) return;
-        nudged = true;
-        for (const p of document.querySelectorAll("cc-page")) {
-          const host = p.shadowRoot?.querySelector("[data-cc-arch-key]");
-          if (host) host.style.width = `${host.getBoundingClientRect().width - 2}px`;
-        }
-      });
-    })();"""
+    probe.init_js = _arch_growth_init_js(stall=True)
     await picture.capture(
         f"{base}#/page/page-dec-3", tmp_path / "tall-390-stall", size=(390, 720), wait=live.READY, clip=_full_box
     )
