@@ -8,7 +8,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, replace
 from typing import Any
 
-from . import hosts, model, prcard
+from . import hosts, model, pi, prcard
 from .doc import Change, Doc
 from .hosts import CURSOR, JOB, META, blockers, capped, deps, holds, host, queued, reachable, run_fenced, running, seq
 from .model import OWNER, WEB, Ask, Decision, Effect, Event, Hold, Lane, Post, Run, State, Subject, Task, Wait, until
@@ -508,6 +508,21 @@ def settle(state: State, lane_id: str, event: Event) -> Result:
     return state, effects
 
 
+def resident_lane(lane: Lane, live: Run | None = None) -> bool:
+    if live is not None and live.driver is not None:
+        return live.driver == pi.DRIVER
+    if lane.driver is not None:
+        return lane.driver == pi.DRIVER
+    return pi.is_pi_model(lane.model)
+
+
+def advance_read(run: Run, consumed: Collection[int]) -> int:
+    read, got = run.read, set(consumed)
+    while read < len(run.inbox) and run.inbox[read] in got:
+        read += 1
+    return read
+
+
 def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
     data = event.data
     up = state[state[ask.parent].lane] if ask.parent and ask.parent in state.subjects else None
@@ -524,8 +539,16 @@ def route(state: State, event: Event, ask: Ask, lane_id: str) -> Result:
             return route(state, event, replace(ask, brief=note), target)
         return state.put(lane, replace(ask, lane=lane_id, front=None, wait=None, stopped=lane.stopped)), []
     if lane.run and ask.source != ask.id and ask.source not in state.subjects:
+        live = state[lane.run]
+        if resident_lane(lane, live):
+            s = seq(ask.id)
+            inbox = live.inbox if s in live.inbox else (*live.inbox, s)
+            told = replace(live, inbox=inbox, wakes=live.wakes | {s}, asks=live.asks | {ask.id})
+            steer = Effect("run.steer", {"run": live.id, "lane": lane_id, "seqs": [s], "mode": "steer"})
+            effs = [steer] if live.stream else []
+            return state.put(lane, told, replace(ask, lane=lane_id, front=None, wait=until(live.id))), effs
         run, effect = start(event, "side", ask.id, lane_id, events=[seq(ask.id)], fork=lane.run)
-        told = replace(live := state[lane.run], inbox=(*live.inbox, seq(ask.id)))
+        told = replace(live, inbox=(*live.inbox, seq(ask.id)))
         return state.put(lane, run, told, replace(ask, lane=lane_id, front=run.id, wait=until(run.id))), [effect]
     state = state.put(lane, replace(ask, lane=lane_id, front=None, wait=OWNER))
     own = lane.run is not None and data.get("run") == lane.run
@@ -761,8 +784,10 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
     holding = until_at > event.at
     outcome = "held" if holding else outcome
     run = replace(run, wait=None, outcome=outcome, tokens=data.get("tokens", {}), dollars=data.get("dollars", 0.0))
+    if consumed := data.get("consumed"):
+        run = replace(run, read=advance_read(run, consumed))
     text = data.get("result") if data.get("result") is not None else reason
-    run = replace(run, model=data.get("model", run.model), session=data.get("session"), result=text)
+    run = replace(run, model=data.get("model", run.model), session=data.get("session") or run.session, result=text)
     state = state.put(replace(run, finished=event.at, context=data.get("context", run.context), head=data.get("head")))
     if holding:
         prev, cap = state.subjects.get(hosts.HOLD_BOX), min(until_at, event.at + HOLD_MAX)
@@ -780,11 +805,14 @@ def ended(state: State, event: Event, run: Run, outcome: str, reason: str | None
             state = state.put(replace(ask, front=None, wait=until(*done))) if ask.open else state
             return deliver(state, run.lane, event, wake=False), []
         case "owner":
-            state = state.put(replace(state[run.lane], run=None))
+            ln = state[run.lane]
+            sid = ln.session if ln.stopped is not None else (run.session or ln.session)
+            state = state.put(replace(ln, run=None, session=sid))
             if lane_stopped(state, run.lane):
                 return state, []
             for s in (s for s in run.inbox[run.read :] if s in run.wakes or f"ask-{s}" not in state.subjects):
-                state = deliver(state, run.lane, replace(event, seq=s), wake=s in run.wakes)
+                aid = f"ask-{s}" if f"ask-{s}" in state.subjects else None
+                state = deliver(state, run.lane, replace(event, seq=s), aid, wake=s in run.wakes)
             return settle(retried(state, event, run), run.lane, event)
         case _:
             task, effects, kept, retry = state[run.about], [], False, False
@@ -912,7 +940,7 @@ def started(state: State, event: Event) -> Result:
     fresh, stopped = run.stream is None and data.get("stream") is not None, not run.open or task_stopped(state, run)
     ls = stopped and lane_stopped(state, lid)
     ws = ["workspace"] * (run.open or ls)
-    kept = {k: data[k] for k in ("host", "attach", "model", "stream", *ws) if k in data}
+    kept = {k: data[k] for k in ("host", "attach", "model", "stream", "session", "driver", *ws) if k in data}
     lease = Wait(deadline=event.at + (CHECK_LEASE if stopped else RUN_LEASE)) if run.open or ls else None
     state, rel = (state, []) if run.open or ls or not holds(run) else release(state, event, run.id, data["stream"])
     lapses, fin = (max(run.lapses, 1), None if not run.open else run.finished) if ls else (run.lapses, run.finished)
@@ -920,6 +948,10 @@ def started(state: State, event: Event) -> Result:
     run = replace(run, read=max(run.read, data.get("read", 0)))
     stop = [Effect("run.stop", {"run": run.id}), *([] if ls or host(run) == CURSOR else rel)]
     state = state.put(run)
+    if run.role == "owner" and not ls and isinstance(ln := state.subjects.get(run.lane or ""), Lane):
+        driver = data["driver"] if "driver" in data else ln.driver
+        if (sid := run.session or ln.session) != ln.session or driver != ln.driver:
+            state = state.put(replace(ln, session=sid, driver=driver))
     if ls:
         state, told = notify_cleanup(state, event, lid)
         stop += told
@@ -970,6 +1002,8 @@ def alive(state: State, event: Event) -> Result:
     stepped = event.at if step != run.progress else run.stepped
     run = replace(run, wait=lease, progress=step, stepped=stepped, pid=data.get("pid", run.pid))
     run = replace(run, lapses=0, context=data.get("context", run.context))
+    if consumed := data.get("consumed"):
+        run = replace(run, read=advance_read(run, consumed))
     effects = [follow(run, data["offset"])] if "offset" in data else []
     hours = getattr(state.subjects.get("budget"), "long_run_hours", None)
     over = hours and hours > 0 and not run.warned and run.started is not None
@@ -1272,7 +1306,10 @@ def tell_refusal(subjects: Mapping[str, Subject], subject: str, data: Mapping[st
 
 
 RULES["tell"] = tell_refusal
-HANDLERS["inbox.read"] = lambda s, e: (s.put(replace(s[e.subject], read=e.data["read"])), [])
+HANDLERS["inbox.read"] = lambda s, e: (
+    s.put(replace(r := s[e.subject], read=max(r.read, e.data["read"]))),
+    [],
+)
 
 
 @on("lane.asked")
@@ -1432,11 +1469,14 @@ def stop_lane(state: State, event: Event) -> Result:
 
     lane_id, why = event.subject, event.data["why"].strip()
     lane: Lane = state[lane_id]
+    prev_session, prev_driver = lane.session, lane.driver
     eff_owner = cleanup_owner(state.subjects, lane_id, event.data.get("owner"), lane.cleanup_owner)
-    lane = replace(lane, stopped=why, stopped_at=lane.stopped_at or event.at, cleanup_owner=eff_owner)
+    lane = replace(lane, stopped=why, stopped_at=lane.stopped_at or event.at, cleanup_owner=eff_owner, session=None)
     lane = replace(lane, pending=(), held=(), asks=frozenset())
     updates: list[Subject] = [lane]
     effects, undo_decs, lease, tds = [], [], Wait(deadline=event.at + CHECK_LEASE), hosts.teardowns(state, lane_id)
+    owner_run: Run | None = None
+    stopping_owner = False
     keep = {t.id for t in state.live(Task) if t.lane == lane_id and (t.ask, t.needs.get("item")) in tds}
     for s in state.subjects.values():
         if not s.open:
@@ -1450,6 +1490,8 @@ def stop_lane(state: State, event: Event) -> Result:
                 updates.append(replace(s, wait=None))
                 undo_decs.append(did)
             case Run() if lane_of_run(state, s) == lane_id and s.about not in keep:
+                if s.role == "owner":
+                    owner_run = s
                 if s.role == "judge" or (s.held is not None and s.stream is None):
                     updates.append(
                         replace(s, wait=None, held=None, outcome="stopped", result=f"stopped: {why}", finished=event.at)
@@ -1460,11 +1502,15 @@ def stop_lane(state: State, event: Event) -> Result:
                     old_dl = s.wait.deadline
                     wait = s.wait if s.lapses >= 1 and old_dl is not None and old_dl < lease.deadline else lease
                     updates.append(replace(s, held=None, lapses=max(s.lapses, 1), wait=wait))
-                    effects += [Effect("run.stop", {"run": s.id})] if s.stream is not None else []
+                    if s.stream is not None:
+                        effects.append(Effect("run.stop", {"run": s.id}))
+                        stopping_owner = stopping_owner or s.role == "owner"
             case _ if getattr(s, "lane", None) == lane_id and type(s).__name__ == "Change":
                 effects.append(changes.read(s)) if s.queued else updates.append(replace(s, wait=None))
             case _ if getattr(s, "lane", None) == lane_id and type(s).__name__ in ("Curation", "Idle"):
                 updates.append(replace(s, wait=None))
+    if (prev_session or prev_driver == pi.DRIVER or resident_lane(lane, owner_run)) and not stopping_owner:
+        effects.append(Effect("lane.stop", {"lane": lane_id, "session": prev_session}))
     state = state.put(*updates)
     for did in undo_decs:
         cards = [p for p in decision_cards(state.subjects, state[did]) if p.ref and not p.draft]
@@ -1577,4 +1623,27 @@ def undo_rule(s: Mapping[str, Subject], id: str, _: Mapping[str, Any]) -> str | 
 
 RULES["decision.undone"] = undo_rule
 
+
+def steer_live(before: State, state: State, event: Event, effects: list[Effect]) -> Result:
+    if before.subjects is state.subjects:
+        return state, effects
+    steered = {e.data["run"] for e in effects if e.kind == "run.steer"}
+    extra: list[Effect] = []
+    for r in state.live(Run):
+        if r.role != "owner" or r.stream is None or r.id in steered or r.lane not in state.subjects:
+            continue
+        if not resident_lane(state[r.lane], r):
+            continue
+        prev = before.subjects.get(r.id)
+        if isinstance(prev, Run) and prev.stream is None and len(r.inbox) > r.read:
+            seqs = list(r.inbox[r.read :])
+            extra.append(Effect("run.steer", {"run": r.id, "lane": r.lane, "seqs": seqs, "mode": "steer"}))
+        elif isinstance(prev, Run) and len(r.inbox) > len(prev.inbox):
+            if added := [s for s in r.inbox[len(prev.inbox) :] if s not in prev.inbox]:
+                mode = "steer" if any(s in r.wakes for s in added) else "follow_up"
+                extra.append(Effect("run.steer", {"run": r.id, "lane": r.lane, "seqs": added, "mode": mode}))
+    return state, [*effects, *extra]
+
+
 AFTER.append(closed_child)
+AFTER.append(steer_live)

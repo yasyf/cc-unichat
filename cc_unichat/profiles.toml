@@ -178,3 +178,15 @@ gemini = { input_tokens = 3.0, output_tokens = 15.0, cache_read_input_tokens = 0
 approval = false
 admin_merge = true
 email = "709645+yasyf@users.noreply.github.com"
+
+[pi]
+args = ["--offline", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes"]
+extensions = []
+mcp = true
+exposure = "direct"
+
+[pi.aliases]
+fable = "anthropic/claude-fable-5-2"
+opus = "anthropic/claude-opus-5-5"
+sonnet = "anthropic/claude-sonnet-5-5"
+haiku = "anthropic/claude-haiku-5-5"

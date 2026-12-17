@@ -310,6 +310,15 @@ def parse_json(raw: bytes | str) -> dict[str, Any]:
         return {}
 
 
+def price(
+    model: str, usage: Mapping[str, Any], prices: Mapping[str, Mapping[str, float]] = PROFILES["prices"]
+) -> float:
+    rates = prices.get(model) or next((r for family, r in prices.items() if family in model), prices["opus"])
+    counts = usage | (usage.get("cache_creation") or {})
+    geo = 1.1 if usage.get("inference_geo") == "us" else 1.0
+    return geo * sum(counts.get(k, 0) * rate for k, rate in rates.items()) / 1_000_000
+
+
 def repo_key(raw: str) -> str:
     u = raw.strip().lower().removeprefix("https://").removeprefix("http://").removeprefix("www.")
     return u.rstrip("/").removesuffix(".git").rstrip("/")
