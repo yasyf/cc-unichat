@@ -201,6 +201,8 @@ class Daemon:
         self.ready = not defer
         self.state = State() if defer else replay(log)
         self.timer: asyncio.TimerHandle | None = None
+        self.reaper: asyncio.TimerHandle | None = None
+        self._reap_seen: dict[str, float] = {}
         self.running: set[asyncio.Task[None]] = set()
         self.follows: dict[str, asyncio.Task[None]] = {}
         self.followers: dict[asyncio.Event, str] = {}
@@ -246,12 +248,15 @@ class Daemon:
                 woke.set()
         for watch in self.watchers:
             watch(before, self.state, Event(self.state.seq, at, kind, subject, data))
-        if kind in ("run.ended", "deadline.fired") and isinstance(moved, Run):
-            if not moved.open and (ids := {id for id, e in self.log.pending("run.follow") if e.data["run"] == subject}):
+        if kind in ("run.ended", "deadline.fired") and isinstance(moved, Run) and not moved.open:
+            if ids := {id for id, e in self.log.pending("run.follow") if e.data["run"] == subject}:
                 self.log.drop(*ids)
                 for id in ids:
                     if (task := self.follows.pop(id, None)) and task is not asyncio.current_task():
                         task.cancel()
+            if moved.stream and hosts.local(moved):
+                self._reap_seen.pop(Path(moved.stream).stem, None)
+                self.schedule_reap(runner.REAP_GRACE)
         for id, effect in outbox:
             self.spawn(id, effect)
         self.arm()
@@ -364,7 +369,41 @@ class Daemon:
         state = self.submit("daemon.started", "daemon", {"following": following} | extra)
         runs = {r.id for r in state.live(Run) if not r.lapses and not reduce.task_stopped(state, r)}
         self.drop({id for id, e in pending if e.kind in RETIRED or (e.kind == "run.stop" and e.data["run"] in runs)})
+        self._reap_seen.clear()
+        self.schedule_reap(runner.REAP_PACE)
         return state
+
+    def schedule_reap(self, delay: float) -> None:
+        if not (self.ready and (self.log.path.parent / "checkouts").is_dir()):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        wait = max(0.0, delay)
+        if self.reaper and not self.reaper.cancelled() and self.reaper.when() <= loop.time() + wait:
+            return
+        if self.reaper:
+            self.reaper.cancel()
+        self.reaper = loop.call_later(wait, self._start_reap)
+
+    def _start_reap(self) -> None:
+        self.reaper = None
+        if not any(t.get_name() == "checkouts.reap" for t in self.running):
+            task = asyncio.create_task(self.reap(), name="checkouts.reap")
+            self.running.add(task)
+            task.add_done_callback(self.running.discard)
+
+    async def reap(self) -> None:
+        more, wait = await runner.reap_checkouts(
+            self.log.path.parent,
+            lambda: self.state,
+            lambda: {eid for eid, _ in self.log.pending("run.start")},
+            self.now,
+            self._reap_seen,
+        )
+        if (next_delay := runner.REAP_PACE if more else wait) is not None:
+            self.schedule_reap(next_delay)
 
     async def listen(self, socket: Path) -> asyncio.Server:
         socket.unlink(missing_ok=True)

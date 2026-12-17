@@ -7837,3 +7837,205 @@ async def test_owner_prompt_builds_once_off_loop_without_blocking_reads_or_scann
         if server.timer:
             server.timer.cancel()
         server.log.db.close()
+
+
+async def test_missed_end_cleanup_and_bounded_daemon_reap_reclaim_only_confirmed_disposable_checkouts(
+    clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, origin = tmp_path / "home", tmp_path / "mono.git"
+    (home / "runs").mkdir(parents=True)
+    monkeypatch.setattr(run, "HOME", home)
+    monkeypatch.setattr(run, "REAP_BATCH", 2)
+    monkeypatch.setattr(run, "REAP_GRACE", 60.0)
+    monkeypatch.setattr(run, "REAP_PACE", 0.01)
+
+    def git(*argv: str) -> str:
+        res = subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *argv], check=True, capture_output=True, text=True
+        )
+        return res.stdout.strip()
+
+    (clone / ".gitignore").write_text("*.log\n.scratch/\n")
+    git("-C", str(clone), "add", ".gitignore")
+    git("-C", str(clone), "commit", "-q", "-m", "ignore scratch")
+    git("-C", str(clone), "push", "-q", "origin", "HEAD")
+
+    def add_wt(eid: str, name: str = "mono") -> Path:
+        wt = home / "checkouts" / eid / name
+        git("-C", str(clone), "worktree", "add", "-q", "--detach", str(wt))
+        return wt
+
+    def add_clone(eid: str, name: str = "extra") -> Path:
+        dest = home / "checkouts" / eid / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        git("clone", "-q", str(origin), str(dest))
+        return dest
+
+    clock, hold = [1000.0], asyncio.Event()
+
+    async def wait_start(*_: Any) -> None:
+        await hold.wait()
+
+    async def noop(*_: Any) -> None:
+        return None
+
+    execs = dict.fromkeys(("run.check", "run.follow", "run.stop", "judge", "title", "react"), noop) | {
+        "run.start": wait_start
+    }
+    srv = Daemon(Log(home / "log.db"), execs, now=lambda: clock[0])
+    try:
+        for kind, subject, data in (
+            ("budget.configured", BUDGET, DEFAULT | {"caps": 10}),
+            ("lane.configured", "lane-a", {"channel": "C1"}),
+            ("lane.asked", "lane-a", {"text": "reap checkouts"}),
+        ):
+            srv.submit(kind, subject, data)
+        ask_id = next(a.id for a in srv.state.live(Ask) if a.lane == "lane-a")
+        owner_eids = {eid for eid, _ in srv.log.pending("run.start")}
+        srv.drop(owner_eids)
+        srv.submit("run.ended", srv.state["lane-a"].run, {"outcome": "ok"})
+        srv.submit("task", ask_id, {"brief": "stopped before start", "role": "research", "repo": "o/mono"})
+        [pending_eid] = [eid for eid, _ in srv.log.pending("run.start")]
+        pending_eff = next(e for _, e in srv.log.pending("run.start"))
+        await run.checkouts(pending_eid)
+        stopped_task = next(t.id for t in srv.state.live(Task) if t.ask == ask_id)
+        srv.submit("task.stopped", stopped_task, {"why": "cancelled"})
+        kind, _, ended = await run.start(pending_eid, pending_eff, srv.state)
+        assert kind == "run.ended" and not (home / "checkouts" / pending_eid).exists() and worktrees(clone) == 1
+        srv.drop({pending_eid})
+
+        srv.submit("task", ask_id, {"brief": "queued start", "role": "research", "repo": "o/mono"})
+        [queued_eid] = [eid for eid, e in srv.log.pending("run.start") if e.data["role"] == "research"]
+        queued_wt = add_wt(queued_eid)
+
+        add_wt("10.0")
+        add_clone("11.0")
+        mixed_clone = add_clone("12.0")
+        (home / "checkouts" / "12.0" / "notes.md").write_text("unique note\n")
+        (home / "checkouts" / "12.0" / "scratch").mkdir()
+        (home / "checkouts" / "12.0" / "scratch" / "report.md").write_text("cited report\n")
+        dirty_wt = add_wt("13.0")
+        (dirty_wt / "wip.txt").write_text("uncommitted\n")
+        ahead_wt = add_wt("14.0")
+        git("-C", str(ahead_wt), "commit", "-q", "--allow-empty", "-m", "local only")
+        ahead_sha = git("-C", str(ahead_wt), "rev-parse", "HEAD")
+        ahead_clone = add_clone("15.0")
+        git("-C", str(ahead_clone), "checkout", "-q", "-b", "wip")
+        git("-C", str(ahead_clone), "commit", "-q", "--allow-empty", "-m", "unpushed")
+        git("-C", str(ahead_clone), "checkout", "-q", "-")
+        locked_wt = add_wt("16.0", "locked")
+        admin_dir = Path((locked_wt / ".git").read_text().removeprefix("gitdir:").strip())
+        (admin_dir / "locked").write_text("ccx cleanup job\n")
+        live_wt = add_wt("17.0")
+        reused = home / "checkouts" / "16.0" / "reused"
+        reused.mkdir()
+        (reused / ".git").write_text((live_wt / ".git").read_text())
+        grace_wt = add_wt("18.0")
+        ignored_wt = add_wt("19.0")
+        (ignored_wt / ".scratch").mkdir()
+        (ignored_wt / ".scratch" / "report.md").write_text("cited ignored\n")
+        ignored_clone = add_clone("20.0")
+        (ignored_clone / "notes.log").write_text("unique ignored\n")
+        tagged_clone = add_clone("21.0")
+        git("-C", str(tagged_clone), "checkout", "-q", "--detach")
+        git("-C", str(tagged_clone), "commit", "-q", "--allow-empty", "-m", "tagged only")
+        git("-C", str(tagged_clone), "tag", "saved")
+        git("-C", str(tagged_clone), "checkout", "-q", "-")
+        noted_clone = add_clone("22.0")
+        git("-C", str(noted_clone), "notes", "add", "-m", "local note", "HEAD")
+        linked_clone = add_clone("23.0")
+        linked_tree = tmp_path / "linked-tree"
+        git("-C", str(linked_clone), "worktree", "add", "-q", "--detach", str(linked_tree))
+        (home / "checkouts" / ".prepared").mkdir()
+        (home / "checkouts" / ".prepared" / "cache").write_text("keep\n")
+        probe_wt = add_wt("probe-1")
+        unowned_wt = add_wt("99.0")
+
+        def closed_run(
+            rid: str, eid: str, *, outcome: str = "ok", finished: float = 900.0, head: str | None = None
+        ) -> Run:
+            return Run(
+                id=rid,
+                wait=None,
+                role="research",
+                about="t",
+                lane="lane-a",
+                host="local",
+                stream=str(home / "runs" / f"{eid}.jsonl"),
+                outcome=outcome,
+                finished=finished,
+                head=head,
+            )
+
+        live_task = Task(id="t-live", wait=OWNER, ask=ask_id, lane="lane-a", brief="live", role="research")
+        live_run = Run(
+            id="run-17",
+            wait=Wait(deadline=2000.0),
+            role="research",
+            about="t-live",
+            lane="lane-a",
+            host="local",
+            stream=str(home / "runs" / "17.0.jsonl"),
+        )
+        srv.state = srv.state.put(
+            live_task,
+            closed_run("run-10", "10.0", outcome="lost"),
+            closed_run("run-11", "11.0"),
+            closed_run("run-12", "12.0"),
+            closed_run("run-13", "13.0", outcome="lost"),
+            closed_run("run-14", "14.0", head=ahead_sha),
+            closed_run("run-15", "15.0"),
+            closed_run("run-16", "16.0", outcome="lost"),
+            live_run,
+            closed_run("run-18", "18.0", outcome="lost", finished=980.0),
+            closed_run("run-19", "19.0"),
+            closed_run("run-20", "20.0"),
+            closed_run("run-21", "21.0"),
+            closed_run("run-22", "22.0"),
+            closed_run("run-23", "23.0"),
+        )
+
+        more, _ = await run.reap_checkouts(
+            home,
+            lambda: srv.state,
+            lambda: {eid for eid, _ in srv.log.pending("run.start")},
+            lambda: clock[0],
+            srv._reap_seen,
+        )
+        assert more is True
+        assert not (home / "checkouts" / "10.0").exists()
+        assert not (home / "checkouts" / "11.0").exists()
+        assert mixed_clone.exists()
+
+        srv.started()
+        await until_true(lambda: not mixed_clone.exists() and srv._reap_seen.get("99.0") == math.inf)
+        assert (home / "checkouts" / "12.0" / "notes.md").is_file()
+        assert (home / "checkouts" / "12.0" / "scratch" / "report.md").is_file()
+        assert dirty_wt.exists() and ahead_wt.exists() and ahead_clone.exists()
+        assert tagged_clone.exists() and noted_clone.exists() and linked_clone.exists() and linked_tree.exists()
+        assert git("-C", str(linked_tree), "rev-parse", "--verify", "HEAD")
+        assert (ignored_wt / ".scratch" / "report.md").is_file() and (ignored_clone / "notes.log").is_file()
+        assert locked_wt.exists() and reused.exists() and live_wt.exists() and queued_wt.exists()
+        assert (home / "checkouts" / ".prepared" / "cache").is_file() and probe_wt.exists() and unowned_wt.exists()
+        assert grace_wt.exists()
+
+        clock[0] = 1050.0
+        await srv.reap()
+        assert not (home / "checkouts" / "18.0").exists()
+
+        monkeypatch.setattr(run, "REAP_GRACE", 0.0)
+        srv.submit("run.ended", "run-17", {"outcome": "ok"})
+        await until_true(lambda: not (home / "checkouts" / "17.0").exists())
+        assert reused.exists() and locked_wt.exists() and dirty_wt.exists() and ahead_wt.exists()
+        assert (ignored_wt / ".scratch" / "report.md").is_file() and (ignored_clone / "notes.log").is_file()
+        assert worktrees(clone) == 8
+    finally:
+        hold.set()
+        if srv.reaper:
+            srv.reaper.cancel()
+        if srv.timer:
+            srv.timer.cancel()
+        for task in list(srv.running):
+            task.cancel()
+        await asyncio.gather(*srv.running, return_exceptions=True)
+        srv.log.db.close()
