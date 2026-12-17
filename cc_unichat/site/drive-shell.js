@@ -1779,6 +1779,13 @@ function renderKeysDialog() {
 }
 
 let boundUndo = { decId: null, key: null, rec: null };
+let kbdFeedbackCtx = null;
+
+function syncKbdFeedbackContext(next) {
+  if (next === kbdFeedbackCtx) return;
+  kbdFeedbackCtx = next;
+  clearKbdFeedback();
+}
 
 function syncBoundUndo(ctx, main) {
   const decId = ctx?.item?.id ?? null;
@@ -1813,6 +1820,7 @@ function render() {
   renderHeader();
   const main = $('#main');
   if (switching) {
+    syncKbdFeedbackContext(null);
     if (pendingPreviewRestore) retireMismatchedPreviewRestore(pendingPreviewRestore, null);
     renderNav(null);
     appletPreview.patchDom(main, renderLoadingMain());
@@ -1820,11 +1828,13 @@ function render() {
     return;
   }
   if (!view) {
+    syncKbdFeedbackContext(null);
     renderNav(null);
     appletPreview.patchDom(main, renderLoadingMain());
     return;
   }
   const ctx = activeDecisionContext();
+  syncKbdFeedbackContext(ctx?.item ? `${view.drive}:${ctx.item.id}` : null);
   const activeNavLink = document.activeElement?.closest?.('#ds-nav .ds-nav-list a.ds-nav-item') ?? null;
   const activeNavId = activeNavLink?.closest('li[data-key^="nav-"]')?.dataset.key?.slice(4) ?? null;
   renderNav(ctx);

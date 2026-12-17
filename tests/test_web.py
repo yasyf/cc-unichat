@@ -22620,3 +22620,248 @@ async def test_drive_shell_binds_keyboard_undo_and_space_at_phone_width(
     ]
     assert daemon.state[dec1].open is True and daemon.state[dec1].answer is None
     assert daemon.state[dec2].open is False and daemon.state[dec2].answer == "No"
+
+
+@pytest.mark.anyio
+async def test_drive_shell_skip_link_and_stream_advance_feedback_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        picture.chrome()
+    except picture.PictureError as error:
+        pytest.skip(str(error))
+
+    daemon = Daemon(Log(tmp_path / "log.db"), {})
+    daemon.submit("owner.said", "web/birch", {"text": "Birch archive"})
+    d1 = f"ask-{daemon.state.seq}"
+    daemon.submit("judge.answered", d1, {"question": "route", "lane": "lane-birch", "channel": None})
+    daemon.submit("task", d1, {"brief": "Verify birch archive", "needs": {"node": "work"}})
+    daemon.submit(
+        "decide",
+        d1,
+        {
+            "doc": {
+                "title": "Choose archive window?",
+                "blocks": [
+                    {"kind": "text", "text": "Pick how often cold copies rotate."},
+                    {
+                        "kind": "options",
+                        "recommended": "Daily archive",
+                        "options": [{"label": "Daily archive"}, {"label": "Weekly archive"}],
+                    },
+                ],
+            }
+        },
+    )
+    dec1 = f"dec-{daemon.state.seq}"
+    daemon.submit(
+        "page",
+        dec1,
+        {
+            "page": f"page-{dec1}",
+            "title": "Choose archive window?",
+            "blocks": [
+                {
+                    "kind": "table",
+                    "columns": ["Slot", "Note"],
+                    "rows": [[f"Slot {i}", f"Synthetic archive row {i}"] for i in range(1, 33)],
+                }
+            ],
+        },
+    )
+    daemon.submit("decide", d1, {"doc": QUESTION | {"title": "Keep secondary mirror?"}})
+    dec2 = f"dec-{daemon.state.seq}"
+
+    monkeypatch.setattr(web, "COALESCE", 0.05)
+    channel = web.Web(daemon)
+    orig_stream = channel.stream
+    orig_act = channel.act
+    streams: list[asyncio.StreamWriter] = []
+    writes: list[dict[str, Any]] = []
+
+    async def wrapped_stream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter, after: int, query: str
+    ) -> None:
+        streams.append(writer)
+        await orig_stream(reader, writer, after, query)
+
+    async def wrapped_act(body: Mapping[str, Any], allowed: bool) -> tuple[int, bytes]:
+        writes.append(dict(body))
+        return await orig_act(body, allowed)
+
+    monkeypatch.setattr(channel, "stream", wrapped_stream)
+    monkeypatch.setattr(channel, "act", wrapped_act)
+    server = await asyncio.start_server(lambda r, w: channel.handle(r, w, True), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+    raf2 = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))"
+
+    async def drive_skip_and_clear(
+        devtools: picture.DevTools, url: str, size: tuple[int, int], *_: object
+    ) -> tuple[str, bytes]:
+        tab = (await devtools.call("Target.createTarget", {"url": "about:blank"}))["targetId"]
+        session = (await devtools.call("Target.attachToTarget", {"targetId": tab, "flatten": True}))["sessionId"]
+        await devtools.call("Page.enable", session=session)
+        await devtools.call("Page.setLifecycleEventsEnabled", {"enabled": True}, session)
+        await devtools.call("Page.bringToFront", {}, session)
+        metrics = {"width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": False}
+        await devtools.call("Emulation.setDeviceMetricsOverride", metrics, session)
+        await devtools.loaded((await devtools.call("Page.navigate", {"url": url}, session))["loaderId"])
+        await devtools.evaluate(f"(async () => {{ await window.__ccuReady(); await {raf2}; }})()", session)
+
+        async def feedback_state() -> dict[str, Any]:
+            return await devtools.evaluate(
+                """(() => {
+                  const box = document.querySelector('#ds-kbd-feedback');
+                  const r = box && !box.hidden ? box.getBoundingClientRect() : null;
+                  return {
+                    visible: Boolean(r && r.width > 0 && r.height > 0),
+                    text: box && !box.hidden ? box.textContent.trim() : '',
+                  };
+                })()""",
+                session,
+            )
+
+        for kind in ("rawKeyDown", "keyUp"):
+            await devtools.call(
+                "Input.dispatchKeyEvent",
+                {
+                    "type": kind,
+                    "key": "Tab",
+                    "code": "Tab",
+                    "windowsVirtualKeyCode": 9,
+                    "nativeVirtualKeyCode": 9,
+                },
+                session,
+            )
+        skip_before = await devtools.evaluate(
+            f"""(async () => {{
+              await {raf2};
+              const skip = document.querySelector('.skip-link');
+              const hdr = document.querySelector('#ds-header');
+              const sr = skip.getBoundingClientRect();
+              const hr = hdr.getBoundingClientRect();
+              const hit = document.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2);
+              return {{
+                focusedSkip: document.activeElement === skip,
+                overlapsHeader: sr.top >= hr.top && sr.bottom <= hr.bottom,
+                paintedAboveHeader: Boolean(hit && skip.contains(hit)),
+              }};
+            }})()""",
+            session,
+        )
+        for kind in ("keyDown", "keyUp"):
+            await devtools.call(
+                "Input.dispatchKeyEvent",
+                {
+                    "type": kind,
+                    "key": "Enter",
+                    "code": "Enter",
+                    "text": "\r",
+                    "windowsVirtualKeyCode": 13,
+                },
+                session,
+            )
+        await devtools.evaluate(raf2, session)
+        skip_after = {
+            "activeId": await devtools.evaluate("document.activeElement?.id ?? null", session),
+            "feedback": await feedback_state(),
+        }
+
+        x, y = await _cdp_hit(devtools, session, "document.querySelector('.ds-detail-fold > summary')", "open-details")
+        await _cdp_click(devtools, session, x, y)
+        await _cdp_poll(
+            devtools, session, "document.documentElement.scrollHeight > window.innerHeight + 300", "tall-details"
+        )
+        covered_pick = await devtools.evaluate(
+            f"""(async () => {{
+              const btn = document.querySelector('[data-answer="{dec1}"]:not([disabled])');
+              const docTop = btn.getBoundingClientRect().top + window.scrollY;
+              window.scrollTo(0, Math.max(0, docTop - 8));
+              btn.focus({{ preventScroll: true }});
+              await {raf2};
+              const r = btn.getBoundingClientRect();
+              const hr = document.querySelector('#ds-header').getBoundingClientRect();
+              const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return {{
+                underHeader: r.top >= 0 && r.bottom <= hr.bottom,
+                hitInHeader: Boolean(hit?.closest('#ds-header')),
+                activeIsPick: document.activeElement === btn,
+              }};
+            }})()""",
+            session,
+        )
+        for kind in ("keyDown", "keyUp"):
+            await devtools.call(
+                "Input.dispatchKeyEvent",
+                {
+                    "type": kind,
+                    "key": "Enter",
+                    "code": "Enter",
+                    "text": "\r",
+                    "windowsVirtualKeyCode": 13,
+                },
+                session,
+            )
+        await devtools.evaluate(f"(async () => {{ await {raf2}; window.__fbStart = performance.now(); }})()", session)
+        feedback_before_advance = await feedback_state()
+
+        daemon.submit("decision.answered", dec1, {"answer": "Daily archive", "source": "slack"})
+        channel.flush()
+        await _cdp_poll(
+            devtools,
+            session,
+            "(document.querySelector('.ds-question')?.textContent ?? '').includes('Keep secondary mirror?')",
+            "queue-advanced-to-b",
+        )
+        await devtools.evaluate(raf2, session)
+        after_advance = {
+            "heading": await devtools.evaluate(
+                "document.querySelector('.ds-question')?.textContent?.trim() ?? ''", session
+            ),
+            "feedback": await feedback_state(),
+            "elapsedMs": await devtools.evaluate("Math.round(performance.now() - window.__fbStart)", session),
+        }
+        return (
+            json.dumps(
+                {
+                    "skipBefore": skip_before,
+                    "skipAfter": skip_after,
+                    "coveredPick": covered_pick,
+                    "feedbackBeforeAdvance": feedback_before_advance,
+                    "afterAdvance": after_advance,
+                }
+            ),
+            b"",
+        )
+
+    monkeypatch.setattr(picture, "drive", drive_skip_and_clear)
+    try:
+        probe, _ = await picture.capture(
+            f"{base}?shell=drive&clearCache=1#/queue?drive={d1}",
+            tmp_path / "skip-and-feedback-clear",
+            size=(1280, 720),
+        )
+    finally:
+        for s in list(streams):
+            s.close()
+        server.close()
+        if channel.timer:
+            channel.timer.cancel()
+        if daemon.timer:
+            daemon.timer.cancel()
+        for task in daemon.running:
+            task.cancel()
+        daemon.log.db.close()
+
+    got = json.loads(probe)
+    assert got["skipBefore"] == {"focusedSkip": True, "overlapsHeader": True, "paintedAboveHeader": True}
+    assert got["skipAfter"] == {"activeId": "main", "feedback": {"visible": False, "text": ""}}
+    assert got["coveredPick"] == {"underHeader": True, "hitInHeader": True, "activeIsPick": True}
+    assert got["feedbackBeforeAdvance"]["visible"] is True
+    assert "Scrolled control into view" in got["feedbackBeforeAdvance"]["text"]
+    assert "Keep secondary mirror?" in got["afterAdvance"]["heading"]
+    assert got["afterAdvance"]["feedback"] == {"visible": False, "text": ""}
+    assert got["afterAdvance"]["elapsedMs"] < 2000
+    assert writes == []
+    assert daemon.state[dec1].open is False and daemon.state[dec1].answer == "Daily archive"
+    assert daemon.state[dec2].open is True

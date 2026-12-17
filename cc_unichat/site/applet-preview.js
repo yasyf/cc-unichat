@@ -379,6 +379,7 @@ function elementLayerRank(el) {
   let cur = el;
   while (cur) {
     if (cur.matches?.('dialog[open]')) return 1000;
+    if (cur.matches?.('.skip-link')) return 100;
     if (cur.id === 'cite-popover') return 90;
     if (cur.matches?.('.ds-switcher[open] .drive-menu')) return 60;
     if (cur.id === 'ds-header') return 50;
