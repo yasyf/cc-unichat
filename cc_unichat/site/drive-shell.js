@@ -587,7 +587,7 @@ function renderNav(ctx) {
   body.classList.remove('ds-body-single');
   const rowsHtml = list.map((q) => {
     const dec = decisionOf(q.id);
-    const rec = receipts.get(q.id);
+    const rec = receiptFor(q.id, dec);
     const selected = ctx?.item?.id === q.id;
     const title = q.kind === 'change' ? formatPrTitle(q.title) : cleanLabel(q.title, 'Decision');
     const optCount = (q.options ?? dec?.options ?? []).length;
@@ -618,7 +618,7 @@ function renderNav(ctx) {
 }
 
 function receiptHtml(decId, decision) {
-  const rec = receipts.get(decId);
+  const rec = receiptFor(decId, decision);
   const undoBtn = canUndo(decision)
     ? `<button type="button" class="text-button" data-undo="${esc(decId)}"${rec?.phase === 'undoing' ? ' disabled' : ''}>Undo</button>`
     : '';
@@ -757,10 +757,12 @@ function renderDecisionCard(ctx, skipPreview = false) {
   const options = item.options?.length ? item.options : (dec?.options ?? (change ? ['Merge', 'Hold'] : []));
   const meta = extractOptionMeta(dec, options);
   const st = uiFor(item.id, options, meta.recommended);
-  const rec = receipts.get(item.id);
+  const rec = receiptFor(item.id, dec);
   const busy = Boolean(rec && UNRESOLVED_PHASES.has(rec.phase));
-  const closed = Boolean((dec && !dec.open && rec?.phase !== 'undone') || rec?.phase === 'saved' || rec?.phase === 'conflict' || rec?.phase === 'closed');
-  const recordedAnswer = rec?.phase === 'conflict' ? rec.recorded : (rec?.phase === 'saved' ? rec.label : (dec && !dec.open ? dec.answer : null));
+  const closed = Boolean(dec ? !dec.open : (rec?.phase === 'saved' || rec?.phase === 'conflict' || rec?.phase === 'closed'));
+  const recordedAnswer = dec
+    ? (!dec.open ? (dec.answer ?? null) : null)
+    : (rec?.phase === 'conflict' ? rec.recorded : (rec?.phase === 'saved' ? rec.label : null));
 
   const title = change ? formatPrTitle(change.title || item.title) : cleanLabel(dec?.title || item.title, 'Decision');
   const posParts = [];
@@ -1060,20 +1062,31 @@ function scheduleUndoExpiry() {
   undoTimer = setTimeout(() => { undoTimer = null; if (view) render(); }, Math.max(1, Math.ceil(next * 1000) - nowMs));
 }
 
+function isStaleReceipt(rec, dec) {
+  if (!rec || !dec) return false;
+  if (rec.phase === 'saved') return Boolean(dec.open) || dec.answer !== rec.label;
+  if (rec.phase === 'conflict') return Boolean(dec.open) || dec.answer !== rec.recorded;
+  if (rec.phase === 'closed') return Boolean(dec.open) || Boolean(dec.answer) || dec.closed !== rec.closed;
+  if (rec.phase === 'undone') return !dec.open;
+  return false;
+}
+
+function receiptFor(decId, dec) {
+  const rec = receipts.get(decId);
+  return rec && !isStaleReceipt(rec, dec) ? rec : null;
+}
+
 function reconcileDecisionReceipt(decId, dec) {
   const rec = receipts.get(decId);
   if (!rec || !dec) return false;
+  if (isStaleReceipt(rec, dec)) {
+    receipts.delete(decId);
+    return true;
+  }
   if (rec.undo && ['undoing', 'confirming', 'uncertain'].includes(rec.phase)) {
     if (dec.open) {
       rec.phase = 'undone';
       rec.checking = false;
-      return true;
-    }
-    return false;
-  }
-  if (rec.phase === 'undone') {
-    if (!dec.open) {
-      receipts.delete(decId);
       return true;
     }
     return false;
@@ -1376,10 +1389,10 @@ function prefetchWaitingPages() {
 
 async function submitAnswer(decId, label, head) {
   if (!decId || !label) return false;
-  const prior = receipts.get(decId);
-  if (prior && UNRESOLVED_PHASES.has(prior.phase)) return false;
   const dec = decisionOf(decId);
-  if (dec && !dec.open && prior?.phase !== 'undone') return false;
+  const prior = receiptFor(decId, dec);
+  if (prior && UNRESOLVED_PHASES.has(prior.phase)) return false;
+  if (dec && !dec.open) return false;
 
   pinClosedSlot(decId, visibleQueueItems(), view?.drive);
   const rec = { phase: 'saving', label, decision: true };
@@ -1592,6 +1605,14 @@ function handleStreamMessage(sourceSeq, message, metric) {
   syncDriveHash(view.drive);
   writeCachedDrive(view.drive, view);
   const toRecheck = [];
+  const toFetch = [];
+  if (Array.isArray(message.view?.queue)) {
+    for (const q of message.view.queue) {
+      if (!(q.id in (message.view?.decisions ?? {})) && view.decisions?.[q.id] && !view.decisions[q.id].open) {
+        toFetch.push(q.id);
+      }
+    }
+  }
   for (const [id, rec] of receipts) {
     const dec = view.decisions?.[id];
     if (dec && reconcileDecisionReceipt(id, dec)) continue;
@@ -1609,6 +1630,7 @@ function handleStreamMessage(sourceSeq, message, metric) {
   if (maybeReload()) return;
   render();
   for (const id of toRecheck) recheckDecision(id);
+  for (const id of toFetch) fetchItem(id, true);
   markPaint('firstRefreshMs', metric);
   prefetchWaitingPages();
 }
